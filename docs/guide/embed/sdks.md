@@ -1,14 +1,32 @@
 ---
-title: TypeScript & Go Clients
-description: Connect to GooseDB HTTP coordinators from Node.js/TypeScript and Go with zero third-party dependencies, typed parameters, coordinator affinity, and remote cancellation.
+title: HTTP, TypeScript & Go Clients
+description: Connect to GooseDB HTTP coordinators with raw curl, Node.js/TypeScript, and Go with zero third-party dependencies, typed parameters, coordinator affinity, and remote cancellation.
 ---
 
-# TypeScript & Go Clients
+# HTTP (`curl`), TypeScript & Go Clients
 
-Zero-dependency HTTP clients (`sdks/typescript`, `sdks/go`) submit SQL to `/api/v1/jobs`, stream NDJSON rows, preserve coordinator affinity, and cancel on abort.
+Query any `goose serve` coordinator directly over HTTP/1.1 (`curl`) or with the zero-dependency TypeScript (`sdks/typescript`) and Go (`sdks/go`) clients.
+
+## Raw HTTP (`curl`)
+
+Use `POST /api/v1/query` for inline JSON rows (bounded by a 1 MiB page budget; long queries return `202` with a `next` polling link), or `POST /api/v1/jobs` for detached async jobs and live NDJSON streaming (`result_mode: "stream"`):
+
+```sh
+# Synchronous query with typed parameter binding
+curl -fsS http://127.0.0.1:8080/api/v1/query \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $GOOSE_TOKEN" \
+  -d '{"sql":"SELECT r_name FROM sample.tpch.region WHERE r_regionkey = $key","params":{"key":1}}'
+
+# Async job with live NDJSON stream (omit Authorization on unauthenticated loopback)
+job_id=$(curl -fsS http://127.0.0.1:8080/api/v1/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT r_name FROM sample.tpch.region ORDER BY 1","result_mode":"stream"}' | jq -r '.job_id')
+curl -fsS -H 'Accept: application/x-ndjson' "http://127.0.0.1:8080/api/v1/jobs/$job_id/results?wait_ms=15000"
+```
 
 > [!NOTE]
-> **Distribution status**: Both clients are currently shipped in-repository as source modules (`sdks/typescript/package.json` is marked `"private": true` and `sdks/go/go.mod` is not published as a standalone release tag yet). Import the TypeScript module directly from a local checkout or link the Go module via `go mod edit -replace`.
+> **SDK distribution status**: The TypeScript and Go clients are shipped in-repository as source modules (`sdks/typescript/package.json` is marked `"private": true`). Import the TypeScript module from a checkout or fetch the Go module with `go get` (or a local `replace` directive).
 
 ## TypeScript (Node.js 24+, local source import)
 
@@ -30,9 +48,15 @@ Use `query()` to collect rows, `queryStream()` (or `submit(sql, {resultMode: "st
 
 HTTP failures throw `GooseHttpError` and failed jobs throw `GooseJobError`; both expose `code`, `hint`, `suggestions`, and `nextAction` when returned by the coordinator (`GooseJobError` also includes `jobId`). `BIGINT`/`UINT64` decode to `bigint` and decimals keep exact text. Nested `Variant` integers outside the safe JavaScript integer range decode to `bigint`. `Uint8Array` and `Date` parameters encode as typed `BINARY` and `TIMESTAMPTZ` objects (explicit `{type, value}` `TypedParam` objects are also supported); raw JavaScript numeric parameters must be finite.
 
-## Go (Go 1.22+, local `replace` module)
+## Go (Go 1.22+)
 
-Point Go at a local checkout of `sdks/go` with `go mod edit -replace github.com/GeeseLabs/GooseDB/sdks/go=/path/to/GooseDB/sdks/go && go get github.com/GeeseLabs/GooseDB/sdks/go`:
+Fetch the module directly from GitHub or point Go at a local checkout:
+
+```sh
+go get github.com/GeeseLabs/GooseDB/sdks/go@main
+# Or for a local checkout:
+# go mod edit -replace github.com/GeeseLabs/GooseDB/sdks/go=/path/to/GooseDB/sdks/go
+```
 
 ```go
 import (

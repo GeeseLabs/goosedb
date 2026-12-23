@@ -38,7 +38,7 @@ The engine reports operator boundaries and scheduler transitions to an optional 
 
 The recorder attributes nested spans exclusively: time in a child is not also counted in its parent. It keeps time waiting in a runnable driver queue apart from time waiting for a physical thread. It matches CPU samples to spans by OS thread ID and by clock anchors taken at query start.
 
-File formats and units of the capture are in the [CLI guide](../guide/cli-and-repl.md#capture-a-local-query).
+File formats and units of the capture are in the [Profiling & Observability guide](../guide/profiling.md).
 
 ## Distributed shuffle
 

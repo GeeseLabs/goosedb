@@ -50,7 +50,7 @@ docker compose -f deploy/compose.yaml up -d --scale worker=4
 
 ## 2. 生产级 Kubernetes 部署与健康探针
 
-两个 Deployment 默认使用 `goose:local`。先让节点能获取该镜像，或把两个清单改成可访问的同一版本。Worker Deployment 默认运行固定静态池（`replicas: 2`）。
+两个 Deployment 使用带版本标签的镜像 `ghcr.io/geeselabs/goosedb:<tag>`（确保 Coordinator 与 Worker 使用同一版本标签；本地从源码构建可用 `deploy/compose.local.yaml`）。Worker Deployment 默认运行固定静态池（`replicas: 2`）。
 
 创建客户端和内部集群凭据，然后应用三个清单。
 
@@ -73,8 +73,8 @@ kubectl rollout status deployment/goose-worker
 
 - **存活与就绪探针**：Coordinator 暴露 `GET /healthz`（进程存活）与 `GET /readyz`（工作区加载完成且就绪；进入优雅排空后立即返回非就绪状态以便网关摘流）。
 - **受限 Pod 安全标准（`restricted`）**：启用 `runAsNonRoot: true`、UID/GID `10001`、`seccompProfile: RuntimeDefault`、`readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]`，并将密钥卷权限设为 `0400`。
-- **零停机滚动更新**：配置 `RollingUpdate`（`maxUnavailable: 0`、`maxSurge: 1`）、`SIGTERM` 前执行 `preStop: sleep 5`，以及 `terminationGracePeriodSeconds: 40`（大于 `goose` 默认的 `--drain-timeout-secs 25`）。
-- **cgroup 自动定容**：Worker 默认省略 `--threads` 与 `--memory-limit`，使执行线程数、算子内存池（容器上限的 `50%` 由并发阶段共享）与 Shuffle 收件箱上限（容器上限的 `15%`）随 Pod 资源规格自动缩放。
+- **更新策略与优雅排空**：启用 `--state-uri` 时，Coordinator 必须使用 `strategy: type: Recreate`（避免 `RollingUpdate` + `maxSurge: 1` 新 Pod 抢占 lease 导致旧 Coordinator 在飞作业全部被 cancel）。Worker 配置 `preStop: sleep 5` 与 `terminationGracePeriodSeconds: 40`（大于默认的 `--drain-timeout 25s`），收到 `SIGTERM` 时主动向 Coordinator 发起 `drain` 并等待在飞片段排空。
+- **cgroup 自动定容（80% 内存包络）**：Worker 默认省略 `--threads` 与 `--memory-limit`，使执行线程数、算子内存池（容器/宿主机内存上限的 **80%** 由并发阶段共享）与 Shuffle 收件箱上限（**15%**）随 Pod 资源规格自动缩放。
 - **网络策略隔离（`networkpolicy.yaml`）**：Worker RPC 端口 `9001` 仅允许 `app: goose-coordinator` 与同集群 `app: goose-worker` Pod 访问；Coordinator 端口 `8080` 承载客户端 API、Web Console、健康探针与 Worker 心跳注册。
 
 ### 重启后保留作业状态

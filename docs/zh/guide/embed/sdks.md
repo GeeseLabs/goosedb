@@ -8,7 +8,25 @@ description: 使用零第三方依赖的 TypeScript 与 Go 远程 HTTP 客户端
 GooseDB 在源码仓库中提供零第三方运行时依赖的 TypeScript（`sdks/typescript`）与 Go（`sdks/go`）远程 HTTP 客户端。两者均面向 Coordinator 的 `/api/v1/jobs` 接口构建，支持参数化 SQL、流式 NDJSON 行解码、自动 UUID 幂等键、Coordinator 会话亲和性（`X-Goose-Coordinator-Id`）以及中断信号联动远端取消。
 
 > [!NOTE]
-> **当前分发形态**：GooseDB 处于 `0.1` 正式发布前预览阶段，这两个客户端目前作为源码模块随仓库分发（`sdks/typescript/package.json` 标记为 `"private": true`，Go 模块尚未单独打发布标签）。请直接从克隆的仓库导入 TypeScript 源码，或通过 `go mod edit -replace` 关联本地 `sdks/go` 文件目录。
+> **当前分发形态**：在 `v1.0` 正式包发布前，TypeScript 与 Go 客户端作为源码模块随仓库分发（`sdks/typescript/package.json` 标记为 `"private": true`）。你也可以不引入任何 SDK，直接使用下方原始 `curl` 访问 HTTP API。
+
+## 原始 HTTP / `curl`（零依赖）
+
+任何支持 HTTP/1.1 的语言或脚本都可以直接调用同步 `/api/v1/query` 或异步 `/api/v1/jobs`：
+
+```sh
+# 1. 同步查询，返回 JSON 结果集
+curl -sS -X POST http://127.0.0.1:8080/api/v1/query \
+  -H "Authorization: Bearer $GOOSE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"sql": "SELECT 42 AS answer"}'
+
+# 2. 流式 NDJSON 查询（结果逐行返回，Schema 置于 X-Goose-Schema 响应头）
+curl -sS -N -X POST http://127.0.0.1:8080/api/v1/jobs \
+  -H "Authorization: Bearer $GOOSE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"sql": "SELECT r_regionkey, r_name FROM sample.tpch.region", "result_mode": "stream"}'
+```
 
 ## TypeScript 客户端（`sdks/typescript`，Node.js 24+）
 
@@ -50,11 +68,10 @@ try {
 
 ## Go 客户端（`github.com/GeeseLabs/GooseDB/sdks/go`，Go 1.22+）
 
-Go 客户端要求 **`Go 1.22+`**，仅依赖 Go 标准库（`net/http`、`encoding/json` 等）。在业务项目中通过本地 `replace` 指向检出仓库中的 `sdks/go` 文件目录（若你本地检出的 `sdks/go/go.mod` 中声明的 `module` 路径不同，请保持导入路径与该 `go.mod` 中的 `module` 行一致）：
+Go 客户端要求 **`Go 1.22+`**，仅依赖 Go 标准库（`net/http`、`encoding/json` 等），可直接从仓库拉取：
 
 ```sh
-go mod edit -replace github.com/GeeseLabs/GooseDB/sdks/go=/path/to/GooseDB/sdks/go
-go get github.com/GeeseLabs/GooseDB/sdks/go
+go get github.com/GeeseLabs/GooseDB/sdks/go@main
 ```
 
 使用 `goose.Connect` 建立客户端，并通过 `context.Context` 控制超时与远端作业取消：

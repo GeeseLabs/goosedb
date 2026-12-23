@@ -1,13 +1,20 @@
 ---
 title: C ABI 与 Rust 嵌入
-description: 通过 goose-dataframe 在 Rust 进程内嵌入 GooseDB，或通过 12 个导出符号的 C11 ABI（goose.h）与 Arrow C Data/Stream 协议零拷贝集成。
+description: 通过 goosedb 门面在 Rust 进程内嵌入 GooseDB，或通过 16 个导出符号的 C11 ABI（goose.h）与 Arrow C Data/Stream 协议零拷贝集成。
 ---
 
 # C ABI 与 Rust 嵌入
 
-Rust 嵌入推荐使用极简的 7 类型门面 crate **`goosedb`**（`Database`、`DatabaseOptions`、`Session`、`SessionOptions`、`QueryStream`、`ExecutionProgressSnapshot`、`Error` / `Result`）；C、C++、Go（`cgo`）或 Zig 宿主程序可直接链接 `goose-dataframe` 通过 `goose-dataframe::ffi` 与 `crates/goose-dataframe/include/goose.h` 导出的 **12 个** Panic 安全的 C11 `extern "C"` 函数，通过标准 Arrow C Data 与 Arrow C Stream 接口零拷贝传入参数、注册内存流并拉取向量化结果批次。
+Rust 嵌入推荐使用极简的 7 类型门面 crate **`goosedb`**（`Database`、`DatabaseOptions`、`Session`、`SessionOptions`、`QueryStream`、`ExecutionProgressSnapshot`、`Error` / `Result`）；C、C++、Go（`cgo`）或 Zig 宿主程序可直接链接 `goose-dataframe` 通过 `goose-dataframe::ffi` 与 `crates/goose-dataframe/include/goose.h` 导出的 **16 个** Panic 安全的 C11 `extern "C"` 函数，通过标准 Arrow C Data 与 Arrow C Stream 接口零拷贝传入参数、注册内存流并拉取向量化结果批次。
 
 ## Rust 原生嵌入（`goosedb`）
+
+在 `Cargo.toml` 中引入门面 crate：
+
+```toml
+[dependencies]
+goosedb = { git = "https://github.com/GeeseLabs/GooseDB", package = "goosedb" }
+```
 
 在 Rust 工作区中，`Database::open` 会创建独立的 `Arc<Database>` 句柄（拥有隔离的 `GlobalContext` 扩展与 `cache2` 缓存作用域，并在 `Drop` 时平滑关闭缓存）。调用 `db.session(...)` 可派生任意数量的写时复制（Copy-on-Write）并发 `Session`，在共享底层缓存与 WFQ 调度时钟的同时隔离各自的临时表、租户配额与只读安全策略：
 
@@ -58,32 +65,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **`Session` 核心能力**：支持 `apply_workspace_text`、`unsafe import_arrow_stream`（即使 `read_only = true` 也可安全导入内存流，且受 `memory_limit_bytes` 约束）、单语句参数化 `query`、多语句 `execute_sql_script`，以及跨线程无锁调用的 `cancel()` 与 `progress()`。
 - **拉取式 `QueryStream` 与配套类型**：提供 `schema()`、`next_batch()`、`into_arrow_c_stream()` 与 `explain_text()`；提前丢弃（Drop）未消费完的 `QueryStream` 会自动取消底层执行流水线。参数值与结果配套类型（`ScalarValue`、`RowVector`、`Schema`、`ErrorCode`、`ArrowArrayStream`、`Exn`）均由 `goosedb::types` 单包重导出。
 
-## 12 个导出符号的 C11 ABI（`goose.h`）
+## 16 个导出符号的 C11 ABI（`goose.h`）
 
 构建动态库与静态库（头文件位于 `crates/goose-dataframe/include/goose.h`）：
 
 ```sh
 cargo build --locked --release -p goose-dataframe
+# 编译并链接 C11 示例程序（Linux；macOS 使用 -Wl,-rpath,@executable_path）
+cc -std=c11 -I crates/goose-dataframe/include main.c \
+  -L target/release -Wl,-rpath,target/release -lgoose_dataframe -o app
 # 或在无本地 Rust 环境下使用 Docker 导出 Linux 库文件与头文件：
 docker build --target cabi --output dist .
 ```
 
-所有导出函数均在 FFI 边界拦截内部 Panic，绝不跨 C 栈帧展开。下表列出 `goose.h` 导出的全部 **12 个符号**：
+所有导出函数均在 FFI 边界拦截内部 Panic，绝不跨 C 栈帧展开。下表列出 `goose.h` 导出的全部 **16 个符号**（完整结构体与选项字段见 [C11 ABI 参考 (EN)](../../../reference/clients/c-abi.md)）：
 
 | 序号 | C11 函数签名 | 契约说明 |
 | ---: | --- | --- |
-| 1 | `const char* goose_version(void)` | 返回进程生命周期有效的静态版本字符串（如 `"0.1.0"`） |
-| 2 | `GooseDatabase* goose_db_open(const char* uri_or_path, const GooseDbOptions* options, const char** out_error)` | 打开 `:memory:`、`.goose` 文件、文件目录、Iceberg REST URL 或 `sample://`；`options` 传 `NULL` 使用默认值，失败时向 `*out_error` 写入线程局部 UTF-8 错误 |
-| 3 | `void goose_db_close(GooseDatabase* db)` | 释放数据库句柄（传 `NULL` 为空操作）；活跃子会话与结果流通过内部引用计数保持底层资源存活 |
-| 4 | `GooseSession* goose_session_open(GooseDatabase* db, const GooseSessionOptions* options, const char** out_error)` | 开启隔离的写时复制会话（`db == NULL` 时自动创建私有 `:memory:` 数据库） |
-| 5 | `void goose_session_close(GooseSession* session)` | 释放会话句柄（传 `NULL` 为空操作；须在所有并发调用返回后关闭） |
-| 6 | `int goose_session_apply_workspace(GooseSession* session, const char* dsl_text)` | 应用 Goosefile（可写会话使用 `TrustedHost` 策略，`read_only != 0` 强制使用 `RemoteUntrusted` 策略）；成功返回 `0`，失败返回 `-1` |
-| 7 | `int goose_session_import_arrow_stream(GooseSession* session, const char* table_name, struct ArrowArrayStream* stream)` | 接管 `stream` 所有权并注册为内存表，计入 `memory_limit_bytes`；成功返回 `0`，失败返回 `-1` |
-| 8 | `int goose_session_query_arrow_stream(GooseSession* session, const char* sql, const struct ArrowSchema* params_schema, const struct ArrowArray* params_row, struct ArrowArrayStream* out_stream)` | 执行单条纯 SQL 语句（可选传入单行 `"+s"` Struct 命名参数），将结果流写入调用方持有的 `*out_stream`；成功返回 `0`，失败返回 `-1` |
-| 9 | `int goose_session_cancel(GooseSession* session)` | 线程安全、无锁取消当前会话正在规划或执行的查询；成功返回 `0`，失败返回 `-1` |
-| 10 | `int goose_session_progress(const GooseSession* session, GooseProgress* out_progress)` | 线程安全快照当前阶段、分片、扫描行列字节数、落盘字节与剩余表配额 `remaining_table_bytes` |
-| 11 | `const char* goose_session_last_error(const GooseSession* session)` | 返回最近一次会话错误的线程局部 UTF-8 文本（无错误时返回 `NULL`） |
-| 12 | `const char* goose_session_last_error_json(const GooseSession* session)` | 返回最近一次会话错误的线程局部**结构化 JSON** 字符串（无错误时返回 `NULL`） |
+| 1 | `uint32_t goose_abi_version(void)` | 返回 C11 ABI 版本整数（`GOOSE_ABI_VERSION`），用于启动期校验头文件与动态库匹配 |
+| 2 | `const char* goose_version(void)` | 返回进程生命周期有效的静态版本字符串（如 `"0.1.0"`） |
+| 3 | `GooseDatabase* goose_db_open(const char* uri_or_path, const GooseDbOptions* options, const char** out_error)` | 打开 `:memory:`、`.goose` 文件、文件目录、Iceberg REST URL 或 `sample://`；`options` 传 `NULL` 使用默认值，失败时向 `*out_error` 写入线程局部 UTF-8 错误 |
+| 4 | `void goose_db_close(GooseDatabase* db)` | 释放数据库句柄（传 `NULL` 为空操作）；活跃子会话与结果流通过内部引用计数保持底层资源存活 |
+| 5 | `GooseSession* goose_session_open(GooseDatabase* db, const GooseSessionOptions* options, const char** out_error)` | 开启隔离的写时复制会话（`db == NULL` 时自动创建私有 `:memory:` 数据库；支持 `timeout_ms` 与 `memory_limit_bytes`） |
+| 6 | `void goose_session_close(GooseSession* session)` | 释放会话句柄（传 `NULL` 为空操作；须在所有并发调用返回后关闭） |
+| 7 | `int goose_session_apply_workspace(GooseSession* session, const char* dsl_text)` | 应用 Goosefile（可写会话使用 `TrustedHost` 策略，`read_only != 0` 强制使用 `RemoteUntrusted` 策略）；成功返回 `0`，失败返回 `-1` |
+| 8 | `int goose_session_import_arrow_stream(GooseSession* session, const char* table_name, struct ArrowArrayStream* stream)` | 接管 `stream` 所有权并注册为内存表，计入 `memory_limit_bytes`；成功返回 `0`，失败返回 `-1` |
+| 9 | `int goose_session_query_arrow_stream(GooseSession* session, const char* sql, const struct ArrowSchema* params_schema, const struct ArrowArray* params_row, struct ArrowArrayStream* out_stream)` | 执行单条纯 SQL 语句（可选传入单行 `"+s"` Struct 命名参数），将结果流写入调用方持有的 `*out_stream`；成功返回 `0`，失败返回 `-1` |
+| 10 | `int goose_session_query_arrow_stream_with_options(GooseSession* session, const char* sql, const struct ArrowSchema* params_schema, const struct ArrowArray* params_row, const GooseQueryOptions* options, struct ArrowArrayStream* out_stream)` | 执行带单次 `GooseQueryOptions`（超时、临时表绑定与作业句柄控制）的参数化查询 |
+| 11 | `int goose_session_cancel(GooseSession* session)` | 线程安全、无锁取消当前会话正在规划或执行的查询；成功返回 `0`，失败返回 `-1` |
+| 12 | `int goose_session_progress(const GooseSession* session, GooseProgress* out_progress)` | 线程安全快照当前阶段、分片、扫描行列字节数、落盘字节与剩余表配额 `remaining_table_bytes` |
+| 13 | `int goose_session_job_progress(const GooseSession* session, const char* job_id, GooseJobProgress* out_progress)` | 查询指定异步作业的状态与扫描进度 |
+| 14 | `const char* goose_session_last_error(const GooseSession* session)` | 返回最近一次会话错误的线程局部 UTF-8 文本（无错误时返回 `NULL`） |
+| 15 | `const char* goose_session_last_error_json(const GooseSession* session)` | 返回最近一次会话错误的线程局部**结构化 JSON** 字符串（无错误时返回 `NULL`） |
+| 16 | `const char* goose_last_error_json(void)` | 返回不依赖具体 `session` 的线程局部结构化 JSON 错误（例如 `goose_db_open` 失败后调用） |
+
+> [!TIP]
+> 在遍历 `ArrowArrayStream` 期间若执行期出错，`stream->get_last_error(stream)` 会返回以 `GooseError:` 为前缀的 JSON 负载（`GooseError:{"error_code":...,"category":...,"retryable":...}`），可直接解析而无需正则匹配文本。
 
 ### 工作区输入
 

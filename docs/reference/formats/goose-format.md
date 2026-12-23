@@ -1,6 +1,6 @@
 # Native `.goose` Format
 
-A `.goose` file is an immutable columnar snapshot of one table. Store related tables in separate files. A directory dataset can contain multiple part files for the same table.
+A `.goose` file is an immutable, single-table columnar snapshot (`FILE_VERSION = 1`, magic `GOOSEDB1`). Store related tables in separate files. A directory dataset can contain multiple part files for the same table.
 
 > **Unstable / Excluded from v1.0**: The `.goose` format is **unstable (experimental)** and excluded from GooseDB `v1.0` stability guarantees. Its on-disk layout and write options may change before stabilization in a later release; for durable cross-version storage in `1.x`, use [Apache Iceberg or Parquet](./open-formats.md). See [v1.0 Stability & Interface Contracts](../stability.md).
 >

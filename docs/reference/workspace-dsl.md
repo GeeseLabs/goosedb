@@ -5,6 +5,11 @@ Local SQL discovers a single Goosefile in the working directory. Use Goosefile.t
 The optional version is the integer 1. A URI ending in .goose identifies a columnar working-set file: a single local file that opens read-only by default and does not provide concurrent multi-process write transactions. A local directory uses the directory catalog. Specify the type for other catalogs, including Iceberg warehouses. Storage catalogs default to read-only.
 
 ```toml
+[auth.s3_lake]
+type = "aws_chain"
+scope = "s3://my-bucket/"
+region = "us-east-1"
+
 [defaults]
 catalog = "lake"
 
@@ -90,8 +95,8 @@ In the local REPL, enter the following commands.
 ```text
 ATTACH './events' AS raw;
 CREATE VIEW recent AS SELECT * FROM raw.events LIMIT 10;
-SET timezone = 'UTC';
+SET stage_execution_mode = 'batch';
 .workspace save snapshot.toml
 ```
 
-Omitting the destination saves to `Goosefile.toml`. Outside the REPL, use `goose workspace save snapshot.toml -w base.toml --profile batch -c "SET timezone = 'UTC'"`. Repeat `-c` for additional session declarations. Export never executes queries, copies data or persists temporary tables. It rejects existing destinations and literal credentials. Use environment or file references instead.
+Omitting the destination saves to `Goosefile.toml`. Outside the REPL, use `goose workspace save snapshot.toml -w base.toml --profile batch -c "SET stage_execution_mode = 'batch'"`. Repeat `-c` for additional session declarations. Export never executes queries, copies data or persists temporary tables. It rejects existing destinations and literal credentials. Use environment or file references instead.

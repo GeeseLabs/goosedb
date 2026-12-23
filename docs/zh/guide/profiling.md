@@ -42,17 +42,18 @@ EXPLAIN ANALYZE VERBOSE CALL sample_query('market', 1);
 
 ### 导出常规查询的算子树与分布式关键路径
 
-对于任意本地或远程查询，可以在 `goose sql` 中开启 `--perf --export`（或在交互式 REPL 中执行 `.perf --export operators.html`），将刚完成查询的算子指标树保存为自包含的离线 HTML 报告：
+对于任意本地或远程查询，可以使用 `goose perf` 采集并将算子指标树导出为自包含的离线 HTML 报告（或在交互式 REPL 中执行 `.perf export operators.html`）：
 
 ```sh
-goose sql --perf --export operators.html "SELECT COUNT(*) FROM sample.tpch.lineitem"
+goose perf --out ./capture "SELECT COUNT(*) FROM sample.tpch.lineitem"
+goose perf export ./capture --out operators.html
 ```
 
-如果查询在远程 Worker 集群上执行，双击打开生成的 HTML 文件并切换到 **Critical path** 视图，即可查看跨 Stage 的关键路径以及 **Saved at 2×** 估算（预测若将某一 Stage 组提速一倍，整体最终响应可提前多少毫秒返回，同时通过 **Show all groups** 识别限制收益的并行分支）。原理详见 [可观测性架构 (EN)](../../architecture/observability.md#critical-path-and-counterfactuals)。
+如果查询在远程 Worker 集群上执行（`goose perf --connect http://127.0.0.1:8080 --out ./capture ...`），双击打开生成的 HTML 文件并切换到 **Critical path** 视图，即可查看跨 Stage 的关键路径以及 **Saved at 2×** 估算（预测若将某一 Stage 组提速一倍，整体最终响应可提前多少毫秒返回，同时通过 **Show all groups** 识别限制收益的并行分支）。原理详见 [可观测性架构 (EN)](../../architecture/observability.md)。
 
 ### `goose perf` 进程级时间线与 CPU 调用栈采集
 
-当需要深入分析单机线程调度、锁等待、内存曲线与函数级 CPU 火焰图时，使用 `goose perf` 子命令。若需采集 199 Hz CPU 调用栈，请先安装 `samply 0.13.1`（Linux 还需具备子进程采样权限的 `perf`），并使用保留符号表的二进制运行：
+当需要深入分析单机线程调度、锁等待、内存曲线与函数级 CPU 火焰图时，使用 `goose perf` 子命令。在 Linux 上若安装了 `perf` 且具备权限，会自动采集 199 Hz CPU 调用栈；当环境缺少 Linux `perf` 时，`goose perf` 会输出提示并优雅降级为纯算子时间线报告（不会直接失败退出）：
 
 ```sh
 # 可选：构建保留函数符号的 release 二进制，使火焰图显示完整 Rust 函数名

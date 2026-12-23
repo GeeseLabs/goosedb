@@ -57,6 +57,12 @@
 /architecture/glossary              /reference/glossary                        301
 /architecture/glossary.html         /reference/glossary                        301
 
+# Benchmarks (redundant matrix pages merged into /benchmarks/ and /zh/benchmarks/)
+/benchmarks/matrix                  /benchmarks/                               301
+/benchmarks/matrix.html             /benchmarks/                               301
+/zh/benchmarks/matrix               /zh/benchmarks/                            301
+/zh/benchmarks/matrix.html          /zh/benchmarks/                            301
+
 # Blog (legacy standalone HTML previews -> native VitePress editorial posts)
 /blog/prefetch/zh                   /zh/blog/2026/prefetch                     301
 /blog/prefetch/zh.html              /zh/blog/2026/prefetch                     301

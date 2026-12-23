@@ -97,7 +97,7 @@ import pygoose
 
 with pygoose.connect(
     "./warehouse.goose",
-    workspace='[defaults]\ncatalog = "sample.tpch"',
+    workspace='[defaults]\ncatalog = "sample.tpch"\nstage_execution_mode = "interactive"',
     memory_limit_bytes=1024 * 1024 * 1024,  # 实例默认单查询内存上限 1 GiB
     num_threads=4,
     scratch_dir="./goose-scratch",   # 不传则保持零本地磁盘写入
@@ -105,8 +105,9 @@ with pygoose.connect(
     read_only=False,
     tenant_id="etl",
 ) as db:
-    # 动态应用 Goosefile 字符串、Goosefile 路径或字典配置（如目录、auth、defaults）
-    db.apply_workspace('[defaults]\nstage_execution_mode = "interactive"')
+    # 注意：apply_workspace 会整体替换当前会话的工作区（而非合并），
+    # 因此如需保留默认 catalog，请在同一份 TOML 中一并声明
+    db.apply_workspace('[defaults]\ncatalog = "sample.tpch"\nstage_execution_mode = "batch"')
 
     # 派生受限只读子会话：禁止 DDL/DML 写入并强制启用远端非受信工作区安全策略
     with db.session(

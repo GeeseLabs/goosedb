@@ -127,17 +127,16 @@ write_roles = ["marketing-etl"]
 
 `tenant` 是调度和可观测性标签，其权重影响资源公平分配。标签本身不提供数据隔离。数据权限由挂载策略和下游目录控制。同一标签下的作业也按 `owner_subject` 区分归属。
 
-## 容器镜像与 Kubernetes 部署（`deploy/k8s/`）
+## 容器镜像与 Kubernetes / ECS 部署（`deploy/k8s/` & `deploy/ecs/`）
 
-仓库根目录的 `Dockerfile` 可直接构建运行镜像或导出 C11 动态库：
+推荐使用带版本标签的发布镜像 `ghcr.io/geeselabs/goosedb:<tag>`（本地源码构建可用 `deploy/compose.local.yaml` 或 `Dockerfile`）：
 
 ```sh
-docker build -t goose:local .
-docker run --rm -p 8080:8080 goose:local serve --http 0.0.0.0:8080 --dev-token
+docker run --rm -p 8080:8080 ghcr.io/geeselabs/goosedb:v1.0.0-rc1 serve --http 0.0.0.0:8080 --dev-token
 docker build --target cabi --output dist .   # 导出 Linux libgoose_dataframe.{so,a} 与 goose.h
 ```
 
-基于 `debian:bookworm-slim` 的运行镜像以非特权 UID `10001` 运行，暴露 `8080`（Coordinator HTTP 与内置控制台）和 `9001`（Worker RPC）端口。随附的 `deploy/k8s/` 清单默认开启 `readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、`/healthz` 与 `/readyz` 探针、`ConfigMap/goose-workspace`（挂载于 `/etc/goose/Goosefile`）以及最小权限密钥挂载：
+基于 `debian:bookworm-slim` 的运行镜像以非特权 UID `10001` 运行，暴露 `8080`（Coordinator HTTP 与内置控制台）和 `9001`（Worker RPC）端口。随附的 `deploy/k8s/` 清单与 `deploy/ecs/` AWS ECS 参考清单默认开启 `readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、`/healthz` 与 `/readyz` 探针、`ConfigMap/goose-workspace`（挂载于 `/etc/goose/Goosefile`）以及最小权限密钥挂载：
 
 ```sh
 kubectl create secret generic goose-auth \
@@ -149,4 +148,13 @@ kubectl apply -f deploy/k8s/worker.yaml
 
 `coordinator.yaml` 同时挂载 `token` 与 `cluster-token`，而 `worker.yaml` 仅挂载 `cluster-token` 并以固定静态池（`replicas: 2`）运行。
 
-在 `4Gi` 内存限额的 Pod 中，省略 `--memory-limit` 时并发阶段共享 `2048MiB` 的内存池。请为 `--scratch-dir /scratch` 挂载基于本地磁盘的 `emptyDir`（如 `8Gi`）而非 `Memory` 介质的 `tmpfs`，避免溢写文件挤占容器内存限额。
+在 `4Gi` 内存限额的 Pod 中，省略 `--memory-limit` 时并发阶段共享容器上限 **80%** 的内存池（约 `3.2 GiB` / `3276 MiB`）。请为 `--scratch-dir /scratch` 挂载基于本地磁盘的 `emptyDir`（如 `8Gi`）而非 `Memory` 介质的 `tmpfs`，避免溢写文件挤占容器内存限额。
+
+## Docker Compose 与 AWS ECS
+
+本地或单机多容器联调可直接使用仓库 `deploy/` 目录下的官方模板：
+
+- `deploy/compose.yaml`：直接拉取已发布镜像（`ghcr.io/geeselabs/goosedb:<tag>`），启动 1 个 Coordinator 与 2 个静态 Worker。
+- `deploy/compose.local.yaml`：面向本地源码开发的构建覆盖文件。
+
+在 AWS ECS（Fargate 或 EC2）上部署时，可参考 `deploy/ecs/` 下的任务定义与 IAM Role 模板，并在服务端 `Goosefile.toml` 中通过 `[auth.<name>]`（`type = "aws_chain"`、`internal = true`）使用 ECS Task Role 访问 S3，避免注入静态 AWS 密钥。

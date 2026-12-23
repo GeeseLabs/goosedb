@@ -32,14 +32,14 @@ import pygoose
 pygoose.sql("CALL sample_query('tpch', 6)").show()
 
 with pygoose.connect(
-    workspace='[defaults]\ncatalog = "sample.tpch"',
+    workspace='[defaults]\ncatalog = "sample.tpch"\nstage_execution_mode = "interactive"',
     memory_limit_bytes=512 * 1024 * 1024,
     num_threads=4,
     scratch_dir="./goose-py",
     tenant_id="analytics",
 ) as db:
-    db.apply_workspace('[defaults]\nstage_execution_mode = "interactive"')
-
+    # Note: db.apply_workspace(...) replaces the session workspace rather than merging,
+    # so include every catalog/default you need when calling it later.
     res = db.sql(
         """
         SELECT o_orderpriority, COUNT(*) AS orders, SUM(o_totalprice) AS revenue

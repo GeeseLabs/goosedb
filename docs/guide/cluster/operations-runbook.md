@@ -12,7 +12,9 @@ Use the same `goose` binary for coordinators and workers. Both support a read-on
 From the repository root, start a coordinator with the Web Console and two warm workers. The default host binding is loopback.
 
 ```sh
-docker compose -f deploy/compose.yaml up --build -d --wait
+docker compose -f deploy/compose.yaml up -d --wait
+# Or build from local source checkout:
+# docker compose -f deploy/compose.yaml -f deploy/compose.local.yaml up --build -d --wait
 ```
 
 Open the Web Console at `http://127.0.0.1:8080` with the development token `goose-dev-token`. Set `GOOSE_CLIENT_TOKEN` and `GOOSE_CLUSTER_TOKEN` before startup to override the defaults. Only the coordinator receives the client token. Both roles read the cluster token from a private in-memory file.
@@ -49,7 +51,7 @@ Run `docker compose -f deploy/compose.yaml down` when finished. This keeps the c
 
 ## 2. Production Kubernetes Rollout
 
-Both Deployments use `goose:local`. Make that image available to the nodes or set both manifests to a matching image they can pull. The worker Deployment runs a fixed static pool (`replicas: 2` by default).
+Both Deployments pull the versioned release image `ghcr.io/geeselabs/goosedb:<tag>` (replace `<tag>` with a pinned release tag matching coordinator and workers). The worker Deployment runs a fixed static pool (`replicas: 2` by default).
 
 Create the client and cluster credentials, then apply the manifests.
 
@@ -70,8 +72,8 @@ Resize the static worker pool at any time with `kubectl scale deployment/goose-w
 
 The included manifests enforce:
 - **Pod Security Standards (`restricted`)**: `runAsNonRoot: true`, UID/GID `10001`, `seccompProfile: RuntimeDefault`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `defaultMode: 0400` on auth secrets.
-- **Zero-downtime drains**: `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`), `preStop: sleep 5` before `SIGTERM`, and `terminationGracePeriodSeconds: 40` (matching GooseDB's default `--drain-timeout-secs 25`).
-- **Automatic cgroup sizing**: Workers omit `--threads` and `--memory-limit` so thread count, operator memory envelope (`50%` of container limit shared across stages), and shuffle inbox cap (`15%` of container limit) adjust automatically when you resize pod requests/limits.
+- **Rollout strategy & graceful drains**: Use `strategy: type: Recreate` on `goose-coordinator` whenever `--state-uri` is enabled — a `RollingUpdate` with `maxSurge: 1` starts a replacement coordinator that acquires the state lease before the old pod drains, cancelling all in-flight jobs on the old coordinator. Workers use `preStop: sleep 5` before `SIGTERM` and `terminationGracePeriodSeconds: 40` (matching GooseDB's default `--drain-timeout 25s`), and automatically call `/api/v1/internal/worker/{id}/drain` on `SIGTERM` before exiting.
+- **Automatic cgroup sizing (80% RAM envelope)**: Workers omit `--threads` and `--memory-limit` so thread count, operator memory envelope (**80%** of container/host RAM shared across stages), and shuffle inbox cap (**15%** of container/host RAM) adjust automatically when you resize pod requests/limits.
 - **Network isolation (`networkpolicy.yaml`)**: Worker RPC port `9001` accepts traffic exclusively from `app: goose-coordinator` and peer `app: goose-worker` pods, while coordinator port `8080` serves client API, Console, probes, and worker registration/heartbeats.
 
 ### Retain job state across restarts
@@ -149,14 +151,13 @@ read_epoch
 goose job --no-config --connect "$url" result "$job_id" --format jsonl
 ```
 
-## 3. Zero-Downtime Upgrades & Worker Protocol Compatibility
+## 3. Upgrades & Worker Protocol Compatibility
 
-The worker protocol is **v1**. Handshake and job admission check the layout marker for exchange hashes and CTE profile identifiers.
+The worker protocol is **v1**. Handshake and registration check `protocol_version` and `engine_version` (rejecting mismatches with `409 Conflict`) and log a warning when `git_sha` differs across compatible builds.
 
-- **Within the same protocol version and layout**: Roll `goose-coordinator` (`RollingUpdate`), then roll `goose-worker`.
-- **Across a protocol version or layout change**:
-  1. Ensure client traffic uses sticky routing on `X-Goose-Coordinator-Id` (or run a brief blue/green coordinator+worker pair).
-  2. Roll workers and coordinator together to the matching image tag; verify all workers report `HEALTHY` in Console **Cluster** or via `goose_healthy_workers`.
+- **Without `--state-uri` (within the same protocol & engine version)**: Roll `goose-coordinator`, then drain and roll `goose-worker` pods.
+- **With `--state-uri` enabled**: Use `strategy: type: Recreate` on `goose-coordinator` so the old coordinator finishes draining before the new pod claims the state lease, then roll workers.
+- **Across an engine or protocol version change**: Drain and roll coordinator and workers together to the matching `ghcr.io/geeselabs/goosedb:<tag>` image; verify all workers report `Healthy` and matching versions via `goose worker list` or `goose_healthy_workers`.
 
 ## 4. Hot-Reloading `Goosefile` Without Restart
 
@@ -170,9 +171,17 @@ GooseDB re-parses and validates the `Goosefile` atomically before swapping it in
 
 For HTTP jobs, set `timeout` and `max_scan` under `[limits]`. The server also accepts `memory` in the root local TOML file. Reload with SIGHUP or `POST /api/v1/cluster/reload` to change these defaults for new requests. Explicit server flags take precedence. Principal quotas and request limits can tighten the resulting ceilings. Configure notebook input caps at startup.
 
-## 5. Graceful Worker Drain & Maintenance
+## 5. Graceful Worker Drain, Undrain & Maintenance
 
-Drain a specific worker before node maintenance via the Web Console (**Cluster → Drain**) or HTTP API (`cluster:admin` scope required):
+Inspect, drain, wait for in-flight fragments to finish, or restore a worker using the `goose worker` CLI subcommands (or Web Console **Cluster → Drain** / `PATCH /api/v1/workers/{id}` with `cluster:admin` scope):
+
+```sh
+goose worker list --connect http://goose-coordinator:8080 --token "$GOOSE_ADMIN_TOKEN"
+goose worker drain goose-worker-abcde --connect http://goose-coordinator:8080 --token "$GOOSE_ADMIN_TOKEN" --wait --timeout 60s
+goose worker undrain goose-worker-abcde --connect http://goose-coordinator:8080 --token "$GOOSE_ADMIN_TOKEN"
+```
+
+Alternatively, call the HTTP endpoint directly (include the decimal-string `generation` from `GET /api/v1/cluster` to guard against draining a replacement worker):
 
 ```sh
 curl -X PATCH http://goose-coordinator:8080/api/v1/workers/goose-worker-abcde \
@@ -181,7 +190,7 @@ curl -X PATCH http://goose-coordinator:8080/api/v1/workers/goose-worker-abcde \
   -d '{"state":"draining"}'
 ```
 
-Include the decimal-string `generation` from `GET /api/v1/cluster` to avoid draining a replacement worker. Drain stops new assignments. Wait for active tasks to finish before stopping the process. On SIGTERM the worker waits up to `--drain-timeout-secs` for outstanding work.
+Drain stops new assignments; `undrain` (or `{"state":"healthy"}`) idempotently restores a draining worker to `Healthy`. Wait for active tasks to finish before stopping the process. On `SIGTERM`, workers self-drain against the coordinator and wait up to `--drain-timeout` for active fragments to complete.
 
 For coordinator `--idle-exit`, monitor with GET requests to the following paths. They leave the idle timer unchanged.
 
@@ -193,12 +202,12 @@ Polling cluster details, workers, tables or jobs resets the timer. Worker heartb
 
 ## 6. Credential Rotation Without Downtime
 
-- **Client JWT / OIDC (`GOOSE_OIDC_*` / `GOOSE_HMAC_*`)**: Rotate keys at your IdP (JWKS refreshes automatically) or add the next scoped `[[auth.tokens]]` entry in `server.toml`, roll coordinators, then retire the old token.
-- **Internal `--cluster-token-file`**: Update `Secret/goose-auth`, roll workers and coordinators in lockstep (or use a blue/green cluster pair for zero interruption on long-running distributed queries).
+- **Client JWT / OIDC (`GOOSE_OIDC_*` / `GOOSE_HMAC_*`)**: Rotate keys at your IdP (JWKS refreshes automatically) or add the next scoped `[[auth.tokens]]` entry in `server.toml`, reload via `POST /api/v1/cluster/reload` or `SIGHUP`, then retire the old token.
+- **Internal `--cluster-token-file` (zero-downtime overlapping keys)**: Follow the 3-step overlapping-key procedure in [Rotate cluster keys and reload configuration](./security-and-deployment.md#rotate-cluster-keys-and-reload-configuration) (append new key → reload coordinators & roll workers → promote new key first → remove old key).
 
 ## 7. Observability (Prometheus & Grafana)
 
-`goose serve` exposes Prometheus text metrics on `GET /metrics` (pre-annotated on `deploy/k8s/coordinator.yaml`).
+`goose serve` exposes Prometheus text metrics on `GET /metrics`, accepting either the dedicated least-privilege `metrics:read` scope or `cluster:admin` (configure Prometheus with a scoped bearer token secret rather than unauthenticated pod scrape annotations).
 
 - **Alerting rules**: Apply [`deploy/observability/prometheus-alerts.yaml`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/prometheus-alerts.yaml) for coordinator liveness, stuck drains, queue backlogs, I/O contention, and L2 disk cache overloads.
 - **Grafana dashboard**: Import [`deploy/observability/grafana-dashboard.json`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/grafana-dashboard.json) to monitor worker health, active/queued concurrency, L1/L2 object cache hit rates, query & disk spill rates, I/O queue pressure, and per-tenant WFQ utilization.

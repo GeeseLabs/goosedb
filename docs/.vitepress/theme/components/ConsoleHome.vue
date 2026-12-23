@@ -194,7 +194,12 @@ res.show()`,
     ],
     file: 'Goosefile.toml',
     code: `[defaults]
-use = "lake"
+catalog = "lake"
+
+[auth.s3_lake]
+type = "aws_chain"
+scope = "s3://my-bucket/"
+region = "us-east-1"
 
 [catalogs.lake]
 type = "iceberg"
@@ -209,6 +214,106 @@ auth = "s3_lake"`,
     guideLabel: isZh.value ? 'Workspace 参考 →' : 'Goosefile Reference →',
   },
 ])
+
+interface InfraCard {
+  num: string
+  title: string
+  desc: string
+  meta: string
+  link: string
+}
+
+const infraCards = computed<InfraCard[]>(() =>
+  isZh.value
+    ? [
+        {
+          num: '01',
+          title: '60 秒跑通查询',
+          desc: '安装 goose 或 pygoose，直查内置示例数据集并本地写出 Parquet / Iceberg。',
+          meta: 'CLI · Sample · Parquet',
+          link: '/zh/guide/quickstart',
+        },
+        {
+          num: '02',
+          title: '嵌入引擎与客户端',
+          desc: '在 Rust、C11（16 个符号）、Python 中零拷贝嵌入，或用 Go / TS / curl 调用 HTTP API。',
+          meta: 'Rust · C11 · Python · Go · TS',
+          link: '/zh/guide/embed/python',
+        },
+        {
+          num: '03',
+          title: '在 S3 与 Iceberg 上运行 Flock',
+          desc: '从单机平滑扩展到无状态多 Worker Flock，用 AWS IAM Role（aws_chain）直连对象存储。',
+          meta: 'S3 · Iceberg · aws_chain',
+          link: '/zh/guide/data-sources',
+        },
+        {
+          num: '04',
+          title: '生产部署',
+          desc: '基于官方镜像与模板落地 Docker Compose、Kubernetes（Recreate）与 AWS ECS。',
+          meta: 'Compose · K8s · AWS ECS',
+          link: '/zh/guide/cluster/security-and-deployment',
+        },
+        {
+          num: '05',
+          title: '跨 Flock 共享数据',
+          desc: '独立 ETL 与 BI Flock 零拷贝共享同一 Iceberg 仓库，隔离内存/缓存并安全保留快照。',
+          meta: 'Zero-Copy · Isolation · OPTIMIZE',
+          link: '/zh/guide/share-across-flocks',
+        },
+        {
+          num: '06',
+          title: '运维与稳定性保障',
+          desc: '80% 内存包络与自动落盘、worker drain/undrain、/metrics 鉴权与 v1.0 稳定性契约。',
+          meta: '80% RAM · Metrics · v1.0',
+          link: '/zh/guide/cluster/operations-runbook',
+        },
+      ]
+    : [
+        {
+          num: '01',
+          title: 'Query in 60 seconds',
+          desc: 'Install goose or pygoose, query built-in datasets, and write Parquet or Iceberg locally.',
+          meta: 'CLI · Samples · Parquet',
+          link: '/guide/quickstart',
+        },
+        {
+          num: '02',
+          title: 'Embed the engine',
+          desc: 'Embed zero-copy Arrow execution in Rust, C11 (16 symbols), or Python, or call HTTP from Go, TS, or curl.',
+          meta: 'Rust · C11 · Python · Go · TS',
+          link: '/guide/embed/python',
+        },
+        {
+          num: '03',
+          title: 'Run a Flock on S3 & Iceberg',
+          desc: 'Scale from one node to a stateless multi-worker Flock using Goosefile.toml and AWS IAM Role (aws_chain).',
+          meta: 'S3 · Iceberg · aws_chain',
+          link: '/guide/data-sources',
+        },
+        {
+          num: '04',
+          title: 'Deploy',
+          desc: 'Ship with official manifests for Docker Compose, Kubernetes (Recreate), and AWS ECS plus Bearer / OIDC auth.',
+          meta: 'Compose · K8s · AWS ECS',
+          link: '/guide/cluster/security-and-deployment',
+        },
+        {
+          num: '05',
+          title: 'Share data across Flocks',
+          desc: 'Connect separate ETL and BI Flocks to one Iceberg warehouse with zero copy, isolated caches, and safe snapshot retention.',
+          meta: 'Zero-Copy · Isolation · OPTIMIZE',
+          link: '/guide/share-across-flocks',
+        },
+        {
+          num: '06',
+          title: 'Operate and trust it',
+          desc: '80% RAM envelope with spill, worker drain/undrain, scoped /metrics, key rotation, and v1.0 stability guarantees.',
+          meta: '80% RAM · Metrics · v1.0',
+          link: '/guide/cluster/operations-runbook',
+        },
+      ],
+)
 
 const activeArchKey = ref<ArchKey>('cli')
 const activeArch = computed(
@@ -377,18 +482,18 @@ const benchScales = computed<BenchScale[]>(() => [
     labelShort: 'D-64',
     num: `${d64TpchGs.total_wall_s.toFixed(1)} s`,
     badge: isZh.value
-      ? `.goose v3 快 ${pub.scaling_highlights.d64_goose_vs_parquet_gm_speedup.toFixed(2)}× · $${d64TpchGs.cost_usd.toFixed(3)}`
-      : `${pub.scaling_highlights.d64_goose_vs_parquet_gm_speedup.toFixed(2)}× .GOOSE V3 · $${d64TpchGs.cost_usd.toFixed(3)}`,
+      ? `.goose 快 ${pub.scaling_highlights.d64_goose_vs_parquet_gm_speedup.toFixed(2)}× · $${d64TpchGs.cost_usd.toFixed(3)}`
+      : `${pub.scaling_highlights.d64_goose_vs_parquet_gm_speedup.toFixed(2)}× .GOOSE · $${d64TpchGs.cost_usd.toFixed(3)}`,
     copy: isZh.value
-      ? `4 台 m8gd.4xlarge 直读冷 S3，原生 .goose v3 较 Parquet 几何平均提速 ${pub.scaling_highlights.d64_goose_vs_parquet_gm_speedup.toFixed(2)}×、算力成本降 ${pub.scaling_highlights.d64_goose_vs_parquet_cost_drop_pct.toFixed(1)}%，TPC-DS 99/99 行数全一致。`
-      : `4× m8gd.4xlarge reading cold S3 directly: native .goose v3 runs ${pub.scaling_highlights.d64_goose_vs_parquet_gm_speedup.toFixed(2)}× faster geomean and ${pub.scaling_highlights.d64_goose_vs_parquet_cost_drop_pct.toFixed(1)}% cheaper than Parquet, with 99/99 TPC-DS parity.`,
+      ? `4 台 m8gd.4xlarge 直读冷 S3，原生 .goose（实验性单表格式）较 Parquet 几何平均提速 ${pub.scaling_highlights.d64_goose_vs_parquet_gm_speedup.toFixed(2)}×、算力成本降 ${pub.scaling_highlights.d64_goose_vs_parquet_cost_drop_pct.toFixed(1)}%，TPC-DS 99/99 行数全一致。`
+      : `4× m8gd.4xlarge reading cold S3 directly: native .goose (experimental single-table format) runs ${pub.scaling_highlights.d64_goose_vs_parquet_gm_speedup.toFixed(2)}× faster geomean and ${pub.scaling_highlights.d64_goose_vs_parquet_cost_drop_pct.toFixed(1)}% cheaper than Parquet, with 99/99 TPC-DS parity.`,
     facts: [
       [isZh.value ? '集群拓扑' : 'TOPOLOGY', '4× m8gd.4xlarge + 1× m8gd.xlarge ($3.85/hr)'],
       [isZh.value ? '健康门禁' : 'HEALTH GATE', isZh.value ? '100% 行一致 · 0 5xx · 0 孤儿落盘' : '100% row parity · 0 5xx · 0 orphans'],
     ],
-    visTitle: isZh.value ? 'D-64 冷 S3 直读（.goose v3 vs Parquet）' : 'D-64 COLD S3 DIRECT (.GOOSE V3 VS PARQUET)',
+    visTitle: isZh.value ? 'D-64 冷 S3 直读（.goose vs Parquet）' : 'D-64 COLD S3 DIRECT (.GOOSE VS PARQUET)',
     legend: [
-      ['var(--gl-accent)', '.goose v3'],
+      ['var(--gl-accent)', '.goose'],
       ['#9DA4B4', 'Parquet'],
     ],
     rows: [
@@ -425,8 +530,8 @@ const benchScales = computed<BenchScale[]>(() => [
       ? `TPC-DS 扩 ${pub.scaling_highlights.tpcds_p3_parquet_wall_speedup.toFixed(2)}× · 0 落盘`
       : `${pub.scaling_highlights.tpcds_p3_parquet_wall_speedup.toFixed(2)}× TPC-DS SCALE-OUT`,
     copy: isZh.value
-      ? `8 节点扩展较 D-64：TPC-H 落盘降 ${pub.scaling_highlights.tpch_p3_parquet_spill_drop_pct.toFixed(1)}%（.goose v3 零落盘），TPC-DS 热缓存 99 题仅 ${d128TpcdsHot.total_wall_s.toFixed(1)} s，全量 ${pub.distributed_total_queries}/${pub.distributed_total_queries} 分布式行一致。`
-      : `Scaling 4→8 workers cuts TPC-H spill by ${pub.scaling_highlights.tpch_p3_parquet_spill_drop_pct.toFixed(1)}% (0 spill on .goose v3), runs 99Q TPC-DS hot cache in ${d128TpcdsHot.total_wall_s.toFixed(1)} s, with ${pub.distributed_total_queries}/${pub.distributed_total_queries} row parity.`,
+      ? `8 节点扩展较 D-64：TPC-H 落盘降 ${pub.scaling_highlights.tpch_p3_parquet_spill_drop_pct.toFixed(1)}%（.goose 零落盘），TPC-DS 热缓存 99 题仅 ${d128TpcdsHot.total_wall_s.toFixed(1)} s，全量 ${pub.distributed_total_queries}/${pub.distributed_total_queries} 分布式行一致。`
+      : `Scaling 4→8 workers cuts TPC-H spill by ${pub.scaling_highlights.tpch_p3_parquet_spill_drop_pct.toFixed(1)}% (0 spill on .goose), runs 99Q TPC-DS hot cache in ${d128TpcdsHot.total_wall_s.toFixed(1)} s, with ${pub.distributed_total_queries}/${pub.distributed_total_queries} row parity.`,
     facts: [
       [isZh.value ? '集群拓扑' : 'TOPOLOGY', '8× m8gd.4xlarge + 1× m8gd.xlarge ($7.54/hr)'],
       [isZh.value ? '尾延迟与落盘' : 'TAIL & SPILL VS D-64', isZh.value ? `长尾 ${pub.scaling_highlights.tpcds_p3_parquet_max_speedup.toFixed(2)}× · TPC-DS 落盘 -${pub.scaling_highlights.tpcds_p3_parquet_spill_drop_pct.toFixed(1)}%` : `${pub.scaling_highlights.tpcds_p3_parquet_max_speedup.toFixed(2)}× max tail · TPC-DS spill -${pub.scaling_highlights.tpcds_p3_parquet_spill_drop_pct.toFixed(1)}%`],
@@ -438,7 +543,7 @@ const benchScales = computed<BenchScale[]>(() => [
     ],
     rows: [
       {
-        name: isZh.value ? 'TPC-H 冷 S3（.goose v3）' : 'TPC-H Cold-S3 (.goose v3)',
+        name: isZh.value ? 'TPC-H 冷 S3（.goose）' : 'TPC-H Cold-S3 (.goose)',
         gooseText: `${d128TpchGs.total_wall_s.toFixed(1)} s (0 spill)`,
         peerText: `${d64TpchGs.total_wall_s.toFixed(1)} s`,
         goosePct: pct(d128TpchGs.total_wall_s, d64TpchGs.total_wall_s),
@@ -561,12 +666,46 @@ const activeBench = computed(
       </div>
     </section>
 
-    <!-- Band 2: Core APIs & Guides -->
+    <!-- Band 2: 6-Card Infrastructure Entrypoints -->
+    <section class="v2-band" aria-labelledby="infra-heading">
+      <div class="v2-wrap">
+        <div class="v2-band-head">
+          <div>
+            <span class="v2-kicker">{{ isZh ? '01 · 常用工程入口' : '01 · START BY WORKFLOW' }}</span>
+            <h2 id="infra-heading" class="v2-band-h2">
+              {{ isZh ? '六条路径，从笔记本直达生产集群。' : 'Six paths from laptop to production Flock.' }}
+            </h2>
+          </div>
+          <a :href="withBase(isZh ? '/zh/guide/' : '/guide/')" class="v2-band-link">
+            {{ isZh ? '全部使用指南 →' : 'All Guides →' }}
+          </a>
+        </div>
+
+        <div class="v2-infra-grid">
+          <a
+            v-for="card in infraCards"
+            :key="card.num"
+            :href="withBase(card.link)"
+            class="v2-infra-card"
+          >
+            <div class="v2-infra-card-top">
+              <span class="v2-infra-num">{{ card.num }}</span>
+              <span class="v2-infra-arrow" aria-hidden="true">→</span>
+            </div>
+            <h3 class="v2-infra-title">{{ card.title }}</h3>
+            <p class="v2-infra-desc">{{ card.desc }}</p>
+            <span class="v2-infra-meta">{{ card.meta }}</span>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 3: Core APIs & Guides -->
     <section class="v2-band" aria-labelledby="arch-heading">
       <div class="v2-wrap">
         <div class="v2-band-head">
           <div>
-            <span class="v2-kicker">{{ isZh ? '01 · 核心接口' : '01 · CORE APIS' }}</span>
+            <span class="v2-kicker">{{ isZh ? '02 · 核心接口' : '02 · CORE APIS' }}</span>
             <h2 id="arch-heading" class="v2-band-h2">
               {{ isZh ? '一套引擎，核心接口直达。' : 'One engine, direct core APIs.' }}
             </h2>
@@ -632,12 +771,12 @@ const activeBench = computed(
       </div>
     </section>
 
-    <!-- Band 3: Unified Interactive Benchmark Observatory -->
+    <!-- Band 4: Unified Interactive Benchmark Observatory -->
     <section id="benchmarks" class="v2-band" aria-labelledby="bench-heading">
       <div class="v2-wrap">
         <div class="v2-band-head">
           <div>
-            <span class="v2-kicker">{{ isZh ? '02 · 性能基准' : '02 · BENCHMARKS' }}</span>
+            <span class="v2-kicker">{{ isZh ? '03 · 性能基准' : '03 · BENCHMARKS' }}</span>
             <h2 id="bench-heading" class="v2-band-h2">
               {{ isZh ? '单核跑满，扩展诚实。' : 'Fast per core. Honest at scale.' }}
             </h2>
@@ -744,9 +883,9 @@ const activeBench = computed(
           <div class="v2-footer-col">
             <h4>{{ isZh ? '开发者' : 'DEVELOPERS' }}</h4>
             <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')">{{ isZh ? '快速上手' : 'Quickstart' }}</a>
-            <a :href="withBase(isZh ? '/zh/guide/installation' : '/guide/installation')">{{ isZh ? '安装与构建' : 'Installation' }}</a>
             <a :href="withBase(isZh ? '/zh/guide/embed/python' : '/guide/embed/python')">Python (pygoose)</a>
-            <a :href="withBase(isZh ? '/zh/guide/local-to-cluster' : '/guide/local-to-cluster')">{{ isZh ? '本地到集群' : 'Local to Cluster' }}</a>
+            <a :href="withBase(isZh ? '/zh/guide/share-across-flocks' : '/guide/share-across-flocks')">{{ isZh ? '跨 Flock 共享' : 'Share across Flocks' }}</a>
+            <a :href="withBase(isZh ? '/zh/guide/cluster/operations-runbook' : '/guide/cluster/operations-runbook')">{{ isZh ? '集群运维手册' : 'Operations Runbook' }}</a>
           </div>
 
           <div class="v2-footer-col">
@@ -1050,6 +1189,93 @@ const activeBench = computed(
   font-size: 12.5px;
   line-height: 1.52;
   color: var(--ink-2);
+}
+
+/* 6-Card Infrastructure Entrypoint Grid */
+.v2-infra-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.v2-infra-card {
+  display: flex;
+  flex-direction: column;
+  padding: 20px 22px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  text-decoration: none;
+  transition: border-color 140ms ease, background-color 140ms ease, transform 140ms ease;
+}
+
+.v2-infra-card:hover {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+  transform: translateY(-2px);
+}
+
+.v2-infra-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.v2-infra-num {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--brand-text);
+}
+
+.v2-infra-arrow {
+  font-size: 14px;
+  color: var(--ink-muted);
+  transition: transform 140ms ease, color 140ms ease;
+}
+
+.v2-infra-card:hover .v2-infra-arrow {
+  transform: translateX(3px);
+  color: var(--brand-text);
+}
+
+.v2-infra-title {
+  margin: 0 0 8px;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.v2-infra-desc {
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-2);
+  flex: 1;
+}
+
+.v2-infra-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ink-muted);
+}
+
+@media (max-width: 960px) {
+  .v2-infra-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .v2-infra-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* Shared Bands */

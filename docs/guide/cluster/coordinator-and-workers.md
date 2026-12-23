@@ -36,7 +36,7 @@ goose worker --join http://127.0.0.1:8080 \
 ```
 
 - **Shared write targets**: `goose serve` rejects relative local sink paths (`COPY ... TO './out.parquet'`). Write distributed outputs to object-store URIs, mounted catalogs, or absolute shared paths.
-- **Stage memory ceilings**: Concurrent stages share a worker pool sized to half the visible memory by default. A larger worker `--memory-limit` raises that pool up to the visible capacity. For example, a dedicated 128 GiB worker can use a 104 GiB budget. Workers sharing a process in a cgroup share the largest active budget. Leave room for the runtime, allocator and buffers outside the pool. A job's `limits.memory_limit` caps each participating worker stage (clamped to caller quota and worker capacity), and completed job profiles report effective limits under `stage_memory`.
+- **Stage memory ceilings**: Concurrent stages share a worker memory pool sized to **80% of visible host/cgroup RAM** by default (with a 15% shuffle inbox envelope, leaving headroom for the runtime and allocator). For example, a dedicated 128 GiB worker budgets ~102.4 GiB for operator execution automatically without flags. Workers sharing a process in a cgroup share the largest active budget. A job's `limits.memory_limit` caps each participating worker stage (clamped to caller quota and worker capacity), and completed job profiles report effective limits under `stage_memory`.
 
 ## Worker Registration & Network Topology
 
@@ -67,7 +67,7 @@ Initial width targets 256 MiB per worker, capped by the number of healthy regist
 
 Storage roles stay strictly separated: `--scratch-dir` is **node-local** ephemeral disk for operator spill, TCP shuffle spill, coordinator result spill, and L2 object cache (omit on diskless/read-only containers); `--shuffle-uri` (`GOOSE_SHUFFLE_URI`) must be a **remote object-store URI** (such as `s3://bucket/_goose_shuffle`) shared across workers.
 
-To isolate operator storage from user SQL in shared or public Flocks, mark infrastructure secrets in the server `Goosefile` with `internal = true` (available only to coordinator-managed shuffle and explicit trusted server `mount ... { auth = secret.<name> }`, never to ad-hoc user queries or untrusted client workspaces), and start `goose serve --read-only` (`GOOSE_READ_ONLY=true`) when serving read-only sandboxes.
+To isolate operator storage from user SQL in shared or public Flocks, mark infrastructure credentials in the server `Goosefile.toml` (`[auth.<name>]`, including `type = "aws_chain"`) with `internal = true` (available only to coordinator-managed `--state-uri` / `--shuffle-uri` and explicit trusted server `[catalogs.<name>]` entries referencing `auth = "<name>"`, never to ad-hoc user queries or untrusted client workspaces), and start `goose serve --read-only` (`GOOSE_READ_ONLY=true`) when serving read-only sandboxes.
 
 Multi-tenant workloads share CPU, remote object-store range permits, and worker slots proportionally by `tenant_id` and `weight` (`1..=10,000`, default `100`). See [Distributed Execution](../../architecture/distributed.md) for adaptive query execution (broadcast switching, partition coalescing, skew splitting) and three-layer fair-scheduling internals.
 
@@ -100,8 +100,10 @@ Configure static pool routing via CLI flags, environment variables, or `[pool]` 
 | --- | --- | --- | --- |
 | `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | unset | Require remote workers above this estimated scan size |
 | `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `64MiB` | Scan estimate at which to consider healthy workers |
-| `--drain-timeout-secs <N>` | `GOOSE_DRAIN_TIMEOUT_SECS` | `25` | Graceful drain window on `SIGTERM` / `SIGINT` |
-| `--idle-exit <N>` | `GOOSE_IDLE_EXIT_SECS` | none | Optional self-exit timeout when a coordinator or worker is completely idle |
+| `--default-timeout <DURATION>` | — | none | Default per-job execution deadline (e.g. `30s`, `5m`; legacy alias `--default-timeout-secs`) |
+| `--drain-timeout <DURATION>` | `GOOSE_DRAIN_TIMEOUT_SECS` | `25s` | Graceful drain window on `SIGTERM` / `SIGINT` (legacy alias `--drain-timeout-secs`) |
+| `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT_SECS` | none | Optional self-exit timeout when a coordinator or worker is completely idle |
+| `--log-level <LEVEL>` / `--log-format <FMT>` | `GOOSE_LOG_LEVEL` / `GOOSE_LOG_FORMAT` | `warn,goose_execution=info` / `text` | Structured stderr log level and `text` or `json` format |
 
 ## Server TOML & `SIGHUP` Reload
 

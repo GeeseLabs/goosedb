@@ -75,13 +75,13 @@ jobs:
           has_match() {
             grep -Eq "$1" files.txt
           }
-          if ! grep -Ev '^docs/|^scripts/bench/export_site_json\.py$' files.txt > /dev/null; then
+          if ! grep -Ev '^docs/|^scripts/bench/export_site_json\.py$|^scripts/check-doc-snippets\.py$|^README\.md$' files.txt > /dev/null; then
             echo "code=false" >> "$GITHUB_OUTPUT"
             echo "Documentation-only change: engine gates skipped" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "code=true" >> "$GITHUB_OUTPUT"
           fi
-          if has_match '^docs/|^scripts/bench/export_site_json\.py$|^\.github/workflows/ci\.yml$'; then
+          if has_match '^docs/|^scripts/bench/export_site_json\.py$|^scripts/check-doc-snippets\.py$|^README\.md$|^python/README\.md$|^\.github/workflows/ci\.yml$'; then
             echo "docs=true" >> "$GITHUB_OUTPUT"
           else
             echo "docs=false" >> "$GITHUB_OUTPUT"
@@ -138,7 +138,7 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
       - name: Build the documentation site
         if: ${{ needs.changes.outputs.docs == 'true' }}
-        run: npm --prefix docs ci && npm --prefix docs run build
+        run: python3 scripts/check-doc-snippets.py && npm --prefix docs ci && npm --prefix docs run build
       - if: ${{ needs.changes.outputs.python == 'true' }}
         run: cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-release.sh target/debug
       - if: ${{ needs.changes.outputs.python == 'true' }}

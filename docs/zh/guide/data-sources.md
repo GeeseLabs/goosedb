@@ -105,7 +105,7 @@ SELECT COUNT(*) FROM read_iceberg('./warehouse/orders');
 SELECT * FROM iceberg_scan('s3://company-analytics/warehouse/orders', snapshot_id = 48291042);
 ```
 
-### 2. 仓库目录挂载（`mount ... iceberg`）与 `REGISTER TABLE`
+### 2. 仓库目录挂载（`[catalogs.<name>]` `type = "iceberg"`）与 `REGISTER TABLE`
 
 将本地或对象存储前缀挂载为 `iceberg` 类型的 `Catalog` 后，既可以通过 `REGISTER TABLE` 原地注册已有 Iceberg 表（不移动任何底层数据文件），也可以通过标准 DDL/DML 创建与更新表：
 
@@ -139,7 +139,7 @@ INSERT INTO lake.sales.orders VALUES (1001, DATE '2026-03-01', 299.50);
 SELECT * FROM lake.sales.orders VERSION AS OF 48291042;
 ```
 
-### 3. Iceberg REST Catalog（`mount ... iceberg_rest`）
+### 3. Iceberg REST Catalog（`[catalogs.<name>]` `type = "iceberg_rest"`）
 
 对接标准 Apache Iceberg REST Catalog 时，支持 `oauth2`、`bearer`、`iceberg` 密钥、服务端下发临时存储凭证（`vended-credentials`）以及调用方 JWT 透传或交换（`auth.passthrough`）：
 

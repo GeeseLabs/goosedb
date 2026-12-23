@@ -71,7 +71,8 @@ JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cl
 | `workspace:override` | Supply a non-empty workspace when submitting a job or validating a workspace |
 | `notebook:read` | List and read notebooks and check source versions |
 | `notebook:write` | Save and delete notebooks |
-| `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/workers/{id}` (slots and drain), `POST /api/v1/cluster/reload`, cross-caller job inspection and cancellation, and `X-Goose-Tenant*` headers |
+| `metrics:read` | Read Prometheus `GET /metrics` without requiring `cluster:admin` |
+| `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/workers/{id}` (slots, drain, and undrain), `POST /api/v1/cluster/reload`, cross-caller job inspection and cancellation, and `X-Goose-Tenant*` headers |
 
 A write that reads a source table also requires `query:read`. Empty workspace validation accepts a query scope or the workspace scope. The `--read-only` flag blocks SQL writes, non-empty workspace overrides and notebook mutations.
 
@@ -113,15 +114,16 @@ GooseDB checks the server alias and every matching storage prefix, including dir
 
 The `tenant` label groups fair scheduling and metrics. The label grants no data permissions. Mount policies and downstream catalogs control data access. Job ownership follows `owner_subject`, including when callers share a label.
 
-## Container Image & Kubernetes (`deploy/k8s/`)
+## Container Image & Kubernetes (`deploy/k8s/` & `deploy/ecs/`)
+
+Use the published versioned image `ghcr.io/geeselabs/goosedb:<tag>` (or build from source with `deploy/compose.local.yaml` / `Dockerfile`):
 
 ```sh
-docker build -t goose:local .
-docker run --rm -p 8080:8080 goose:local serve --http 0.0.0.0:8080 --dev-token
+docker run --rm -p 8080:8080 ghcr.io/geeselabs/goosedb:v1.0.0-rc1 serve --http 0.0.0.0:8080 --dev-token
 docker build --target cabi --output dist .   # export Linux libgoose_dataframe.{so,a} and goose.h
 ```
 
-The `debian:bookworm-slim` image runs as UID `10001` exposing `8080` (coordinator HTTP) and `9001` (worker RPC). Shipped Kubernetes manifests run `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `/healthz` and `/readyz` probes, `ConfigMap/goose-workspace` (`/etc/goose/Goosefile`), and separated secrets:
+The `debian:bookworm-slim` image runs as UID `10001` exposing `8080` (coordinator HTTP) and `9001` (worker RPC). Shipped Kubernetes manifests (`deploy/k8s/`) and AWS ECS Fargate task definitions (`deploy/ecs/`) run `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `/healthz` and `/readyz` probes, `ConfigMap/goose-workspace` (`/etc/goose/Goosefile`), and separated secrets:
 
 ```sh
 kubectl create secret generic goose-auth \
@@ -133,4 +135,13 @@ kubectl apply -f deploy/k8s/worker.yaml
 
 `coordinator.yaml` mounts both `token` and `cluster-token`; `worker.yaml` mounts only `cluster-token` and deploys a static worker pool (`replicas: 2`).
 
-On `4Gi` pods, omitting `--memory-limit` gives concurrent worker stages a shared `2048MiB` pool. Mount a disk-backed `emptyDir` (`8Gi`) on `--scratch-dir /scratch` rather than `Memory`-medium `tmpfs` so external spills stay outside the RAM envelope.
+On `4Gi` pods, omitting `--memory-limit` gives concurrent worker stages a shared **80%** memory pool (`~3.2 GiB` / `3276 MiB`). Mount a disk-backed `emptyDir` (`8Gi`) on `--scratch-dir /scratch` rather than `Memory`-medium `tmpfs` so external spills stay outside the RAM envelope.
+
+## Docker Compose & AWS ECS
+
+For local or single-host multi-container testing, use the official Compose files in `deploy/`:
+
+- `deploy/compose.yaml` — pulls the published container image (`ghcr.io/geeselabs/goosedb:<tag>`) and starts a coordinator plus two static workers.
+- `deploy/compose.local.yaml` — builds the image locally from source when iterating on unpublished changes.
+
+For AWS ECS (Fargate or EC2), see the starter task definitions and IAM role templates in `deploy/ecs/`. Prefer attaching an ECS Task Role and configuring `[auth.<name>]` with `type = "aws_chain"` and `internal = true` in the server `Goosefile.toml` rather than injecting static AWS access keys.
