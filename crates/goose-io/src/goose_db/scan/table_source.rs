@@ -121,6 +121,26 @@ impl TableSource for GooseTableSource {
         Some(bytes)
     }
 
+    fn estimated_key_spread(&self, column: &str, filters: &[Expr]) -> Option<f64> {
+        let index = self.schema.index_of(column)?;
+        let mut spread = crate::stats::KeySpread::default();
+        for f in &self.files {
+            for s_idx in 0..f.file.num_stripes() {
+                let sv = f.file.stripe(s_idx).ok()?;
+                if self.prune(sv, filters).unwrap_or(false) {
+                    continue;
+                }
+                let stats = sv
+                    .column(index)
+                    .ok()?
+                    .stats(&self.schema.field(index).data_type)
+                    .ok()?;
+                spread.add(sv.num_rows(), &crate::goose_db::to_io_column_stats(stats))?;
+            }
+        }
+        spread.finish()
+    }
+
     fn row_count_upper_bound(&self) -> Option<u64> {
         Some(self.total_rows)
     }

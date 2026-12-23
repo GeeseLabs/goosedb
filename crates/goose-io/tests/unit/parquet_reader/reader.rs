@@ -3898,3 +3898,65 @@ fn parquet_small_and_large_dictionary_pages_decode_identically_across_morsels() 
         assert_eq!(seen, n);
     }
 }
+
+#[test]
+fn key_spread_separates_clustered_from_scattered_columns() {
+    use std::sync::Arc;
+
+    use arrow_array::ArrayRef;
+    use arrow_array::Int64Array;
+    use arrow_array::RecordBatch;
+    use arrow_array::StringArray;
+    use goose_io::ParquetTableSource;
+    use goose_io::TableSource;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use parquet::arrow::ArrowWriter;
+
+    // Two partitions of five row groups. Each group holds ten consecutive `k` values and the
+    // whole range of `s`.
+    let root = tempfile::tempdir().unwrap();
+    for part in 0..2_i64 {
+        let dir = root.path().join(format!("p={part}"));
+        std::fs::create_dir(&dir).unwrap();
+        let file = std::fs::File::create(dir.join("part.parquet")).unwrap();
+        let mut writer: Option<ArrowWriter<_>> = None;
+        let mut file = Some(file);
+        for group in 0..5 {
+            let first = (part * 5 + group) * 10;
+            let ints = |f: &dyn Fn(i64) -> i64| -> ArrayRef {
+                Arc::new(Int64Array::from_iter_values((0..10).map(f)))
+            };
+            let text: ArrayRef = Arc::new(StringArray::from(vec!["x"; 10]));
+            let batch = RecordBatch::try_from_iter([
+                ("k", ints(&|i| first + i)),
+                ("s", ints(&|i| i * 11)),
+                ("t", text),
+            ])
+            .unwrap();
+            let writer = writer.get_or_insert_with(|| {
+                ArrowWriter::try_new(file.take().unwrap(), batch.schema(), None).unwrap()
+            });
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.unwrap().close().unwrap();
+    }
+    let table = ParquetTableSource::open_locations(
+        "t",
+        vec![root.path().display().to_string()],
+        Default::default(),
+    )
+    .unwrap();
+    let spread = |column, filters: &[goose_ir::Expr]| table.estimated_key_spread(column, filters);
+    assert_eq!(spread("k", &[]), Some(0.1));
+    assert_eq!(spread("s", &[]), Some(1.0));
+    // One partition value per file.
+    assert_eq!(spread("p", &[]), Some(0.5));
+    // The domain shrinks with the row groups a static filter already removed.
+    assert_eq!(spread("k", &[col("k").lt(lit(20_i64))]), Some(0.5));
+    assert_eq!(spread("k", &[col("p").eq(lit(1_i64))]), Some(0.2));
+    assert_eq!(spread("k", &[col("k").lt(lit(0_i64))]), None);
+    assert_eq!(spread("t", &[]), None);
+    assert_eq!(spread("missing", &[]), None);
+}

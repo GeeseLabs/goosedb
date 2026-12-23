@@ -686,6 +686,14 @@ pub trait TableSource: Send + Sync {
         None
     }
 
+    /// Mean share of an integer column's domain that lies within the bounds of one storage unit
+    /// surviving `filters`, weighted by rows. It is the chance that a key drawn from the domain
+    /// keeps a given unit: near `1.0` when keys are scattered over all units, near zero when the
+    /// data is clustered on the column. `None` unless resident metadata bounds every unit.
+    fn estimated_key_spread(&self, _column: &str, _filters: &[Expr]) -> Option<f64> {
+        None
+    }
+
     fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
         None
     }

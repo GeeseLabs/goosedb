@@ -2333,6 +2333,44 @@ impl TableSource for ParquetTableSource {
         Some(bytes)
     }
 
+    fn estimated_key_spread(&self, column: &str, filters: &[Expr]) -> Option<f64> {
+        let physical = &self.physical_schema;
+        let index = self.schema.index_of(column)?;
+        let tests = self.partition_tests(filters, &[]);
+        let mut spread = crate::stats::KeySpread::default();
+        for i in 0..self.files.len().max(self.lazy_files.len()) {
+            if self.partition_rejected(i, &tests).ok()?
+                || self
+                    .hive
+                    .can_prune_file(i, &self.schema, physical.len(), filters)
+            {
+                continue;
+            }
+            let file = self
+                .files
+                .get(i)
+                .or_else(|| self.lazy_files.get(i)?.loaded.get())?;
+            if let Some(partition) = index.checked_sub(physical.len()) {
+                let value = self.hive.per_file_values.get(i)?.get(partition)?;
+                if !value.is_null() {
+                    spread.add(file.total_rows, &ColumnStats::exact(value.clone()))?;
+                }
+                continue;
+            }
+            for (rg_idx, group) in file.metadata.row_groups().iter().enumerate() {
+                if filters.is_empty()
+                    || !can_prune_with_stats(filters, physical, |col| {
+                        file.rg_col_stats(rg_idx, col)
+                    })
+                {
+                    let rows = u64::try_from(group.num_rows()).ok()?;
+                    spread.add(rows, file.rg_col_stats(rg_idx, index)?)?;
+                }
+            }
+        }
+        spread.finish()
+    }
+
     fn estimated_row_count(&self) -> Option<Estimate<u64>> {
         self.estimated_totals().map(|(rows, _)| rows)
     }

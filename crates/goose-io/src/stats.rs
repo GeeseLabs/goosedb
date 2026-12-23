@@ -18,6 +18,37 @@ pub(crate) use goose_parquet::stats::can_prune_with_stats;
 pub(crate) use goose_parquet::stats::integer_domain_span;
 pub(crate) use goose_parquet::stats::planning_stats;
 
+/// Accumulates [`goose_vector::TableSource::estimated_key_spread`] over storage units.
+#[derive(Default)]
+pub(crate) struct KeySpread {
+    domain: Option<(i128, i128)>,
+    rows: f64,
+    weighted_span: f64,
+}
+
+impl KeySpread {
+    /// Returns `None` when a unit with non-null keys has no integer bounds.
+    pub(crate) fn add(&mut self, rows: u64, stats: &ColumnStats) -> Option<()> {
+        if rows == 0 || stats.null_count == Some(rows) {
+            return Some(());
+        }
+        let (lo, hi) = (
+            stats.min.as_ref()?.as_integer()?,
+            stats.max.as_ref()?.as_integer()?,
+        );
+        let (min, max) = self.domain.unwrap_or((lo, hi));
+        self.domain = Some((min.min(lo), max.max(hi)));
+        self.rows += rows as f64;
+        self.weighted_span += rows as f64 * integer_domain_span(lo, hi)? as f64;
+        Some(())
+    }
+
+    pub(crate) fn finish(self) -> Option<f64> {
+        let (min, max) = self.domain?;
+        Some(self.weighted_span / self.rows / integer_domain_span(min, max)? as f64)
+    }
+}
+
 /// Deterministic 128-bit FNV-1a fingerprint used to derive zero-I/O table statistics versions
 /// from resident metadata.
 pub(crate) struct StatsFingerprint {

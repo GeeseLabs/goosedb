@@ -58,6 +58,28 @@ fn exchange_barriers(plan: &LogicalPlan) -> usize {
     count
 }
 
+/// Scan bytes used to choose between the coordinator and the workers.
+///
+/// `bytes` is the quota estimate: everything the scans may read. A route only has to pay for what
+/// joins with small build sides leave to read. A threshold of at most one byte forces remote
+/// execution, and a scan already below the threshold runs locally either way.
+fn routed_scan_bytes(
+    plan: &LogicalPlan,
+    bytes: u64,
+    threshold: u64,
+    catalog: &std::collections::HashMap<String, Arc<dyn goose_io::TableSource>>,
+    session: &SessionContext,
+) -> u64 {
+    if threshold <= 1 || bytes < threshold {
+        return bytes;
+    }
+    bytes.min(goose_exec::planner::estimate_joined_scan_work(
+        plan,
+        catalog,
+        Some(session),
+    ))
+}
+
 /// Estimates total working-set memory required across workers for distributed admission.
 /// Pure streaming scans/filters/projections reserve 0 bytes so they never block behind
 /// materializing joins, hash aggregates, sorts, or windows.
@@ -120,6 +142,11 @@ impl WorkerDemand {
                 .unwrap_or(usize::MAX)
                 .min(splits.unwrap_or(0)),
         }
+    }
+
+    /// Scan bytes the route was priced with.
+    pub fn scan_bytes(&self) -> u64 {
+        self.bytes
     }
 
     pub fn with_affinity_keys(mut self, mut keys: Vec<String>) -> Self {
@@ -224,7 +251,13 @@ impl ControlPlane {
             let threshold = self.cluster.scale_out_threshold_bytes();
             if !workers.is_empty()
                 && pays_for_exchange(
-                    bytes,
+                    routed_scan_bytes(
+                        plan,
+                        bytes,
+                        threshold,
+                        &session.effective_catalog(),
+                        session,
+                    ),
                     threshold,
                     cfg.num_drivers,
                     workers
@@ -259,6 +292,13 @@ impl ControlPlane {
     ) -> WorkerDemand {
         let effective = session.effective_catalog();
         let splits = pool::split_count(plan, &effective, session.config().morsel_size);
+        // The local scan limit is a hard cap on what a query may read, not a cost.
+        let routed_bytes = if cfg.requires_workers(bytes) {
+            bytes
+        } else {
+            let threshold = cfg.scale_out_threshold_bytes;
+            routed_scan_bytes(plan, bytes, threshold, &effective, session)
+        };
         let workers = self.cluster.healthy_workers();
         // Without remote workers, EXPLAIN, admission and the worker plan agree
         // that a local-eligible query needs no remote nodes.
@@ -275,12 +315,12 @@ impl ControlPlane {
                             .map(|w| w.rpc_addr.clone())
                             .collect::<Vec<_>>(),
                     )),
-            bytes,
+            routed_bytes,
             splits,
         );
         let mut demand = WorkerDemand::new(
             need,
-            bytes,
+            routed_bytes,
             splits,
             session.config().num_drivers,
             exchange_barriers(plan),
