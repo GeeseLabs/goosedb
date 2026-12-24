@@ -2,6 +2,8 @@
 
 GooseDB implements a declarative analytical SQL query grammar including leading-`FROM` queries, projection wildcard modifiers, streaming `ASOF JOIN`, `GROUP BY ALL`, `WINDOW` / `QUALIFY`, `PIVOT` / `UNPIVOT`, `UNNEST`, CTEs, and correlated subqueries. For built-in scalar, aggregate, window, and table functions, see [Functions Reference](./functions.md).
 
+**Quick Jump:** [Leading `FROM` & Wildcards](#select-leading-from-wildcard-modifiers) · [Patterns & Slicing](#pattern-matching-subscripting-slicing) · [Joins & `ASOF JOIN`](#joins-asof-join) · [Iceberg Time Travel](#iceberg-time-travel) · [Grouping & Ordering](#grouping-rollups-ordering) · [`WINDOW` & `QUALIFY`](#window-qualify) · [`PIVOT` / `UNPIVOT`](#pivot-unpivot)
+
 ## `SELECT`, Leading `FROM` & Wildcard Modifiers
 
 Queries can begin with `SELECT` or directly with `FROM`. Omitting the `SELECT` list in a leading-`FROM` query returns all columns from the `FROM` relation:

@@ -4,7 +4,9 @@ description: Discover tables and functions, preview SQL with dry_run, and follow
 
 # Protocols, Metrics & Web Console
 
-`goose serve` exposes an HTTP/1.1 query and jobs API, a Prometheus `/metrics` endpoint, and a self-contained single-file Web Console.
+`goose serve` exposes an HTTP/1.1 query and jobs API, a Prometheus `/metrics` endpoint, and a self-contained single-file Web Console (`SQL ⌘1`, `Jobs ⌘2`, `Cluster ⌘3`, `Profile ⌘4`).
+
+**Quick Jump:** [3-Request Quickstart](#_3-request-agent-quickstart) · [HTTP API (`/api/v1/jobs`)](#http-api-api-v1-jobs-control-data-planes) · [Job Control & Streaming](#job-control-guarantees) · [Prometheus `/metrics`](#prometheus-metrics) · [Embedded Web Console](#embedded-web-console)
 
 ## 3-request agent quickstart
 
@@ -83,9 +85,12 @@ After dispatch, `progress.routing_reason` describes the decision.
 | `GET /api/v1/jobs` | Control | `query:read` / `query:write` / `cluster:admin` | List caller's own job history and profiles (`?state=...&limit=50`). Administrators can list jobs across callers |
 | `GET /api/v1/jobs/{id}` | Control | `query:read` / `query:write` / `cluster:admin` | Long-poll caller's own job state, progress, schema, and chunk manifest (`?wait_ms=0..5000`; `404` across callers) |
 | `GET /api/v1/jobs/{id}/results` | Data | `query:read` / `query:write` / `cluster:admin` | Read a live cursor or page a completed result for caller's own job using zero-based `offset` or `chunk` and optional `limit`; select format via `Accept` |
+| `GET /api/v1/jobs/{id}/profile` | Control | `query:read` / `query:write` / `cluster:admin` | Download a `goose-profile-v1` (`.gprof.jsonl`) execution profile (`?redacted=true` strips SQL/plans; `?max_bytes=` caps size up to 64 MiB) |
 | `POST /api/v1/jobs/{id}/results` | Data | Same as GET | Filter, sort and page a materialized result |
 | `POST /api/v1/jobs/{id}/column-stats` | Data | Same as results | Send `{}` for all rows or supply `filters`. An optional `sort` does not affect statistics |
 | `DELETE /api/v1/jobs/{id}` | Control | `query:read` / `query:write` / `cluster:admin` | Idempotently cancel caller's own job |
+| `GET /api/v1/workspace` | Admin | `cluster:admin` | Read the coordinator's server `Goosefile.toml` with inline secrets redacted, returning `editable`, `digest`, `has_auth_section`, and `read_only` |
+| `PUT /api/v1/workspace` | Admin | `cluster:admin` | Validate (`?dry_run=true`) or atomically write-and-reload `Goosefile.toml` with optimistic `expected_digest` lock (`409` on drift, `403` when read-only) |
 | `POST /api/v1/workspaces/validate` | Control | `workspace:override` for non-empty input | Check workspace text or an object without applying it. Text also returns a plan and formatted source |
 | `GET /api/v1/tables` | Introspection | `query:read` | Baseline catalog and mount listing (`"default"` root schema, optional `?workspace=` query parameter; GET bodies are rejected) |
 | `GET /api/v1/tables/{name}` | Introspection | `query:read` | Catalog details in `table` plus file counts, small files (`< 16 MiB`), deletes, snapshots, compaction check |
@@ -212,4 +217,5 @@ Automation scripts or `curl` callers without a browser `Origin` header should st
 | --- | --- |
 | **SQL** *(default)* |<ul><li>Collapsible left sidebar with the searchable Catalog/Mount tree (schema, samples, maintenance stats) and `.goose.sql` Notebooks (`notebooks_enabled=false` hides Notebooks automatically).</li><li>Multi-tab CodeMirror SQL editor with `Cmd/Ctrl+Enter` execution, live catalog autocomplete, Goosefile Workspace drawer (`Check`, `Plan`, `Format` via `POST /api/v1/workspaces/validate`), and read-only guardrails (`--read-only` hides write actions and workspace overrides).</li><li>Viewport-windowed `/results` grid with column distribution sparklines, CSV/JSONL/TSV/JSON exports, and on-demand execution profile / optimizer trace drawers (plus offline profile HTML export).</li></ul> |
 | **Jobs** | State-filtered cursor-paginated job history (`QUEUED` through `CANCELLED`), live progress counters, cancellation, paged result viewer, and profile links (scoped to caller `owner_subject` unless `cluster:admin`). |
-| **Cluster** | Unified coordinator posture bar (`Read-Only`, `Job Store`, limits, and live reload via `POST /api/v1/cluster/reload`), worker list with graceful drain and slot-arbitration drawer (`GET /api/v1/workers/{id}`), cluster metrics, and L1/L2 object cache hit ratios. |
+| **Cluster** | Unified coordinator posture bar (`Read-Only`, `Job Store`, limits, online redacted `Goosefile.toml` preview/edit, and live reload via `POST /api/v1/cluster/reload`), worker list with graceful drain and slot-arbitration drawer (`GET /api/v1/workers/{id}`), cluster metrics, and L1/L2 object cache hit ratios. |
+| **Profile (`⌘4`)** | Unified `goose-profile-v1` playback workspace supporting live jobs (**Open in Profile Player** from Jobs), local `.gprof.jsonl` / `profile.json` drag-and-drop (`Local in browser`), Flow Replay, Thread CPU Heatmap, Operator DAG, Timeline swimlanes, Plans, and side-by-side Diff with explicit `Redacted` / `Compacted` badges. |

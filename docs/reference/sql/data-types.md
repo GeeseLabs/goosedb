@@ -2,6 +2,20 @@
 
 GooseDB uses a typed columnar system with checked arithmetic, `Decimal128`, `Binary`, UTC temporal types, and binary `Variant`.
 
+**Quick Jump:** [Type Matrix](#type-matrix) · [Type Promotion & Comparisons](#type-promotion-comparisons) · [Checked Overflow & Safe Helpers](#checked-overflow-casts-safe-helpers) · [Bitwise & Null-Safe Operators](#bitwise-null-safe-operators) · [Semi-Structured `Variant`](#semi-structured-variant)
+
+## Runnable Examples
+
+```sql
+-- Typed literals: Decimal128, Binary, Date32, TimestampMicros (UTC), Variant
+SELECT
+  DECIMAL '19.95' * 3                             AS exact_total,   -- 59.85 (Decimal)
+  HEX(X'deadbeef')                                AS hex_str,       -- 'DEADBEEF'
+  DATE '2026-12-24' + INTERVAL '7 days'           AS next_week,     -- 2026-12-31
+  TIMESTAMP '2026-12-24T10:00:00+08:00'           AS utc_instant,   -- 2026-12-24 02:00:00
+  PARSE_JSON('{"svc":"api","ms":[12,18]}')['svc']::VARCHAR AS svc;  -- 'api'
+```
+
 ## Type Matrix
 
 | Data Type | SQL Names & Aliases | Storage & Semantics |
