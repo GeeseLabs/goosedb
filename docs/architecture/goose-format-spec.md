@@ -1,11 +1,13 @@
 ---
-title: .goose Wire Specification
-description: Single-table file layout, footer and trailer validation, page encodings and skip indexes.
+title: "10. Native .goose Wire Specification"
+description: Single-table columnar file layout, 64 KiB single-tail footer/trailer validation, 13 page encodings, skip indexes, and corruption invariants.
 ---
 
-# `.goose` Wire Specification
+# 10. Native `.goose` Wire Specification
 
-One immutable file holds one table. SQL `COPY` creates a new file by default. Use `OVERWRITE true` to replace the entire file. See [Native `.goose` Format](../reference/formats/goose-format.md) for SQL options and [Storage and formats](./storage.md) for the storage layer.
+Parquet and Apache Iceberg are GooseDB's primary open interchange formats, yet cloud analytical workloads repeatedly hit two friction points in legacy Parquet layouts: multiple round-trips to fetch footers and page indexes over S3, and limited lightweight encodings for fast SIMD decoding on hot NVMe tiers.
+
+`.goose` is GooseDB's portable, experimental single-table columnar format (`FILE_VERSION = 1`, magic `GOOSEDB1`) designed for **single-tail 64 KiB opening on object storage**, **zero-allocation `rkyv` footer decoding**, and **SIMD-friendly page encodings** (`PforFastLanes1024`, `AlpFloat`, `Fsst`, `VariantShredded`) with CRC32-verified corruption detection on every page. One immutable file holds one table; SQL `COPY` creates a new file by default (`OVERWRITE true` replaces atomically). See [Native `.goose` Format](../reference/formats/goose-format.md) for SQL options and [Ch. 9: Storage, Cache & I/O Scheduling](./storage.md) for scan/cache integration.
 
 ## File layout
 
@@ -221,3 +223,4 @@ cargo test -p goose-format --test goose_file
 - `crates/goose-format/src/fsst.rs`: FSST symbol tables and compressed-domain predicates.
 - `crates/goose-format/src/skip_index.rs`: page dictionary bitmaps and XXH3-64 split-block Bloom filters.
 - `crates/goose-format/src/stripe.rs`: stripe buffering and flush thresholds.
+- **Previous:** [← 9. Storage, Cache & I/O Scheduling](./storage.md) · **Next:** [11. Distributed Stages & Shuffle →](./distributed.md)

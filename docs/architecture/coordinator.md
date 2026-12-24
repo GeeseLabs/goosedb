@@ -1,106 +1,115 @@
-# Coordinator service and CLI
+---
+title: "13. Coordinator Service & goose CLI"
+description: How goose-control serves stateless HTTP SQL jobs, atomic generation-pinned reloads, multi-tier result retention, and the embedded Web Console alongside the single goose CLI binary.
+---
 
-The coordinator is the HTTP service that accepts SQL jobs, plans them, runs them on workers and stores their results. It lives in `goose-control` and is started with `goose serve`. A coordinator keeps jobs in memory and treats workers as interchangeable, so several coordinators can run side by side. How a job runs on workers is in [Distributed execution](distributed.md). User guides: [Coordinator and workers](../guide/cluster/coordinator-and-workers.md), [Protocols and console](../reference/api/protocols-and-console.md).
+# 13. Coordinator Service & `goose` CLI
 
-## The `goose` CLI
+Stateful database coordinators accumulate sticky session tables, fragile in-memory temp catalogs, and single-point-of-failure restarts. GooseDB's HTTP coordinator (`goose-control`, launched via `goose serve`) takes the opposite stance: **sessions do not live on the coordinator.** Every remote request carries its own validated workspace overlay or relies on the coordinator's generation-pinned baseline `Goosefile`, allowing multiple coordinators to run active-active without sticky routing while treating workers as completely interchangeable ([Ch. 11: Distributed Stages & Shuffle](./distributed.md)).
 
-`goose-cli` builds one binary, `goose`, with these subcommands:
+User guides: [Coordinator & Workers](../guide/cluster/coordinator-and-workers.md), [Protocols, Metrics & Web Console](../reference/api/protocols-and-console.md).
 
-| Subcommand | What it does |
+## The Single `goose` Binary (`goose-cli`)
+
+`goose-cli` compiles into one self-contained binary exposing ten subcommands over the exact same engine core:
+
+| Subcommand | Role |
 | --- | --- |
-| `sql` | Runs SQL locally, or against a coordinator. Also the REPL. |
-| `inspect` | Inspects a file, directory or workspace relation. |
-| `ui` | Opens the local Web Console on `127.0.0.1`. |
-| `flock` | Manages shared local compute pools. |
-| `serve` | Starts a coordinator. |
-| `worker` | Starts a worker and joins a coordinator. |
-| `perf` | Profiles one query locally or on a coordinator; see [Observability](observability.md#profiling-a-local-query). |
-| `config` | Shows the effective client configuration and setting sources (`goose config show`). |
-| `job` | Lists, inspects, waits for, reads results of, or cancels remote coordinator jobs (`ls`, `show`, `wait`, `result`, `cancel`). |
-| `workspace` | Manages Goosefiles (`init`, `check`, `plan`, `diff`, `schema`, `save`). |
+| `sql` | Executes SQL locally in-process or remotely against a coordinator; launches the interactive TUI REPL when invoked without a query. |
+| `inspect` | Inspects schema, stats, and metadata for a file, directory, or workspace relation. |
+| `ui` | Launches the local Web Console on `127.0.0.1` (with hot reload support and remote worker routes disabled). |
+| `flock` | Starts, inspects, and manages local managed compute pools (`goose flock up`, etc.). |
+| `serve` | Starts an HTTP coordinator service. |
+| `worker` | Starts a stateless worker and registers with a coordinator. |
+| `perf` | Captures local or remote execution profiles (`goose-profile-v1` `.gprof.jsonl`, offline HTML, timelines) and converts/compacts captures via `goose perf export`; see [Ch. 16: Observability](./observability.md#profiling-a-local-query). |
+| `config` | Shows effective client configuration and each setting's source (`goose config show`). |
+| `job` | Manages remote coordinator jobs (`ls`, `show`, `wait`, `result`, `cancel`). |
+| `workspace` | Authoring and operations for `Goosefile` (`init`, `check`, `plan`, `diff`, `schema`, `save`, `reload`). |
 
-**Local mode.** `goose sql` runs in-process, on an embedded database and session. Settings are resolved in this order, first wins: command-line flags, `GOOSE_*` environment variables, the `--config` TOML file, defaults.
+### Local vs. Remote CLI Behavior
 
-**Workspace discovery.** The CLI discovers a Goosefile in the working directory and reports its path.
+- **Settings precedence (first wins):** CLI flags → `GOOSE_*` environment variables → `--config` TOML file → built-in defaults.
+- **Workspace discovery & REPL hygiene:** the CLI automatically discovers a `Goosefile` in the working directory and prints its path. The TUI REPL supports `.connect` and `.workspace`, and never writes secrets to `~/.goose_history`.
+- **Unified output & live progress:** local and remote modes share `output.rs`. On interactive terminals, a progress bar appears once a query runs past **2 seconds** (`Duration::from_secs(2)`), using a **150 ms** HTTP long-poll interval (`wait_ms=150`) for remote jobs.
+- **Stateless remote execution:** with `--connect`, the CLI sends the workspace as JSON on each request and streams results back as Arrow IPC.
 
-**REPL.** The REPL supports `.connect` and `.workspace` commands. Secrets are never written to the history file, `~/.goose_history`.
+## Job Admission, Execution & Failure Semantics
 
-**Output.** Local and remote modes share one output module (`output.rs`). On an interactive terminal, a progress bar appears once a query has run for more than 2 seconds (`Duration::from_secs(2)`); once active, remote polling uses a 150 ms HTTP long-poll interval (`wait_ms=150`).
+`POST /api/v1/jobs` executes either a single SQL statement or a semicolon-separated multi-statement script in order, returning the final statement's result (`result_mode: "stream_arrow"` requires a single read-only statement). Every remote job runs under **`RemoteUntrusted`** ([Ch. 9: Storage](./storage.md#workspace)) and cannot create temporary tables.
 
-**Remote mode.** With `--connect`, the CLI sends the workspace as JSON with each request, so the coordinator needs no session state. Results come back as Arrow IPC.
+Walk through the admission lifecycle:
 
-## Jobs
+1. **Preflight & dynamic `PIVOT` discovery:** preflight checks auth scopes, table authorization, and principal quotas before allocating execution slots. Dynamic `PIVOT` discovers its output column values lock-free against the job's workspace snapshot within the same budget, deadline, and cancellation handle; concurrent conflicting writes fail cleanly with `409 CasConflict`.
+2. **Unified deadline propagation:** one deadline governs admission queuing, worker execution, and result publication—expiring into a `FAILED` job with `timeout` (`HTTP 504` on direct errors). Explicit cancellation or a missed stream attachment produces `cancelled` (`HTTP 409`).
 
-`POST /api/v1/jobs` executes a single SQL statement or a semicolon-separated multi-statement SQL script in order and returns the final statement's result. Setting `result_mode: "stream_arrow"` requires a single read-only statement. Every remote job runs under the `RemoteUntrusted` workspace posture (see [Storage and formats](storage.md#workspace)) and may not create temporary tables.
+<a id="results"></a>
 
-Dynamic `PIVOT` must discover its column values before planning. The coordinator does this without taking a lock, against the job's own workspace snapshot, and within the job's budget, deadline and cancellation. If an ad-hoc write changes the data at the same time, the job fails with `409 CasConflict`.
+## Multi-Tier Result Retention & Two-Phase Streaming
 
-Preflight reserves quota before the job starts. A concurrent conflicting change returns `409 CasConflict`. The same deadline applies through admission, execution and publication. Expiry produces a failed job with `timeout` (HTTP 504 for a direct error). User cancellation and a missed stream attachment produce `cancelled` (HTTP 409).
+Small results stay in a bounded in-memory cache by default. Operators select a persistence tier with `--job-store-tier` / `GOOSE_JOB_STORE_TIER` (default `auto` picks the first available tier below):
 
-## Results
+| Tier | Backing store | Failure & restart behavior |
+| --- | --- | --- |
+| `object-store` | Remote `--state-uri` (`GOOSE_STATE_URI`) | Persists terminal job records, idempotency bindings, and materialized Parquet results. Each coordinator start acquires the next epoch in `<state-uri>/lease.json` via conditional write and stamps issued job IDs with that epoch; a displaced coordinator stops writing and exits. Any unfinished job from an older epoch transitions to `FAILED` (`transport`) on first read. `X-Goose-State-Id` remains stable across restarts and is accepted anywhere `X-Goose-Coordinator-Id` is. |
+| `scratch` | Local `--scratch-dir/results/` | Spills larger results to local scratch until eviction or coordinator restart. |
+| `memory` | In-memory cache only | Rejects oversized results and forced Parquet spills (use SQL `LIMIT` or `stream_arrow`). |
 
-By default, the coordinator keeps small results in a bounded memory cache. Choose a tier with `--job-store-tier` or `GOOSE_JOB_STORE_TIER`. The default `auto` selects the first available tier below.
+State, shuffle, scratch, and notebook paths are reserved strictly for the coordinator—SQL queries cannot read/write them or write under read-only mounts.
 
-- `object-store` requires a remote `--state-uri`. The coordinator persists terminal job records, idempotency bindings and materialized Parquet results there. A replacement coordinator can retrieve completed jobs by ID. Job listings reflect the local cache.
-  One coordinator writes a state root at a time. Each start takes the next epoch in `<state-uri>/lease.json` with a conditional write, and the job IDs it issues carry that epoch. A coordinator that finds a newer epoch stops writing state and exits. The first read of a job that an earlier epoch left unfinished marks it `FAILED` with error code `transport`. Job records and responses carry the root's `state_id` (header `X-Goose-State-Id`), which stays the same across restarts and is accepted wherever `X-Goose-Coordinator-Id` is.
-- `scratch` requires `--scratch-dir`. Larger results spill to `results/` under that directory until eviction or restart.
-- `memory` rejects oversized results and forced Parquet spills. Use a SQL limit or request a live stream.
+`/api/v1/jobs/{id}/results` negotiates output via `Accept` across **Arrow IPC**, lossless **NDJSON**, **CSV**, **TSV**, and **JSON**.
 
-Set the remote root with `GOOSE_STATE_URI` or configure both options under `[server]` as `state_uri` and `job_store_tier`. Reserve the state, shuffle, scratch and notebook locations for the coordinator. SQL cannot read or write those locations or write under a read-only mount.
+When a caller selects **`result_mode: "stream_arrow"`**, the coordinator opens a live streaming cursor with three safety guarantees:
 
-`/api/v1/jobs/{id}/results` returns a job's result in the format the client asks for in `Accept`: Arrow IPC, lossless NDJSON, CSV, TSV or JSON.
+1. **Single synchronized attachment:** at most one reader can attach to the stream.
+2. **Retry latch on first batch:** once the first Arrow batch leaves the coordinator, the retry latch closes so rows can never be duplicated by a transparent retry.
+3. **Two-phase stream termination:** the Arrow EOS marker and final HTTP chunk terminator are **withheld until the job's terminal state commits**—guaranteeing a client never mistakes a mid-stream failure for a clean end-of-stream.
 
-With `result_mode: "stream_arrow"`, the client instead reads a live streaming cursor:
+## HTTP API & Embedded Web Console
 
-- Only one reader can attach, and attachment is synchronized.
-- The retry latch closes when the first batch is published. After that, the job is not retried.
-- Encoding finishes in two phases. The Arrow end-of-stream marker and the HTTP chunk terminator are withheld until the job's final state is committed. A client therefore never sees a clean end for a job that later fails.
-
-## HTTP API
-
-| Path | Purpose |
+| Route | Purpose |
 | --- | --- |
-| `/api/v1/jobs` | Submit jobs and list history with profiles. |
-| `/api/v1/jobs/{id}` | Long-poll status with GET or cancel with DELETE. |
-| `/api/v1/jobs/{id}/results` | Fetch or filter job results. |
-| `/api/v1/jobs/{id}/column-stats` | Compute column statistics with POST. |
-| `/api/v1/tables`, `/api/v1/tables/{name}` | List tables and inspect maintenance details. |
-| `/api/v1/workspaces/validate` | Validate a remote workspace. |
-| `/api/v1/notebooks` | Manage notebooks and check source versions. |
-| `/api/v1/workers/{id}` | Read slot events or request a drain. |
-| `/api/v1/cluster` | Read membership, sandbox, cache and cluster metrics. |
-| `/api/v1/cluster/reload` | Reload the server baseline and credentials with POST. |
-| `/metrics` | Prometheus metrics. |
+| `/api/v1/jobs` | Submit SQL jobs (`POST`) and list job history with execution profiles (`GET`). |
+| `/api/v1/jobs/{id}` | Long-poll job status (`GET`) or cancel (`DELETE`). |
+| `/api/v1/jobs/{id}/results` | Fetch or filter materialized results, or attach to a `stream_arrow` cursor. |
+| `/api/v1/jobs/{id}/profile` | Export a `goose-profile-v1` `.gprof.jsonl` execution profile (`?redacted=true&max_bytes=`). |
+| `/api/v1/jobs/{id}/column-stats` | Compute per-column summary statistics (`POST`). |
+| `/api/v1/tables`, `/api/v1/tables/{name}` | List visible tables and inspect maintenance metadata. |
+| `/api/v1/workspace` | Inspect redacted server `Goosefile.toml` (`GET`) or validate/atomically save-and-reload (`PUT`, with optimistic digest lock & `?dry_run=true`). |
+| `/api/v1/workspaces/validate` | Validate a remote workspace specification. |
+| `/api/v1/notebooks` | Manage server-stored notebooks and check source versions. |
+| `/api/v1/workers/{id}` | Inspect slot events or trigger graceful drain/undrain. |
+| `/api/v1/cluster` | Inspect membership, sandbox posture, cache stats, and cluster metrics. |
+| `/api/v1/cluster/reload` | Atomically hot-reload server `Goosefile`, secrets, tokens, and cluster keys (`POST`). |
+| `/metrics` | Prometheus metrics endpoint. |
 
-The HTTP server accepts at most 256 connections at once (`MAX_CONNECTIONS`). Request headers are limited to 64 KiB (`MAX_HTTP_HEADER_BYTES`).
+The HTTP server enforces `MAX_CONNECTIONS = 256` and `MAX_HTTP_HEADER_BYTES = 64 KiB` (plus auth/CORS/header guards in [Ch. 15: Security](./security.md)). The embedded Web Console (`console/`) ships as a single self-contained HTML bundle served straight from the binary, storing unlock tokens strictly in browser `sessionStorage` and hosting four workspaces (`SQL ⌘1`, `Jobs ⌘2`, `Cluster ⌘3`, and the unified `Profile ⌘4` player).
 
-The web console is a single embedded HTML file. Its unlock dialog keeps the token in the browser's `sessionStorage`.
+## Topology, Atomic Hot Reload & Key Rotation
 
-Authentication and request guards are in [Security](security.md).
+Coordinators that do not share a `--state-uri` operate active-active. Operators size static worker pools independently and workers register directly with their coordinator (`X-Goose-Coordinator-Id`):
 
-## Cluster topology and reload
+- With zero healthy workers, local-eligible queries execute immediately on the coordinator.
+- With healthy workers registered, the static pool leases workers immediately and queues excess queries until slots free; draining workers reject new assignments while completing active stages.
 
-Coordinators that do not share a `--state-uri` run active-active. Operators start and size static worker pools independently, and each worker registers directly with its coordinator. Each coordinator identifies itself with the `X-Goose-Coordinator-Id` header.
+### Generation-Pinned Hot Reload & Zero-Downtime Rotation
 
-With zero healthy workers, local-eligible queries execute on the coordinator with no wait; when healthy workers are registered, the static pool leases available workers immediately and queues excess queries until slots free. Draining workers stop receiving new assignments while finishing active work.
+`POST /api/v1/cluster/reload`, Unix `SIGHUP`, `--watch` (500 ms content-hash/mtime polling with zero OS watcher dependency), and `PUT /api/v1/workspace` all converge on one **transactional reload pipeline**:
 
-An administrator can send `POST /api/v1/cluster/reload`. Unix `SIGHUP` invokes the same callback. The coordinator stages the Goosefile, secrets, static token table and cluster keys before publishing a generation under one write lock. Each HTTP request pins a generation before authentication. In-flight jobs keep their workspace, and invalid input leaves the active generation intact.
+1. Stage the new `Goosefile`, secrets, static token table, and cluster keys completely in memory and run full validation + auth non-downgrade checks.
+2. Publish a new generation atomically under one write lock, reporting any startup-only fields (`read_only`, `threads`, `drain_timeout`, `idle_exit`, listen address) in `ReloadSummary.restart_required_fields` rather than silently swallowing them.
+3. Every HTTP request pins one generation before authentication; in-flight jobs finish against their original snapshot, and invalid configs leave the active generation untouched.
 
-During rotation, `--cluster-token-file` accepts one key per line, with the primary first. The ordered TOML alternative is `[auth].cluster_token_files`. Outbound connections use the primary. HTTP and direct RPC listeners accept all configured keys. [Rotate keys](../guide/cluster/security-and-deployment.md#rotate-cluster-keys-and-reload-configuration) by rolling workers through the overlap period.
+For cluster key rotation, `--cluster-token-file` (or TOML `[auth].cluster_token_files`) accepts an ordered list of keys (primary first): outbound calls authenticate with the primary key while HTTP and worker RPC listeners accept **all** configured keys during the rolling worker transition.
 
-## Authorization
+## Authorization & Table Policies
 
-SQL admission checks `query:read` and `query:write` per statement. Non-empty client overlays require `workspace:override`. Notebook routes check `notebook:read` or `notebook:write`. Cluster operations, cross-caller job access and scheduling overrides require `cluster:admin`.
+Every route checks fine-grained Bearer scopes (`query:read`, `query:write`, `workspace:override`, `notebook:read`, `notebook:write`, `cluster:admin`). Beyond route scopes, the default **`CatalogPolicyAuthorizer`** (`TableAuthorizer`, replaceable via `ControlPlane::with_table_authorizer`) enforces server `[access]` and `policies.d/*.toml` rules (`default_deny`, `public`, `allow_roles`, `write_roles`) across metadata, scans, and sinks per catalog alias and storage prefix. Job visibility follows `owner_subject`; the `tenant` label drives fair scheduling and metrics without granting data access.
 
-The default `TableAuthorizer` (`CatalogPolicyAuthorizer`) enforces server-configured `[access]` and `policies.d/*.toml` rules across the operator snapshot for each catalog alias and matching storage prefix, applying `default_deny`, `public`, `allow_roles`, and `write_roles` to metadata, scans and sinks. Embedders can supply a replacement through `ControlPlane::with_table_authorizer`. Catalog delegation forwards the verified identity independently of the scheduling tag.
+## Code Entry Points & Next Steps
 
-Job ownership follows `owner_subject`. The `tenant` label and weight drive scheduling and metrics without granting data access.
-
-## Code entry points
-
-- `crates/goose-cli/src/cli.rs`, `sql.rs`, `repl/`, `output.rs`: CLI.
-- `crates/goose-control/src/authz.rs` defines table policy.
-- `crates/goose-control/src/lib.rs`, `jobs/`: jobs and results.
-- `crates/goose-control/src/http_server.rs`, `http_server/jobs.rs`, `http_protocol.rs`: HTTP API.
-- `crates/goose-control/src/pool.rs` and `cluster.rs` implement static pool admission and membership.
-- `console/`: web console source.
+- `crates/goose-cli/src/cli.rs`, `sql.rs`, `repl/`, `output.rs`, `workspace_tools.rs`: `goose` binary and subcommands.
+- `crates/goose-control/src/lib.rs`, `jobs/`, `profile_v1.rs`: job lifecycle, multi-tier results, hot reload, and profile export.
+- `crates/goose-control/src/http_server.rs`, `http_server/jobs.rs`, `http_protocol.rs`: HTTP API and workspace endpoints.
+- `crates/goose-control/src/authz.rs`, `pool.rs`, `cluster.rs`: `CatalogPolicyAuthorizer`, static pool admission, and membership.
+- `console/`: embedded Web Console (`SQL`, `Jobs`, `Cluster`, `Profile`).
+- **Previous:** [← 12. Flock Control Plane](./compute-control-plane.md) · **Next:** [14. Embedding & C11 ABI →](./embedding.md)

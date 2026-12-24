@@ -1,112 +1,105 @@
-# Execution engine
+---
+title: "7. Morsel-Driven Execution Engine"
+description: How goose-exec executes physical plans on one machine — storage traits, WFQ 2.5 ms morsel scheduling, scan tail work stealing, specialized hash agg/join kernels, runtime filters, and credit-paced streaming.
+---
 
-The execution engine runs a physical plan on one machine. Work is cut into *morsels*: a morsel is one unit of scheduled work, usually a slice of rows from one part of a file. Morsels flow through *pipelines*, chains of operators that pass batches without stopping. A shared thread pool runs the pipelines of all queries in short time slices, so one large query cannot block the others. The engine lives in `goose-exec`.
+# 7. Morsel-Driven Execution Engine
 
-## Storage traits
+A classic volcano-style iterator pulls one tuple at a time across virtual function calls and binds one OS thread per query. That fails twice on modern multi-core hardware: per-row virtual dispatch starves CPU pipelines, and dedicated threads per query let one large analytical scan monopolize every core while short interactive queries sit queued behind it.
 
-The engine never opens files or sockets. It reads and writes through traits defined in `goose-vector::source`:
+GooseDB's execution engine in **`goose-exec`** is **morsel-driven, vectorized, and multi-tenant by design**. Instead of assigning fixed partitions to static threads, it slices scans into small work units called *morsels*—bounded slices of a Parquet row group or `.goose` stripe—and runs operator *pipelines* across one shared thread pool governed by weighted fair queuing.
 
-| Trait | Purpose |
+<ArchDiagram id="morsel-execution-engine" />
+
+<a id="storage-traits"></a>
+
+## How the Core Talks to Storage Without Touching I/O
+
+Because `goose-exec` sits below the no-I/O wall ([Ch. 2: Crate Boundaries](./crates.md)), it never opens a file, allocates a socket, or imports `tokio`. Every external interaction passes through five traits defined in **`goose-vector::source`**:
+
+| Trait | Role in execution |
 | --- | --- |
-| `TableSource` | Reads table data as morsels. |
-| `SinkRuntime` | Writes query output to a table or file. |
-| `SpillRuntime` | Stores data that does not fit in memory; see [Memory and spilling](memory.md). |
-| `ShuffleStore` | Stores shuffle data for distributed queries. |
-| `WorkerStorageProvider` | Gives a worker its storage for one stage. |
+| `TableSource` | Produces scan morsels and supports tail work stealing. |
+| `SinkRuntime` | Consumes output batches for `CREATE TABLE AS`, `INSERT`, and `COPY`. |
+| `SpillRuntime` | Persists and reloads compressed spill chunks when memory is refused ([Ch. 8: Memory](./memory.md)). |
+| `ShuffleStore` | Reads and writes distributed shuffle segments. |
+| `WorkerStorageProvider` | Binds per-stage storage handles on a stateless worker. |
 
-The implementations come from `goose-io`. The embedding API (`goose-dataframe`) and the coordinator (`goose-control`) pass them in. This is why the core needs no I/O dependency; see [Crate boundaries](crates.md).
+Concrete implementations live in `goose-io` and are injected at the edge by `goose-dataframe` or `goose-control`.
 
-## Scheduler
+<a id="scheduler"></a>
 
-A *driver* runs one pipeline on one thread. The morsel dispatcher (`MorselDispatcher`) hands morsels to drivers. The thread pool (`MorselThreadPool`) runs drivers.
+## Scheduling: 2.5 ms WFQ Quanta on One Shared Thread Pool
 
-The pool shares CPU fairly between queries with weighted fair queuing. *Weighted fair queuing* (WFQ) gives each query or tenant a share of time in proportion to its weight. A virtual clock (`WfqClock`) tracks each query's use.
+A **driver** executes one pipeline (a chain of non-blocking operators passing `RowVector` batches without materializing intermediates) on one worker thread. `MorselDispatcher` hands morsels to drivers, while **`MorselThreadPool`** multiplexes drivers from all active queries onto CPU cores using **weighted fair queuing (WFQ)**:
 
-- A driver runs for a quantum of 2.5 ms (`DEFAULT_CPU_QUANTUM_NS`) and then checks whether to yield.
-- The yield check, `should_yield()`, costs about 1 ns when there is no contention.
-- Under contention, the calling thread parks until it is its turn.
-- A waiting driver is woken by a generational signal (`DriverSignal`). The generation number prevents a stale wakeup from being taken for a new one.
+- Each query carries a **`TenantTag`** with a scheduling weight, tracked by a virtual clock (**`WfqClock`**).
+- A running driver executes for a **2.5 ms CPU quantum** (`DEFAULT_CPU_QUANTUM_NS`) before checking `should_yield()`.
+- On the uncontended fast path, `should_yield()` costs **~1 nanosecond**—effectively invisible inside vectorized loops.
+- Under contention, a driver that has outspent its fair share parks cleanly until its turn arrives, woken by a generational **`DriverSignal`** whose generation counter guarantees a stale wakeup can never be mistaken for a fresh one.
 
-The same fair-share idea applies at three levels: CPU in this pool, I/O in the [I/O scheduler](storage.md#io-scheduling), and admission in the coordinator's pool. Each level knows the tenant through a tenant tag (`TenantTag`).
+This exact WFQ abstraction repeats at all three resource layers in GooseDB: CPU here in `MorselThreadPool`, device/network bandwidth in `HostIoScheduler` ([Ch. 9: Storage](./storage.md#io-scheduling)), and query admission in `goose-control` ([Ch. 15: Security](./security.md)).
 
-## Output boundaries
+## Scan Work Stealing: Eliminating Single-Core Long Tails
 
-A completed aggregation and a materialized root expose batches to the same
-output scheduler. The producer supplies the order requirement and the exchange
-supplies its concurrency and memory limits. The scheduler admits drivers,
-hands out batches, checks cancellation and preserves the calling driver’s credit checkpoints.
-A committed hash exchange can distribute unordered batches among writers.
-Ordered output, live transfers and order-dependent partitioners keep one
-writer for materialized results.
+Near the end of a large table scan, one slow row group can leave 15 of 16 cores idle waiting for the last driver to finish.
 
-For a streaming pipeline, unmatched join rows are emitted before the scheduler
-takes ownership of its open writers. It then schedules the remaining flushes
-within the same constraints. Closing a writer does not commit the exchange.
-See [output scheduling](observability.md#output-scheduling) for profile counters.
+GooseDB eliminates scan long tails via cooperative **tail work stealing**: when idle drivers look for work and remaining scan work is small, `TableSource` exposes `scan_tail_rows` and **`split_scan_tail`**, splitting remaining unread rows cleanly at **aligned Parquet page boundaries**. Critically, the **`MemoryReservation` already held for the split slice transfers atomically** to the stealing driver—so memory is never double-reserved during a handoff.
 
-## Scan work stealing
+## Inside the Core Operators
 
-When a scan is nearly done, idle drivers can take part of the remaining work. The table source provides this through `scan_tail_rows` and `split_scan_tail`. Splits happen at aligned Parquet page boundaries. The memory already reserved for the split part moves with it (`MemoryReservation` handoff), so the stealing driver does not reserve twice.
+### Hash Aggregation (`AggHashTable<K>`)
 
-## Hash aggregation
+`AggHashTable<K>` is specialized by key width and stores keys packed column-wise to maximize cache density:
 
-The hash table for aggregation is `AggHashTable<K>`. It is specialized by key width and stores keys packed by column.
+- Fixed-width columns are built through a shared **`FixedColumnBuilder`**.
+- **Tag-accelerated string keys:** string keys embed upper hash tag bits inline (`TAG_SLOTS`), rejecting almost all non-matching probes without touching the string arena.
+- **`StringArena` zero-copy adoption:** when input slabs match the arena's allocation or are sufficiently dense, `StringArena` adopts them directly instead of copying bytes, growing in 1 MiB tail pages only when needed. `Variant` keys are similarly slab-backed.
+- **Borrowed extrema:** `MIN`/`MAX` over strings borrow views directly via `ViewExtrema` without copying string payloads.
+- **Pre-aggregation & specialized paths:** batches dominated by repeated integer keys pre-combine before probing the main table; `COUNT(DISTINCT)` uses a contiguous array over narrow integers and 64 KiB pages over `Utf8`; short-pair groups live in a persistent `short_pair_groups` table; decimal accumulators are sized in a single pass.
+- **Unique-group fast path:** when the physical planner proves each incoming group is already unique, the aggregate finalizes straight through **`StreamStep::UniqueGroup`** without probing a hash table at all.
 
-- Columns are built with a shared `FixedColumnBuilder`.
-- String keys keep tag bits from the upper bits of the hash inline (`TAG_SLOTS`), which avoids most string comparisons.
-- String data goes into a `StringArena`. The arena adopts input slabs directly when they are the same allocation or dense enough, and grows by 1 MiB tail pages.
-- `Variant` keys are backed by slabs.
-- Minimum and maximum of strings borrow the input views (`ViewExtrema`) instead of copying.
-- When most of a batch shares integer keys, values are combined before they reach the table.
-- `COUNT(DISTINCT)` over narrow integers uses a contiguous table. Over UTF-8 values it uses 64 KiB pages.
-- Groups of short pairs are kept in a persistent table (`short_pair_groups`).
-- Decimal accumulators are sized in one pass.
-- When the probe pipeline proves each group is unique, the aggregate finalizes directly (`StreamStep::UniqueGroup`).
+### Joins (`HashJoinTable`, `AsofJoin`, `SubqueryJoin`)
 
-## Joins
+`HashJoinTable` packs scalar and decimal keys tightly and layers several late-materialization and fusion optimizations:
 
-The hash join table is `HashJoinTable`. It packs scalar and decimal keys.
+- Supports **`IS NOT DISTINCT FROM`** keys (where `NULL` matches `NULL`).
+- Unique-key builds construct in parallel as either a **direct index** or a **flat table**.
+- Selected decimal products execute **fused directly inside the join** rather than materializing an extra intermediate vector.
+- **Late payload recovery:** residual payload columns are projected only after a match succeeds; when a unique-key join feeds `HashAgg -> TopN`, payload columns are not even fetched at the join—they are recovered later, across multiple join hops, fused directly into the final ranking step.
+- Contiguous **`WitnessGroups`** track matched build rows for outer/semi/anti joins.
+- Specialized operators handle **`AsofJoin`** (streaming time-series `ASOF JOIN`) and **`SubqueryJoin`** (residual correlated joins).
 
-- It supports `IS NOT DISTINCT FROM` join keys, where a null key matches a null key.
-- Unique builds are assembled in parallel, either as a direct index or as a flat table.
-- Selected decimal products are computed fused with the join.
-- Residual columns are projected only after a match.
-- Witness groups (`WitnessGroups`) are stored contiguously.
+### Window, Sort & Top-N
 
-Two other join operators exist. `AsofJoin` runs `ASOF JOIN`. `SubqueryJoin` runs subqueries that remain joins.
+- **`WindowExec`**: handles general partitioned/ordered frames; a decimal window over an entire partition with no `ORDER BY` broadcasts its scalar result directly over unchanged input batches.
+- **`Sort`**: normalizes multi-column sort keys into leading-bit-comparable byte representations for cache-friendly radix/comparison sorting; sorts that exceed memory transition to pull-based external merging (**`MergeCursor`**, **`SortOutput`**).
+- **`TopN`**: maintains a bounded heap retaining only the surviving rows, avoiding full sorts.
 
-When a join on a unique key feeds `HashAgg -> TopN`, the payload columns are not fetched at the join. They are recovered later, across several join hops, fused with the ranking step.
+### Runtime Filters: Pushing Join Selectivity Back Into Scans
 
-## Window, sort and top-N
+While a join builds its hash table on the smaller side (for instance, filtered `customers`), the build operator simultaneously constructs a **runtime filter**—a **bitset**, **Bloom filter**, **zone map**, or **sibling grouped-build key domain**—and attaches it to the probe side's scan (`orders`).
 
-- `WindowExec` runs window functions. A decimal window over a whole partition without `ORDER BY` broadcasts its result over unchanged input batches.
-- `Sort` normalizes keys so they compare by leading bits. A large sort ends with an external merge that is pull-based (`MergeCursor`, `SortOutput`).
-- `TopN` keeps only the selected rows.
+As probe morsels arrive, `TableSource` uses the filter to skip entire `.goose` stripes, Parquet row groups, or Iceberg data files before decoding non-key columns. Across distributed stages, these filters cross machines as `KeyRange` summaries ([Ch. 11: Distributed Stages & Shuffle](./distributed.md#cross-stage-filters)).
 
-## Runtime filters
+## Output Boundaries & Credit-Paced Result Streaming
 
-A runtime filter is built from a join's build side while the query runs and applied to the probe side's scan. Filter kinds:
+Completed aggregations and materialized roots hand their batches to a shared **output scheduler** that coordinates order requirements, exchange concurrency, memory budgets, cancellation checks, and calling-driver credit checkpoints:
 
-- bitsets;
-- Bloom filters;
-- zone maps;
-- key domains from a sibling grouped build.
+- Committed unordered hash exchanges fan batches across multiple writers in parallel.
+- Ordered outputs, live transfers, and order-dependent partitioners retain a single writer so row order stays intact.
+- Streaming pipelines emit any unmatched outer-join rows before transferring open writers to the output scheduler for final flushing; closing a writer never commits an exchange prematurely. (Profile telemetry for this boundary is detailed in [Ch. 16: Observability](./observability.md#output-scheduling).)
 
-In a distributed query, filters also cross stages as `KeyRange` filters; see [Distributed execution](distributed.md#cross-stage-filters).
+For **local streaming queries** (such as iterating a `QueryStream` in Rust or `pygoose`), the caller leases a result producer that holds **credit for exactly one output batch**. If the consumer pauses while holding a batch, the producer pauses automatically and releases its thread back to `MorselThreadPool` for other queries. Each execution context retains up to one idle producer per available CPU for fast reuse on subsequent streams.
 
-## Local result streaming
+## Code Entry Points & Further Reading
 
-A local streaming query leases a result producer. The lease lasts until the reader finishes or drops the stream.
-
-Each producer has credit for one batch of output. A reader that holds a batch therefore pauses its producer, and other queries can use the threads meanwhile.
-
-Each execution context keeps up to one idle producer per available CPU, to reuse for later streams.
-
-## Code entry points
-
-- `crates/goose-exec/src/morsel.rs`, `pool.rs`, `pool/`: dispatcher and thread pool.
-- `crates/goose-ir/src/wfq.rs`: the WFQ clock.
-- `crates/goose-vector/src/source.rs`: storage traits.
-- `crates/goose-exec/src/operators/`: operators (`hash_agg/`, `hash_join/`, `window/`, `sort/`).
-- `crates/goose-vector/src/runtime_filter/`: runtime filters.
-- `crates/goose-exec/src/engine.rs`, `engine/`: pipelines and drivers.
+- `crates/goose-exec/src/morsel.rs`, `pool.rs`, `pool/`: `MorselDispatcher`, `MorselThreadPool`, `DriverSignal`, and 2.5 ms WFQ quanta.
+- `crates/goose-ir/src/wfq.rs`: `WfqClock` and `TenantTag`.
+- `crates/goose-vector/src/source.rs` and `runtime_filter/`: storage traits and runtime filter structures.
+- `crates/goose-exec/src/operators/` (`hash_agg/`, `hash_join/`, `window/`, `sort/`): vectorized operator kernels.
+- `crates/goose-exec/src/engine.rs` and `engine/`: pipeline construction, drivers, and output scheduling.
+- Related engineering deep-dives:
+  - [Single-node performance, part 1: 121 queries vs DuckDB at SF100](../blog/2026/single-node-performance.md)
+  - [One core out of sixteen: who is running?](../blog/2026/thread-heat.md)
+- **Previous:** [← 6. Physical Planning](./physical-plan.md) · **Next:** [8. Memory & External Spill →](./memory.md)

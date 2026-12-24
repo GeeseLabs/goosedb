@@ -1,40 +1,47 @@
-# Testing
+---
+title: "17. Verification, 4-Mode Parity & Testing"
+description: How GooseDB catches subtle spill, concurrency, and distributed bugs — three-layer cargo x test, four-mode SQL logic tests against a row-by-row oracle, adversarial corruption suites, and formal Lean proofs.
+---
 
-GooseDB checks query results by running the same SQL in several execution modes and comparing the answers, with a simple row-by-row engine as the reference. A bug that appears only when a query spills, runs in parallel or runs on workers shows up as a difference between modes. The commands every change must pass are in [CONTRIBUTING.md](https://github.com/GeeseLabs/GooseDB/blob/main/CONTRIBUTING.md#verification-gates).
+# 17. Verification, 4-Mode Parity & Testing
 
-## Test layers
+The nastiest bugs in a vectorized distributed engine never show up in a happy-path unit test: they appear only when a hash join spills to disk under a 4 MiB budget, when a correlated `NOT IN` runs across four TCP workers, when a `.goose` file is truncated mid-stripe, or when an optimizer rule accidentally widens a decimal scale.
 
-Run the smallest suite that exercises the contract you changed. The full `cargo x test` run includes all three layers and doctests.
+GooseDB's verification strategy is built around **differential parity across execution modes**. Rather than trusting hand-written expected numbers alone, the same SQL suite runs through a **simple row-by-row reference oracle** and across **four engine configurations**—single-driver local, 4-driver parallel local, tight-memory disk spill, and distributed TCP workers—flagging any divergence between modes immediately.
 
-| Command | Coverage |
+Full verification gates required on every change live in [CONTRIBUTING.md](https://github.com/GeeseLabs/GooseDB/blob/main/CONTRIBUTING.md#verification-gates).
+
+## Three Test Layers (`cargo x test`)
+
+Run the narrowest layer matching the contract you changed during development; full `cargo x test` runs all three layers plus doctests:
+
+| Command | Scope & concrete examples |
 | --- | --- |
-| `cargo x test --layer unit` | Internal rules such as permit accounting, value encoding and scheduler transitions |
-| `cargo x test --layer behavior` | Observable results such as SQL output, error codes, query plans and public API contracts |
-| `cargo x test --layer integration` | Interactions among the engine, files, object storage, worker processes and protocols |
+| `cargo x test --layer unit` | Pure internal invariants—permit accounting, value/encoding round-trips, scheduler transitions, prefetch byte-budget admission. |
+| `cargo x test --layer behavior` | Observable SQL results, error codes/spans, query plans, and public API contracts (including simulated-store tests using a paused `Hermetic` clock to verify per-stream vs. total bandwidth independently). |
+| `cargo x test --layer integration` | Real files, object storage, worker processes, wire protocols, and cancellation (e.g., verifying that dropping remaining Parquet morsels cancels an in-flight read). |
 
-For example, the prefetch unit tests check which reads a byte budget admits. The simulated store behavior tests use a paused clock to verify per-stream and total bandwidth independently. A Parquet integration test starts a pending read and checks that dropping the remaining morsels cancels it.
+## Four-Mode SQL Logic Tests (`.slt`) & Row-Wise Oracle
 
-## SQL logic tests
+The `.slt` runner automatically discovers top-level suites under `tests/sqllogictest/`, giving each file an isolated session and directory:
 
-The runner discovers top-level `.slt` files under `tests/sqllogictest/`. Each file gets a fresh session and directory. Written expectations check results directly. The `query_oracle` directive compares the same query against the row-by-row evaluator in `goose-test-utils`.
+- **Direct assertions + `query_oracle`:** in addition to static expectations, `query_oracle` evaluates the same query in the simple row-by-row reference engine in `goose-test-utils` and asserts identical output.
+- **Multi-mode matrix:** the behavior layer executes standard suites on **1 local driver** and **4 local drivers**; the integration layer replays the exact same suites under a **tight memory budget (forcing spill)** and across **TCP workers** (`rbo.slt` runs with 1 driver; focused suites also exercise 2-row batches and in-process workers).
 
-The behavior layer runs each standard suite with one and four local drivers. The integration layer reuses those suites under a small memory budget for spill and on TCP workers. The `rbo.slt` plan suite uses one driver. Focused cases also cover two-row batches and in-process workers.
+## Adversarial, Interop, Benchmark & Formal Verification Suites
 
-## Other suites
+Beyond `.slt`, specialized suites hammer every subtle boundary:
 
-- Differential parity tests compare the four modes directly.
-- `goose-exec/tests/sql_adversarial_diff.rs` checks NULL, NaN, subquery, window, grouping-set and outer-join edge cases against a reference evaluator written over plain Rust values, and `goose-io/tests/goose_db_corrupt_adversarial.rs` checks that truncated, bit-flipped and re-sealed `.goose` files fail cleanly on local and object-store reads.
-- TPC-H runs across storage formats: 264 runs in total.
-- `./scripts/verify-release.sh` checks all 16 `goose.h` exports (including `goose_session_last_error_json`) and builds a C11 smoke test.
-- The Python tests (`python/tests/test_goose.py`) run with `python3 -m unittest discover -s python/tests`. They cover the standard-library path and the PyArrow Arrow C Stream path.
-- `goose-test-s3` runs interoperability tests against a pinned S3 test service.
-- `goose-bench` is a fixed-seed benchmark suite, run with `cargo x bench`. It includes SSB and sink benchmarks.
-- Divan measures function and operator kernels on prepared inputs. Run `cargo bench -p goose-function --bench scalar` or `cargo bench -p goose-exec --features bench-internals --bench operators`. The [benchmark guide](https://github.com/GeeseLabs/GooseDB/blob/main/CONTRIBUTING.md#regression-benchmarks) covers checksum comparisons, smoke runs and the opt-in multi-driver sweeps.
-- `cargo test --release -p goose-control --test it aqe_study -- --ignored --nocapture` compares distributed adaptive execution (off, on, and on with build-side swap) across TPC-H and three synthetic joins on four local workers. `GOOSE_AQE_STUDY_SF` and `GOOSE_AQE_STUDY_REPS` configure the scale factor and repetition count.
+- **Direct 4-mode differential parity & adversarial SQL (`goose-exec/tests/sql_adversarial_diff.rs`):** fuzzes `NULL`, `NaN`, correlated subqueries, windows, `GROUPING SETS`, and outer-join corner cases against a plain-Rust value oracle.
+- **Corrupt file resilience (`goose-io/tests/goose_db_corrupt_adversarial.rs`):** verifies that truncated, bit-flipped, and re-sealed `.goose` files fail deterministically with `DataCorruption` on both local and object-store reads.
+- **Cross-format TPC-H matrix:** runs TPC-H across all storage formats (**264 runs** in total).
+- **C11 ABI & Python verification:** `./scripts/verify-release.sh` audits all **16 `goose.h` exports** (including `goose_session_last_error_json`) and builds a C11 smoke binary; `python3 -m unittest discover -s python/tests` exercises both the dependency-free stdlib path and PyArrow Arrow C Stream interop.
+- **S3 interoperability (`goose-test-s3`):** tests conditional writes, multipart aborts, and shuffle cleanup against a pinned S3 test service.
+- **Regression & micro-benchmarks:** `cargo x bench` (`goose-bench`, including SSB and sink benchmarks) and Divan kernel benchmarks (`cargo bench -p goose-function --bench scalar`, `cargo bench -p goose-exec --features bench-internals --bench operators`).
+- **AQE study harness:** `cargo test --release -p goose-control --test it aqe_study -- --ignored --nocapture` (`GOOSE_AQE_STUDY_SF`, `GOOSE_AQE_STUDY_REPS`) compares AQE off, on, and with build-side swap across 4 local workers.
+- **Formal protocol proofs (`formal/memory-protocol/`):** Lean 4 proofs mechanically verify memory-pool bounds, dual-watermark non-oscillation, S3 overflow, hybrid cut safety, and cleanup liveness for the three-tier shuffle protocol.
 
-## Check commands
-
-The full list is in [CONTRIBUTING.md](https://github.com/GeeseLabs/GooseDB/blob/main/CONTRIBUTING.md#verification-gates). The architecture docs also referred to these:
+## Standard Verification Commands
 
 ```sh
 cargo x check
@@ -46,11 +53,11 @@ cargo x bench --quick
 npm --prefix docs ci && npm --prefix docs run build
 ```
 
-The last line builds this documentation site.
+## Code Entry Points & Further Reading
 
-## Code entry points
-
-- `crates/goose-test-utils/`: oracle, `.slt` runner, parity harness, TPC-H data.
-- `tests/sqllogictest/`: SQL logic tests.
-- `crates/goose-bench/`: benchmarks.
-- `crates/goose-test-s3/`: S3 interoperability.
+- `crates/goose-test-utils/`: row-by-row reference oracle, `.slt` runner, parity harness, and TPC-H generator.
+- `tests/sqllogictest/`: multi-mode SQL logic test suites.
+- `crates/goose-bench/` and `crates/goose-test-s3/`: regression benchmarks and S3 interop tests.
+- `formal/memory-protocol/`: Lean 4 formal proofs for shuffle memory safety.
+- Related engineering deep-dive: [How do we know it actually got faster?](../blog/2026/benchmark-faster.md).
+- **Previous:** [← 16. Observability & Profile Pipeline](./observability.md) · **Back to start:** [1. Life of a Query →](./index.md)

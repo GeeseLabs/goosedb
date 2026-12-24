@@ -1,65 +1,91 @@
-# Physical planning
+---
+title: "6. Physical Planning & Property Enforcement"
+description: How goose-exec lowers optimized logical plans into physical operators, enforces distribution, uniqueness, ordering, and runtime-filter lineage in one pass, and picks join/aggregation strategies.
+---
 
-The physical planner turns an optimized logical plan into a plan of concrete operators. It picks algorithms, such as which side of a join to build and how to count distinct values. It also decides where rows must move between workers. It lives in `goose-exec/src/planner/` and runs for both local and distributed queries, so both run the same operators.
+# 6. Physical Planning & Property Enforcement
 
-## Lowering and property passes
+An optimized logical plan says *what* to compute and in *what join order*, but not *how* to execute it: which side of an outer join builds the hash table, whether `COUNT(DISTINCT)` should deduplicate in two stages or locally, where rows must cross machines via an exchange, or which scans can safely accept a runtime filter built from a downstream join.
 
-The planner works in modules, each one a lowering step or a property pass:
+GooseDB's physical planner lives in **`goose-exec/src/planner/`** and runs identically for **both local and distributed queries**. Instead of maintaining separate "local planner" and "cluster planner" codebases, both topologies emit the same physical operators—local queries simply satisfy distribution requirements within one machine while distributed queries insert exchanges that [Ch. 11: Distributed Stages & Shuffle](./distributed.md) compiles into stages.
 
-| Module | Job |
+## Lowering Pipeline: Modular Steps Over One Plan Tree
+
+Each responsibility in `crates/goose-exec/src/planner/` is isolated into a focused module:
+
+| Module | Responsibility |
 | --- | --- |
-| `physical` | Lowers logical nodes to physical operators. |
-| `properties` | Enforces physical properties; see the next section. |
-| `join`, `aggregate`, `order` | Choose join, aggregation and sort strategies. |
-| `prune` | Removes columns no operator needs. |
-| `build_side` | Chooses join build strategies. |
-| `eager` | Eager planning steps. |
-| `cardinality`, `size` | Estimate rows and bytes. |
-| `display` | Prints physical plans. |
+| `physical` | Lowers logical plan nodes into concrete physical operators. |
+| `properties` | Enforces distribution, uniqueness, ordering, and filter-lineage invariants in one pass. |
+| `join`, `aggregate`, `order` | Selects concrete join, aggregation, and sort algorithms. |
+| `build_side` | Binds join build strategies for sides whose rows must be preserved. |
+| `prune` | Eliminates residual columns no physical operator consumes. |
+| `eager` | Runs eager physical planning transforms. |
+| `cardinality`, `size` | Computes row-count and decoded in-memory byte estimates. |
+| `display` | Renders physical plans for `EXPLAIN` and profiles. |
 
-## Physical properties
+## Enforcing Four Physical Properties Together (`properties.rs`)
 
-One pass in `properties.rs` enforces four kinds of properties together.
+Separating distribution enforcement, sort placement, uniqueness tracking, and runtime-filter routing into ad-hoc passes causes subtle order-of-operations bugs—for example, a hash exchange inserted late destroys an earlier sort order, or stacked identical hash exchanges shuffle data twice unnecessarily.
 
-**Distribution.** It inserts an exchange where rows must be partitioned differently. An *exchange* is a plan node that moves rows between workers or threads. When two hash exchanges on the same keys end up stacked, with only projections between them, `collapse_hash_exchange` removes the duplicate. It does this in a postorder walk.
+`properties.rs` solves this by enforcing **four physical properties together**:
 
-For a correlated `IN` or `NOT IN` mark join, all candidates for the same outer binding must reach the same worker. The planner can broadcast a small build input or repartition both inputs on hash-compatible equality keys from the correlation. The final membership comparison stays local to each binding, so a matching value and a NULL in different source files contribute to the same result. With no suitable correlation key, the planner broadcasts the build input.
+### 1. Distribution & Exchange Collapsing
 
-**Uniqueness.** It tracks which keys are unique. A key can be unique across the whole query (`global`) or only within one partition (`local`). The unique key set (`UniqueKeySet`) tracks the two separately.
+Whenever an operator requires rows to be co-located by key (a distributed hash join, grouped aggregate, or window partition), the planner inserts an **exchange** node to repartition or broadcast rows across workers.
 
-**Ordering.** It installs sorts where an order is required. A sort is placed after hash deduplication and after exchanges, so the order survives them.
+- **Collapsing redundant shuffles:** if two hash exchanges on the exact same keys end up stacked with only projections between them, a postorder walk (`collapse_hash_exchange`) eliminates the duplicate exchange so data crosses the network once.
+- **Correlated `IN` / `NOT IN` mark joins:** SQL's three-valued logic for `NOT IN` breaks if a matching row and a `NULL` from different files land on different workers. The planner guarantees that **all candidate rows for a given outer binding reach the same worker**—either broadcasting a small build input or repartitioning both sides on hash-compatible equality keys from the correlation—so final membership evaluation stays strictly local per binding. When no suitable correlation key exists, it broadcasts the build input.
 
-**Filter lineage.** It records which scans may receive a runtime filter from which join (`LineageUse`, `ProbeScope`). A *runtime filter* is a filter built from one side of a join while the query runs and applied to the other side's scan. Through a grouped probe or build, the key domain of one hash aggregation can be published to another.
+### 2. Local vs. Global Uniqueness
 
-## Aggregation strategy
+`UniqueKeySet` distinguishes two scopes of uniqueness:
 
-For `COUNT(DISTINCT)`, `aggregate.rs` chooses between two plans by cost:
+- **`local` uniqueness**: guaranteed within a single partition/worker.
+- **`global` uniqueness**: guaranteed across the entire query output.
 
-- two-stage deduplication of (group, value) pairs;
-- a compact local `COUNT(DISTINCT)`.
+Tracking both lets downstream operators skip redundant hash deduplication or finalize groups immediately (`StreamStep::UniqueGroup` in [Ch. 7: Execution](./execution.md)) without falsely assuming a locally unique key is globally unique across workers.
 
-The choice depends on the topology and the memory budget.
+### 3. Ordering Preservation
 
-## Join build strategy
+Required `ORDER BY` clauses install sort operators **after** hash deduplication and **after** exchanges so that network merges or hash-table iterations cannot scramble the final order.
 
-Before stages are sent out, `build_side.rs` binds the join strategy for the side whose rows are kept. A side's rows are kept, for example, on the outer side of an outer join. Strategies include:
+### 4. Runtime Filter Lineage (`LineageUse`, `ProbeScope`)
 
-- membership and witness joins, which record which keys found a match;
-- sharded summarization for inequality joins (`WitnessSpec::sharded`);
-- contiguous open-addressing witness groups (`WitnessGroups`).
+A *runtime filter* is constructed dynamically from a join's build side while the query runs and pushed back to prune the probe side's scan before rows are even decoded. To make sure filters are never applied across an incompatible boundary (such as an outer join that introduces `NULL`s), `properties.rs` records explicit filter lineage (`LineageUse`, `ProbeScope`), tracing which scans may safely receive keys from which joins—and allowing the key domain of one grouped probe or build aggregation to be published to another.
 
-The planner compares the memory footprint of a local, resident build side when choosing.
+## Choosing Concrete Operator Strategies
 
-## Cardinality and size
+### `COUNT(DISTINCT)` Strategy (`aggregate.rs`)
 
-Row and byte estimates come from `cardinality.rs` and `size.rs`. Both use the shared row-count code in `goose-ir::stats`, the same code as the optimizer. Size estimates keep the decoded row width, so byte estimates match what the operators hold in memory.
+Counting distinct values at scale involves a classic memory-vs.-shuffle trade-off. Depending on execution topology and memory budget, `aggregate.rs` chooses by cost between:
 
-## Execution mode
+- **Two-stage `(group, value)` deduplication**: first deduplicates `(group, value)` pairs across partitions/workers, then counts per group—bounding memory on skewed high-cardinality groups.
+- **Compact local `COUNT(DISTINCT)`**: maintains compact per-group distinct sets directly when cardinality and memory allow.
 
-The plan also records the stage execution mode. It only matters for distributed queries; see [Distributed execution](distributed.md#stage-execution-modes).
+### Join Build Strategy (`build_side.rs`)
 
-## Code entry points
+Before stages are dispatched, `build_side.rs` compares the resident memory footprint of candidate build sides and binds specialized strategies for outer/semi/inequality joins where unmatched rows must be tracked:
 
-- `crates/goose-exec/src/planner.rs` and `planner/`: the planner.
-- `crates/goose-exec/src/planner/properties.rs`: properties.
-- `crates/goose-exec/src/planner/aggregate.rs`, `build_side.rs`: strategy choices.
+- **Membership and witness joins**: record which build keys matched during probing so unmatched outer rows can be emitted cleanly at the end of the pipeline.
+- **Sharded summarization (`WitnessSpec::sharded`)**: avoids contention when tracking witnesses for inequality joins across parallel drivers.
+- **Contiguous witness groups (`WitnessGroups`)**: lays witness state out contiguously in memory for cache-friendly emission.
+
+<a id="cardinality-and-size"></a>
+
+## Cardinality & Decoded Byte Sizing
+
+`cardinality.rs` and `size.rs` call the **exact same `goose-ir::stats` derivations** used by `goose-optimizer`, preventing optimizer/planner cost drift. Crucially, `size.rs` models **decoded in-memory row width** (including `StringView` and vector overhead) rather than compressed Parquet file bytes, so broadcast thresholds and memory-budget checks match what operators will actually reserve in `MemoryPool`.
+
+## Recording Stage Execution Mode
+
+Finally, the physical plan stamps the requested `StageExecutionMode` (`auto`, `interactive`, or `batch`), which local queries ignore and distributed execution uses to decide whether exchanges pipeline directly or materialize for checkpoint replay and adaptive execution ([Ch. 11: Distributed Stages & Shuffle](./distributed.md#stage-execution-modes)).
+
+## Code Entry Points & Further Reading
+
+- `crates/goose-exec/src/planner.rs` and `crates/goose-exec/src/planner/`: physical lowering and display.
+- `crates/goose-exec/src/planner/properties.rs`: distribution, `collapse_hash_exchange`, uniqueness, ordering, and filter lineage.
+- `crates/goose-exec/src/planner/aggregate.rs` and `build_side.rs`: `COUNT(DISTINCT)` and join build-side strategy selection.
+- `crates/goose-exec/src/planner/cardinality.rs` and `size.rs`: shared cardinality and decoded byte sizing.
+- Related engineering deep-dive: [Zero C++ changed: building a three-tier cross-stage runtime filter in pure SQL](../blog/2026/pure-sql-runtime-filter.md).
+- **Previous:** [← 5. Two-Pass Optimizer](./optimizer.md) · **Next:** [7. Morsel Execution Engine →](./execution.md)
