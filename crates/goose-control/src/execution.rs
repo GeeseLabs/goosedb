@@ -1936,7 +1936,7 @@ impl ControlPlane {
 
 pub(super) fn stateless_temp_error() -> ControlError {
     ControlError::invalid_sql(
-        "Stateless serve does not persist temporary tables or views across requests. Use a WITH CTE, CREATE VIEW, or write to a mounted .goose or Iceberg table",
+        "Stateless serve does not persist temporary tables or views across requests. Use a WITH CTE, CREATE VIEW (on a writable catalog mount), or write to a mounted .goose or Iceberg table",
     )
 }
 

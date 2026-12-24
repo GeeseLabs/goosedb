@@ -288,7 +288,18 @@ impl ControlPlane {
                 if changed.is_some() {
                     self.publish_storage_changes(paths);
                 }
-                let output = output.map_err(ControlError::from_dataframe)?;
+                let output = output.map_err(|err| {
+                    let err = ControlError::from_dataframe(err);
+                    if self.mode == "serve"
+                        && matches!(label, "CreateView" | "DropView")
+                        && let Some(trimmed) = err.message.strip_suffix(" or use CREATE TEMP VIEW")
+                    {
+                        let code = err.code;
+                        let msg = trimmed.to_owned();
+                        return err.raise(ControlError::new(code, msg));
+                    }
+                    err
+                })?;
                 let goose_dataframe::internal::SqlOutput::Rows {
                     schema, batches, ..
                 } = output

@@ -59,12 +59,12 @@ pub(super) enum Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ProbeColumn {
     pub probe: Probe,
-    pub alias: Option<String>,
+    pub name: String,
 }
 
 impl ProbeColumn {
     pub fn name(&self) -> &str {
-        self.alias.as_deref().unwrap_or_else(|| self.probe.column())
+        &self.name
     }
 }
 
@@ -76,18 +76,6 @@ pub(super) enum Probe {
     User,
     /// Connection pools release advisory locks, of which there are none.
     Unlock,
-}
-
-impl Probe {
-    pub fn column(self) -> &'static str {
-        match self {
-            Self::Version => "version",
-            Self::Database => "current_database",
-            Self::Schema => "current_schema",
-            Self::User => "current_user",
-            Self::Unlock => "pg_advisory_unlock_all",
-        }
-    }
 }
 
 impl Command {
@@ -262,17 +250,23 @@ fn parse_probe_item(raw: &str) -> Option<ProbeColumn> {
     let bare = normalized
         .strip_prefix("PG_CATALOG.")
         .unwrap_or(normalized.as_str());
-    let probe = match bare {
-        "VERSION()" => Probe::Version,
-        "CURRENT_DATABASE()" | "CURRENT_CATALOG" => Probe::Database,
-        "CURRENT_SCHEMA()" | "CURRENT_SCHEMA" => Probe::Schema,
-        "CURRENT_USER" | "SESSION_USER" | "USER" => Probe::User,
-        "PG_ADVISORY_UNLOCK_ALL()" => Probe::Unlock,
+    let (probe, default_name) = match bare {
+        "VERSION()" => (Probe::Version, "version"),
+        "CURRENT_DATABASE()" => (Probe::Database, "current_database"),
+        "CURRENT_CATALOG" => (Probe::Database, "current_catalog"),
+        "CURRENT_SCHEMA()" | "CURRENT_SCHEMA" => (Probe::Schema, "current_schema"),
+        "CURRENT_USER" => (Probe::User, "current_user"),
+        "SESSION_USER" => (Probe::User, "session_user"),
+        "USER" => (Probe::User, "user"),
+        "PG_ADVISORY_UNLOCK_ALL()" => (Probe::Unlock, "pg_advisory_unlock_all"),
         _ => return None,
     };
     let tail = tail.trim_start();
     if tail.is_empty() {
-        return Some(ProbeColumn { probe, alias: None });
+        return Some(ProbeColumn {
+            probe,
+            name: default_name.to_owned(),
+        });
     }
     let (explicit_as, alias_raw) = if tail.len() >= 2
         && tail[..2].eq_ignore_ascii_case("AS")
@@ -283,10 +277,7 @@ fn parse_probe_item(raw: &str) -> Option<ProbeColumn> {
         (false, tail)
     };
     let alias = parse_probe_alias(alias_raw, explicit_as)?;
-    Some(ProbeColumn {
-        probe,
-        alias: Some(alias),
-    })
+    Some(ProbeColumn { probe, name: alias })
 }
 
 fn split_probe_expr(text: &str) -> Option<(String, &str)> {
