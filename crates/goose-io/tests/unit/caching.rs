@@ -278,14 +278,15 @@ async fn cancelled_first_waiter_still_publishes_the_cold_tier() {
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     let (config, _) = test_cache_settings().configs().unwrap();
     let tier = Arc::new(LazyTier::new(dir.join("cold.cache"), config));
-    let mut first = Box::pin(tier.open());
     // Poll through spawning the open, then drop the only waiter. Publication
     // must finish even if every caller goes away before the first disk read.
-    let waker = std::task::Waker::noop();
-    let _ = first
-        .as_mut()
-        .poll(&mut std::task::Context::from_waker(waker));
-    drop(first);
+    {
+        let mut first = std::pin::pin!(tier.open());
+        let waker = std::task::Waker::noop();
+        let _ = first
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker));
+    }
     {
         let _guard = tier.opening.lock().await;
         assert!(tier.opened.get().is_some());
@@ -492,13 +493,15 @@ async fn stalled_scan_publication_releases_readers_and_warm_close_waits_for_it()
         assert_eq!(bytes.as_ref(), &[1]);
     }
     assert_eq!(inner.gets.load(Ordering::Relaxed), 1);
-    let mut close = Box::pin(cache.close_warm());
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(close.as_mut().poll(cx).is_pending()))
-            .await
-    );
-    drop(publish);
-    close.await.unwrap();
+    {
+        let mut close = std::pin::pin!(cache.close_warm());
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(close.as_mut().poll(cx).is_pending()))
+                .await
+        );
+        drop(publish);
+        close.await.unwrap();
+    }
     drop(cache);
     let warm = CachingObjectStore::open(&dir, &settings, inner.clone())
         .await

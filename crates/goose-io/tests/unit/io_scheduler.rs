@@ -107,7 +107,7 @@ async fn a_saturated_bucket_leaves_room_for_other_stores_and_queries() {
     let other_store = [None, query];
     let unrestricted = [None, None];
     let first = acquire_wire(&host, &slots, &tag, 64, None, &limited).await;
-    let mut waiting = Box::pin(acquire_wire(&host, &slots, &tag, 64, None, &limited));
+    let mut waiting = std::pin::pin!(acquire_wire(&host, &slots, &tag, 64, None, &limited));
     assert!(poll(waiting.as_mut()).is_pending());
     let next = acquire_wire(&host, &slots, &tag, 64, None, &other_store).await;
     let independent = acquire_wire(&host, &slots, &tag, 64, None, &unrestricted).await;
@@ -128,10 +128,11 @@ async fn third_read_waits_and_cancelled_waiter_returns_its_bucket_permit() {
     let limits = [Some(bucket.clone()), Some(query.clone())];
     let first = acquire_wire(&host, &slots, &tag, 1, None, &limits).await;
     let second = acquire_wire(&host, &slots, &tag, 1, None, &limits).await;
-    let mut waiting = Box::pin(acquire_wire(&host, &slots, &tag, 1, None, &limits));
-    assert!(poll(waiting.as_mut()).is_pending());
-    assert_eq!(bucket.available(), 0);
-    drop(waiting);
+    {
+        let mut waiting = std::pin::pin!(acquire_wire(&host, &slots, &tag, 1, None, &limits));
+        assert!(poll(waiting.as_mut()).is_pending());
+        assert_eq!(bucket.available(), 0);
+    }
     assert_eq!(bucket.available(), 1);
     drop((first, second));
     assert_eq!(
