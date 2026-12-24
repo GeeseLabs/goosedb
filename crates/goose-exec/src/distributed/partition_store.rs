@@ -2653,15 +2653,15 @@ impl ShufflePartitionStore {
         if target_bytes == 0 {
             return Ok(0);
         }
-        let attempts: Vec<Arc<AttemptPartitions>> = self
+        let mut attempts: Vec<Arc<AttemptPartitions>> = self
             .attempts
             .lock()
             .iter()
-            .filter(|&(&(j, _), attempt)| {
-                j == job_id && attempt.sealed.load(Ordering::Acquire) && !attempt.consume_once
-            })
+            .filter(|&(&(j, _), attempt)| j == job_id && !attempt.consume_once)
             .map(|(_, attempt)| Arc::clone(attempt))
             .collect();
+        // Prefer evicting already-sealed attempts before active unsealed producers.
+        attempts.sort_by_key(|a| !a.sealed.load(Ordering::Acquire));
         let mut selected: Vec<(Arc<AttemptPartitions>, usize, usize, ChunkPayload)> = Vec::new();
         let mut remaining = target_bytes;
         for attempt in attempts {
@@ -2849,6 +2849,14 @@ impl ShufflePartitionStore {
                         self.evict_for_headroom(job_id, attempt, evict_target)
                     })?;
                     if evicted > 0 {
+                        continue;
+                    }
+                    if self.reservoir.has_inflight_slots() {
+                        MutexGuard::unlocked(&mut users, || {
+                            self.reservoir
+                                .wait_for_slot_or_space(Duration::from_millis(5));
+                        });
+                        evicted_once = false;
                         continue;
                     }
                 }
