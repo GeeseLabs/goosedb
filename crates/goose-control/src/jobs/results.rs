@@ -695,7 +695,7 @@ impl ColStatsAcc {
                 self.num_distinct.len(),
                 has_num.then(|| fmt_num_stat(self.num_min)),
                 has_num.then(|| fmt_num_stat(self.num_max)),
-                has_num.then(|| self.num_sum / (self.non_null as f64)),
+                has_num.then_some(self.num_sum / (self.non_null as f64)),
                 histogram,
                 None,
             )
