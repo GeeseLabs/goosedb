@@ -15,6 +15,9 @@ sidebar: false
 prev:
   text: "Zero C++ changed: building a three-tier cross-stage runtime filter in pure SQL on duckdb-scales-zero"
   link: /blog/2026/pure-sql-runtime-filter
+next:
+  text: "Memory safety by proof, not cardinality guesses"
+  link: /blog/2026/memory-safety-by-proof
 ---
 
 This week we stopped adding new operators to GooseDB and spent the whole stretch taking things out instead. We trimmed `LogicalPlan` from 21 variants down to 13, cut `Expr` from 22 down to 18, removed online data-file sampling from the planner, wired kill switches onto every specialized fast path in the execution engine, and deleted three fast paths that failed to clear a 5% bar — only to bring two of them back two days later in a cleaner shape. **Adding a shortcut is easy; shrinking a compiler is hard.**
