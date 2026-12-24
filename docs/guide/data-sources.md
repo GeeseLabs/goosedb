@@ -38,7 +38,7 @@ COPY (SELECT * FROM sample.tpch.orders)
 TO './exports/orders.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');
 
 COPY (SELECT * FROM sample.tpch.orders)
-TO './exports/orders_by_status/' (FORMAT PARQUET, PARTITION_BY (o_orderstatus), MODE OVERWRITE);
+TO './exports/orders_by_status/' (FORMAT PARQUET, PARTITION_BY (o_orderstatus), OVERWRITE true);
 
 COPY (SELECT * FROM sample.market.instruments)
 TO './exports/instruments.jsonl' (FORMAT JSONL);

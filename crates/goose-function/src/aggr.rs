@@ -110,6 +110,11 @@ impl AggregateDescriptor {
             AggFunc::BitAndAgg | AggFunc::BitOrAgg | AggFunc::BitXorAgg if matches!(arg_types, [t] if t.is_integer() || *t == DataType::Null) => {
                 Ok(arg_types[0].clone())
             }
+            AggFunc::Median
+                if matches!(arg_types, [DataType::Date32 | DataType::TimestampMicros]) =>
+            {
+                Ok(arg_types[0].clone())
+            }
             AggFunc::Median if matches!(arg_types, [t] if t.is_numeric() || *t == DataType::Null) => {
                 Ok(DataType::Float64)
             }

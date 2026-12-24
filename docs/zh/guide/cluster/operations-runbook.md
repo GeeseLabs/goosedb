@@ -48,6 +48,10 @@ docker compose -f deploy/compose.yaml up -d --scale worker=4
 
 用完后执行 `docker compose -f deploy/compose.yaml down`。该命令保留 Coordinator 的临时卷。如果之前的测试留下了 root 拥有的卷并在启动时遇到 `Permission denied`，可在启动前设置 `COMPOSE_PROJECT_NAME` 为新的项目名，使用新卷。
 
+### 备份或迁移本地 Iceberg 仓库
+
+本地 Iceberg 目录在 `_catalog/` 中记录表的规范化绝对路径。请备份整个仓库，恢复时将仓库挂载到 GooseDB 在宿主机或容器中看到的原路径。如果必须更改路径，请将表导出到新位置并重新注册。直接移动 `_catalog/` 会保留旧路径。
+
 ## 2. 生产级 Kubernetes 部署与健康探针
 
 两个 Deployment 使用带版本标签的镜像 `ghcr.io/geeselabs/goosedb:<tag>`（确保 Coordinator 与 Worker 使用同一版本标签；本地从源码构建可用 `deploy/compose.local.yaml`）。Worker Deployment 默认运行固定静态池（`replicas: 2`）。

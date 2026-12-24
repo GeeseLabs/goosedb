@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use goose_control::ProfileNodeDto;
 use ratatui::Frame;
+use ratatui::buffer::CellWidth as _;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
@@ -459,15 +460,29 @@ fn render_turn_body(
             }
         }
         TurnBody::Error(err) => {
-            for (i, raw) in err.lines().enumerate() {
-                let prefix = if i == 0 { "    ✕ " } else { "      " };
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "{prefix}{}",
-                        truncate_ellipsis(raw, width.saturating_sub(7))
-                    ),
-                    Style::default().fg(theme.err),
-                )));
+            let style = theme.fg(theme.err);
+            // Drop the gutter if it would leave less than one wide glyph.
+            let (mut prefix, indent) = if width >= 8 {
+                ("    ✕ ", "      ")
+            } else {
+                ("", "")
+            };
+            let available = width.saturating_sub(indent.len());
+            for raw in err.lines() {
+                let mut line = prefix.to_owned();
+                prefix = indent;
+                let mut used = 0;
+                for glyph in Span::raw(raw).styled_graphemes(style) {
+                    let w = usize::from(glyph.symbol.cell_width());
+                    if used > 0 && used + w > available {
+                        lines.push(Line::styled(line, style));
+                        line = indent.to_owned();
+                        used = 0;
+                    }
+                    line.push_str(glyph.symbol);
+                    used += w;
+                }
+                lines.push(Line::styled(line, style));
             }
         }
         TurnBody::Cancelled => {

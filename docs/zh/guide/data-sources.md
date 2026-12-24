@@ -57,7 +57,7 @@ GROUP BY filename;
 
 -- CSV / TSV：自动识别 .gz 与 .zst 压缩流并并行解析记录块
 SELECT *
-FROM read_csv('./raw/*.csv.gz', delim = ',', header = true, nullstr = 'N/A', ignore_errors = true);
+FROM read_csv('./raw/*.csv.gz', delimiter = ',', header = true, nullstr = 'N/A', ignore_errors = true);
 
 -- JSON Lines：嵌套结构自动提升为 Variant 类型
 SELECT CAST(payload['service'] AS VARCHAR) AS svc, COUNT(*) AS cnt
@@ -66,7 +66,7 @@ GROUP BY ALL;
 
 -- 写出分区 Parquet（支持 fast_query、balanced、compact_archive 编码配置档）
 COPY (SELECT * FROM sample.tpch.orders)
-TO './exports/orders/' (FORMAT PARQUET, PARTITION_BY (o_orderstatus), PROFILE 'balanced', MODE OVERWRITE);
+TO './exports/orders/' (FORMAT PARQUET, PARTITION_BY (o_orderstatus), PROFILE 'balanced', OVERWRITE true);
 ```
 
 ### 将文件目录挂载为 `Catalog`
@@ -90,18 +90,18 @@ SELECT COUNT(*) FROM raw.default.daily_clicks;
 
 GooseDB 原生读取 Apache Iceberg v1–v3 表（涵盖分区清单裁剪、v2 位置/等值删除文件与 v3 Puffin 删除向量），并支持写入 v2 与 v3 表（默认写入 **`FORMAT_VERSION = 3`**）。根据元数据管理方式，共有四种接入模式。
 
-### 1. 路径直读、快照回溯与 `COPY` 写出
+### 1. 路径直读、快照回溯与写入
 
 无需预先配置 `Catalog`，直接按本地或对象存储表根目录读写 Iceberg 表，或按 `snapshot_id` 执行时间旅行查询：
 
 ```sql
--- 将查询结果直接写出为 Iceberg v3 表（如需 v2 可加 FORMAT_VERSION 2）
-COPY (SELECT * FROM sample.tpch.orders)
-TO './warehouse/orders' (FORMAT ICEBERG, MODE OVERWRITE);
+-- 在指定路径创建 Iceberg v3 表，先写入普通订单
+CREATE TABLE orders USING ICEBERG LOCATION './warehouse/orders' AS
+SELECT * FROM sample.tpch.orders WHERE o_orderpriority <> '1-URGENT';
 
--- 追加新快照
-COPY (SELECT * FROM sample.tpch.orders WHERE o_orderpriority = '1-URGENT')
-TO './warehouse/orders' (FORMAT ICEBERG, MODE APPEND);
+-- 在同一会话中追加紧急订单，生成新快照
+INSERT INTO orders
+SELECT * FROM sample.tpch.orders WHERE o_orderpriority = '1-URGENT';
 
 -- 读取最新快照或指定历史快照
 SELECT COUNT(*) FROM read_iceberg('./warehouse/orders');

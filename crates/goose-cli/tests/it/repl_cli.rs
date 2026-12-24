@@ -422,6 +422,64 @@ fn connect_switches_local_and_remote_sessions_with_fresh_workspaces() {
     assert!(!output.contains("fixture-token"));
 }
 
+#[test]
+fn temporal_sql_preserves_types_and_resolves_zone_aliases() {
+    let home = CliFixture::new();
+    let sql = "SELECT median(d) AS day, strftime(median(t) AT TIME ZONE 'US/Eastern',
+                      '%a %b %e %I:%M %p') AS local_time
+               FROM (VALUES (DATE '2024-01-01', CAST('2024-01-01 23:00' AS TIMESTAMP)),
+                            (DATE '2024-01-03', CAST('2024-01-02 01:00' AS TIMESTAMP))) v(d, t)";
+    let output = pipe(command(&home.0), &["--format", "csv", sql], "");
+    assert_eq!(output, "day,local_time\n2024-01-02,Mon Jan  1 07:00 PM\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn inline_terminal_keeps_wide_table_cells_aligned() {
+    let home = CliFixture::new();
+    let result = Command::new("python3")
+        .args([
+            "-B",
+            "-c",
+            r#"
+import fcntl, os, pty, re, struct, sys, termios
+sys.path.insert(0, sys.argv[1])
+from repl_terminal import wait_for, strip_ansi
+
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
+    os.execv(sys.argv[2], [sys.argv[2], "sql", "--no-workspace"])
+try:
+    data = bytearray()
+    wait_for(fd, b"F1 Help", data, 0, plain=True)
+    start = len(data)
+    os.write(fd, "SELECT '北京市' AS city UNION ALL SELECT 'London';\r".encode())
+    wait_for(fd, b"2 rows", data, start, plain=True)
+    screen = strip_ansi(bytes(data[start:])).decode()
+    city = re.search(r"│ 北京市( +)│", screen)
+    assert city and f"│ London{city[1]}│" in screen, screen
+finally:
+    os.close(fd)
+    os.waitpid(pid, 0)
+"#,
+        ])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it"))
+        .arg(env!("CARGO_BIN_EXE_goose"))
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("TERM", "xterm-256color")
+        .env("GOOSE_HISTORY", "off")
+        .env_remove("GOOSE_CONNECT")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn real_terminal_switches_backend_continues_blocks_and_erases_progress() {

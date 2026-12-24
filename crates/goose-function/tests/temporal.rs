@@ -488,6 +488,28 @@ fn extract_epoch_and_unix_time_cover_the_supported_range() {
 }
 
 #[test]
+fn timestamp_minutes_with_optional_offset() {
+    for (clock, expected) in [
+        ("23:00", 23 * HOUR),
+        ("00:15Z", HOUR / 4),
+        ("00:00+02:30", -5 * HOUR / 2),
+        ("23:30-01:30", 25 * HOUR),
+        ("01:00+01", 0),
+    ] {
+        assert_eq!(
+            parse_timestamp_literal(&format!("1970-01-01 {clock}")),
+            Some(expected)
+        );
+    }
+    for clock in ["24:00", "12:60", "12:30:", "12:30.5", "12:30+24"] {
+        assert_eq!(
+            parse_timestamp_literal(&format!("1970-01-01T{clock}")),
+            None
+        );
+    }
+}
+
+#[test]
 fn strftime_and_strptime_round_trip_calendar_extremes() {
     let full = "%Y-%m-%d %H:%M:%S.%f";
     let round_trips = [
@@ -515,6 +537,12 @@ fn strftime_and_strptime_round_trip_calendar_extremes() {
     );
     let formatted = [
         (at(D_2000_12_31), "%j %u %w %%", "366 7 0 %"),
+        (
+            at(D_2000_12_31),
+            "%a %A %b %h %B",
+            "Sun Sunday Dec Dec December",
+        ),
+        (at(D_1900_01_01), "%A %B %e", "Monday January  1"),
         (at(D_2000_02_29), "%F %T", "2000-02-29 00:00:00"),
         (-1, "%y|%e|%I %p", "69|31|11 PM"),
         (at(1) + 30 * 60_000_000, "%e %I:%M %p", " 2 12:30 AM"),

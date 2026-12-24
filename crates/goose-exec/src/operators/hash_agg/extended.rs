@@ -96,7 +96,7 @@ enum State {
         quantile: Option<f64>,
     },
     Samples {
-        samples: Vec<f64>,
+        samples: Vec<u64>,
         quantile: Option<f64>,
     },
 }
@@ -216,7 +216,7 @@ impl ExtendedAgg {
             State::UddSketch { sketch, .. } => sketch.estimated_size(),
             State::Samples { samples, .. } => samples
                 .capacity()
-                .saturating_mul(std::mem::size_of::<f64>()),
+                .saturating_mul(std::mem::size_of::<u64>()),
         };
         // Emission and driver-state merges may temporarily own a second copy.
         std::mem::size_of::<Self>().saturating_add(dynamic.saturating_mul(2))
@@ -309,10 +309,10 @@ impl ExtendedAgg {
                 match value.numeric_f64_at(row) {
                     Some(None) => {}
                     Some(Some(x)) => {
-                        if samples.len() >= MAX_VALUE_BYTES / std::mem::size_of::<f64>() {
+                        if samples.len() >= MAX_VALUE_BYTES / std::mem::size_of::<u64>() {
                             self.overflow = true;
                         } else {
-                            samples.push(f64::from_bits(goose_ir::types::canonical_f64_bits(x)));
+                            samples.push(float_key(x));
                         }
                     }
                     None => self.add(&value.scalar_at(row), None),
@@ -618,7 +618,7 @@ impl ExtendedAgg {
                     return;
                 }
                 if let Some(value) = quantile_sample(value) {
-                    if samples.len() >= MAX_VALUE_BYTES / std::mem::size_of::<f64>() {
+                    if samples.len() >= MAX_VALUE_BYTES / std::mem::size_of::<u64>() {
                         self.overflow = true;
                     } else {
                         samples.push(value);
@@ -725,7 +725,7 @@ impl ExtendedAgg {
                     unreachable!()
                 };
                 if samples.len().saturating_add(src.len())
-                    > MAX_VALUE_BYTES / std::mem::size_of::<f64>()
+                    > MAX_VALUE_BYTES / std::mem::size_of::<u64>()
                 {
                     self.overflow = true;
                 } else {
@@ -1051,23 +1051,47 @@ impl ExtendedAgg {
             } if !samples.is_empty() => {
                 let mut samples = samples.clone();
                 let (lo, hi, fraction) = quantile_index(samples.len(), *quantile);
-                let (lower, upper, _) = samples.select_nth_unstable_by(hi, f64::total_cmp);
-                let value = if lo == hi {
+                let (lower, upper, _) = samples.select_nth_unstable(hi);
+                let lower = if lo == hi {
                     *upper
                 } else {
-                    let lower = lower.iter().copied().max_by(f64::total_cmp).unwrap();
-                    interpolate(lower, *upper, fraction)
+                    *lower.iter().max().unwrap()
                 };
-                ScalarValue::Float64(value)
+                quantile_result(dt, lower, *upper, fraction)
             }
             State::Samples { .. } => null(),
         })
     }
 }
 
-// Normalize NaNs and signed zero for identical ranks in quickselect and spill radix order.
-pub(super) fn quantile_sample(value: &ScalarValue) -> Option<f64> {
-    scalar_as_f64(value).map(|x| f64::from_bits(goose_ir::types::canonical_f64_bits(x)))
+// Quickselect and spill radix selection share unsigned, order-preserving keys.
+// Flip the sign bit for temporal values to keep every microsecond exact.
+const SIGN: u64 = 1 << 63;
+
+fn float_key(value: f64) -> u64 {
+    let bits = goose_ir::types::canonical_f64_bits(value);
+    if bits & SIGN == 0 { bits ^ SIGN } else { !bits }
+}
+
+pub(super) fn quantile_sample(value: &ScalarValue) -> Option<u64> {
+    match value {
+        ScalarValue::Date32(days) => Some((i64::from(*days) as u64) ^ SIGN),
+        ScalarValue::TimestampMicros(us) => Some((*us as u64) ^ SIGN),
+        _ => scalar_as_f64(value).map(float_key),
+    }
+}
+
+pub(super) fn quantile_result(dt: &DataType, lo: u64, hi: u64, fraction: f64) -> ScalarValue {
+    // Temporal MEDIAN rounds a fractional day or microsecond toward the earlier instant.
+    let midpoint = || (lo.midpoint(hi) ^ SIGN) as i64;
+    match dt {
+        DataType::Date32 => ScalarValue::Date32(midpoint() as i32),
+        DataType::TimestampMicros => ScalarValue::TimestampMicros(midpoint()),
+        _ => {
+            let decode = |key: u64| f64::from_bits(if key & SIGN == 0 { !key } else { key ^ SIGN });
+            ScalarValue::Float64(interpolate(decode(lo), decode(hi), fraction))
+        }
+    }
 }
 
 pub(super) fn quantile_index(count: usize, q: f64) -> (usize, usize, f64) {
@@ -1078,7 +1102,7 @@ pub(super) fn quantile_index(count: usize, q: f64) -> (usize, usize, f64) {
     (lo, hi, index.fract())
 }
 
-pub(super) fn interpolate(lo: f64, hi: f64, fraction: f64) -> f64 {
+fn interpolate(lo: f64, hi: f64, fraction: f64) -> f64 {
     if fraction == 0.0 || lo == hi {
         lo
     } else {

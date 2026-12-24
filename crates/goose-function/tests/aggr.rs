@@ -171,6 +171,16 @@ fn specialized_aggregates_check_arity_and_argument_types() {
         (AggFunc::Median, vec![DataType::Null], Ok(double.clone())),
         (
             AggFunc::Median,
+            vec![DataType::Date32],
+            Ok(DataType::Date32),
+        ),
+        (
+            AggFunc::Median,
+            vec![DataType::TimestampMicros],
+            Ok(DataType::TimestampMicros),
+        ),
+        (
+            AggFunc::Median,
             vec![DataType::Utf8],
             Err(ErrorCode::InvalidSql),
         ),

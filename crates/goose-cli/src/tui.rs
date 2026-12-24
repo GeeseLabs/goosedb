@@ -51,6 +51,7 @@ use ratatui::Terminal;
 use ratatui::TerminalOptions;
 use ratatui::Viewport;
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::CellWidth as _;
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::Widget as _;
 
@@ -209,6 +210,17 @@ impl TerminalSession {
             let h = chunk.len() as u16;
             self.terminal.insert_before(h, |buf| {
                 Paragraph::new(chunk.to_vec()).render(buf.area, buf);
+                // insert_before prints every cell, including blanks covered by wide glyphs.
+                // Keep the buffer coordinates but emit no text for those trailing cells.
+                for row in buf.content.chunks_mut(usize::from(buf.area.width.max(1))) {
+                    let mut cells = row.iter_mut();
+                    while let Some(cell) = cells.next() {
+                        let covered = cell.cell_width().saturating_sub(1);
+                        for trailing in cells.by_ref().take(usize::from(covered)) {
+                            trailing.set_symbol("").set_style(cell.style());
+                        }
+                    }
+                }
             })?;
         }
         Ok(())

@@ -887,7 +887,9 @@ fn parse_time_zone(tz: &str) -> exn::Result<jiff::tz::TimeZone, FunctionError> {
     {
         return Ok(jiff::tz::TimeZone::UTC);
     }
-    if let Ok(zone) = jiff::tz::TimeZone::get(s) {
+    if let Ok(zone) =
+        jiff::tz::TimeZone::get(s).or_else(|_| jiff::tz::TimeZoneDatabase::bundled().get(s))
+    {
         return Ok(zone);
     }
     if let Some(offset) = parse_fixed_offset(s) {

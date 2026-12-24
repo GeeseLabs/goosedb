@@ -49,6 +49,10 @@ docker compose -f deploy/compose.yaml up -d --scale worker=4
 
 Run `docker compose -f deploy/compose.yaml down` when finished. This keeps the coordinator scratch volume. If startup fails with `Permission denied` on a root-owned volume from an earlier run, set `COMPOSE_PROJECT_NAME` to a fresh project name before starting to get a new volume.
 
+### Back up or relocate a local Iceberg warehouse
+
+Local Iceberg catalogs store canonical table paths in `_catalog/`. Back up the entire warehouse and restore it at the same absolute path seen by GooseDB on the host or inside the container. If the path must change, export the tables to the new location and register them there. Moving `_catalog/` alone leaves the old paths in place.
+
 ## 2. Production Kubernetes Rollout
 
 Both Deployments pull the versioned release image `ghcr.io/geeselabs/goosedb:<tag>` (replace `<tag>` with a pinned release tag matching coordinator and workers). The worker Deployment runs a fixed static pool (`replicas: 2` by default).

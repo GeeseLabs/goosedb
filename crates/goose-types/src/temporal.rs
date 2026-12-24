@@ -222,24 +222,28 @@ pub fn parse_iso_timestamp_micros(raw: &str) -> Result<i64, IrError> {
         time
     };
     let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
-    let mut parts = clock.split(':');
-    let hours: i64 = parts
-        .next()
-        .and_then(|n| n.parse().ok())
+    let (hours, rest) = clock.split_once(':').ok_or_else(invalid)?;
+    let (minutes, seconds) = match rest.split_once(':') {
+        Some(parts) => parts,
+        None if hours.len() == 2 && rest.len() == 2 && fraction.is_empty() => (rest, "00"),
+        None => return Err(invalid()),
+    };
+    let hours: i64 = hours
+        .parse()
+        .ok()
         .filter(|n| (0..24).contains(n))
         .ok_or_else(invalid)?;
-    let minutes: i64 = parts
-        .next()
-        .and_then(|n| n.parse().ok())
+    let minutes: i64 = minutes
+        .parse()
+        .ok()
         .filter(|n| (0..60).contains(n))
         .ok_or_else(invalid)?;
-    let seconds: i64 = parts
-        .next()
-        .and_then(|n| n.parse().ok())
+    let seconds: i64 = seconds
+        .parse()
+        .ok()
         .filter(|n| (0..60).contains(n))
         .ok_or_else(invalid)?;
-    if parts.next().is_some()
-        || fraction.len() > 9
+    if fraction.len() > 9
         || (time.contains('.') && fraction.is_empty())
         || !fraction.bytes().all(|c| c.is_ascii_digit())
     {

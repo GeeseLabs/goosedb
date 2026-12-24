@@ -704,6 +704,37 @@ fn inline_mode_flushes_scrollback_incrementally_and_tracks_overlay_height() {
 }
 
 #[test]
+fn narrow_scrollback_preserves_unicode_error_suggestions() {
+    let (mut app, _) = sample_app();
+    let message = "Unknown column '北京'; did you mean '北京市'?";
+    for width in [7, 13, 22, 40] {
+        app.editor.set_text("SELECT 北京;");
+        app.handle_key(key(KeyCode::Enter), 10);
+        app.take_pending_scrollback(width);
+        app.handle_backend_event(
+            BackendEvent::Error {
+                message: message.into(),
+                interrupted: false,
+            },
+            20,
+        );
+        let lines = app.take_pending_scrollback(width);
+        assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
+        let text: String = lines
+            .iter()
+            .map(|line| {
+                let line = line.to_string();
+                line.strip_prefix("    ✕ ")
+                    .or_else(|| line.strip_prefix("      "))
+                    .unwrap_or(&line)
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(text, message);
+    }
+}
+
+#[test]
 fn inline_table_renders_rounded_box_waterfill_head_tail_elision_and_empty_state() {
     let (mut app, local) = sample_app();
     let _ = app.take_pending_scrollback(100);
