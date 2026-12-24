@@ -1007,10 +1007,11 @@ fn curve_key(spec: &SortSpec<'_>, columns: &[FlatVector], row: usize) -> u64 {
         let v = coordinate(columns[i].get_scalar(row)).saturating_sub(lo);
         let width = hi.saturating_sub(lo).max(1);
         let delta = v.min(width);
-        axes[i] = delta.checked_mul(max as u128).map_or_else(
-            || (delta as f64 / width as f64 * max as f64) as u64,
-            |x| (x / width) as u64,
-        );
+        axes[i] = if let Some(x) = delta.checked_mul(max as u128) {
+            (x / width) as u64
+        } else {
+            (delta as f64 / width as f64 * max as f64) as u64
+        };
     }
     if spec.work.strategy == CompactionStrategy::Hilbert && n > 1 {
         // Skilling's axes-to-transpose transform, then Gray encode.
