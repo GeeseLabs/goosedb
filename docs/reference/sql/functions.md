@@ -2,6 +2,32 @@
 
 GooseDB provides vectorized scalar, aggregate, window, and table functions across numeric, string, temporal, binary, and semi-structured `Variant` columns. See [SQL Type Rules](./type-rules.md) for overload resolution and implicit widening, and [Query Syntax](./queries.md) for clause grammar.
 
+**Quick Jump:** [Numeric & Math](#numeric-math) · [String, Binary & Regex](#string-binary-regex) · [Date, Timestamp & Time-Series](#date-timestamp-time-series) · [Conditional, Null, Type, Hash & Encoding](#conditional-null-type-hash-encoding) · [Array, Map & Variant](#array-map-variant) · [Aggregate Functions](#aggregate-functions) · [Window Functions](#window-functions) · [Table Functions](#table-functions)
+
+## Quick Runnable Examples
+
+```sql
+-- Numeric & safe arithmetic
+SELECT 7 DIV 2 AS quot, MOD(-7, 2) AS rem, ROUND(12.345, 2) AS rounded, DIV0(10, 0) AS safe_div;
+-- -> 3, -1, 12.35, 0
+
+-- String, regex & binary
+SELECT SPLIT_PART('us-east-1', '-', 2) AS region_part,
+       REGEXP_EXTRACT('order_2026_09', 'order_([0-9]{4})', 1) AS yr,
+       OCTET_LENGTH(UNHEX('deadbeef')) AS bytes;
+-- -> 'east', '2026', 4
+
+-- Temporal & time-series binning (UTC)
+SELECT DATE_BIN(INTERVAL '15 minutes', TIMESTAMP '2026-12-24 09:22:10') AS bucket,
+       DATE_DIFF('day', DATE '2026-12-01', DATE '2026-12-24') AS days;
+-- -> 2026-12-24 09:15:00, 23
+
+-- Semi-structured Variant & MAP
+SELECT OBJECT_KEYS(PARSE_JSON('{"b":2,"a":1}')) AS keys,
+       JSON_EXTRACT(PARSE_JSON('{"items":[10,20,30]}'), '$.items[-1]')::INT AS last_item;
+-- -> ["a","b"], 30
+```
+
 ## Numeric & Math
 
 Arithmetic functions check integer and decimal overflow (`SQLSTATE 22003`) and division by zero (`22012`). Mixed exact and floating-point operands widen to `Float64`.

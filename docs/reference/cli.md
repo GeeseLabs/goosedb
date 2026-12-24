@@ -1,6 +1,28 @@
 # CLI Reference (`goose`)
 
-The single `goose` binary runs interactive and batch SQL, coordinates distributed HTTP clusters, executes worker stages, captures operator profiles, manages remote jobs, and validates `Goosefile` workspaces. Passing a warehouse path or SQL string directly to `goose` invokes `goose sql` automatically.
+The single `goose` binary runs interactive and batch SQL, coordinates distributed HTTP clusters, executes worker stages, captures operator profiles, manages remote jobs, serves MCP tools, and validates/reloads `Goosefile` workspaces. Passing a warehouse path or SQL string directly to `goose` invokes `goose sql` automatically.
+
+**Quick Jump:** [Subcommands](#subcommands-overview) · [Global Flags](#global-flags) · [Subcommand Flags](#subcommand-flags) · [`goose.toml` Config](#goose-toml-configuration-precedence) · [Output & Exit Codes](#output-formats-exit-codes) · [REPL Dot-Commands](#interactive-repl-dot-commands)
+
+## Everyday CLI Examples
+
+```sh
+# Query local Parquet/Iceberg or built-in sample data
+goose "SELECT o_orderstatus, COUNT(*) FROM sample.tpch.orders GROUP BY 1" --format markdown
+
+# Inspect schema & column stats as structured JSON
+goose inspect ./exports/orders.parquet --format json --sample 3
+
+# Launch local Web Console with live Goosefile watch-reload
+goose ui -w ./Goosefile.toml --watch
+
+# Trigger atomic config reload on a running coordinator
+goose workspace reload --url http://127.0.0.1:8080 --token "$GOOSE_ADMIN_TOKEN"
+
+# Capture a query profile and export a redacted, size-bounded .gprof.jsonl
+goose perf --out ./capture "CALL sample_query('tpch', 9)"
+goose perf export ./capture --no-sql --max-bytes 4MiB --out share.gprof.jsonl
+```
 
 ## Subcommands Overview
 
@@ -10,14 +32,14 @@ The single `goose` binary runs interactive and batch SQL, coordinates distribute
 | `goose mcp` | Serve bounded SQL and catalog tools over standard input and output. |
 | `goose copy` | Copy a local file or `stdin` (`-`) into a local or remote table. |
 | `goose sql` (default) | Interactive SQL REPL (invoked directly by bare `goose`) and non-interactive local or remote query runner. |
-| `goose ui` | Opens the local Web Console on `127.0.0.1`. |
-| `goose serve` | Starts the HTTP/1.1 Jobs API coordinator, Prometheus `/metrics`, and embedded Web Console. |
+| `goose ui` | Opens the local Web Console on `127.0.0.1` (supports `--watch` hot reload). |
+| `goose serve` | Starts the HTTP/1.1 Jobs API coordinator, Prometheus `/metrics`, and embedded Web Console (supports `--watch`). |
 | `goose worker` | Starts a stateless distributed execution worker (`--join`) or manages registered workers (`list`, `drain`, `undrain`). |
-| `goose perf` | Captures an offline HTML/SVG execution, CPU, and memory timeline for one query, or re-exports a saved capture. |
+| `goose perf` | Captures `goose-profile-v1` (`.gprof.jsonl`), offline HTML/SVG execution, CPU, and memory timelines, or re-exports/compacts saved captures via `goose perf export`. |
 | `goose config` | Displays effective client settings and their configuration sources (`goose config show`). |
 | `goose job` | Lists, inspects, waits on, previews, cancels, or downloads results for remote coordinator jobs. |
 | `goose flock` | Manages shared local Flocks (`up`, `ls`, `status`, `down`) that clients join via `--connect flock://<NAME>`. |
-| `goose workspace` | Validates (`check`), summarizes (`plan`), or compares (`diff`) a declarative `Goosefile`. |
+| `goose workspace` | Manages a declarative `Goosefile` (`init`, `check`, `plan`, `diff`, `schema`, `save`, `reload`). |
 
 ## Global Flags
 

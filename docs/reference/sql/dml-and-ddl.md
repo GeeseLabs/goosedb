@@ -2,6 +2,23 @@
 
 GooseDB creates and drops tables, registers existing Iceberg tables, inserts or copies data, compacts storage with `OPTIMIZE`, and exposes `information_schema` across formats.
 
+**Quick Jump:** [Creating Tables & `TEMP`](#creating-tables-session-temp) · [`INSERT`, `COPY TO` & `COPY FROM`](#insert-copy-to-copy-from) · [Storage & Sink Options](#storage-sink-options) · [`REGISTER TABLE`](#register-table-iceberg) · [Schemas & Views](#create-schema-drop-schema) · [`ALTER TABLE`](#alter-table-iceberg)
+
+## Minimal Runnable Examples
+
+```sql
+-- Create a session TEMP table, load rows, export compressed Parquet, and inspect
+CREATE TEMP TABLE summary AS
+SELECT o_orderstatus AS status, COUNT(*) AS orders
+FROM sample.tpch.orders
+GROUP BY 1;
+
+COPY (SELECT * FROM summary ORDER BY orders DESC)
+TO './summary.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD(3)');
+
+DESCRIBE './summary.parquet';
+```
+
 ## Creating Tables & Session `TEMP`
 
 ```sql

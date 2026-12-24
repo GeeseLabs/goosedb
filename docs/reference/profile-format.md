@@ -33,6 +33,17 @@ description: Specification for the goose-profile-v1 NDJSON execution profile for
 5. **`summary` (optional terminal line)**
    - Final execution outcome and metrics: `{ status, wall_ms, error?, query_timing_ns?, operators: { "<node_id>": MetricsDto }, shuffle?, stage_memory?, memory_summary?, groups?, driver_intervals?, dropped_intervals?, window_us? }`.
 
+## Minimal `.gprof.jsonl` Example
+
+Each line is one standalone JSON object discriminated by `"t"`:
+
+```json
+{"t":"header","format":"goose-profile-v1","schema_version":1,"capabilities":["dag","flow","memory"],"redacted":false,"query":{"id":"job_01J...","hash":"9c4a12f0","sql":"SELECT COUNT(*) FROM orders","routing_mode":"LocalScaleUp","sample_ms":20},"nodes":[{"id":"op_0","parent_id":null,"children":["op_1"],"kind":"HashAgg","label":"HashAgg (global)","pipeline":1,"local_operator_ids":["0"]},{"id":"op_1","parent_id":"op_0","children":[],"kind":"ParquetScan","label":"Scan orders","table":"orders","pipeline":0,"local_operator_ids":["1"]}]}
+{"t":"tick","t_ms":20,"worker":"local","ops":[["op_1",0,65536,0,524288],["op_0",65536,0,524288,0]],"mem_bytes":4194304,"disk_bytes":0,"s3_bytes_read":0,"cpu_busy":3.8}
+{"t":"mem","t_ms":20,"worker":"local","rss_bytes":134217728,"allocated_bytes":16777216,"resident_bytes":33554432}
+{"t":"summary","status":"SUCCEEDED","wall_ms":42,"operators":{"op_0":{"rows_in":65536,"rows_out":1,"wall_ns":4100000},"op_1":{"rows_in":0,"rows_out":65536,"wall_ns":36500000}}}
+```
+
 ## Size Control & Deterministic Compaction
 
 Every `goose-profile-v1` export enforces a configurable byte budget (default **`16 MiB`**, configurable via `--max-bytes <SIZE>` in CLI or `?max_bytes=<bytes>` on HTTP up to `64 MiB`). If the raw document exceeds the budget, the writer compacts deterministically in stages while always preserving the canonical DAG and terminal summary totals:
