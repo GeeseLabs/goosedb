@@ -2053,3 +2053,187 @@ fn unnamed_projections_preserve_user_ast_names_and_temp_view_local_policy() {
     .unwrap_err();
     assert_eq!(default_err.code, ErrorCode::AccessDenied);
 }
+
+#[test]
+fn copy_from_pushes_column_types_and_read_csv_supports_columns_option() {
+    use std::cell::RefCell;
+
+    struct CaptureCatalog {
+        target_schema: Schema,
+        captured: RefCell<Vec<TableFunctionSpec>>,
+    }
+    impl SchemaProvider for CaptureCatalog {
+        fn table_schema(&self, name: &str) -> Option<Schema> {
+            (name == "orders").then(|| self.target_schema.clone())
+        }
+        fn sink_target(&self, name: &str) -> Option<SinkTableTarget> {
+            (name == "orders").then(|| SinkTableTarget {
+                path: "memory://orders".into(),
+                format: SinkFormat::Memory,
+                partition_by: Vec::new(),
+                options: Default::default(),
+            })
+        }
+        fn resolve_table_function(
+            &self,
+            spec: &TableFunctionSpec,
+        ) -> exn::Result<Option<ResolvedTableSource>, SqlError> {
+            self.captured.borrow_mut().push(spec.clone());
+            Ok(Some(ResolvedTableSource::new(
+                "captured_csv",
+                self.target_schema.clone(),
+            )))
+        }
+    }
+
+    let catalog = CaptureCatalog {
+        target_schema: Schema::new(vec![
+            Field::new("zip", DataType::Utf8, true),
+            Field::new("amount", DataType::Decimal(18, 4), true),
+        ]),
+        captured: RefCell::new(Vec::new()),
+    };
+
+    sql_to_plan("COPY orders FROM './a.csv'", &catalog).unwrap();
+    sql_to_plan("COPY orders FROM './a.csv' (BY POSITION)", &catalog).unwrap();
+    sql_to_plan(
+        "SELECT * FROM read_csv('./a.csv', columns => {'zip': 'VARCHAR', 'amount': 'DECIMAL(18, 4)'})",
+        &catalog,
+    )
+    .unwrap();
+    sql_to_plan(
+        "SELECT * FROM read_csv('./a.csv', types => {zip: 'VARCHAR'})",
+        &catalog,
+    )
+    .unwrap();
+
+    let specs = catalog.captured.borrow();
+    assert_eq!(specs.len(), 4);
+    let TableFunctionSpec::File { options: opt0, .. } = &specs[0] else {
+        panic!("expected File spec");
+    };
+    assert!(opt0.contains(&("column_type".into(), "zip=Utf8".into())));
+    assert!(opt0.contains(&("column_type".into(), "amount=Decimal(18,4)".into())));
+
+    let TableFunctionSpec::File { options: opt1, .. } = &specs[1] else {
+        panic!("expected File spec");
+    };
+    assert!(opt1.contains(&("column_type_pos".into(), "Utf8".into())));
+    assert!(opt1.contains(&("column_type_pos".into(), "Decimal(18,4)".into())));
+
+    let TableFunctionSpec::File { options: opt2, .. } = &specs[2] else {
+        panic!("expected File spec");
+    };
+    assert!(opt2.contains(&("column_type".into(), "zip=Utf8".into())));
+    assert!(opt2.contains(&("column_type".into(), "amount=Decimal(18,4)".into())));
+
+    let TableFunctionSpec::File { options: opt3, .. } = &specs[3] else {
+        panic!("expected File spec");
+    };
+    assert!(opt3.contains(&("column_type".into(), "zip=Utf8".into())));
+
+    // Validation: duplicate columns/types, duplicate keys, non-map, and invalid SQL type fail.
+    for bad in [
+        "SELECT * FROM read_csv('./a.csv', columns => {'a': 'VARCHAR'}, types => {'b': 'INT'})",
+        "SELECT * FROM read_csv('./a.csv', columns => {'a': 'VARCHAR', 'A': 'INT'})",
+        "SELECT * FROM read_csv('./a.csv', columns => 'VARCHAR')",
+        "SELECT * FROM read_csv('./a.csv', columns => {'a': 'NOT_A_TYPE'})",
+    ] {
+        assert_eq!(
+            sql_to_plan(bad, &catalog).unwrap_err().code,
+            ErrorCode::InvalidSql,
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn insert_by_name_aligns_columns_and_ctas_defaults_nullable() {
+    let mut catalog = custom_catalog();
+    catalog.tables.insert(
+        "people".into(),
+        Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("first", DataType::Utf8, true),
+            Field::new("last", DataType::Utf8, true),
+        ]),
+    );
+    catalog.sink_targets.insert(
+        "people".into(),
+        SinkTableTarget {
+            path: "memory://people".into(),
+            format: SinkFormat::Memory,
+            partition_by: Vec::new(),
+            options: Default::default(),
+        },
+    );
+    catalog.tables.insert(
+        "upload".into(),
+        Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("last", DataType::Utf8, true),
+            Field::new("first", DataType::Utf8, true),
+        ]),
+    );
+
+    let stmt = sql_to_plan("INSERT INTO people BY NAME SELECT * FROM upload", &catalog).unwrap();
+    let (LogicalPlan::Project { input, exprs, .. }, _) = sink(&stmt) else {
+        panic!("expected reordered projection");
+    };
+    assert_eq!(
+        *exprs,
+        vec![
+            goose_ir::col_ref(input.schema().field(0)),
+            goose_ir::col_ref(input.schema().field(2)),
+            goose_ir::col_ref(input.schema().field(1)),
+        ]
+    );
+
+    // INSERT OVERWRITE ... BY NAME also binds cleanly.
+    let overwrite = sql_to_plan(
+        "INSERT OVERWRITE people BY NAME SELECT id, last, first FROM upload",
+        &catalog,
+    )
+    .unwrap();
+    let (_, spec) = sink(&overwrite);
+    assert_eq!(spec.write_mode, SinkWriteMode::Overwrite);
+
+    // Mixing explicit column list with BY NAME is rejected.
+    assert!(
+        sql_to_plan(
+            "INSERT INTO people (id, first, last) BY NAME SELECT 1, 'a', 'b'",
+            &catalog
+        )
+        .is_err()
+    );
+
+    // Missing or extra source columns under INSERT BY NAME are rejected clearly.
+    let missing_err = sql_to_plan(
+        "INSERT INTO people BY NAME SELECT id, first FROM upload",
+        &catalog,
+    )
+    .unwrap_err();
+    assert!(
+        missing_err.message.contains("INSERT BY NAME missing"),
+        "{missing_err}"
+    );
+
+    // Schema-less CTAS defaults inferred columns to nullable = true.
+    let ctas = sql_to_plan(
+        "CREATE TEMP TABLE ctas_default AS SELECT 1 AS id, 'abc' AS label",
+        &catalog,
+    )
+    .unwrap();
+    let (input, _) = sink(&ctas);
+    assert!(input.schema().fields.iter().all(|f| f.nullable));
+
+    // Explicit NOT NULL declaration in CTAS is preserved.
+    let ctas_not_null = sql_to_plan(
+        "CREATE TEMP TABLE ctas_strict (id BIGINT NOT NULL, label VARCHAR) AS SELECT 1, 'abc'",
+        &catalog,
+    )
+    .unwrap();
+    let (input, _) = sink(&ctas_not_null);
+    assert!(!input.schema().field(0).nullable);
+    assert!(input.schema().field(1).nullable);
+}

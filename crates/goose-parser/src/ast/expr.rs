@@ -318,6 +318,7 @@ pub enum ExprKind {
     Nested(Box<Expr>),
     Tuple(Vec<Expr>),
     Array(Vec<Expr>),
+    Map(Vec<(Expr, Expr)>),
     Subquery(Box<Query>),
     Exists {
         subquery: Box<Query>,

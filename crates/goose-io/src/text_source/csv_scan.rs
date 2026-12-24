@@ -40,6 +40,8 @@ struct CsvFile {
     columns: Option<CsvColumns>,
     // Unclaimed bytes begin at base; the next read starts at base + pending.len().
     base: u64,
+    line: usize,
+    line_prev_cr: bool,
     pending: BytesMut,
     local: Option<AdmittedFile>,
     decoded: Option<Box<dyn std::io::BufRead + Send>>,
@@ -232,7 +234,11 @@ impl CsvFiles {
                     && active.template.options.has_header()
                     && active.columns.is_none()
                 {
-                    exn::bail!(IoError::data_corruption("CSV/TSV file has no header row"));
+                    exn::bail!(IoError::data_corruption(format_csv_error(
+                        &active.template.file_key,
+                        1,
+                        "CSV/TSV file has no header row",
+                    )));
                 }
                 self.active = None;
             }
@@ -265,6 +271,8 @@ impl CsvFile {
             scanner: Some(scanner),
             columns: None,
             base: 0,
+            line: 1,
+            line_prev_cr: false,
             pending: BytesMut::new(),
             local,
             decoded: None,
@@ -374,7 +382,9 @@ impl CsvFile {
             let scanner = self.scanner.take().expect("active CSV scanner");
             let (_, spans) = scanner.finish_checked()?;
             // Skip any leading records or BOM even if no output row is complete yet.
-            self.pending.advance((range.0 - self.base) as usize);
+            let skip = (range.0 - self.base) as usize;
+            self.line += csv::count_newlines(&self.pending[..skip], &mut self.line_prev_cr);
+            self.pending.advance(skip);
             self.base = range.0;
             self.consume_range(spans.into_iter().next())
         } else {
@@ -389,7 +399,9 @@ impl CsvFile {
         let Some((start, end)) = range else {
             return Ok(None);
         };
-        self.pending.advance((start - self.base) as usize);
+        let skip = (start - self.base) as usize;
+        self.line += csv::count_newlines(&self.pending[..skip], &mut self.line_prev_cr);
+        self.pending.advance(skip);
         let raw = self.pending.split_to((end - start) as usize).freeze();
         self.base = end;
         if raw.is_empty() {
@@ -410,8 +422,14 @@ impl CsvFile {
             let mut cursor =
                 CsvCursor::new(&raw, options.delimiter_for(self.template.format), options);
             cursor.pos = 0;
+            cursor.line = self.line;
+            cursor.record_line = self.line;
+            cursor.line_prev_cr = self.line_prev_cr;
             let mut fields = CsvRecord::default();
-            if !cursor.next_fields(&mut fields, !options.has_header() && options.ignore_errors)? {
+            if !cursor
+                .next_fields(&mut fields, !options.has_header() && options.ignore_errors)
+                .map_err(|e| wrap_csv_error(&self.template.file_key, cursor.record_line, e))?
+            {
                 return Ok(None);
             }
             self.columns = Some(CsvColumns::from_record(
@@ -422,6 +440,7 @@ impl CsvFile {
             )?);
             if options.has_header() {
                 let consumed = cursor.pos;
+                self.line += csv::count_newlines(&raw[..consumed], &mut self.line_prev_cr);
                 raw.advance(consumed);
                 start += consumed as u64;
             }
@@ -429,14 +448,17 @@ impl CsvFile {
         if raw.is_empty() {
             return Ok(None);
         }
-        Ok(Some(self.data_morsel(start, end, raw)))
+        let start_line = self.line;
+        self.line += csv::count_newlines(&raw, &mut self.line_prev_cr);
+        Ok(Some(self.data_morsel(start, end, start_line, raw)))
     }
 
-    fn data_morsel(&mut self, start: u64, end: u64, raw: Bytes) -> TextMorsel {
+    fn data_morsel(&mut self, start: u64, end: u64, start_line: usize, raw: Bytes) -> TextMorsel {
         let columns = self.columns.as_ref().expect("CSV columns resolved");
         let mut morsel = self.template.clone();
         morsel.byte_start = start;
         morsel.byte_end = end;
+        morsel.csv_start_line = start_line;
         morsel.file_col_count = columns.count;
         morsel.csv_positions = columns.positions.clone();
         morsel.buffered_text = Some(raw);
@@ -575,10 +597,13 @@ impl CsvFile {
         {
             let cut = (to - start) as usize;
             let prefix = std::mem::take(&mut self.pending);
+            let start_line = self.line;
+            self.line += csv::count_newlines(&prefix, &mut self.line_prev_cr);
+            self.line += csv::count_newlines(&data[..cut], &mut self.line_prev_cr);
             self.pending.extend_from_slice(&data[cut..]);
             self.base = to;
             return Ok(Some(PositionalBlock {
-                morsel: self.data_morsel(from, to, data.slice(..cut)),
+                morsel: self.data_morsel(from, to, start_line, data.slice(..cut)),
                 prefix,
                 first_end: first_end.filter(|&end| end <= cut),
             }));

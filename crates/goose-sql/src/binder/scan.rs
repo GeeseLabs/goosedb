@@ -1376,6 +1376,7 @@ fn bind_file_table_function(
         };
         let key = match (custom, name.as_str()) {
             (false, "null") => "nullstr",
+            (false, "types") => "columns",
             (false, "path" | "location") => "uri",
             (false, "snapshot") => "snapshot_id",
             (false, "from_snapshot") => "from_snapshot_id",
@@ -1468,6 +1469,38 @@ fn bind_file_table_function(
                 };
                 for value in values {
                     options.push((key.to_owned(), text_option_string(value, key)?.to_owned()));
+                }
+            }
+            ("csv" | "tsv", "columns") => {
+                let ExprKind::Map(entries) = &expr.kind else {
+                    exn::bail!(SqlError::invalid_sql(
+                        "'columns' requires a map literal such as {'col': 'VARCHAR'}"
+                    ));
+                };
+                let mut seen_cols = HashSet::new();
+                for (col_expr, ty_expr) in entries {
+                    let col_name = match &col_expr.kind {
+                        ExprKind::Identifier(id) => id.value.as_str(),
+                        _ => text_option_string(col_expr, key)?,
+                    };
+                    if col_name.is_empty() {
+                        exn::bail!(SqlError::invalid_sql(
+                            "'columns' column name cannot be empty"
+                        ));
+                    }
+                    if !seen_cols.insert(col_name.to_ascii_lowercase()) {
+                        exn::bail!(SqlError::invalid_sql(format!(
+                            "Duplicate column override '{col_name}' in '{key}'"
+                        )));
+                    }
+                    let ty_raw = text_option_string(ty_expr, key)?;
+                    let parsed = goose_parser::parse_data_type(ty_raw).map_err(|e| {
+                        SqlError::invalid_sql(format!(
+                            "Invalid SQL type '{ty_raw}' for column '{col_name}': {e}"
+                        ))
+                    })?;
+                    let dt = super::expr::bind_data_type(&parsed)?;
+                    options.push(("column_type".to_owned(), format!("{col_name}={dt}")));
                 }
             }
             _ => exn::bail!(SqlError::invalid_sql(format!(

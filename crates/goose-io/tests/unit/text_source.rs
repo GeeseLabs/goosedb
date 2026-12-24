@@ -1581,3 +1581,188 @@ mod jsonl_tests {
         }
     }
 }
+
+#[test]
+fn csv_lossless_inference_column_types_and_default_nullable() {
+    let data = concat!(
+        "quoted_zip,raw_zip,phone,order_id,bare_zero,decimal_val,iso_date\n",
+        "\"01234\",02139,+8613800138000,12345678901234567890123,0,0.25,0001-01-01\n",
+        "\"56789\",00420,+14155552671,12345678901234567890124,-0,-0.50,2026-01-15\n",
+        "\"00001\",10001,8613800138001,42,7,1.75,2026-02-20\n",
+    );
+    let source = TextTableSource::open_input_bytes(
+        "ids",
+        data.as_bytes().to_vec().into(),
+        Some(TextFormat::Csv),
+        TextScanOptions::default(),
+    )
+    .unwrap();
+    let schema = source.schema();
+    assert_eq!(
+        schema
+            .fields
+            .iter()
+            .map(|f| (&f.name[..], f.data_type.clone(), f.nullable))
+            .collect::<Vec<_>>(),
+        vec![
+            ("quoted_zip", DataType::Utf8, true),
+            ("raw_zip", DataType::Utf8, true),
+            ("phone", DataType::Utf8, true),
+            ("order_id", DataType::Utf8, true),
+            ("bare_zero", DataType::Int64, true),
+            ("decimal_val", DataType::Float64, true),
+            ("iso_date", DataType::Date32, true),
+        ]
+    );
+    let (morsels, _) = source.plan_morsels(None, &[], 64).unwrap();
+    let rows: Vec<_> = morsels
+        .iter()
+        .flat_map(|m| source.read_morsel(m, 64).unwrap())
+        .flat_map(|b| (0..b.num_rows).map(move |i| b.get_row(i)))
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0][0], ScalarValue::Utf8("01234".into()));
+    assert_eq!(rows[0][1], ScalarValue::Utf8("02139".into()));
+    assert_eq!(rows[0][2], ScalarValue::Utf8("+8613800138000".into()));
+    assert_eq!(
+        rows[0][3],
+        ScalarValue::Utf8("12345678901234567890123".into())
+    );
+    assert_eq!(
+        rows[1][3],
+        ScalarValue::Utf8("12345678901234567890124".into())
+    );
+    assert_ne!(rows[0][3], rows[1][3]);
+
+    // Explicit per-column overrides parse VARCHAR and DECIMAL losslessly without f64 roundtrip.
+    let mut opts = TextScanOptions::default();
+    opts.column_types.insert("bare_zero".into(), DataType::Utf8);
+    opts.column_types
+        .insert("DECIMAL_VAL".into(), DataType::Decimal(18, 4));
+    let typed_data = "bare_zero,decimal_val\n02139,123456789012.3456\n";
+    let typed = TextTableSource::open_input_bytes(
+        "typed",
+        typed_data.as_bytes().to_vec().into(),
+        Some(TextFormat::Csv),
+        opts,
+    )
+    .unwrap();
+    assert_eq!(typed.schema().field(0).data_type, DataType::Utf8);
+    assert_eq!(typed.schema().field(1).data_type, DataType::Decimal(18, 4));
+    let (morsels, _) = typed.plan_morsels(None, &[], 64).unwrap();
+    let batch = &typed.read_morsel(&morsels[0], 64).unwrap()[0];
+    assert_eq!(batch.get_row(0)[0], ScalarValue::Utf8("02139".into()));
+    assert_eq!(
+        batch.get_row(0)[1],
+        ScalarValue::Decimal128(1_234_567_890_123_456, 18, 4)
+    );
+}
+
+#[test]
+fn csv_null_padding_default_false_and_errors_report_file_and_line() {
+    assert!(!TextScanOptions::default().null_padding);
+    let dir = std::env::temp_dir().join(format!("csv_line_err_{}", goose_io::new_run_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Short row fails during inference by default with file path and 1-based line 3.
+    let short_path = dir.join("short.csv");
+    std::fs::write(&short_path, "a,b,c,d\n1,2,3,4\n5,6\n7,8,9,10\n").unwrap();
+    let short_str = short_path.to_string_lossy().into_owned();
+    let err = TextTableSource::open_locations_with_options(
+        "short",
+        vec![short_str.clone()],
+        Some(TextFormat::Csv),
+        TextScanOptions::default(),
+        Default::default(),
+    )
+    .err()
+    .expect("short row should fail by default");
+    assert!(
+        err.message.contains(&short_str) && err.message.contains("at line 3"),
+        "{err}"
+    );
+    assert!(
+        err.message.contains("record has 2 columns, expected 4"),
+        "{err}"
+    );
+
+    // 2. Short row beyond sample_size=1 fails during execution on the exact physical line even
+    //    after multiline quoted fields and across multiple stripes.
+    let multi_path = dir.join("multiline_short.csv");
+    std::fs::write(
+        &multi_path,
+        "id,note,val\n1,\"hello\nworld\",10\n2,ok,20\n3,only_two\n",
+    )
+    .unwrap();
+    let multi_str = multi_path.to_string_lossy().into_owned();
+    let source = TextTableSource::open_locations_with_options(
+        "multi",
+        vec![multi_str.clone()],
+        Some(TextFormat::Csv),
+        TextScanOptions {
+            sample_size: 1,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap()
+    .with_stripe_bytes(16);
+    let (morsels, _) = source.plan_morsels(None, &[], 64).unwrap();
+    let exec_err = morsels
+        .iter()
+        .try_for_each(|m| source.read_morsel(m, 64).map(|_| ()))
+        .unwrap_err();
+    assert!(
+        exec_err.message.contains(&multi_str) && exec_err.message.contains("at line 5"),
+        "{exec_err}"
+    );
+
+    // 3. Explicit null_padding=true pads short rows with trailing NULLs.
+    let padded = TextTableSource::open_locations_with_options(
+        "padded",
+        vec![short_str.clone()],
+        Some(TextFormat::Csv),
+        TextScanOptions {
+            null_padding: true,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let (morsels, _) = padded.plan_morsels(None, &[], 64).unwrap();
+    let rows: Vec<_> = morsels
+        .iter()
+        .flat_map(|m| padded.read_morsel(m, 64).unwrap())
+        .flat_map(|b| (0..b.num_rows).map(move |i| b.get_row(i)))
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1][2], ScalarValue::Null(DataType::Int64));
+    assert_eq!(rows[1][3], ScalarValue::Null(DataType::Int64));
+
+    // 4. Bad typed cell beyond sample reports file path and exact 1-based line 4.
+    let bad_type_path = dir.join("bad_type.csv");
+    std::fs::write(&bad_type_path, "id,n\n1,10\n2,20\n3,not_an_int\n").unwrap();
+    let bad_type_str = bad_type_path.to_string_lossy().into_owned();
+    let bad_type = TextTableSource::open_locations_with_options(
+        "bad_type",
+        vec![bad_type_str.clone()],
+        Some(TextFormat::Csv),
+        TextScanOptions {
+            sample_size: 2,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let (morsels, _) = bad_type.plan_morsels(None, &[], 64).unwrap();
+    let type_err = morsels
+        .iter()
+        .try_for_each(|m| bad_type.read_morsel(m, 64).map(|_| ()))
+        .unwrap_err();
+    assert!(
+        type_err.message.contains(&bad_type_str) && type_err.message.contains("at line 4"),
+        "{type_err}"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

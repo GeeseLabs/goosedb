@@ -52,7 +52,7 @@ use crate::syntax::ddl::OptionValue;
 
 enum InsertColumns<'a> {
     List(&'a [ObjectName]),
-    ByName,
+    ByName(&'static str),
 }
 
 fn copy_location(
@@ -274,6 +274,7 @@ impl SqlBinder<'_> {
         &mut self,
         name: &ObjectName,
         columns: &[ObjectName],
+        by_name: bool,
         source: &crate::syntax::ast::Query,
         overwrite: bool,
         options: Vec<syntax::SqlOption>,
@@ -322,7 +323,11 @@ impl SqlBinder<'_> {
             table_name,
             target,
             input_plan,
-            InsertColumns::List(columns),
+            if by_name {
+                InsertColumns::ByName("INSERT BY NAME")
+            } else {
+                InsertColumns::List(columns)
+            },
             write_mode,
         )
     }
@@ -352,9 +357,9 @@ impl SqlBinder<'_> {
     ) -> exn::Result<SqlStatement, SqlError> {
         if let Some(target_schema) = self.provider.table_schema_checked(&table_name)? {
             input_plan = align_insert_source(input_plan, &table_name, columns, &target_schema)?;
-        } else if matches!(columns, InsertColumns::ByName) {
+        } else if let InsertColumns::ByName(label) = columns {
             exn::bail!(SqlError::invalid_sql(format!(
-                "COPY FROM requires the target schema for '{table_name}' to match columns by name"
+                "{label} requires the target schema for '{table_name}' to match columns by name"
             )));
         }
         let normalized_parts = normalize_partition_cols(
@@ -413,7 +418,7 @@ impl SqlBinder<'_> {
             .map_err(SqlError::from)?;
         self.validate_registered_format(&options.format)?;
         let input = match source {
-            CopySource::Query(query) => self.bind_query(&query)?,
+            CopySource::Query(query) => widen_ctas_nullability(self.bind_query(&query)?)?,
             CopySource::Table(id) => {
                 let name = super::expr::object_name_str(&id);
                 let folded = super::scope::fold_unquoted_parts(&id);
@@ -567,6 +572,7 @@ impl SqlBinder<'_> {
                 }
             };
             let mut file_options = Vec::new();
+            let mut all_varchar = false;
             for (key, value, span) in raw_options {
                 let canonical = if key == "null" {
                     "nullstr"
@@ -645,6 +651,9 @@ impl SqlBinder<'_> {
                         if canonical == "header" && !flag {
                             by_position = true;
                         }
+                        if canonical == "all_varchar" {
+                            all_varchar = flag;
+                        }
                         file_options.push((canonical.to_owned(), flag.to_string()));
                     }
                     ("csv" | "tsv", "nullstr") => match value {
@@ -669,6 +678,24 @@ impl SqlBinder<'_> {
                     ),
                 }
             }
+            if matches!(kind, "csv" | "tsv")
+                && !all_varchar
+                && let Some(target_schema) = self.provider.table_schema_checked(&table_name)?
+            {
+                if by_position {
+                    for field in &target_schema.fields {
+                        file_options
+                            .push(("column_type_pos".to_owned(), field.data_type.to_string()));
+                    }
+                } else {
+                    for field in &target_schema.fields {
+                        file_options.push((
+                            "column_type".to_owned(),
+                            format!("{}={}", field.name, field.data_type),
+                        ));
+                    }
+                }
+            }
             super::TableFunctionSpec::File {
                 format: kind.to_owned(),
                 location,
@@ -689,7 +716,7 @@ impl SqlBinder<'_> {
         let columns = if by_position {
             InsertColumns::List(&[])
         } else {
-            InsertColumns::ByName
+            InsertColumns::ByName("COPY FROM")
         };
         self.plan_insert_into(table_name, target, input, columns, write_mode)
     }
@@ -865,10 +892,13 @@ impl SqlBinder<'_> {
         let input = self.bind_query(&query)?;
         let input = if let Some(schema) = declared {
             align_ctas_schema(input, &schema)?
-        } else if !partition_columns.is_empty() {
-            bind_inferred_partitions(input, &partition_columns, &mut options)?
         } else {
-            input
+            let input = widen_ctas_nullability(input)?;
+            if !partition_columns.is_empty() {
+                bind_inferred_partitions(input, &partition_columns, &mut options)?
+            } else {
+                input
+            }
         };
         let mut spec = if temporary {
             let mut spec = SinkSpec::new(
@@ -956,7 +986,22 @@ fn align_ctas_schema(input: LogicalPlan, schema: &Schema) -> exn::Result<Logical
     })
 }
 
-fn copy_positions(source: &Schema, target: &Schema) -> exn::Result<Vec<usize>, SqlError> {
+fn widen_ctas_nullability(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError> {
+    let mut schema = input.schema();
+    if schema.fields.iter().all(|field| field.nullable) {
+        return Ok(input);
+    }
+    for field in &mut schema.fields {
+        field.nullable = true;
+    }
+    align_ctas_schema(input, &schema)
+}
+
+fn copy_positions(
+    source: &Schema,
+    target: &Schema,
+    label: &str,
+) -> exn::Result<Vec<usize>, SqlError> {
     let mut indices = HashMap::with_capacity(source.len());
     for (index, field) in source.fields.iter().enumerate() {
         if indices
@@ -964,7 +1009,7 @@ fn copy_positions(source: &Schema, target: &Schema) -> exn::Result<Vec<usize>, S
             .is_some()
         {
             exn::bail!(SqlError::ambiguous_column(format!(
-                "Duplicate COPY FROM source column '{}'",
+                "Duplicate {label} source column '{}'",
                 field.name
             )));
         }
@@ -973,18 +1018,15 @@ fn copy_positions(source: &Schema, target: &Schema) -> exn::Result<Vec<usize>, S
     for field in &target.fields {
         let key = field.name.to_ascii_lowercase();
         let index = indices.get_mut(&key).ok_or_else(|| {
-            SqlError::invalid_sql(format!("COPY FROM missing source column '{}'", field.name))
+            SqlError::invalid_sql(format!("{label} missing source column '{}'", field.name))
         })?;
         positions.push(index.take().ok_or_else(|| {
-            SqlError::ambiguous_column(format!(
-                "Duplicate COPY FROM target column '{}'",
-                field.name
-            ))
+            SqlError::ambiguous_column(format!("Duplicate {label} target column '{}'", field.name))
         })?);
     }
     if let Some(index) = indices.values().flatten().min() {
         exn::bail!(SqlError::invalid_sql(format!(
-            "Unmatched COPY FROM source column '{}'",
+            "Unmatched {label} source column '{}'",
             source.fields[*index].name
         )));
     }
@@ -1043,8 +1085,8 @@ fn align_insert_source(
             positions[target] = source;
         }
         positions
-    } else if matches!(columns, InsertColumns::ByName) {
-        copy_positions(&src_schema, target_schema)?
+    } else if let InsertColumns::ByName(label) = columns {
+        copy_positions(&src_schema, target_schema, label)?
     } else {
         if src_schema.len() != target_schema.len() {
             exn::bail!(SqlError::invalid_sql(format!(

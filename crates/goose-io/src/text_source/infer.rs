@@ -24,6 +24,7 @@ use serde::de::DeserializeSeed;
 use super::TextFormat;
 use super::TextScanOptions;
 use super::csv::CsvCursor;
+use super::csv::CsvRecord;
 use super::csv::csv_columns;
 use super::csv::valid_csv_width;
 use super::jsonl::json_objects;
@@ -92,7 +93,8 @@ pub(super) struct SampleField {
 
 pub(super) fn sample_schema(
     fields: Vec<SampleField>,
-    incomplete: bool,
+    _incomplete: bool,
+    options: &TextScanOptions,
 ) -> exn::Result<Schema, IoError> {
     if fields.is_empty() {
         exn::bail!(IoError::data_corruption(
@@ -102,12 +104,12 @@ pub(super) fn sample_schema(
     Ok(Schema::new(
         fields
             .into_iter()
-            .map(|field| {
-                Field::new(
-                    field.name,
-                    field.ty.to_data_type(),
-                    field.nullable || incomplete,
-                )
+            .enumerate()
+            .map(|(idx, field)| {
+                let data_type = options
+                    .column_type_override(&field.name, idx)
+                    .unwrap_or_else(|| field.ty.to_data_type());
+                Field::new(field.name, data_type, true)
             })
             .collect(),
     ))
@@ -120,43 +122,77 @@ pub(super) fn infer_schema_from_sample(
     max_records: usize,
     truncated: bool,
     json_document: bool,
+    file_key: &str,
 ) -> exn::Result<Vec<SampleField>, IoError> {
     match format {
         TextFormat::Csv | TextFormat::Tsv => {
             let mut cursor = CsvCursor::new(sample, options.delimiter_for(format), options);
-            cursor.skip_records(options.skip_leading_records, options.ignore_errors)?;
-            let headers = csv_columns(&mut cursor, options)?;
+            cursor
+                .skip_records(options.skip_leading_records, options.ignore_errors)
+                .map_err(|e| super::wrap_csv_error(file_key, cursor.record_line, e))?;
+            let headers = csv_columns(&mut cursor, options)
+                .map_err(|e| super::wrap_csv_error(file_key, cursor.record_line, e))?;
             if truncated && cursor.pos == sample.len() {
-                exn::bail!(IoError::data_corruption(
-                    "CSV header exceeds schema sample budget"
-                ));
+                exn::bail!(IoError::data_corruption(super::format_csv_error(
+                    file_key,
+                    cursor.record_line,
+                    "CSV header exceeds schema sample budget",
+                )));
             }
             let num_cols = headers.len();
+            let overridden: Vec<bool> = headers
+                .iter()
+                .enumerate()
+                .map(|(i, name)| options.column_type_override(name, i).is_some())
+                .collect();
             let mut types = vec![InferredType::Null; num_cols];
             let mut nullables = vec![false; num_cols];
-            let mut row = Vec::with_capacity(num_cols);
+            let mut fields = CsvRecord::default();
             let mut seen = 0usize;
             while seen < max_records {
-                match cursor.next_valid(&mut row, options.ignore_errors) {
+                match cursor.next_fields(&mut fields, options.ignore_errors) {
                     Ok(true) if truncated && cursor.pos == sample.len() => break,
                     Ok(true) => {
-                        if !valid_csv_width(&row, num_cols, options)? {
+                        if fields.len() == 1
+                            && num_cols > 1
+                            && !fields.quoted(0)
+                            && fields.get(sample, 0)?.is_empty()
+                        {
+                            continue;
+                        }
+                        if !valid_csv_width(
+                            file_key,
+                            cursor.record_line,
+                            fields.len(),
+                            num_cols,
+                            options,
+                        )? {
                             continue;
                         }
                         for (i, t_slot) in types.iter_mut().enumerate() {
-                            match row.get(i) {
-                                Some(raw)
-                                    if !is_null_text_with(raw, options)
-                                        && (options.all_varchar
-                                            || !is_null_text_with(raw.trim(), options)) =>
+                            if overridden[i] {
+                                continue;
+                            }
+                            if i < fields.len() {
+                                let raw = fields.get(sample, i).map_err(|e| {
+                                    super::wrap_csv_error(file_key, cursor.record_line, e)
+                                })?;
+                                if fields.quoted(i) {
+                                    *t_slot = t_slot.merge_for(InferredType::Utf8, false);
+                                } else if !is_null_text_with(raw, options)
+                                    && (options.all_varchar
+                                        || !is_null_text_with(raw.trim(), options))
                                 {
                                     *t_slot = if options.all_varchar {
                                         InferredType::Utf8
                                     } else {
                                         t_slot.merge_for(infer_text_value_type(raw), false)
                                     };
+                                } else {
+                                    nullables[i] = true;
                                 }
-                                _ => nullables[i] = true,
+                            } else {
+                                nullables[i] = true;
                             }
                         }
                         seen += 1;
@@ -166,7 +202,7 @@ pub(super) fn infer_schema_from_sample(
                         // Sample prefix may have truncated mid-record at 2 MiB; stop sampling.
                         break;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(super::wrap_csv_error(file_key, cursor.record_line, e)),
                 }
             }
             Ok(headers
@@ -294,6 +330,24 @@ fn infer_temporal_or_utf8(s: &str) -> InferredType {
     }
 }
 
+fn is_leading_plus_or_zero_code(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes[0] == b'+' {
+        return true;
+    }
+    let unsigned = bytes.strip_prefix(b"-").unwrap_or(bytes);
+    unsigned.len() >= 2 && unsigned[0] == b'0' && unsigned[1].is_ascii_digit()
+}
+
+fn is_pure_integer_spelling(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
+    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+}
+
 fn infer_text_value_type(raw: &str) -> InferredType {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -302,14 +356,19 @@ fn infer_text_value_type(raw: &str) -> InferredType {
     if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
         return InferredType::Boolean;
     }
-    if trimmed.parse::<i64>().is_ok() {
-        return InferredType::Int64;
-    }
-    if trimmed.parse::<u64>().is_ok() {
-        return InferredType::UInt64;
-    }
-    if trimmed.parse::<f64>().is_ok_and(|v| v.is_finite()) {
-        return InferredType::Float64;
+    if !is_leading_plus_or_zero_code(trimmed) {
+        if trimmed.parse::<i64>().is_ok() {
+            return InferredType::Int64;
+        }
+        if trimmed.parse::<u64>().is_ok() {
+            return InferredType::UInt64;
+        }
+        if is_pure_integer_spelling(trimmed) {
+            return InferredType::Utf8;
+        }
+        if trimmed.parse::<f64>().is_ok_and(|v| v.is_finite()) {
+            return InferredType::Float64;
+        }
     }
     infer_temporal_or_utf8(trimmed)
 }

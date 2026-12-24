@@ -50,6 +50,7 @@ pub enum Statement {
         options: Vec<super::ddl::SqlOption>,
         table: ObjectName,
         columns: Vec<ObjectName>,
+        by_name: bool,
         source: Box<Query>,
         overwrite: bool,
     },

@@ -734,6 +734,12 @@ impl SourceCollector<'_> {
             | Floor { expr: e, .. }
             | Ceil { expr: e, .. } => self.expr(e),
             Tuple(v) | Array(v) => self.exprs(v),
+            Map(entries) => {
+                for (k, v) in entries {
+                    self.expr(k);
+                    self.expr(v);
+                }
+            }
             Subquery(q) | Exists { subquery: q, .. } => self.query(q),
             Between {
                 expr, low, high, ..

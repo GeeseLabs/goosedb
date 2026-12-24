@@ -181,3 +181,218 @@ fn file_warehouse_use_memory_clears_baseline_main_catalog() {
     assert_eq!(sql.session.current_catalog(), None);
     assert_eq!(sql.session.workspace().defaults.catalog, None);
 }
+
+#[test]
+fn csv_copy_from_lossless_types_ctas_nullable_and_goose_copy_append_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    std::fs::create_dir_all(&warehouse).unwrap();
+
+    // 1. COPY tbl FROM './a.csv' preserves leading zeros in VARCHAR and exact DECIMAL(18, 4).
+    let a_csv = dir.path().join("a.csv");
+    std::fs::write(
+        &a_csv,
+        "zip,amount\n02139,123456789012.3456\n00501,999999999999.9999\n",
+    )
+    .unwrap();
+    let sql = local(warehouse.to_str().unwrap());
+    let cancel = AtomicBool::new(false);
+    sql.execute(
+        "CREATE TABLE orders (zip VARCHAR, amount DECIMAL(18, 4))",
+        false,
+        &cancel,
+    )
+    .unwrap();
+    sql.execute(
+        &format!("COPY orders FROM '{}'", a_csv.display()),
+        false,
+        &cancel,
+    )
+    .unwrap();
+    let out = sql
+        .execute(
+            "SELECT zip, CAST(amount AS VARCHAR) FROM orders ORDER BY zip",
+            false,
+            &cancel,
+        )
+        .unwrap();
+    let rows: Vec<_> = out
+        .batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(move |i| b.get_row(i)))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                goose_ir::ScalarValue::Utf8("00501".into()),
+                goose_ir::ScalarValue::Utf8("999999999999.9999".into()),
+            ],
+            vec![
+                goose_ir::ScalarValue::Utf8("02139".into()),
+                goose_ir::ScalarValue::Utf8("123456789012.3456".into()),
+            ],
+        ]
+    );
+
+    // 2. Direct CSV query preserves 23-digit order IDs distinctly under GROUP BY and supports
+    //    `read_csv(..., columns => {...})`.
+    let ids_csv = dir.path().join("ids.csv");
+    std::fs::write(
+        &ids_csv,
+        "order_no,code,amount\n12345678901234567890123,\"01234\",10.25\n12345678901234567890124,+8613800138000,20.50\n",
+    )
+    .unwrap();
+    let grouped = sql
+        .execute(
+            &format!(
+                "SELECT order_no, COUNT(*) AS n FROM '{}' GROUP BY order_no ORDER BY order_no",
+                ids_csv.display()
+            ),
+            false,
+            &cancel,
+        )
+        .unwrap();
+    let g_rows: Vec<_> = grouped
+        .batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(move |i| b.get_row(i)))
+        .collect();
+    assert_eq!(g_rows.len(), 2);
+    assert_eq!(
+        g_rows[0][0],
+        goose_ir::ScalarValue::Utf8("12345678901234567890123".into())
+    );
+    assert_eq!(
+        g_rows[1][0],
+        goose_ir::ScalarValue::Utf8("12345678901234567890124".into())
+    );
+
+    let typed = sql
+        .execute(
+            &format!(
+                "SELECT amount FROM read_csv('{}', columns => {{'amount': 'DECIMAL(10, 2)'}}) ORDER BY amount",
+                ids_csv.display()
+            ),
+            false,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(
+        typed.batches[0].get_row(0)[0],
+        goose_ir::ScalarValue::Decimal128(1025, 10, 2)
+    );
+
+    // 3. CTAS from non-null CSV leaves columns nullable so later rows with NULL append cleanly.
+    let day1 = dir.path().join("day1.csv");
+    let day2 = dir.path().join("day2.csv");
+    std::fs::write(&day1, "id,label\n1,alpha\n").unwrap();
+    std::fs::write(&day2, "label,id\n,2\n").unwrap();
+    sql.execute(
+        &format!("CREATE TABLE daily AS SELECT * FROM '{}'", day1.display()),
+        false,
+        &cancel,
+    )
+    .unwrap();
+    sql.execute(
+        &format!(
+            "INSERT INTO daily BY NAME SELECT * FROM '{}'",
+            day2.display()
+        ),
+        false,
+        &cancel,
+    )
+    .unwrap();
+    let daily = sql
+        .execute("SELECT id, label FROM daily ORDER BY id", false, &cancel)
+        .unwrap();
+    let d_rows: Vec<_> = daily
+        .batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(move |i| b.get_row(i)))
+        .collect();
+    assert_eq!(
+        d_rows,
+        vec![
+            vec![
+                goose_ir::ScalarValue::Int64(1),
+                goose_ir::ScalarValue::Utf8("alpha".into()),
+            ],
+            vec![
+                goose_ir::ScalarValue::Int64(2),
+                goose_ir::ScalarValue::Null(goose_ir::DataType::Utf8),
+            ],
+        ]
+    );
+
+    // 4. `goose copy ./reordered.csv people --append` aligns by CSV header column name.
+    let initial = dir.path().join("people_init.csv");
+    let append = dir.path().join("people_reordered.csv");
+    std::fs::write(&initial, "id,first,last\n1,Ada,Lovelace\n").unwrap();
+    std::fs::write(&append, "id,last,first\n2,Hopper,Grace\n").unwrap();
+    let ws = dir.path().join("workspace.toml");
+    std::fs::write(
+        &ws,
+        format!(
+            "version = 1\n[defaults]\ncatalog = \"main\"\n[catalogs.main]\ntype = \"directory\"\nuri = {:?}\nread_only = false\n",
+            warehouse.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_goose");
+    for args in [
+        vec![
+            "copy",
+            initial.to_str().unwrap(),
+            "people",
+            "-w",
+            ws.to_str().unwrap(),
+        ],
+        vec![
+            "copy",
+            append.to_str().unwrap(),
+            "people",
+            "-w",
+            ws.to_str().unwrap(),
+            "--append",
+        ],
+    ] {
+        let output = std::process::Command::new(bin)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "goose {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let people = sql
+        .execute(
+            "SELECT id, first, last FROM people ORDER BY id",
+            false,
+            &cancel,
+        )
+        .unwrap();
+    let p_rows: Vec<_> = people
+        .batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(move |i| b.get_row(i)))
+        .collect();
+    assert_eq!(
+        p_rows,
+        vec![
+            vec![
+                goose_ir::ScalarValue::Int64(1),
+                goose_ir::ScalarValue::Utf8("Ada".into()),
+                goose_ir::ScalarValue::Utf8("Lovelace".into()),
+            ],
+            vec![
+                goose_ir::ScalarValue::Int64(2),
+                goose_ir::ScalarValue::Utf8("Grace".into()),
+                goose_ir::ScalarValue::Utf8("Hopper".into()),
+            ],
+        ]
+    );
+}

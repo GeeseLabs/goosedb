@@ -89,6 +89,18 @@ fn write_expr(out: &mut String, expr: &SqlExpr) -> Option<()> {
             write_expr_list(out, items)?;
             out.push(']');
         }
+        ExprKind::Map(entries) => {
+            out.push('{');
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_expr(out, k)?;
+                out.push_str(": ");
+                write_expr(out, v)?;
+            }
+            out.push('}');
+        }
         ExprKind::Between {
             expr,
             low,

@@ -332,6 +332,27 @@ fn remote_probe_rejects_oversize_records() {
 }
 
 #[test]
+fn remote_csv_errors_report_uri_and_physical_line_number_across_stripes() {
+    // Line 1: skipped leading record
+    // Line 2: header
+    // Line 3-4: multiline quoted record
+    // Line 5: ok record
+    // Line 6: short row (only 1 column, expected 2)
+    let raw = b"skip\nid,note\n1,\"line3\nline4\"\n2,ok\n3\n".to_vec();
+    let (source, _) = remote(raw, Duration::ZERO);
+    let source = source.with_stripe_bytes(10);
+    let (splits, _) = source.plan_morsels(None, &[], 16).unwrap();
+    let err = splits
+        .iter()
+        .try_for_each(|split| source.read_morsel(split, 16).map(|_| ()))
+        .unwrap_err();
+    assert!(
+        err.message.contains("s3://fixture/records.csv") && err.message.contains("at line 6"),
+        "{err}"
+    );
+}
+
+#[test]
 #[ignore = "manual release measurement with simulated remote latency"]
 fn bench_remote_csv_planning() {
     let host = goose_ir::GlobalContext::builder_from_host().build();

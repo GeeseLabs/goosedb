@@ -44,16 +44,40 @@ pub struct CsvStripeScanner {
     in_quotes: bool,
     pending_quote: bool,
     pending_cr: bool,
+    quoted_cr: bool,
+    line: usize,
+    stripe_start_line: usize,
     stripe_start: u64,
     record_start: u64,
     oversized_record: bool,
     record_window: Option<u64>,
     stripes: Vec<(u64, u64)>,
+    stripe_lines: Vec<usize>,
+}
+
+pub(super) fn count_newlines(bytes: &[u8], prev_cr: &mut bool) -> usize {
+    let mut count = 0usize;
+    for &b in bytes {
+        if *prev_cr {
+            *prev_cr = false;
+            if b == b'\n' {
+                continue;
+            }
+        }
+        if b == b'\r' {
+            count += 1;
+            *prev_cr = true;
+        } else if b == b'\n' {
+            count += 1;
+        }
+    }
+    count
 }
 
 pub(super) struct PlainChunk {
     pub(super) first_end: Option<usize>,
     complete: Option<usize>,
+    newlines: usize,
 }
 
 impl PlainChunk {
@@ -72,9 +96,12 @@ impl PlainChunk {
             .iter()
             .position(|&b| matches!(b, b'\r' | b'\n'))
             .map(|i| i + 1 + usize::from(bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n')));
+        let mut prev_cr = false;
+        let newlines = count_newlines(bytes, &mut prev_cr);
         Some(Self {
             complete,
             first_end,
+            newlines,
         })
     }
 }
@@ -137,11 +164,15 @@ impl CsvStripeScanner {
             in_quotes: false,
             pending_quote: false,
             pending_cr: false,
+            quoted_cr: false,
+            line: 1,
+            stripe_start_line: 1,
             stripe_start: 0,
             record_start: 0,
             oversized_record: false,
             record_window: None,
             stripes: Vec::new(),
+            stripe_lines: Vec::new(),
         }
     }
 
@@ -228,6 +259,8 @@ impl CsvStripeScanner {
                     self.record_start = self.offset + next.record_start;
                 }
                 self.offset += next.offset;
+                self.line += next.line.saturating_sub(1);
+                self.quoted_cr = next.quoted_cr;
                 self.field_start = next.field_start;
                 self.in_quotes = next.in_quotes;
                 self.pending_cr = next.pending_cr;
@@ -250,6 +283,7 @@ impl CsvStripeScanner {
             self.record_start = self.offset + end as u64;
         }
         self.offset += bytes.len() as u64;
+        self.line += summary.newlines;
         self.pending_cr = bytes.last() == Some(&b'\r');
         self.field_start = bytes
             .last()
@@ -281,6 +315,7 @@ impl CsvStripeScanner {
             if self.pending_escape {
                 self.pending_escape = false;
                 if bytes[0] == self.quote || bytes[0] == self.escape {
+                    self.line += count_newlines(&bytes[..1], &mut self.quoted_cr);
                     bytes = &bytes[1..];
                     self.offset += 1;
                     continue;
@@ -296,7 +331,9 @@ impl CsvStripeScanner {
                     .break_value()
                     .unwrap_or(bytes.len());
                 if skip > 0 {
-                    if !self.in_quotes {
+                    if self.in_quotes {
+                        self.line += count_newlines(&bytes[..skip], &mut self.quoted_cr);
+                    } else {
                         self.field_start =
                             bytes[skip - 1] == self.delimiter || bytes[skip - 1] == b'\r';
                     }
@@ -318,10 +355,12 @@ impl CsvStripeScanner {
                 self.pending_quote = false;
                 if self.escape == self.quote && b == self.quote {
                     // Escaped `""` inside a quoted field; stay inside quotes.
+                    self.quoted_cr = false;
                     continue;
                 }
                 // Closing quote completed; fall through to process `b` outside quotes.
                 self.in_quotes = false;
+                self.quoted_cr = false;
             }
 
             if self.in_quotes {
@@ -329,13 +368,18 @@ impl CsvStripeScanner {
                     self.pending_quote = true;
                 } else if b == self.escape {
                     self.pending_escape = true;
+                } else {
+                    self.line += count_newlines(&[b], &mut self.quoted_cr);
                 }
             } else if self.field_start && b == self.quote {
                 self.field_start = false;
                 self.in_quotes = true;
+                self.quoted_cr = false;
             } else if b == b'\r' {
+                self.line += 1;
                 self.pending_cr = true;
             } else if b == b'\n' {
+                self.line += 1;
                 self.end_record();
             } else {
                 self.field_start = b == self.delimiter || b == b'\r';
@@ -349,9 +393,12 @@ impl CsvStripeScanner {
         if self.skip_records > 0 {
             self.skip_records -= 1;
             self.stripe_start = self.offset;
+            self.stripe_start_line = self.line;
         } else if self.offset.saturating_sub(self.stripe_start) >= self.stripe_bytes {
             self.stripes.push((self.stripe_start, self.offset));
+            self.stripe_lines.push(self.stripe_start_line);
             self.stripe_start = self.offset;
+            self.stripe_start_line = self.line;
         }
     }
 
@@ -362,7 +409,12 @@ impl CsvStripeScanner {
         (start, self.stripe_start)
     }
 
-    pub fn finish_checked(mut self) -> exn::Result<(u64, Vec<(u64, u64)>), IoError> {
+    pub fn finish_checked(self) -> exn::Result<(u64, Vec<(u64, u64)>), IoError> {
+        let scan = self.finish_checked_with_lines()?;
+        Ok((scan.total_len, scan.ranges))
+    }
+
+    pub(super) fn finish_checked_with_lines(mut self) -> exn::Result<CsvStripeScan, IoError> {
         if !self.bom_resolved && self.bom_len > 0 {
             self.bom_resolved = true;
             let mut tmp = [0u8; 3];
@@ -379,13 +431,25 @@ impl CsvStripeScanner {
         let total_len = self.offset;
         if self.skip_records == 0 && self.stripe_start < total_len {
             self.stripes.push((self.stripe_start, total_len));
+            self.stripe_lines.push(self.stripe_start_line);
         }
-        Ok((total_len, self.stripes))
+        Ok(CsvStripeScan {
+            total_len,
+            ranges: self.stripes,
+            start_lines: self.stripe_lines,
+        })
     }
 }
 
-/// Computes quote-safe, record-aligned `(start, end)` byte stripes for a local or remote CSV/TSV
-/// file by streaming bounded chunks (`chunk_bytes`) in O(1) memory.
+pub(super) struct CsvStripeScan {
+    pub(super) total_len: u64,
+    pub(super) ranges: Vec<(u64, u64)>,
+    pub(super) start_lines: Vec<usize>,
+}
+
+/// Computes quote-safe, record-aligned `(start, end)` byte stripes and their 1-based starting
+/// line numbers for a local or remote CSV/TSV file by streaming bounded chunks (`chunk_bytes`)
+/// in O(1) memory.
 pub(super) fn compute_quote_safe_csv_stripes_streaming(
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
@@ -394,7 +458,7 @@ pub(super) fn compute_quote_safe_csv_stripes_streaming(
     delimiter: u8,
     options: &TextScanOptions,
     skip_records: usize,
-) -> exn::Result<(u64, Vec<(u64, u64)>), IoError> {
+) -> exn::Result<CsvStripeScan, IoError> {
     let chunk_sz = chunk_bytes.max(1);
     let mut scanner = CsvStripeScanner::new(stripe_bytes, delimiter, options, skip_records);
     if let Some(st) = store.filter(|_| is_remote_uri(key)) {
@@ -446,7 +510,7 @@ pub(super) fn compute_quote_safe_csv_stripes_streaming(
                 cursor += bytes.len() as u64;
             }
         }
-        return scanner.finish_checked();
+        return scanner.finish_checked_with_lines();
     }
     let mut f =
         AdmittedFile::open(key).map_err(|e| crate::local_access_error(Path::new(key), e))?;
@@ -460,7 +524,7 @@ pub(super) fn compute_quote_safe_csv_stripes_streaming(
         }
         scanner.feed_checked(&buf[..n])?;
     }
-    scanner.finish_checked()
+    scanner.finish_checked_with_lines()
 }
 
 enum CsvField {
@@ -577,6 +641,9 @@ pub(super) fn plain_records<E>(
 pub(super) struct CsvCursor<'a> {
     data: &'a [u8],
     pub(super) pos: usize,
+    pub(super) line: usize,
+    pub(super) record_line: usize,
+    pub(super) line_prev_cr: bool,
     skip_blank: bool,
     delim: u8,
     options: &'a TextScanOptions,
@@ -592,6 +659,9 @@ impl<'a> CsvCursor<'a> {
         Self {
             data,
             pos,
+            line: 1,
+            record_line: 1,
+            line_prev_cr: false,
             skip_blank: false,
             delim,
             options,
@@ -635,14 +705,28 @@ impl<'a> CsvCursor<'a> {
     ) -> exn::Result<bool, IoError> {
         loop {
             let start = self.pos;
+            self.record_line = self.line;
             match self.next_record(row) {
                 Ok(true) if self.skip_blank && matches!(self.data[start], b'\r' | b'\n') => {
+                    self.line +=
+                        count_newlines(&self.data[start..self.pos], &mut self.line_prev_cr);
                     continue;
                 }
                 Err(_) if ignore_errors => {
                     self.recover_record(start);
+                    self.line +=
+                        count_newlines(&self.data[start..self.pos], &mut self.line_prev_cr);
                 }
-                result => return result,
+                Ok(res) => {
+                    self.line +=
+                        count_newlines(&self.data[start..self.pos], &mut self.line_prev_cr);
+                    return Ok(res);
+                }
+                Err(err) => {
+                    self.line +=
+                        count_newlines(&self.data[start..self.pos], &mut self.line_prev_cr);
+                    return Err(err);
+                }
             }
         }
     }
@@ -691,11 +775,28 @@ impl<'a> CsvCursor<'a> {
     ) -> exn::Result<bool, IoError> {
         loop {
             let start = self.pos;
+            self.record_line = self.line;
             match self.read_fields(row) {
+                Ok(true) if self.skip_blank && matches!(self.data[start], b'\r' | b'\n') => {
+                    self.line +=
+                        count_newlines(&self.data[start..self.pos], &mut self.line_prev_cr);
+                    continue;
+                }
                 Err(_) if ignore_errors => {
                     self.recover_record(start);
+                    self.line +=
+                        count_newlines(&self.data[start..self.pos], &mut self.line_prev_cr);
                 }
-                result => return result,
+                Ok(res) => {
+                    self.line +=
+                        count_newlines(&self.data[start..self.pos], &mut self.line_prev_cr);
+                    return Ok(res);
+                }
+                Err(err) => {
+                    self.line +=
+                        count_newlines(&self.data[start..self.pos], &mut self.line_prev_cr);
+                    return Err(err);
+                }
             }
         }
     }
@@ -809,6 +910,9 @@ pub(super) fn csv_columns(
 ) -> exn::Result<Vec<String>, IoError> {
     let mut names = Vec::new();
     let start = cursor.pos;
+    let start_line = cursor.line;
+    let start_record_line = cursor.record_line;
+    let start_prev_cr = cursor.line_prev_cr;
     if !cursor.next_valid(&mut names, !options.has_header() && options.ignore_errors)?
         || names.is_empty()
     {
@@ -818,6 +922,9 @@ pub(super) fn csv_columns(
     cursor.skip_blank = names.len() > 1;
     if !options.has_header() {
         cursor.pos = start;
+        cursor.line = start_line;
+        cursor.record_line = start_record_line;
+        cursor.line_prev_cr = start_prev_cr;
         return Ok((0..names.len()).map(|i| format!("column{i}")).collect());
     }
     normalize_csv_names(&mut names);
@@ -868,17 +975,20 @@ pub(super) fn sniff_delimiter(sample: &[u8], options: &TextScanOptions, truncate
 }
 
 pub(super) fn valid_csv_width(
-    row: &[String],
+    file_key: &str,
+    line: usize,
+    actual: usize,
     count: usize,
     options: &TextScanOptions,
 ) -> exn::Result<bool, IoError> {
-    if row.len() > count || (!options.null_padding && row.len() < count) {
+    if actual > count || (!options.null_padding && actual < count) {
         if options.ignore_errors {
             return Ok(false);
         }
-        exn::bail!(IoError::data_corruption(format!(
-            "CSV record has {} columns, expected {count}",
-            row.len()
+        exn::bail!(IoError::data_corruption(super::format_csv_error(
+            file_key,
+            line,
+            &format!("record has {actual} columns, expected {count}"),
         )));
     }
     Ok(true)

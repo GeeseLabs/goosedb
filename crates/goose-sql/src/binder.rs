@@ -530,9 +530,10 @@ impl<'a> SqlBinder<'a> {
                 options,
                 table,
                 columns,
+                by_name,
                 source,
                 overwrite,
-            } => self.bind_insert(&table, &columns, &source, overwrite, options),
+            } => self.bind_insert(&table, &columns, by_name, &source, overwrite, options),
             Statement::ShowViews => Ok(SqlStatement::ShowViews),
             Statement::DropView {
                 name,

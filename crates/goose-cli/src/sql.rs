@@ -55,7 +55,7 @@ pub(crate) async fn copy(args: crate::cli::CopyArgs) -> exn::Result<(), CliError
         .collect::<Vec<_>>()
         .join(".");
     let prefix = if args.append {
-        format!("INSERT INTO {quoted_target}")
+        format!("INSERT INTO {quoted_target} BY NAME")
     } else {
         let replace = if args.overwrite { " OR REPLACE" } else { "" };
         format!("CREATE{replace} TABLE {quoted_target} AS")
