@@ -14,15 +14,26 @@
 # limitations under the License.
 
 # Install the prebuilt GooseDB CLI (`goose`) from GitHub Releases.
+#
+# Version resolution policy:
+#   1. Explicit `--version <TAG>` or `GOOSE_VERSION=<TAG>` installs that exact tag.
+#   2. `--pre` / `--prerelease` (or `GOOSE_PRERELEASE=1`) installs the newest published
+#      release tag including release candidates (for example `v1.0.0-rc1`).
+#   3. Default (no flags) resolves the latest stable release via GitHub `/releases/latest`
+#      (which skips GitHub prereleases).
+#
 # Usage:
 #   curl -fsSL https://goosedb.org/install.sh | sh
-#   GOOSE_VERSION=v1.0.0-rc1 sh install.sh
-#   GOOSE_VERSION=v1.0.0 GOOSE_INSTALL_DIR=/usr/local/bin GOOSE_LIBC=musl sh install.sh
+#   curl -fsSL https://goosedb.org/install.sh | sh -s -- --pre
+#   curl -fsSL https://goosedb.org/install.sh | sh -s -- --version v1.0.0-rc1
+#   GOOSE_VERSION=v1.0.0-rc1 GOOSE_INSTALL_DIR=/usr/local/bin GOOSE_LIBC=musl sh install.sh
 
 set -eu
 
 REPO="GeeseLabs/GooseDB"
 INSTALL_DIR="${GOOSE_INSTALL_DIR:-${HOME}/.local/bin}"
+ALLOW_PRE="${GOOSE_PRERELEASE:-0}"
+REQUESTED_VERSION="${GOOSE_VERSION:-}"
 
 say() {
     printf '%s\n' "$*"
@@ -33,8 +44,67 @@ err() {
     exit 1
 }
 
+usage() {
+    cat <<'EOF'
+Install the prebuilt GooseDB CLI (`goose`) from GitHub Releases.
+
+Usage:
+  install.sh [--pre | --prerelease] [--version <TAG>] [--install-dir <DIR>] [-h | --help]
+
+Options:
+  --pre, --prerelease    Install the newest release including prereleases (e.g. v1.0.0-rc1).
+                         Also enabled by GOOSE_PRERELEASE=1.
+  --version <TAG>        Install an explicit release tag (e.g. v1.0.0-rc1 or v1.0.0).
+                         Also set via GOOSE_VERSION=<TAG>.
+  --install-dir <DIR>    Destination directory (default: $GOOSE_INSTALL_DIR or ~/.local/bin).
+  -h, --help             Show this help message.
+
+Environment variables:
+  GOOSE_VERSION          Explicit release tag (overrides --pre and default stable lookup).
+  GOOSE_PRERELEASE=1     Include prereleases when GOOSE_VERSION is unset.
+  GOOSE_INSTALL_DIR      Destination directory (default: ~/.local/bin).
+  GOOSE_LIBC             Override Linux libc target ('gnu' or 'musl').
+EOF
+}
+
 need_cmd() {
     command -v "$1" >/dev/null 2>&1 || err "required command not found: $1"
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --pre | --prerelease)
+                ALLOW_PRE="1"
+                shift
+                ;;
+            --version)
+                [ "$#" -ge 2 ] || err "missing value for --version"
+                REQUESTED_VERSION="$2"
+                shift 2
+                ;;
+            --version=*)
+                REQUESTED_VERSION="${1#--version=}"
+                shift
+                ;;
+            --install-dir)
+                [ "$#" -ge 2 ] || err "missing value for --install-dir"
+                INSTALL_DIR="$2"
+                shift 2
+                ;;
+            --install-dir=*)
+                INSTALL_DIR="${1#--install-dir=}"
+                shift
+                ;;
+            -h | --help)
+                usage
+                exit 0
+                ;;
+            *)
+                err "unknown argument: $1 (run with --help for usage)"
+                ;;
+        esac
+    done
 }
 
 detect_linux_libc() {
@@ -93,34 +163,62 @@ detect_target() {
             printf '%s\n' "aarch64-apple-darwin"
             ;;
         *)
-            err "no prebuilt goose binary for ${os}/${arch}. Install Python bindings with 'pip install pygoose' or build from source: https://goosedb.org/guide/installation"
+            err "no prebuilt goose binary for ${os}/${arch}. On Windows x64, download goose-<tag>-x86_64-pc-windows-msvc.zip from GitHub Releases; otherwise install 'pip install --pre pygoose' or build from source: https://goosedb.org/guide/installation"
             ;;
     esac
 }
 
+validate_tag() {
+    raw="$1"
+    case "$raw" in
+        v*) requested="$raw" ;;
+        *) requested="v${raw}" ;;
+    esac
+    case "$requested" in
+        v[0-9]*)
+            case "$requested" in
+                *[!0-9A-Za-z._-]*)
+                    err "invalid release tag '${raw}' (expected a tag such as v1.0.0 or v1.0.0-rc1)"
+                    ;;
+                *)
+                    printf '%s\n' "$requested"
+                    ;;
+            esac
+            ;;
+        *)
+            err "invalid release tag '${raw}' (expected a tag such as v1.0.0 or v1.0.0-rc1)"
+            ;;
+    esac
+}
+
+resolve_prerelease_version() {
+    # GitHub's Atom feed lists all published releases (including prereleases) in newest-first order
+    # without hitting the unauthenticated REST API rate limit.
+    atom="$(curl -fsSL "https://github.com/${REPO}/releases.atom")" \
+        || err "failed to fetch release feed from https://github.com/${REPO}/releases.atom"
+    tag="$(printf '%s\n' "$atom" | awk '
+        match($0, /\/releases\/tag\/v[0-9][0-9A-Za-z._-]*/) {
+            s = substr($0, RSTART + 14, RLENGTH - 14)
+            print s
+            exit
+        }
+    ')"
+    [ -n "$tag" ] || err "no published release or prerelease found in https://github.com/${REPO}/releases.atom"
+    validate_tag "$tag"
+}
+
 resolve_version() {
-    if [ -n "${GOOSE_VERSION:-}" ]; then
-        case "$GOOSE_VERSION" in
-            v*) requested="$GOOSE_VERSION" ;;
-            *) requested="v${GOOSE_VERSION}" ;;
-        esac
-        case "$requested" in
-            v[0-9]*)
-                case "$requested" in
-                    *[!0-9A-Za-z._-]*)
-                        err "invalid GOOSE_VERSION='${GOOSE_VERSION}' (expected a tag such as v1.0.0 or v1.0.0-rc1)"
-                        ;;
-                    *)
-                        printf '%s\n' "$requested"
-                        return
-                        ;;
-                esac
-                ;;
-            *)
-                err "invalid GOOSE_VERSION='${GOOSE_VERSION}' (expected a tag such as v1.0.0 or v1.0.0-rc1)"
-                ;;
-        esac
+    if [ -n "$REQUESTED_VERSION" ]; then
+        validate_tag "$REQUESTED_VERSION"
+        return
     fi
+
+    case "$ALLOW_PRE" in
+        1 | true | TRUE | yes | YES)
+            resolve_prerelease_version
+            return
+            ;;
+    esac
 
     latest_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" \
         || err "failed to resolve latest GooseDB release tag"
@@ -128,7 +226,7 @@ resolve_version() {
     case "$tag" in
         v[0-9]*) printf '%s\n' "$tag" ;;
         *)
-            err "no stable release found at ${latest_url}. To install a prerelease, set GOOSE_VERSION (for example: GOOSE_VERSION=v1.0.0-rc1)"
+            err "no stable release found at ${latest_url}. To install the latest prerelease, pass '--pre' (or set GOOSE_VERSION=v1.0.0-rc1)"
             ;;
     esac
 }
@@ -153,6 +251,8 @@ verify_sha256() {
 }
 
 main() {
+    parse_args "$@"
+
     need_cmd curl
     need_cmd tar
     need_cmd awk
@@ -180,6 +280,15 @@ main() {
 
     installed_ver="$("${INSTALL_DIR}/goose" --version)"
     say "Installed ${installed_ver} to ${INSTALL_DIR}/goose"
+
+    if [ -z "$REQUESTED_VERSION" ]; then
+        case "$ALLOW_PRE" in
+            1 | true | TRUE | yes | YES) ;;
+            *)
+                say "Note: default installs track stable GitHub Releases. Pass '--pre' (or GOOSE_VERSION=v1.0.0-rc1) for release candidates."
+                ;;
+        esac
+    fi
 
     case ":${PATH}:" in
         *":${INSTALL_DIR}:"*) ;;

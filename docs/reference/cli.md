@@ -130,7 +130,7 @@ goose sql [CATALOG] [SQL] [OPTIONS]
 | `--input <ALIAS=FILE_OR_ID>` | — | — | none | Bind a file, local draft ID, remote job ID or job reference as a relation (repeatable). |
 | `--param <NAME=VALUE>` | — | — | none | Bind a named scalar across SQL statements (repeatable). |
 | `--coordinator-id <ID>` | — | — | none | Pin remote SQL submission and `--input` references to a specific coordinator instance (HTTP 409 on mismatch). |
-| `--format <FMT>` | — | — | `box` (TTY) / `table` | `box`, `table`, `markdown`, `agent`, `json`, `jsonl` (`ndjson`), `csv`, `tsv`, or `line`. |
+| `--format <FMT>` | — | — | `box` (TTY) / `table` | `box`, `table`, `markdown`, `agent`, `json`, `jsonl` (`ndjson`), `csv`, `tsv`, `line`, or `expanded` (`vertical`). |
 | `--no-header` | `--no-headers` | — | `false` | Omit column headers in tabular output (`table`, `box`, `markdown`, `csv`, `tsv`, `line`). |
 | `--timing` / `--no-timing` | — | `GOOSE_TIMING=1` | `false` | Enable or suppress elapsed `Time: <ms> ms` output on `stderr`. |
 | `--explain` | — | — | `false` | Print logical and physical plans to `stderr`. |
@@ -270,8 +270,8 @@ goose perf export ./capture-dir --out report.html [--no-sql]
 | `goose job preview <REF>` | `--limit <N>`, `--offset <N>`, `--format <FMT>`, `--coordinator-id` | Fetches a bounded page of a retained job result without downloading the full table (`--format json` includes `offset`, `limit`, `returned_rows`, `total_job_rows`, and `has_more`). |
 | `goose job sql <REF> <SQL>` | `--alias <NAME>` (default `prior`), `--format <FMT>`, `--coordinator-id` | Runs a read query on the job's coordinator with the retained result bound as `prior`. |
 | `goose job fetch <REF>` | `--cache-dir`, `--cache-disk`, `--coordinator-id` | Downloads the retained result into `<cache_dir>/jobs/<state_id>/<job_id>.goose` and prints `{job_id, ref, path, cached}`. Results larger than `--cache-disk` are refused. |
-| `goose flock profiles` | `--node-size` (`--profile` alias), `--threads`, `--memory-limit`, `--workers`, `--format <table\|json>` | Lists recommended physical Flock node sizes and checks local host capacity without starting compute. |
-| `goose flock up <NAME>` | `--node-size` (`--profile` alias), `--threads`, `--memory-limit`, `--workers`, `--idle-exit <DURATION>`, `-w <FILE>`, `--pg-port <PORT>`, `--format <table\|json>` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_STATE_HOME/goose/flocks`, fallback `~/.local/state/goose/flocks`; auto-exits on idle unless `--idle-exit 0`) that any CLI, Goosefile, or `pygoose.connect(flock=...)` session can join. |
+| `goose flock profiles` | `--node-size`, `--threads`, `--memory-limit`, `--workers`, `--format <table\|json>` | Lists recommended physical Flock node sizes and checks local host capacity without starting compute. |
+| `goose flock up <NAME>` | `--node-size`, `--threads`, `--memory-limit`, `--workers`, `--idle-exit <DURATION>`, `-w <FILE>`, `--pg-port <PORT>`, `--format <table\|json>` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_STATE_HOME/goose/flocks`, fallback `~/.local/state/goose/flocks`; auto-exits on idle unless `--idle-exit 0`) that any CLI, Goosefile, or `pygoose.connect(flock=...)` session can join. |
 | `goose flock ls` | `--format <table\|json>` | Lists running shared local Flocks. |
 | `goose flock status <NAME>` | `--format <table\|json>` | Queries live coordinator and healthy worker counts for a local Flock. |
 | `goose flock down <NAME>` | `--format <table\|json>` | Drains and stops a running local Flock and cleans up its state directory. |
@@ -338,6 +338,7 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | `table` | Default non-TTY mode: unclipped ASCII `+---+` grid. |
 | `markdown` | GitHub-flavored Markdown pipe table with right-aligned numeric columns. |
 | `line` | Vertical `column = value` record blocks. |
+| `expanded` (`vertical`) | Expanded single-record vertical card layout (equivalent to REPL `.expanded on` / `\G`). |
 | `csv` / `tsv` | RFC 4180 CSV or escaped TSV (`NULL` renders as `""` unless overridden in the REPL). |
 | `json` | Envelope object containing `query_id`, `routing_mode`, `wall_ms`, `total_rows`, `columns`, `rows`, `sink_summary`, `encode_report`, and `profile`. |
 | `jsonl` (`ndjson`) | One JSON object per row (`Variant` inlined as JSON, `NULL` as `null`). |

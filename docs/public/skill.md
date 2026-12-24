@@ -49,8 +49,8 @@ Choose the interface that fits the workspace (installing both Python and CLI is 
 Requires Python 3.10+ on Linux `x86_64`/`aarch64` (`glibc >= 2.28`) or macOS 14+ Apple Silicon (`arm64`). Zero third-party Python dependencies; the wheel bundles `libgoose_dataframe`.
 
 ```sh
-# Use uv if available, otherwise pip inside the active virtualenv
-uv pip install pygoose || python3 -m pip install pygoose
+# Use uv if available, otherwise pip inside the active virtualenv (pass --pre for v1.0 release candidates)
+uv pip install --prerelease=allow pygoose || python3 -m pip install --pre pygoose
 
 # Verify installation and run an offline built-in query
 python3 -c 'import pygoose; print("pygoose", pygoose.version()); pygoose.sql("SELECT r_name FROM sample.tpch.region ORDER BY 1").show()'
@@ -58,10 +58,10 @@ python3 -c 'import pygoose; print("pygoose", pygoose.version()); pygoose.sql("SE
 
 ### B. Standalone CLI (`goose`) — shell queries, local server, background jobs, profiling
 
-Installs the prebuilt SHA-256-verified binary to `~/.local/bin/goose` on Linux (`glibc` or auto-detected static `musl`; override with `GOOSE_LIBC=musl`) and macOS (override directory with `GOOSE_INSTALL_DIR` or pin a tag with `GOOSE_VERSION`):
+Installs the prebuilt SHA-256-verified binary to `~/.local/bin/goose` on Linux (`glibc` or auto-detected static `musl`; override with `GOOSE_LIBC=musl`) and macOS (override directory with `GOOSE_INSTALL_DIR`, pass `--pre` for release candidates, or pin a tag with `GOOSE_VERSION`). On Windows x64, download `goose-<tag>-x86_64-pc-windows-msvc.zip` from GitHub Releases:
 
 ```sh
-curl -fsSL https://goosedb.org/install.sh | sh
+curl -fsSL https://goosedb.org/install.sh | sh -s -- --pre
 export PATH="$HOME/.local/bin:$PATH"
 
 # Verify installation
@@ -115,7 +115,7 @@ export GOOSE_CONNECT="http://127.0.0.1:8080"
 goose sql --detach --format json "SELECT l_returnflag, COUNT(*) AS n FROM sample.tpch.lineitem GROUP BY 1"
 
 # Poll, preview, fetch, or cancel
-goose job status <JOB_ID>
+goose job show <JOB_ID>
 goose job preview <JOB_ID> --limit 20 --offset 0
 goose job result <JOB_ID> --format jsonl
 goose job cancel <JOB_ID>

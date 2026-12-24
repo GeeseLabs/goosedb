@@ -82,8 +82,8 @@ spec:
                 path: token
       containers:
         - name: coordinator
-          # Pin to a published release tag (for example v1.0.0-rc1 or v1.0.0).
-          image: ghcr.io/geeselabs/goosedb:v1.0.0
+          # Substitute ${GOOSE_VERSION} with a published release tag (for example v1.0.0-rc1) before applying.
+          image: ghcr.io/geeselabs/goosedb:${GOOSE_VERSION}
           imagePullPolicy: IfNotPresent
           securityContext:
             readOnlyRootFilesystem: true

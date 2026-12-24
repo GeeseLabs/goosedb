@@ -17,12 +17,12 @@ The hosted [Agent Skill (`skill.md`)](https://goosedb.org/skill.md) installs `py
 
 ## 1. Query five regions in Python
 
-Use Python 3.10+ on a [supported platform](./installation.md). The wheel includes the engine. Skip the first two lines if you already have a virtual environment.
+Use Python 3.10+ on a [supported platform](./installation.md). The wheel includes the engine. Pass `--pre` while `v1.0` is in release candidate. Skip the first two lines if you already have a virtual environment.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install pygoose
+python3 -m pip install --pre pygoose
 ```
 
 ```python
@@ -106,10 +106,10 @@ print(polars_df)
 
 ## 2. `goose` CLI Workflow
 
-Install the prebuilt binary on Linux (`x86_64`/`aarch64`, `glibc >= 2.28`) or macOS Apple Silicon with one command (or build from source with Rust `1.98.0+`, see [Installation & Platforms](./installation.md)):
+Install the prebuilt binary on Linux (`x86_64`/`aarch64`, `glibc >= 2.28` or static `musl`) or macOS Apple Silicon with one command (pass `--pre` for `v1.0` release candidates; on Windows x64 download `goose-<tag>-x86_64-pc-windows-msvc.zip` from GitHub Releases, or build from source with Rust `1.98.0+`, see [Installation & Platforms](./installation.md)):
 
 ```sh
-curl -fsSL https://goosedb.org/install.sh | sh
+curl -fsSL https://goosedb.org/install.sh | sh -s -- --pre
 ```
 
 Then run the same Parquet and Iceberg workflow from a fresh directory:
@@ -147,7 +147,11 @@ goose (local:memory/default)> .quit
 To try remote execution with just two processes, follow [From local to cluster](./local-to-cluster.md). To start a coordinator with two workers, return to the repository root on a machine with Docker Compose.
 
 ```sh
-docker compose -f deploy/compose.yaml up --build -d --wait
+# Pull published GHCR image (pin GOOSE_VERSION to a release tag such as v1.0.0-rc1)
+GOOSE_VERSION=v1.0.0-rc1 docker compose -f deploy/compose.yaml up -d --wait
+
+# Or build from your local checkout
+docker compose -f deploy/compose.yaml -f deploy/compose.local.yaml up --build -d --wait
 ```
 
 Open `http://127.0.0.1:8080` or connect with either client below. Replace the development token if you set `GOOSE_CLIENT_TOKEN`. The cluster reads its own samples. Files from the earlier steps stay on the client.
@@ -163,7 +167,7 @@ with pygoose.connect("http://127.0.0.1:8080", token="goose-dev-token") as cluste
 goose sql --connect http://127.0.0.1:8080 --token goose-dev-token "CALL sample_query('tpch', 6)"
 ```
 
-The coordinator may handle a small query itself. Compose starts two workers up front. [Check whether a query used both](./cluster/operations-runbook.md). For a cold start and idle drain, try the [local scaling test](./cluster/coordinator-and-workers.md).
+The coordinator may handle a small query itself. Compose starts a static pool of two workers up front. [Check whether a query used both](./cluster/operations-runbook.md), or resize the pool and configure worker routing in [Coordinator & Workers](./cluster/coordinator-and-workers.md).
 
 Stop the cluster from the repository root when finished.
 

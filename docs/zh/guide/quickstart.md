@@ -17,12 +17,12 @@ description: 用 Python 或命令行查询内置样例，读写 Parquet 和 Iceb
 
 ## 1. 用 Python 查询五个地区
 
-在空目录中使用 Python 3.10+ 安装[适合当前平台的预编译包](./installation.md)。原生引擎已随包提供。已有虚拟环境时可跳过前两行。
+在空目录中使用 Python 3.10+ 安装[适合当前平台的预编译包](./installation.md)。原生引擎已随包提供，`v1.0` 候选发布期间请加 `--pre`。已有虚拟环境时可跳过前两行。
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install pygoose
+python3 -m pip install --pre pygoose
 ```
 
 ```python
@@ -89,10 +89,10 @@ with pygoose.connect() as db:
 
 ## 2. 命令行与 REPL 快速上手（`goose`）
 
-`goose` 单体可执行文件集成了非交互式 SQL 执行、终端 REPL 与集群服务功能。在 Linux（`x86_64`/`aarch64`，`glibc >= 2.28`）或 macOS Apple Silicon 上可用一条命令安装预编译二进制（也可参考[安装与构建](./installation.md)从源码编译）：
+`goose` 单体可执行文件集成了非交互式 SQL 执行、终端 REPL 与集群服务功能。在 Linux（`x86_64`/`aarch64`，`glibc >= 2.28` 或静态 `musl`）或 macOS Apple Silicon 上可用一条命令安装预编译二进制（`v1.0` 候选发布期间加 `--pre`；Windows x64 可从 GitHub Releases 下载 `goose-<tag>-x86_64-pc-windows-msvc.zip`，也可参考[安装与构建](./installation.md)从源码编译）：
 
 ```sh
-curl -fsSL https://goosedb.org/install.sh | sh
+curl -fsSL https://goosedb.org/install.sh | sh -s -- --pre
 ```
 
 随后在任意新的空目录中运行以下命令：
@@ -134,7 +134,11 @@ goose (local:memory/default)> .quit
 如果只想切换查询位置，先试[两个终端的示例](./local-to-cluster.md)。如果还想看到两台已注册的 Worker，请在装有 Docker Compose 的机器上回到仓库根目录运行下面的命令。
 
 ```sh
-docker compose -f deploy/compose.yaml up --build -d --wait
+# 拉取已发布的 GHCR 镜像（指定版本标签，如 v1.0.0-rc1）
+GOOSE_VERSION=v1.0.0-rc1 docker compose -f deploy/compose.yaml up -d --wait
+
+# 或从本地源码构建并启动
+docker compose -f deploy/compose.yaml -f deploy/compose.local.yaml up --build -d --wait
 ```
 
 打开 `http://127.0.0.1:8080`。下面用默认开发令牌连接，若已设置 `GOOSE_CLIENT_TOKEN`，请使用自己的令牌。集群读取自己的样例数据，前面创建的本地文件仍在客户端。
@@ -150,7 +154,7 @@ with pygoose.connect("http://127.0.0.1:8080", token="goose-dev-token") as cluste
 goose sql --connect http://127.0.0.1:8080 --token goose-dev-token "CALL sample_query('tpch', 6)"
 ```
 
-小查询可能完全在 Coordinator 内执行。Compose 默认启动两个 Worker。你可以[检查一次查询用了几个 Worker](./cluster/operations-runbook.md)。要观察从零开始的扩容和空闲回收，请看[本机扩缩容测试](./cluster/coordinator-and-workers.md)。
+小查询可能完全在 Coordinator 内执行。Compose 默认启动两个静态 Worker。你可以[检查一次查询用了几个 Worker](./cluster/operations-runbook.md)，或查阅 [Coordinator 与 Worker 集群](./cluster/coordinator-and-workers.md) 了解如何调整静态 Worker 数量与路由阈值。
 
 用完后，在仓库根目录停止集群。
 
