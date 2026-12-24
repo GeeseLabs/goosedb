@@ -496,7 +496,7 @@ impl SpeculationConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExecutionConfig {
     /// Correlate an external job with each distributed execution, including restarts.
     pub dispatch_observer: Option<DispatchObserver>,
@@ -581,6 +581,88 @@ pub struct ExecutionConfig {
     /// when measuring what each one is worth. Applies to operators this configuration runs;
     /// TCP workers use their own configuration. Leave at the default otherwise.
     pub fast_paths: FastPathSwitches,
+}
+
+impl std::fmt::Debug for ExecutionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionConfig")
+            .field("dispatch_observer", &self.dispatch_observer)
+            .field("num_drivers", &self.num_drivers)
+            .field("morsel_size", &self.morsel_size)
+            .field("batch_size", &self.batch_size)
+            .field("hash_partitions", &self.hash_partitions)
+            .field("compaction_threshold", &self.compaction_threshold)
+            .field("worker_inbox_limit_bytes", &self.worker_inbox_limit_bytes)
+            .field("shuffle_force_spill", &self.shuffle_force_spill)
+            .field("broadcast_threshold_bytes", &self.broadcast_threshold_bytes)
+            .field("aqe_enabled", &self.aqe_enabled)
+            .field(
+                "aqe_broadcast_join_threshold_bytes",
+                &self.aqe_broadcast_join_threshold_bytes,
+            )
+            .field(
+                "aqe_target_stage_bytes_per_worker",
+                &self.aqe_target_stage_bytes_per_worker,
+            )
+            .field("aqe_skew_bucket_min_bytes", &self.aqe_skew_bucket_min_bytes)
+            .field("aqe_skew_factor", &self.aqe_skew_factor)
+            .field("aqe_swap_build_ratio", &self.aqe_swap_build_ratio)
+            .field("aqe_swap_build_min_bytes", &self.aqe_swap_build_min_bytes)
+            .field(
+                "dynamic_work_lease_threshold",
+                &self.dynamic_work_lease_threshold,
+            )
+            .field(
+                "result_page_inline_threshold_bytes",
+                &self.result_page_inline_threshold_bytes,
+            )
+            .field("virtual_shuffle_buckets", &self.virtual_shuffle_buckets)
+            .field("pipeline_overlap_enabled", &self.pipeline_overlap_enabled)
+            .field(
+                "exchange_credit_window_bytes",
+                &self.exchange_credit_window_bytes,
+            )
+            .field("memory_limit_bytes", &self.memory_limit_bytes)
+            .field(
+                "remote_stage_memory_limit_bytes",
+                &self.remote_stage_memory_limit_bytes,
+            )
+            .field("query_deadline", &self.query_deadline)
+            .field("scan_byte_budget", &self.scan_byte_budget)
+            .field("execution_mode", &self.execution_mode)
+            .field("stage_execution_mode", &self.stage_execution_mode)
+            .field("shuffle_mode", &self.shuffle_mode)
+            .field("shuffle_wire_compression", &self.shuffle_wire_compression)
+            .field(
+                "shuffle_uri",
+                &self
+                    .shuffle_uri
+                    .as_deref()
+                    .map(goose_vector::redact_wire_uri),
+            )
+            .field("shuffle_credentials", &self.shuffle_credentials)
+            .field(
+                "object_store_coalesce_min_producers",
+                &self.object_store_coalesce_min_producers,
+            )
+            .field(
+                "object_store_coalesce_max_cell_bytes",
+                &self.object_store_coalesce_max_cell_bytes,
+            )
+            .field("speculation", &self.speculation)
+            .field("query_hash", &self.query_hash)
+            .field("distributed_worker_cores", &self.distributed_worker_cores)
+            .field(
+                "distributed_worker_memory_limit_bytes",
+                &self.distributed_worker_memory_limit_bytes,
+            )
+            .field("build_commit", &self.build_commit)
+            .field("max_recursion_iterations", &self.max_recursion_iterations)
+            .field("plan_overrides", &self.plan_overrides)
+            .field("cost_profile", &self.cost_profile)
+            .field("fast_paths", &self.fast_paths)
+            .finish()
+    }
 }
 
 /// Default for [`ExecutionConfig::max_recursion_iterations`].

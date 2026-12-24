@@ -230,6 +230,48 @@ async fn worker_channel_rejects_any_origin_header_and_allows_native_worker() {
         "expected 403 even with valid cluster token when Origin is present: {body}"
     );
     assert_security_headers(&headers, "authenticated worker_channel Origin rejection");
+
+    // All other /api/v1/internal/worker/* routes also reject any Origin header, even when
+    // cors_allow_origins lists that origin and a valid cluster token is supplied.
+    for (method, path, body_bytes) in [
+        ("GET", "/api/v1/internal/worker/bootstrap", None),
+        ("OPTIONS", "/api/v1/internal/worker/bootstrap", None),
+        (
+            "POST",
+            "/api/v1/internal/worker/register",
+            Some(&br#"{"worker_id":"w1","rpc_addr":"127.0.0.1:9001","cpu_cores":1}"#[..]),
+        ),
+        (
+            "POST",
+            "/api/v1/internal/worker/heartbeat",
+            Some(&br#"{"worker_id":"w1","generation":"1","active_tasks":0}"#[..]),
+        ),
+        ("POST", "/api/v1/internal/worker/w1/drain", Some(&b"{}"[..])),
+        (
+            "POST",
+            "/api/v1/internal/worker/w1/undrain",
+            Some(&b"{}"[..]),
+        ),
+    ] {
+        let mut req_headers = vec![
+            ("Authorization", bearer.as_str()),
+            ("Origin", allowed_origin),
+        ];
+        if body_bytes.is_some() {
+            req_headers.push(("Content-Type", "application/json"));
+        }
+        let (status, headers, resp_body) =
+            raw_http_exchange(auth_server.addr, method, path, &req_headers, body_bytes).await;
+        assert_eq!(
+            status, 403,
+            "expected 403 for {method} {path} with Origin header: {resp_body}"
+        );
+        assert!(
+            header_value(&headers, "access-control-allow-origin").is_none(),
+            "internal worker route {method} {path} must never emit CORS headers: {headers:?}"
+        );
+        assert_security_headers(&headers, path);
+    }
     auth_server.stop().await;
 }
 

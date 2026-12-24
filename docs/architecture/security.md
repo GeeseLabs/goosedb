@@ -34,7 +34,7 @@ Tenants share resources fairly through the coordinator's pool, using the same WF
 ## HTTP request guards
 
 - On loopback, the `Host` header must name a loopback host.
-- `Origin` and CORS are checked for browser requests; `GET /api/v1/internal/worker/channel` rejects any request carrying an `Origin` header to prevent cross-site WebSocket hijacking.
+- `Origin` and CORS are checked for browser requests; all `/api/v1/internal/worker/*` routes (including `GET /api/v1/internal/worker/channel`) reject any request carrying an `Origin` header to prevent cross-site browser and WebSocket hijacking.
 - Local workbench sessions (`goose ui`) disable all `/api/v1/internal/worker/*` routes and remote worker registration.
 - Every HTTP response includes `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`.
 - A request with an unexpected content type gets `415`.

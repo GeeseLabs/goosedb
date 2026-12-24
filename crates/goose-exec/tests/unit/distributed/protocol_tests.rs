@@ -2746,6 +2746,9 @@ fn wire_messages_and_credentials_redact_secrets_in_debug() {
         token: RpcAuthToken::new(rpc_secret),
     };
     let exec_cfg = ExecutionConfig {
+        shuffle_uri: Some(format!(
+            "https://svc:{uri_secret}@s3.example.com/cfg-shuffle?token={session_tok}"
+        )),
         shuffle_credentials: vec![scan_grant.clone()],
         ..Default::default()
     };
@@ -2800,6 +2803,11 @@ fn wire_messages_and_credentials_redact_secrets_in_debug() {
             .contains("s3://lake-bucket/sales/orders")
     );
     assert!(formatted_cases[6].1.contains("s3://sink-bucket/out"));
+    assert!(
+        formatted_cases[10]
+            .1
+            .contains("https://s3.example.com/cfg-shuffle")
+    );
 
     // Verify wire rkyv encode/decode still round-trips exact credentials intact.
     let WireMessage::RunSinkStage {

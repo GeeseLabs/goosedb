@@ -729,6 +729,19 @@ async fn route_with_cors(
             "Host does not match the local HTTP endpoint",
         ));
     }
+    if internal && req.headers.contains_key("origin") {
+        audit_auth_failure(
+            403,
+            &req.method,
+            &req.path,
+            peer,
+            "origin_not_allowed",
+            auth_header,
+        );
+        return req.api_error(&ControlError::access_denied(
+            "Origin header is not allowed on internal worker routes",
+        ));
+    }
     let origin = req
         .headers
         .get("origin")
