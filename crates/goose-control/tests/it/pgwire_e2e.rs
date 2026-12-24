@@ -916,6 +916,46 @@ async fn transactions_and_driver_probes_do_not_hide_writes() {
         );
         assert!(!msg.contains("CREATE TEMP VIEW"), "{view_sql}: {msg}");
     }
+    for table_sql in ["CREATE TABLE t (a INT)", "CREATE TABLE t AS SELECT 1"] {
+        let replies = client.query(table_sql).await;
+        assert_eq!(sqlstate(&replies), "42601", "{table_sql}");
+        let msg = replies[0].field('M').unwrap();
+        assert!(
+            msg.contains(
+                "needs a storage target. Configure --catalog <dir> or specify LOCATION '<path>'"
+            ),
+            "{table_sql}: {msg}"
+        );
+        assert!(!msg.contains("CREATE TEMP TABLE"), "{table_sql}: {msg}");
+    }
+    let copy_mem = client
+        .query("COPY (SELECT 1) TO '/tmp/unused.parquet' (FORMAT MEMORY)")
+        .await;
+    assert_eq!(sqlstate(&copy_mem), "42601");
+    let copy_mem_msg = copy_mem[0].field('M').unwrap();
+    assert!(
+        copy_mem_msg.contains("COPY requires a persistent output format"),
+        "{copy_mem_msg}"
+    );
+    assert!(
+        !copy_mem_msg.contains("CREATE TEMP TABLE"),
+        "{copy_mem_msg}"
+    );
+    let ctas_mem = client
+        .query(
+            "CREATE TABLE t WITH (format = 'memory', location = '/tmp/unused.parquet') AS SELECT 1",
+        )
+        .await;
+    assert_eq!(sqlstate(&ctas_mem), "42601");
+    let ctas_mem_msg = ctas_mem[0].field('M').unwrap();
+    assert!(
+        ctas_mem_msg.contains("Stateless serve does not persist temporary tables or views"),
+        "{ctas_mem_msg}"
+    );
+    assert!(
+        !ctas_mem_msg.contains("Use CREATE TEMP TABLE"),
+        "{ctas_mem_msg}"
+    );
     for (sql, tag) in [
         ("SET extra_float_digits = 3", "SET"),
         ("SET some.unknown TO 'x'", "SET"),

@@ -1009,7 +1009,11 @@ impl ControlPlane {
                 preview
                     .session
                     .runtime_statement(sql_to_plan(sql, &provider).map_err(|e| {
-                        ControlError::in_script(ControlError::from_statement(e), bound, offset)
+                        ControlError::in_script(
+                            self.adapt_stateless_error(ControlError::from_statement(e)),
+                            bound,
+                            offset,
+                        )
                     })?);
             self.authorize_statement(&preview, &statement)?;
             self.validate_statement_output(&preview.session, &statement)?;
@@ -1151,8 +1155,10 @@ impl ControlPlane {
         let (control, state) = self.inspection_snapshot()?;
         let session = &state.session;
         let provider = control.schema_provider(&state, PivotDiscovery::Reject);
-        let statement =
-            session.runtime_statement(sql_to_plan(sql, &provider).map_err(ControlError::from_sql)?);
+        let statement = session.runtime_statement(
+            sql_to_plan(sql, &provider)
+                .map_err(|e| control.adapt_stateless_error(ControlError::from_sql(e)))?,
+        );
         control.authorize_statement(&state, &statement)?;
         control.validate_statement_output(&state.session, &statement)?;
         session
@@ -1200,7 +1206,9 @@ impl ControlPlane {
         if requested.get() {
             return Ok(None);
         }
-        let bound = session.runtime_statement(statement.map_err(ControlError::from_statement)?);
+        let bound = session.runtime_statement(
+            statement.map_err(|e| self.adapt_stateless_error(ControlError::from_statement(e)))?,
+        );
         if !discover && matches!(bound, SqlStatement::DynamicPivot(_)) {
             return Ok(None);
         }
