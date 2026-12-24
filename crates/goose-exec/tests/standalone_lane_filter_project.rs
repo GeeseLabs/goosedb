@@ -21,7 +21,6 @@ use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::metrics::OperatorMetrics;
 use goose_exec::primitives::compact::compact_tile_mask;
-use goose_exec::primitives::compact::selection_compact;
 use goose_exec::test_utils::operators::filter::FilterOp;
 use goose_exec::test_utils::operators::project::ProjectOp;
 use goose_ir::BinaryOp;
@@ -296,7 +295,7 @@ fn standalone_lane_project_preserves_lazy_selection_and_isolates_dead_lanes() {
 }
 
 #[test]
-fn compact_tile_mask_and_selection_compact_lut_match_scalar_reference() {
+fn compact_tile_mask_lut_matches_scalar_reference() {
     // Exhaustively check all 256 8-bit masks placed in each of the 8 byte positions plus dense
     // pseudo-random 64-bit masks across all tile lengths 1..=64.
     let mut out = vec![0u32; 64];
@@ -313,25 +312,22 @@ fn compact_tile_mask_and_selection_compact_lut_match_scalar_reference() {
     }
 
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    let mut words = Vec::new();
-    for _ in 0..17 {
+    for tile_len in [0usize, 1, 7, 8, 9, 31, 63, 64] {
         state = state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        words.push(state);
-    }
-    words[3] = 0;
-    words[4] = u64::MAX;
-    for len in [0usize, 1, 7, 8, 9, 63, 64, 65, 191, 1050] {
-        let mut got = vec![0u32; len];
-        let count = selection_compact(&words, len, &mut got);
-        let mut expected = Vec::new();
-        for i in 0..len {
-            if ((words[i >> 6] >> (i & 63)) & 1) != 0 {
-                expected.push(i as u32);
-            }
+        for word in [0u64, u64::MAX, state] {
+            let got_n = compact_tile_mask(word, 500, tile_len, &mut out, 0);
+            let expected: Vec<u32> = (0..tile_len as u32)
+                .filter(|&bit| ((word >> bit) & 1) != 0)
+                .map(|bit| 500 + bit)
+                .collect();
+            assert_eq!(
+                &out[..got_n],
+                expected.as_slice(),
+                "mismatch for tile_len={tile_len}"
+            );
         }
-        assert_eq!(&got[..count], expected.as_slice(), "mismatch for len={len}");
     }
 }
 

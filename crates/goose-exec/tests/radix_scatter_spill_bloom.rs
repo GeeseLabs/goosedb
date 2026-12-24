@@ -29,8 +29,6 @@ use goose_exec::primitives::hash::DEFAULT_HASH_SEED;
 use goose_exec::primitives::hash::hash_mix64;
 use goose_exec::primitives::radix_scatter::LEVEL1_FANOUT;
 use goose_exec::primitives::radix_scatter::RadixIndexScatter;
-use goose_exec::primitives::radix_scatter::RadixPage;
-use goose_exec::primitives::radix_scatter::RadixPagedScatter;
 use goose_exec::primitives::radix_scatter::SkewDecision;
 use goose_exec::primitives::radix_scatter::SkewDetector;
 use goose_exec::primitives::radix_scatter::SkewReason;
@@ -84,51 +82,10 @@ fn collect_sorted_rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
 }
 
 #[test]
-fn radix_retry_preserves_staged_rows() {
-    let pool = MemoryPool::new(70_000);
-    pool.try_reserve(10_000, "competitor").unwrap();
-    let mut scatter =
-        RadixPagedScatter::try_new("retry", 0, 1, 4, Some(pool.clone()), None).unwrap();
-    for row in 0..16u32 {
-        scatter.push_record(0, &row.to_le_bytes(), &[]).unwrap();
-    }
-    let last = 16u32.to_le_bytes();
-    assert_eq!(
-        scatter.push_record(0, &last, &[]).unwrap_err().code,
-        ErrorCode::MemoryLimitExceeded
-    );
-    pool.release(10_000);
-    scatter.push_record(0, &last, &[]).unwrap();
-    assert_eq!(scatter.global_skew_report().total_rows, 17);
-    let parts = scatter.finish().unwrap();
-    assert_eq!(parts[0].row_count, 17);
-    assert_eq!(parts[0].skew.total_rows, 17);
-    let mut rows = Vec::new();
-    parts[0]
-        .for_each_record(|_, fixed, _| {
-            rows.push(u32::from_le_bytes(fixed.try_into().unwrap()));
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(rows, (0..17).collect::<Vec<_>>());
-}
-
-#[test]
-fn radix_wire_rejects_truncated_payload() {
-    let mut scatter = RadixPagedScatter::try_new("wire", 0, 1, 4, None, None).unwrap();
-    scatter.push_record(0, &[0; 4], b"x").unwrap();
-    let parts = scatter.finish().unwrap();
-    let mut bytes = parts[0].in_memory_pages[0].as_bytes().to_vec();
-    RadixPage::from_wire_bytes(bytes.clone()).unwrap();
-    bytes.pop();
-    assert!(RadixPage::from_wire_bytes(bytes).is_err());
-}
-
-#[test]
-fn radix_scatter_orthogonal_bits_wc_and_paged_spill_with_zero_leak_on_drop() {
-    // 1. Orthogonal radix partition bits: even when raw hashes share fixed low 6 bits (simulating
-    //    hash-exchange input where `(h & 63) == 5`), both depth=0 (P1=64) and depth=1 (P2=16)
-    //    distribute uniformly across all partitions.
+fn radix_scatter_orthogonal_bits_and_wc_index_distribution() {
+    // Orthogonal radix partition bits: even when raw hashes share fixed low 6 bits (simulating
+    // hash-exchange input where `(h & 63) == 5`), both depth=0 (P1=64) and depth=1 (P2=16)
+    // distribute uniformly across all partitions.
     let n = 65_536usize;
     let hashes: Vec<u64> = (0..n as u64)
         .map(|i| (hash_mix64(i, DEFAULT_HASH_SEED) & !63u64) | 5u64)
@@ -165,89 +122,6 @@ fn radix_scatter_orthogonal_bits_wc_and_paged_spill_with_zero_leak_on_drop() {
     assert_eq!(
         non_empty_d1, 16,
         "depth=1 must split across all 16 sub-partitions"
-    );
-
-    // 2. 64 KiB paged scatter with 64B write-combining staging, tight MemoryPool, fixed + variable
-    //    + oversized (>256 B) records, and SpillRuntime flush.
-    let dir = tempfile::tempdir().unwrap();
-    let spill_rt: Arc<dyn SpillRuntime> =
-        Arc::new(goose_io::DiskSpillRuntime::new(dir.path().to_path_buf()));
-    let pool = MemoryPool::new(512 * 1024);
-
-    let mut paged = RadixPagedScatter::try_new(
-        "test_paged",
-        0,
-        16,
-        8,
-        Some(Arc::clone(&pool)),
-        Some(Arc::clone(&spill_rt)),
-    )
-    .unwrap();
-
-    type TestRecord = (u64, [u8; 8], Vec<u8>);
-    let mut expected_per_part: Vec<Vec<TestRecord>> = vec![Vec::new(); 16];
-    let total_records = 12_000usize;
-    for i in 0..total_records {
-        let h = hash_mix64(i as u64, 0x1234_5678);
-        let fixed = (i as u64).to_le_bytes();
-        let var = if i % 97 == 0 {
-            // Oversized > 256 B record bypassing WC staging slot directly into page.
-            vec![(i & 0xFF) as u8; 320]
-        } else {
-            format!("rec_{i:06}").into_bytes()
-        };
-        paged.push_record(h, &fixed, &var).unwrap();
-        let p = radix_partition(h, 0, 16);
-        expected_per_part[p].push((h, fixed, var));
-    }
-    assert!(
-        paged.spilled_pages() > 0 && paged.spilled_bytes() > 0,
-        "tight 512 KiB pool must flush 64 KiB pages to SpillRuntime"
-    );
-
-    let partitions = paged.finish().unwrap();
-    assert_eq!(partitions.len(), 16);
-    for (p, part_data) in partitions.iter().enumerate() {
-        assert_eq!(part_data.row_count, expected_per_part[p].len());
-        let mut actual = Vec::with_capacity(part_data.row_count);
-        part_data
-            .for_each_record(|h, fixed, var| {
-                actual.push((h, fixed.try_into().unwrap(), var.to_vec()));
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(actual, expected_per_part[p], "partition {p} mismatch");
-    }
-    drop(partitions);
-    assert_eq!(
-        pool.reserved_bytes(),
-        0,
-        "all reservations must be released after dropping finalized partitions"
-    );
-
-    // 3. Mid-stream drop / cancellation cleanup: dropping RadixPagedScatter mid-write must leave
-    //    pool.reserved_bytes() == 0.
-    let mut aborted = RadixPagedScatter::try_new(
-        "test_aborted",
-        0,
-        16,
-        8,
-        Some(Arc::clone(&pool)),
-        Some(Arc::clone(&spill_rt)),
-    )
-    .unwrap();
-    for i in 0..5_000usize {
-        let h = hash_mix64(i as u64, 0xABCD);
-        aborted
-            .push_record(h, &(i as u64).to_le_bytes(), b"abort_payload")
-            .unwrap();
-    }
-    assert!(pool.reserved_bytes() > 0);
-    drop(aborted);
-    assert_eq!(
-        pool.reserved_bytes(),
-        0,
-        "aborting RadixPagedScatter mid-stream must release 100% of reserved bytes"
     );
 }
 

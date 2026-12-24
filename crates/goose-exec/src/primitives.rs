@@ -16,22 +16,19 @@
 //!
 //! - [`span`]: `#[repr(C)]` plain-old-data column, batch, error-bitmap, and 128/192-bit fixed-point
 //!   descriptors with contiguous single-slab UTF-8 views.
-//! - [`lane_ir`]: typed lane-level SSA micro-instruction IR, exception-free 64-lane register-file
-//!   CPU executor, and C-ABI kernel contract.
-//! - [`cuda_codegen`]: zero-dependency CUDA C emitter for [`lane_ir::LaneProgram`].
+//! - [`lane_ir`]: typed lane-level SSA micro-instruction IR and exception-free 64-lane
+//!   register-file CPU executor.
 //! - [`compact`]: prefix-popcount selection compaction.
 //! - [`hash`]: deterministic 64-bit and 128-bit avalanche hash mixers.
 //! - [`key_pack`]: fixed-width and inline-string key packing into `u64` / `Wide128`.
 //! - [`open_addr`]: power-of-two flat linear-probing open-addressing hash tables.
-//! - [`radix_scatter`]: two-level orthogonal radix partitioning, 64B write-combining staging, 64
-//!   KiB paged row-store scatter with `MemoryPool`/`SpillRuntime` flushing, and Chao1 skew guard.
-//! - [`scatter_agg`]: SoA POD accumulators with global, scatter, segmented-run, and fused
-//!   single-pass filter/project/hash/aggregate primitives.
+//! - [`radix_scatter`]: two-level orthogonal radix partitioning, 64B write-combining index staging,
+//!   and Chao1 skew guard.
+//! - [`scatter_agg`]: SoA POD accumulators with global, scatter, and segmented-run primitives.
 //! - `pipeline`: single-pipeline integration into `goose-exec` with `MemoryPool` accounting and
 //!   seamless fallback to general `HashAggExec`.
 
 pub mod compact;
-pub mod cuda_codegen;
 pub(crate) mod fused_filter_project;
 pub mod hash;
 pub mod key_pack;

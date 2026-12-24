@@ -77,31 +77,6 @@ fn compact_word_into(word: u64, base_row: u32, dst: &mut [u32]) -> usize {
     p
 }
 
-/// Compacts active row indices from bit-packed `mask_words` (`len` logical rows)
-/// into pre-allocated `out_indices`. Returns the number of surviving rows written.
-#[inline]
-pub fn selection_compact(mask_words: &[u64], len: usize, out_indices: &mut [u32]) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let num_words = len.div_ceil(64);
-    debug_assert!(mask_words.len() >= num_words);
-    debug_assert!(out_indices.len() >= len);
-
-    let mut out_pos = 0usize;
-    for (wi, &raw_word) in mask_words.iter().take(num_words).enumerate() {
-        let base = wi << 6;
-        let rem = len - base;
-        let word = if rem >= 64 {
-            raw_word
-        } else {
-            raw_word & ((1u64 << rem) - 1)
-        };
-        out_pos += compact_word_into(word, base as u32, &mut out_indices[out_pos..]);
-    }
-    out_pos
-}
-
 /// Compacts a single 64-lane predicate `word` starting at `base_row` into
 /// `out_indices[out_pos..]`, returning the number of rows appended.
 #[inline(always)]
@@ -118,50 +93,4 @@ pub fn compact_tile_mask(
         word & ((1u64 << tile_len) - 1)
     };
     compact_word_into(masked, base_row, &mut out_indices[out_pos..])
-}
-
-/// Compacts an existing selection vector `in_sel` according to bit-packed `mask_words`
-/// (one bit per element of `in_sel`) into pre-allocated `out_indices`.
-#[inline]
-pub fn selection_compact_from_sel(
-    mask_words: &[u64],
-    in_sel: &[u32],
-    out_indices: &mut [u32],
-) -> usize {
-    let len = in_sel.len();
-    if len == 0 {
-        return 0;
-    }
-    let num_words = len.div_ceil(64);
-    debug_assert!(mask_words.len() >= num_words);
-    debug_assert!(out_indices.len() >= len);
-
-    let mut out_pos = 0usize;
-    for (wi, &raw_word) in mask_words.iter().take(num_words).enumerate() {
-        let base = wi << 6;
-        let rem = len - base;
-        let word = if rem >= 64 {
-            raw_word
-        } else {
-            raw_word & ((1u64 << rem) - 1)
-        };
-        if word == 0 {
-            continue;
-        }
-        let count = word.count_ones() as usize;
-        if word == u64::MAX {
-            out_indices[out_pos..out_pos + 64].copy_from_slice(&in_sel[base..base + 64]);
-            out_pos += 64;
-            continue;
-        }
-        let dst = &mut out_indices[out_pos..out_pos + count];
-        let mut w = word;
-        for slot in dst.iter_mut() {
-            let tz = w.trailing_zeros() as usize;
-            *slot = in_sel[base + tz];
-            w &= w - 1;
-        }
-        out_pos += count;
-    }
-    out_pos
 }

@@ -12,40 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Unit, codegen, and end-to-end differential tests for `goose_exec::primitives`.
+//! Unit and end-to-end differential tests for `goose_exec::primitives`.
 
 use std::sync::Arc;
 
 use goose_dataframe::SessionContext;
 use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
-use goose_exec::primitives::compact::selection_compact;
-use goose_exec::primitives::compact::selection_compact_from_sel;
-use goose_exec::primitives::cuda_codegen::CudaCodegenBackend;
-use goose_exec::primitives::cuda_codegen::emit_cuda_c;
 use goose_exec::primitives::hash::DEFAULT_HASH_SEED;
-use goose_exec::primitives::hash::hash_batch_u64;
 use goose_exec::primitives::hash::hash_mix64;
 use goose_exec::primitives::key_pack::KeyPackLayout;
-use goose_exec::primitives::key_pack::PackedKeyWidth;
-use goose_exec::primitives::lane_ir::FusedKernelFn;
-use goose_exec::primitives::lane_ir::KernelBackend;
 use goose_exec::primitives::lane_ir::KernelErrorKind;
-use goose_exec::primitives::lane_ir::LaneInst;
 use goose_exec::primitives::lane_ir::LaneLowerer;
-use goose_exec::primitives::lane_ir::LaneProgram;
-use goose_exec::primitives::lane_ir::LaneType;
 use goose_exec::primitives::lane_ir::Reg;
 use goose_exec::primitives::lane_ir::TILE_LANES;
 use goose_exec::primitives::lane_ir::TileRegisterFile;
-use goose_exec::primitives::lane_ir::cabi_fused_decimal_mul_kernel;
 use goose_exec::primitives::lane_ir::run_program_batch;
 use goose_exec::primitives::open_addr::OpenAddrTable64;
 use goose_exec::primitives::open_addr::OpenAddrTable128;
 use goose_exec::primitives::scatter_agg::PrimitiveAccSpec;
 use goose_exec::primitives::scatter_agg::PrimitiveAccTable;
 use goose_exec::primitives::scatter_agg::SegmentedRun64;
-use goose_exec::primitives::scatter_agg::eval_fused_filter_project_hash;
 use goose_exec::primitives::scatter_agg::ingest_tile_grouped_64;
 use goose_exec::primitives::scatter_agg::segmented_reduce_64;
 use goose_exec::primitives::span::AlignedStringSlab;
@@ -173,56 +160,6 @@ fn string_view_multi_buffer_consolidates_into_single_aligned_slab() {
 }
 
 #[test]
-fn cabi_fused_kernel_and_error_bitmap_semantics() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("a", DataType::Decimal(12, 2), false),
-        Field::new("b", DataType::Decimal(12, 2), false),
-    ]));
-    let a = Vector::Flat(FlatVector::Int64 {
-        values: AlignedBuffer::from_slice(&[1000, 2500, -500, 42]),
-        nulls: None,
-    });
-    let b = Vector::Flat(FlatVector::Int64 {
-        values: AlignedBuffer::from_slice(&[5, 7, 10, 0]),
-        nulls: None,
-    });
-    let batch = RowVector::new(schema, vec![a, b]).unwrap();
-    let view = HostBatchView::from_row_vector(&batch, None).unwrap();
-
-    let mut out_buf = MutableBuffer::<Wide128>::zeroed(4);
-    let mut out_valid = MutableBuffer::<u64>::zeroed(1);
-    let mut err_buf = ErrorBitmapBuf::with_capacity(4);
-    let mut out_span = MutColumnSpan {
-        data: out_buf.as_mut_slice().as_mut_ptr() as *mut u8,
-        valid_bits: out_valid.as_mut_slice().as_mut_ptr(),
-        len: 4,
-        elem_stride: 16,
-        kind: ColumnKind::Decimal128 as u8,
-        flags: 0,
-        precision: 38,
-        scale: 4,
-        _pad: [0; 2],
-    };
-
-    let kernel: FusedKernelFn = cabi_fused_decimal_mul_kernel;
-    // SAFETY: Pointers cover 4 elements and remain valid across the kernel call.
-    let surviving = unsafe {
-        kernel(
-            view.cols_slice().as_ptr(),
-            &mut out_span,
-            std::ptr::null(),
-            4,
-            err_buf.as_mut_ptr(),
-        )
-    };
-    assert_eq!(surviving, 4);
-    assert!(!err_buf.any_error());
-    let got: Vec<i128> = out_buf.as_slice().iter().map(|w| w.to_i128()).collect();
-    assert_eq!(got, vec![5000, 17500, -5000, 0]);
-    assert_eq!(out_valid.as_slice()[0] & 0b1111, 0b1111);
-}
-
-#[test]
 fn dead_lane_div_by_zero_does_not_trigger_error_bitmap() {
     // Filter: `b != 0`, followed by `a // b` (IntDiv).
     // Row 1 has `b == 0` so it is masked out by `EmitMask` before `Div64` runs!
@@ -323,175 +260,14 @@ fn dead_lane_div_by_zero_does_not_trigger_error_bitmap() {
 }
 
 #[test]
-fn cuda_codegen_emits_valid_self_contained_kernels_for_tpch_q01_and_q06() {
-    let schema = Schema::new(vec![
-        Field::new("l_quantity", DataType::Decimal(12, 2), false),
-        Field::new("l_extendedprice", DataType::Decimal(12, 2), false),
-        Field::new("l_discount", DataType::Decimal(12, 2), false),
-        Field::new("l_tax", DataType::Decimal(12, 2), false),
-        Field::new("l_returnflag", DataType::Utf8, false),
-        Field::new("l_linestatus", DataType::Utf8, false),
-        Field::new("l_shipdate", DataType::Date32, false),
-    ]);
-
-    // Lower TPC-H Q01 filter + adjusted products + packed keys + hash.
-    let mut q01 = LaneLowerer::new(&schema);
-    let q01_filter = Expr::BinaryExpr {
-        left: Box::new(col(&schema, 6)),
-        op: BinaryOp::LtEq,
-        right: Box::new(Expr::Literal(ScalarValue::Date32(10471))),
-        data_type: DataType::Boolean,
-    };
-    q01.lower_filter(&q01_filter, &schema).unwrap();
-    let one_minus_disc = Expr::BinaryExpr {
-        left: Box::new(Expr::Literal(ScalarValue::Decimal128(100, 12, 2))),
-        op: BinaryOp::Sub,
-        right: Box::new(col(&schema, 2)),
-        data_type: DataType::Decimal(13, 2),
-    };
-    let disc_price = Expr::BinaryExpr {
-        left: Box::new(col(&schema, 1)),
-        op: BinaryOp::Mul,
-        right: Box::new(one_minus_disc),
-        data_type: DataType::Decimal(25, 4),
-    };
-    let one_plus_tax = Expr::BinaryExpr {
-        left: Box::new(Expr::Literal(ScalarValue::Decimal128(100, 12, 2))),
-        op: BinaryOp::Add,
-        right: Box::new(col(&schema, 3)),
-        data_type: DataType::Decimal(13, 2),
-    };
-    let charge = Expr::BinaryExpr {
-        left: Box::new(disc_price.clone()),
-        op: BinaryOp::Mul,
-        right: Box::new(one_plus_tax),
-        data_type: DataType::Decimal(38, 6),
-    };
-    let dp_val = q01.lower_expr(&disc_price, &schema).unwrap();
-    let ch_val = q01.lower_expr(&charge, &schema).unwrap();
-    let layout = KeyPackLayout::plan(&[DataType::Utf8, DataType::Utf8], &[true, true]).unwrap();
-    assert_eq!(layout.width, PackedKeyWidth::U64);
-    let k0 = q01.lower_str_key(&col(&schema, 4), &schema, 3).unwrap();
-    let k1 = q01.lower_str_key(&col(&schema, 5), &schema, 3).unwrap();
-    let (kreg, hreg) = q01.emit_key_pack_and_hash(&layout, &[k0, k1]).unwrap();
-    q01.emit_store(0, dp_val.reg, dp_val.lane_ty);
-    q01.emit_store(1, ch_val.reg, ch_val.lane_ty);
-    q01.emit_store(2, kreg, LaneType::U64);
-    q01.emit_store(3, hreg, LaneType::U64);
-    let q01_prog = q01.finish(4);
-    let q01_cuda = emit_cuda_c(&q01_prog);
-    assert_valid_cuda_source(&q01_cuda, "goose_fused_kernel", q01_prog.num_regs());
-    assert!(q01_cuda.contains("wide128_mul_scaled"));
-    assert!(q01_cuda.contains("load_str_pack64"));
-    assert!(q01_cuda.contains("hash_mix64"));
-
-    // Lower TPC-H Q06 filter + revenue expression via CudaCodegenBackend trait.
-    let mut q06 = LaneLowerer::new(&schema);
-    let q06_pred = Expr::BinaryExpr {
-        left: Box::new(Expr::Between {
-            expr: Box::new(col(&schema, 2)),
-            negated: false,
-            low: Box::new(Expr::Literal(ScalarValue::Decimal128(5, 12, 2))),
-            high: Box::new(Expr::Literal(ScalarValue::Decimal128(7, 12, 2))),
-        }),
-        op: BinaryOp::And,
-        right: Box::new(Expr::BinaryExpr {
-            left: Box::new(col(&schema, 0)),
-            op: BinaryOp::Lt,
-            right: Box::new(Expr::Literal(ScalarValue::Decimal128(2400, 12, 2))),
-            data_type: DataType::Boolean,
-        }),
-        data_type: DataType::Boolean,
-    };
-    q06.lower_filter(&q06_pred, &schema).unwrap();
-    let rev = Expr::BinaryExpr {
-        left: Box::new(col(&schema, 1)),
-        op: BinaryOp::Mul,
-        right: Box::new(col(&schema, 2)),
-        data_type: DataType::Decimal(24, 4),
-    };
-    let rev_val = q06.lower_expr(&rev, &schema).unwrap();
-    q06.emit_store(0, rev_val.reg, rev_val.lane_ty);
-    let q06_prog = q06.finish(1);
-    let backend = CudaCodegenBackend {
-        kernel_name: "goose_tpch_q06_kernel".to_string(),
-    };
-    let q06_cuda = backend.compile(&q06_prog);
-    assert_valid_cuda_source(&q06_cuda, "goose_tpch_q06_kernel", q06_prog.num_regs());
-    assert!(q06_cuda.contains("wide128_cmp"));
-    assert!(q06_cuda.contains("wide128_mul_scaled"));
-}
-
-fn assert_valid_cuda_source(src: &str, kernel_name: &str, num_regs: usize) {
-    assert!(src.contains("struct Wide128"));
-    assert!(src.contains("struct ColumnSpan"));
-    assert!(src.contains("struct MutColumnSpan"));
-    assert!(src.contains(&format!("extern \"C\" __global__ void {kernel_name}(")));
-    assert!(src.contains("atomicOr("));
-    // Verify balanced braces and parentheses.
-    let mut braces = 0i32;
-    let mut parens = 0i32;
-    for ch in src.chars() {
-        match ch {
-            '{' => braces += 1,
-            '}' => braces -= 1,
-            '(' => parens += 1,
-            ')' => parens -= 1,
-            _ => {}
-        }
-        assert!(braces >= 0, "Unbalanced closing brace in CUDA source");
-        assert!(parens >= 0, "Unbalanced closing paren in CUDA source");
-    }
-    assert_eq!(braces, 0, "Unclosed brace in CUDA source");
-    assert_eq!(parens, 0, "Unclosed paren in CUDA source");
-    // Verify all registers declared and zero Rust host abstractions leaked.
-    for r in 0..num_regs {
-        assert!(
-            src.contains(&format!(" r{r} = ")),
-            "Missing declaration for r{r}"
-        );
-        assert!(
-            src.contains(&format!("bool v{r} = ")),
-            "Missing declaration for v{r}"
-        );
-    }
-    for forbidden in [
-        "exn::",
-        "ScalarValue",
-        "Arc<",
-        "Result<",
-        "Vec<",
-        "OnceLock",
-    ] {
-        assert!(
-            !src.contains(forbidden),
-            "Host Rust token `{forbidden}` leaked into CUDA C source"
-        );
-    }
-}
-
-#[test]
-fn relational_primitives_compact_open_addr_and_segmented_reduce() {
-    // 1. selection_compact & selection_compact_from_sel across >2 words + partial tail.
-    let masks = [u64::MAX, 0xAAAA_AAAA_AAAA_AAAAu64, 0b1011u64];
-    let mut out = vec![0u32; 132];
-    let n = selection_compact(&masks, 132, &mut out);
-    assert_eq!(n, 64 + 32 + 3);
-    assert_eq!(out[0], 0);
-    assert_eq!(out[63], 63);
-    assert_eq!(out[64], 65);
-    assert_eq!(out[n - 3..n], [128, 129, 131]);
-
-    let in_sel: Vec<u32> = (1000..1010).collect();
-    let mut out2 = vec![0u32; 10];
-    let n2 = selection_compact_from_sel(&[0b1010_0101u64], &in_sel, &mut out2);
-    assert_eq!(&out2[..n2], &[1000, 1002, 1005, 1007]);
-
-    // 2. OpenAddrTable64 bounded growth & zero-pointer-chain probe.
+fn relational_primitives_open_addr_and_segmented_reduce() {
+    // 1. OpenAddrTable64 bounded growth & zero-pointer-chain probe.
     let mut tbl = OpenAddrTable64::with_slot_capacity(64);
     let keys: Vec<u64> = (0..200).map(|i| (i % 120) as u64).collect();
-    let mut hashes = vec![0u64; keys.len()];
-    hash_batch_u64(&keys, DEFAULT_HASH_SEED, &mut hashes);
+    let hashes: Vec<u64> = keys
+        .iter()
+        .map(|&k| hash_mix64(k, DEFAULT_HASH_SEED))
+        .collect();
     let mut gids = vec![0u32; keys.len()];
     let mut off = 0usize;
     let mut grows = 0usize;
@@ -546,7 +322,7 @@ fn relational_primitives_compact_open_addr_and_segmented_reduce() {
     let num_runs = segmented_reduce_64(&rkeys, &rhashes, &lanes, None, &mut runs);
     assert_eq!(num_runs, 16);
 
-    let mut regs = TileRegisterFile {
+    let regs = TileRegisterFile {
         lo: vec![rkeys, rhashes, [10u64; TILE_LANES]],
         hi: vec![[0i64; TILE_LANES]; 3],
         valid: vec![u64::MAX; 3],
@@ -580,94 +356,6 @@ fn relational_primitives_compact_open_addr_and_segmented_reduce() {
         panic!("expected Int64 sum output");
     };
     assert!(values.as_slice().iter().all(|&v| v == 40));
-
-    // 4. eval_fused_filter_project_hash smoke check.
-    let fschema = Arc::new(Schema::new(vec![
-        Field::new("k", DataType::Int64, false),
-        Field::new("v", DataType::Int64, false),
-    ]));
-    let fprog = LaneProgram {
-        insts: vec![
-            LaneInst::LoadCol {
-                dst: Reg(0),
-                col_idx: 0,
-                ty: LaneType::I64,
-            },
-            LaneInst::LoadCol {
-                dst: Reg(1),
-                col_idx: 1,
-                ty: LaneType::I64,
-            },
-            LaneInst::Const64 {
-                dst: Reg(2),
-                bits: 2,
-                ty: LaneType::I64,
-            },
-            LaneInst::Cmp64 {
-                dst: Reg(3),
-                op: goose_exec::primitives::lane_ir::CmpOp::Gt,
-                lhs: Reg(1),
-                rhs: Reg(2),
-                ty: LaneType::I64,
-            },
-            LaneInst::EmitMask { src: Reg(3) },
-            LaneInst::HashMix64 {
-                dst: Reg(4),
-                src: Reg(0),
-                src_is_128: false,
-                seed: DEFAULT_HASH_SEED,
-            },
-        ],
-        reg_types: vec![
-            LaneType::I64,
-            LaneType::I64,
-            LaneType::I64,
-            LaneType::Bool,
-            LaneType::U64,
-        ],
-        used_cols: vec![true, true],
-        num_outputs: 0,
-    };
-    let fbatch = RowVector::new(
-        fschema,
-        vec![
-            Vector::Flat(FlatVector::Int64 {
-                values: AlignedBuffer::from_slice(&[10, 20, 30, 40]),
-                nulls: None,
-            }),
-            Vector::Flat(FlatVector::Int64 {
-                values: AlignedBuffer::from_slice(&[1, 3, 2, 5]),
-                nulls: None,
-            }),
-        ],
-    )
-    .unwrap();
-    let fview = HostBatchView::from_row_vector(&fbatch, None).unwrap();
-    let mut out_idx = [0u32; 4];
-    let mut out_k = [0u64; 4];
-    let mut out_h = [0u64; 4];
-    let mut errs = [0u64; 1];
-    // SAFETY: `fview` covers 4 rows.
-    let summary = unsafe {
-        eval_fused_filter_project_hash(
-            &fprog,
-            fview.cols_slice(),
-            None,
-            4,
-            Some(Reg(0)),
-            Some(Reg(4)),
-            &mut regs,
-            &mut out_idx,
-            &mut out_k,
-            &mut out_h,
-            &mut errs,
-        )
-    };
-    assert_eq!(summary.error_kind, KernelErrorKind::None);
-    assert_eq!(summary.surviving_rows, 2);
-    assert_eq!(&out_idx[..2], &[1, 3]);
-    assert_eq!(&out_k[..2], &[20, 40]);
-    assert_eq!(out_h[0], hash_mix64(20, DEFAULT_HASH_SEED));
 }
 
 fn collect_rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
@@ -789,7 +477,7 @@ fn tight_memory_pool_spill_fallback_matches_baseline() {
 }
 
 #[test]
-fn case_and_or_dead_branch_errors_are_masked_and_cuda_has_no_ub() {
+fn case_and_or_dead_branch_errors_are_masked() {
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
     let div_expr = Expr::BinaryExpr {
         left: Box::new(Expr::Literal(ScalarValue::Int64(100))),
@@ -861,15 +549,6 @@ fn case_and_or_dead_branch_errors_are_masked_and_cuda_has_no_ub() {
     assert_eq!(out_vals.as_slice()[1], 20);
     assert_eq!(out_vals.as_slice()[3], 5);
     assert_eq!(out_valid.as_slice()[0] & 0b1111, 0b1011);
-
-    // Verify CUDA C emission uses active_stack and has no signed left-shift UB.
-    let cuda_src = emit_cuda_c(&cprog);
-    assert!(cuda_src.contains("active_stack[mask_sp++]"));
-    assert!(cuda_src.contains("GOOSE_INT64_MIN"));
-    assert!(cuda_src.contains("wide128_to_u128"));
-    assert!(cuda_src.contains("canonical_f32_bits"));
-    assert!(!cuda_src.contains("((__int128)v.hi) << 64"));
-    assert!(!cuda_src.contains("(void)max_prec"));
 
     // 2. SQL end-to-end differential: CASE, AND, and OR dead-branch division guards
     let queries = [

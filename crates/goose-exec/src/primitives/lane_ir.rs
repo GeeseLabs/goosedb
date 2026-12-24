@@ -59,18 +59,6 @@ use crate::primitives::span::Wide128;
 /// Number of lanes processed per word-aligned CPU tile (1 bit per lane in `u64`).
 pub const TILE_LANES: usize = 64;
 
-/// Unified C-ABI function signature for compiled or specialized fused kernels.
-///
-/// Returns the number of surviving rows written (`<= n`), setting bits in `err_bits`
-/// for any active lane that encountered a runtime arithmetic, cast, or overflow error.
-pub type FusedKernelFn = unsafe extern "C" fn(
-    cols: *const ColumnSpan,
-    outs: *mut MutColumnSpan,
-    sel: *const u32,
-    n: u32,
-    err_bits: *mut u64,
-) -> u32;
-
 /// Compact error classification recorded alongside `err_bits` by the tile executor.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -419,25 +407,6 @@ pub struct TileOutcome {
     pub error_mask: u64,
     /// First error kind encountered in this tile (if `error_mask != 0`).
     pub error_kind: KernelErrorKind,
-}
-
-/// Abstraction over kernel execution or code-generation backends.
-pub trait KernelBackend {
-    type Compiled;
-
-    fn compile(&self, program: &LaneProgram) -> Self::Compiled;
-}
-
-/// Exception-free 64-lane word-aligned CPU tile executor.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CpuTileBackend;
-
-impl KernelBackend for CpuTileBackend {
-    type Compiled = LaneProgram;
-
-    fn compile(&self, program: &LaneProgram) -> Self::Compiled {
-        program.clone()
-    }
 }
 
 const POW10_U128: [u128; 39] = [
@@ -2752,84 +2721,6 @@ pub unsafe fn run_program_batch(
     }
     (surviving, first_err)
 }
-
-/// Reference C-ABI specialized kernel matching [`FusedKernelFn`] for computing
-/// `outs[0] = cols[0] * cols[1]` (`Wide128` decimal product, as in TPC-H Q06)
-/// with zero Rust exceptions and bitmask error reporting.
-///
-/// # Safety
-/// `cols` must point to at least 2 valid `ColumnSpan`s (`Decimal64` or `Decimal128`),
-/// `outs` must point to at least 1 `MutColumnSpan` (`Wide128` buffer of length `>= n`),
-/// and `err_bits` must be null or point to at least `ceil(n / 64)` `u64` words.
-pub unsafe extern "C" fn cabi_fused_decimal_mul_kernel(
-    cols: *const ColumnSpan,
-    outs: *mut MutColumnSpan,
-    sel: *const u32,
-    n: u32,
-    err_bits: *mut u64,
-) -> u32 {
-    if n == 0 || cols.is_null() || outs.is_null() {
-        return 0;
-    }
-    // SAFETY: Caller guarantees `cols` has 2 elements and `outs` has 1 element.
-    let c0 = unsafe { &*cols };
-    let c1 = unsafe { &*cols.add(1) };
-    let out = unsafe { &mut *outs };
-    let sel_slice = if sel.is_null() {
-        None
-    } else {
-        // SAFETY: Caller guarantees `sel` has `n` elements when non-null.
-        Some(unsafe { std::slice::from_raw_parts(sel, n as usize) })
-    };
-    let program = LaneProgram {
-        insts: vec![
-            LaneInst::LoadCol {
-                dst: Reg(0),
-                col_idx: 0,
-                ty: LaneType::Wide128,
-            },
-            LaneInst::LoadCol {
-                dst: Reg(1),
-                col_idx: 1,
-                ty: LaneType::Wide128,
-            },
-            LaneInst::Mul128 {
-                dst: Reg(2),
-                lhs: Reg(0),
-                rhs: Reg(1),
-                scale_shift: 0,
-                max_precision: 38,
-            },
-            LaneInst::StoreCol {
-                out_idx: 0,
-                src: Reg(2),
-                ty: LaneType::Wide128,
-            },
-        ],
-        reg_types: vec![LaneType::Wide128, LaneType::Wide128, LaneType::Wide128],
-        used_cols: vec![true, true],
-        num_outputs: 1,
-    };
-    let mut regs = TileRegisterFile::for_program(&program);
-    let cols_arr = [*c0, *c1];
-    let mut outs_arr = [*out];
-    // SAFETY: Forwarded from caller's C-ABI preconditions.
-    let (count, _) = unsafe {
-        run_program_batch(
-            &program,
-            &cols_arr,
-            &mut outs_arr,
-            sel_slice,
-            n,
-            err_bits,
-            &mut regs,
-        )
-    };
-    count
-}
-
-// Verify `cabi_fused_decimal_mul_kernel` matches the exact C-ABI function pointer contract.
-const _: FusedKernelFn = cabi_fused_decimal_mul_kernel;
 
 /// Typed SSA value emitted by [`LaneLowerer`], preserving logical `DataType` alongside register ID.
 #[derive(Clone, Debug)]
