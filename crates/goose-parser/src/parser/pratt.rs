@@ -288,6 +288,7 @@ fn binary(t: &str) -> Option<(Precedence, BinaryOperator)> {
         "-" => (Sum, B::Minus),
         "*" => (Product, B::Multiply),
         "/" => (Product, B::Divide),
+        "//" => (Product, B::IntegerDivide),
         _ if t.eq_ignore_ascii_case("DIV") => (Product, B::IntegerDivide),
         "%" => (Product, B::Modulo),
         "||" => (Product, B::StringConcat),

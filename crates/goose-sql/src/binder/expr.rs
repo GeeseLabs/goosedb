@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod display;
 pub(super) mod function;
 mod interval;
 mod resolve;
@@ -818,6 +819,21 @@ impl SqlBinder<'_> {
         })
     }
 
+    pub(super) fn lower_epoch(
+        &self,
+        expr: &SqlExpr,
+        scope: &BindScope,
+        aliases: &SelectAliases,
+    ) -> exn::Result<UntypedExpr, SqlError> {
+        match self.additive_operand(expr, scope, aliases)? {
+            interval::Operand::Width(width) => width.into_epoch_expr(),
+            interval::Operand::Value(value) => Ok(UntypedExpr::ScalarFunction {
+                func: ScalarFunc::ExtractEpoch,
+                args: vec![value],
+            }),
+        }
+    }
+
     fn lower_extract(
         &self,
         field: &DateTimeField,
@@ -826,12 +842,14 @@ impl SqlBinder<'_> {
         aliases: &SelectAliases,
     ) -> exn::Result<UntypedExpr, SqlError> {
         use DateTimeField::*;
+        if matches!(field, Epoch) {
+            return self.lower_epoch(expr, scope, aliases);
+        }
         let value = self.lower_expr(expr, scope, aliases)?;
         let special = match field {
             Year => Some(ScalarFunc::ExtractYear),
             Month => Some(ScalarFunc::ExtractMonth),
             Day => Some(ScalarFunc::ExtractDay),
-            Epoch => Some(ScalarFunc::ExtractEpoch),
             _ => None,
         };
         if let Some(func) = special {

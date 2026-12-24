@@ -233,6 +233,7 @@ fn binary_operator_pairs_build_the_expected_tree() {
         &[
             ("*", Multiply),
             ("/", Divide),
+            ("//", IntegerDivide),
             ("div", IntegerDivide),
             ("%", Modulo),
             ("||", StringConcat),

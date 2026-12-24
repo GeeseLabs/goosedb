@@ -283,7 +283,12 @@ impl SessionContext {
         names.sort();
         Ok(names)
     }
-    fn checked_view_plan(&self, name: &str, sql: &str) -> exn::Result<LogicalPlan, DataFrameError> {
+    fn checked_view_plan(
+        &self,
+        name: &str,
+        sql: &str,
+        temporary: bool,
+    ) -> exn::Result<LogicalPlan, DataFrameError> {
         if sql.trim().is_empty() {
             exn::bail!(DataFrameError::invalid_sql("Missing view query SQL"));
         }
@@ -291,15 +296,23 @@ impl SessionContext {
             self.registered_source(candidate).is_some() || self.view_schema(candidate).is_some()
         })
         .map_err(DataFrameError::from_sql)?;
-        for source in sources.sources {
-            if match source {
-                StatementSource::Local => true,
-                StatementSource::Table(parts) => parts.iter().any(|p| p.contains(['/', '\\', ':'])),
-                _ => false,
-            } {
-                exn::bail!(DataFrameError::access_denied(
-                    "SQL views must read named relations"
-                ));
+        let allow_local = temporary && self.temp_view_allows_local_sources();
+        if !allow_local {
+            for source in sources.sources {
+                if match source {
+                    StatementSource::Local => true,
+                    StatementSource::Table(parts) => {
+                        parts.iter().any(|p| p.contains(['/', '\\', ':']))
+                    }
+                    _ => false,
+                } {
+                    let message = if temporary {
+                        "CREATE TEMP VIEW cannot access local paths or table functions when local access is restricted"
+                    } else {
+                        "SQL views must read named relations"
+                    };
+                    exn::bail!(DataFrameError::access_denied(message));
+                }
             }
         }
         let plan = self.bind_view_query(name, sql, &SqlBinder::new(self))?;
@@ -329,7 +342,7 @@ impl SessionContext {
         let namespace = directory_table_id(ns, leaf).namespace.join("\x1f");
         let key = format!("{}.{namespace}.{leaf}", m.alias);
         let child = self.view_scope(&key, Some(m.alias.clone()), Some(namespace), true)?;
-        let plan = child.checked_view_plan(name, sql)?;
+        let plan = child.checked_view_plan(name, sql, false)?;
         Ok(Some(child.qualify_view_scans(plan)))
     }
     fn view_scope(
@@ -446,12 +459,23 @@ impl SessionContext {
             )?;
             (child, sql.to_owned(), Some(md))
         };
-        let mut plan = child.checked_view_plan(name, &sql)?;
+        let mut plan = child.checked_view_plan(name, &sql, metadata.is_none())?;
         if metadata.is_none() {
             child.expand_workspace_views(&mut plan, &SqlBinder::new(&child))?;
         }
         child.expand_dynamic_views(&mut plan)?;
         let plan = child.qualify_view_scans(plan);
+        if metadata.is_none() {
+            let child_adhoc = child.adhoc_sources.read();
+            if !child_adhoc.is_empty() {
+                let mut parent_adhoc = self.adhoc_sources.write();
+                for (k, v) in child_adhoc.iter() {
+                    parent_adhoc
+                        .entry(k.clone())
+                        .or_insert_with(|| Arc::clone(v));
+                }
+            }
+        }
         let schema = plan.schema();
         // A stored schema supplies names only. The current plan owns types and nullability.
         let (aliases, pinned): (Vec<_>, bool) = if let Some(md) = metadata {
@@ -772,7 +796,7 @@ impl SessionContext {
             }
         }
         let child = self.view_scope(&key, db.clone(), ns.clone(), !temp)?;
-        let mut plan = child.checked_view_plan(&name, &sql)?;
+        let mut plan = child.checked_view_plan(&name, &sql, temp)?;
         child.expand_dynamic_views(&mut plan)?;
         let plan = child.qualify_view_scans(plan);
         for source in plan.referenced_tables() {

@@ -981,3 +981,314 @@ read_only=false"#,
     assert!(ctx.fixture_output("SELECT * FROM t").is_err());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn sql_ux_projection_names_temp_view_local_paths_and_six_functions() {
+    let mut ctx = SessionContext::new();
+
+    // 1. Unaliased projection column names preserve user AST expressions.
+    let SqlOutput::Rows {
+        schema, batches, ..
+    } = ctx
+        .fixture_output("SELECT DATE '2024-01-01' + 1, current_date - 7, 1::text")
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    let col_names: Vec<&str> = schema.fields().iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        col_names,
+        ["DATE '2024-01-01' + 1", "CURRENT_DATE - 7", "1::TEXT"]
+    );
+    assert_eq!(
+        batches[0].column(2).get_scalar(0),
+        ScalarValue::Utf8("1".into())
+    );
+
+    // 2. CREATE TEMP VIEW on local file path obeys session local path policy.
+    let dir = tempfile::tempdir().unwrap();
+    let parquet_path = dir.path().join("items.parquet");
+    let path_str = parquet_path.to_str().unwrap();
+    ctx.execute_etl_sql(&format!(
+        "COPY (SELECT 10 AS id, 'goose' AS label UNION ALL SELECT 20, 'duck') TO '{path_str}'"
+    ))
+    .unwrap();
+    ctx.execute_etl_sql(&format!(
+        "CREATE TEMP VIEW local_tv AS SELECT id, label FROM '{path_str}'"
+    ))
+    .unwrap();
+    assert_eq!(
+        scalar(ctx.fixture_output("SELECT SUM(id) FROM local_tv").unwrap()),
+        ScalarValue::Int64(30)
+    );
+
+    // Restricted sandbox (local paths disabled) blocks CREATE TEMP VIEW on local paths.
+    let mut confined =
+        SessionContext::new().with_location_policy(goose_io::LocationPolicy::confined(Vec::new()));
+    let confined_err = confined
+        .execute_etl_sql(&format!(
+            "CREATE TEMP VIEW blocked_tv AS SELECT * FROM '{path_str}'"
+        ))
+        .unwrap_err();
+    assert_eq!(confined_err.code, goose_ir::ErrorCode::AccessDenied);
+
+    // [access] catalog_filter denying ad-hoc local paths blocks CREATE TEMP VIEW too.
+    let mut filtered = SessionContext::new();
+    filtered.set_catalog_filter(|_, _, _, _| false);
+    let filtered_err = filtered
+        .execute_etl_sql(&format!(
+            "CREATE TEMP VIEW denied_tv AS SELECT * FROM '{path_str}'"
+        ))
+        .unwrap_err();
+    assert_eq!(filtered_err.code, goose_ir::ErrorCode::AccessDenied);
+
+    // Persisted CREATE VIEW still rejects local paths.
+    let view_err = ctx
+        .execute_etl_sql(&format!(
+            "CREATE VIEW persisted_v AS SELECT * FROM '{path_str}'"
+        ))
+        .unwrap_err();
+    assert_eq!(view_err.code, goose_ir::ErrorCode::InvalidSql);
+
+    // 3a. `//` integer division (int, decimal, float truncation + division by zero).
+    assert_eq!(
+        scalar(ctx.fixture_output("SELECT 7 // 2").unwrap()),
+        ScalarValue::Int64(3)
+    );
+    assert_eq!(
+        scalar(ctx.fixture_output("SELECT -7 // 2").unwrap()),
+        ScalarValue::Int64(-3)
+    );
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT CAST(7.5 // 2.0 AS BIGINT)")
+                .unwrap()
+        ),
+        ScalarValue::Int64(3)
+    );
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT CAST(-7.5 // 2.0 AS BIGINT)")
+                .unwrap()
+        ),
+        ScalarValue::Int64(-3)
+    );
+    assert_eq!(
+        scalar(ctx.fixture_output("SELECT 7.5e0 // 2.0e0").unwrap()),
+        ScalarValue::Float64(3.0)
+    );
+    assert_eq!(
+        scalar(ctx.fixture_output("SELECT -7.5e0 // 2.0e0").unwrap()),
+        ScalarValue::Float64(-3.0)
+    );
+    assert_eq!(
+        scalar(ctx.fixture_output("SELECT -1.5e0 // 2.0e0").unwrap()),
+        ScalarValue::Float64(0.0)
+    );
+    for div_zero_sql in [
+        "SELECT 7 // 0",
+        "SELECT 7.5 // 0.0",
+        "SELECT 7.5e0 // 0.0e0",
+        "SELECT CAST(7.5 AS FLOAT) // CAST(0.0 AS FLOAT)",
+    ] {
+        let err = ctx.fixture_output(div_zero_sql).unwrap_err();
+        assert_eq!(
+            err.code,
+            goose_ir::ErrorCode::DivisionByZero,
+            "{div_zero_sql}"
+        );
+    }
+
+    // 3b. `list_contains(list, elem)` aligned with `array_contains`.
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT list_contains([1, 2, 3], 2)")
+                .unwrap()
+        ),
+        ScalarValue::Boolean(true)
+    );
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT list_contains([1, 2, 3], 9)")
+                .unwrap()
+        ),
+        ScalarValue::Boolean(false)
+    );
+    assert!(scalar(ctx.fixture_output("SELECT list_contains(NULL, 1)").unwrap()).is_null());
+    assert!(
+        scalar(
+            ctx.fixture_output("SELECT list_contains([1, 2], NULL)")
+                .unwrap()
+        )
+        .is_null()
+    );
+
+    // 3c. `epoch(x)` aligned with `EXTRACT(EPOCH FROM x)` across TIMESTAMP, TIMESTAMPTZ, DATE,
+    // INTERVAL.
+    for (expr, expected) in [
+        ("TIMESTAMP '1970-01-01 00:00:01.5'", 1.5_f64),
+        ("TIMESTAMPTZ '1970-01-01 00:01:00+00:00'", 60.0_f64),
+        ("DATE '1970-01-02'", 86400.0_f64),
+        ("INTERVAL '1 hour'", 3600.0_f64),
+        ("INTERVAL '1 day 2 hours 30 minutes'", 95400.0_f64),
+        ("INTERVAL '500 millisecond'", 0.5_f64),
+        ("-INTERVAL '10 seconds'", -10.0_f64),
+        ("INTERVAL '1 month'", 2_592_000.0_f64),
+    ] {
+        let from_fn = scalar(
+            ctx.fixture_output(&format!("SELECT epoch({expr})"))
+                .unwrap(),
+        );
+        let from_extract = scalar(
+            ctx.fixture_output(&format!("SELECT EXTRACT(EPOCH FROM {expr})"))
+                .unwrap(),
+        );
+        assert_eq!(from_fn, ScalarValue::Float64(expected), "{expr}");
+        assert_eq!(from_fn, from_extract, "{expr}");
+    }
+    assert!(
+        scalar(
+            ctx.fixture_output("SELECT epoch(CAST(NULL AS TIMESTAMP))")
+                .unwrap()
+        )
+        .is_null()
+    );
+
+    // 3d. `bit_and` / `bit_or` / `bit_xor` across widths, NULLs, and empty sets.
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT bit_and(x) FROM (VALUES (6), (3), (NULL)) t(x)")
+                .unwrap()
+        ),
+        ScalarValue::Int64(2)
+    );
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT bit_or(x) FROM (VALUES (4), (2), (NULL)) t(x)")
+                .unwrap()
+        ),
+        ScalarValue::Int64(6)
+    );
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT bit_xor(x) FROM (VALUES (6), (3), (NULL)) t(x)")
+                .unwrap()
+        ),
+        ScalarValue::Int64(5)
+    );
+    assert!(
+        scalar(
+            ctx.fixture_output("SELECT bit_and(CAST(NULL AS BIGINT)) FROM (VALUES (1), (2)) t(x)")
+                .unwrap()
+        )
+        .is_null()
+    );
+    assert!(
+        scalar(
+            ctx.fixture_output("SELECT bit_and(x) FROM (VALUES (1)) t(x) WHERE x > 10")
+                .unwrap()
+        )
+        .is_null()
+    );
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT bit_and(CAST(x AS TINYINT)) FROM (VALUES (7), (3)) t(x)")
+                .unwrap()
+        ),
+        ScalarValue::Int8(3)
+    );
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT bit_and(CAST(x AS SMALLINT)) FROM (VALUES (14), (6)) t(x)")
+                .unwrap()
+        ),
+        ScalarValue::Int16(6)
+    );
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT bit_and(CAST(x AS INT)) FROM (VALUES (15), (9)) t(x)")
+                .unwrap()
+        ),
+        ScalarValue::Int32(9)
+    );
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT bit_and(CAST(x AS UINT)) FROM (VALUES (15), (10)) t(x)")
+                .unwrap()
+        ),
+        ScalarValue::UInt32(10)
+    );
+
+    // 3e. `quantile_cont(x, q)` scalar and array forms aligned with `PERCENTILE_CONT`.
+    let q_scalar = scalar(
+        ctx.fixture_output(
+            "SELECT quantile_cont(x, 0.25) FROM (VALUES (10), (20), (30), (40)) t(x)",
+        )
+        .unwrap(),
+    );
+    let p_scalar = scalar(
+        ctx.fixture_output(
+            "SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY x) FROM (VALUES (10), (20), (30), (40)) t(x)",
+        )
+        .unwrap(),
+    );
+    assert_eq!(q_scalar, ScalarValue::Float64(17.5));
+    assert_eq!(q_scalar, p_scalar);
+    let q_arr = scalar(
+        ctx.fixture_output(
+            "SELECT to_json(quantile_cont(x, [0.25, 0.5, 0.75])) FROM (VALUES (10), (20), (30), (40)) t(x)",
+        )
+        .unwrap(),
+    );
+    assert_eq!(q_arr, ScalarValue::Utf8("[17.5,25.0,32.5]".into()));
+    assert!(
+        scalar(
+            ctx.fixture_output("SELECT quantile_cont(x, 0.5) FROM (VALUES (1)) t(x) WHERE x > 10")
+                .unwrap()
+        )
+        .is_null()
+    );
+    assert!(
+        scalar(
+            ctx.fixture_output(
+                "SELECT quantile_cont(x, [0.25, 0.75]) FROM (VALUES (1)) t(x) WHERE x > 10"
+            )
+            .unwrap()
+        )
+        .is_null()
+    );
+
+    // 3f. `json_extract_string(json, path)` returning VARCHAR or SQL NULL.
+    assert_eq!(
+        scalar(
+            ctx.fixture_output(r#"SELECT json_extract_string('{"a":{"b":"hello"}}', '$.a.b')"#)
+                .unwrap()
+        ),
+        ScalarValue::Utf8("hello".into())
+    );
+    assert_eq!(
+        scalar(
+            ctx.fixture_output(
+                r#"SELECT json_extract_string(PARSE_JSON('{"n":42,"ok":true}'), '$.n')"#
+            )
+            .unwrap()
+        ),
+        ScalarValue::Utf8("42".into())
+    );
+    assert!(
+        scalar(
+            ctx.fixture_output(r#"SELECT json_extract_string('{"a":null}', '$.a')"#)
+                .unwrap()
+        )
+        .is_null()
+    );
+    assert!(
+        scalar(
+            ctx.fixture_output(r#"SELECT json_extract_string('{"a":"hi"}', '$.missing')"#)
+                .unwrap()
+        )
+        .is_null()
+    );
+
+    drop(dir);
+}

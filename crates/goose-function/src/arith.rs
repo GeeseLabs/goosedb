@@ -340,6 +340,16 @@ fn eval_sparse_primitive_arith(
                     BinaryOp::Sub => a - b,
                     BinaryOp::Mul => a * b,
                     BinaryOp::Div => a / b,
+                    BinaryOp::IntDiv if b == 0.0 => {
+                        return Some(Err(exn::Exn::new(FunctionError::new(
+                            goose_ir::ErrorCode::DivisionByZero,
+                            "Division by zero",
+                        ))));
+                    }
+                    BinaryOp::IntDiv => {
+                        let q = (a / b).trunc();
+                        if q == 0.0 { 0.0 } else { q }
+                    }
                     BinaryOp::Mod => a % b,
                     _ => return None,
                 };
