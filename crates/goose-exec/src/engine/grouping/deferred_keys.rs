@@ -442,7 +442,7 @@ pub(super) fn reconstruct_deferred_fd_batches(
                             fd.table
                                 .unique_build_rows(&batch.columns[fd.anchor_reduced_idx])
                         });
-                        cols.push(fd.table.gather_build_rows(rows, orig_right_col));
+                        cols.push(fd.table.gather_build_rows(rows, orig_right_col)?);
                     }
                 }
             }

@@ -213,6 +213,13 @@ impl ScalarValue {
         if &self.data_type() == target {
             return Ok(self.clone());
         }
+        if !is_cast_supported(&self.data_type(), target) {
+            return Err(IrError::type_mismatch(format!(
+                "Unsupported cast from {:?} to {:?}",
+                self.data_type(),
+                target
+            )));
+        }
         if self.is_null() {
             return Ok(ScalarValue::Null(target.clone()));
         }
@@ -252,7 +259,16 @@ impl ScalarValue {
                 }) {
                     crate::decimal::checked(goose_types::decimal::rescale(v, t, *s)?, *p, *s)
                 } else {
-                    crate::decimal::parse(&val.to_string(), *p, *s)
+                    match val {
+                        Self::Utf8(text) => crate::decimal::parse(text, *p, *s),
+                        Self::Float32(f) => crate::decimal::parse(&f.to_string(), *p, *s),
+                        Self::Float64(f) => crate::decimal::parse(&f.to_string(), *p, *s),
+                        _ => Err(IrError::type_mismatch(format!(
+                            "Unsupported cast from {:?} to {:?}",
+                            val.data_type(),
+                            target
+                        ))),
+                    }
                 }
             }
             (Self::Decimal128(v, _, s), DataType::Float64) => {
@@ -626,6 +642,68 @@ fn timestamp_micros_to_date(
     i32::try_from(us.div_euclid(MICROS_PER_DAY_I64))
         .map(ScalarValue::Date32)
         .map_err(|_| IrError::overflow(overflow_msg()))
+}
+
+/// Returns whether SQL `CAST` / `TRY_CAST` supports converting `source` to `target`.
+///
+/// Value-level failures (such as overflow or malformed UTF-8/numeric text) remain runtime errors
+/// recoverable by `TRY_CAST`; structurally invalid pairs (such as `DATE -> BOOLEAN` or
+/// `BINARY -> DECIMAL`) are rejected unconditionally.
+pub fn is_cast_supported(source: &DataType, target: &DataType) -> bool {
+    if source == target
+        || matches!(
+            (source, target),
+            (DataType::Null, _)
+                | (_, DataType::Null)
+                | (DataType::Variant, _)
+                | (_, DataType::Variant)
+                | (_, DataType::Utf8)
+                | (DataType::Utf8, _)
+        )
+    {
+        return true;
+    }
+    match target {
+        DataType::Boolean => {
+            source.is_integer()
+                || matches!(
+                    source,
+                    DataType::Float32 | DataType::Float64 | DataType::Decimal(_, _)
+                )
+        }
+        t if t.is_integer() => {
+            source.is_integer()
+                || matches!(
+                    source,
+                    DataType::Boolean
+                        | DataType::Float32
+                        | DataType::Float64
+                        | DataType::Decimal(_, _)
+                )
+                || matches!(
+                    (source, t),
+                    (DataType::Date32, DataType::Int32 | DataType::Int64)
+                        | (DataType::TimestampMicros, DataType::Int64)
+                )
+        }
+        DataType::Float32 | DataType::Float64 | DataType::Decimal(_, _) => {
+            source.is_integer()
+                || matches!(
+                    source,
+                    DataType::Boolean
+                        | DataType::Float32
+                        | DataType::Float64
+                        | DataType::Decimal(_, _)
+                )
+        }
+        DataType::Date32 => matches!(
+            source,
+            DataType::TimestampMicros | DataType::Int32 | DataType::Int64
+        ),
+        DataType::TimestampMicros => matches!(source, DataType::Date32 | DataType::Int64),
+        DataType::Binary => false,
+        _ => false,
+    }
 }
 
 /// Casts a [`goose_variant::VariantRef`] to a target Goose [`DataType`].

@@ -273,16 +273,38 @@ pub trait ConcreteFlatVectorBuilder: Sized + 'static {
     fn with_capacity_and_meta(capacity: usize, meta: <Self::Type as ConcreteType>::Meta) -> Self;
 
     fn append_null(&mut self);
-    fn append(&mut self, v: <Self::Type as ConcreteType>::DatumRef<'_>);
 
     fn try_append(
         &mut self,
         v: <Self::Type as ConcreteType>::DatumRef<'_>,
-    ) -> exn::Result<(), crate::VectorError> {
-        self.append(v);
-        Ok(())
-    }
+    ) -> exn::Result<(), crate::VectorError>;
+
     fn finish(self) -> FlatVector;
+
+    fn try_finish(self) -> exn::Result<FlatVector, crate::VectorError> {
+        Ok(self.finish())
+    }
+
+    #[inline]
+    fn try_append_option(
+        &mut self,
+        v: Option<<Self::Type as ConcreteType>::DatumRef<'_>>,
+    ) -> exn::Result<(), crate::VectorError> {
+        match v {
+            Some(v) => self.try_append(v),
+            None => {
+                self.append_null();
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Extension trait for flat vector builders whose scalar append cannot fail
+/// (fixed-width types and slab-backed byte builders). `VariantBuilderAdapter`
+/// intentionally omits this trait so callers must use fallible `try_append`.
+pub trait InfallibleFlatVectorBuilder: ConcreteFlatVectorBuilder {
+    fn append(&mut self, v: <Self::Type as ConcreteType>::DatumRef<'_>);
 
     #[inline]
     fn append_option(&mut self, v: Option<<Self::Type as ConcreteType>::DatumRef<'_>>) {
@@ -672,10 +694,9 @@ impl ConcreteFlatVectorBuilder for BooleanBuilder {
         self.len += 1;
     }
     #[inline]
-    fn append(&mut self, v: bool) {
-        self.values.push(v);
-        self.nulls.push(true);
-        self.len += 1;
+    fn try_append(&mut self, v: bool) -> exn::Result<(), crate::VectorError> {
+        self.append(v);
+        Ok(())
     }
     fn finish(self) -> FlatVector {
         FlatVector::Boolean {
@@ -683,6 +704,15 @@ impl ConcreteFlatVectorBuilder for BooleanBuilder {
             nulls: self.has_nulls.then(|| self.nulls.freeze()),
             len: self.len,
         }
+    }
+}
+
+impl InfallibleFlatVectorBuilder for BooleanBuilder {
+    #[inline]
+    fn append(&mut self, v: bool) {
+        self.values.push(v);
+        self.nulls.push(true);
+        self.len += 1;
     }
 }
 
@@ -848,14 +878,22 @@ macro_rules! impl_prim_concrete_core {
                 self.push_null();
             }
             #[inline]
-            fn append(&mut self, v: $Variant) {
+            fn try_append(&mut self, v: $Variant) -> exn::Result<(), crate::VectorError> {
                 self.push_value(v.0);
+                Ok(())
             }
             fn finish(self) -> FlatVector {
                 FlatVector::$Variant {
                     values: self.values.freeze(),
                     nulls: self.has_nulls.then(|| self.nulls.freeze()),
                 }
+            }
+        }
+
+        impl InfallibleFlatVectorBuilder for PrimBuilder<$TypeName, $Prim> {
+            #[inline]
+            fn append(&mut self, v: $Variant) {
+                self.push_value(v.0);
             }
         }
     };
@@ -1116,9 +1154,9 @@ impl ConcreteFlatVectorBuilder for Decimal128Builder {
         self.nulls.push(false);
     }
     #[inline]
-    fn append(&mut self, v: Decimal128) {
-        self.values.push(v.0);
-        self.nulls.push(true);
+    fn try_append(&mut self, v: Decimal128) -> exn::Result<(), crate::VectorError> {
+        self.append(v);
+        Ok(())
     }
     fn finish(self) -> FlatVector {
         FlatVector::Decimal128 {
@@ -1127,6 +1165,14 @@ impl ConcreteFlatVectorBuilder for Decimal128Builder {
             scale: self.scale,
             nulls: self.has_nulls.then(|| self.nulls.freeze()),
         }
+    }
+}
+
+impl InfallibleFlatVectorBuilder for Decimal128Builder {
+    #[inline]
+    fn append(&mut self, v: Decimal128) {
+        self.values.push(v.0);
+        self.nulls.push(true);
     }
 }
 
@@ -1294,15 +1340,18 @@ impl ConcreteFlatVectorBuilder for Utf8Builder {
     fn append_null(&mut self) {
         self.0.append_null();
     }
-    #[inline]
-    fn append(&mut self, v: &str) {
-        self.0.append_str(v);
-    }
     fn try_append(&mut self, value: &str) -> exn::Result<(), crate::VectorError> {
         self.0.try_append_str(value)
     }
     fn finish(self) -> FlatVector {
         self.0.finish()
+    }
+}
+
+impl InfallibleFlatVectorBuilder for Utf8Builder {
+    #[inline]
+    fn append(&mut self, v: &str) {
+        self.0.append_str(v);
     }
 }
 
@@ -1349,15 +1398,18 @@ impl ConcreteFlatVectorBuilder for BinaryBuilder {
     fn append_null(&mut self) {
         self.0.append_null();
     }
-    #[inline]
-    fn append(&mut self, v: &[u8]) {
-        self.0.try_append(v).expect("validated binary value");
-    }
     fn try_append(&mut self, value: &[u8]) -> exn::Result<(), crate::VectorError> {
         self.0.try_append(value)
     }
     fn finish(self) -> FlatVector {
         self.0.finish()
+    }
+}
+
+impl InfallibleFlatVectorBuilder for BinaryBuilder {
+    #[inline]
+    fn append(&mut self, v: &[u8]) {
+        self.0.try_append(v).expect("validated binary value");
     }
 }
 
@@ -1406,15 +1458,14 @@ impl ConcreteFlatVectorBuilder for VariantBuilderAdapter {
     fn append_null(&mut self) {
         self.0.append_null();
     }
-    #[inline]
-    fn append(&mut self, v: VariantRef<'_>) {
-        self.0.append_variant(v);
-    }
     fn try_append(&mut self, value: VariantRef<'_>) -> exn::Result<(), crate::VectorError> {
         self.0.try_append_variant(value)
     }
     fn finish(self) -> FlatVector {
         self.0.finish()
+    }
+    fn try_finish(self) -> exn::Result<FlatVector, crate::VectorError> {
+        self.0.try_finish()
     }
 }
 

@@ -418,22 +418,37 @@ impl SqlBinder<'_> {
                 timestamp,
                 time_zone,
             } => {
-                // Collect consecutive left-associated `AT TIME ZONE` hops without crossing
-                // explicit parentheses, then fold left-to-right in pairs: each `[src, dst]`
-                // becomes 3-arg `CONVERT_TIMEZONE(src, dst, acc)` and a trailing `[dst]`
-                // becomes 2-arg `CONVERT_TIMEZONE(dst, acc)`.
+                // Collect consecutive left-associated `AT TIME ZONE` hops across explicit
+                // parentheses so `(ts AT TIME ZONE a) AT TIME ZONE b` evaluates identically to
+                // `ts AT TIME ZONE a AT TIME ZONE b`.
+                //
+                // A single hop converts `UTC -> tz`. Chains of 2+ hops follow left-associative
+                // alternating `naive <-> timestamptz` semantics: each `[src, dst]` pair folds to
+                // `CONVERT_TIMEZONE(src, dst, acc)`, and a trailing odd hop `[src]` converts the
+                // preceding wall-clock timestamp `src -> UTC`.
                 let mut zones = vec![time_zone.as_ref()];
                 let mut base = timestamp.as_ref();
-                while let ExprKind::AtTimeZone {
-                    timestamp: next_ts,
-                    time_zone: next_tz,
-                } = &base.kind
-                {
-                    zones.push(next_tz.as_ref());
-                    base = next_ts.as_ref();
+                loop {
+                    match &base.kind {
+                        ExprKind::Nested(inner) => base = inner.as_ref(),
+                        ExprKind::AtTimeZone {
+                            timestamp: next_ts,
+                            time_zone: next_tz,
+                        } => {
+                            zones.push(next_tz.as_ref());
+                            base = next_ts.as_ref();
+                        }
+                        _ => break,
+                    }
                 }
                 zones.reverse();
                 let mut acc = self.lower_expr(base, scope, aliases)?;
+                if let [dst] = zones.as_slice() {
+                    return Ok(UntypedExpr::ScalarFunction {
+                        func: ScalarFunc::ConvertTimezone,
+                        args: vec![self.lower_expr(dst, scope, aliases)?, acc],
+                    });
+                }
                 for pair in zones.chunks(2) {
                     acc = match pair {
                         [src, dst] => UntypedExpr::ScalarFunction {
@@ -444,9 +459,13 @@ impl SqlBinder<'_> {
                                 acc,
                             ],
                         },
-                        [dst] => UntypedExpr::ScalarFunction {
+                        [src] => UntypedExpr::ScalarFunction {
                             func: ScalarFunc::ConvertTimezone,
-                            args: vec![self.lower_expr(dst, scope, aliases)?, acc],
+                            args: vec![
+                                self.lower_expr(src, scope, aliases)?,
+                                UntypedExpr::Literal(ScalarValue::Utf8("UTC".to_owned())),
+                                acc,
+                            ],
                         },
                         _ => unreachable!("chunks(2) yields 1 or 2 items"),
                     };
@@ -1112,7 +1131,7 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
         "USMALLINT" | "UINT16" => D::UInt16,
         "UINT" | "UINTEGER" | "UINT32" => D::UInt32,
         "UBIGINT" | "UINT64" => D::UInt64,
-        "BINARY" | "VARBINARY" => D::Binary,
+        "BINARY" | "VARBINARY" | "BYTEA" | "BLOB" => D::Binary,
         "FLOAT" => match dt.precision {
             Some(1..=24) => D::Float32,
             None | Some(25..=53) => D::Float64,
@@ -1143,7 +1162,7 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
         "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "TEXT" | "STRING" => D::Utf8,
         "DATE" => D::Date32,
         "TIMESTAMP" | "TIMESTAMPTZ" => bind_timestamp_type(dt)?,
-        "VARIANT" => D::Variant,
+        "VARIANT" | "JSON" | "JSONB" => D::Variant,
         _ => return Err(SqlError::invalid_sql(format!("Unsupported SQL type: {dt}")).into()),
     })
 }

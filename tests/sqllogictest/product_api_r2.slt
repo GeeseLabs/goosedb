@@ -90,25 +90,21 @@ SELECT CAST(1 AS MEDIUMINT UNSIGNED)
 statement error
 CREATE TEMP TABLE bad_mediumint (x MEDIUMINT)
 
-statement error InvalidSql Unsupported SQL type: JSON
-SELECT CAST('{"a":1}' AS JSON)
-
-statement error InvalidSql Unsupported SQL type: JSON
-SELECT TRY_CAST('{"a":1}' AS JSON)
-
-statement error InvalidSql Unsupported SQL type: JSON
-CREATE TEMP TABLE bad_json_col (x JSON)
-
-statement error InvalidSql Unsupported SQL type: BYTEA
-SELECT CAST(X'0102' AS BYTEA)
-
-statement error InvalidSql Unsupported SQL type: BLOB
-SELECT CAST(X'0102' AS BLOB)
-
-query BB
-SELECT CAST(X'0102' AS BINARY), CAST(X'0102' AS VARBINARY)
+query TTTT
+SELECT VARIANT_TYPEOF(CAST('{"a":1}' AS JSON)),
+       VARIANT_TYPEOF(TRY_CAST('{"a":1}' AS JSON)),
+       VARIANT_TYPEOF(CAST(1 AS JSONB)),
+       TYPEOF(CAST(NULL AS JSON))
 ----
-\x0102 \x0102
+varchar varchar integer Variant
+
+statement ok
+CREATE TEMP TABLE json_alias_col (x JSON, y JSONB)
+
+query BBBB
+SELECT CAST(X'0102' AS BYTEA), CAST(X'0102' AS BLOB), CAST(X'0102' AS BINARY), CAST(X'0102' AS VARBINARY)
+----
+\x0102 \x0102 \x0102 \x0102
 
 statement error
 OPTIMIZE DATABASE

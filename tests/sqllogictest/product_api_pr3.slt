@@ -8,8 +8,10 @@
 statement error InvalidSql
 SELECT SAFE_CAST('123' AS BIGINT)
 
-statement error InvalidSql
-SELECT CAST('{"a":1}' AS JSONB)
+query T
+SELECT TYPEOF(CAST('{"a":1}' AS JSONB))
+----
+Variant
 
 statement error InvalidSql
 SELECT * FROM tpch('region')

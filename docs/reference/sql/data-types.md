@@ -19,10 +19,10 @@ GooseDB uses a typed columnar system with checked arithmetic, `Decimal128`, `Bin
 | `Float64` | `FLOAT`, `DOUBLE`, `DOUBLE PRECISION`, `FLOAT64`, `FLOAT8`, `FLOAT(p)` for 25–53 bits | IEEE 754 64-bit float |
 | `Decimal(p, s)` | `DECIMAL`, `NUMERIC`, `DEC` | 128-bit scaled integer (`1 <= p <= 38`, `0 <= s <= p`). Bare `DECIMAL` / `NUMERIC` defaults to `DECIMAL(38, 0)`. Scale defaults to zero when omitted. |
 | `Utf8` | `VARCHAR`, `VARCHAR(n)`, `CHAR`, `CHAR(n)`, `CHARACTER`, `CHARACTER VARYING`, `TEXT`, `STRING` | Unbounded UTF-8 string (inline `<= 12 B`; `16 MiB` result cap). Optional `(n)` length syntax is accepted for SQL compatibility and not enforced (no truncation or padding). |
-| `Binary` | `BINARY`, `BINARY(n)`, `VARBINARY`, `VARBINARY(n)` | Unbounded raw bytes; hex literal `X'...'`, displayed as `\x...`. Optional `(n)` length syntax is accepted for SQL compatibility and not enforced (no truncation or zero-padding). |
+| `Binary` | `BINARY`, `BINARY(n)`, `VARBINARY`, `VARBINARY(n)`, `BYTEA`, `BLOB` | Unbounded raw bytes; hex literal `X'...'`, displayed as `\x...`. Optional `(n)` length syntax is accepted for SQL compatibility and not enforced (no truncation or zero-padding). |
 | `Date32` | `DATE` | Signed 32-bit days since `1970-01-01` (`DATE 'YYYY-MM-DD'`) |
-| `TimestampMicros` | `TIMESTAMP`, `TIMESTAMPTZ` | Signed 64-bit UTC microseconds since epoch. Both type names accept an explicit precision of 6. Input accepts up to six fractional digits. An omitted offset means UTC. An explicit offset (`Z`, `±HH`, or `±HH:MM`) is applied on input. Only the resulting UTC instant is stored. |
-| `Variant` | `VARIANT` | Binary semi-structured value with sorted unique object keys (parse JSON text with `PARSE_JSON` / `TRY_PARSE_JSON`) |
+| `TimestampMicros` | `TIMESTAMP`, `TIMESTAMPTZ` | Signed 64-bit UTC microseconds since epoch. Both type names accept an explicit precision of 6. Input accepts up to nine fractional digits (truncated to microseconds) and lowercase `t`/`z`. An omitted offset means UTC. An explicit offset (`Z`, `±HH`, `±HHMM`, or `±HH:MM`) is applied on input. Only the resulting UTC instant is stored. |
+| `Variant` | `VARIANT`, `JSON`, `JSONB` | Binary semi-structured value with sorted unique object keys (parse JSON text with `PARSE_JSON` / `TRY_PARSE_JSON`) |
 | `Null` | `NULL` literal | Coerces to any type |
 
 Integer literals bind as `Int64`, decimal or >64-bit integer literals as `Decimal(p, s)`, scientific notation (`1e5`, `2.5E-3`) as `Float64`, `X'deadbeef'` as `Binary`, `DATE '2026-01-15'` as `Date32`, and `TIMESTAMP '2026-01-15 09:30:00.123456'` as `TimestampMicros`.

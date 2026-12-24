@@ -1475,9 +1475,9 @@ impl TupleContainer {
         row_ids: &[u32],
         has_null_sentinel: bool,
         share_slabs: bool,
-    ) -> Vector {
-        let mut out = self.gather_columns(&[slot], row_ids, has_null_sentinel, share_slabs);
-        out.pop().expect("single gathered column")
+    ) -> exn::Result<Vector, ExecError> {
+        let mut out = self.gather_columns(&[slot], row_ids, has_null_sentinel, share_slabs)?;
+        Ok(out.pop().expect("single gathered column"))
     }
 
     /// Gathers all requested build columns in `slots` using 64-row L1-resident micro-blocks:
@@ -1489,22 +1489,22 @@ impl TupleContainer {
         row_ids: &[u32],
         has_null_sentinel: bool,
         share_slabs: bool,
-    ) -> Vec<Vector> {
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         let n = row_ids.len();
         if slots.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if n == 0 {
-            return slots
+            return Ok(slots
                 .iter()
                 .map(|&s| Vector::new_null(self.layout.schema.field(s).data_type.clone(), 0))
-                .collect();
+                .collect());
         }
         if has_null_sentinel && row_ids.iter().all(|&r| r == NULL_ROW_SENTINEL) {
-            return slots
+            return Ok(slots
                 .iter()
                 .map(|&s| Vector::new_null(self.layout.schema.field(s).data_type.clone(), n))
-                .collect();
+                .collect());
         }
 
         let mut outputs: Vec<ColOutput> = slots
@@ -1549,7 +1549,8 @@ impl TupleContainer {
                     .zip(&col_offsets)
                     .zip(&col_has_nulls)
                 {
-                    out.gather_dense_block(block, slot, off, col_nullable, var_bufs, variant_bufs);
+                    out.gather_dense_block(block, slot, off, col_nullable, var_bufs, variant_bufs)
+                        .map_err(ExecError::from_vector)?;
                 }
                 base += count;
             }
@@ -1573,7 +1574,8 @@ impl TupleContainer {
                 }
                 let block = &row_ptrs[..count];
                 for ((out, &slot), &off) in outputs.iter_mut().zip(slots).zip(&col_offsets) {
-                    out.gather_nullable_block(block, slot, off, var_bufs, variant_bufs);
+                    out.gather_nullable_block(block, slot, off, var_bufs, variant_bufs)
+                        .map_err(ExecError::from_vector)?;
                 }
                 base += count;
             }
@@ -1581,7 +1583,7 @@ impl TupleContainer {
 
         outputs
             .into_iter()
-            .map(|o| o.finish(&self.var_buffers))
+            .map(|o| o.finish(&self.var_buffers).map_err(ExecError::from_vector))
             .collect()
     }
 }
@@ -1766,7 +1768,7 @@ impl ColOutput {
         col_nullable: bool,
         var_bufs: &[StringBuffer],
         variant_bufs: &[Vec<u8>],
-    ) {
+    ) -> exn::Result<(), goose_vector::VectorError> {
         macro_rules! gather_prim {
             ($values:expr, $nulls:expr, $ty:ty, $w:expr) => {{
                 if !col_nullable {
@@ -1871,9 +1873,7 @@ impl ColOutput {
                         builder.append_null();
                     } else {
                         let view = read_string_view(&row[off..off + 16]);
-                        builder
-                            .try_append(view.as_bytes(var_bufs))
-                            .expect("valid binary payload in tuple store");
+                        builder.try_append(view.as_bytes(var_bufs))?;
                     }
                 }
             }
@@ -1888,11 +1888,14 @@ impl ColOutput {
                             u32::from_ne_bytes(row[off + 4..off + 8].try_into().unwrap()) as usize;
                         let v_len =
                             u32::from_ne_bytes(row[off + 8..off + 12].try_into().unwrap()) as usize;
-                        builder.append_variant_bytes(&variant_bufs[buf_idx][v_off..v_off + v_len]);
+                        builder.try_append_variant_bytes(
+                            &variant_bufs[buf_idx][v_off..v_off + v_len],
+                        )?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     #[inline(always)]
@@ -1903,7 +1906,7 @@ impl ColOutput {
         off: usize,
         var_bufs: &[StringBuffer],
         variant_bufs: &[Vec<u8>],
-    ) {
+    ) -> exn::Result<(), goose_vector::VectorError> {
         macro_rules! gather_prim_opt {
             ($values:expr, $nulls:expr, $ty:ty, $w:expr) => {{
                 let nb = $nulls.as_mut().expect("nullable output bitmap");
@@ -2001,9 +2004,7 @@ impl ColOutput {
                     match maybe_row {
                         Some(row) if is_valid_bit(row, slot) => {
                             let view = read_string_view(&row[off..off + 16]);
-                            builder
-                                .try_append(view.as_bytes(var_bufs))
-                                .expect("valid binary payload in tuple store");
+                            builder.try_append(view.as_bytes(var_bufs))?;
                         }
                         _ => builder.append_null(),
                     }
@@ -2021,24 +2022,29 @@ impl ColOutput {
                             let v_len =
                                 u32::from_ne_bytes(row[off + 8..off + 12].try_into().unwrap())
                                     as usize;
-                            builder
-                                .append_variant_bytes(&variant_bufs[buf_idx][v_off..v_off + v_len]);
+                            builder.try_append_variant_bytes(
+                                &variant_bufs[buf_idx][v_off..v_off + v_len],
+                            )?;
                         }
                         _ => builder.append_null(),
                     }
                 }
             }
         }
+        Ok(())
     }
 
-    fn finish(self, shared_var_buffers: &Arc<Vec<StringBuffer>>) -> Vector {
+    fn finish(
+        self,
+        shared_var_buffers: &Arc<Vec<StringBuffer>>,
+    ) -> exn::Result<Vector, goose_vector::VectorError> {
         let freeze_nulls = |nulls: Option<MutableBitmap>| -> Option<Bitmap> {
             nulls.and_then(|mb| {
                 let bm = mb.freeze();
                 (bm.count_ones() < bm.len()).then_some(bm)
             })
         };
-        match self {
+        Ok(match self {
             Self::Null { len } => Vector::new_null(DataType::Null, len),
             Self::Boolean { values, nulls } => {
                 let bm = values.freeze();
@@ -2120,7 +2126,7 @@ impl ColOutput {
                 nulls: freeze_nulls(nulls),
             }),
             Self::BinaryRepack { builder } => Vector::Flat(builder.finish()),
-            Self::Variant { builder } => Vector::Flat(builder.finish()),
-        }
+            Self::Variant { builder } => Vector::Flat(builder.try_finish()?),
+        })
     }
 }

@@ -77,8 +77,14 @@ fn check_cast_node(
         goose_ir::decimal::decimal_type(p.into(), s.into()).map_err(FunctionError::from_ir)?;
     }
     let inner = type_check(inner_expr, schema)?;
-    if inner.get_type() == dt {
+    let src = inner.get_type();
+    if src == dt {
         return Ok(inner);
+    }
+    if !goose_ir::is_cast_supported(&src, &dt) {
+        exn::bail!(FunctionError::type_mismatch(format!(
+            "Unsupported cast from {src} to {dt}"
+        )));
     }
     let inner = Box::new(inner);
     Ok(if try_cast {

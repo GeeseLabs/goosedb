@@ -33,7 +33,7 @@ fn sparse_take_repacks_only_selected_values_in_requested_order() {
     let padding = "p".repeat(2048);
     for row in 0..64 {
         let value = parse_json(&format!(r#"{{"row":{row},"pad":"{padding}"}}"#)).unwrap();
-        builder.append_value(&value);
+        builder.try_append_value(&value).unwrap();
     }
     let source = Vector::Flat(builder.finish());
     let taken = source.take(&[57, 3]);
@@ -76,4 +76,56 @@ fn wire_decoder_rejects_a_damaged_variant_chunk() {
     *wire.last_mut().unwrap() ^= 0xff;
     let err = decode_row_vector_chunk(&wire).unwrap_err();
     assert_eq!(err.code, ErrorCode::DataCorruption);
+}
+
+#[test]
+fn fallible_variant_append_returns_error_under_tight_eval_budget() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use goose_vector::ConcreteFlatVectorBuilder;
+    use goose_vector::VariantBuilderAdapter;
+    use goose_vector::VectorError;
+    use goose_vector::eval_memory::EvalMemoryScope;
+    use goose_vector::eval_memory::EvalMemoryTracker;
+
+    struct Budget {
+        limit: usize,
+        used: AtomicUsize,
+    }
+    impl EvalMemoryTracker for Budget {
+        fn try_reserve(&self, bytes: usize) -> exn::Result<(), VectorError> {
+            let prev = self.used.fetch_add(bytes, Ordering::Relaxed);
+            if prev.saturating_add(bytes) > self.limit {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                exn::bail!(VectorError::new(
+                    ErrorCode::MemoryLimitExceeded,
+                    "tight test budget"
+                ));
+            }
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
+    let payload = parse_json(&format!(r#"{{"pad":"{}"}}"#, "x".repeat(4096))).unwrap();
+    let tracker = Arc::new(Budget {
+        limit: 256,
+        used: AtomicUsize::new(0),
+    });
+    let _scope = EvalMemoryScope::enter(Arc::clone(&tracker) as Arc<dyn EvalMemoryTracker>);
+    let mut builder = VariantVectorBuilder::try_with_capacity(2).unwrap();
+    let err = builder.try_append_value(&payload).unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    drop(builder);
+    drop(_scope);
+    assert_eq!(tracker.used.load(Ordering::Relaxed), 0);
+
+    // Also verify VariantBuilderAdapter exposes fallible try_append + try_finish.
+    let mut adapter = VariantBuilderAdapter::with_capacity(2);
+    adapter.try_append(payload.as_ref()).unwrap();
+    let flat = adapter.try_finish().unwrap();
+    assert_eq!(flat.len(), 1);
 }

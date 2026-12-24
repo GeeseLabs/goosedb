@@ -211,7 +211,9 @@ fn packed_merge_preserves_collision_checks_at_both_word_widths() {
             .unwrap();
         assert_eq!(parts[0].num_groups, 6);
         assert_eq!(parts[0].keys.packed.as_ref().unwrap().len(), 6);
-        let keys = parts[0].keys.key_cols[0].emit_slice(0, 6, &Arc::new(vec![]));
+        let keys = parts[0].keys.key_cols[0]
+            .emit_slice(0, 6, &Arc::new(vec![]))
+            .unwrap();
         for i in 0..6 {
             assert_eq!(keys.get_scalar(i), ScalarValue::Int32(i as i32 + 1));
         }
@@ -3294,7 +3296,10 @@ fn packed_to_row_store_transition_does_not_rebase_stale_adopted_slab() {
         .keys
         .emit_slice_direct(table.num_groups)
         .expect("RowTupleStore should emit directly");
-    let cols = table.keys.emit_keys_direct(0, table.num_groups, &backing);
+    let cols = table
+        .keys
+        .emit_keys_direct(0, table.num_groups, &backing)
+        .unwrap();
     let mut got: Vec<(String, i32)> = Vec::new();
     for r in 0..table.num_groups {
         let ScalarValue::Utf8(s) = cols[0].get_scalar(r) else {

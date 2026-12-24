@@ -557,15 +557,13 @@ FROM (VALUES (false, '{bad')) t(ok, s)
 ----
 NULL skipped
 
-# JSON type alias is removed; use PARSE_JSON / TRY_PARSE_JSON and VARIANT.
-statement error InvalidSql
-SELECT CAST('{"a":1}' AS JSON)
-
-statement error InvalidSql
-SELECT TRY_CAST('{not json' AS JSON)
-
-statement error InvalidSql
-SELECT CAST('{"a":1}' AS JSONB)
+# JSON and JSONB are accepted as SQL aliases for VARIANT.
+query TTT
+SELECT VARIANT_TYPEOF(CAST('{"a":1}' AS JSON)),
+       VARIANT_TYPEOF(TRY_CAST('{not json' AS JSON)),
+       VARIANT_TYPEOF(CAST('{"a":1}' AS JSONB))
+----
+varchar varchar varchar
 
 # Double-quoted JSONPath segments ($."a.b", escapes) match bracket notation ($["a.b"]),
 # and invalid JSONPath expressions raise InvalidSql instead of returning NULL silently.

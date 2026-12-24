@@ -271,7 +271,7 @@ fn engine_type(oid: u32) -> Option<&'static str> {
         INT2 => "SMALLINT",
         INT4 => "INTEGER",
         INT8 | OID => "BIGINT",
-        FLOAT4 => "FLOAT",
+        FLOAT4 => "REAL",
         FLOAT8 => "DOUBLE",
         NUMERIC => "DECIMAL",
         BYTEA => "VARBINARY",
@@ -364,13 +364,93 @@ fn decode_text(oid: u32, raw: &[u8]) -> Option<Value> {
             _ => return None,
         },
         BYTEA => json!(text.strip_prefix("\\x")?),
-        DATE => json!(wall_clock(text).get(..10)?),
+        DATE => json!(decode_pg_date(text)?),
         TIMESTAMP => match wall_clock(text) {
             date if date.len() == 10 => json!(format!("{date} 00:00:00")),
             time => json!(time),
         },
         _ => json!(text),
     })
+}
+
+/// Strictly parses a PostgreSQL text `DATE`, supporting 4+ digit years, `BC`/`AD` era
+/// suffixes, and driver-appended UTC offsets while rejecting trailing garbage.
+fn decode_pg_date(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let (date_part, trailing) = match trimmed.find(|c: char| c.is_ascii_whitespace()) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    let is_bc = if trailing.is_empty() || trailing.eq_ignore_ascii_case("AD") {
+        false
+    } else if trailing.eq_ignore_ascii_case("BC") {
+        true
+    } else if is_valid_utc_offset(trailing) {
+        false
+    } else {
+        return None;
+    };
+
+    let mut parts = date_part.split('-');
+    let year_s = parts.next()?;
+    let month_s = parts.next()?;
+    let day_s = parts.next()?;
+    if parts.next().is_some()
+        || year_s.len() < 4
+        || month_s.len() != 2
+        || day_s.len() != 2
+        || !year_s.bytes().all(|b| b.is_ascii_digit())
+        || !month_s.bytes().all(|b| b.is_ascii_digit())
+        || !day_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i32 = year_s.parse().ok()?;
+    let iso = if is_bc {
+        if year <= 0 {
+            return None;
+        }
+        let astro_year = 1_i32.checked_sub(year)?;
+        if astro_year < 0 {
+            format!("-{:04}-{month_s}-{day_s}", astro_year.unsigned_abs())
+        } else {
+            format!("{astro_year:04}-{month_s}-{day_s}")
+        }
+    } else {
+        if year == 0 {
+            return None;
+        }
+        format!("{year_s}-{month_s}-{day_s}")
+    };
+    goose_ir::types::parse_date32(&iso).ok()?;
+    Some(iso)
+}
+
+fn is_valid_utc_offset(s: &str) -> bool {
+    if s.eq_ignore_ascii_case("Z") {
+        return true;
+    }
+    let Some(rest) = s.strip_prefix(['+', '-']) else {
+        return false;
+    };
+    let (hh_s, mm_s) = match rest.len() {
+        2 if rest.bytes().all(|b| b.is_ascii_digit()) => (rest, "00"),
+        4 if rest.bytes().all(|b| b.is_ascii_digit()) => (&rest[..2], &rest[2..4]),
+        5 if rest.as_bytes()[2] == b':'
+            && rest[..2].bytes().all(|b| b.is_ascii_digit())
+            && rest[3..5].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (&rest[..2], &rest[3..5])
+        }
+        _ => return false,
+    };
+    let Ok(hh) = hh_s.parse::<u32>() else {
+        return false;
+    };
+    let Ok(mm) = mm_s.parse::<u32>() else {
+        return false;
+    };
+    hh <= 23 && mm <= 59
 }
 
 /// Drops the UTC offset that drivers append to values without a time zone, such as

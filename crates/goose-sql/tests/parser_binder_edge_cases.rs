@@ -429,7 +429,7 @@ fn numeric_literals_choose_exact_types_and_reject_overflow() {
             "unsigned integer",
         ),
         ("SELECT CAST(1 AS FLOAT(0))", "between 1 and 53"),
-        ("SELECT CAST(1 AS JSONB)", "Unsupported SQL type: JSONB"),
+        ("SELECT CAST(1 AS XML)", "Unsupported SQL type: XML"),
         (
             "SELECT CAST(1 AS DATE UNSIGNED)",
             "UNSIGNED requires an integer",

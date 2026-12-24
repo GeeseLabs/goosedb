@@ -90,12 +90,21 @@ fn flat_cast_matrix_agrees_with_scalar_conversions() {
                     panic!("{source:?} -> {target}: {expected:?} != {actual:?}")
                 }
             }
-            let actual = try_cast_vector(&input, target).unwrap();
-            assert_eq!(
-                actual.get_scalar(0),
-                expected.unwrap_or_else(|_| ScalarValue::Null(target.clone()))
-            );
-            assert!(actual.is_null(1));
+            if goose_ir::is_cast_supported(&source.data_type(), target) {
+                let actual = try_cast_vector(&input, target).unwrap();
+                assert_eq!(
+                    actual.get_scalar(0),
+                    expected.unwrap_or_else(|_| ScalarValue::Null(target.clone()))
+                );
+                assert!(actual.is_null(1));
+            } else {
+                let err = try_cast_vector(&input, target).unwrap_err();
+                assert_eq!(err.code, goose_ir::ErrorCode::TypeMismatch);
+                let null_err = ScalarValue::Null(source.data_type())
+                    .cast_to(target)
+                    .unwrap_err();
+                assert_eq!(null_err.code(), goose_ir::ErrorCode::TypeMismatch);
+            }
         }
     }
 }

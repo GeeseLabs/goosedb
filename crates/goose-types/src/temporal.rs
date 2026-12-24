@@ -99,7 +99,11 @@ pub fn days_from_civil_wide(year: i32, month: u32, day: u32) -> i64 {
 
 pub fn write_date32(days: i32, out: &mut (impl fmt::Write + ?Sized)) -> fmt::Result {
     let (y, m, d) = civil_from_days(days);
-    write!(out, "{y:04}-{m:02}-{d:02}")
+    if y < 0 {
+        write!(out, "-{:04}-{m:02}-{d:02}", y.unsigned_abs())
+    } else {
+        write!(out, "{y:04}-{m:02}-{d:02}")
+    }
 }
 
 pub fn format_date32(days: i32) -> String {
@@ -174,23 +178,33 @@ pub fn parse_date32(s: &str) -> Result<i32, IrError> {
 pub fn parse_iso_timestamp_micros(raw: &str) -> Result<i64, IrError> {
     let s = raw.trim();
     let invalid = || IrError::invalid_sql(format!("Invalid timestamp '{raw}'"));
-    let Some((date, time)) = s.split_once([' ', 'T']) else {
+    let Some((date, time)) = s.split_once([' ', 'T', 't']) else {
         return i64::from(parse_date32(s)?)
             .checked_mul(MICROS_PER_DAY_I64)
             .ok_or_else(|| IrError::overflow("Date exceeds timestamp range"));
     };
     let mut offset = 0;
-    let time = if let Some(time) = time.strip_suffix('Z') {
+    let time = if let Some(time) = time.strip_suffix(['Z', 'z']) {
         time
     } else if let Some(index) = time.find(['+', '-']) {
         let (time, zone) = time.split_at(index);
         let zone_hours = &zone[1..];
         let (hours, minutes) = match zone_hours.split_once(':') {
-            Some(parts) => parts,
+            Some((h, m))
+                if h.len() == 2
+                    && m.len() == 2
+                    && h.bytes().all(|b| b.is_ascii_digit())
+                    && m.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (h, m)
+            }
             None if zone_hours.len() == 2 && zone_hours.bytes().all(|b| b.is_ascii_digit()) => {
                 (zone_hours, "00")
             }
-            None => return Err(invalid()),
+            None if zone_hours.len() == 4 && zone_hours.bytes().all(|b| b.is_ascii_digit()) => {
+                (&zone_hours[..2], &zone_hours[2..4])
+            }
+            _ => return Err(invalid()),
         };
         let hours: i64 = hours
             .parse()
@@ -225,7 +239,7 @@ pub fn parse_iso_timestamp_micros(raw: &str) -> Result<i64, IrError> {
         .filter(|n| (0..60).contains(n))
         .ok_or_else(invalid)?;
     if parts.next().is_some()
-        || fraction.len() > 6
+        || fraction.len() > 9
         || (time.contains('.') && fraction.is_empty())
         || !fraction.bytes().all(|c| c.is_ascii_digit())
     {

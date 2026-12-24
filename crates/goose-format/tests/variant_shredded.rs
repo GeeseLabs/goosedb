@@ -48,8 +48,8 @@ fn objects(mixed: bool) -> Vector {
         if mixed && row < 4 {
             match row {
                 0 => out.append_null(),
-                1 => out.append_variant(VariantRef::JsonNull),
-                2 => out.append_variant(VariantRef::String("other")),
+                1 => out.try_append_variant(VariantRef::JsonNull).unwrap(),
+                2 => out.try_append_variant(VariantRef::String("other")).unwrap(),
                 _ => {
                     b.begin_object();
                     b.end_object().unwrap();
@@ -225,7 +225,7 @@ fn frame_wins_for_non_objects_and_misleading_samples() {
         let mut b = VariantBuilder::new();
         for row in 0..ROWS {
             if majority_scalar && row % 3 != 0 {
-                out.append_variant(VariantRef::Int(row as i64));
+                out.try_append_variant(VariantRef::Int(row as i64)).unwrap();
                 continue;
             }
             b.begin_object();

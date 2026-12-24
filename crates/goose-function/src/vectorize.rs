@@ -25,6 +25,7 @@ use goose_vector::ConcreteDatum;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::ConcreteFlatView;
 use goose_vector::ConcreteType;
+use goose_vector::InfallibleFlatVectorBuilder;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 use goose_vector::VectorView;
@@ -115,6 +116,7 @@ pub fn vectorize_1<I, O, F>(
 where
     I: ConcreteType,
     O: ConcreteType,
+    O::Builder: InfallibleFlatVectorBuilder,
     F: FnMut(I::DatumRef<'_>) -> O::Datum,
 {
     vectorize_1_nullable::<I, O, _>(arg, active, out_meta, |value| value.map(&mut f))
@@ -145,6 +147,7 @@ pub fn vectorize_1_nullable<I, O, F>(
 where
     I: ConcreteType,
     O: ConcreteType,
+    O::Builder: InfallibleFlatVectorBuilder,
     F: FnMut(Option<I::DatumRef<'_>>) -> Option<O::Datum>,
 {
     let len = arg.len();
@@ -205,7 +208,9 @@ where
             }
         }
     });
-    Ok(Vector::Flat(builder.finish()))
+    Ok(Vector::Flat(
+        builder.try_finish().map_err(FunctionError::from_vector)?,
+    ))
 }
 
 pub fn vectorize_2<L, R, O, F>(
@@ -219,6 +224,7 @@ where
     L: ConcreteType,
     R: ConcreteType,
     O: ConcreteType,
+    O::Builder: InfallibleFlatVectorBuilder,
     F: FnMut(L::DatumRef<'_>, R::DatumRef<'_>) -> O::Datum,
 {
     vectorize_2_nullable::<L, R, O, _>(lhs, rhs, active, out_meta, |l, r| {
@@ -255,6 +261,7 @@ where
     L: ConcreteType,
     R: ConcreteType,
     O: ConcreteType,
+    O::Builder: InfallibleFlatVectorBuilder,
     F: FnMut(Option<L::DatumRef<'_>>, Option<R::DatumRef<'_>>) -> Option<O::Datum>,
 {
     let len = lhs.len();
@@ -320,7 +327,9 @@ where
             }
         }
     }));
-    Ok(Vector::Flat(builder.finish()))
+    Ok(Vector::Flat(
+        builder.try_finish().map_err(FunctionError::from_vector)?,
+    ))
 }
 
 pub fn vectorize_3<A, B, C, O, F>(
@@ -336,6 +345,7 @@ where
     B: ConcreteType,
     C: ConcreteType,
     O: ConcreteType,
+    O::Builder: InfallibleFlatVectorBuilder,
     F: FnMut(A::DatumRef<'_>, B::DatumRef<'_>, C::DatumRef<'_>) -> O::Datum,
 {
     let len = a.len();
@@ -436,7 +446,9 @@ where
             _ => builder.append_null(),
         }
     }
-    Ok(Vector::Flat(builder.finish()))
+    Ok(Vector::Flat(
+        builder.try_finish().map_err(FunctionError::from_vector)?,
+    ))
 }
 
 /// Evaluate a scalar row callback over the active lanes, preserving constant vectors.

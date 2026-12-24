@@ -81,6 +81,7 @@ pub mod types {
     pub use goose_value::decode_hex;
     pub use goose_value::decode_hex_into;
     pub use goose_value::float_to_bool;
+    pub use goose_value::is_cast_supported;
     pub use goose_value::parse_cast_bool;
     pub use goose_value::parse_int_text;
     pub use goose_value::rounded_integer;
@@ -187,6 +188,7 @@ pub use types::civil_from_days;
 pub use types::days_from_civil;
 pub use types::format_date32;
 pub use types::format_timestamp_micros;
+pub use types::is_cast_supported;
 pub use types::next_column_id;
 pub use types::parse_date32;
 pub use types::write_timestamp_micros;

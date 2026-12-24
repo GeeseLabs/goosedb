@@ -204,11 +204,7 @@ pub enum CanonicalPartitionValue {
 
 impl CanonicalPartitionValue {
     fn float(value: f64) -> Self {
-        Self::Float64(if value.is_nan() {
-            f64::NAN.to_bits()
-        } else {
-            value.to_bits()
-        })
+        Self::Float64(canonical_f64_bits(value))
     }
 
     pub(super) fn from_opt_scalar(value: &Option<ScalarValue>) -> Self {

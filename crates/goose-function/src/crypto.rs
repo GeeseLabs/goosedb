@@ -28,6 +28,7 @@ use goose_ir::types::canonical_f64_bits;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::FlatVector;
+use goose_vector::InfallibleFlatVectorBuilder;
 use goose_vector::Int64;
 use goose_vector::Int64Type;
 use goose_vector::SelectivityVector;

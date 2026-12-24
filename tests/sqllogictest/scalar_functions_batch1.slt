@@ -53,6 +53,58 @@ SELECT TIMESTAMP '2024-01-15 00:30:00' AT TIME ZONE 'Asia/Shanghai' = TIMESTAMP 
 ----
 true 2024-01-15 23:00:00 2024-01-15 23:00:00 2024-01-15 10:00:00
 
+# Parenthesized 2-hop and 3-hop non-UTC AT TIME ZONE chains preserve left-associativity.
+query TTTT nosort
+SELECT STRFTIME((TIMESTAMP '2024-01-15 10:00:00' AT TIME ZONE 'America/New_York') AT TIME ZONE 'Asia/Shanghai', '%F %T'),
+       STRFTIME(((TIMESTAMP '2024-01-15 10:00:00' AT TIME ZONE 'America/New_York') AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'UTC', '%F %T'),
+       STRFTIME(TIMESTAMP '2024-01-15 10:00:00' AT TIME ZONE 'America/New_York' AT TIME ZONE 'Asia/Shanghai' AT TIME ZONE 'America/New_York', '%F %T'),
+       STRFTIME(((TIMESTAMP '2024-01-15 10:00:00' AT TIME ZONE 'America/New_York') AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'America/New_York', '%F %T')
+----
+2024-01-15 23:00:00 2024-01-15 23:00:00 2024-01-16 04:00:00 2024-01-16 04:00:00
+
+# ISO timestamps support 7-9 digit nanosecond truncation, compact offsets, and lowercase t/z.
+query TTTT nosort
+SELECT CAST(CAST('2024-01-15T12:34:56.123456789Z' AS TIMESTAMP) AS VARCHAR),
+       CAST(CAST('2024-01-15t12:34:56.123456999z' AS TIMESTAMP) AS VARCHAR),
+       CAST(CAST('2024-01-15t12:34:56.1234567+0800' AS TIMESTAMP) AS VARCHAR),
+       CAST(CAST('2024-01-15 12:34:56.987654321-0530' AS TIMESTAMP) AS VARCHAR)
+----
+2024-01-15 12:34:56.123456 2024-01-15 12:34:56.123456 2024-01-15 04:34:56.123456 2024-01-15 18:04:56.987654
+
+statement error InvalidSql
+SELECT CAST('2024-01-15T12:34:56.1234567890Z' AS TIMESTAMP)
+
+statement error InvalidSql
+SELECT CAST('2024-01-15T12:34:56+2500' AS TIMESTAMP)
+
+# Unsupported CAST and TRY_CAST pairs fail at type-check time without string fallback or silent NULL.
+statement error TypeMismatch
+SELECT CAST(DATE '2024-01-01' AS DECIMAL(10, 2))
+
+statement error TypeMismatch
+SELECT TRY_CAST(DATE '2024-01-01' AS DECIMAL(10, 2))
+
+statement error TypeMismatch
+SELECT CAST(DATE '2024-01-01' AS BOOLEAN)
+
+statement error TypeMismatch
+SELECT TRY_CAST(DATE '2024-01-01' AS BOOLEAN)
+
+statement error TypeMismatch
+SELECT CAST(TIMESTAMP '2024-01-01 00:00:00' AS DECIMAL(10, 2))
+
+statement error TypeMismatch
+SELECT TRY_CAST(TIMESTAMP '2024-01-01 00:00:00' AS BOOLEAN)
+
+statement error TypeMismatch
+SELECT CAST(X'3132' AS DECIMAL(10, 2))
+
+statement error TypeMismatch
+SELECT TRY_CAST(X'3132' AS DECIMAL(10, 2))
+
+statement error TypeMismatch
+SELECT TRY_CAST(X'01' AS BOOLEAN)
+
 # Timezone-aware DATE_TRUNC returns the UTC instant corresponding to the local boundary.
 query TTTT nosort
 SELECT STRFTIME(DATE_TRUNC('day', TIMESTAMP '2024-01-01 18:00:00', 'Asia/Shanghai'), '%F %T'),

@@ -621,12 +621,14 @@ async fn extended_queries_bind_text_and_binary_parameters() {
     // Every supported type reads back unchanged, in both formats.
     let day = 8_825_i32.to_be_bytes();
     let time = (-750_000_i64).to_be_bytes();
+    let half_f4 = 1.5_f32.to_be_bytes();
     let half = 0.5_f64.to_be_bytes();
     // -12345.67 as base-10000 groups with two decimal digits.
     let number = [0, 3, 0, 1, 0x40, 0, 0, 2, 0, 1, 9, 0x29, 0x1a, 0x2c];
-    let cases: [(u32, &str, &[u8]); 9] = [
+    let cases: [(u32, &str, &[u8]); 10] = [
         (16, "t", &[1]),
         (21, "-3", &[0xff, 0xfd]),
+        (700, "1.5", &half_f4),
         (701, "0.5", &half),
         (25, "it's $1", b"it's $1"),
         (17, "\\x00ff", &[0, 0xff]),
@@ -698,6 +700,52 @@ async fn extended_queries_bind_text_and_binary_parameters() {
             sync(),
         ];
         assert_eq!(rows(&client.batch(&messages).await), [["1"]]);
+    }
+
+    // Text DATE round-trips BC dates and 5-digit years while strictly rejecting trailing garbage.
+    for valid_date in [
+        "2025-01-01 BC",
+        "0001-01-01 BC",
+        "0002-01-01 BC",
+        "10000-01-01",
+        "10000-01-01 BC",
+    ] {
+        let messages = [
+            parse("", "SELECT $1 AS d", &[1082]),
+            bind("", &[Some(valid_date.as_bytes())], false),
+            describe('P', ""),
+            execute(0),
+            sync(),
+        ];
+        let replies = client.batch(&messages).await;
+        assert_eq!(
+            kinds(&replies),
+            ['1', '2', 'T', 'D', 'C', 'Z'],
+            "{valid_date}"
+        );
+        assert_eq!(replies[2].columns(), ["d:1082:-1:0"]);
+        assert_eq!(rows(&replies), [[valid_date]]);
+    }
+    for invalid_date in [
+        "2025-01-01garbage",
+        "2025-01-01 garbage",
+        "0000-01-01",
+        "0000-01-01 BC",
+        "0000-01-01 AD",
+        "2025-02-29",
+        "2025-01-01 +99:00",
+    ] {
+        let messages = [
+            parse("", "SELECT $1 AS d", &[1082]),
+            bind("", &[Some(invalid_date.as_bytes())], false),
+            execute(0),
+            sync(),
+        ];
+        assert_eq!(
+            sqlstate(&client.batch(&messages).await),
+            "22P02",
+            "{invalid_date}"
+        );
     }
 
     // DML and empty statements describe as returning no rows.

@@ -25,6 +25,7 @@ use goose_vector::Date32;
 use goose_vector::Date32Type;
 use goose_vector::Float64;
 use goose_vector::Float64Type;
+use goose_vector::InfallibleFlatVectorBuilder;
 use goose_vector::Int32;
 use goose_vector::Int32Type;
 use goose_vector::Int64;

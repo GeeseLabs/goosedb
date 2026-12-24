@@ -116,6 +116,7 @@ pub use concrete::Float32;
 pub use concrete::Float32Type;
 pub use concrete::Float64;
 pub use concrete::Float64Type;
+pub use concrete::InfallibleFlatVectorBuilder;
 pub use concrete::Int32;
 pub use concrete::Int32Type;
 pub use concrete::Int64;
