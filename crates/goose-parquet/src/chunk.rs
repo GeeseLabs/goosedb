@@ -205,7 +205,14 @@ impl ChunkRangeReader for FileChunkReader {
         let mut file = self.file.lock();
         file.seek(SeekFrom::Start(start))
             .and_then(|_| file.read_exact(&mut bytes))
-            .map_err(|e| IoError::transport(format!("Parquet read at {start}: {e}")))?;
+            .map_err(|e| {
+                let message = format!("Parquet read at {start} ({len} bytes): {e}");
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    IoError::data_corruption(message)
+                } else {
+                    IoError::transport(message)
+                }
+            })?;
         Ok(ColumnChunkSlice::from_bytes(bytes.into(), start, self.len))
     }
 }

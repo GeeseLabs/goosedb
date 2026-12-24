@@ -526,6 +526,11 @@ async fn global_concurrency_admission_rejects_429_and_cancel_pool_stays_isolated
     let j2: Value = serde_json::from_slice(&r2.body).unwrap();
     let job2_id = j2["job_id"].as_str().unwrap().to_owned();
 
+    let metrics = control.prometheus_metrics();
+    for gauge in ["goose_jobs_queued 1", "goose_queued_jobs 1"] {
+        assert!(metrics.lines().any(|line| line == gauge), "{gauge}");
+    }
+
     // Job 3 exceeds global concurrency + queue limit -> HTTP 429 QuotaExceeded.
     let r3 = http_request(
         "POST",

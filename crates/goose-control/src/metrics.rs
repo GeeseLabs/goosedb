@@ -360,7 +360,8 @@ impl ControlPlane {
     pub fn prometheus_metrics(&self) -> String {
         use std::fmt::Write;
         let _context = self.global.enter();
-        let mut out = self.cluster.prometheus_metrics();
+        let queued = self.jobs.queued_job_count();
+        let mut out = self.cluster.prometheus_metrics_with_queue(queued);
         metric_header(
             &mut out,
             "goose_build_info",
@@ -552,7 +553,7 @@ impl ControlPlane {
             (
                 "goose_jobs_queued",
                 "Admitted jobs currently queued waiting for a query execution slot.",
-                self.jobs.queued_job_count(),
+                queued,
             ),
             (
                 "goose_jobs_max_concurrent",

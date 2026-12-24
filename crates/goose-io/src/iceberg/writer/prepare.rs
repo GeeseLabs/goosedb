@@ -33,8 +33,10 @@ use super::schema::validate_inherited_schema;
 use super::schema::validate_type_versions;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
+use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::read_manifest_list_at;
+use crate::iceberg::manifest::read_snapshot_manifest_at;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
@@ -77,6 +79,7 @@ pub(super) struct PreparedCommitState {
     pub(super) parent_snapshot_id: Option<i64>,
     pub(super) active_schema: IcebergSchema,
     pub(super) active_part_spec: Option<PartitionSpec>,
+    pub(super) existing_entries: Vec<ManifestEntry>,
     pub(super) prior_manifests: Vec<ManifestListEntry>,
     pub(super) prior_meta_log_entry: Option<(i64, String)>,
     pub(super) prior_totals: SnapshotTotals,
@@ -207,6 +210,65 @@ pub(super) fn upgrade_table_format(metadata: &mut IcebergTableMetadata, requeste
         metadata.next_row_id.get_or_insert(0);
     }
     version
+}
+
+// Merge at most one bin per append. Fifteen prior manifests plus the new
+// manifest fit an 8 MiB target when each input is at most 512 KiB.
+fn merge_candidates(
+    store: Option<&Arc<dyn ObjectStore>>,
+    table_dir: &Path,
+    metadata: &IcebergTableMetadata,
+    manifests: &mut Vec<ManifestListEntry>,
+) -> exn::Result<Vec<ManifestEntry>, IoError> {
+    const FAN_IN: usize = 15;
+    let eligible = |m: &ManifestListEntry| {
+        m.content == 0
+            && m.partition_spec_id == metadata.default_spec_id
+            && m.deleted_files_count == 0
+            && m.added_files_count >= 0
+            && m.existing_files_count >= 0
+            && (1..=512 * 1024).contains(&m.manifest_length)
+            && (metadata.format_version < 3 || m.first_row_id.is_some())
+    };
+    if manifests
+        .iter()
+        .filter(|m| eligible(m))
+        .take(FAN_IN)
+        .count()
+        < FAN_IN
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut existing = Vec::new();
+    for m in manifests.extract_if(.., |m| eligible(m)).take(FAN_IN) {
+        let key = resolve_iceberg_location(table_dir, Some(&metadata.location), &m.manifest_path);
+        let entries = read_snapshot_manifest_at(store, &key, &m, Some(m.manifest_length as usize))?;
+        let key = crate::redact_uri(&key);
+        if entries.len() as i64
+            != i64::from(m.added_files_count) + i64::from(m.existing_files_count)
+        {
+            exn::bail!(IoError::data_corruption(format!(
+                "Invalid manifest counts in {key}"
+            )));
+        }
+        for mut entry in entries {
+            if entry.data_file.content != 0 || entry.status == 2 {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Unexpected delete in {key}"
+                )));
+            }
+            // Materialize inheritance before moving a file to the new snapshot.
+            if entry.status == 1 {
+                entry.snapshot_id.get_or_insert(m.added_snapshot_id);
+                entry.sequence_number.get_or_insert(m.sequence_number);
+                entry.file_sequence_number.get_or_insert(m.sequence_number);
+                entry.status = 0;
+            }
+            existing.push(entry);
+        }
+    }
+    Ok(existing)
 }
 
 fn read_prior_append_state(
@@ -526,6 +588,7 @@ pub(super) fn prepare_commit_state(
             parent_snapshot_id: None,
             active_schema: ice_schema,
             active_part_spec: part_spec,
+            existing_entries: Vec::new(),
             prior_manifests: Vec::new(),
             prior_meta_log_entry: None,
             prior_totals: SnapshotTotals::EMPTY,
@@ -581,7 +644,7 @@ pub(super) fn prepare_commit_state(
         .ok_or_else(|| IoError::overflow("Iceberg metadata version overflow"))?;
     let parent_snap = prev_meta.current_snapshot_id.filter(|&id| id >= 0);
 
-    let (prior_manifests, prior_totals) = if mode == IcebergCommitMode::Append {
+    let (mut prior_manifests, prior_totals) = if mode == IcebergCommitMode::Append {
         read_prior_append_state(store, table_dir, &prev_meta)?
     } else {
         (Vec::new(), SnapshotTotals::EMPTY)
@@ -615,6 +678,7 @@ pub(super) fn prepare_commit_state(
         (prev_ice_schema, updated.active_partition_spec()?.cloned())
     };
     validate_type_versions(&active_schema, eff_ver)?;
+    let existing_entries = merge_candidates(store, table_dir, &updated, &mut prior_manifests)?;
 
     Ok(PreparedCommitState {
         metadata: updated,
@@ -625,6 +689,7 @@ pub(super) fn prepare_commit_state(
         parent_snapshot_id: parent_snap,
         active_schema,
         active_part_spec,
+        existing_entries,
         prior_manifests,
         prior_meta_log_entry: Some((prev_meta_ts, prev_meta_uri)),
         prior_totals,

@@ -628,8 +628,30 @@ impl ControlPlane {
         });
         if let Err(error) = &res {
             goose_io::execution_log::event("job_failed", || {
+                let preview = |text: &str| {
+                    let mut safe = goose_io::opendal_store::redact_storage_error(text);
+                    let lower = safe.to_ascii_lowercase().replace(['-', '_'], "");
+                    if [
+                        "password",
+                        "secret",
+                        "token",
+                        "credential",
+                        "accesskey",
+                        "apikey",
+                        "privatekey",
+                        "accountkey",
+                    ]
+                    .iter()
+                    .any(|key| lower.contains(key))
+                    {
+                        return "[redacted]".to_owned();
+                    }
+                    safe.truncate(safe.floor_char_boundary(512));
+                    safe
+                };
                 serde_json::json!({
-                    "job_id":job_id, "error_code":error.code.as_str(), "decision":"return_error"
+                    "job_id":job_id, "error_code":error.code.as_str(), "decision":"return_error",
+                    "sql_preview":preview(sql), "reason":preview(&error.message)
                 })
             });
         }

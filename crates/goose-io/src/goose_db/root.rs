@@ -47,6 +47,12 @@ use crate::object_store::run_io;
 /// Default tail read window for 1-GET remote and local `.goose` opens (64 KiB).
 pub(super) const REMOTE_TAIL_BYTES: u64 = DEFAULT_TAIL_READ_BYTES;
 
+fn with_location(error: exn::Exn<IoError>, key: &str) -> exn::Exn<IoError> {
+    let mut detail = (*error).clone();
+    detail.message = format!("{}: {}", crate::redact_uri(key), detail.message);
+    error.raise(detail)
+}
+
 /// Opens a local `.goose` v3 file using a single tail read (plus a 12-byte header check when the
 /// file is larger than [`REMOTE_TAIL_BYTES`]).
 pub(super) fn read_local_file_view(
@@ -113,6 +119,15 @@ pub(crate) fn remote_tail_range(len: u64) -> (u64, usize) {
 
 /// Opens a remote `.goose` v3 file from a prefetched tail; see [`remote_tail_range`].
 pub(super) fn remote_file_view_from_tail(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    len: u64,
+    tail: Bytes,
+) -> Result<Arc<GooseFileView>, IoError> {
+    decode_remote_tail(store, key, len, tail).map_err(|e| with_location(e, key))
+}
+
+fn decode_remote_tail(
     store: &Arc<dyn ObjectStore>,
     key: &str,
     len: u64,
@@ -205,7 +220,8 @@ impl LocationReader {
             Self::Local(file) => read_local_file_view(
                 file,
                 len.ok_or_else(|| IoError::internal("Missing Goose file size"))?,
-            ),
+            )
+            .map_err(|e| with_location(e, key)),
             Self::Remote(store) => match len {
                 Some(len) => read_remote_file_view_with_len(store, key, len),
                 None => read_remote_file_view(store, key),
@@ -228,7 +244,12 @@ impl LocationReader {
             .checked_sub(footer_offset)
             .and_then(|size| usize::try_from(size).ok())
             .filter(|&size| size > FILE_TRAILER_BYTES && size <= 2 * MAX_FOOTER_BYTES)
-            .ok_or_else(|| IoError::data_corruption("Invalid Goose stage footer bounds"))?;
+            .ok_or_else(|| {
+                IoError::data_corruption(format!(
+                    "Invalid Goose stage footer bounds for {}",
+                    crate::redact_uri(key)
+                ))
+            })?;
         let cache = Cache::<Arc<GooseFileView>>::current();
         let version = Key::new(
             key,
@@ -248,12 +269,14 @@ impl LocationReader {
             }
             Self::Remote(store) => admitted_metadata_range(store, key, footer_offset, size)?,
         };
-        let trailer = FileTrailer::decode(&tail, len)?;
+        let trailer = FileTrailer::decode(&tail, len).map_err(|e| with_location(e, key))?;
         if (trailer.footer_offset, trailer.footer_crc32) != (footer_offset, footer_crc32) {
             exn::bail!(changed());
         }
-        let view = GooseFileView::open_from_tail(len, &tail, |_, _| Err(changed().into()))?;
-        view.validate_all_stripes()?;
+        let view = GooseFileView::open_from_tail(len, &tail, |_, _| Err(changed().into()))
+            .map_err(|e| with_location(e, key))?;
+        view.validate_all_stripes()
+            .map_err(|e| with_location(e, key))?;
         let view = Arc::new(view);
         cache.insert(
             version,
