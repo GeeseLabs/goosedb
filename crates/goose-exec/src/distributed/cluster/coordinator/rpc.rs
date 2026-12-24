@@ -358,161 +358,6 @@ pub fn shuffle_bucket_count_for_mode(
     shuffle_bucket_count(part, targets, effective)
 }
 
-/// Estimates total output bytes of a stage plan, using exact observed bytes for completed
-/// upstream `ExchangeSource` inputs and catalog cardinality estimates for leaf scans.
-pub(super) fn estimate_stage_output_bytes(
-    plan: &PhysicalPlan,
-    env: &TcpExecEnv<'_>,
-) -> Option<u64> {
-    let completed = env.stages.completed_exchanges.lock();
-    estimate_stage_bytes_inner(plan, env.stages.catalog, &completed)
-}
-
-fn estimate_stage_bytes_inner(
-    plan: &PhysicalPlan,
-    catalog: &std::collections::HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
-    completed: &std::collections::HashMap<u64, super::super::exchange_stream::CompletedExchange>,
-) -> Option<u64> {
-    let width = plan.schema().nominal_row_bytes().max(1) as u64;
-    match plan {
-        PhysicalPlan::ExchangeSource { exchange_id, .. } => {
-            completed.get(exchange_id).map(|e| e.total_bytes)
-        }
-        PhysicalPlan::Scan { .. }
-        | PhysicalPlan::Values { .. }
-        | PhysicalPlan::EmptyRelation { .. } => {
-            let rows =
-                crate::planner::cardinality::estimated_filter_rows(plan, catalog)?.ceil() as u64;
-            Some(rows.saturating_mul(width))
-        }
-        PhysicalPlan::Filter { input, .. } => {
-            if let Some(rows) = crate::planner::cardinality::estimated_filter_rows(plan, catalog) {
-                return Some((rows.ceil() as u64).saturating_mul(width));
-            }
-            estimate_stage_bytes_inner(input, catalog, completed).map(|b| b / 2)
-        }
-        PhysicalPlan::Project { input, .. }
-        | PhysicalPlan::Sort { input, .. }
-        | PhysicalPlan::Window { input, .. }
-        | PhysicalPlan::OrderedProducer { input }
-        | PhysicalPlan::Exchange { input, .. } => {
-            let in_width = input.schema().nominal_row_bytes().max(1) as u64;
-            estimate_stage_bytes_inner(input, catalog, completed)
-                .map(|b| b.saturating_mul(width).div_ceil(in_width))
-        }
-        PhysicalPlan::Limit { input, fetch, .. } => {
-            let in_bytes = estimate_stage_bytes_inner(input, catalog, completed);
-            match fetch {
-                Some(limit) => {
-                    let cap = (*limit as u64).saturating_mul(width);
-                    Some(in_bytes.map_or(cap, |b| b.min(cap)))
-                }
-                None => in_bytes,
-            }
-        }
-        PhysicalPlan::TopN { input, fetch, .. } => {
-            let in_bytes = estimate_stage_bytes_inner(input, catalog, completed);
-            let cap = (*fetch as u64).saturating_mul(width);
-            Some(in_bytes.map_or(cap, |b| b.min(cap)))
-        }
-        PhysicalPlan::HashAgg {
-            input, group_exprs, ..
-        } => {
-            if group_exprs.is_empty() {
-                return Some(width);
-            }
-            if let Some(rows) = crate::planner::cardinality::estimated_filter_rows(plan, catalog) {
-                return Some((rows.ceil() as u64).saturating_mul(width));
-            }
-            let in_width = input.schema().nominal_row_bytes().max(1) as u64;
-            estimate_stage_bytes_inner(input, catalog, completed)
-                .map(|b| b.saturating_mul(width).div_ceil(in_width))
-        }
-        PhysicalPlan::HashJoin {
-            left,
-            right,
-            join_type,
-            ..
-        } => {
-            let lb = estimate_stage_bytes_inner(left, catalog, completed);
-            let rb = estimate_stage_bytes_inner(right, catalog, completed);
-            match (lb, rb) {
-                (Some(l), Some(r)) => {
-                    if matches!(
-                        join_type,
-                        goose_ir::JoinType::LeftSemi | goose_ir::JoinType::LeftAnti
-                    ) {
-                        Some(l)
-                    } else if matches!(join_type, goose_ir::JoinType::RightSemi) {
-                        Some(r)
-                    } else {
-                        Some(l.max(r))
-                    }
-                }
-                (Some(b), None) | (None, Some(b)) => Some(b),
-                (None, None) => None,
-            }
-        }
-        PhysicalPlan::Union { inputs, .. } | PhysicalPlan::SetOperation { inputs, .. } => {
-            let mut sum = 0u64;
-            let mut any = false;
-            for child in inputs {
-                if let Some(b) = estimate_stage_bytes_inner(child, catalog, completed) {
-                    sum = sum.saturating_add(b);
-                    any = true;
-                }
-            }
-            any.then_some(sum)
-        }
-        _ => crate::planner::cardinality::estimated_filter_rows(plan, catalog)
-            .map(|r| (r.ceil() as u64).saturating_mul(width)),
-    }
-}
-
-/// Decides whether `ShuffleMode::Auto` (with a configured `--shuffle-uri` on a direct-TCP cluster)
-/// should materialize this exchange to object storage so producer memory is released before the
-/// downstream stage allocates its working set (`max(S1, S2) <= M < S1 + S2` or heavy crowding).
-pub(super) fn should_auto_offload_to_object_store(
-    producer_plan: &PhysicalPlan,
-    part: &Partitioning,
-    consumer_plan: Option<&PhysicalPlan>,
-    env: &TcpExecEnv<'_>,
-) -> bool {
-    if env.shuffle_spec.is_some()
-        || env.stages.auto_shuffle_spec.is_none()
-        || env.worker_addrs.len() <= 1
-        || matches!(part, Partitioning::Single)
-    {
-        return false;
-    }
-    let Some(limit) = env.effective_worker_memory_limit_bytes().filter(|&m| m > 0) else {
-        return false;
-    };
-    let Some(s1_total) = estimate_stage_output_bytes(producer_plan, env) else {
-        return false;
-    };
-    let workers = env.worker_addrs.len() as u64;
-    let s1_per_worker = if matches!(part, Partitioning::Broadcast) {
-        s1_total
-    } else {
-        s1_total.div_ceil(workers)
-    };
-    let min_offload = (limit / 8).min(4 << 20);
-    if s1_per_worker < min_offload {
-        return false;
-    }
-    let retained_prev = env
-        .stages
-        .retained_direct_bytes_per_worker(env.worker_addrs.len());
-    let s2_per_worker = consumer_plan
-        .and_then(|cons| estimate_stage_output_bytes(cons, env))
-        .map_or(s1_per_worker, |b| b.div_ceil(workers).max(s1_per_worker));
-    let combined = retained_prev
-        .saturating_add(s1_per_worker)
-        .saturating_add(s2_per_worker);
-    combined > limit.saturating_mul(3) / 4
-}
-
 /// Returns the Tier-1 coalescing group count `G = ceil(sqrt(N))` when an object-store exchange
 /// benefits from two-tier segment coalescing (`N` producer segments -> `G` coalesced segments).
 pub fn object_store_coalesce_groups(
@@ -538,24 +383,49 @@ pub fn object_store_coalesce_groups(
     Some(groups.clamp(2, num_producers / 2))
 }
 
-pub(super) fn build_outgoing_exchange_with_store(
+/// Unified exchange builder covering regular exchanges, overlap edges, AQE `agg_split`, and
+/// parallel range `ORDER BY` without static cardinality guessing:
+/// - Forced remote (`ShuffleMode::ObjectStore`, or multi-worker topology containing any
+///   `--transport tunnel` worker): routes 100% through `object_store` packed segments.
+/// - Direct-TCP `ShuffleMode::Auto` with configured `shuffle_uri`: runs on `ShufflePartitionStore`
+///   with `overflow_object_store` attached so the worker's three-tier dual-watermark reservoir
+///   spills locally first and dynamically overflows to S3 under memory/disk/slot pressure.
+/// - Pure `ShuffleMode::DirectTcp` (or `Auto` without `shuffle_uri`): memory + local disk spill.
+pub(super) fn build_stage_outgoing_exchange(
     eid: u64,
     part: Partitioning,
     target_addrs: Vec<String>,
     env: &TcpExecEnv<'_>,
     stream_overlap: bool,
-    object_store_override: Option<crate::distributed::protocol::ObjectStoreShuffleSpec>,
 ) -> OutgoingExchange {
-    let object_store = object_store_override.or_else(|| env.shuffle_spec.cloned());
+    let tunnel_involved = (env.worker_addrs.len() > 1
+        && env
+            .worker_addrs
+            .iter()
+            .any(|addr| crate::distributed::transport::is_tunnel_addr(addr)))
+        || (target_addrs.len() > 1
+            && target_addrs
+                .iter()
+                .any(|addr| crate::distributed::transport::is_tunnel_addr(addr)));
+    let forced_remote = env.shuffle_spec.cloned().or_else(|| {
+        tunnel_involved
+            .then(|| env.stages.auto_shuffle_spec.clone())
+            .flatten()
+    });
+    let overflow_remote = if forced_remote.is_none() && !stream_overlap {
+        env.stages.auto_shuffle_spec.clone()
+    } else {
+        None
+    };
     let hash_buckets = shuffle_bucket_count_for_mode(
         &part,
         target_addrs.len(),
         env.config.virtual_shuffle_buckets,
-        object_store.is_some(),
+        forced_remote.is_some(),
     );
     let wire_compression = resolve_wire_compression(
         env.config.shuffle_wire_compression,
-        object_store.is_some(),
+        forced_remote.is_some(),
         env.worker_addrs,
         &target_addrs,
     );
@@ -564,10 +434,11 @@ pub(super) fn build_outgoing_exchange_with_store(
         part,
         target_addrs,
         hash_buckets,
-        object_store,
+        forced_remote,
         wire_compression,
     );
-    out.stream_overlap = stream_overlap;
+    out.stream_overlap = stream_overlap && out.object_store.is_none();
+    out.overflow_object_store = overflow_remote;
     out
 }
 

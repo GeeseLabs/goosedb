@@ -195,23 +195,23 @@ impl WireChunkCompression for StubLz4Codec {
 
 #[test]
 fn compact_directory_roundtrip_and_zero_copy_freeze() {
-    let table0 = CompactPartitionTable {
-        attempt_id: 101,
-        producer_id: 0,
-        total_rows: 12_345,
-        partition_bytes: (0..64).map(|p| (p as u64 + 1) * 1024).collect(),
-    };
-    let table1 = CompactPartitionTable {
-        attempt_id: 102,
-        producer_id: 1,
-        total_rows: 54_321,
-        partition_bytes: (0..64).map(|p| (p as u64 + 1) * 2048).collect(),
-    };
+    let table0 = CompactPartitionTable::local_only(
+        101,
+        0,
+        12_345,
+        (0..64).map(|p| (p as u64 + 1) * 1024).collect(),
+    );
+    let table1 = CompactPartitionTable::local_only(
+        102,
+        1,
+        54_321,
+        (0..64).map(|p| (p as u64 + 1) * 2048).collect(),
+    );
 
-    // Compact table wire footprint must be exactly 22 + P * 8 bytes.
+    // Compact table wire footprint is 27 + P * 8 bytes when no remote extents are present.
     let mut w = BufWriter::new();
     table0.encode_into(&mut w);
-    assert_eq!(w.buf.len(), 22 + 64 * 8);
+    assert_eq!(w.buf.len(), 27 + 64 * 8);
     let mut r = BufReader::new(&w.buf);
     assert_eq!(CompactPartitionTable::decode(&mut r).unwrap(), table0);
     assert_eq!(r.remaining(), 0);
@@ -496,6 +496,8 @@ fn pipelined_over_pull_live_streaming_and_abort_wakeup() {
                 addr_idx: 0,
                 total_rows: 0,
                 partition_bytes: vec![0],
+                has_local_chunks: true,
+                remote_extents: Vec::new(),
             },
         ],
     };

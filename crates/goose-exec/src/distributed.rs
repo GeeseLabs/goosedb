@@ -34,6 +34,7 @@ pub mod pull_stream;
 pub mod range_sort;
 pub(crate) mod result_stream;
 pub mod runtime_filter_codec;
+pub mod shuffle_reservoir;
 pub(crate) mod slots;
 pub use slots::SlotAction;
 pub use slots::worker_capacity;

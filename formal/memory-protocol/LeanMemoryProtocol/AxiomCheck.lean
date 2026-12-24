@@ -82,4 +82,12 @@ import LeanMemoryProtocol.TraceVerifier
 #print axioms ClusterProtocol.local_order_deadlock_witness
 #print axioms ClusterProtocol.pipeline_reclamation
 
+#print axioms ShuffleProtocol.shuffle_inv_preserved
+#print axioms ShuffleProtocol.bounded_pools_never_overflow
+#print axioms ShuffleProtocol.dual_watermark_no_oscillation
+#print axioms ShuffleProtocol.work_conserving_s3_overflow
+#print axioms ShuffleProtocol.roster_reachability_and_hybrid_cut
+#print axioms ShuffleProtocol.pending_gc_eventual_zero_leak
+
 #print axioms TraceVerifier.refined_spill_inv
+#print axioms TraceVerifier.refined_shuffle_inv

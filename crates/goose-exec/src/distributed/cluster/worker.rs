@@ -995,6 +995,17 @@ fn dispatch_worker_request(
                 let _ = state.inbox.take_pipeline_ticket(job_id, stage_id);
                 return WireMessage::Ack;
             }
+            // Overlap is admitted only while both shuffle and root memory stay strictly below the
+            // 45% low watermark; above it, return PipelineBusy so the coordinator materializes.
+            let root_limit = state.memory.limit_bytes();
+            let root_above_low = root_limit != usize::MAX
+                && state.memory.reserved_bytes()
+                    >= (root_limit / 100).saturating_mul(
+                        crate::distributed::shuffle_reservoir::SHUFFLE_LOW_WATERMARK_PCT,
+                    );
+            if state.partition_store.is_above_low_watermark() || root_above_low {
+                return WireMessage::PipelineBusy;
+            }
             let flag = match state.inbox.pipeline_flag(job_id) {
                 Ok(flag) => flag,
                 Err(e) => return wire_err(e),
@@ -1332,6 +1343,7 @@ fn decode_stage_scans_for_worker(
 struct PreparedWorkerStageEnv {
     replay_spill_bytes: u64,
     shuffle_writer_store: Option<Arc<dyn ShuffleStore>>,
+    overflow_shuffle_store: Option<Arc<dyn ShuffleStore>>,
     cancelled: Arc<AtomicBool>,
     stream_override: ExchangeStreamOverride,
     pool: Arc<MemoryPool>,
@@ -1396,6 +1408,12 @@ fn prepare_worker_stage_env(
         .and_then(|out| out.object_store.as_ref())
         .map(|spec| open_worker_shuffle_store(state.storage.as_ref(), spec, cancelled.clone()))
         .transpose()?;
+    let mut overflow_shuffle_store = params
+        .outgoing
+        .filter(|out| out.object_store.is_none())
+        .and_then(|out| out.overflow_object_store.as_ref())
+        .map(|spec| open_worker_shuffle_store(state.storage.as_ref(), spec, cancelled.clone()))
+        .transpose()?;
     if let (Some(store), Some(out), Some(recorder)) = (
         &shuffle_writer_store,
         params.outgoing,
@@ -1407,6 +1425,18 @@ fn prepare_worker_stage_env(
             receiver: None,
         });
         shuffle_writer_store = Some(crate::metrics::shuffle::observe_store(store, Some(peer)));
+    }
+    if let (Some(store), Some(out), Some(recorder)) = (
+        &overflow_shuffle_store,
+        params.outgoing,
+        state.inbox.shuffle_profile(params.job_id),
+    ) {
+        let peer = recorder.peer(crate::metrics::shuffle::ShuffleEdge {
+            exchange: out.exchange_id,
+            sender: Some(params.worker_id as u32),
+            receiver: None,
+        });
+        overflow_shuffle_store = Some(crate::metrics::shuffle::observe_store(store, Some(peer)));
     }
     let limit = pool.limit_bytes();
     let mut headroom = 0;
@@ -1496,6 +1526,7 @@ fn prepare_worker_stage_env(
     Ok(PreparedWorkerStageEnv {
         replay_spill_bytes,
         shuffle_writer_store,
+        overflow_shuffle_store,
         cancelled,
         stream_override,
         pool,
@@ -2055,21 +2086,25 @@ fn execute_worker_shuffle(
             .attempt
             .ok_or_else(|| DistributedError::internal("Missing pull shuffle attempt"))?;
         let writer = if out.stream_overlap {
-            state.partition_store.begin_pipelined_attempt(
-                job_id,
-                attempt,
-                worker_id as u32,
-                num_partitions,
-                ctx.spill_runtime.clone(),
-                env.cancelled.clone(),
-            )?
+            state
+                .partition_store
+                .begin_pipelined_attempt_with_overflow(
+                    job_id,
+                    attempt,
+                    worker_id as u32,
+                    num_partitions,
+                    ctx.spill_runtime.clone(),
+                    env.overflow_shuffle_store.clone(),
+                    env.cancelled.clone(),
+                )?
         } else {
-            state.partition_store.begin_attempt(
+            state.partition_store.begin_attempt_with_overflow(
                 job_id,
                 attempt,
                 worker_id as u32,
                 num_partitions,
                 ctx.spill_runtime.clone(),
+                env.overflow_shuffle_store.clone(),
                 env.cancelled.clone(),
             )?
         };
@@ -2139,23 +2174,27 @@ fn execute_worker_shuffle(
         }
     };
     let _finish_wait = goose_ir::task_path::wait(goose_ir::task_path::Wait::ExchangeFinish);
-    let partition_table = if let Some(writer) = attempt_writer {
-        let total_rows: u64 = bucket_stats
-            .iter()
-            .fold(0u64, |acc, s| acc.saturating_add(s.rows));
-        writer.add_rows(total_rows);
-        Some(writer.seal()?)
-    } else {
-        None
-    };
+    let (partition_table, async_spilled_bytes, async_spill_files) =
+        if let Some(writer) = attempt_writer {
+            let total_rows: u64 = bucket_stats
+                .iter()
+                .fold(0u64, |acc, s| acc.saturating_add(s.rows));
+            writer.add_rows(total_rows);
+            let (table, ab, af) = writer.seal_with_async_stats()?;
+            (Some(table), ab, af)
+        } else {
+            (None, 0, 0)
+        };
     profile.metrics.spilled_bytes = profile
         .metrics
         .spilled_bytes
-        .saturating_add(spilled.into_inner());
+        .saturating_add(spilled.into_inner())
+        .saturating_add(async_spilled_bytes);
     profile.metrics.spill_files = profile
         .metrics
         .spill_files
-        .saturating_add(files.into_inner());
+        .saturating_add(files.into_inner())
+        .saturating_add(async_spill_files);
     Ok(WorkerShuffleOutput {
         profile,
         bucket_stats,

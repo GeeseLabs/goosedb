@@ -416,6 +416,12 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
             loop {
                 interval.tick().await;
                 spill_reconcile_ticks = spill_reconcile_ticks.wrapping_add(1);
+                if goose_io::IoGlobalContext::current().pending_segment_aborts() > 0 {
+                    let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
+                }
+                if goose_exec::ExecGlobalContext::current().pending_shuffle_cleanups() > 0 {
+                    let _ = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
+                }
                 if spill_reconcile_ticks.is_multiple_of(10) {
                     let reconciled = goose_io::IoGlobalContext::current()
                         .spill_governor()
@@ -425,6 +431,8 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
                             "Worker '{wid}' spill governor reconciled {reconciled} deferred spill file(s)"
                         );
                     }
+                    let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
+                    let _ = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
                 }
                 let active = worker.active_tasks();
                 if active > 0 {
@@ -505,6 +513,8 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
     let _ = goose_io::IoGlobalContext::current()
         .spill_governor()
         .reconcile_cleanup();
+    let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
+    let _ = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
     close_cache().await?;
     log::info!("Worker '{wid}' stopped cleanly.");
     goose_io::execution_log::event("worker_stopped", || json!({"worker_id": wid}));
@@ -628,6 +638,12 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
             loop {
                 interval.tick().await;
                 spill_reconcile_ticks = spill_reconcile_ticks.wrapping_add(1);
+                if goose_io::IoGlobalContext::current().pending_segment_aborts() > 0 {
+                    let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
+                }
+                if goose_exec::ExecGlobalContext::current().pending_shuffle_cleanups() > 0 {
+                    let _ = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
+                }
                 if spill_reconcile_ticks.is_multiple_of(10) {
                     let reconciled = goose_io::IoGlobalContext::current()
                         .spill_governor()
@@ -637,6 +653,8 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
                             "Tunnel worker '{wid}' spill governor reconciled {reconciled} deferred spill file(s)"
                         );
                     }
+                    let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
+                    let _ = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
                 }
                 let active = worker.active_tasks();
                 if active > 0 {
@@ -718,6 +736,8 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     let _ = goose_io::IoGlobalContext::current()
         .spill_governor()
         .reconcile_cleanup();
+    let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
+    let _ = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
     close_cache().await?;
     log::info!("Worker '{wid}' stopped cleanly.");
     goose_io::execution_log::event(

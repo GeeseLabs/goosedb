@@ -548,10 +548,13 @@ pub(crate) fn spawn_reloader_task(
             let signal = hup.recv();
             #[cfg(not(unix))]
             let signal = std::future::pending::<Option<()>>();
-            let poll_delay = if watch_active {
+            let has_pending_shuffle =
+                goose_exec::ExecGlobalContext::current().pending_shuffle_cleanups() > 0
+                    || goose_io::IoGlobalContext::current().pending_segment_aborts() > 0;
+            let poll_delay = if watch_active || has_pending_shuffle {
                 WATCH_POLL_INTERVAL
             } else {
-                spill_reconcile_interval
+                Duration::from_secs(2)
             };
             let reason = tokio::select! {
                 biased;
@@ -566,6 +569,18 @@ pub(crate) fn spawn_reloader_task(
                 }
             };
             let now = clock.monotonic_ns();
+            if goose_exec::ExecGlobalContext::current().pending_shuffle_cleanups() > 0 {
+                let shuffle_reconciled =
+                    goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
+                if shuffle_reconciled > 0 {
+                    log::info!(
+                        "Shuffle cleanup reconciled {shuffle_reconciled} deferred remote shuffle job(s)"
+                    );
+                }
+            }
+            if goose_io::IoGlobalContext::current().pending_segment_aborts() > 0 {
+                let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
+            }
             if Duration::from_nanos(now.saturating_sub(last_spill_reconcile))
                 >= spill_reconcile_interval
             {
@@ -576,6 +591,14 @@ pub(crate) fn spawn_reloader_task(
                 if reconciled > 0 {
                     log::info!("Spill governor reconciled {reconciled} deferred spill file(s)");
                 }
+                let shuffle_reconciled =
+                    goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
+                if shuffle_reconciled > 0 {
+                    log::info!(
+                        "Shuffle cleanup reconciled {shuffle_reconciled} deferred remote shuffle job(s)"
+                    );
+                }
+                let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
             }
             if reason == "spill_reconcile" {
                 continue;
@@ -1583,6 +1606,8 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     let _ = goose_io::IoGlobalContext::current()
         .spill_governor()
         .reconcile_cleanup();
+    let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
+    let _ = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
     close_cache().await?;
     http_result
         .map_err(|e| CliError::internal(format!("HTTP server task failed: {e}")))?

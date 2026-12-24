@@ -375,9 +375,70 @@ impl ControlPlane {
         let shuffle = goose_io::IoGlobalContext::current()
             .shuffle_metrics
             .snapshot();
+        let reservoir = goose_exec::ExecGlobalContext::current().shuffle_reservoir_snapshot();
         let speculation = goose_exec::ExecGlobalContext::current().speculation();
         let result_cache = self.result_cache.stats();
         for (name, help, value) in [
+            (
+                "goose_shuffle_reservoir_mem_bytes",
+                "Current hot and in-flight shuffle reservoir buffer bytes on this host.",
+                reservoir.mem_bytes as u64,
+            ),
+            (
+                "goose_shuffle_reservoir_inflight_local_slots",
+                "Current in-flight local spill write slots held by the shuffle reservoir.",
+                reservoir.inflight_local_slots as u64,
+            ),
+            (
+                "goose_shuffle_reservoir_inflight_s3_slots",
+                "Current in-flight object-store overflow upload slots held by the shuffle reservoir.",
+                reservoir.inflight_s3_slots as u64,
+            ),
+            (
+                "goose_shuffle_pending_cleanup_jobs",
+                "Remote shuffle job prefixes queued for background idempotent cleanup reconciliation.",
+                reservoir.pending_cleanup_jobs as u64,
+            ),
+        ] {
+            metric_header(&mut out, name, "gauge", help);
+            let _ = writeln!(out, "{name} {value}");
+        }
+        for (name, help, value) in [
+            (
+                "goose_shuffle_reservoir_local_spill_bytes_total",
+                "Total shuffle bytes drained from memory to local spill disk.",
+                reservoir.local_spill_bytes_total,
+            ),
+            (
+                "goose_shuffle_reservoir_s3_overflow_bytes_total",
+                "Total shuffle bytes overflowed from memory or saturated local disk to object storage.",
+                reservoir.s3_overflow_bytes_total,
+            ),
+            (
+                "goose_shuffle_reservoir_s3_overflow_blocks_total",
+                "Total shuffle blocks overflowed to object storage.",
+                reservoir.s3_overflow_blocks_total,
+            ),
+            (
+                "goose_shuffle_reservoir_gate_opens_total",
+                "Total dual-watermark high-gate drain activations in the shuffle reservoir.",
+                reservoir.gate_opens_total,
+            ),
+            (
+                "goose_shuffle_reservoir_backpressure_waits_total",
+                "Total producer backpressure waits when all local and S3 shuffle write slots were full.",
+                reservoir.backpressure_waits_total,
+            ),
+            (
+                "goose_shuffle_reconciled_cleanups_total",
+                "Total deferred remote shuffle cleanups resolved by background reconciliation.",
+                reservoir.reconciled_cleanups_total,
+            ),
+            (
+                "goose_shuffle_coalesce_retries_total",
+                "Total single-group retries performed during object-store shuffle coalescing.",
+                reservoir.coalesce_retries_total,
+            ),
             (
                 "goose_speculative_tasks_launched_total",
                 "Backup executions started for straggling stage fragments.",

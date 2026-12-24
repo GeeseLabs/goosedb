@@ -197,8 +197,13 @@ pub(super) fn build_stage_exchange_stream_override(
                 "Missing incoming exchange spec for exchange {exchange_id}"
             ))));
         };
-        let use_store = store_exchanges_arc.is_empty() || store_exchanges_arc.contains(exchange_id);
-        if let Some(store) = shuffle_store.as_ref().filter(|_| use_store) {
+        // Pure packed-segment object-store exchanges have `pull_directory == None`.
+        // Hybrid `Local + Remote` exchanges carry `pull_directory == Some(..)` and pass
+        // `shuffle_store` into `PullShuffleStream` so remote overflow blocks read directly
+        // from object storage while local slices pull via local memory/disk or TCP.
+        let use_packed_store = spec.pull_directory.is_none()
+            && (store_exchanges_arc.is_empty() || store_exchanges_arc.contains(exchange_id));
+        if let Some(store) = shuffle_store.as_ref().filter(|_| use_packed_store) {
             let mut seen = HashSet::new();
             let unique_runs: Vec<ChunkRun> = spec
                 .committed
@@ -342,15 +347,17 @@ pub(super) fn build_stage_exchange_stream_override(
                 Arc::clone(&fetcher)
                     as Arc<dyn crate::distributed::pull_stream::ShuffleChunkFetcher>
             };
-        let stream: Arc<dyn crate::engine::ExchangeBatchStream> = Arc::new(PullShuffleStream::new(
-            job_id,
-            slices,
-            Arc::clone(&pool),
-            pull_fetcher,
-            Some((local_addr.clone(), Arc::clone(&partition_store))),
-            Arc::clone(&cancelled_arc),
-            pull_cfg,
-        ));
+        let stream: Arc<dyn crate::engine::ExchangeBatchStream> =
+            Arc::new(PullShuffleStream::new_with_overflow_store(
+                job_id,
+                slices,
+                Arc::clone(&pool),
+                pull_fetcher,
+                Some((local_addr.clone(), Arc::clone(&partition_store))),
+                shuffle_store.clone(),
+                Arc::clone(&cancelled_arc),
+                pull_cfg,
+            ));
         Ok(Some(TtffExchangeStream::wrap(
             stream,
             stage_ttff_ns.as_ref(),
@@ -383,6 +390,10 @@ pub struct CompletedExchange {
     /// Pre-serialized compact `P x 8B` exchange directory for pull-based `ShufflePartitionStore`
     /// exchanges (`None` for object-store packed-segment exchanges).
     pub pull_directory: Option<PreSerializedDirectory>,
+    /// True iff any producer of this exchange still holds local (memory or local-disk) chunks.
+    pub has_local_chunks: bool,
+    /// True iff any producer of this exchange overflowed one or more blocks to object storage.
+    pub has_remote_overflow: bool,
     pub is_single: bool,
     pub is_broadcast: bool,
     pub is_hash: bool,
@@ -434,10 +445,21 @@ impl CompletedExchange {
             .iter()
             .flat_map(|st| st.sort_samples.iter().cloned())
             .collect();
+        let (has_local_chunks, has_remote_overflow) = if out.object_store.is_some() {
+            (false, false)
+        } else if let Some(ref dir) = pull_directory
+            && let Ok(decoded) = dir.decode()
+        {
+            (decoded.has_local_chunks(), decoded.has_remote_extents())
+        } else {
+            (true, false)
+        };
         Self {
             replayable: !out.stream_overlap && stats.iter().all(|st| st.output.is_some()),
             committed,
             pull_directory,
+            has_local_chunks,
+            has_remote_overflow,
             is_single,
             is_broadcast,
             is_hash,
@@ -479,6 +501,7 @@ pub struct StageExchanges<'a> {
     pub(super) object_store_exchanges: Mutex<HashSet<u64>>,
     pub(super) auto_shuffle_spec: Option<ObjectStoreShuffleSpec>,
     pub(super) shuffle_used: Arc<AtomicBool>,
+    pub(super) overflow_dispatched: Arc<AtomicBool>,
     pub aqe: Mutex<crate::metrics::AqeCounters>,
     pub speculation: Mutex<crate::metrics::SpeculationCounters>,
 }
@@ -534,6 +557,7 @@ impl<'a> StageExchanges<'a> {
             object_store_exchanges: Mutex::default(),
             auto_shuffle_spec: None,
             shuffle_used: Arc::new(AtomicBool::new(false)),
+            overflow_dispatched: Arc::new(AtomicBool::new(false)),
             aqe: Mutex::default(),
             speculation: Mutex::default(),
         }
@@ -577,21 +601,24 @@ impl<'a> StageExchanges<'a> {
         self.object_store_exchanges.lock().contains(&exchange_id)
     }
 
-    pub(super) fn retained_direct_bytes_per_worker(&self, workers: usize) -> u64 {
-        let object_store = self.object_store_exchanges.lock();
-        let completed = self.completed_exchanges.lock();
-        let denom = workers.max(1) as u64;
-        completed
-            .iter()
-            .filter(|(eid, edge)| edge.replayable && !object_store.contains(eid))
-            .map(|(_, edge)| {
-                if edge.is_single || edge.is_broadcast {
-                    edge.total_bytes
-                } else {
-                    edge.total_bytes.div_ceil(denom)
-                }
-            })
-            .fold(0u64, u64::saturating_add)
+    /// Returns `true` iff `exchange_id` still hosts any local (memory or local-disk) partitions
+    /// on producer workers, requiring direct-TCP reachability from downstream consumers.
+    pub(super) fn exchange_has_local_chunks(&self, exchange_id: u64) -> bool {
+        if self.is_object_store_exchange(exchange_id) {
+            return false;
+        }
+        self.completed_exchanges
+            .lock()
+            .get(&exchange_id)
+            .is_none_or(|ce| ce.has_local_chunks)
+    }
+
+    /// Returns `true` iff `exchange_id` overflowed at least one block to remote object storage.
+    pub(super) fn exchange_has_remote_overflow(&self, exchange_id: u64) -> bool {
+        self.completed_exchanges
+            .lock()
+            .get(&exchange_id)
+            .is_some_and(|ce| ce.has_remote_overflow)
     }
 
     pub(super) fn source(&self, id: u64, input: &PhysicalPlan) -> PhysicalPlan {

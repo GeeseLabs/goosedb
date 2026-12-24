@@ -165,6 +165,37 @@ enum UploadCmd {
     },
 }
 
+pub(crate) async fn abort_segment_writer_once(
+    writer: &mut opendal::Writer,
+    observer: Option<&goose_vector::source::ShuffleRequestObserver>,
+) -> bool {
+    let fut = ABORT_DEADLINE.scope(goose_vector::QueryDeadline::after_ms(Some(5_000)), async {
+        match tokio::time::timeout(Duration::from_secs(5), writer.abort()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) if err.kind() == opendal::ErrorKind::NotFound => true,
+            Ok(Err(_)) | Err(_) => false,
+        }
+    });
+    if let Some(observer) = observer {
+        SHUFFLE_OBSERVER.scope(observer.clone(), fut).await
+    } else {
+        fut.await
+    }
+}
+
+async fn abort_segment_writer_with_retry(
+    writer: &mut opendal::Writer,
+    observer: Option<&goose_vector::source::ShuffleRequestObserver>,
+) -> bool {
+    const MAX_ABORT_ATTEMPTS: usize = 4;
+    for _ in 0..MAX_ABORT_ATTEMPTS {
+        if abort_segment_writer_once(writer, observer).await {
+            return true;
+        }
+    }
+    false
+}
+
 struct SegmentUpload {
     io: Arc<crate::IoGlobalContext>,
     cmd_tx: Option<asyncband::mpsc::UnboundedSender<UploadCmd>>,
@@ -245,22 +276,14 @@ impl SegmentUpload {
                     }
                     UploadCmd::Abort { reply } => {
                         let aborted = if open {
-                            let fut = ABORT_DEADLINE.scope(
-                                goose_vector::QueryDeadline::after_ms(Some(5000)),
-                                async {
-                                    tokio::time::timeout(Duration::from_secs(5), writer.abort())
-                                        .await
-                                },
-                            );
-                            let res = if let Some(observer) = &store.observer {
-                                SHUFFLE_OBSERVER.scope(observer.clone(), fut).await
-                            } else {
-                                fut.await
-                            };
-                            res.is_ok_and(|r| r.is_ok())
+                            abort_segment_writer_with_retry(&mut writer, store.observer.as_ref())
+                                .await
                         } else {
                             false
                         };
+                        if open && !aborted {
+                            store.io.defer_segment_abort(writer, store.observer.clone());
+                        }
                         if let Some(reply) = reply {
                             reply.send(aborted);
                         } else if aborted {
@@ -275,21 +298,14 @@ impl SegmentUpload {
                 }
             }
             if open {
-                let fut = ABORT_DEADLINE
-                    .scope(goose_vector::QueryDeadline::after_ms(Some(5000)), async {
-                        tokio::time::timeout(Duration::from_secs(5), writer.abort()).await
-                    });
-                let res = if let Some(observer) = &store.observer {
-                    SHUFFLE_OBSERVER.scope(observer.clone(), fut).await
-                } else {
-                    fut.await
-                };
-                if res.is_ok_and(|r| r.is_ok()) {
+                if abort_segment_writer_with_retry(&mut writer, store.observer.as_ref()).await {
                     store
                         .io
                         .shuffle_metrics
                         .aborted_uploads
                         .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    store.io.defer_segment_abort(writer, store.observer.clone());
                 }
             }
         }));
@@ -920,10 +936,11 @@ impl ShuffleStore for OpenDalShuffleStore {
     }
 
     fn cleanup_job(&self, job: u64) -> exn::Result<(), IoError> {
+        let _ = self.io.reconcile_aborted_uploads();
         let prefix = self.job_prefix(job);
-        let known = self.attempts.lock().remove(&job).unwrap_or_default();
+        let known = self.attempts.lock().get(&job).cloned().unwrap_or_default();
         let this = self.clone();
-        crate::object_store::run_cleanup_io(async move {
+        let res = crate::object_store::run_cleanup_io(async move {
             // The complete, private job directory is unlinked in one filesystem traversal.
             if crate::opendal_store::is_local_location(&prefix) {
                 return this.store.cleanup_local_shuffle_dir(&prefix).await;
@@ -935,7 +952,14 @@ impl ShuffleStore for OpenDalShuffleStore {
                     .collect::<Vec<_>>();
                 this.store.delete_shuffle_objects(&prefix, &keys).await?;
             }
+            // Sweep any remaining objects under `job_<id>/` (such as dynamically overflowed
+            // blocks uploaded by workers that died before returning StageResult).
+            let _ = this.store.delete_prefix(&prefix).await?;
             Ok(())
-        })
+        });
+        if res.is_ok() {
+            self.attempts.lock().remove(&job);
+        }
+        res
     }
 }

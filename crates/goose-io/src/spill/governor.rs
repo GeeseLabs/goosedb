@@ -1353,6 +1353,44 @@ impl SpillGovernor {
         }
     }
 
+    /// Returns `(used_bytes, effective_budget_bytes)` for the filesystem backing `path`.
+    ///
+    /// Combines any explicit `policy.max_bytes` quota with the volume's usable headroom above
+    /// the protected reserve so callers can switch to object storage once local disk crosses 80%.
+    pub fn local_disk_usage_for_path(&self, path: &Path) -> Option<(u64, u64)> {
+        let probe_path = if path.exists() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let snap = self.probe.snapshot(probe_path).ok().flatten()?;
+        let state = self.state.lock();
+        let reflects_committed = self.probe.reflects_committed_writes();
+        let (used, baseline, committed_and_pending) = match state.devices.get(&snap.device_id) {
+            Some(ledger) => (
+                ledger.total_accounted(),
+                ledger.baseline_available,
+                ledger
+                    .committed_live_bytes
+                    .saturating_add(ledger.cleanup_pending_bytes),
+            ),
+            None => (0, None, 0),
+        };
+        let reserve = self.policy.reserve_headroom_for_baseline(&snap, baseline);
+        let total_usable = if reflects_committed {
+            snap.available_bytes
+                .saturating_add(committed_and_pending)
+                .saturating_sub(reserve)
+        } else {
+            snap.available_bytes.saturating_sub(reserve)
+        };
+        let effective_budget = self
+            .policy
+            .max_bytes
+            .map_or(total_usable, |cap| cap.min(total_usable));
+        Some((used, effective_budget))
+    }
+
     pub fn all_device_snapshots(&self) -> Vec<DeviceAccountingSnapshot> {
         self.state
             .lock()

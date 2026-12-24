@@ -12,18 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 
 use goose_ir::GlobalContext;
 use parking_lot::Mutex;
 
+use crate::distributed::shuffle_reservoir::ShuffleReservoirMetrics;
+use crate::distributed::shuffle_reservoir::ShuffleReservoirMetricsSnapshot;
 use crate::distributed::stage_sessions::StageSessions;
 use crate::distributed::transport::ConnectionPool;
 use crate::metrics::SpeculationCounters;
 use crate::pool::MorselThreadPool;
 
 pub(crate) type PullPrefetchTask = Box<dyn FnOnce(bool) + Send>;
+
+struct PendingShuffleCleanup {
+    store: Arc<dyn goose_vector::ShuffleStore>,
+    job_id: u64,
+}
 
 /// Execution services attached to a host context. Registries belong to the context;
 /// default worker threads and pooled TCP connections can be shared across contexts.
@@ -37,8 +46,11 @@ pub struct ExecGlobalContext {
     rpc_pool: OnceLock<Arc<ConnectionPool>>,
     receive_pool: OnceLock<Arc<crate::MemoryPool>>,
     pull_prefetch_pool: OnceLock<Arc<StageSessions<PullPrefetchTask>>>,
+    shuffle_drain_pool: OnceLock<Arc<StageSessions<PullPrefetchTask>>>,
     /// Totals across the queries that this context coordinated.
     speculation: Mutex<SpeculationCounters>,
+    shuffle_reservoir_metrics: Arc<ShuffleReservoirMetrics>,
+    pending_shuffle_cleanups: Mutex<VecDeque<PendingShuffleCleanup>>,
 }
 
 impl ExecGlobalContext {
@@ -79,6 +91,90 @@ impl ExecGlobalContext {
 
     pub(crate) fn record_speculation(&self, record: impl FnOnce(&mut SpeculationCounters)) {
         record(&mut self.speculation.lock());
+    }
+
+    /// Shared atomic counters and gauges for the three-tier shuffle reservoir and deferred cleanup.
+    pub fn shuffle_reservoir_metrics(&self) -> &Arc<ShuffleReservoirMetrics> {
+        &self.shuffle_reservoir_metrics
+    }
+
+    /// Snapshot of shuffle reservoir metrics for `/metrics` reporting and tests.
+    pub fn shuffle_reservoir_snapshot(&self) -> ShuffleReservoirMetricsSnapshot {
+        self.shuffle_reservoir_metrics.snapshot()
+    }
+
+    pub(crate) fn record_coalesce_retry(&self) {
+        self.shuffle_reservoir_metrics
+            .coalesce_retries_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Defers remote shuffle job cleanup when immediate deletion fails (for example on S3 `503`).
+    pub fn defer_shuffle_cleanup(&self, store: Arc<dyn goose_vector::ShuffleStore>, job_id: u64) {
+        let mut q = self.pending_shuffle_cleanups.lock();
+        if !q
+            .iter()
+            .any(|item| item.job_id == job_id && Arc::ptr_eq(&item.store, &store))
+        {
+            q.push_back(PendingShuffleCleanup { store, job_id });
+        }
+        self.shuffle_reservoir_metrics
+            .pending_cleanup_jobs
+            .store(q.len(), Ordering::Relaxed);
+    }
+
+    /// Number of remote shuffle jobs currently awaiting background cleanup reconciliation.
+    pub fn pending_shuffle_cleanups(&self) -> usize {
+        self.pending_shuffle_cleanups.lock().len()
+    }
+
+    /// Idempotently retries deferred remote shuffle job cleanups until each succeeds.
+    /// Returns the number of jobs reconciled in this pass.
+    pub fn reconcile_shuffle_cleanup(&self) -> usize {
+        let items: Vec<PendingShuffleCleanup> = {
+            let mut q = self.pending_shuffle_cleanups.lock();
+            q.drain(..).collect()
+        };
+        if items.is_empty() {
+            self.shuffle_reservoir_metrics
+                .pending_cleanup_jobs
+                .store(0, Ordering::Relaxed);
+            return 0;
+        }
+        let mut reconciled = 0usize;
+        let mut still_pending = Vec::new();
+        for item in items {
+            if item.store.cleanup_job(item.job_id).is_ok() {
+                reconciled += 1;
+                self.shuffle_reservoir_metrics
+                    .reconciled_cleanups_total
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                still_pending.push(item);
+            }
+        }
+        let mut q = self.pending_shuffle_cleanups.lock();
+        q.extend(still_pending);
+        self.shuffle_reservoir_metrics
+            .pending_cleanup_jobs
+            .store(q.len(), Ordering::Relaxed);
+        reconciled
+    }
+
+    pub(crate) fn shuffle_drain_pool(&self) -> Arc<StageSessions<PullPrefetchTask>> {
+        self.shuffle_drain_pool
+            .get_or_init(|| {
+                let process = Self::process();
+                if std::ptr::eq(self, process.as_ref()) {
+                    let cpus = GlobalContext::global().available_parallelism();
+                    let threads = cpus.saturating_mul(2).clamp(4, 64);
+                    let max_sessions = threads.saturating_mul(16).clamp(128, 4096);
+                    StageSessions::new(max_sessions, threads, |job: PullPrefetchTask| job(true))
+                } else {
+                    process.shuffle_drain_pool()
+                }
+            })
+            .clone()
     }
 
     pub(crate) fn morsel_pool(&self) -> Arc<MorselThreadPool> {

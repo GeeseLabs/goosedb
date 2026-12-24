@@ -105,6 +105,11 @@ impl UncertainPublishes {
     }
 }
 
+pub struct DeferredSegmentAbort {
+    pub(crate) writer: opendal::Writer,
+    pub(crate) observer: Option<goose_vector::source::ShuffleRequestObserver>,
+}
+
 /// I/O services attached to a host context. Custom contexts share the default
 /// executor and own their cache, HTTP connection pools, and prefetch budget.
 pub struct IoGlobalContext {
@@ -126,6 +131,7 @@ pub struct IoGlobalContext {
     pub(crate) shared_provider: Arc<IoStorageProvider>,
     run_counter: AtomicU64,
     pub(crate) uncertain_publishes: Mutex<UncertainPublishes>,
+    deferred_segment_aborts: Mutex<VecDeque<DeferredSegmentAbort>>,
     spill_governor: Arc<crate::spill::governor::SpillGovernor>,
     spill_io_pool: OnceLock<Arc<crate::spill::async_writer::SpillIoPool>>,
     spill_upload_slots: Arc<crate::spill::object::WorkerUploadSlots>,
@@ -169,6 +175,7 @@ impl IoGlobalContext {
             shared_provider: Arc::new(IoStorageProvider::default()),
             run_counter: AtomicU64::new(1),
             uncertain_publishes: Mutex::default(),
+            deferred_segment_aborts: Mutex::default(),
             spill_governor: Arc::new(crate::spill::governor::SpillGovernor::default()),
             spill_io_pool: OnceLock::new(),
             spill_upload_slots: Arc::new(crate::spill::object::WorkerUploadSlots::new(
@@ -384,6 +391,61 @@ impl IoGlobalContext {
                 Arc::new(IoRuntime::new(runtime))
             })
             .clone()
+    }
+
+    pub(crate) fn defer_segment_abort(
+        &self,
+        writer: opendal::Writer,
+        observer: Option<goose_vector::source::ShuffleRequestObserver>,
+    ) {
+        self.deferred_segment_aborts
+            .lock()
+            .push_back(DeferredSegmentAbort { writer, observer });
+    }
+
+    /// Number of unfinished multipart shuffle uploads awaiting background abort reconciliation.
+    pub fn pending_segment_aborts(&self) -> usize {
+        self.deferred_segment_aborts.lock().len()
+    }
+
+    /// Retries aborting any unfinished multipart shuffle uploads whose immediate abort failed
+    /// (for example due to transient S3 503 throttling during cancel storms). Returns the number
+    /// of uploads cleanly aborted in this pass.
+    pub fn reconcile_aborted_uploads(&self) -> usize {
+        let pending: Vec<DeferredSegmentAbort> = {
+            let mut q = self.deferred_segment_aborts.lock();
+            q.drain(..).collect()
+        };
+        if pending.is_empty() {
+            return 0;
+        }
+        let mut aborted = 0usize;
+        let mut still_pending = Vec::new();
+        for mut item in pending {
+            let (ok, item) = crate::object_store::run_cleanup_io(async move {
+                let ok = crate::shuffle_store::abort_segment_writer_once(
+                    &mut item.writer,
+                    item.observer.as_ref(),
+                )
+                .await;
+                (ok, item)
+            });
+            if ok {
+                self.shuffle_metrics
+                    .aborted_uploads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                aborted += 1;
+            } else {
+                still_pending.push(item);
+            }
+        }
+        if !still_pending.is_empty() {
+            let mut q = self.deferred_segment_aborts.lock();
+            for item in still_pending {
+                q.push_back(item);
+            }
+        }
+        aborted
     }
 
     pub(crate) fn http_client(&self, policy: HttpUrlPolicy, follow_redirects: bool) -> Client {

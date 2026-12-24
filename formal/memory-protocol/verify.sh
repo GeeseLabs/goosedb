@@ -45,6 +45,10 @@ check_trace cluster 0 'OK: 19 steps, zero leak'
 check_trace invalid-fifo 1 'step 6: fifo_no_bypass: ticket 3 bypassed head 2'
 check_trace invalid-capacity 1 'step 10: spill_inv: writerBytes + activeBytes = 101 > totalBytes = 100'
 check_trace surplus 0 'OK: 6 steps, zero leak'
+check_trace shuffle-valid 0 'OK: 13 steps, zero leak'
+check_trace shuffle-invalid-overflow 1 'step 1: bounded_pools_never_overflow: memUsed = 101 > memLimit = 100'
+check_trace shuffle-invalid-oscillation 1 'step 2: dual_watermark_no_oscillation: gate closed at memUsed = 60 > lowWatermark = 45'
+check_trace shuffle-invalid-roster 1 'step 1: roster_reachability_and_hybrid_cut: tunnel consumer admitted for local blocks'
 
 # Blank lines do not count as transitions or alter the expected states.
 result=$(sed 'G' traces/cluster.jsonl | { printf '  \t\n'; cat; printf ' \n'; } | lake exe trace-verifier -)

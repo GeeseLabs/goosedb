@@ -296,6 +296,7 @@ struct PullInner {
     pool: Arc<MemoryPool>,
     fetcher: Arc<dyn ShuffleChunkFetcher>,
     local: Option<(String, Arc<ShufflePartitionStore>)>,
+    overflow_store: Option<Arc<dyn goose_vector::ShuffleStore>>,
     cancelled: Arc<AtomicBool>,
     stopped: AtomicBool,
     counters: PullCounters,
@@ -320,6 +321,9 @@ impl PullInner {
     }
 
     fn is_local_slice(&self, slice: &PartitionByteSlice) -> Option<&Arc<ShufflePartitionStore>> {
+        if slice.remote_block.is_some() {
+            return None;
+        }
         self.local.as_ref().and_then(|(local_addr, store)| {
             ((!local_addr.is_empty() && local_addr == &slice.producer_addr)
                 || store.has_attempt(self.job_id, slice.attempt_id))
@@ -384,6 +388,9 @@ impl PullInner {
                 .position(|a| self.is_local_slice(&a.slice).is_some()),
         }?;
         let first = st.slices.remove(first_idx)?;
+        if first.slice.remote_block.is_some() {
+            return Some((false, vec![first]));
+        }
         let first_local = self.is_local_slice(&first.slice).is_some();
         let target_addr = first.slice.producer_addr.clone();
         let budget_u64 = u64::from(budget_bytes.max(1));
@@ -396,7 +403,8 @@ impl PullInner {
                     let Some(front) = st.slices.front() else {
                         break;
                     };
-                    if front.slice.producer_addr != target_addr
+                    if front.slice.remote_block.is_some()
+                        || front.slice.producer_addr != target_addr
                         || self.is_local_slice(&front.slice).is_some() != first_local
                     {
                         break;
@@ -416,7 +424,8 @@ impl PullInner {
                 let mut i = first_idx;
                 while i < st.slices.len() && batch.len() < MAX_FETCH_BATCH_SLICES {
                     let cand = &st.slices[i];
-                    if cand.slice.producer_addr == target_addr
+                    if cand.slice.remote_block.is_none()
+                        && cand.slice.producer_addr == target_addr
                         && self.is_local_slice(&cand.slice).is_some() == first_local
                     {
                         let next_est = cand.estimated_remaining_bytes().unwrap_or(0);
@@ -600,6 +609,41 @@ impl PullInner {
             match local_err {
                 Some(err) => Err(err),
                 None => Ok((outcomes, items)),
+            }
+        } else if let Some(ext) = batch.first().and_then(|a| a.slice.remote_block) {
+            self.counters.remote_fetches.fetch_add(1, Ordering::Relaxed);
+            match self.overflow_store.as_ref() {
+                None => Err(ExecError::internal(
+                    "Hybrid pull shuffle slice requires an object ShuffleStore for remote overflow blocks",
+                )
+                .into()),
+                Some(store) => {
+                    let seg_id = goose_vector::ShuffleSegmentId {
+                        job: self.job_id,
+                        attempt: ext.segment_attempt,
+                        fragment: ext.segment_fragment,
+                    };
+                    let raw = store
+                        .segment_range(seg_id, false, 0, ext.wire_len as usize)
+                        .map_err(ExecError::from_io);
+                    match raw {
+                        Ok(bytes) => {
+                            let chunks = super::partition_store::decode_remote_block_slice(
+                                bytes,
+                                batch[0].cursor,
+                                batch[0].slice.end_offset,
+                            )
+                            .map_err(|e| exn::Exn::new(ExecError::from(e)));
+                            match chunks {
+                                Ok(chunks) => self.reserve_wire_chunks(chunks).map(|items| {
+                                    (vec![(FetchStatus::Eof, batch[0].slice.end_offset)], items)
+                                }),
+                                Err(err) => Err(err),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
             }
         } else {
             let addr = batch[0].slice.producer_addr.clone();
@@ -893,6 +937,27 @@ impl PullShuffleStream {
         cancelled: Arc<AtomicBool>,
         config: PullShuffleConfig,
     ) -> Self {
+        Self::new_with_overflow_store(
+            job_id, slices, pool, fetcher, local, None, cancelled, config,
+        )
+    }
+
+    /// Creates a new hybrid pull stream able to read both local/TCP partition slices and
+    /// remote object-store overflow blocks (`PartitionByteSlice::remote_block`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pull stream constructor accepts explicit job, slices, pool, fetcher, local store, overflow store, cancel flag, and config"
+    )]
+    pub fn new_with_overflow_store(
+        job_id: u64,
+        slices: Vec<PartitionByteSlice>,
+        pool: Arc<MemoryPool>,
+        fetcher: Arc<dyn ShuffleChunkFetcher>,
+        local: Option<(String, Arc<ShufflePartitionStore>)>,
+        overflow_store: Option<Arc<dyn goose_vector::ShuffleStore>>,
+        cancelled: Arc<AtomicBool>,
+        config: PullShuffleConfig,
+    ) -> Self {
         let active_slices: VecDeque<ActiveSlice> = slices
             .into_iter()
             .filter(|s| s.start_offset < s.end_offset)
@@ -902,10 +967,11 @@ impl PullShuffleStream {
             })
             .collect();
         let has_remote = active_slices.iter().any(|active| {
-            local.as_ref().is_none_or(|(local_addr, store)| {
-                !((!local_addr.is_empty() && local_addr == &active.slice.producer_addr)
-                    || store.has_attempt(job_id, active.slice.attempt_id))
-            })
+            active.slice.remote_block.is_some()
+                || local.as_ref().is_none_or(|(local_addr, store)| {
+                    !((!local_addr.is_empty() && local_addr == &active.slice.producer_addr)
+                        || store.has_attempt(job_id, active.slice.attempt_id))
+                })
         });
         let use_prefetch = has_remote
             && config.prefetch_workers > 0
@@ -919,6 +985,7 @@ impl PullShuffleStream {
             pool,
             fetcher,
             local,
+            overflow_store,
             cancelled,
             stopped: AtomicBool::new(false),
             counters: PullCounters::default(),

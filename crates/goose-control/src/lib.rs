@@ -1151,7 +1151,15 @@ impl ControlPlane {
         if config.shuffle_mode == goose_exec::ShuffleMode::Auto && tunnel_multi {
             config.shuffle_mode = goose_exec::ShuffleMode::ObjectStore;
         }
-        if config.shuffle_mode != goose_exec::ShuffleMode::ObjectStore {
+        let needs_remote_shuffle = match config.shuffle_mode {
+            goose_exec::ShuffleMode::ObjectStore => true,
+            goose_exec::ShuffleMode::Auto => config
+                .shuffle_uri
+                .as_deref()
+                .is_some_and(|uri| !uri.trim().is_empty()),
+            goose_exec::ShuffleMode::DirectTcp => false,
+        };
+        if !needs_remote_shuffle {
             return Ok(());
         }
         let Some(root) = config.shuffle_uri.as_deref() else {

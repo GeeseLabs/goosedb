@@ -1177,7 +1177,7 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-io/src/parquet_reader/cursor.rs", 1, 0, 0),
     ("crates/goose-io/src/parquet_reader/metadata.rs", 0, 0, 2),
     ("crates/goose-io/src/parquet_reader/planning.rs", 0, 0, 2),
-    ("crates/goose-io/src/shuffle_store.rs", 5, 0, 1),
+    ("crates/goose-io/src/shuffle_store.rs", 4, 0, 1),
     ("crates/goose-io/src/sink/lock.rs", 2, 0, 0),
 ];
 

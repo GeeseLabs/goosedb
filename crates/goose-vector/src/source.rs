@@ -1857,6 +1857,12 @@ pub trait SpillRuntime: Send + Sync {
     fn live_bytes(&self) -> u64 {
         0
     }
+    /// Returns `(used_bytes, capacity_bytes)` for the local spill volume or quota when bounded,
+    /// allowing shuffle reservoirs to overflow to object storage once local disk usage reaches
+    /// its 80% threshold before hitting `ENOSPC`.
+    fn local_disk_usage(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// Pluggable worker-side storage provider for decoding self-contained stage scan descriptors,

@@ -379,14 +379,21 @@ struct ShuffleJobCleanupGuard {
     store: Option<Arc<dyn goose_vector::ShuffleStore>>,
     job_id: u64,
     used: Arc<AtomicBool>,
+    overflow_dispatched: Arc<AtomicBool>,
+    completed_cleanly: Arc<AtomicBool>,
 }
 
 impl Drop for ShuffleJobCleanupGuard {
     fn drop(&mut self) {
-        if self.used.load(Ordering::Acquire)
+        let needs_cleanup = self.used.load(Ordering::Acquire)
+            || (self.overflow_dispatched.load(Ordering::Acquire)
+                && !self.completed_cleanly.load(Ordering::Acquire));
+        if needs_cleanup
             && let Some(ref store) = self.store
+            && store.cleanup_job(self.job_id).is_err()
         {
-            let _ = store.cleanup_job(self.job_id);
+            crate::ExecGlobalContext::current()
+                .defer_shuffle_cleanup(Arc::clone(store), self.job_id);
         }
     }
 }
@@ -858,6 +865,8 @@ impl Coordinator {
         paged_cfg.result_page_inline_threshold_bytes = Some(0);
         let resolved_shuffle = resolve_object_store_shuffle(&paged_cfg, worker_addrs)?;
         let shuffle_used = Arc::new(AtomicBool::new(resolved_shuffle.always().is_some()));
+        let overflow_dispatched = Arc::new(AtomicBool::new(false));
+        let completed_cleanly = Arc::new(AtomicBool::new(false));
         let shuffle_cleanup_store = open_shuffle_cleanup_store(
             &resolved_shuffle,
             self.sink_runtime.as_ref(),
@@ -867,11 +876,14 @@ impl Coordinator {
             store: shuffle_cleanup_store,
             job_id,
             used: shuffle_used.clone(),
+            overflow_dispatched: overflow_dispatched.clone(),
+            completed_cleanly: completed_cleanly.clone(),
         };
         let mut stages =
             StageExchanges::with_workers(catalog, paged_cfg.memory_limit_bytes, worker_addrs.len());
         stages.auto_shuffle_spec = resolved_shuffle.auto_offload().cloned();
         stages.shuffle_used = shuffle_used;
+        stages.overflow_dispatched = overflow_dispatched;
         stages.parent_cancelled = cancel.as_deref();
 
         let credit_server = if goose_vector::ScanByteBudget::current().requires_scan_credit() {
@@ -973,6 +985,7 @@ impl Coordinator {
             })
         };
         let (inline_batches, prof_root, pull_tables, ordered_paged) = run_res.map_err(Exn::new)?;
+        completed_cleanly.store(true, Ordering::Release);
         let pool = stages.coordinator_pool.clone();
         let cancelled_arc = cancel
             .as_ref()
@@ -1166,7 +1179,7 @@ impl Coordinator {
             sink_runtime_override,
             membership,
             output,
-            true,
+            2,
         )
     }
 
@@ -1183,7 +1196,7 @@ impl Coordinator {
         sink_runtime_override: Option<Arc<dyn SinkRuntime>>,
         membership: Option<StageMembership<'_>>,
         output: Option<&crate::engine::RootOutput>,
-        allow_restart: bool,
+        retries_remaining: usize,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
         let auth_snapshot = self.auth.lock().clone();
         let _auth = RpcAuthScope::enter(auth_snapshot.as_ref());
@@ -1264,6 +1277,8 @@ impl Coordinator {
                 }
                 let resolved_shuffle = resolve_object_store_shuffle(config, worker_addrs)?;
                 let shuffle_used = Arc::new(AtomicBool::new(resolved_shuffle.always().is_some()));
+                let overflow_dispatched = Arc::new(AtomicBool::new(false));
+                let completed_cleanly = Arc::new(AtomicBool::new(false));
                 let shuffle_cleanup_store = open_shuffle_cleanup_store(
                     &resolved_shuffle,
                     effective_sink_runtime.as_ref(),
@@ -1273,6 +1288,8 @@ impl Coordinator {
                     store: shuffle_cleanup_store,
                     job_id,
                     used: shuffle_used.clone(),
+                    overflow_dispatched: overflow_dispatched.clone(),
+                    completed_cleanly: completed_cleanly.clone(),
                 };
                 let mut stages = StageExchanges::with_workers(
                     catalog,
@@ -1285,6 +1302,7 @@ impl Coordinator {
                 }
                 stages.auto_shuffle_spec = resolved_shuffle.auto_offload().cloned();
                 stages.shuffle_used = shuffle_used.clone();
+                stages.overflow_dispatched = overflow_dispatched;
                 stages.parent_cancelled = cancel.as_deref();
 
                 let credit_server =
@@ -1337,7 +1355,7 @@ impl Coordinator {
                 });
                 let mut read_only = true;
                 plan.visit(&mut |node| read_only &= !matches!(node, PhysicalPlan::Sink { .. }));
-                let checkpoint = (allow_restart && read_only)
+                let checkpoint = (retries_remaining > 0 && read_only)
                     .then(|| goose_vector::ScanByteBudget::current().checkpoint());
                 let live_pair = AtomicBool::new(false);
                 let mark_live_query = || live_pair.store(true, Ordering::Release);
@@ -1500,8 +1518,13 @@ impl Coordinator {
                 // Workers have stopped and the first execution's exchange state was cleared.
                 let lost_fragment = roster.restart_required.load(Ordering::Acquire);
                 if let (Some(checkpoint), Err(error)) = (&checkpoint, &res) {
-                    let live_failure =
-                        live_pair.load(Ordering::Acquire) && error.code == ErrorCode::Transport;
+                    let live_failure = live_pair.load(Ordering::Acquire)
+                        && matches!(
+                            error.code,
+                            ErrorCode::Transport
+                                | ErrorCode::MemoryLimitExceeded
+                                | ErrorCode::QuotaExceeded
+                        );
                     if (live_failure
                         || (lost_fragment
                             && matches!(error.code, ErrorCode::Transport | ErrorCode::CasConflict)))
@@ -1561,7 +1584,7 @@ impl Coordinator {
                                 effective_sink_runtime,
                                 membership,
                                 output,
-                                false,
+                                retries_remaining.saturating_sub(1),
                             )?;
                             if let Some(shuffle) = &mut profile.shuffle {
                                 shuffle.prior_attempt_missing = true;
@@ -1571,6 +1594,7 @@ impl Coordinator {
                     }
                 }
                 let (batches, prof_root, sink_summary) = res.map_err(Exn::new)?;
+                completed_cleanly.store(true, Ordering::Release);
                 let final_stage_ns = stages.final_stage_ns.load(Ordering::Relaxed);
                 let result_collect_ns = stages.result_collect_ns.load(Ordering::Relaxed);
                 let finalize_t0 = Instant::now();
@@ -1654,39 +1678,81 @@ impl Coordinator {
         let bucket_owners = &out.bucket_owners;
         let memory_limit_bytes = env.effective_worker_memory_limit_bytes();
         let deadline = env.config.query_deadline;
+        const MAX_COALESCE_GROUP_ATTEMPTS: usize = 3;
         let per_group = run_workers(
             &env.stages.failure,
             env.job_id,
             &workers,
             groups,
-            |g, addr| {
-                let msg = WireMessage::CoalesceShuffleSegments {
-                    job_id: env.job_id,
-                    exchange_id: eid,
-                    output_attempt: coalesce_attempt,
-                    output_fragment: g as u32,
-                    num_buckets,
-                    bucket_owners: bucket_owners.clone(),
-                    input_runs: group_runs[g].clone(),
-                    object_store: object_store.clone(),
-                    memory_limit_bytes,
-                    deadline,
-                };
-                match send_rpc_typed(addr, &msg).map_err(|e| (*e).clone())? {
-                    WireMessage::CoalescedShuffleResult { runs } => Ok(runs),
-                    WireMessage::Error {
-                        code,
-                        message,
-                        report,
-                    } => Err(DistributedError {
-                        code,
-                        message,
-                        report,
-                    }),
-                    _ => Err(DistributedError::transport(
-                        "Unexpected shuffle coalescing response",
-                    )),
+            |g, initial_addr| {
+                let mut current_addr = initial_addr.to_owned();
+                let mut group_attempt = coalesce_attempt;
+                let mut tried_transport = std::collections::HashSet::new();
+                let mut last_err = None;
+                for try_idx in 0..MAX_COALESCE_GROUP_ATTEMPTS {
+                    env.stages.check_aborted()?;
+                    if try_idx > 0 {
+                        crate::ExecGlobalContext::current().record_coalesce_retry();
+                        group_attempt = super::next_distributed_job_id();
+                        if let Some(store) = env.shuffle_store {
+                            store.register_attempt(goose_vector::ShuffleSegmentId {
+                                job: env.job_id,
+                                attempt: group_attempt,
+                                fragment: g as u32,
+                            });
+                        }
+                    }
+                    let msg = WireMessage::CoalesceShuffleSegments {
+                        job_id: env.job_id,
+                        exchange_id: eid,
+                        output_attempt: group_attempt,
+                        output_fragment: g as u32,
+                        num_buckets,
+                        bucket_owners: bucket_owners.clone(),
+                        input_runs: group_runs[g].clone(),
+                        object_store: object_store.clone(),
+                        memory_limit_bytes,
+                        deadline,
+                    };
+                    let res = match send_rpc_typed(&current_addr, &msg).map_err(|e| (*e).clone()) {
+                        Ok(WireMessage::CoalescedShuffleResult { runs }) => Ok(runs),
+                        Ok(WireMessage::Error {
+                            code,
+                            message,
+                            report,
+                        }) => Err(DistributedError {
+                            code,
+                            message,
+                            report,
+                        }),
+                        Ok(_) => Err(DistributedError::transport(
+                            "Unexpected shuffle coalescing response",
+                        )),
+                        Err(e) => Err(e),
+                    };
+                    match res {
+                        Ok(runs) => return Ok(runs),
+                        Err(err) => {
+                            let retryable =
+                                matches!(err.code, ErrorCode::Transport | ErrorCode::Timeout)
+                                    && deadline.remaining_ms() != Some(0);
+                            if !retryable || try_idx + 1 == MAX_COALESCE_GROUP_ATTEMPTS {
+                                return Err(err);
+                            }
+                            tried_transport.insert(current_addr.clone());
+                            if let Ok(live) = env.roster.workers(env.job_id, env.credit_job)
+                                && let Some(alt) =
+                                    live.into_iter().find(|a| !tried_transport.contains(a))
+                            {
+                                current_addr = alt;
+                            }
+                            last_err = Some(err);
+                        }
+                    }
                 }
+                Err(last_err.unwrap_or_else(|| {
+                    DistributedError::transport("Shuffle coalescing group failed after retries")
+                }))
             },
         )?;
         let mut coalesced: Vec<_> = per_group.into_iter().flatten().collect();
@@ -1713,18 +1779,8 @@ impl Coordinator {
         scan_blooms: &[StageScanBloom],
         env: &TcpExecEnv<'_>,
     ) -> Result<StageFilterSummaries, DistributedError> {
-        let auto_offload = should_auto_offload_to_object_store(input, &part, None, env);
-        let object_store_override = auto_offload
-            .then(|| env.stages.auto_shuffle_spec.clone())
-            .flatten();
-        let mut out = build_outgoing_exchange_with_store(
-            eid,
-            part.clone(),
-            env.worker_addrs.to_vec(),
-            env,
-            false,
-            object_store_override,
-        );
+        let mut out =
+            build_stage_outgoing_exchange(eid, part.clone(), env.worker_addrs.to_vec(), env, false);
         out.track_null_key = track_null_key;
         out.sort_sample_exprs = sort_sample_exprs.to_vec();
         if out.object_store.is_some() {
@@ -1777,28 +1833,26 @@ impl Coordinator {
                     .map(|slots| (slots.clone(), KeyRange::default()))
                     .collect()
             });
-        let pull_directory = if out.object_store.is_none() {
-            let num_parts = if matches!(part, Partitioning::Broadcast) {
-                1
+        let pull_directory =
+            if out.object_store.is_none() && !env.stages.is_object_store_exchange(eid) {
+                let num_parts = if matches!(part, Partitioning::Broadcast) {
+                    1
+                } else {
+                    out.num_buckets.max(1)
+                };
+                Some(
+                    crate::distributed::partition_store::ExchangeDirectory::from_tables(
+                        eid,
+                        num_parts,
+                        pull_tables,
+                    )?
+                    .freeze(),
+                )
             } else {
-                out.num_buckets.max(1)
+                None
             };
-            Some(
-                crate::distributed::partition_store::ExchangeDirectory::from_tables(
-                    eid,
-                    num_parts,
-                    pull_tables,
-                )?
-                .freeze(),
-            )
-        } else {
-            None
-        };
         let mut completed =
             CompletedExchange::from_stage_result(&part, &out, &bucket_stats, pull_directory);
-        if auto_offload {
-            prof.operator.push_str(" [auto object-store offload]");
-        }
         Self::maybe_coalesce_object_store_exchange(
             eid,
             &part,
@@ -1819,6 +1873,7 @@ impl Coordinator {
             StageExecutionMode::Batch => false,
         }) && env.shuffle_spec.is_none()
             && env.worker_addrs.len() > 1
+            && !env.worker_addrs.iter().any(|addr| is_tunnel_addr(addr))
     }
 
     fn run_with_overlap_producer(
@@ -1884,13 +1939,12 @@ impl Coordinator {
                 other_eids.push(*exchange_id);
             }
         });
-        let probe_buckets = build_outgoing_exchange_with_store(
+        let probe_buckets = build_stage_outgoing_exchange(
             eid,
             part.clone(),
             env.worker_addrs[..consumer_workers].to_vec(),
             env,
             true,
-            None,
         );
         let mut build_barrier_specs: Option<Vec<Vec<IncomingExchangeSpec>>> =
             Some(vec![Vec::new(); consumer_workers]);
@@ -2003,12 +2057,11 @@ impl Coordinator {
             )?;
             Ok::<Option<Arc<[u64]>>, DistributedError>(ready.into_iter().collect())
         };
-        let auto_offload =
-            should_auto_offload_to_object_store(&resolved_prod, &part, Some(cons_plan), env);
+        let direct_topology = !env.worker_addrs.iter().any(|addr| is_tunnel_addr(addr));
         // Neither side may wait while holding a seat needed by its peer. If a worker
-        // cannot admit the whole pair immediately, or if memory pressure triggers
-        // auto object-store offload, run the stages in dependency order.
-        let overlap = if auto_offload || build_barrier_specs.is_none() {
+        // cannot admit the whole pair immediately (including when memory is >= 45% low
+        // watermark), or if topology includes a tunnel worker, run materialized in order.
+        let overlap = if !direct_topology || build_barrier_specs.is_none() {
             None
         } else {
             OverlapStageGuard::run(env, || {
@@ -2030,15 +2083,12 @@ impl Coordinator {
                 }
             }
         }
-        let prod_out = build_outgoing_exchange_with_store(
+        let prod_out = build_stage_outgoing_exchange(
             eid,
             part.clone(),
             env.worker_addrs[..consumer_workers].to_vec(),
             env,
             overlap.is_some(),
-            auto_offload
-                .then(|| env.stages.auto_shuffle_spec.clone())
-                .flatten(),
         );
         if prod_out.object_store.is_some() {
             env.stages.shuffle_used.store(true, Ordering::Release);
@@ -2056,28 +2106,26 @@ impl Coordinator {
                 true,
                 false,
             )?;
-            let pull_directory = if prod_out.object_store.is_none() {
-                let num_parts = if matches!(part, Partitioning::Broadcast) {
-                    1
+            let pull_directory =
+                if prod_out.object_store.is_none() && !env.stages.is_object_store_exchange(eid) {
+                    let num_parts = if matches!(part, Partitioning::Broadcast) {
+                        1
+                    } else {
+                        prod_out.num_buckets.max(1)
+                    };
+                    Some(
+                        crate::distributed::partition_store::ExchangeDirectory::from_tables(
+                            eid,
+                            num_parts,
+                            pull_tables,
+                        )?
+                        .freeze(),
+                    )
                 } else {
-                    prod_out.num_buckets.max(1)
+                    None
                 };
-                Some(
-                    crate::distributed::partition_store::ExchangeDirectory::from_tables(
-                        eid,
-                        num_parts,
-                        pull_tables,
-                    )?
-                    .freeze(),
-                )
-            } else {
-                None
-            };
             let mut completed =
                 CompletedExchange::from_stage_result(&part, &prod_out, &stats, pull_directory);
-            if auto_offload {
-                profile.operator.push_str(" [auto object-store offload]");
-            }
             Self::maybe_coalesce_object_store_exchange(
                 eid,
                 &part,
@@ -2117,6 +2165,8 @@ impl Coordinator {
                         producer_id: w as u32,
                         total_rows: 0,
                         partition_bytes: vec![0; usize::from(num_parts)],
+                        has_local_chunks: true,
+                        remote_extents: Vec::new(),
                     },
                 )
             })
@@ -2274,9 +2324,30 @@ impl Coordinator {
         parallel_sort: Option<&super::stage_dag::ParallelGlobalSortSpec>,
         drain_paged_root: bool,
     ) -> Result<TcpStageResult, DistributedError> {
-        let mut workers = env.roster.workers(env.job_id, env.credit_job)?;
+        let plan_requires_direct = |p: &PhysicalPlan| -> bool {
+            let mut needs_direct = false;
+            p.visit(&mut |node| {
+                if let PhysicalPlan::ExchangeSource { exchange_id, .. } = node
+                    && env.stages.exchange_has_local_chunks(*exchange_id)
+                {
+                    needs_direct = true;
+                }
+            });
+            needs_direct
+        };
+        let has_remote_fallback =
+            env.shuffle_spec.is_some() || env.stages.auto_shuffle_spec.is_some();
+        let prod_requires_direct = pipeline
+            .as_ref()
+            .is_some_and(|p| plan_requires_direct(&p.plan));
+        let cons_requires_direct = plan_requires_direct(plan);
+        let require_direct = prod_requires_direct || cons_requires_direct || !has_remote_fallback;
+        let mut workers = env
+            .roster
+            .workers_for(env.job_id, env.credit_job, require_direct)?;
+        let roster_has_tunnel = workers.iter().any(|addr| is_tunnel_addr(addr));
         if let Some(producer) = pipeline {
-            if workers == env.worker_addrs {
+            if !roster_has_tunnel && workers == env.worker_addrs {
                 return Self::run_with_overlap_producer(
                     producer,
                     plan,
@@ -2287,8 +2358,8 @@ impl Coordinator {
                     drain_paged_root,
                 );
             }
-            // A completed dependency may have replayed on a survivor. The initial
-            // reservation pair is stale; dispatch both stages at normal boundaries.
+            // A completed dependency may have replayed on a survivor, or a tunnel worker joined
+            // the roster. Dispatch both stages at materialized boundaries.
             let live = TcpExecEnv {
                 worker_addrs: &workers,
                 ..*env
@@ -2305,12 +2376,33 @@ impl Coordinator {
                 &producer.scan_blooms,
                 &live,
             )?;
-            workers = env.roster.workers(env.job_id, env.credit_job)?;
+            let next_require_direct = plan_requires_direct(plan) || !has_remote_fallback;
+            workers = env
+                .roster
+                .workers_for(env.job_id, env.credit_job, next_require_direct)?;
         }
         let env = TcpExecEnv {
             worker_addrs: &workers,
             ..*env
         };
+        let mut outgoing = outgoing;
+        // If this stage's discovered roster contains any tunnel-only worker, force its outgoing
+        // exchange onto remote object storage so downstream workers can read it reliably.
+        if workers.len() > 1
+            && workers.iter().any(|addr| is_tunnel_addr(addr))
+            && let Some(out) = outgoing.as_mut()
+            && out.object_store.is_none()
+            && let Some(spec) = out
+                .overflow_object_store
+                .take()
+                .or_else(|| env.stages.auto_shuffle_spec.clone())
+        {
+            out.object_store = Some(spec);
+            out.stream_overlap = false;
+            out.local_target_idx = None;
+            env.stages.shuffle_used.store(true, Ordering::Release);
+            env.stages.record_object_store_exchange(out.exchange_id);
+        }
         if let Some(sort_spec) = parallel_sort
             && outgoing.is_none()
             && sink.is_none()
@@ -2337,13 +2429,12 @@ impl Coordinator {
         let mut active_plan = swapped.as_ref().unwrap_or(plan);
         let agg_split_stage2;
         if let Some(agg_split) = super::aqe::try_plan_agg_skew_split(active_plan, &env) {
-            let mid_out = build_outgoing_exchange_with_store(
+            let mid_out = build_stage_outgoing_exchange(
                 agg_split.mid_eid,
                 agg_split.mid_partitioning.clone(),
                 env.worker_addrs.to_vec(),
                 &env,
                 false,
-                None,
             );
             if mid_out.object_store.is_some() {
                 env.stages.shuffle_used.store(true, Ordering::Release);
@@ -2360,7 +2451,9 @@ impl Coordinator {
                 true,
                 false,
             )?;
-            let mid_dir = if mid_out.object_store.is_none() {
+            let mid_dir = if mid_out.object_store.is_none()
+                && !env.stages.is_object_store_exchange(agg_split.mid_eid)
+            {
                 Some(
                     crate::distributed::partition_store::ExchangeDirectory::from_tables(
                         agg_split.mid_eid,
@@ -2484,13 +2577,12 @@ impl Coordinator {
         let num_parts = (splitters.len() + 1).min(workers);
         let range_eid = super::next_distributed_job_id();
         let range_part = Partitioning::RoundRobin(num_parts);
-        let mut range_out = build_outgoing_exchange_with_store(
+        let mut range_out = build_stage_outgoing_exchange(
             range_eid,
             range_part.clone(),
             env.worker_addrs[..num_parts].to_vec(),
             env,
             false,
-            None,
         );
         range_out.num_buckets = num_parts as u16;
         range_out.bucket_owners = (0..num_parts as u16).collect();
@@ -2532,7 +2624,9 @@ impl Coordinator {
             true,
             false,
         )?;
-        let range_dir = if range_out.object_store.is_none() {
+        let range_dir = if range_out.object_store.is_none()
+            && !env.stages.is_object_store_exchange(range_eid)
+        {
             Some(
                 crate::distributed::partition_store::ExchangeDirectory::from_tables(
                     range_eid,
@@ -2847,11 +2941,15 @@ impl Coordinator {
                         .collect();
                     offloaded.sort_unstable();
                     offloaded.dedup();
-                    if offloaded.is_empty() {
-                        (None, Vec::new())
-                    } else if incoming_exchanges
+                    let any_remote_overflow = incoming_exchanges
                         .iter()
-                        .all(|s| env.stages.is_object_store_exchange(s.exchange_id))
+                        .any(|s| env.stages.exchange_has_remote_overflow(s.exchange_id));
+                    if offloaded.is_empty() && !any_remote_overflow {
+                        (None, Vec::new())
+                    } else if !offloaded.is_empty()
+                        && incoming_exchanges
+                            .iter()
+                            .all(|s| env.stages.is_object_store_exchange(s.exchange_id))
                     {
                         (Some(spec.clone()), Vec::new())
                     } else {
@@ -2997,6 +3095,20 @@ impl Coordinator {
                 for (slots, key) in worker_composites {
                     if let Some((_, dst)) = merged.iter_mut().find(|(s, _)| *s == slots) {
                         dst.merge(key, None);
+                    }
+                }
+            }
+            if let Some(ref table) = partition_table
+                && !table.remote_extents.is_empty()
+            {
+                env.stages.shuffle_used.store(true, Ordering::Release);
+                if let Some(store) = env.shuffle_store {
+                    for ext in &table.remote_extents {
+                        store.register_attempt(goose_vector::ShuffleSegmentId {
+                            job: env.job_id,
+                            attempt: ext.segment_attempt,
+                            fragment: ext.segment_fragment,
+                        });
                     }
                 }
             }

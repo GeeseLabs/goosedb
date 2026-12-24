@@ -37,6 +37,7 @@ mod r5_02_and_subquery_spill;
 mod rows;
 mod scale_components;
 mod set_op_dedup;
+mod shuffle_reservoir;
 mod single_scan_window;
 mod tests_wire_codec;
 mod ungrouped_count_distinct;
