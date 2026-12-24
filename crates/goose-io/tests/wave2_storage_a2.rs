@@ -126,7 +126,7 @@ fn profiles_write_searchable_blooms_only_for_distinct_keys() {
         (
             "id",
             DataType::Int64,
-            (0..1024).map(ScalarValue::Int64).collect(),
+            (0..1024).map(|i| ScalarValue::Int64(i ^ 1)).collect(),
         ),
         (
             "name",

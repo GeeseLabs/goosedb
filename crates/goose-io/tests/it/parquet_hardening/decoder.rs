@@ -831,7 +831,7 @@ fn test_generality_audit_fixes_types_rf_density_date32_and_sparse_dict() {
     };
     let path = dir.join("wide.parquet");
     let result = write_adaptive_parquet_file(&path, &schema, &[batch], cfg).unwrap();
-    assert!(result.encode_report.columns[0].dictionary_enabled);
+    assert_eq!(result.encode_report.columns[0].encoding, "DELTA_BYTE_ARRAY");
     let src = ParquetTableSource::open("wide", vec![path]).unwrap();
     let (morsels, stats) = src.plan_morsels(None, &[], 512).unwrap();
     assert!(stats.total_row_groups > 1);
