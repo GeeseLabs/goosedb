@@ -490,6 +490,14 @@ impl HttpOut {
         )
     }
 
+    pub(super) fn ndjson(status: u16, content: String) -> Self {
+        Self::bytes(
+            status,
+            "application/x-ndjson; charset=utf-8",
+            content.into_bytes(),
+        )
+    }
+
     pub(super) fn streamed(
         content_type: &'static str,
         stream: crate::jobs::live::Body,

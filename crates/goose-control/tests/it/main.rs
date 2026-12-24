@@ -35,6 +35,7 @@ mod jobs_http;
 mod open_data_lakehouse_e2e;
 mod pgwire_e2e;
 mod pool_routing_e2e;
+mod profile_v1;
 mod rc1_security_hardening;
 mod remote_s3_iceberg_e2e;
 mod result_cache_e2e;

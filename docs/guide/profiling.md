@@ -62,18 +62,23 @@ target/release/goose perf --file query.sql --threads 4 --out capture
 ```
 
 Each capture writes a fresh output directory containing:
+- **`capture/profile.gprof.jsonl`** — Single-file `goose-profile-v1` NDJSON archive unifying the operator DAG, timeline lanes, memory samples, and distributed shuffle/critical-path summaries (see [Profile Format](../reference/profile-format.md)).
 - **`capture/profile.html`** — Zero-dependency offline interactive viewer combining the operator tree, zoomable thread/driver timeline, wait reasons, and sampled CPU stacks.
 - **`capture/trace.json`** — Chrome/Perfetto trace showing OS thread tracks and logical morsel drivers.
 - **`capture/profile.json`** — Raw operator counts, exclusive thread CPU nanoseconds, and OS scheduler counters (Linux `procfs` context switches, runqueue time, page faults, and `host_vcpu_steal`; macOS instructions and cycles).
 - **`capture/cpu.json`** — `199 Hz` stack recording compatible with `samply load capture/cpu.json` (requires `perf` access on Linux).
 
-Re-export a saved capture directory to HTML or static SVG (`<= 16 MiB`) without re-running the query:
+Re-export a saved capture directory or `.gprof.jsonl` profile to HTML, redacted `.gprof.jsonl`, or static SVG (`<= 16 MiB`) without re-running the query:
 
 ```sh
+goose perf export capture --out query.gprof.jsonl
 goose perf export capture --out report.html
 goose perf export capture --out shared.html --no-sql
+goose perf export query.gprof.jsonl --out report.html
 goose perf export capture --out preview.svg
 ```
+
+For queries run on a coordinator (`goose serve` / `goose ui`), download any job's `goose-profile-v1` archive directly via `GET /api/v1/jobs/{id}/profile` (append `?redacted=true` to strip SQL text and plans).
 
 ## 4. Recording `goose-flow-v0` Execution Timelines
 
