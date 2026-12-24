@@ -162,7 +162,8 @@ impl ObjectIO for LocalFsCasStore {
         self.path(key).map(|_| ())
     }
     fn get(&self, key: &str) -> anyhow::Result<Vec<u8>> {
-        Ok(fs::read(self.path(key)?)?)
+        let path = self.path(key)?;
+        fs::read(&path).map_err(|e| anyhow::anyhow!("Failed to read {}: {e}", path.display()))
     }
     fn put(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
         if matches!(

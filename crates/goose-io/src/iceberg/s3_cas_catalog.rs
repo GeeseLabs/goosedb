@@ -215,8 +215,15 @@ impl OpenDalCasStore {
         };
         self.validate_object_path(&head)?;
         let store = self.store.clone();
-        let metadata = run_cleanup_io(async move { store.read_all(&head).await });
-        let metadata: serde_json::Value = serde_json::from_slice(&metadata.map_err(io_to_anyhow)?)?;
+        let head_key = head.clone();
+        let metadata = run_cleanup_io(async move { store.read_all(&head_key).await });
+        let metadata: serde_json::Value = serde_json::from_slice(&metadata.map_err(io_to_anyhow)?)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to parse Iceberg TableMetadata {}: {e}",
+                    crate::redact_uri(&head)
+                )
+            })?;
         let mut log = metadata["metadata-log"].as_array().into_iter().flatten();
         if log.any(|entry| entry["metadata-file"] == target) {
             return superseded();
@@ -596,6 +603,39 @@ impl S3CasCatalogAdapter {
             .map_err(map_cas_error)
     }
 
+    fn table_metadata_location(&self, ident: &TableIdent) -> Option<String> {
+        let default_loc = self.inner.default_table_location(ident).ok()?;
+        let relative = default_loc
+            .strip_prefix(&self.warehouse)?
+            .strip_prefix('/')?;
+        let pointer_path = format!("{}/_catalog/tables/{relative}.json", self.warehouse);
+        let obj = self.inner.store().get_with_etag(&pointer_path).ok()??;
+        json_str(&obj.bytes, "metadata_location")
+    }
+
+    fn map_table_error(&self, ident: &TableIdent, err: anyhow::Error) -> exn::Exn<IoError> {
+        if err.is::<DurabilityUncertain>()
+            || err.downcast_ref::<IoErrBridge>().is_some()
+            || err.downcast_ref::<CatalogError>().is_some()
+            || err.downcast_ref::<S3CasError>().is_some()
+        {
+            return map_cas_error(err);
+        }
+        if let Some(meta_loc) = self.table_metadata_location(ident) {
+            let detail = format!("{err:#}");
+            let label = crate::redact_uri(&meta_loc);
+            if !detail.contains(&meta_loc) && !detail.contains(&label) {
+                let prefix = if err.chain().any(|cause| cause.is::<serde_json::Error>()) {
+                    "Failed to parse Iceberg TableMetadata"
+                } else {
+                    "Failed to load Iceberg TableMetadata"
+                };
+                return IoError::data_corruption(format!("{prefix} {label}: {detail}")).into();
+            }
+        }
+        map_cas_error(err)
+    }
+
     pub fn load_table(
         &self,
         namespace: &[String],
@@ -616,7 +656,7 @@ impl S3CasCatalogAdapter {
             {
                 Ok(None)
             }
-            Err(err) => Err(map_cas_error(err)),
+            Err(err) => Err(self.map_table_error(&ident, err)),
         }
     }
 
@@ -730,7 +770,7 @@ impl S3CasCatalogAdapter {
                 next,
                 &super::ownership::write_origin(origin),
             )
-            .map_err(map_cas_error)
+            .map_err(|err| self.map_table_error(&ident, err))
     }
 
     pub fn drop_table(
@@ -740,7 +780,9 @@ impl S3CasCatalogAdapter {
         purge: bool,
     ) -> exn::Result<(), IoError> {
         let ident = build_ident(namespace, name)?;
-        self.inner.drop_table(&ident, purge).map_err(map_cas_error)
+        self.inner
+            .drop_table(&ident, purge)
+            .map_err(|err| self.map_table_error(&ident, err))
     }
 
     /// Drops a table after checking the caller against the current catalog metadata.
@@ -754,7 +796,7 @@ impl S3CasCatalogAdapter {
         let ident = build_ident(namespace, name)?;
         self.inner
             .drop_table_with_origin(&ident, purge, &super::ownership::write_origin(origin))
-            .map_err(map_cas_error)
+            .map_err(|err| self.map_table_error(&ident, err))
     }
 
     pub fn rename_table(
@@ -766,7 +808,9 @@ impl S3CasCatalogAdapter {
     ) -> exn::Result<LoadedTable, IoError> {
         let from = build_ident(from_namespace, from_name)?;
         let to = build_ident(to_namespace, to_name)?;
-        self.inner.rename_table(&from, &to).map_err(map_cas_error)
+        self.inner
+            .rename_table(&from, &to)
+            .map_err(|err| self.map_table_error(&from, err))
     }
 
     /// Renames a table after checking the caller against the current catalog metadata. The
@@ -783,7 +827,7 @@ impl S3CasCatalogAdapter {
         let to = build_ident(to_namespace, to_name)?;
         self.inner
             .rename_table_with_origin(&from, &to, &super::ownership::write_origin(origin))
-            .map_err(map_cas_error)
+            .map_err(|err| self.map_table_error(&from, err))
     }
 
     /// Creates a view. A table or view with the same name makes this fail as already existing.
@@ -923,7 +967,12 @@ impl S3CasCatalogAdapter {
         };
         let key = meta_path.clone();
         let bytes = run_io(async move { store.read_all(&key).await })?;
-        let parsed = TableMetadata::parse(&bytes).map_err(map_cas_error)?;
+        let parsed = TableMetadata::parse(&bytes).map_err(|err| {
+            IoError::data_corruption(format!(
+                "Failed to parse Iceberg TableMetadata {}: {err:#}",
+                crate::redact_uri(&meta_path)
+            ))
+        })?;
         let loc = parsed
             .json()
             .get("location")
@@ -1189,9 +1238,7 @@ impl S3CasCommit {
         self.previous
             .as_ref()
             .map(|loaded| {
-                let meta = self
-                    .catalog
-                    .load_goose_metadata(&loaded.pointer.metadata_location)?;
+                let meta = goose_metadata(loaded)?;
                 Ok((
                     loaded.pointer.metadata_version,
                     loaded.pointer.metadata_location.clone(),
@@ -1255,10 +1302,13 @@ impl S3CasCommit {
 }
 
 fn goose_metadata(loaded: &LoadedTable) -> exn::Result<IcebergTableMetadata, IoError> {
-    IcebergTableMetadata::parse_and_validate(
-        &loaded.metadata.json().to_string(),
-        &loaded.pointer.metadata_location,
-    )
+    let raw = std::str::from_utf8(&loaded.raw_metadata).map_err(|e| {
+        IoError::data_corruption(format!(
+            "Iceberg TableMetadata {} is not UTF-8: {e}",
+            crate::redact_uri(&loaded.pointer.metadata_location)
+        ))
+    })?;
+    IcebergTableMetadata::parse_and_validate(raw, &loaded.pointer.metadata_location)
 }
 
 /// Data files staged for the revision `bound` can join `latest` only in the same table with the

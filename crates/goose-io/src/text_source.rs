@@ -1797,6 +1797,7 @@ struct TextOutput<'a> {
     extra_leaves: Vec<(usize, usize)>,
     value_copies: usize,
     csv_validate: Vec<(usize, String)>,
+    strict_inferred_int: Vec<bool>,
     csv_line: Option<usize>,
     csv_prev_cr: bool,
     json_validate: Vec<usize>,
@@ -1902,6 +1903,21 @@ impl<'a> TextOutput<'a> {
             })
             .map(|i| (i, String::new()))
             .collect();
+        let strict_inferred_int: Vec<bool> = morsel
+            .physical_schema
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(phys, field)| {
+                matches!(
+                    field.data_type,
+                    goose_ir::DataType::Int64 | goose_ir::DataType::UInt64
+                ) && morsel
+                    .options
+                    .column_type_override(&field.name, phys)
+                    .is_none()
+            })
+            .collect();
         let json_validate: Vec<_> = (0..morsel.physical_schema.len())
             .filter(|i| {
                 needed_phys.binary_search(i).is_err()
@@ -1934,6 +1950,7 @@ impl<'a> TextOutput<'a> {
             extra_leaves,
             value_copies,
             csv_validate,
+            strict_inferred_int,
             csv_line: morsel.csv_start_line.map(|line| line.max(1)),
             csv_prev_cr: false,
             json_validate,
@@ -2084,7 +2101,9 @@ impl<'a> TextOutput<'a> {
                 if (cacheable && raw == previous) || infer::csv_value_fits(raw.as_bytes(), dt) {
                     continue;
                 }
-                match infer::csv_word(raw, dt, opts, None) {
+                let strict_col = self.strict_inferred_int[phys]
+                    .then_some(self.morsel.physical_schema.fields[phys].name.as_str());
+                match infer::csv_word_with_column(raw, dt, opts, strict_col, None) {
                     Err(_) if opts.ignore_errors => return Ok(true),
                     Err(err) => {
                         return Err(wrap_csv_error(&self.morsel.file_key, row_line, err));
@@ -2108,7 +2127,9 @@ impl<'a> TextOutput<'a> {
                 .map_err(|err| wrap_csv_error(&self.morsel.file_key, row_line, err))?;
             let dt = &self.morsel.physical_schema.fields[phys].data_type;
             let (raw, quoted) = raw.unzip();
-            if let Err(error) = builder.csv(raw, quoted == Some(true), dt, opts) {
+            let strict_col = self.strict_inferred_int[phys]
+                .then_some(self.morsel.physical_schema.fields[phys].name.as_str());
+            if let Err(error) = builder.csv(raw, quoted == Some(true), dt, opts, strict_col) {
                 if opts.ignore_errors && error.code == goose_ir::ErrorCode::DataCorruption {
                     self.rollback_row();
                     return Ok(true);

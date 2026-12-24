@@ -1800,3 +1800,60 @@ fn spec_schema_numbers_fields_from_one_and_keeps_nullability() {
         );
     }
 }
+
+#[test]
+fn metadata_log_respects_previous_versions_max() {
+    let root = tempfile::tempdir().unwrap();
+    let table = root.path().join("tbl");
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let mut opts = goose_ir::SinkOptions::default().with_format_version(3);
+    opts.iceberg_table_properties.insert(
+        "write.metadata.previous-versions-max".into(),
+        Some("2".into()),
+    );
+    let first = stage_scalar(root.path(), &schema, ScalarValue::Int32(1));
+    IcebergTableWriter::commit_parquet_files_with_options(
+        &table,
+        &schema,
+        &[],
+        &[first],
+        IcebergCommitMode::Overwrite,
+        &opts,
+    )
+    .unwrap();
+    for i in 2..=6 {
+        let staged = stage_scalar(root.path(), &schema, ScalarValue::Int32(i));
+        IcebergTableWriter::commit_parquet_files_with_options(
+            &table,
+            &schema,
+            &[],
+            &[staged],
+            IcebergCommitMode::Append,
+            &goose_ir::SinkOptions::default().with_format_version(3),
+        )
+        .unwrap();
+    }
+    let (_, _, meta) = load_existing_metadata_version(&table).unwrap().unwrap();
+    let log = meta
+        .extra
+        .get("metadata-log")
+        .and_then(|v| v.as_array())
+        .expect("metadata-log array");
+    assert_eq!(
+        log.len(),
+        2,
+        "metadata-log should cap at previous-versions-max=2"
+    );
+    assert!(
+        log[0]["metadata-file"]
+            .as_str()
+            .unwrap()
+            .ends_with("v4.metadata.json")
+    );
+    assert!(
+        log[1]["metadata-file"]
+            .as_str()
+            .unwrap()
+            .ends_with("v5.metadata.json")
+    );
+}

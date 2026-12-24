@@ -421,3 +421,27 @@ fn registration_rejects_overlaps_and_aliases() {
     }
     assert_eq!(cat.list_tables(&ns).unwrap(), ["events"]);
 }
+
+#[test]
+fn truncated_catalog_metadata_error_includes_metadata_path() {
+    let warehouse = tempfile::tempdir().unwrap();
+    let cat =
+        S3CasCatalogAdapter::open(warehouse.path().to_str().unwrap(), Default::default()).unwrap();
+    let file = create(warehouse.path(), "corrupt_events");
+    let ns = ["sales".into()];
+    let committed = cat
+        .register_table(&ns, "corrupt_events", file.to_str().unwrap())
+        .unwrap();
+    let meta_path =
+        goose_io::local_path_from_location(&committed.pointer.metadata_location).unwrap();
+    let raw = std::fs::read(&meta_path).unwrap();
+    assert!(raw.len() > 100);
+    std::fs::write(&meta_path, &raw[..100]).unwrap();
+
+    let err = cat.load_table(&ns, "corrupt_events").unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+    assert!(
+        err.message.contains(".metadata.json") && err.message.contains("corrupt_events"),
+        "expected metadata.json path in error: {err}"
+    );
+}

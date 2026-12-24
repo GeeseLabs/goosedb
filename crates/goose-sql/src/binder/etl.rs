@@ -1069,7 +1069,7 @@ fn align_insert_source(
     target_schema: &Schema,
 ) -> exn::Result<LogicalPlan, SqlError> {
     let src_schema = input_plan.schema();
-    let positions = if let InsertColumns::List(columns) = columns
+    let positions: Vec<Option<usize>> = if let InsertColumns::List(columns) = columns
         && !columns.is_empty()
     {
         if columns.len() != src_schema.len() {
@@ -1079,14 +1079,7 @@ fn align_insert_source(
                 src_schema.len()
             )));
         }
-        if columns.len() != target_schema.len() {
-            exn::bail!(SqlError::invalid_sql(format!(
-                "INSERT into '{table_name}' must supply all {} target columns (got {})",
-                target_schema.len(),
-                columns.len()
-            )));
-        }
-        let mut positions = vec![usize::MAX; target_schema.len()];
+        let mut positions = vec![None; target_schema.len()];
         for (source, name) in columns.iter().enumerate() {
             let parts = ident_parts(name);
             let [name] = parts.as_slice() else {
@@ -1105,17 +1098,28 @@ fn align_insert_source(
                     name.value
                 )));
             };
-            if matches.next().is_some() || positions[target] != usize::MAX {
+            if matches.next().is_some() || positions[target].is_some() {
                 exn::bail!(SqlError::ambiguous_column(format!(
                     "Ambiguous INSERT target column '{}'",
                     name.value
                 )));
             }
-            positions[target] = source;
+            positions[target] = Some(source);
+        }
+        for (pos, tf) in positions.iter().zip(&target_schema.fields) {
+            if pos.is_none() && !tf.nullable {
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "INSERT into '{table_name}' is missing non-nullable column '{}'",
+                    tf.name
+                )));
+            }
         }
         positions
     } else if let InsertColumns::ByName(label) = columns {
         copy_positions(&src_schema, target_schema, label)?
+            .into_iter()
+            .map(Some)
+            .collect()
     } else {
         if src_schema.len() != target_schema.len() {
             exn::bail!(SqlError::invalid_sql(format!(
@@ -1124,9 +1128,13 @@ fn align_insert_source(
                 src_schema.len()
             )));
         }
-        (0..target_schema.len()).collect()
+        (0..target_schema.len()).map(Some).collect()
     };
-    if positions.iter().copied().eq(0..target_schema.len()) && src_schema.same_layout(target_schema)
+    if positions
+        .iter()
+        .copied()
+        .eq((0..target_schema.len()).map(Some))
+        && src_schema.same_layout(target_schema)
     {
         return Ok(input_plan);
     }
@@ -1134,12 +1142,14 @@ fn align_insert_source(
     let mut exprs = Vec::with_capacity(target_schema.len());
     let mut fields = Vec::with_capacity(target_schema.len());
     for (pos, tf) in positions.into_iter().zip(&target_schema.fields) {
-        let sf = &src_schema.fields[pos];
-        exprs.push(align_expr_to_field(
-            goose_ir::col_ref(sf),
-            &sf.data_type,
-            tf,
-        ));
+        let expr = match pos {
+            Some(pos) => {
+                let sf = &src_schema.fields[pos];
+                align_expr_to_field(goose_ir::col_ref(sf), &sf.data_type, tf)
+            }
+            None => goose_ir::lit(goose_ir::ScalarValue::Null(tf.data_type.clone())),
+        };
+        exprs.push(expr);
         fields.push(tf.clone().with_id(goose_ir::next_column_id()));
     }
     Ok(LogicalPlan::Project {
