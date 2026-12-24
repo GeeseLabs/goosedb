@@ -25,6 +25,7 @@ use goose_vector::Bitmap;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::ConcreteFlatView;
 use goose_vector::FlatVector;
+use goose_vector::InfallibleFlatVectorBuilder;
 use goose_vector::Int64Type;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;

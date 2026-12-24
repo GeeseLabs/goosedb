@@ -130,11 +130,6 @@ impl VariantVectorBuilder {
             .saturating_add(256)
     }
 
-    pub fn append_variant_bytes(&mut self, bytes: &[u8]) {
-        self.try_append_variant_bytes(bytes)
-            .expect("validated Variant arena")
-    }
-
     pub fn try_append_variant_bytes(&mut self, bytes: &[u8]) -> exn::Result<(), VectorError> {
         let offset = checked_vector_u32(self.arena.len(), "Variant arena")?;
         let len = checked_vector_u32(bytes.len(), "Variant payload")?;
@@ -162,11 +157,6 @@ impl VariantVectorBuilder {
         Ok(())
     }
 
-    pub fn append_variant(&mut self, value: VariantRef<'_>) {
-        self.try_append_variant(value)
-            .expect("validated Variant arena")
-    }
-
     pub fn try_append_variant(&mut self, value: VariantRef<'_>) -> exn::Result<(), VectorError> {
         self.try_reserve_row(value.encoded_size_upper_bound(), 1)?;
         let mut builder = VariantBuilder::new();
@@ -174,8 +164,11 @@ impl VariantVectorBuilder {
         self.try_append_builder(&mut builder)
     }
 
-    pub fn append_value(&mut self, value: &goose_ir::VariantValue) {
-        self.append_variant_bytes(value.as_bytes())
+    pub fn try_append_value(
+        &mut self,
+        value: &goose_ir::VariantValue,
+    ) -> exn::Result<(), VectorError> {
+        self.try_append_variant_bytes(value.as_bytes())
     }
 
     /// Finalizes a reusable builder directly into the vector arena.

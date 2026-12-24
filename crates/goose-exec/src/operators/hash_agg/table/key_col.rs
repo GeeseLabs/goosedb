@@ -529,7 +529,12 @@ impl StoredKeyCol {
         }
     }
 
-    pub fn emit_slice(&self, start: usize, len: usize, backing: &Arc<Vec<StringBuffer>>) -> Vector {
+    pub fn emit_slice(
+        &self,
+        start: usize,
+        len: usize,
+        backing: &Arc<Vec<StringBuffer>>,
+    ) -> exn::Result<Vector, crate::error::ExecError> {
         let end = start + len;
         let nulls_for = |n: &[u8], has_null| {
             if has_null {
@@ -538,7 +543,7 @@ impl StoredKeyCol {
                 None
             }
         };
-        match self {
+        Ok(match self {
             Self::Fixed { values, .. } => values.slice(start, len),
             Self::Bytes {
                 dt,
@@ -558,10 +563,16 @@ impl StoredKeyCol {
                         if nulls.as_ref().is_some_and(|b| !b.is_set(row)) {
                             builder.append_null();
                         } else {
-                            builder.append_variant_bytes(view.as_bytes(&buffers));
+                            builder
+                                .try_append_variant_bytes(view.as_bytes(&buffers))
+                                .map_err(crate::error::ExecError::from_vector)?;
                         }
                     }
-                    Vector::Flat(builder.finish())
+                    Vector::Flat(
+                        builder
+                            .try_finish()
+                            .map_err(crate::error::ExecError::from_vector)?,
+                    )
                 } else if *dt == DataType::Binary {
                     let mut views = MutableBuffer::with_capacity(len);
                     for &view in slice {
@@ -580,7 +591,7 @@ impl StoredKeyCol {
                     })
                 }
             }
-        }
+        })
     }
 }
 
@@ -639,7 +650,12 @@ pub trait GroupKeyStore: Send + Sync + Sized {
     fn push_from_stored(&mut self, other: &Self, o_gid: usize, ctx: &Self::MergeCtx);
     fn finish_merge(&mut self, before: usize, after: usize, other: &Self, ctx: Self::MergeCtx);
     fn prepare_emit(&mut self) -> Self::EmitBacking;
-    fn emit_keys(&self, start: usize, len: usize, backing: &Self::EmitBacking) -> Vec<Vector>;
+    fn emit_keys(
+        &self,
+        start: usize,
+        len: usize,
+        backing: &Self::EmitBacking,
+    ) -> exn::Result<Vec<Vector>, crate::error::ExecError>;
     fn emit_slice_direct(&mut self, _total: usize) -> Option<Arc<Vec<StringBuffer>>> {
         None
     }
@@ -648,7 +664,7 @@ pub trait GroupKeyStore: Send + Sync + Sized {
         _start: usize,
         _len: usize,
         _backing: &Arc<Vec<StringBuffer>>,
-    ) -> Vec<Vector> {
+    ) -> exn::Result<Vec<Vector>, crate::error::ExecError> {
         unreachable!("emit_keys_direct only called when emit_slice_direct returns Some")
     }
     fn allocated_key_bytes(&self, slabs: &mut SharedSlabs) -> usize;

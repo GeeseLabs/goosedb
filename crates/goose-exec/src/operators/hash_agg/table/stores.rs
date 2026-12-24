@@ -164,7 +164,12 @@ impl GroupKeyStore for I64KeyStore {
 
     fn prepare_emit(&mut self) {}
 
-    fn emit_keys(&self, start: usize, len: usize, _backing: &()) -> Vec<Vector> {
+    fn emit_keys(
+        &self,
+        start: usize,
+        len: usize,
+        _backing: &(),
+    ) -> exn::Result<Vec<Vector>, crate::error::ExecError> {
         let keys = &self.keys[start..start + len];
         let nulls = null_group_bitmap(self.null_group, start, len);
         let flat = goose_vector::macroweave::splice!((Kind, T) in [(Int8, i8), (Int16, i16), (Int32, i32), (UInt8, u8), (UInt16, u16), (UInt32, u32), (UInt64, u64), (Date32, i32)] {
@@ -190,7 +195,7 @@ impl GroupKeyStore for I64KeyStore {
                 _ => unreachable!("expected integral group key"),
             }
         });
-        vec![Vector::Flat(flat)]
+        Ok(vec![Vector::Flat(flat)])
     }
 }
 
@@ -439,13 +444,18 @@ impl GroupKeyStore for Utf8KeyStore {
         self.arena.finish()
     }
 
-    fn emit_keys(&self, start: usize, len: usize, backing: &Arc<Vec<StringBuffer>>) -> Vec<Vector> {
+    fn emit_keys(
+        &self,
+        start: usize,
+        len: usize,
+        backing: &Arc<Vec<StringBuffer>>,
+    ) -> exn::Result<Vec<Vector>, crate::error::ExecError> {
         let nulls = null_group_bitmap(self.null_group, start, len);
-        vec![Vector::Flat(FlatVector::Utf8 {
+        Ok(vec![Vector::Flat(FlatVector::Utf8 {
             views: AlignedBuffer::from_slice(&self.views[start..start + len]),
             buffers: Arc::clone(backing),
             nulls,
-        })]
+        })])
     }
 }
 
@@ -931,7 +941,7 @@ impl GroupKeyStore for RowKeyStore {
         start: usize,
         len: usize,
         backing: &Arc<Vec<StringBuffer>>,
-    ) -> Vec<Vector> {
+    ) -> exn::Result<Vec<Vector>, crate::error::ExecError> {
         self.row_store.emit_slice(start, len, backing)
     }
 
@@ -940,7 +950,7 @@ impl GroupKeyStore for RowKeyStore {
         start: usize,
         len: usize,
         backing: &Vec<Arc<Vec<StringBuffer>>>,
-    ) -> Vec<Vector> {
+    ) -> exn::Result<Vec<Vector>, crate::error::ExecError> {
         self.key_cols
             .iter()
             .zip(backing)

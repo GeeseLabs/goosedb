@@ -22,6 +22,7 @@ use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::FlatVector;
+use goose_vector::InfallibleFlatVectorBuilder;
 use goose_vector::Int64Type;
 use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;

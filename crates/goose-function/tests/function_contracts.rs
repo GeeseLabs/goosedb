@@ -609,6 +609,19 @@ fn try_cast_and_decimal_roundtrip_identities() {
         for target in &targets {
             let batch_cast = reg().eval_cast(&flat, None, target);
             let batch_try = reg().eval_try_cast(&flat, None, target);
+            if !goose_ir::is_cast_supported(source, target) {
+                assert_eq!(
+                    batch_cast.unwrap_err().code,
+                    goose_ir::ErrorCode::TypeMismatch,
+                    "CAST {source} -> {target} must fail"
+                );
+                assert_eq!(
+                    batch_try.unwrap_err().code,
+                    goose_ir::ErrorCode::TypeMismatch,
+                    "TRY_CAST {source} -> {target} must fail"
+                );
+                continue;
+            }
             let batch_try = match batch_try {
                 Ok(v) => v,
                 Err(e) => panic!("TRY_CAST {source} -> {target} errored: {}", e.message),

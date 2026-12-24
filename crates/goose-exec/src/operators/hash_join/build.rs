@@ -2183,7 +2183,10 @@ impl HashJoinTable {
         }
         let slots: Vec<usize> = (0..ncols).collect();
         let row_ids: Vec<u32> = (0..n_u32).collect();
-        let cols = tc.gather_columns(&slots, &row_ids, false, true);
+        let Ok(cols) = tc.gather_columns(&slots, &row_ids, false, true) else {
+            self._reservation.shrink(transient_peak);
+            return false;
+        };
         drop(row_ids);
         let Ok(new_batch) = RowVector::new_with_rows(Arc::clone(&self.build_batch.schema), cols, n)
         else {
@@ -2215,7 +2218,7 @@ impl HashJoinTable {
         let tc = self.tuple_store.as_ref()?;
         let n = u32::try_from(self.build_batch.num_rows).ok()?;
         let row_ids: Vec<u32> = (0..n).collect();
-        Some(tc.gather_column(phys_col, &row_ids, false, true))
+        tc.gather_column(phys_col, &row_ids, false, true).ok()
     }
 
     /// Attempts to build ONLY an exact bitset (or empty) `RuntimeFilter` for an Inner or LeftSemi

@@ -179,7 +179,7 @@ pub(super) fn assemble_join_batch(
                     build_indices,
                     has_null_sentinel,
                     share_slabs,
-                ));
+                )?);
             }
             RowVector::new_with_rows(Arc::clone(spec.output_schema), columns, n)
                 .map_err(ExecError::from_vector)
@@ -289,7 +289,11 @@ impl HashJoinTable {
             .collect()
     }
 
-    pub(crate) fn gather_build_rows(&self, rows: &[u32], original_col: usize) -> Vector {
+    pub(crate) fn gather_build_rows(
+        &self,
+        rows: &[u32],
+        original_col: usize,
+    ) -> exn::Result<Vector, ExecError> {
         let slot = self
             .right_col_map
             .as_deref()
@@ -299,7 +303,7 @@ impl HashJoinTable {
             return tc.gather_column(slot, rows, rows.contains(&NULL_ROW_SENTINEL), share);
         }
         let col = &self.build_batch.columns[slot];
-        if rows.contains(&NULL_ROW_SENTINEL) {
+        Ok(if rows.contains(&NULL_ROW_SENTINEL) {
             NullableGather::new(rows).take_with_sharing(
                 col,
                 &self.build_batch.schema.field(slot).data_type,
@@ -307,7 +311,7 @@ impl HashJoinTable {
             )
         } else {
             take_vector(col, rows, share)
-        }
+        })
     }
 
     /// Gather bounded waves in build-row order, so a streaming sink can release
@@ -396,7 +400,7 @@ impl HashJoinTable {
                     (0..tc.layout.kinds.len()).collect()
                 }
             };
-            columns.extend(tc.gather_columns(&right_slots, &unmatched, false, false));
+            columns.extend(tc.gather_columns(&right_slots, &unmatched, false, false)?);
             RowVector::new_with_rows(Arc::clone(output_schema), columns, unmatched.len())
                 .map_err(ExecError::from_vector)?
         } else {

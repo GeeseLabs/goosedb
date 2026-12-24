@@ -197,11 +197,15 @@ fn expiration_preserves_tag_but_cuts_history_at_gap() {
 }
 
 #[test]
-fn partition_keys_preserve_zero_sign_across_promotion() {
+fn partition_keys_canonicalize_signed_zero_and_nan_across_promotion() {
     let key = |value| partition_bucket_key(0, &[("k".to_owned(), Some(value))].into());
-    assert_ne!(
+    assert_eq!(
         key(ScalarValue::Float32(-0.0)),
         key(ScalarValue::Float64(0.0))
+    );
+    assert_eq!(
+        key(ScalarValue::Float64(-0.0)),
+        key(ScalarValue::Float32(0.0))
     );
     assert_eq!(
         key(ScalarValue::Float32(f32::NAN)),

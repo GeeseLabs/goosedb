@@ -386,7 +386,7 @@ fn make_wide_build_batches(
                 c_var.append_null();
             } else {
                 let v = VariantValue::string(&format!("var_{g}")).unwrap();
-                c_var.append_value(&v);
+                c_var.try_append_value(&v).unwrap();
             }
         }
 

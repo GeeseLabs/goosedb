@@ -581,7 +581,7 @@ fn gather_stored_key_col(
     col: &StoredKeyCol,
     gids: &[u32],
     backing: &Arc<Vec<StringBuffer>>,
-) -> Vector {
+) -> exn::Result<Vector, ExecError> {
     let len = gids.len();
     if len == 0 {
         return col.emit_slice(0, 0, backing);
@@ -598,7 +598,7 @@ fn gather_stored_key_col(
         return col.emit_slice(first, len, backing);
     }
 
-    match col {
+    Ok(match col {
         StoredKeyCol::Fixed { values, .. } => {
             let (raw, valid) = values.view();
             let nulls = valid.and_then(|bm| {
@@ -650,7 +650,7 @@ fn gather_stored_key_col(
                 FixedColumnRef::TimestampMicros(s) => gather_prim!(s, TimestampMicros),
                 FixedColumnRef::Decimal(s) => {
                     let DataType::Decimal(precision, scale) =
-                        col.emit_slice(0, 0, backing).data_type()
+                        col.emit_slice(0, 0, backing)?.data_type()
                     else {
                         unreachable!()
                     };
@@ -693,10 +693,12 @@ fn gather_stored_key_col(
                     if out_nulls.as_ref().is_some_and(|b| !b.is_set(row)) {
                         builder.append_null();
                     } else {
-                        builder.append_variant_bytes(views[g as usize].as_bytes(&buffers));
+                        builder
+                            .try_append_variant_bytes(views[g as usize].as_bytes(&buffers))
+                            .map_err(ExecError::from_vector)?;
                     }
                 }
-                Vector::Flat(builder.finish())
+                Vector::Flat(builder.try_finish().map_err(ExecError::from_vector)?)
             } else if *dt == DataType::Binary {
                 let mut out = MutableBuffer::with_capacity(len);
                 for &g in gids {
@@ -719,7 +721,7 @@ fn gather_stored_key_col(
                 })
             }
         }
-    }
+    })
 }
 
 struct TableEmitter<K: GroupKeyStore> {
@@ -779,14 +781,24 @@ impl<K: GroupKeyStore> TableEmitter<K> {
 }
 
 trait EmitKeyColumn: GroupKeyStore {
-    fn emit_key_col(&self, col_idx: usize, gids: &[u32], backing: &Self::EmitBacking) -> Vector;
+    fn emit_key_col(
+        &self,
+        col_idx: usize,
+        gids: &[u32],
+        backing: &Self::EmitBacking,
+    ) -> exn::Result<Vector, ExecError>;
 }
 
 impl EmitKeyColumn for I64KeyStore {
-    fn emit_key_col(&self, _col_idx: usize, gids: &[u32], backing: &()) -> Vector {
+    fn emit_key_col(
+        &self,
+        _col_idx: usize,
+        gids: &[u32],
+        backing: &(),
+    ) -> exn::Result<Vector, ExecError> {
         let len = gids.len();
         if len == 0 {
-            return self.emit_keys(0, 0, backing)[0].clone();
+            return Ok(self.emit_keys(0, 0, backing)?[0].clone());
         }
         let first = gids[0] as usize;
         let last = gids[len - 1] as usize;
@@ -797,7 +809,7 @@ impl EmitKeyColumn for I64KeyStore {
                 .enumerate()
                 .all(|(i, &g)| g as usize == first + i);
         if is_contiguous {
-            return self.emit_keys(first, len, backing)[0].clone();
+            return Ok(self.emit_keys(first, len, backing)?[0].clone());
         }
         let dt = self.config();
         let null_g = self.null_group();
@@ -823,7 +835,7 @@ impl EmitKeyColumn for I64KeyStore {
                 })
             }};
         }
-        match dt {
+        Ok(match dt {
             DataType::Int8 => gather_int!(i8, Int8),
             DataType::Int16 => gather_int!(i16, Int16),
             DataType::Int32 => gather_int!(i32, Int32),
@@ -835,7 +847,7 @@ impl EmitKeyColumn for I64KeyStore {
             DataType::Date32 => gather_int!(i32, Date32),
             DataType::TimestampMicros => gather_int!(i64, TimestampMicros),
             _ => unreachable!("non-integral key in I64KeyStore"),
-        }
+        })
     }
 }
 
@@ -845,14 +857,14 @@ impl EmitKeyColumn for Utf8KeyStore {
         _col_idx: usize,
         gids: &[u32],
         backing: &Arc<Vec<StringBuffer>>,
-    ) -> Vector {
+    ) -> exn::Result<Vector, ExecError> {
         let len = gids.len();
         if len == 0 {
-            return Vector::Flat(FlatVector::Utf8 {
+            return Ok(Vector::Flat(FlatVector::Utf8 {
                 views: AlignedBuffer::from_slice(&[]),
                 buffers: Arc::clone(backing),
                 nulls: None,
-            });
+            }));
         }
         let null_g = self.null_group();
         let nulls = null_g.and_then(|ng| {
@@ -869,11 +881,11 @@ impl EmitKeyColumn for Utf8KeyStore {
         for &g in gids {
             out.push(self.views[g as usize]);
         }
-        Vector::Flat(FlatVector::Utf8 {
+        Ok(Vector::Flat(FlatVector::Utf8 {
             views: out.freeze(),
             buffers: Arc::clone(backing),
             nulls,
-        })
+        }))
     }
 }
 
@@ -883,20 +895,24 @@ impl EmitKeyColumn for RowKeyStore {
         col_idx: usize,
         gids: &[u32],
         backing: &Vec<Arc<Vec<StringBuffer>>>,
-    ) -> Vector {
+    ) -> exn::Result<Vector, ExecError> {
         gather_stored_key_col(&self.key_cols[col_idx], gids, &backing[col_idx])
     }
 }
 
 impl<K: EmitKeyColumn> TableEmitter<K> {
-    pub fn emit_columns(&self, out_cols: &[usize], gids: &[u32]) -> Vec<Vector> {
+    pub fn emit_columns(
+        &self,
+        out_cols: &[usize],
+        gids: &[u32],
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         out_cols
             .iter()
             .map(|&col| {
                 if col < self.num_keys {
                     self.table.keys.emit_key_col(col, gids, &self.backing)
                 } else {
-                    self.emit_agg_col(col - self.num_keys, gids)
+                    Ok(self.emit_agg_col(col - self.num_keys, gids))
                 }
             })
             .collect()
@@ -1187,7 +1203,7 @@ where
                 let end = (start + bs).min(left_em.table.num_groups);
                 gids.clear();
                 gids.extend((start as u32)..(end as u32));
-                let mut cols = left_em.emit_columns(&spec.left_out_cols, &gids);
+                let mut cols = left_em.emit_columns(&spec.left_out_cols, &gids)?;
                 if right_count > 0 {
                     cols.extend(null_columns_for_slice(
                         &spec.output_schema,
@@ -1223,7 +1239,7 @@ where
                 } else {
                     Vec::new()
                 };
-                cols.extend(right_em.emit_columns(&spec.right_out_cols, &gids));
+                cols.extend(right_em.emit_columns(&spec.right_out_cols, &gids)?);
                 let batch =
                     RowVector::new_with_rows(Arc::clone(&spec.output_schema), cols, gids.len())
                         .map_err(ExecError::from_vector)?;
@@ -1258,8 +1274,8 @@ where
                     return Ok(());
                 }
                 let len = ml.len();
-                let mut cols = left_em.emit_columns(&spec.left_out_cols, ml);
-                cols.extend(right_em.emit_columns(&spec.right_out_cols, mr));
+                let mut cols = left_em.emit_columns(&spec.left_out_cols, ml)?;
+                cols.extend(right_em.emit_columns(&spec.right_out_cols, mr)?);
                 ml.clear();
                 mr.clear();
                 let batch = RowVector::new_with_rows(Arc::clone(&spec.output_schema), cols, len)
@@ -1275,7 +1291,7 @@ where
                         return Ok(());
                     }
                     let len = lo.len();
-                    let mut cols = left_em.emit_columns(&spec.left_out_cols, lo);
+                    let mut cols = left_em.emit_columns(&spec.left_out_cols, lo)?;
                     if right_count > 0 {
                         cols.extend(null_columns_for_slice(
                             &spec.output_schema,
@@ -1350,7 +1366,7 @@ where
                         } else {
                             Vec::new()
                         };
-                        cols.extend(right_em.emit_columns(&spec.right_out_cols, ro));
+                        cols.extend(right_em.emit_columns(&spec.right_out_cols, ro)?);
                         ro.clear();
                         let batch =
                             RowVector::new_with_rows(Arc::clone(&spec.output_schema), cols, len)

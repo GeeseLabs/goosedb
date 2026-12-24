@@ -95,8 +95,8 @@ fn binding_diagnostics_use_original_expression_ranges() {
             Some("T0103"),
         ),
         (
-            "SELECT TIMESTAMPTZ '2001-02-03 04:05:06.1234567+00'",
-            "'2001-02-03 04:05:06.1234567+00'",
+            "SELECT TIMESTAMPTZ '2001-02-03 04:05:06.1234567890+00'",
+            "'2001-02-03 04:05:06.1234567890+00'",
             None,
             Some("T0103"),
         ),

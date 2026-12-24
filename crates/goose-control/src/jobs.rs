@@ -2664,13 +2664,14 @@ fn bind_typed_param(
         "UINT16" => "UINT16",
         "UINT32" => "UINT32",
         "UINT64" => "UINT64",
-        "FLOAT" | "FLOAT32" | "REAL" => "FLOAT",
-        "DOUBLE" | "FLOAT64" => "DOUBLE",
+        "FLOAT" | "FLOAT4" | "FLOAT32" | "REAL" => "REAL",
+        "DOUBLE" | "FLOAT8" | "FLOAT64" => "DOUBLE",
         "STRING" | "VARCHAR" | "TEXT" => "VARCHAR",
         "DATE" => "DATE",
         "TIMESTAMP" => "TIMESTAMP",
         "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => "TIMESTAMPTZ",
-        "BINARY" | "VARBINARY" | "BLOB" => "VARBINARY",
+        "BINARY" | "VARBINARY" | "BLOB" | "BYTEA" => "VARBINARY",
+        "VARIANT" | "JSON" | "JSONB" => "VARIANT",
         _ => {
             exn::bail!(ControlError::invalid_request(format!(
                 "Unsupported parameter type '{raw_type}' for parameter '{name}'"
@@ -2702,7 +2703,7 @@ fn bind_typed_param(
         "UINT16" => parse_uint_param::<u16>(name, value, "UINT16"),
         "UINT32" => parse_uint_param::<u32>(name, value, "UINT32"),
         "UINT64" => parse_uint_param::<u64>(name, value, "UINT64"),
-        "FLOAT" => parse_float_param::<f32>(name, value, "FLOAT"),
+        "REAL" => parse_float_param::<f32>(name, value, "REAL"),
         "DOUBLE" => parse_float_param::<f64>(name, value, "DOUBLE"),
         "VARCHAR" => {
             let Some(s) = value.as_str() else {
@@ -2751,6 +2752,15 @@ fn bind_typed_param(
                 )));
             }
             Ok(format!("X'{hex}'"))
+        }
+        "VARIANT" => {
+            let json_text = value.to_string();
+            goose_ir::variant::parse_json(&json_text).map_err(|e| {
+                ControlError::invalid_request(format!(
+                    "Invalid VARIANT value for parameter '{name}': {e}"
+                ))
+            })?;
+            Ok(format!("PARSE_JSON('{}')", json_text.replace('\'', "''")))
         }
         _ => unreachable!(),
     }
@@ -2959,7 +2969,7 @@ fn validate_decimal_literal(
             Ok((p, s))
         }
         DecimalSpec::Auto => {
-            let total = sig_int.max(1).saturating_add(frac_len);
+            let total = sig_int.saturating_add(frac_len).max(1);
             if total > 38 || frac_len > 38 {
                 exn::bail!(ControlError::invalid_request(format!(
                     "DECIMAL value '{raw}' exceeds maximum precision 38 for parameter '{name}'"
@@ -2971,13 +2981,18 @@ fn validate_decimal_literal(
 }
 
 fn validate_iso_date(s: &str) -> Option<()> {
-    let bytes = s.as_bytes();
-    if bytes.len() != 10
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !bytes[0..4].iter().all(u8::is_ascii_digit)
-        || !bytes[5..7].iter().all(u8::is_ascii_digit)
-        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let mut parts = body.split('-');
+    let year = parts.next()?;
+    let month = parts.next()?;
+    let day = parts.next()?;
+    if parts.next().is_some()
+        || year.len() < 4
+        || month.len() != 2
+        || day.len() != 2
+        || !year.bytes().all(|b| b.is_ascii_digit())
+        || !month.bytes().all(|b| b.is_ascii_digit())
+        || !day.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
@@ -3006,7 +3021,7 @@ fn validate_iso_time(s: &str) -> Option<()> {
         return None;
     }
     if let Some(f) = frac
-        && (f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()))
+        && (f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit()))
     {
         return None;
     }

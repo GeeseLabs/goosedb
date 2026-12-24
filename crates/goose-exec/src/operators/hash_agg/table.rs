@@ -626,7 +626,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             let mut start = 0usize;
             while start < total {
                 let len = (total - start).min(b_size);
-                let mut cols = self.keys.emit_keys_direct(start, len, &row_backing);
+                let mut cols = self.keys.emit_keys_direct(start, len, &row_backing)?;
                 cols.extend(self.accs.emit_columns(start, len, mode.clone())?);
                 on_batch(
                     RowVector::new_with_rows(Arc::clone(output_schema), cols, len)
@@ -640,7 +640,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         let mut start = 0usize;
         while start < total {
             let len = (total - start).min(b_size);
-            let mut cols = self.keys.emit_keys(start, len, &backing);
+            let mut cols = self.keys.emit_keys(start, len, &backing)?;
             cols.extend(self.accs.emit_columns(start, len, mode.clone())?);
             on_batch(
                 RowVector::new_with_rows(Arc::clone(output_schema), cols, len)

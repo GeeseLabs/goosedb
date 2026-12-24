@@ -330,7 +330,7 @@ fn test_concrete_vector_decimal_meta_and_macroweave_macros() {
     let big_v = goose_ir::variant::parse_json(&big_json).unwrap();
     let mut big_b = VariantVectorBuilder::with_capacity(64);
     for _ in 0..64 {
-        big_b.append_value(&big_v);
+        big_b.try_append_value(&big_v).unwrap();
     }
     let big_flat = Vector::Flat(big_b.finish());
     let taken = big_flat.take(&[0, 1]);

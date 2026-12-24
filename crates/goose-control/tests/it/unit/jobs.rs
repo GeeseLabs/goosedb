@@ -311,6 +311,87 @@ fn binds_only_parameter_tokens_and_keeps_strings_as_one_value() {
 }
 
 #[test]
+fn typed_params_preserve_float32_variant_binary_aliases_and_decimal38_38() {
+    let c = ControlPlane::new(Default::default());
+    for ty in ["FLOAT", "FLOAT32", "FLOAT4", "REAL"] {
+        for val in [json!(1.5), Value::Null] {
+            let bound = bind_params(
+                "SELECT $v AS f",
+                &BTreeMap::from([("v".into(), json!({"type": ty, "value": val}))]),
+            )
+            .unwrap();
+            let q = c.execute_sql(&bound, Some(1)).unwrap();
+            assert_eq!(
+                q.schema.field(0).data_type,
+                goose_ir::DataType::Float32,
+                "typed param {ty} ({val}) must bind to Float32"
+            );
+        }
+    }
+
+    for (ty, val, expected_typeof) in [
+        ("VARIANT", json!({"a": 1, "k": "it's ok"}), "object"),
+        ("JSON", json!([1, true, null]), "array"),
+        ("JSONB", json!("hello"), "varchar"),
+        ("VARIANT", json!(42), "integer"),
+        ("VARIANT", Value::Null, "null"),
+    ] {
+        let bound = bind_params(
+            "SELECT $v AS v, COALESCE(VARIANT_TYPEOF($v), 'null') AS t",
+            &BTreeMap::from([("v".into(), json!({"type": ty, "value": val}))]),
+        )
+        .unwrap();
+        let q = c.execute_sql(&bound, Some(1)).unwrap();
+        assert_eq!(q.schema.field(0).data_type, goose_ir::DataType::Variant);
+        assert_eq!(q.rows[0][1], json!(expected_typeof));
+    }
+
+    for ty in ["BYTEA", "BLOB", "BINARY", "VARBINARY"] {
+        let bound = bind_params(
+            "SELECT $b AS b",
+            &BTreeMap::from([("b".into(), json!({"type": ty, "value": "0x01ff"}))]),
+        )
+        .unwrap();
+        let q = c.execute_sql(&bound, Some(1)).unwrap();
+        assert_eq!(q.schema.field(0).data_type, goose_ir::DataType::Binary);
+    }
+
+    let frac38 = "0.12345678901234567890123456789012345678";
+    let bound = bind_params(
+        "SELECT $d AS d",
+        &BTreeMap::from([("d".into(), json!({"type": "DECIMAL", "value": frac38}))]),
+    )
+    .unwrap();
+    let q = c.execute_sql(&bound, Some(1)).unwrap();
+    assert_eq!(
+        q.schema.field(0).data_type,
+        goose_ir::DataType::Decimal(38, 38)
+    );
+    assert_eq!(q.rows[0][0], json!(frac38));
+    assert!(
+        bind_params(
+            "SELECT $d",
+            &BTreeMap::from([(
+                "d".into(),
+                json!({"type": "DECIMAL", "value": "1.12345678901234567890123456789012345678"})
+            )]),
+        )
+        .is_err()
+    );
+
+    let bound = bind_params(
+        "SELECT $ts AS ts",
+        &BTreeMap::from([(
+            "ts".into(),
+            json!({"type": "TIMESTAMPTZ", "value": "2024-01-15t12:34:56.123456789+0800"}),
+        )]),
+    )
+    .unwrap();
+    let q = c.execute_sql(&bound, Some(1)).unwrap();
+    assert_eq!(q.rows[0][0], json!("2024-01-15 04:34:56.123456"));
+}
+
+#[test]
 fn expired_deadline_skips_preflight_and_returns_timeout() {
     let control = ControlPlane::new(Default::default());
     let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();

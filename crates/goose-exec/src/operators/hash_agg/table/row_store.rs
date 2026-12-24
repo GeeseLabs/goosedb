@@ -1193,12 +1193,35 @@ impl RowTupleStore {
         }
     }
 
+    #[inline(always)]
+    fn try_for_each_row_in_range<E>(
+        &self,
+        start: usize,
+        end: usize,
+        mut f: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let rpp = self.layout.rows_per_page;
+        let rw = self.layout.row_width;
+        let mut gid = start;
+        while gid < end {
+            let page_idx = gid >> self.layout.page_shift;
+            let in_page = gid & self.layout.page_mask;
+            let take = (end - gid).min(rpp - in_page);
+            let bytes = &self.pages[page_idx][in_page * rw..(in_page + take) * rw];
+            for slot in bytes.chunks_exact(rw) {
+                f(slot)?;
+            }
+            gid += take;
+        }
+        Ok(())
+    }
+
     pub(super) fn emit_slice(
         &self,
         start: usize,
         len: usize,
         backing: &Arc<Vec<StringBuffer>>,
-    ) -> Vec<Vector> {
+    ) -> exn::Result<Vec<Vector>, crate::error::ExecError> {
         let end = start + len;
         let num_cols = self.layout.kinds.len();
         let mut out = Vec::with_capacity(num_cols);
@@ -1409,19 +1432,25 @@ impl RowTupleStore {
                 }
                 RowKeyKind::Variant => {
                     let mut builder = VariantVectorBuilder::with_capacity(len);
-                    self.for_each_row_in_range(start, end, |s| {
+                    self.try_for_each_row_in_range(start, end, |s| {
                         if may_null && is_null_bit(s, col_idx) {
                             builder.append_null();
+                            Ok(())
                         } else {
                             let v = read_view(s, off);
-                            builder.append_variant_bytes(v.as_bytes(backing));
+                            builder.try_append_variant_bytes(v.as_bytes(backing))
                         }
-                    });
-                    Vector::Flat(builder.finish())
+                    })
+                    .map_err(crate::error::ExecError::from_vector)?;
+                    Vector::Flat(
+                        builder
+                            .try_finish()
+                            .map_err(crate::error::ExecError::from_vector)?,
+                    )
                 }
             };
             out.push(vec);
         }
-        out
+        Ok(out)
     }
 }

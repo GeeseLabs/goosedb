@@ -264,15 +264,18 @@ pub fn cast_vector_with_active(
         )));
     }
     let source = vec.data_type();
+    if source == *target {
+        return vec.clone().with_active_rows(active);
+    }
+    if !goose_ir::is_cast_supported(&source, target) {
+        exn::bail!(unsupported(&source, target));
+    }
     if len == 0
         || *target == DataType::Null
         || source == DataType::Null
         || active.is_some_and(|mask| !mask.any_set())
     {
         return Ok(Vector::new_null(target.clone(), len));
-    }
-    if source == *target {
-        return vec.clone().with_active_rows(active);
     }
     if let Vector::Constant(constant) = vec {
         let value = match constant.value().cast_to(target) {
@@ -504,12 +507,13 @@ pub fn cast_vector_with_active(
                             .map(Some)
                             .map_err(|e| VectorError::from(e).into());
                     }
-                    value => {
+                    CastValue::Float32(_) | CastValue::Float64(_) => {
                         format_value(value, &mut scratch);
                         return decimal::parse_coefficient(&scratch, p, s)
                             .map(Some)
                             .map_err(|e| VectorError::from(e).into());
                     }
+                    _ => return Err(unsupported(&source, target).into()),
                 };
                 let coefficient =
                     decimal::rescale(coefficient, input_scale, s).map_err(VectorError::from)?;

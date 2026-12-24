@@ -213,18 +213,20 @@ fn view_builders_distinguish_empty_values_from_nulls() {
     let one = VariantValue::uint(1);
     let text = VariantValue::string("").unwrap();
     let mut builder = VariantBuilderAdapter::with_capacity(3);
-    builder.append(one.as_ref());
+    builder.try_append(one.as_ref()).unwrap();
     builder.append_null();
-    builder.append(text.as_ref());
-    let flat = builder.finish();
+    builder.try_append(text.as_ref()).unwrap();
+    let flat = builder.try_finish().unwrap();
     let vv = flat.view::<VariantType>().unwrap();
     assert!(matches!(vv.get(0), Some(VariantRef::UInt(1))));
     assert!(vv.is_null(1));
     assert!(matches!(vv.get(2), Some(VariantRef::String(""))));
     // A Variant JSON null is a value, not a SQL NULL.
     let mut builder = VariantBuilderAdapter::with_capacity(1);
-    builder.append(VariantValue::json_null().as_ref());
-    let flat = builder.finish();
+    builder
+        .try_append(VariantValue::json_null().as_ref())
+        .unwrap();
+    let flat = builder.try_finish().unwrap();
     assert!(!flat.is_null(0));
     assert!(matches!(
         flat.view::<VariantType>().unwrap().get(0),
