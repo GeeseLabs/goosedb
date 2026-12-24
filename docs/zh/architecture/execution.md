@@ -1,0 +1,41 @@
+---
+title: "7. Morsel 驱动执行引擎"
+description: goose-exec 如何在一台机器上高效运行物理计划——存储 Trait 抽象、2.5 ms WFQ 共享线程池、尾部扫描窃取、缓存友好聚合/关联内核与信用流控。
+source: /architecture/execution
+---
+
+# 7. Morsel 驱动执行引擎
+
+传统火山模型逐行虚函数调用、每查询绑死 OS 线程的做法在现代多核机器上有两大死穴：逐行分发让 CPU 流水线空转，而独占线程会让一条重型扫描轻松饿死同机上的交互查询。
+
+**`goose-exec`** 采用 **Morsel 驱动、全向量化、原生多租户**执行模型：把表扫描切分为细粒度的 *morsel*（Parquet 行组或 `.goose` 条带的行切片），让所有并发查询的流水线驱动（Driver）共享同一个由加权公平队列（WFQ）仲裁的线程池。
+
+<ArchDiagram id="morsel-execution-engine" />
+
+## 五个存储 Trait：零 I/O 隔离边界
+
+核心执行引擎从不直接打开文件或网络套接字，所有外部读写通过 **`goose-vector::source`** 中的五个 Trait 进入，由 `goose-io` 实现并由 `goose-dataframe`/`goose-control` 注入：
+`TableSource`（按 Morsel 扫描与尾部窃取）、`SinkRuntime`（写出结果）、`SpillRuntime`（外部落盘）、`ShuffleStore`（分布式 Shuffle）与 `WorkerStorageProvider`（Worker 阶段存储绑定）。
+
+## 2.5 ms WFQ 调度与尾部工作窃取
+
+- **共享线程池（`MorselThreadPool` + `WfqClock`）**：每个查询携带租户标签 `TenantTag` 与调度权重。驱动每执行一个 **2.5 ms 时间片**（`DEFAULT_CPU_QUANTUM_NS`）检查一次 `should_yield()`（无争用路径仅耗时 **~1 ns**）；争用时挂起等待轮次，并由带代际编号的 `DriverSignal` 唤醒，彻底消除陈旧唤醒误判。这套 WFQ 模型在 CPU、设备 I/O（[第 9 章](./storage.md)）与集群准入（[第 15 章](./security.md)）三层保持统一。
+- **扫描尾部窃取（`split_scan_tail`）**：接近扫描尾声时，空闲驱动可在对齐的 Parquet 页边界切走慢分片的剩余行，并**原子移交对应的 `MemoryReservation`**，消除多核长尾且绝不双重记账。
+
+## 核心向量化算子设计
+
+- **哈希聚合（`AggHashTable<K>`）**：按 Key 宽度特化列式紧致存储；字符串 Key 内联高位哈希标签（`TAG_SLOTS`）避免无效比较；`StringArena` 直接接管稠密输入 Slab 减少拷贝；字符串 `MIN`/`MAX` 通过 `ViewExtrema` 零拷贝借用视图；重复整型 Key 批内预聚合；`COUNT(DISTINCT)` 区分窄整型连续表与 UTF-8 64 KiB 页；规划器证明输入唯一时走 `StreamStep::UniqueGroup` 免建表直出。
+- **哈希关联与延迟物化（`HashJoinTable`、`AsofJoin`、`SubqueryJoin`）**：支持 `IS NOT DISTINCT FROM`、唯一键并行直索引/平表构建、关联内融合 Decimal 乘积、匹配后再投影残余列；当唯一键 Join 衔接 `HashAgg -> TopN` 时，甚至跨多跳延迟到最终排名阶段再融合取回负载列。外/半连接使用连续 `WitnessGroups`。
+- **窗口、排序与 Top-N**：无 `ORDER BY` 的整分区 Decimal 窗口直接广播标量；`Sort` 做前导位归一化并支持拉取式外部归并（`MergeCursor`、`SortOutput`）；`TopN` 维护有界堆避免全量排序。
+- **运行时过滤器**：Join 构建侧实时产出 Bitset、布隆过滤器、Zone Map 或兄弟聚合键域，反向回推至扫描层提前跳块（跨阶段版本见 [第 11 章](./distributed.md)）。
+
+## 输出边界与单批信用流控
+
+完成态聚合与物化根节点经由统一输出调度器协调顺序、写入并发、内存预算与取消检查（无序 Hash Exchange 多写并行，有序/流式保留单写）。本地流式读取（`QueryStream`）向结果生产者授予**恰好 1 个批次的信用**：调用方暂停消费时，生产者自动挂起释放线程给其他查询；每个上下文按 CPU 核数最多缓存 1 个空闲生产者以便复用。
+
+## 代码入口与延伸阅读
+
+- `crates/goose-exec/src/morsel.rs`、`pool.rs`、`engine.rs`、`operators/`（`hash_agg/`、`hash_join/`、`window/`、`sort/`）
+- `crates/goose-ir/src/wfq.rs`、`crates/goose-vector/src/source.rs`、`runtime_filter/`
+- 工程博客：[单机性能（上）：SF100 121 条查询对标](../blog/2026/single-node-performance.md) · [16 核只跑满 1 核：到底谁在占着 CPU？](../blog/2026/thread-heat.md)
+- **上一章：** [← 6. 物理规划](./physical-plan.md) · **下一章：** [8. 内存预算与外部落盘 →](./memory.md)
