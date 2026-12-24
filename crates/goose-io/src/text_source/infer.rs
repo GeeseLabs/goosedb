@@ -129,13 +129,13 @@ pub(super) fn infer_schema_from_sample(
             let mut cursor = CsvCursor::new(sample, options.delimiter_for(format), options);
             cursor
                 .skip_records(options.skip_leading_records, options.ignore_errors)
-                .map_err(|e| super::wrap_csv_error(file_key, cursor.record_line, e))?;
+                .map_err(|e| super::wrap_csv_error(file_key, Some(cursor.record_line), e))?;
             let headers = csv_columns(&mut cursor, options)
-                .map_err(|e| super::wrap_csv_error(file_key, cursor.record_line, e))?;
+                .map_err(|e| super::wrap_csv_error(file_key, Some(cursor.record_line), e))?;
             if truncated && cursor.pos == sample.len() {
                 exn::bail!(IoError::data_corruption(super::format_csv_error(
                     file_key,
-                    cursor.record_line,
+                    Some(cursor.record_line),
                     "CSV header exceeds schema sample budget",
                 )));
             }
@@ -156,7 +156,12 @@ pub(super) fn infer_schema_from_sample(
                         if fields.len() == 1
                             && num_cols > 1
                             && !fields.quoted(0)
-                            && fields.get(sample, 0)?.is_empty()
+                            && fields
+                                .get(sample, 0)
+                                .map_err(|e| {
+                                    super::wrap_csv_error(file_key, Some(cursor.record_line), e)
+                                })?
+                                .is_empty()
                         {
                             continue;
                         }
@@ -175,7 +180,7 @@ pub(super) fn infer_schema_from_sample(
                             }
                             if i < fields.len() {
                                 let raw = fields.get(sample, i).map_err(|e| {
-                                    super::wrap_csv_error(file_key, cursor.record_line, e)
+                                    super::wrap_csv_error(file_key, Some(cursor.record_line), e)
                                 })?;
                                 if fields.quoted(i) {
                                     *t_slot = t_slot.merge_for(InferredType::Utf8, false);
@@ -202,7 +207,9 @@ pub(super) fn infer_schema_from_sample(
                         // Sample prefix may have truncated mid-record at 2 MiB; stop sampling.
                         break;
                     }
-                    Err(e) => return Err(super::wrap_csv_error(file_key, cursor.record_line, e)),
+                    Err(e) => {
+                        return Err(super::wrap_csv_error(file_key, Some(cursor.record_line), e));
+                    }
                 }
             }
             Ok(headers

@@ -236,7 +236,7 @@ impl CsvFiles {
                 {
                     exn::bail!(IoError::data_corruption(format_csv_error(
                         &active.template.file_key,
-                        1,
+                        Some(1),
                         "CSV/TSV file has no header row",
                     )));
                 }
@@ -428,7 +428,7 @@ impl CsvFile {
             let mut fields = CsvRecord::default();
             if !cursor
                 .next_fields(&mut fields, !options.has_header() && options.ignore_errors)
-                .map_err(|e| wrap_csv_error(&self.template.file_key, cursor.record_line, e))?
+                .map_err(|e| wrap_csv_error(&self.template.file_key, Some(cursor.record_line), e))?
             {
                 return Ok(None);
             }
@@ -458,7 +458,7 @@ impl CsvFile {
         let mut morsel = self.template.clone();
         morsel.byte_start = start;
         morsel.byte_end = end;
-        morsel.csv_start_line = start_line;
+        morsel.csv_start_line = Some(start_line);
         morsel.file_col_count = columns.count;
         morsel.csv_positions = columns.positions.clone();
         morsel.buffered_text = Some(raw);

@@ -1764,5 +1764,124 @@ fn csv_null_padding_default_false_and_errors_report_file_and_line() {
         "{type_err}"
     );
 
+    // 5. Distributed TextStageFile preserves stripe start lines for non-first stripes; legacy
+    //    frames without start lines omit `at line` instead of fabricating `at line 1`.
+    let _ = source.plan_morsels(None, &[], 64).unwrap();
+    let wire = source.encode_stage_source(&[]).unwrap().unwrap();
+    let worker =
+        goose_io::stage_scan::decode_stage_source("multi", source.schema(), &wire, vec![]).unwrap();
+    let (worker_morsels, _) = worker.plan_morsels(None, &[], 64).unwrap();
+    assert!(worker_morsels.len() >= 2, "expected multiple stripes");
+    let worker_err = worker_morsels
+        .iter()
+        .try_for_each(|m| worker.read_morsel(m, 64).map(|_| ()))
+        .unwrap_err();
+    assert!(
+        worker_err.message.contains(&multi_str) && worker_err.message.contains("at line 5"),
+        "{worker_err}"
+    );
+
+    let (mut payload, blobs, http) =
+        goose_io::test_utils::stage_scan::decode_io_stage_scan(&wire).unwrap();
+    let goose_io::test_utils::stage_scan::IoStageScanPayload::Text(ref mut text_scan) = payload
+    else {
+        panic!("expected TextStageScan payload");
+    };
+    assert!(
+        text_scan.files[0]
+            .csv_stripe_start_lines
+            .as_ref()
+            .is_some_and(|lines| lines.len() >= 2),
+        "expected serialized csv_stripe_start_lines"
+    );
+    text_scan.files[0].csv_stripe_start_lines = None;
+    let legacy_wire =
+        goose_io::test_utils::stage_scan::encode_io_stage_scan(&payload, &blobs, http).unwrap();
+    let legacy_worker =
+        goose_io::stage_scan::decode_stage_source("multi", source.schema(), &legacy_wire, vec![])
+            .unwrap();
+    let (legacy_morsels, _) = legacy_worker.plan_morsels(None, &[], 64).unwrap();
+    let legacy_err = legacy_morsels
+        .iter()
+        .try_for_each(|m| legacy_worker.read_morsel(m, 64).map(|_| ()))
+        .unwrap_err();
+    assert!(
+        legacy_err.message.contains(&multi_str) && !legacy_err.message.contains("at line "),
+        "{legacy_err}"
+    );
+
+    // 6. Explicit column_types fail closed when a column name does not match the CSV schema
+    //    (including header=false with custom names), while allow_unmatched_column_types opts out.
+    let ids_path = dir.join("ids.csv");
+    std::fs::write(&ids_path, "order_no,amount\n02139,10.25\n").unwrap();
+    let ids_str = ids_path.to_string_lossy().into_owned();
+    let mut bad_override = TextScanOptions::default();
+    bad_override
+        .column_types
+        .insert("order_id".into(), DataType::Utf8);
+    let unknown_file_err = TextTableSource::open_locations_with_options(
+        "ids",
+        vec![ids_str.clone()],
+        Some(TextFormat::Csv),
+        bad_override.clone(),
+        Default::default(),
+    )
+    .err()
+    .expect("unknown column override should fail closed");
+    assert_eq!(unknown_file_err.code, goose_ir::ErrorCode::InvalidSql);
+    assert!(
+        unknown_file_err.message.contains("order_id")
+            && unknown_file_err.message.contains("order_no")
+            && unknown_file_err.message.contains("amount"),
+        "{unknown_file_err}"
+    );
+    let unknown_bytes_err = TextTableSource::open_input_bytes(
+        "ids_bytes",
+        b"order_no,amount\n02139,10.25\n".as_slice().into(),
+        Some(TextFormat::Csv),
+        bad_override.clone(),
+    )
+    .err()
+    .expect("unknown column override on bytes should fail closed");
+    assert_eq!(unknown_bytes_err.code, goose_ir::ErrorCode::InvalidSql);
+    assert!(
+        unknown_bytes_err.message.contains("order_id"),
+        "{unknown_bytes_err}"
+    );
+
+    let mut no_header_bad = TextScanOptions {
+        has_header: Some(false),
+        ..Default::default()
+    };
+    no_header_bad
+        .column_types
+        .insert("order_no".into(), DataType::Utf8);
+    let no_header_err = TextTableSource::open_locations_with_options(
+        "ids_no_header",
+        vec![ids_str.clone()],
+        Some(TextFormat::Csv),
+        no_header_bad,
+        Default::default(),
+    )
+    .err()
+    .expect("header=false with non-columnN override should fail closed");
+    assert_eq!(no_header_err.code, goose_ir::ErrorCode::InvalidSql);
+    assert!(
+        no_header_err.message.contains("order_no") && no_header_err.message.contains("column0"),
+        "{no_header_err}"
+    );
+
+    bad_override.allow_unmatched_column_types = true;
+    assert!(
+        TextTableSource::open_locations_with_options(
+            "ids_hint",
+            vec![ids_str],
+            Some(TextFormat::Csv),
+            bad_override,
+            Default::default(),
+        )
+        .is_ok()
+    );
+
     std::fs::remove_dir_all(dir).unwrap();
 }

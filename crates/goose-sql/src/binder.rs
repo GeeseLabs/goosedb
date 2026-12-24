@@ -389,6 +389,12 @@ pub enum SqlStatement {
     },
 }
 
+#[derive(Clone)]
+pub(super) enum InsertCsvHint {
+    ByName(Vec<(String, goose_ir::DataType)>),
+    ByPosition(Vec<goose_ir::DataType>),
+}
+
 pub struct SqlBinder<'a> {
     provider: &'a dyn SchemaProvider,
     named_windows: std::collections::HashMap<String, crate::syntax::ast::WindowSpec>,
@@ -400,6 +406,7 @@ pub struct SqlBinder<'a> {
     sample_fallback_dataset: Option<String>,
     statement_time: std::rc::Rc<std::cell::Cell<Option<i64>>>,
     folded_relation: std::rc::Rc<std::cell::Cell<bool>>,
+    insert_csv_hint: Option<InsertCsvHint>,
 }
 
 impl<'a> SqlBinder<'a> {
@@ -415,6 +422,7 @@ impl<'a> SqlBinder<'a> {
             sample_fallback_dataset: None,
             statement_time: Default::default(),
             folded_relation: Default::default(),
+            insert_csv_hint: None,
         }
     }
 
@@ -430,6 +438,7 @@ impl<'a> SqlBinder<'a> {
             sample_fallback_dataset: self.sample_fallback_dataset.clone(),
             statement_time: std::rc::Rc::clone(&self.statement_time),
             folded_relation: self.folded_relation.clone(),
+            insert_csv_hint: None,
         }
     }
 

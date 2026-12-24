@@ -313,7 +313,50 @@ impl SqlBinder<'_> {
                 .iceberg_summary_properties
                 .extend(parsed.options.iceberg_summary_properties);
         }
-        let input_plan = self.bind_query(source)?;
+        let csv_hint = if is_passthrough_select_star(source)
+            && let Some(target_schema) = self.provider.table_schema_checked(&table_name)?
+        {
+            if by_name {
+                Some(super::InsertCsvHint::ByName(
+                    target_schema
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.data_type.clone()))
+                        .collect(),
+                ))
+            } else if !columns.is_empty() {
+                let mut positional = Vec::with_capacity(columns.len());
+                let mut all_found = true;
+                for col in columns {
+                    let col_name = super::expr::object_name_str(col);
+                    if let Some(field) = target_schema
+                        .fields
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case(&col_name))
+                    {
+                        positional.push(field.data_type.clone());
+                    } else {
+                        all_found = false;
+                        break;
+                    }
+                }
+                all_found.then_some(super::InsertCsvHint::ByPosition(positional))
+            } else {
+                Some(super::InsertCsvHint::ByPosition(
+                    target_schema
+                        .fields
+                        .iter()
+                        .map(|f| f.data_type.clone())
+                        .collect(),
+                ))
+            }
+        } else {
+            None
+        };
+        let prev_hint = std::mem::replace(&mut self.insert_csv_hint, csv_hint);
+        let bound_source = self.bind_query(source);
+        self.insert_csv_hint = prev_hint;
+        let input_plan = bound_source?;
         let write_mode = if overwrite {
             SinkWriteMode::Overwrite
         } else {
@@ -418,7 +461,7 @@ impl SqlBinder<'_> {
             .map_err(SqlError::from)?;
         self.validate_registered_format(&options.format)?;
         let input = match source {
-            CopySource::Query(query) => widen_ctas_nullability(self.bind_query(&query)?)?,
+            CopySource::Query(query) => self.bind_query(&query)?,
             CopySource::Table(id) => {
                 let name = super::expr::object_name_str(&id);
                 let folded = super::scope::fold_unquoted_parts(&id);
@@ -690,7 +733,7 @@ impl SqlBinder<'_> {
                 } else {
                     for field in &target_schema.fields {
                         file_options.push((
-                            "column_type".to_owned(),
+                            "column_type_hint".to_owned(),
                             format!("{}={}", field.name, field.data_type),
                         ));
                     }
@@ -1303,7 +1346,34 @@ fn align_expr_to_field(expr: Expr, src_type: &DataType, target: &Field) -> Expr 
     }
 }
 
-fn infer_copy_from_format(location: &str) -> Option<String> {
+fn is_passthrough_select_star(query: &crate::syntax::ast::Query) -> bool {
+    if query.with.is_some() {
+        return false;
+    }
+    let crate::syntax::ast::SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    if select.from.len() != 1
+        || !select.from[0].joins.is_empty()
+        || !matches!(select.group_by, crate::syntax::ast::GroupByExpr::Expressions(ref exprs) if exprs.is_empty())
+        || select.having.is_some()
+        || select.projection.len() != 1
+    {
+        return false;
+    }
+    matches!(
+        &select.projection[0],
+        crate::syntax::ast::SelectItem::Wildcard(opts)
+            if opts.columns_pattern.is_none()
+                && opts.opt_ilike.is_none()
+                && opts.opt_exclude.is_none()
+                && opts.opt_except.is_none()
+                && opts.opt_replace.is_none()
+                && opts.opt_rename.is_none()
+    )
+}
+
+pub(super) fn infer_copy_from_format(location: &str) -> Option<String> {
     let clean = location.trim().split(['?', '#']).next().unwrap_or(location);
     let lower = clean.to_ascii_lowercase();
     let stripped = lower

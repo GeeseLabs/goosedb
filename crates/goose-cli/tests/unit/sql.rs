@@ -395,4 +395,175 @@ fn csv_copy_from_lossless_types_ctas_nullable_and_goose_copy_append_by_name() {
             ],
         ]
     );
+
+    // 5. `read_csv(..., columns => {'missing': 'VARCHAR'})` fails closed on unknown column names.
+    let unknown_col_err = sql
+        .execute(
+            &format!(
+                "SELECT * FROM read_csv('{}', columns => {{'order_id': 'VARCHAR'}})",
+                ids_csv.display()
+            ),
+            false,
+            &cancel,
+        )
+        .err()
+        .expect("unknown column override should fail");
+    assert!(
+        unknown_col_err.message.contains("order_id")
+            && unknown_col_err.message.contains("order_no"),
+        "{unknown_col_err}"
+    );
+
+    // 6. Both local `goose copy --append` and `INSERT INTO ... BY NAME SELECT * FROM './m.csv'`
+    //    preserve DECIMAL(18, 2), leading-zero VARCHAR ('02139'), and trailing-zero VARCHAR
+    //    ('1.10') under reordered CSV headers without float64 precision loss.
+    let metrics_csv = dir.path().join("m.csv");
+    std::fs::write(
+        &metrics_csv,
+        "amount,rate,zip\n99999999999999.99,1.10,02139\n",
+    )
+    .unwrap();
+    sql.execute(
+        "CREATE TABLE metrics (zip VARCHAR, rate VARCHAR, amount DECIMAL(18, 2))",
+        false,
+        &cancel,
+    )
+    .unwrap();
+    let append_out = std::process::Command::new(bin)
+        .args([
+            "copy",
+            metrics_csv.to_str().unwrap(),
+            "metrics",
+            "-w",
+            ws.to_str().unwrap(),
+            "--append",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        append_out.status.success(),
+        "goose copy --append failed: {}",
+        String::from_utf8_lossy(&append_out.stderr)
+    );
+    sql.execute(
+        &format!(
+            "INSERT INTO metrics BY NAME SELECT * FROM '{}'",
+            metrics_csv.display()
+        ),
+        false,
+        &cancel,
+    )
+    .unwrap();
+    let metrics = sql
+        .execute(
+            "SELECT zip, rate, CAST(amount AS VARCHAR) FROM metrics",
+            false,
+            &cancel,
+        )
+        .unwrap();
+    let m_rows: Vec<_> = metrics
+        .batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(move |i| b.get_row(i)))
+        .collect();
+    assert_eq!(
+        m_rows,
+        vec![
+            vec![
+                goose_ir::ScalarValue::Utf8("02139".into()),
+                goose_ir::ScalarValue::Utf8("1.10".into()),
+                goose_ir::ScalarValue::Utf8("99999999999999.99".into()),
+            ],
+            vec![
+                goose_ir::ScalarValue::Utf8("02139".into()),
+                goose_ir::ScalarValue::Utf8("1.10".into()),
+                goose_ir::ScalarValue::Utf8("99999999999999.99".into()),
+            ],
+        ]
+    );
+
+    // 7. Remote `--connect` `goose copy --append` also preserves DECIMAL(18, 2), '02139', '1.10',
+    //    and reordered CSV headers end-to-end against a live coordinator.
+    let remote_wh = dir.path().join("remote_warehouse");
+    std::fs::create_dir_all(&remote_wh).unwrap();
+    let server_cfg = dir.path().join("server.toml");
+    std::fs::write(
+        &server_cfg,
+        format!(
+            "version = 1\n[defaults]\ncatalog = \"lake\"\n[catalogs.lake]\ntype = \"directory\"\nuri = {:?}\nread_only = false\n",
+            remote_wh.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let mut server = std::process::Command::new(bin)
+        .args([
+            "serve",
+            "--http",
+            "127.0.0.1:0",
+            "--workspace",
+            server_cfg.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = server.stderr.take().unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let mut ready_tx = Some(ready_tx);
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if let Some(url) = line.trim_start().strip_prefix("Console & HTTP API : ")
+                && let Some(tx) = ready_tx.take()
+            {
+                let _ = tx.send(url.trim_end_matches('/').to_owned());
+            }
+        }
+    });
+    let endpoint = ready_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("coordinator should report HTTP endpoint");
+    let run_remote = |args: &[&str]| {
+        let output = std::process::Command::new(bin).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "goose {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run_remote(&[
+        "sql",
+        "--connect",
+        &endpoint,
+        "-c",
+        "CREATE TABLE lake.remote_metrics (zip VARCHAR, rate VARCHAR, amount DECIMAL(18, 2))",
+    ]);
+    run_remote(&[
+        "copy",
+        metrics_csv.to_str().unwrap(),
+        "lake.remote_metrics",
+        "--connect",
+        &endpoint,
+        "--append",
+    ]);
+    let remote_json = run_remote(&[
+        "sql",
+        "--connect",
+        &endpoint,
+        "--format",
+        "jsonl",
+        "-c",
+        "SELECT zip, rate, CAST(amount AS VARCHAR) AS amount FROM lake.remote_metrics",
+    ]);
+    let _ = server.kill();
+    let _ = server.wait();
+    assert_eq!(
+        remote_json.trim(),
+        r#"{"zip":"02139","rate":"1.10","amount":"99999999999999.99"}"#
+    );
 }

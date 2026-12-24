@@ -2106,14 +2106,34 @@ fn copy_from_pushes_column_types_and_read_csv_supports_columns_option() {
         &catalog,
     )
     .unwrap();
+    sql_to_plan(
+        "INSERT INTO orders BY NAME SELECT * FROM './a.csv'",
+        &catalog,
+    )
+    .unwrap();
+    sql_to_plan(
+        "INSERT INTO orders BY NAME SELECT * FROM read_csv('./a.csv')",
+        &catalog,
+    )
+    .unwrap();
+    sql_to_plan(
+        "INSERT INTO orders (amount, zip) SELECT * FROM './a.csv'",
+        &catalog,
+    )
+    .unwrap();
+    sql_to_plan(
+        "INSERT INTO orders SELECT * FROM read_csv('./a.csv')",
+        &catalog,
+    )
+    .unwrap();
 
     let specs = catalog.captured.borrow();
-    assert_eq!(specs.len(), 4);
+    assert_eq!(specs.len(), 8);
     let TableFunctionSpec::File { options: opt0, .. } = &specs[0] else {
         panic!("expected File spec");
     };
-    assert!(opt0.contains(&("column_type".into(), "zip=Utf8".into())));
-    assert!(opt0.contains(&("column_type".into(), "amount=Decimal(18,4)".into())));
+    assert!(opt0.contains(&("column_type_hint".into(), "zip=Utf8".into())));
+    assert!(opt0.contains(&("column_type_hint".into(), "amount=Decimal(18,4)".into())));
 
     let TableFunctionSpec::File { options: opt1, .. } = &specs[1] else {
         panic!("expected File spec");
@@ -2131,6 +2151,34 @@ fn copy_from_pushes_column_types_and_read_csv_supports_columns_option() {
         panic!("expected File spec");
     };
     assert!(opt3.contains(&("column_type".into(), "zip=Utf8".into())));
+
+    for idx in [4, 5] {
+        let TableFunctionSpec::File { options, .. } = &specs[idx] else {
+            panic!("expected File spec at {idx}");
+        };
+        assert!(options.contains(&("column_type_hint".into(), "zip=Utf8".into())));
+        assert!(options.contains(&("column_type_hint".into(), "amount=Decimal(18,4)".into())));
+    }
+    let TableFunctionSpec::File { options: opt6, .. } = &specs[6] else {
+        panic!("expected File spec");
+    };
+    assert_eq!(
+        *opt6,
+        vec![
+            ("column_type_pos".into(), "Decimal(18,4)".into()),
+            ("column_type_pos".into(), "Utf8".into()),
+        ]
+    );
+    let TableFunctionSpec::File { options: opt7, .. } = &specs[7] else {
+        panic!("expected File spec");
+    };
+    assert_eq!(
+        *opt7,
+        vec![
+            ("column_type_pos".into(), "Utf8".into()),
+            ("column_type_pos".into(), "Decimal(18,4)".into()),
+        ]
+    );
 
     // Validation: duplicate columns/types, duplicate keys, non-map, and invalid SQL type fail.
     for bad in [
@@ -2236,4 +2284,14 @@ fn insert_by_name_aligns_columns_and_ctas_defaults_nullable() {
     let (input, _) = sink(&ctas_not_null);
     assert!(!input.schema().field(0).nullable);
     assert!(input.schema().field(1).nullable);
+
+    // COPY (SELECT ...) TO preserves the query's original non-null schema contract.
+    let copy_to = sql_to_plan(
+        "COPY (SELECT 1 AS id, 'abc' AS label) TO '/tmp/out.parquet'",
+        &catalog,
+    )
+    .unwrap();
+    let (copy_input, _) = sink(&copy_to);
+    assert!(!copy_input.schema().field(0).nullable);
+    assert!(!copy_input.schema().field(1).nullable);
 }

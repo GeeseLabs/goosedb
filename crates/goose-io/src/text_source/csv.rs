@@ -233,6 +233,7 @@ impl CsvStripeScanner {
         self.bom_resolved
             && self.skip_records == 0
             && !self.pending_cr
+            && !self.quoted_cr
             && !self.pending_quote
             && !self.pending_escape
             && self.offset - self.stripe_start + (bytes.len() as u64) < self.stripe_bytes
@@ -367,6 +368,7 @@ impl CsvStripeScanner {
                 if b == self.quote {
                     self.pending_quote = true;
                 } else if b == self.escape {
+                    self.quoted_cr = false;
                     self.pending_escape = true;
                 } else {
                     self.line += count_newlines(&[b], &mut self.quoted_cr);
@@ -987,7 +989,7 @@ pub(super) fn valid_csv_width(
         }
         exn::bail!(IoError::data_corruption(super::format_csv_error(
             file_key,
-            line,
+            Some(line),
             &format!("record has {actual} columns, expected {count}"),
         )));
     }

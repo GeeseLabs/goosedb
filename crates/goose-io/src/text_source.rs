@@ -204,14 +204,21 @@ pub struct TextScanOptions {
         with = "positional_column_types_serde"
     )]
     pub positional_column_types: Vec<goose_ir::DataType>,
+    #[serde(default)]
+    pub allow_unmatched_column_types: bool,
 }
 
 impl TextScanOptions {
-    /// Parses a canonical `DataType::Display` string (e.g. `Utf8`, `Decimal(18,4)`).
+    /// Parses a canonical `DataType::Display` or SQL type name (e.g. `Utf8`, `VARCHAR`,
+    /// `Decimal(18,4)`, `DECIMAL(18, 4)`).
     pub fn parse_column_type(raw: &str) -> exn::Result<goose_ir::DataType, IoError> {
         use goose_ir::DataType as D;
         let s = raw.trim();
-        if let Some(inner) = s.strip_prefix("Decimal(").and_then(|v| v.strip_suffix(')')) {
+        let lower = s.to_ascii_lowercase();
+        if let Some(inner) = lower
+            .strip_prefix("decimal(")
+            .and_then(|v| v.strip_suffix(')'))
+        {
             let Some((p, sc)) = inner.split_once(',') else {
                 exn::bail!(IoError::invalid_sql(format!(
                     "Invalid Decimal scan column type '{raw}'"
@@ -227,24 +234,24 @@ impl TextScanOptions {
             return goose_ir::decimal::decimal_type(precision, scale)
                 .map_err(|e| IoError::invalid_sql(e.to_string()).into());
         }
-        Ok(match s {
-            "Boolean" => D::Boolean,
-            "Int8" => D::Int8,
-            "Int16" => D::Int16,
-            "Int32" => D::Int32,
-            "Int64" => D::Int64,
-            "UInt8" => D::UInt8,
-            "UInt16" => D::UInt16,
-            "UInt32" => D::UInt32,
-            "UInt64" => D::UInt64,
-            "Float32" => D::Float32,
-            "Float64" => D::Float64,
-            "Utf8" => D::Utf8,
-            "Binary" => D::Binary,
-            "Date32" => D::Date32,
-            "TimestampMicros" => D::TimestampMicros,
-            "Variant" => D::Variant,
-            "Null" => D::Null,
+        Ok(match lower.as_str() {
+            "boolean" | "bool" => D::Boolean,
+            "int8" | "tinyint" => D::Int8,
+            "int16" | "smallint" => D::Int16,
+            "int32" | "int" | "integer" => D::Int32,
+            "int64" | "bigint" => D::Int64,
+            "uint8" | "utinyint" => D::UInt8,
+            "uint16" | "usmallint" => D::UInt16,
+            "uint32" | "uinteger" => D::UInt32,
+            "uint64" | "ubigint" => D::UInt64,
+            "float32" | "real" | "float" => D::Float32,
+            "float64" | "double" => D::Float64,
+            "utf8" | "varchar" | "text" | "string" => D::Utf8,
+            "binary" | "varbinary" | "bytea" => D::Binary,
+            "date32" | "date" => D::Date32,
+            "timestampmicros" | "timestamp" => D::TimestampMicros,
+            "variant" | "json" => D::Variant,
+            "null" => D::Null,
             _ => exn::bail!(IoError::invalid_sql(format!(
                 "Invalid scan column type '{raw}'"
             ))),
@@ -331,6 +338,7 @@ impl Default for TextScanOptions {
             filename: false,
             column_types: std::collections::BTreeMap::new(),
             positional_column_types: Vec::new(),
+            allow_unmatched_column_types: false,
         }
     }
 }
@@ -367,15 +375,37 @@ impl TextScanOptions {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, dt)| dt.clone())
     }
+    pub(super) fn validate_column_types(&self, schema: &Schema) -> exn::Result<(), IoError> {
+        if self.allow_unmatched_column_types || self.column_types.is_empty() {
+            return Ok(());
+        }
+        for name in self.column_types.keys() {
+            if !schema
+                .fields
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(name))
+            {
+                let available: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Unknown column '{name}' in CSV column type overrides; available columns: [{}]",
+                    available.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
-pub(super) fn format_csv_error(file_key: &str, line: usize, detail: &str) -> String {
-    format!("CSV error in '{file_key}' at line {line}: {detail}")
+pub(super) fn format_csv_error(file_key: &str, line: Option<usize>, detail: &str) -> String {
+    match line {
+        Some(line) => format!("CSV error in '{file_key}' at line {line}: {detail}"),
+        None => format!("CSV error in '{file_key}': {detail}"),
+    }
 }
 
 pub(super) fn wrap_csv_error(
     file_key: &str,
-    line: usize,
+    line: Option<usize>,
     error: exn::Exn<IoError>,
 ) -> exn::Exn<IoError> {
     if error.message.starts_with("CSV error in '") {
@@ -448,7 +478,7 @@ pub struct TextMorsel {
     buffered_text: Option<bytes::Bytes>,
     // Completed record spanning the preceding positional read, if any.
     csv_prefix: Option<bytes::Bytes>,
-    csv_start_line: usize,
+    csv_start_line: Option<usize>,
     pub(crate) options: Arc<TextScanOptions>,
     file_col_count: usize,
     csv_positions: Arc<[Option<usize>]>,
@@ -582,7 +612,7 @@ impl CustomMorsel for TextMorsel {
 struct CsvStripes {
     target: u64,
     ranges: Vec<(u64, u64)>,
-    start_lines: Vec<usize>,
+    start_lines: Option<Vec<usize>>,
 }
 
 #[derive(Clone)]
@@ -771,6 +801,7 @@ impl TextTableSource {
             "-",
         )?;
         let schema = sample_schema(fields, false, &options)?;
+        options.validate_column_types(&schema)?;
         Ok(Self {
             name: name.into(),
             options: Arc::new(options),
@@ -989,6 +1020,7 @@ impl TextTableSource {
         let mut full_fields = physical_schema.fields.clone();
         full_fields.extend(hive.fields.iter().cloned());
         let schema = Schema::new(full_fields);
+        options.validate_column_types(&schema)?;
 
         Ok(Self {
             name: name.into(),
@@ -1041,7 +1073,7 @@ impl TextTableSource {
         let layout = CsvStripes {
             target,
             ranges: scan.ranges,
-            start_lines: scan.start_lines,
+            start_lines: Some(scan.start_lines),
         };
         *cached = Some(layout.clone());
         Ok(layout)
@@ -1066,7 +1098,10 @@ impl TextTableSource {
                     (end - start) as usize,
                 )?;
                 let mut cursor = CsvCursor::new(&raw, delimiter, &self.options);
-                if cursor.next_valid(&mut row, self.options.ignore_errors)? {
+                if cursor
+                    .next_valid(&mut row, self.options.ignore_errors)
+                    .map_err(|e| wrap_csv_error(&entry.key, Some(cursor.record_line), e))?
+                {
                     break;
                 }
             }
@@ -1078,12 +1113,14 @@ impl TextTableSource {
             .map_or(resolve_file_len(entry, self.store.as_ref())?, |s| s.0);
         let raw = read_byte_range(&entry.key, self.store.as_ref(), 0, header_len as usize)?;
         let mut cursor = CsvCursor::new(&raw, delimiter, &self.options);
-        cursor.skip_records(
-            self.options.skip_leading_records,
-            self.options.ignore_errors,
-        )?;
+        cursor
+            .skip_records(
+                self.options.skip_leading_records,
+                self.options.ignore_errors,
+            )
+            .map_err(|e| wrap_csv_error(&entry.key, Some(cursor.record_line), e))?;
         let names = csv_columns(&mut cursor, &self.options)
-            .map_err(|e| wrap_csv_error(&entry.key, cursor.record_line, e))?;
+            .map_err(|e| wrap_csv_error(&entry.key, Some(cursor.record_line), e))?;
         let positions = map_csv_headers(&names, &self.physical_schema);
         Ok(entry
             .csv_positions
@@ -1114,7 +1151,7 @@ impl TextTableSource {
             compression,
             buffered_text: None,
             csv_prefix: None,
-            csv_start_line: 1,
+            csv_start_line: Some(1),
             json_document: entry.json_document.get().copied().unwrap_or(false),
             options: self.options.clone(),
             file_col_count: columns.map_or(0, |c| c.count),
@@ -1232,13 +1269,16 @@ impl TextTableSource {
             match self.format {
                 TextFormat::Csv | TextFormat::Tsv => {
                     let layout = self.resolve_csv_stripes(entry, stripe_bytes)?;
-                    let (mut stripes, mut start_lines) = (layout.ranges, layout.start_lines);
+                    let mut stripes = layout.ranges;
+                    let mut start_lines = layout.start_lines;
                     let file_len = resolve_file_len(entry, self.store.as_ref())?;
                     // Stripe zero owns the skipped prefix even when there are no
                     // data records. Keep that debit on the worker doing the scan.
                     if file_len != 0 && stripes.is_empty() {
                         stripes.push((file_len, file_len));
-                        start_lines.push(1);
+                        if let Some(lines) = &mut start_lines {
+                            lines.push(1);
+                        }
                     }
                     stats.total_row_groups += stripes.len();
                     stats.bytes_scanned += file_len;
@@ -1246,9 +1286,7 @@ impl TextTableSource {
                         continue;
                     }
                     let columns = self.csv_positions(entry, &stripes)?;
-                    for (stripe_idx, ((start, end), start_line)) in
-                        stripes.into_iter().zip(start_lines).enumerate()
-                    {
+                    for (stripe_idx, (start, end)) in stripes.into_iter().enumerate() {
                         let mut morsel = self.build_morsel(
                             (entry, file_len),
                             (stripe_idx as u64, start, end, true),
@@ -1257,7 +1295,10 @@ impl TextTableSource {
                             proj_opt.clone(),
                             hive_values.clone(),
                         );
-                        morsel.csv_start_line = start_line;
+                        morsel.csv_start_line = start_lines
+                            .as_ref()
+                            .and_then(|lines| lines.get(stripe_idx).copied())
+                            .or_else(|| (start == 0).then_some(1));
                         morsels.push(morsel);
                     }
                 }
@@ -1348,7 +1389,9 @@ impl TextTableSource {
                 file_len: len_cell,
                 compression,
                 csv_stripes: parking_lot::Mutex::new(f.csv_stripes.map(|ranges| {
-                    let start_lines = vec![1; ranges.len()];
+                    let start_lines = f
+                        .csv_stripe_start_lines
+                        .filter(|lines| lines.len() == ranges.len());
                     CsvStripes {
                         target: scan.stripe_bytes,
                         ranges,
@@ -1429,17 +1472,20 @@ impl TableSource for TextTableSource {
                 .get(file_idx)
                 .map(|vals| vals.iter().map(WireScalar::from).collect())
                 .unwrap_or_default();
+            let (csv_stripes, csv_stripe_start_lines) = {
+                let guard = entry.csv_stripes.lock();
+                match guard.as_ref().filter(|l| l.target == self.stripe_bytes) {
+                    Some(layout) => (Some(layout.ranges.clone()), layout.start_lines.clone()),
+                    None => (None, None),
+                }
+            };
             stage_files.push(TextStageFile {
                 key: entry.key.clone(),
                 json_document: entry.json_document.get().copied(),
                 file_len: entry.file_len.get().copied(),
                 compression: entry.compression.get().copied(),
-                csv_stripes: entry
-                    .csv_stripes
-                    .lock()
-                    .as_ref()
-                    .filter(|l| l.target == self.stripe_bytes)
-                    .map(|l| l.ranges.clone()),
+                csv_stripes,
+                csv_stripe_start_lines,
                 hive_values,
             });
         }
@@ -1751,7 +1797,7 @@ struct TextOutput<'a> {
     extra_leaves: Vec<(usize, usize)>,
     value_copies: usize,
     csv_validate: Vec<(usize, String)>,
-    csv_line: usize,
+    csv_line: Option<usize>,
     csv_prev_cr: bool,
     json_validate: Vec<usize>,
     json_projection: jsonl::Projection,
@@ -1888,7 +1934,7 @@ impl<'a> TextOutput<'a> {
             extra_leaves,
             value_copies,
             csv_validate,
-            csv_line: morsel.csv_start_line.max(1),
+            csv_line: morsel.csv_start_line.map(|line| line.max(1)),
             csv_prev_cr: false,
             json_validate,
             json_projection,
@@ -1905,7 +1951,10 @@ impl<'a> TextOutput<'a> {
     }
 
     fn advance_csv_lines(&mut self, bytes: &[u8]) {
-        self.csv_line += csv::count_newlines(bytes, &mut self.csv_prev_cr);
+        let delta = csv::count_newlines(bytes, &mut self.csv_prev_cr);
+        if let Some(line) = &mut self.csv_line {
+            *line += delta;
+        }
     }
 
     fn csv_records(
@@ -1923,7 +1972,9 @@ impl<'a> TextOutput<'a> {
         {
             return csv::plain_records(text, delimiter, |start, ends, bytes| {
                 let row_line = self.csv_line;
-                self.csv_line += 1;
+                if let Some(line) = &mut self.csv_line {
+                    *line += 1;
+                }
                 self.csv_row(
                     ends.len(),
                     |i| {
@@ -1936,10 +1987,11 @@ impl<'a> TextOutput<'a> {
                 )
             });
         }
+        let track_lines = self.csv_line.is_some();
         let mut cursor = CsvCursor::new(data, delimiter, options);
         cursor.pos = 0; // Framing has already removed the initial file BOM.
-        cursor.line = self.csv_line;
-        cursor.record_line = self.csv_line;
+        cursor.line = self.csv_line.unwrap_or(1);
+        cursor.record_line = cursor.line;
         cursor.line_prev_cr = self.csv_prev_cr;
         let mut start = 0;
         let result = loop {
@@ -1951,14 +2003,14 @@ impl<'a> TextOutput<'a> {
                 Err(err) => {
                     break Err(wrap_csv_error(
                         &self.morsel.file_key,
-                        cursor.record_line,
+                        track_lines.then_some(cursor.record_line),
                         err,
                     ));
                 }
                 Ok(true) => {}
             }
             let row_bytes = cursor.pos - start;
-            let row_line = cursor.record_line;
+            let row_line = track_lines.then_some(cursor.record_line);
             start = cursor.pos;
             if columns.is_none() {
                 *columns = Some(CsvColumns::from_record(
@@ -1982,7 +2034,9 @@ impl<'a> TextOutput<'a> {
                 other => break other,
             }
         };
-        self.csv_line = cursor.line;
+        if track_lines {
+            self.csv_line = Some(cursor.line);
+        }
         self.csv_prev_cr = cursor.line_prev_cr;
         result
     }
@@ -1994,10 +2048,14 @@ impl<'a> TextOutput<'a> {
         field: impl Fn(usize) -> exn::Result<(&'r str, bool), IoError>,
         columns: &CsvColumns,
         bytes: usize,
-        row_line: usize,
+        row_line: Option<usize>,
     ) -> exn::Result<bool, IoError> {
         let opts = &self.morsel.options;
-        if count == 1 && columns.count > 1 && field(0)? == ("", false) {
+        if count == 1
+            && columns.count > 1
+            && field(0).map_err(|err| wrap_csv_error(&self.morsel.file_key, row_line, err))?
+                == ("", false)
+        {
             return Ok(true);
         }
         if count > columns.count || (!opts.null_padding && count < columns.count) {
