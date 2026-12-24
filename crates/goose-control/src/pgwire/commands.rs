@@ -45,8 +45,8 @@ pub(super) enum Command {
     },
     ResetAll,
     Show(&'static str),
-    /// One text value selected by a connection probe.
-    Constant(Probe),
+    /// One or more text values selected by a connection probe.
+    Constant(Vec<ProbeColumn>),
     /// A driver's search for an extension type, of which the engine has none.
     TypeLookup,
     /// Releases every prepared statement, or the named one.
@@ -54,6 +54,18 @@ pub(super) enum Command {
     DiscardAll,
     /// Has nothing to act on; the payload is the completion tag.
     Nothing(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProbeColumn {
+    pub probe: Probe,
+    pub alias: Option<String>,
+}
+
+impl ProbeColumn {
+    pub fn name(&self) -> &str {
+        self.alias.as_deref().unwrap_or_else(|| self.probe.column())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,14 +174,6 @@ impl Command {
             ["ROLLBACK", "TO", _] | ["ROLLBACK", "TO", "SAVEPOINT", _] => Self::RollbackTo(last()?),
             ["CLOSE", "ALL"] => Self::Nothing("CLOSE CURSOR ALL"),
             ["UNLISTEN", "*"] => Self::Nothing("UNLISTEN"),
-            ["SELECT", call] => Self::Constant(match call.trim_start_matches("PG_CATALOG.") {
-                "VERSION()" => Probe::Version,
-                "CURRENT_DATABASE()" | "CURRENT_CATALOG" => Probe::Database,
-                "CURRENT_SCHEMA()" | "CURRENT_SCHEMA" => Probe::Schema,
-                "CURRENT_USER" | "SESSION_USER" | "USER" => Probe::User,
-                "PG_ADVISORY_UNLOCK_ALL()" => Probe::Unlock,
-                _ => return None,
-            }),
             ["SELECT", ..]
                 if upper.contains("PG_TYPE")
                     && ["TYPNAME = 'HSTORE'", "TO_REGTYPE("]
@@ -178,6 +182,7 @@ impl Command {
             {
                 Self::TypeLookup
             }
+            ["SELECT", ..] => Self::Constant(parse_probe_select(sql[first.len()..].trim_start())?),
             _ => return None,
         })
     }
@@ -200,21 +205,181 @@ impl Command {
         }
     }
 
-    /// The name of the single text column in the result, for statements that return one.
-    pub fn column(&self) -> Option<&'static str> {
+    /// The names of the text columns in the result, for statements that return rows.
+    pub fn columns(&self) -> Vec<&str> {
         match self {
-            Self::Show(name) => Some(name),
-            Self::Constant(probe) => Some(probe.column()),
-            Self::TypeLookup => Some("oid"),
-            _ => None,
+            Self::Show(name) => vec![*name],
+            Self::Constant(probes) => probes.iter().map(ProbeColumn::name).collect(),
+            Self::TypeLookup => vec!["oid"],
+            _ => Vec::new(),
         }
     }
+}
+
+/// Parses a comma-separated list of known connection probes with optional `pg_catalog.`
+/// prefixes and optional `[AS] alias` names. Any unknown expression or SQL clause returns `None`.
+fn parse_probe_select(rest: &str) -> Option<Vec<ProbeColumn>> {
+    if rest.is_empty() || rest.contains('\'') || rest.contains("--") || rest.contains("/*") {
+        return None;
+    }
+    let mut columns = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_quotes = !in_quotes;
+            }
+            b',' if !in_quotes => {
+                columns.push(parse_probe_item(&rest[start..i])?);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_quotes {
+        return None;
+    }
+    columns.push(parse_probe_item(&rest[start..])?);
+    Some(columns)
+}
+
+fn parse_probe_item(raw: &str) -> Option<ProbeColumn> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // Split off the leading probe expression (optional `pg_catalog.` + name + optional `()`).
+    let (expr, tail) = split_probe_expr(text)?;
+    let normalized = expr.to_ascii_uppercase();
+    let bare = normalized
+        .strip_prefix("PG_CATALOG.")
+        .unwrap_or(normalized.as_str());
+    let probe = match bare {
+        "VERSION()" => Probe::Version,
+        "CURRENT_DATABASE()" | "CURRENT_CATALOG" => Probe::Database,
+        "CURRENT_SCHEMA()" | "CURRENT_SCHEMA" => Probe::Schema,
+        "CURRENT_USER" | "SESSION_USER" | "USER" => Probe::User,
+        "PG_ADVISORY_UNLOCK_ALL()" => Probe::Unlock,
+        _ => return None,
+    };
+    let tail = tail.trim_start();
+    if tail.is_empty() {
+        return Some(ProbeColumn { probe, alias: None });
+    }
+    let (explicit_as, alias_raw) = if tail.len() >= 2
+        && tail[..2].eq_ignore_ascii_case("AS")
+        && tail[2..].starts_with(char::is_whitespace)
+    {
+        (true, tail[2..].trim_start())
+    } else {
+        (false, tail)
+    };
+    let alias = parse_probe_alias(alias_raw, explicit_as)?;
+    Some(ProbeColumn {
+        probe,
+        alias: Some(alias),
+    })
+}
+
+fn split_probe_expr(text: &str) -> Option<(String, &str)> {
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.') {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    let mut expr = text[..end].to_owned();
+    let rest = &text[end..];
+    let after_ws = rest.trim_start();
+    if let Some(after_open) = after_ws.strip_prefix('(') {
+        let after_close = after_open.trim_start().strip_prefix(')')?;
+        expr.push_str("()");
+        if !after_close.is_empty() && !after_close.starts_with(char::is_whitespace) {
+            return None;
+        }
+        return Some((expr, after_close));
+    }
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some((expr, rest))
+}
+
+fn parse_probe_alias(text: &str, explicit_as: bool) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(inner) = text.strip_prefix('"') {
+        let bytes = inner.as_bytes();
+        let mut i = 0;
+        let mut out = String::new();
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                return inner[i + 1..].trim().is_empty().then_some(out);
+            }
+            let ch = inner[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        return None;
+    }
+    if !text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
+    {
+        return None;
+    }
+    if !explicit_as {
+        const CLAUSE_KEYWORDS: &[&str] = &[
+            "FROM",
+            "WHERE",
+            "GROUP",
+            "HAVING",
+            "ORDER",
+            "LIMIT",
+            "OFFSET",
+            "FETCH",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+            "INTO",
+            "WINDOW",
+            "QUALIFY",
+            "FOR",
+        ];
+        if CLAUSE_KEYWORDS
+            .iter()
+            .any(|kw| text.eq_ignore_ascii_case(kw))
+        {
+            return None;
+        }
+    }
+    Some(text.to_ascii_lowercase())
 }
 
 /// Unquoted names compare without regard to case.
 fn identifier(name: &str) -> String {
     match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
-        Some(quoted) => quoted.to_owned(),
+        Some(quoted) => quoted.replace("\"\"", "\""),
         None => name.to_ascii_lowercase(),
     }
 }

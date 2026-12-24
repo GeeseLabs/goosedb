@@ -862,6 +862,35 @@ async fn transactions_and_driver_probes_do_not_hide_writes() {
         version[0][0].starts_with("PostgreSQL 15.0 (GooseDB "),
         "{version:?}"
     );
+    let multi = client
+        .query("SELECT current_database(), current_schema(), version()")
+        .await;
+    assert_eq!(kinds(&multi), ['T', 'D', 'C', 'Z']);
+    let multi_rows = rows(&multi);
+    assert_eq!(multi_rows.len(), 1);
+    assert_eq!(multi_rows[0][0], "ada");
+    assert_eq!(multi_rows[0][1], "main");
+    assert!(
+        multi_rows[0][2].starts_with("PostgreSQL 15.0 (GooseDB "),
+        "{multi_rows:?}"
+    );
+    let aliased = client
+        .query("SELECT pg_catalog.current_database() AS db, current_schema() s, current_user AS \"User\"")
+        .await;
+    assert_eq!(kinds(&aliased), ['T', 'D', 'C', 'Z']);
+    assert_eq!(rows(&aliased), [["ada", "main", "ada"]]);
+    let desc = &aliased[0].body;
+    assert_eq!(i16::from_be_bytes([desc[0], desc[1]]), 3);
+    assert!(desc.windows(3).any(|w| w == b"db\0"));
+    assert!(desc.windows(2).any(|w| w == b"s\0"));
+    assert!(desc.windows(5).any(|w| w == b"User\0"));
+    for temp_view_sql in [
+        "CREATE TEMP VIEW w AS SELECT 1",
+        "DROP TEMP VIEW IF EXISTS w",
+    ] {
+        let replies = client.query(temp_view_sql).await;
+        assert_eq!(sqlstate(&replies), "42601", "{temp_view_sql}");
+    }
     for (sql, tag) in [
         ("SET extra_float_digits = 3", "SET"),
         ("SET some.unknown TO 'x'", "SET"),

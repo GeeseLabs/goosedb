@@ -708,7 +708,7 @@ pub fn validate_sql_syntax(sql: &str) -> exn::Result<(), SqlError> {
     crate::syntax::parser::parse(sql).map(drop)
 }
 
-/// Returns whether execution would mutate session-local temporary tables.
+/// Returns whether execution would mutate session-local temporary tables or views.
 /// Classification only. The binder reports invalid options when the statement is submitted.
 pub fn mutates_temp_tables(sql: &str) -> bool {
     match crate::syntax::parser::parse(sql) {
@@ -717,6 +717,8 @@ pub fn mutates_temp_tables(sql: &str) -> bool {
         }
         Ok(Statement::Create(create)) => create.temporary,
         Ok(Statement::Drop { temporary, .. }) => temporary,
+        Ok(Statement::CreateView(view)) => view.temporary,
+        Ok(Statement::DropView { temporary, .. }) => temporary,
         _ => false,
     }
 }
