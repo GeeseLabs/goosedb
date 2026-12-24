@@ -35,6 +35,7 @@
 use std::collections::HashSet;
 
 use goose_ir::BinaryOp;
+use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::IrError;
@@ -851,19 +852,18 @@ fn push_distinct_below_join(
         estimate
     };
 
+    // Include out-of-line storage and comparison work for staged values.
+    let width = |dt: &DataType| match dt {
+        DataType::Utf8 | DataType::Binary => 48,
+        DataType::Variant => 64,
+        _ => dt.nominal_byte_width(),
+    };
     let key_width = |exprs: &[Expr], schema: &Schema| -> Result<usize, IrError> {
-        exprs
-            .iter()
-            .map(|e| Ok(e.data_type(schema)?.nominal_byte_width()))
-            .sum()
+        exprs.iter().map(|e| Ok(width(&e.data_type(schema)?))).sum()
     };
     let final_width = key_width(&groups, &fs.merge(&ds))?;
     let partial_width = key_width(&keys, &fs)?;
-    let join_width: usize = ds
-        .fields
-        .iter()
-        .map(|f| f.data_type.nominal_byte_width())
-        .sum();
+    let join_width: usize = ds.fields.iter().map(|f| width(&f.data_type)).sum();
     let cheaper = cheaper_distinct(fact_rows, estimate, partial_width, final_width, join_width);
 
     let dim_join_keys: Vec<Expr> = join_keys

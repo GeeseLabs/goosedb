@@ -3131,6 +3131,32 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
     )]);
     let scan = L::TableScan(TableScanSpec::new("t", table_schema));
 
+    // Both arguments have low NDV. Only one exceeds the pair threshold across groups,
+    // and grouped COUNT(DISTINCT) only decomposes locally when raw-input + distinct-set
+    // pressure reaches a quarter of the bounded memory pool.
+    let pressured = Some(3 << 30);
+    let ample = Some(16 << 30);
+    for (arg, limit, pairs) in [
+        ("tag", pressured, false),
+        ("p0", pressured, true),
+        ("p0", ample, false),
+        ("p0", None, false),
+    ] {
+        let agg = L::Aggregate {
+            input: Box::new(scan.clone()),
+            group_exprs: vec![col("grp")],
+            aggr_exprs: vec![goose_ir::count_distinct(col(arg))],
+            grouping_sets: vec![],
+            default_groups: vec![],
+            schema: fields(&["grp", "n"]),
+        };
+        let cfg = ExecutionConfig::default().with_memory_limit_bytes(limit);
+        let plan = PhysicalPlanner::new(&cfg, &catalog)
+            .plan(&bind_test_plan(agg))
+            .unwrap();
+        assert_eq!(plan.display_tree().contains("aggs=[]"), pairs);
+    }
+
     // 1. Global multi-DISTINCT + mixed AVG/COUNT (DS28 shape): must NOT gather raw rows via
     //    `HashAggExec (Single) <- ShuffleExchangeExec: Single`.
     let out_schema = Schema::new(vec![

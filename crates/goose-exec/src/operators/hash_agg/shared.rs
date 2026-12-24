@@ -81,7 +81,7 @@ pub fn compute_radix_partitions(
     memory_limit_bytes: Option<usize>,
 ) -> usize {
     let d = num_drivers.max(1);
-    let mut parts = d.saturating_mul(16).next_power_of_two().clamp(32, 512);
+    let mut parts = d.saturating_mul(8).clamp(32, 256).next_power_of_two();
     if let Some(limit) = memory_limit_bytes.filter(|&l| l < usize::MAX) {
         let per_part_overhead = bytes_per_row.max(16).saturating_mul(16).saturating_add(256);
         let budget = limit / 8;

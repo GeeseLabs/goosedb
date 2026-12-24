@@ -366,24 +366,34 @@ impl PhysicalPlanner<'_> {
             && default_groups.is_empty()
             && let Some(spec) = pair_distinct_spec(group_exprs, aggr_exprs, &inp.schema(), schema)?
         {
-            // COUNT(DISTINCT) uses compact native per-group sets locally, so
-            // grouped pair materialization pays off there when it reduces
-            // network rows or the working set needs spillable deduplication.
-            // Other distinct aggregates box values per group, and ungrouped
-            // distinct sets merge on a single thread, so high-cardinality keys
-            // are deduplicated by the parallel, spillable hash aggregate first.
+            // The spillable first stage deduplicates (group, argument) pairs.
+            // Even a small argument domain can produce many pairs across groups.
+            let in_size = sizes.size(input);
             let est_ndv = sizes
                 .ndv(input, &spec.ndv_key)
-                .map_or(sizes.size(input).est_rows, |n| n as f64);
+                .map_or(in_size.est_rows, |n| n as f64);
             let pays_off = if group_exprs.is_empty() {
                 num_workers == 1 && est_ndv >= UNGROUPED_PAIR_COUNT_MIN_KEYS
             } else {
+                let est_groups = goose_ir::stats::cardinality::grouped_rows(
+                    group_exprs,
+                    in_size.est_rows,
+                    |key| sizes.ndv(input, key),
+                );
+                let est_pairs = (est_groups * est_ndv).min(in_size.est_rows.max(1.0));
+                // Single-stage bounded COUNT(DISTINCT) buffers raw input into SetInput
+                // while holding per-group hash sets (~16 B/pair at 50% load factor).
+                // Decompose grouped COUNT(DISTINCT) only for distributed shuffles or when
+                // that combined working set reaches a quarter of the bounded pool, keeping
+                // small in-memory runs on single-pass compact sets.
+                let est_state_bytes = (est_pairs * 16.0) as u64;
+                let est_working_bytes = in_size.est_bytes.saturating_add(est_state_bytes);
+                let limit = self.config.memory_limit_bytes.filter(|&n| n < usize::MAX);
                 num_workers > 1
-                    || self
-                        .config
-                        .memory_limit_bytes
-                        .is_some_and(|limit| sizes.size(input).est_bytes >= (limit / 2) as u64)
-                    || (!spec.count_only && est_ndv >= UNGROUPED_PAIR_COUNT_MIN_KEYS)
+                    || limit.is_some_and(|n| in_size.est_bytes >= (n / 2) as u64)
+                    || (est_pairs >= UNGROUPED_PAIR_COUNT_MIN_KEYS
+                        && (!spec.count_only
+                            || limit.is_some_and(|n| est_working_bytes >= (n / 4) as u64)))
             };
             if pays_off && self.config.fast_paths.select(FastPath::AggPairCount) {
                 return Ok((
@@ -743,10 +753,8 @@ fn lower_grouping_sets_to_expand(
     Ok((expanded, expanded_group_exprs))
 }
 
-/// Estimated distinct keys from which an ungrouped (or non-`COUNT` grouped)
-/// single-key distinct aggregate is planned as a grouping on the key followed
-/// by a plain aggregate. Below it, per-driver distinct sets merge faster than
-/// a second aggregation pass.
+/// Below this many keys or pairs, merging local distinct sets is cheaper
+/// than a second aggregation pass.
 const UNGROUPED_PAIR_COUNT_MIN_KEYS: f64 = 65_536.0;
 
 struct PairDistinctSpec {

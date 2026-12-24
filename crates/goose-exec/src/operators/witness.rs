@@ -18,6 +18,8 @@
 //! Replaying the original candidate batches preserves their payload, duplicates and SQL NULLs.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 
 use fastant::Instant;
 use goose_ir::BinaryOp;
@@ -36,6 +38,8 @@ use goose_vector::Vector;
 use super::witness_groups::DualWitnessValue;
 pub use super::witness_groups::Extrema;
 pub(crate) use super::witness_groups::NotEqState;
+use super::witness_groups::SHARDS;
+use super::witness_groups::Sharded;
 pub use super::witness_groups::WitnessGroups;
 pub use super::witness_groups::WitnessTable;
 use crate::ProfileOperatorKind as Kind;
@@ -48,6 +52,7 @@ use crate::metrics::OperatorMetrics;
 use crate::operators::exchange::PreparedFilter;
 use crate::operators::hash_join::membership_budget;
 use crate::planner::WitnessSpec as Spec;
+use crate::pool::MorselThreadPool;
 use crate::spill_buffer::BatchStream;
 
 /// Flat integer lanes avoid scalar construction on the two witness columns of a scan.
@@ -153,18 +158,18 @@ impl CandidateIndex {
         self.groups.len()
     }
 
-    pub(crate) fn create(
+    pub fn create(
         spec: Spec,
         fused: Option<FusedObserve>,
         batches: &BatchStream,
         memory_pool: Option<&Arc<MemoryPool>>,
-        check_cancelled: &impl Fn() -> exn::Result<(), ExecError>,
+        check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
         metrics: Arc<OperatorMetrics>,
     ) -> exn::Result<Option<Self>, ExecError> {
         let groups = match &fused {
-            None => WitnessTable::Single(WitnessGroups::default()),
-            Some(f) if f.compact_not_eq => WitnessTable::DualNotEq(WitnessGroups::default()),
-            Some(_) => WitnessTable::Dual(WitnessGroups::default()),
+            None => WitnessTable::Single(Sharded::default()),
+            Some(f) if f.compact_not_eq => WitnessTable::DualNotEq(Sharded::default()),
+            Some(_) => WitnessTable::Dual(Sharded::default()),
         };
         let mut index = Self {
             spec,
@@ -176,20 +181,77 @@ impl CandidateIndex {
         // Leave headroom for the witness scan and any neighboring live state. A refusal
         // resumes the ordinary join before its right input is opened.
         let budget = memory_pool.map_or(usize::MAX, |p| p.available_bytes() / 4);
-        let result = batches.visit_batches(memory_pool, |b| {
-            check_cancelled()?;
-            for row in b.active_indices() {
-                if let Some(key) = integer(b.column(spec.left_key), row) {
-                    index.groups.insert(key, budget, &mut index.charge)?;
-                }
-            }
-            Ok(())
-        });
+        let result = index.build(batches, budget, check_cancelled);
         match result {
             Ok(()) => Ok(Some(index)),
             Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    fn build(
+        &mut self,
+        batches: &BatchStream,
+        budget: usize,
+        check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
+    ) -> exn::Result<(), ExecError> {
+        let pool = MorselThreadPool::global();
+        let workers = MorselThreadPool::effective_workers(
+            batches.num_rows(),
+            8,
+            pool.num_workers().min(batches.num_batches()),
+        );
+        let column = self.spec.left_key;
+        let memory_pool = self.charge.pool().cloned();
+        // Allow for doubling of the driver-local key buffers and their minimum capacity.
+        let scratch = batches
+            .num_rows()
+            .saturating_mul(2 * size_of::<i64>())
+            .saturating_add(workers * SHARDS * (size_of::<Vec<i64>>() + 4 * size_of::<i64>()));
+        let mut temp = MemoryReservation::new(memory_pool.clone(), "Candidate radix scatter");
+        if workers > 1
+            && scratch < budget
+            && temp.try_grow(scratch).is_ok()
+            && let Some(resident) = batches.memory_batches()
+        {
+            let buckets = pool
+                .map(workers, workers, |w| {
+                    let mut local: [Vec<i64>; SHARDS] = std::array::from_fn(|_| Vec::new());
+                    for batch in resident.iter().skip(w).step_by(workers) {
+                        check()?;
+                        for row in batch.active_indices() {
+                            if let Some(key) = integer(batch.column(column), row) {
+                                local[super::witness_groups::shard(key)].push(key);
+                            }
+                        }
+                    }
+                    Ok(local)
+                })
+                .into_iter()
+                .collect::<exn::Result<Vec<_>, ExecError>>()?;
+            match &mut self.groups {
+                WitnessTable::Single(g) => {
+                    *g = Sharded::build(&buckets, budget, &mut self.charge, check)?
+                }
+                WitnessTable::Dual(g) => {
+                    *g = Sharded::build(&buckets, budget, &mut self.charge, check)?
+                }
+                WitnessTable::DualNotEq(g) => {
+                    *g = Sharded::build(&buckets, budget, &mut self.charge, check)?
+                }
+            }
+            return Ok(());
+        }
+        drop(temp);
+        batches.visit_batches(memory_pool.as_ref(), |b| {
+            check()?;
+            for row in b.active_indices() {
+                if let Some(key) = integer(b.column(column), row) {
+                    self.groups.insert(key, budget, &mut self.charge)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Build an advisory runtime filter over the candidate keys for the witness scan.
@@ -216,7 +278,9 @@ impl CandidateIndex {
         if !matches!(dt, DataType::Int32 | DataType::Int64) {
             return None;
         }
-        let range = RuntimeFilter::from_int_domain(name, dt, lo, hi, None, selectivity)?;
+        if *dt == DataType::Int32 && (i32::try_from(lo).is_err() || i32::try_from(hi).is_err()) {
+            return None;
+        }
         let span = i128::from(hi) - i128::from(lo);
         let exact_bytes = usize::try_from(span / 64 + 1)
             .unwrap_or(usize::MAX)
@@ -232,25 +296,25 @@ impl CandidateIndex {
                 memory_pool.map(Arc::as_ref),
             );
         let filter = if use_exact && charge.try_grow(exact_bytes).is_ok() {
-            let built = match &self.groups {
-                WitnessTable::Single(g) => range.with_integer_bitset(g.keys(), exact_bytes),
-                WitnessTable::Dual(g) => range.with_integer_bitset(g.keys(), exact_bytes),
-                WitnessTable::DualNotEq(g) => range.with_integer_bitset(g.keys(), exact_bytes),
-            };
-            built.or_else(|| {
-                charge.shrink(exact_bytes);
-                None
-            })?
+            let mut bits = vec![0u64; exact_bytes / 8];
+            let words = AtomicU64::from_mut_slice(&mut bits);
+            self.groups.visit(|key| {
+                let offset = key.abs_diff(lo);
+                words[(offset / 64) as usize].fetch_or(1 << (offset % 64), Relaxed);
+            });
+            RuntimeFilter::from_int_domain(name, dt, lo, hi, Some(bits.into()), selectivity)?
         } else {
             if bloom_bytes > budget {
                 return None;
             }
             charge.try_grow(bloom_bytes).ok()?;
-            match &self.groups {
-                WitnessTable::Single(g) => range.with_integer_bloom(g.keys(), count)?,
-                WitnessTable::Dual(g) => range.with_integer_bloom(g.keys(), count)?,
-                WitnessTable::DualNotEq(g) => range.with_integer_bloom(g.keys(), count)?,
-            }
+            let mut bits = vec![0u64; BloomFilter::block_count_for(count)];
+            let words = AtomicU64::from_mut_slice(&mut bits);
+            self.groups.visit(|key| {
+                BloomFilter::insert_block_hash_atomic(words, goose_ir::hash::hash_u64(key as u64));
+            });
+            RuntimeFilter::from_int_domain(name, dt, lo, hi, None, selectivity)?
+                .with_bloom(BloomFilter::from_built_blocks(bits, None))?
         };
         Some(
             filter
@@ -285,7 +349,7 @@ impl CandidateIndex {
 
     fn observe_rows(
         &self,
-        groups: &WitnessGroups<Extrema>,
+        groups: &Sharded<Extrema>,
         batch: &RowVector,
         rows: impl Iterator<Item = usize>,
     ) {
@@ -333,7 +397,7 @@ impl CandidateIndex {
 
     fn observe_dual_batch<V: DualWitnessValue>(
         &self,
-        groups: &WitnessGroups<V>,
+        groups: &Sharded<V>,
         (fused, program): &(FusedObserve, PreparedFilter),
         batch: &RowVector,
     ) -> exn::Result<(), ExecError> {
@@ -357,7 +421,7 @@ impl CandidateIndex {
 
     fn observe_dual_rows<V: DualWitnessValue>(
         &self,
-        groups: &WitnessGroups<V>,
+        groups: &Sharded<V>,
         fused: &FusedObserve,
         cond_mask: Option<&SelectivityVector>,
         batch: &RowVector,
@@ -512,7 +576,7 @@ impl CandidateJoin {
     }
 
     fn filter_dual<V: DualWitnessValue>(
-        groups: &WitnessGroups<V>,
+        groups: &Sharded<V>,
         st: &StackedFilterSpec,
         left_key: usize,
         batch: &RowVector,

@@ -73,6 +73,65 @@ fn witness_slots_preserve_zero_extremes_and_collisions_across_growth() {
 }
 
 #[test]
+fn parallel_candidate_build_preserves_keys_and_releases_failed_reservations() {
+    use goose_exec::pool::MorselThreadPool;
+    use goose_exec::test_utils::spill_buffer::BatchStream;
+    use goose_vector::Vector;
+
+    let _scope = MorselThreadPool::enter_worker(Some(Arc::new(MorselThreadPool::for_worker(2))));
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    let keys = (0..32768)
+        .chain([i64::MIN, i64::MAX])
+        .map(ScalarValue::Int64)
+        .chain([ScalarValue::Null(DataType::Int64)])
+        .collect::<Vec<_>>();
+    let batch = RowVector::new(
+        schema,
+        vec![Vector::from_scalars(&DataType::Int64, &keys).unwrap()],
+    )
+    .unwrap();
+    let batches = BatchStream::from_references(vec![batch.clone(), batch]);
+    let spec = goose_exec::test_utils::planner::WitnessFixture {
+        left_key: 0,
+        right_key: 0,
+        left_value: 0,
+        right_value: 0,
+        comparison: BinaryOp::NotEq,
+        witness_rows: 1_000_000,
+        candidate_rows: Some(batches.num_rows()),
+        candidate_width: 8,
+        can_filter_scan: true,
+    }
+    .build();
+    for limit in [5 << 20, 32 << 20] {
+        let pool = MemoryPool::new(limit);
+        let index = CandidateIndex::create(
+            spec,
+            None,
+            &batches,
+            Some(&pool),
+            &|| Ok(()),
+            OperatorMetrics::new_join(),
+        )
+        .unwrap();
+        assert_eq!(index.is_some(), limit == 32 << 20);
+        if let Some(index) = index {
+            let WitnessTable::Single(groups) = index.groups else {
+                unreachable!()
+            };
+            assert!(
+                (0..32768)
+                    .chain([i64::MIN, i64::MAX])
+                    .all(|k| groups.get(&k).is_some())
+            );
+            assert!(groups.get(&-1).is_none());
+            assert_eq!(pool.reserved_bytes(), index.charge.bytes());
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[test]
 fn finite_pool_without_scratch_requires_a_candidate_estimate() {
     let config = ExecutionConfig::default();
     let catalog = HashMap::new();
@@ -120,7 +179,7 @@ fn optional_membership_refuses_low_headroom_and_unselective_domains() {
             can_filter_scan: true,
         }
         .build(),
-        groups: WitnessTable::Single(WitnessGroups::default()),
+        groups: WitnessTable::Single(Default::default()),
         fused: None,
         charge: MemoryReservation::new(Some(pool.clone()), "index"),
         metrics: OperatorMetrics::new_join(),
