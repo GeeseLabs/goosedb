@@ -96,6 +96,9 @@ enum ProfileCommand {
         /// Omit SQL text and SQL details in operator labels.
         #[arg(long)]
         no_sql: bool,
+        /// Maximum output size for .gprof.jsonl export (e.g. 2MiB, 16MiB; default 16MiB).
+        #[arg(long, value_name = "SIZE")]
+        max_bytes: Option<crate::config::ByteSize>,
     },
 }
 
@@ -110,9 +113,17 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         capture,
         out,
         no_sql,
+        max_bytes,
     }) = &args.command
     {
-        return export::from_capture(capture, out, *no_sql);
+        return export::from_capture_with_budget(
+            capture,
+            out,
+            *no_sql,
+            max_bytes
+                .map(|b| b.as_u64() as usize)
+                .unwrap_or(goose_control::profile_v1::DEFAULT_MAX_BYTES),
+        );
     }
     let out = args
         .out

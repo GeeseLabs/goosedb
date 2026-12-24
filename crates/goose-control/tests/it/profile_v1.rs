@@ -151,6 +151,7 @@ fn profile_v1_ndjson_roundtrip_and_forward_compat() {
             driver_intervals: Vec::new(),
             dropped_intervals: 0,
             window_us: Some(50.0),
+            compaction: None,
         }),
     };
     doc.refresh_capabilities();
@@ -309,4 +310,149 @@ async fn http_get_job_profile_exports_goose_profile_v1_and_redacts() {
     .await
     .unwrap();
     assert_eq!(missing.status, 404);
+
+    // Invalid max_bytes returns 400; valid tight max_bytes returns 200
+    let bad_budget = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{job_id}/profile?max_bytes=notanumber"),
+        None,
+        &[("Authorization", auth)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_budget.status, 400);
+
+    let tight = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{job_id}/profile?max_bytes=16384"),
+        None,
+        &[("Authorization", auth)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(tight.status, 200);
+    assert!(tight.body.len() <= 16384);
+}
+
+#[test]
+fn profile_v1_compact_to_budget_decimates_and_preserves_endpoints() {
+    let ticks: Vec<profile_v1::ProfileTick> = (0..600)
+        .map(|i| profile_v1::ProfileTick {
+            t_ms: (i as f64) * 20.0,
+            worker: "w0".into(),
+            ops: vec![profile_v1::ProfileTickOp(
+                "op_0".into(),
+                i * 100,
+                i * 100,
+                i * 1024,
+                i * 1024,
+            )],
+            mem_bytes: 1_000_000 + i * 1024,
+            disk_bytes: 0,
+            s3_bytes_read: i * 512,
+            prefetch_bytes: None,
+            cpu_busy: 0.75,
+            threads: vec![profile_v1::ProfileThreadSample {
+                id: "goose-worker-0".into(),
+                cpu_busy: 0.75,
+                op: Some("op_0".into()),
+            }],
+        })
+        .collect();
+    let mem_samples: Vec<profile_v1::ProfileMemSample> = (0..200)
+        .map(|i| profile_v1::ProfileMemSample {
+            t_ms: (i as f64) * 15.0,
+            worker: Some("w0".into()),
+            rss_bytes: Some(if i == 137 {
+                999_999_999
+            } else {
+                10_000_000 + i * 1000
+            }),
+            allocated_bytes: Some(5_000_000),
+            active_bytes: None,
+            resident_bytes: None,
+            retained_bytes: None,
+            mapped_bytes: None,
+            top_ops: vec!["op_0".into()],
+        })
+        .collect();
+
+    let mut doc = profile_v1::ProfileDocument {
+        header: profile_v1::ProfileHeader {
+            format: profile_v1::FORMAT.to_owned(),
+            schema_version: profile_v1::SCHEMA_VERSION,
+            capabilities: Vec::new(),
+            redacted: false,
+            synthetic: false,
+            query: profile_v1::ProfileQueryMeta {
+                id: "job_big".into(),
+                hash: profile_v1::hash_query_text("SELECT * FROM big"),
+                sql: Some("SELECT * FROM big".into()),
+                routing_mode: Some("local".into()),
+                started_at_ms: None,
+                engine_version: Some("1.0.0".into()),
+                build_commit: None,
+                sample_ms: Some(20),
+                workers: vec!["w0".into()],
+            },
+            nodes: vec![profile_v1::ProfilePlanNode {
+                id: "op_0".into(),
+                parent_id: None,
+                children: Vec::new(),
+                kind: "ParquetScan".into(),
+                label: "ParquetScan (big)".into(),
+                table: Some("big".into()),
+                pipeline: Some(0),
+                stage_id: None,
+                local_operator_ids: Vec::new(),
+            }],
+            plans: None,
+        },
+        ticks,
+        mem_samples,
+        lanes: Vec::new(),
+        summary: Some(profile_v1::ProfileSummary {
+            status: "succeeded".into(),
+            wall_ms: 12_000.0,
+            ..Default::default()
+        }),
+    };
+    doc.refresh_capabilities();
+
+    let raw_before = doc.to_ndjson().unwrap();
+    assert!(raw_before.len() > 64 * 1024);
+
+    let budget = 24 * 1024;
+    let bounded = doc.to_ndjson_bounded(budget).unwrap();
+    assert!(
+        bounded.len() <= budget,
+        "expected <= {budget}, got {}",
+        bounded.len()
+    );
+
+    let parsed = profile_v1::ProfileDocument::from_ndjson(&bounded).unwrap();
+    assert_eq!(parsed.header.nodes.len(), 1);
+    let comp = parsed
+        .summary
+        .as_ref()
+        .and_then(|s| s.compaction.as_ref())
+        .expect("compaction metadata present");
+    assert_eq!(comp.budget_bytes, budget);
+    assert!(comp.original_bytes > budget);
+    assert!(comp.final_bytes <= budget);
+    assert!(comp.dropped_ticks > 0);
+    // First and last ticks preserved when ticks remain.
+    if !parsed.ticks.is_empty() {
+        assert_eq!(parsed.ticks.first().unwrap().t_ms, 0.0);
+        assert_eq!(parsed.ticks.last().unwrap().t_ms, 599.0 * 20.0);
+    }
+    // Peak RSS sample preserved when mem_samples remain.
+    if !parsed.mem_samples.is_empty() {
+        assert!(
+            parsed
+                .mem_samples
+                .iter()
+                .any(|m| m.rss_bytes == Some(999_999_999))
+        );
+    }
 }

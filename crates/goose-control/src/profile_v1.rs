@@ -48,6 +48,12 @@ use crate::history::StageMemoryDto;
 pub const FORMAT: &str = "goose-profile-v1";
 /// Stable major schema version for `goose-profile-v1`.
 pub const SCHEMA_VERSION: u32 = 1;
+/// Default byte budget for a serialized `goose-profile-v1` NDJSON document (16 MiB).
+pub const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Minimum configurable byte budget (16 KiB) so header and summary remain representable.
+pub const MIN_MAX_BYTES: usize = 16 * 1024;
+/// Hard server ceiling for `?max_bytes=` on HTTP profile downloads (64 MiB).
+pub const HARD_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Capability flags advertised in `header.capabilities`.
 pub mod capability {
@@ -284,6 +290,22 @@ pub struct ProfileOperatorMetrics {
     pub exclusive_cpu_ns: Option<u64>,
 }
 
+/// Metadata describing deterministic compaction applied to fit within a byte budget.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileCompaction {
+    pub budget_bytes: usize,
+    pub original_bytes: usize,
+    pub final_bytes: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub dropped_ticks: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub dropped_mem_samples: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub dropped_lane_bars: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trimmed_sections: Vec<String>,
+}
+
 /// Terminal query summary record (`"t": "summary"`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProfileSummary {
@@ -311,6 +333,8 @@ pub struct ProfileSummary {
     pub dropped_intervals: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_us: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<ProfileCompaction>,
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -392,6 +416,185 @@ impl ProfileDocument {
             push_line(&mut out, &RecordRef::Summary(summary))?;
         }
         Ok(out)
+    }
+
+    /// Serializes the document to `goose-profile-v1` NDJSON, deterministically compacting if the
+    /// serialized output exceeds `max_bytes`.
+    pub fn to_ndjson_bounded(&self, max_bytes: usize) -> Result<String, ProfileV1Error> {
+        let budget = max_bytes.max(MIN_MAX_BYTES);
+        let initial = self.to_ndjson()?;
+        if initial.len() <= budget {
+            return Ok(initial);
+        }
+        let mut compacted = self.clone();
+        compacted.compact_to_budget(budget)?;
+        compacted.to_ndjson()
+    }
+
+    /// Deterministically compacts optional time-series and verbose sections so the serialized
+    /// NDJSON fits within `max_bytes` while always preserving the canonical DAG and summary totals.
+    pub fn compact_to_budget(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Option<ProfileCompaction>, ProfileV1Error> {
+        let budget = max_bytes.max(MIN_MAX_BYTES);
+        let original_bytes = self.to_ndjson()?.len();
+        if original_bytes <= budget {
+            return Ok(None);
+        }
+
+        let mut report = ProfileCompaction {
+            budget_bytes: budget,
+            original_bytes,
+            final_bytes: original_bytes,
+            dropped_ticks: 0,
+            dropped_mem_samples: 0,
+            dropped_lane_bars: 0,
+            trimmed_sections: Vec::new(),
+        };
+
+        // Stage 1: Halve swimlane bar density progressively, then drop lanes if still over budget.
+        while self.to_ndjson()?.len() > budget && !self.lanes.is_empty() {
+            let mut merged_any = false;
+            for chart in &mut self.lanes {
+                for lane in &mut chart.lanes {
+                    if let Some(bars) = lane.get_mut("bars").and_then(Value::as_array_mut)
+                        && bars.len() > 2
+                    {
+                        let before = bars.len();
+                        let mut next = Vec::with_capacity(before.div_ceil(2));
+                        let mut i = 0;
+                        while i < before {
+                            if i + 1 < before {
+                                let mut a = bars[i].clone();
+                                let b = &bars[i + 1];
+                                if let (Some(a_start), Some(b_start), Some(b_width)) = (
+                                    a.get("start").and_then(Value::as_f64),
+                                    b.get("start").and_then(Value::as_f64),
+                                    b.get("width").and_then(Value::as_f64),
+                                ) {
+                                    let merged_w = ((b_start + b_width) - a_start).max(0.0);
+                                    if let Some(obj) = a.as_object_mut() {
+                                        obj.insert("width".to_owned(), Value::from(merged_w));
+                                    }
+                                }
+                                next.push(a);
+                                i += 2;
+                            } else {
+                                next.push(bars[i].clone());
+                                i += 1;
+                            }
+                        }
+                        report.dropped_lane_bars += before.saturating_sub(next.len());
+                        *bars = next;
+                        merged_any = true;
+                    }
+                }
+            }
+            if !merged_any {
+                for chart in &self.lanes {
+                    for lane in &chart.lanes {
+                        if let Some(bars) = lane.get("bars").and_then(Value::as_array) {
+                            report.dropped_lane_bars += bars.len();
+                        }
+                    }
+                }
+                self.lanes.clear();
+                report.trimmed_sections.push("lanes".to_owned());
+                break;
+            }
+        }
+
+        // Stage 2: Uniformly decimate flow ticks (preserving first & last per worker) and mem
+        // samples.
+        while self.to_ndjson()?.len() > budget && self.ticks.len() > 2 {
+            let before = self.ticks.len();
+            self.ticks = decimate_ticks(&self.ticks);
+            let dropped = before.saturating_sub(self.ticks.len());
+            if dropped == 0 {
+                report.dropped_ticks += self.ticks.len();
+                self.ticks.clear();
+                report.trimmed_sections.push("ticks".to_owned());
+                break;
+            }
+            report.dropped_ticks += dropped;
+        }
+        if self.to_ndjson()?.len() > budget && !self.ticks.is_empty() {
+            report.dropped_ticks += self.ticks.len();
+            self.ticks.clear();
+            report.trimmed_sections.push("ticks".to_owned());
+        }
+
+        while self.to_ndjson()?.len() > budget && self.mem_samples.len() > 2 {
+            let before = self.mem_samples.len();
+            self.mem_samples = decimate_mem_samples(&self.mem_samples);
+            let dropped = before.saturating_sub(self.mem_samples.len());
+            if dropped == 0 {
+                report.dropped_mem_samples += self.mem_samples.len();
+                self.mem_samples.clear();
+                report.trimmed_sections.push("mem_samples".to_owned());
+                break;
+            }
+            report.dropped_mem_samples += dropped;
+        }
+        if self.to_ndjson()?.len() > budget && !self.mem_samples.is_empty() {
+            report.dropped_mem_samples += self.mem_samples.len();
+            self.mem_samples.clear();
+            report.trimmed_sections.push("mem_samples".to_owned());
+        }
+
+        // Stage 3: Trim verbose optional sections while keeping canonical DAG & summary metrics.
+        if self.to_ndjson()?.len() > budget
+            && let Some(summary) = &mut self.summary
+            && !summary.groups.is_empty()
+        {
+            summary.groups.clear();
+            report.trimmed_sections.push("groups".to_owned());
+        }
+        if self.to_ndjson()?.len() > budget
+            && let Some(summary) = &mut self.summary
+            && !summary.driver_intervals.is_empty()
+        {
+            summary.driver_intervals.clear();
+            report.trimmed_sections.push("driver_intervals".to_owned());
+        }
+        if self.to_ndjson()?.len() > budget
+            && let Some(plans) = &mut self.header.plans
+            && !plans.rbo_trace.is_empty()
+        {
+            plans.rbo_trace.clear();
+            report.trimmed_sections.push("rbo_trace".to_owned());
+        }
+        if self.to_ndjson()?.len() > budget && self.header.plans.is_some() {
+            self.header.plans = None;
+            report.trimmed_sections.push("plans".to_owned());
+        }
+        if self.to_ndjson()?.len() > budget
+            && let Some(summary) = &mut self.summary
+            && let Some(shuffle) = &mut summary.shuffle
+            && !shuffle.edges.is_empty()
+        {
+            shuffle.truncated = true;
+            shuffle.omitted_edge_count = shuffle
+                .omitted_edge_count
+                .saturating_add(shuffle.edges.len() as u64);
+            shuffle.edges.clear();
+            report.trimmed_sections.push("shuffle_edges".to_owned());
+        }
+
+        self.refresh_capabilities();
+        let summary = self.summary.get_or_insert_with(|| ProfileSummary {
+            status: "succeeded".to_owned(),
+            wall_ms: 0.0,
+            ..Default::default()
+        });
+        summary.compaction = Some(report.clone());
+        let final_bytes = self.to_ndjson()?.len();
+        report.final_bytes = final_bytes;
+        if let Some(summary) = &mut self.summary {
+            summary.compaction = Some(report.clone());
+        }
+        Ok(Some(report))
     }
 
     /// Parses a `goose-profile-v1` NDJSON document, ignoring unknown record types and fields.
@@ -501,6 +704,51 @@ impl ProfileDocument {
         let summary = self.summary.as_ref()?;
         reconstruct_profile_tree(&self.header.nodes, summary)
     }
+}
+
+fn decimate_ticks(ticks: &[ProfileTick]) -> Vec<ProfileTick> {
+    let mut by_worker: BTreeMap<&str, Vec<&ProfileTick>> = BTreeMap::new();
+    for tick in ticks {
+        by_worker
+            .entry(tick.worker.as_str())
+            .or_default()
+            .push(tick);
+    }
+    let mut kept = Vec::with_capacity(ticks.len().div_ceil(2));
+    for list in by_worker.values() {
+        let n = list.len();
+        for (i, tick) in list.iter().enumerate() {
+            if i == 0 || i + 1 == n || i % 2 == 0 {
+                kept.push((*tick).clone());
+            }
+        }
+    }
+    kept.sort_by(|a, b| {
+        a.t_ms
+            .total_cmp(&b.t_ms)
+            .then_with(|| a.worker.cmp(&b.worker))
+    });
+    kept
+}
+
+fn decimate_mem_samples(samples: &[ProfileMemSample]) -> Vec<ProfileMemSample> {
+    let n = samples.len();
+    if n <= 2 {
+        return samples.to_vec();
+    }
+    let peak_idx = samples
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, s)| s.rss_bytes.unwrap_or(0))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let mut kept = Vec::with_capacity(n.div_ceil(2) + 1);
+    for (i, sample) in samples.iter().enumerate() {
+        if i == 0 || i + 1 == n || i == peak_idx || i % 2 == 0 {
+            kept.push(sample.clone());
+        }
+    }
+    kept
 }
 
 fn push_line<T: Serialize>(out: &mut String, record: &T) -> Result<(), ProfileV1Error> {
@@ -735,6 +983,7 @@ pub fn from_job_record(job: &JobRecord, redacted: bool) -> ProfileDocument {
             driver_intervals: Vec::new(),
             dropped_intervals: 0,
             window_us: None,
+            compaction: None,
         }),
     };
     doc.refresh_capabilities();

@@ -149,12 +149,21 @@ pub(crate) fn operator_report(
             goose_control::RoutingMode::DistributedCluster => "distributed",
         };
         let doc = report_to_profile_v1(&report, no_sql, Some(routing_mode), Some(sql))?;
-        return write_ndjson(path, &doc);
+        return write_ndjson(path, &doc, profile_v1::DEFAULT_MAX_BYTES);
     }
     write_report(path, report, false)
 }
 
 pub fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<()> {
+    from_capture_with_budget(dir, path, no_sql, profile_v1::DEFAULT_MAX_BYTES)
+}
+
+pub fn from_capture_with_budget(
+    dir: &Path,
+    path: &Path,
+    no_sql: bool,
+    max_bytes: usize,
+) -> io::Result<()> {
     let want_ndjson = is_ndjson_path(path);
     let svg = match path.extension().and_then(|e| e.to_str()) {
         Some("html") => false,
@@ -167,7 +176,7 @@ pub fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<()> {
         }
     };
     if dir.is_file() {
-        return from_ndjson_file(dir, path, no_sql, want_ndjson, svg);
+        return from_ndjson_file(dir, path, no_sql, want_ndjson, svg, max_bytes);
     }
     // Local captures can predate the kind field. Keep their validation path intact.
     if !dir.join("trace.json").exists() {
@@ -202,7 +211,7 @@ pub fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<()> {
                 let raw_sql = capture_sql(dir, false)?;
                 let doc =
                     report_to_profile_v1(&report, no_sql, Some("distributed"), raw_sql.as_deref())?;
-                return write_ndjson(path, &doc);
+                return write_ndjson(path, &doc, max_bytes);
             }
             return write_report(path, report, false);
         }
@@ -277,7 +286,7 @@ pub fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<()> {
     if want_ndjson {
         let raw_sql = capture_sql(dir, false)?;
         let doc = report_to_profile_v1(&report, no_sql, Some("local"), raw_sql.as_deref())?;
-        return write_ndjson(path, &doc);
+        return write_ndjson(path, &doc, max_bytes);
     }
     write_report(path, report, svg)
 }
@@ -288,6 +297,7 @@ fn from_ndjson_file(
     no_sql: bool,
     want_ndjson: bool,
     svg: bool,
+    max_bytes: usize,
 ) -> io::Result<()> {
     if svg {
         return Err(io::Error::other(
@@ -312,7 +322,7 @@ fn from_ndjson_file(
         doc.refresh_capabilities();
     }
     if want_ndjson {
-        return write_ndjson(dest, &doc);
+        return write_ndjson(dest, &doc, max_bytes);
     }
     write_html_from_profile_v1(dest, &doc)
 }
@@ -438,15 +448,20 @@ fn report_to_profile_v1(
             driver_intervals,
             dropped_intervals: report.dropped_intervals,
             window_us: (report.window_us > 0.0).then_some(report.window_us),
+            compaction: None,
         }),
     };
     doc.refresh_capabilities();
     Ok(doc)
 }
 
-fn write_ndjson(path: &Path, doc: &profile_v1::ProfileDocument) -> io::Result<()> {
+fn write_ndjson(
+    path: &Path,
+    doc: &profile_v1::ProfileDocument,
+    max_bytes: usize,
+) -> io::Result<()> {
     let ndjson = doc
-        .to_ndjson()
+        .to_ndjson_bounded(max_bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let parent = path
         .parent()

@@ -605,9 +605,17 @@ pub(super) async fn route(
                     .query
                     .get("redacted")
                     .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+                let max_bytes = match number(req, "max_bytes", crate::profile_v1::DEFAULT_MAX_BYTES)
+                {
+                    Ok(n) => n.clamp(
+                        crate::profile_v1::MIN_MAX_BYTES,
+                        crate::profile_v1::HARD_MAX_BYTES,
+                    ),
+                    Err(e) => return error(400, e),
+                };
                 let live = control.jobs.live_record(j);
                 let doc = crate::profile_v1::from_job_record(&live, redacted);
-                match doc.to_ndjson() {
+                match doc.to_ndjson_bounded(max_bytes) {
                     Ok(body) => HttpOut::ndjson(200, body).with_header(
                         "Content-Disposition",
                         format!("attachment; filename=\"{}.gprof.jsonl\"", live.job_id),

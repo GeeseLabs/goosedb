@@ -33,14 +33,24 @@ description: Specification for the goose-profile-v1 NDJSON execution profile for
 5. **`summary` (optional terminal line)**
    - Final execution outcome and metrics: `{ status, wall_ms, error?, query_timing_ns?, operators: { "<node_id>": MetricsDto }, shuffle?, stage_memory?, memory_summary?, groups?, driver_intervals?, dropped_intervals?, window_us? }`.
 
+## Size Control & Deterministic Compaction
+
+Every `goose-profile-v1` export enforces a configurable byte budget (default **`16 MiB`**, configurable via `--max-bytes <SIZE>` in CLI or `?max_bytes=<bytes>` on HTTP up to `64 MiB`). If the raw document exceeds the budget, the writer compacts deterministically in stages while always preserving the canonical DAG and terminal summary totals:
+
+1. **Swimlane coarsening**: Progressively merges adjacent timeline bars (2× per pass) before dropping raw lanes.
+2. **Time-series decimation**: Uniformly downsamples `tick` and `mem` records while preserving each worker's first and last tick and the peak-RSS memory sample.
+3. **Verbose detail trimming**: Trims optional `groups`, `driver_intervals`, `rbo_trace`, `plans`, and raw `shuffle.edges` (preserving `critical_path` and `stages`).
+4. **Explicit accounting**: Records `summary.compaction` (`budget_bytes`, `original_bytes`, `final_bytes`, `dropped_ticks`, `dropped_mem_samples`, `dropped_lane_bars`, `trimmed_sections`) so viewers never misread compacted captures as lossless.
+
 ## Exporting Profiles
 
-- **HTTP API**: `GET /api/v1/jobs/{id}/profile` (optional `?redacted=true`) downloads a `goose-profile-v1` `.gprof.jsonl` file for any visible job.
+- **HTTP API**: `GET /api/v1/jobs/{id}/profile` (optional `?redacted=true` and `?max_bytes=2097152`) downloads a `goose-profile-v1` `.gprof.jsonl` file for any visible job.
 - **CLI capture**: `goose perf --out ./capture "SELECT ..."` writes `capture/profile.gprof.jsonl` alongside `profile.html`, `trace.json`, and `profile.json`.
 - **CLI export**: Convert between capture directories, `.gprof.jsonl`, and self-contained `.html`:
 
 ```sh
 goose perf export ./capture --out query.gprof.jsonl
+goose perf export ./capture --out query-compact.gprof.jsonl --max-bytes 2MiB
 goose perf export ./capture --out query-redacted.gprof.jsonl --no-sql
 goose perf export query.gprof.jsonl --out report.html
 ```
