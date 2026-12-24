@@ -26,6 +26,7 @@ use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::ConcreteFlatView;
 use goose_vector::FlatVector;
 use goose_vector::InfallibleFlatVectorBuilder;
+use goose_vector::Int32Type;
 use goose_vector::Int64Type;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
@@ -73,6 +74,49 @@ pub fn eval_octet_length(
 ) -> exn::Result<Vector, FunctionError> {
     crate::kernels::eval_octet_length(arg, active.and_then(SelectivityVector::bitmap))
         .map_err(FunctionError::from_vector)
+}
+
+pub(crate) fn eval_ascii(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<Vector, FunctionError> {
+    let text = arg
+        .view::<Utf8Type>()
+        .ok_or_else(|| FunctionError::type_mismatch("ASCII expects text"))?;
+    Ok(crate::vectorize_1::<Utf8Type, Int32Type, _>(
+        text,
+        active,
+        (),
+        |s| goose_vector::Int32(s.chars().next().map_or(0, |c| c as i32)),
+    ))
+}
+
+pub(crate) fn eval_chr(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<Vector, FunctionError> {
+    let convert = |code: i64| {
+        if code == 0 {
+            exn::bail!(FunctionError::invalid_sql("null character not permitted"));
+        }
+        let ch = u32::try_from(code)
+            .ok()
+            .and_then(char::from_u32)
+            .ok_or_else(|| {
+                FunctionError::invalid_sql(format!("Invalid Unicode code point: {code}"))
+            })?;
+        Ok(ch.to_string())
+    };
+    if let Some(input) = arg.view::<Int32Type>() {
+        crate::vectorize_1_fallible::<Int32Type, Utf8Type, _>(input, active, (), |n| {
+            convert(n.0.into())
+        })
+    } else {
+        let input = arg
+            .view::<Int64Type>()
+            .ok_or_else(|| FunctionError::type_mismatch("CHR expects an integer"))?;
+        crate::vectorize_1_fallible::<Int64Type, Utf8Type, _>(input, active, (), |n| convert(n.0))
+    }
 }
 
 fn hex_bytes(

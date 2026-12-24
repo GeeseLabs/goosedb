@@ -742,6 +742,10 @@ fn aggregate_func_kind(name: &str) -> Option<AggFunc> {
         "MAX" => AggFunc::Max,
         "STDDEV_POP" => AggFunc::StddevPop,
         "VAR_SAMP" | "VARIANCE" => AggFunc::VarSamp,
+        "SKEWNESS" | "SKEWNESS_SAMP" => AggFunc::SkewnessSamp,
+        "SKEWNESS_POP" => AggFunc::SkewnessPop,
+        "KURTOSIS" | "KURTOSIS_SAMP" => AggFunc::KurtosisSamp,
+        "KURTOSIS_POP" => AggFunc::KurtosisPop,
         "VAR_POP" => AggFunc::VarPop,
         "CORR" => AggFunc::Corr,
         "COVAR_POP" => AggFunc::CovarPop,
@@ -786,6 +790,11 @@ fn window_func_kind(name: &str) -> Option<WindowFunc> {
         "COUNT" => WindowFunc::Count,
         "SUM" => WindowFunc::Sum,
         "AVG" => WindowFunc::Avg,
+        "STDDEV" | "STDDEV_SAMP" => WindowFunc::StddevSamp,
+        "SKEWNESS" | "SKEWNESS_SAMP" => WindowFunc::SkewnessSamp,
+        "SKEWNESS_POP" => WindowFunc::SkewnessPop,
+        "KURTOSIS" | "KURTOSIS_SAMP" => WindowFunc::KurtosisSamp,
+        "KURTOSIS_POP" => WindowFunc::KurtosisPop,
         "MIN" => WindowFunc::Min,
         "MAX" => WindowFunc::Max,
         _ => return None,
@@ -815,7 +824,7 @@ fn scalar_function_spec(name: &str) -> Option<(ScalarFunc, Option<usize>)> {
         | TryParseJson | ToJson | VariantTypeof | ArrayLength | ObjectKeys | StripNullValues
         | JsonValid | ArrayCompact | ArrayDistinct | EpochMs | Md5 | Sha256 | Base64Encode
         | Base64Decode | TryBase64Decode | ZeroIfNull | NullIfZero | Cbrt | Sin | Cos | Tan
-        | Asin | Acos | Atan | Degrees | Radians | IsNan | IsInf => Some(1),
+        | Asin | Acos | Atan | Degrees | Radians | IsNan | IsInf | Ascii | Chr => Some(1),
         ArrayElement | MakeMap | NullIf | JsonExtract | ArrayContains | ArrayPosition
         | ArrayToString | ArraysOverlap | Log | Div0 | Atan2 => Some(2),
         ArraySlice | MakeDate => Some(3),

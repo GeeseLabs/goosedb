@@ -687,6 +687,7 @@ impl<'a> Session<'a> {
         request.params = params;
         request.read_only = refusal.is_some();
         request.limits.timeout_ms = self.client.settings.timeout_ms;
+        request.limits.max_recursion_depth = self.client.settings.max_recursion_depth;
         request
     }
 

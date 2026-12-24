@@ -1220,7 +1220,7 @@ fn tui_dot_commands_control_format_headers_timing_expanded_maxrows_output_once_a
     std::fs::write(
         &script_file,
         format!(
-            "-- Leading comment before dot command\n.format csv\n{seq_reads}.output {}\nSELECT 21 AS a, 22 AS b;\n.output stdout\n.format box\nSELECT 33 AS final_val;\n",
+            "-- Leading comment before dot command\n.format csv\n{seq_reads}.output {}\nSELECT 21 AS a, 22 AS b;\n.output stdout\n.format box\nSELECT * FROM missing_in_script;\nSELECT 33 AS final_val;\n",
             out_file.display()
         ),
     )
@@ -1231,6 +1231,7 @@ fn tui_dot_commands_control_format_headers_timing_expanded_maxrows_output_once_a
     app.handle_key(key(KeyCode::Enter), 220);
     let read_out = drive(&mut app, 230);
     assert_eq!(std::fs::read_to_string(&out_file).unwrap().trim(), "21,22");
+    assert!(read_out.contains("missing_in_script"), "{read_out}");
     assert!(read_out.contains("final_val"), "{read_out}");
     assert!(read_out.contains("33"), "{read_out}");
 

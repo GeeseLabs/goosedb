@@ -160,6 +160,7 @@ pub struct Remote {
     workspace: WorkspaceSpec,
     baseline: WorkspaceSpec,
     layers: crate::workspace::SessionSettings,
+    max_recursion_depth: Option<u64>,
     active_catalog: Option<String>,
     active_namespace: Option<String>,
     remote_catalogs: std::collections::BTreeSet<String>,
@@ -244,6 +245,7 @@ impl Remote {
             workspace: WorkspaceSpec::default(),
             baseline: Default::default(),
             layers: Default::default(),
+            max_recursion_depth: None,
             active_catalog: None,
             active_namespace: None,
             remote_catalogs: std::collections::BTreeSet::new(),
@@ -281,13 +283,21 @@ impl Remote {
         })
     }
 
-    async fn try_handle_use(&mut self, sql: &str) -> exn::Result<Option<String>, CliError> {
-        let Ok(Some(goose_control::ContextStatement::Use {
-            database,
-            namespace,
-        })) = goose_control::parse_context_sql(sql)
-        else {
-            return Ok(None);
+    async fn try_handle_session_command(
+        &mut self,
+        sql: &str,
+    ) -> exn::Result<Option<String>, CliError> {
+        use goose_control::ContextStatement;
+        let (database, namespace) = match goose_control::parse_context_sql(sql) {
+            Ok(Some(ContextStatement::SetRecursionDepth(limit))) => {
+                self.max_recursion_depth = limit;
+                return Ok(Some(String::new()));
+            }
+            Ok(Some(ContextStatement::Use {
+                database,
+                namespace,
+            })) => (database, namespace),
+            _ => return Ok(None),
         };
         if database.eq_ignore_ascii_case("memory") {
             let ns = namespace.filter(|n| !n.eq_ignore_ascii_case("default"));
@@ -639,7 +649,9 @@ impl Remote {
         out: &mut dyn Write,
         interrupt: Option<&mut repl::Interrupt>,
     ) -> exn::Result<Option<f64>, CliError> {
-        if self.edit_workspace(sql, &mut *out).await? || self.try_handle_use(sql).await?.is_some() {
+        if self.edit_workspace(sql, &mut *out).await?
+            || self.try_handle_session_command(sql).await?.is_some()
+        {
             return Ok(None);
         }
         self.run_query(sql, settings, out, interrupt).await
@@ -807,9 +819,12 @@ impl Remote {
 
     async fn submit_body(
         &self,
-        body: Value,
+        mut body: Value,
         coordinator_id: Option<&str>,
     ) -> exn::Result<(JobRef, Option<String>), CliError> {
+        if let Some(limit) = self.max_recursion_depth {
+            body["limits"]["max_recursion_depth"] = json!(limit);
+        }
         let record = self
             .call_on(Method::POST, "/api/v1/jobs", Some(&body), coordinator_id)
             .await?;
@@ -1107,7 +1122,7 @@ impl Remote {
                 String::from_utf8_lossy(&buf).into_owned(),
             ));
         }
-        if let Some(msg) = self.try_handle_use(sql).await? {
+        if let Some(msg) = self.try_handle_session_command(sql).await? {
             return Ok(RemoteStructuredOutcome::Message(msg));
         }
         if cancel.load(std::sync::atomic::Ordering::Acquire) {

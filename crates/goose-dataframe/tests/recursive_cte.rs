@@ -248,6 +248,37 @@ fn tcp_workers_return_the_same_rows() {
 }
 
 #[test]
+fn recursion_depth_and_scalar_headers() {
+    let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+    let sql = "SELECT (SELECT 1 a), (WITH RECURSIVE r(n) AS \
+               (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<10001) SELECT SUM(n) FROM r)";
+    check(
+        &mut ctx,
+        "SET LOCAL max_recursion_depth = 0; SHOW max_recursion_depth",
+        "0",
+    );
+    check(&mut ctx, "SET max_recursion_depth = 20000", "20000");
+    assert!(ctx.execute_etl_sql("SET max_recursion_depth = -1").is_err());
+    let goose_dataframe::internal::SqlOutput::Rows {
+        schema, batches, ..
+    } = ctx.execute_etl_sql(sql).unwrap()
+    else {
+        panic!("expected rows")
+    };
+    assert_eq!(schema.field(0).name, "a");
+    assert_eq!(schema.field(1).name, "SUM(n)");
+    assert_eq!(render(&batches), "1 50015001");
+    check(
+        &mut ctx,
+        "RESET max_recursion_depth; SHOW max_recursion_depth",
+        "10000",
+    );
+    let error = ctx.execute_etl_sql(sql).unwrap_err();
+    assert!(error.message.contains("10000 iterations"));
+    assert!(error.message.contains("SET max_recursion_depth"));
+}
+
+#[test]
 fn runaway_recursion_stops_at_the_iteration_limit() {
     let default_limit = ExecutionConfig::default().max_recursion_iterations;
     assert_eq!(default_limit, 10_000);

@@ -73,13 +73,13 @@ pub(super) fn execute(
     let mut iterations = 0;
     while added.num_rows() > 0 {
         ctx.check_cancelled()?;
-        if iterations == *max_iterations {
+        if *max_iterations != 0 && iterations == *max_iterations {
             exn::bail!(ExecError::new(
                 goose_ir::ErrorCode::InvalidRequest,
                 format!(
-                    "Recursive CTE exceeded the limit of {max_iterations} iterations. Add a \
-                     terminating condition, use UNION to drop repeated rows, or raise \
-                     max_recursion_iterations"
+                    "Recursive CTE exceeded the limit of {max_iterations} iterations. Increase it \
+                     with SET max_recursion_depth = <N>, add a terminating condition, or use \
+                     UNION to drop repeated rows."
                 ),
             ));
         }

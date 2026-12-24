@@ -24,6 +24,7 @@ use super::*;
 use crate::error::ExecError;
 use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::WideDecimal;
+use crate::operators::hash_agg::moments::HigherMoments;
 
 pub enum Output {
     Bool(MutableBitmap),
@@ -890,6 +891,7 @@ pub fn compute(
     let mut extremum_tree: Option<ExtremumSegmentTree> = None;
     let mut float_tree: Option<SlidingSegmentTree> = None;
     let mut seg_tree: Option<SlidingSegmentTree> = None;
+    let mut tree_memory = MemoryReservation::new(out.value_memory.pool().cloned(), "WindowMoments");
     let mut seg_tree_tried = false;
     let compare_extremum = matches!(func, WindowFunc::Min | WindowFunc::Max).then(|| {
         crate::operators::ordering::column_comparator(
@@ -984,6 +986,13 @@ pub fn compute(
                 if seg_tree.is_none() && !seg_tree_tried && needs_reset {
                     seg_tree_tried = true;
                     if let Some(vals_ref) = vals {
+                        if spec.func.uses_moments() {
+                            tree_memory.try_grow(
+                                rows.len()
+                                    .next_power_of_two()
+                                    .saturating_mul(2 * size_of::<MomentsNode>()),
+                            )?;
+                        }
                         seg_tree =
                             SlidingSegmentTree::try_new(spec, vals_ref, rows, w.selected.as_ref());
                     }
@@ -1092,12 +1101,13 @@ impl ExtremumSegmentTree {
     }
 }
 
-/// Compact Welford/Chan second-moment accumulator node for associative variance/stddev merging.
+/// Central sums for a window segment.
 #[derive(Clone, Copy, Default)]
 struct MomentsNode {
     count: u64,
     mean: f64,
     m2: f64,
+    higher: HigherMoments,
 }
 
 impl MomentsNode {
@@ -1106,6 +1116,7 @@ impl MomentsNode {
         Self {
             count: 1,
             mean: if x.is_finite() { x + 0.0 } else { x },
+            higher: HigherMoments::default(),
             m2: if x.is_finite() { 0.0 } else { f64::NAN },
         }
     }
@@ -1127,6 +1138,9 @@ impl MomentsNode {
             count: total,
             mean: a.mean + delta * right,
             m2: a.m2 + b.m2 + prod,
+            higher: a
+                .higher
+                .combine(b.higher, (a.count, a.m2), (b.count, b.m2), delta),
         }
     }
 }
@@ -1285,7 +1299,11 @@ impl SlidingSegmentTree {
             | AggFunc::StddevSamp
             | AggFunc::StddevSampCentered
             | AggFunc::VarPop
-            | AggFunc::VarSamp => {
+            | AggFunc::VarSamp
+            | AggFunc::SkewnessPop
+            | AggFunc::SkewnessSamp
+            | AggFunc::KurtosisPop
+            | AggFunc::KurtosisSamp => {
                 // Exact `i128` origin-centering preserves full 53-bit significand precision for
                 // large `Int64`/`UInt64`/`Decimal128` inputs (e.g. `2^53 + {0, 1, 2}` or
                 // `Decimal(38, 0)` around `10^20`). When the partition span exceeds `2^53`,
@@ -1473,6 +1491,7 @@ impl SlidingSegmentTree {
                     10f64.powi(i32::from(*scale))
                 };
                 let out = match spec.func {
+                    f if f.uses_higher_moments() => res.higher.finish(f, res.count, res.m2),
                     AggFunc::VarPop => (res.count >= 1)
                         .then(|| clamp_nonneg(res.m2 / res.count as f64) / (factor * factor)),
                     AggFunc::VarSamp => (res.count >= 2)

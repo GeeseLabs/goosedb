@@ -37,6 +37,16 @@ fn output_names(plan: &LogicalPlan) -> Vec<String> {
 }
 
 #[test]
+fn scalar_subquery_headers_use_the_inner_field_unless_aliased() {
+    let plan = bind(
+        "SELECT (SELECT 1 a), (SELECT 2 b) AS c, \
+         (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) \
+          SELECT SUM(n) FROM r)",
+    );
+    assert_eq!(output_names(&plan), ["a", "c", "SUM(n)"]);
+}
+
+#[test]
 fn only_referenced_definitions_are_bound() {
     let plan = bind(
         "WITH unused AS (SELECT x FROM v), y AS (SELECT 1 AS n), \

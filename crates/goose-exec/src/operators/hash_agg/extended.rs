@@ -111,7 +111,7 @@ pub struct ExtendedAgg {
 impl ExtendedAgg {
     pub fn new(spec: &AggSpec) -> Self {
         let state = match spec.func {
-            f if f.uses_moments() => State::Moments(Moments::default()),
+            f if f.uses_moments() => State::Moments(Moments::new(f)),
             AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr => State::Value(None),
             AggFunc::ArgMin | AggFunc::ArgMax => State::Ordered(None),
             AggFunc::Mode if spec.order_by.len() == 1 => {
@@ -812,7 +812,7 @@ impl ExtendedAgg {
             let ScalarValue::Binary(bytes) = first else {
                 exn::bail!(ExecError::invalid_sql("Expected binary moments"));
             };
-            self.overflow |= !dst.merge(&Moments::decode(&bytes)?);
+            self.overflow |= !dst.merge(&Moments::decode_for(self.func, &bytes)?);
             return Ok(());
         }
         if let State::Collection(c) = &mut self.state {

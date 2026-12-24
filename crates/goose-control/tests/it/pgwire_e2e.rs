@@ -932,6 +932,20 @@ async fn set_local_restores_session_settings() {
         rows(&client.query("SHOW application_name").await),
         [["base"]]
     );
+    let recursive = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3)
+                     SELECT SUM(n) FROM r";
+    client.query("SET max_recursion_depth = 2").await;
+    assert!(client.query(recursive).await.iter().any(|m| m.kind == 'E'));
+    client
+        .query("BEGIN; SET LOCAL max_recursion_depth = 3")
+        .await;
+    assert_eq!(rows(&client.query(recursive).await), [["6"]]);
+    assert_eq!(
+        rows(&client.query("COMMIT; SHOW max_recursion_depth").await),
+        [["2"]]
+    );
+    client.query("RESET max_recursion_depth").await;
+    assert_eq!(rows(&client.query(recursive).await), [["6"]]);
     for end in ["COMMIT", "ROLLBACK"] {
         let sql = "BEGIN; SET LOCAL application_name = 'first'; SAVEPOINT s;
             SET LOCAL application_name = 'second'; ROLLBACK TO s; SHOW application_name;

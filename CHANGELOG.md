@@ -31,6 +31,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### SQL, Types & Correctness
 
+- Unaliased scalar subqueries use the inner column name.
+- `SET max_recursion_depth` changes the recursive CTE iteration limit.
+- `ASCII` and `CHR` convert between text and Unicode code points.
+- `SKEWNESS` and `KURTOSIS` support sample and population statistics in aggregates and windows.
+
 - Added `WITH RECURSIVE` with `UNION ALL` and `UNION`. A query fails after 10,000 iterations by default. Upgrade coordinators and workers together because the worker plan layout changed.
 - `APPROX_QUANTILE(x, q)` estimates a quantile, within 1% for groups spanning up to about 17 orders of magnitude, and returns bit-identical results for every thread count, partitioning and merge order.
 - `SELECT COLUMNS('regex')` selects the columns whose names match a regular expression and accepts the same modifiers as `*`.
@@ -102,6 +107,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Native `.goose` format (experimental)**: Upgraded `.goose` v1 single-table columnar files with row-aligned pages, `PGI1` per-page zone maps, `Fsst`/adaptive encodings, FlatBuffers catalog metadata, suffix range-read 1-RTT opens, and page-level dictionary bitmaps stored in the data area.
 
 ### CLI, Profiling, Security & Web Console
+
+- `.read` reports SQL errors and continues with the next statement in the file.
 
 - Servers can watch remote Goosefiles and save S3 edits conditionally. Concurrent edits return HTTP 409. Remote workspaces reject local paths and includes.
 - `goose mcp` serves catalog discovery, query plans and bounded SQL results over stdio for local workspaces and remote coordinators. Writes require `--allow-writes`.

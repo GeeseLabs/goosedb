@@ -33,6 +33,8 @@ pub enum ContextStatement {
         database: String,
         namespace: Option<String>,
     },
+    SetRecursionDepth(Option<u64>),
+    ShowRecursionDepth,
     ShowDatabases,
     ShowSchemas {
         database: Option<String>,
@@ -61,6 +63,8 @@ impl ContextStatement {
         matches!(
             self,
             Self::Use { .. }
+                | Self::SetRecursionDepth(_)
+                | Self::ShowRecursionDepth
                 | Self::ShowDatabases
                 | Self::ShowSchemas { .. }
                 | Self::ShowTablesFrom { .. }
@@ -74,6 +78,9 @@ impl ContextStatement {
         let size = |name| Field::new(name, DataType::Int64, false);
         Schema::new(match self {
             Self::Use { .. } => vec![text("catalog"), text("schema")],
+            Self::SetRecursionDepth(_) | Self::ShowRecursionDepth => {
+                vec![Field::new("max_recursion_depth", DataType::UInt64, false)]
+            }
             Self::ShowDatabases => vec![
                 text("name"),
                 text("kind"),
@@ -122,6 +129,19 @@ pub(crate) fn bind_catalog_command(
             database: catalog_name(database)?,
             namespace: namespace.map(catalog_name).transpose()?,
         },
+        CatalogCommand::SetRecursionDepth(value) => {
+            ContextStatement::SetRecursionDepth(
+                value
+                    .map(|s| {
+                        s.parse().map_err(|_| SqlError::new(
+                goose_ir::ErrorCode::InvalidRequest,
+                "Invalid max_recursion_depth: expected a nonnegative 64-bit integer",
+            ))
+                    })
+                    .transpose()?,
+            )
+        }
+        CatalogCommand::ShowRecursionDepth => ContextStatement::ShowRecursionDepth,
         CatalogCommand::ShowDatabases => ContextStatement::ShowDatabases,
         CatalogCommand::ShowSchemas { database } => ContextStatement::ShowSchemas {
             database: database.map(catalog_name).transpose()?,

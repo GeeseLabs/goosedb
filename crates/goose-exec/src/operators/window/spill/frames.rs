@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 
 use super::extrema::ExtremaQueue;
 use super::*;
+use crate::operators::hash_agg::moments::Moments;
 use crate::operators::window::frames::FrameBounds;
 use crate::operators::window::frames::OffsetTarget;
 use crate::operators::window::frames::SlidingNumericAcc;
@@ -35,6 +36,7 @@ pub(super) struct FrameState<'a> {
     start: usize,
     end: usize,
     acc: SlidingNumericAcc,
+    moments: Option<Moments>,
     float_memory: MemoryReservation,
     extremum: Option<(usize, ScalarValue)>,
     extremum_memory: MemoryReservation,
@@ -99,6 +101,11 @@ impl<'a> FrameState<'a> {
             start: 0,
             end: 0,
             acc: SlidingNumericAcc::default(),
+            moments: expr
+                .func
+                .aggregate()
+                .filter(|f| f.uses_moments())
+                .map(Moments::new),
             float_memory: stage.charge(),
             extremum: None,
             extremum_memory: stage.charge(),
@@ -396,6 +403,24 @@ impl<'a> FrameState<'a> {
     }
 
     fn aggregate(&mut self, lo: usize, hi: usize) -> exn::Result<ScalarValue, ExecError> {
+        if let Some(moments) = &mut self.moments {
+            let func = self.expr.func.aggregate().expect("moment aggregate");
+            if lo != self.start || hi < self.end {
+                *moments = Moments::new(func);
+                self.end = lo;
+            }
+            for at in self.end..hi {
+                let value = self.until.get(at)?;
+                if !moments.add_values(&value, &value) {
+                    exn::bail!(ExecError::overflow("Window moment overflow"));
+                }
+            }
+            self.start = lo;
+            self.end = hi;
+            return Ok(moments
+                .finish(func)
+                .map_or_else(|| self.null(), ScalarValue::Float64));
+        }
         if lo < self.start || hi < self.end {
             self.acc = SlidingNumericAcc::default();
             self.float_memory.clear();

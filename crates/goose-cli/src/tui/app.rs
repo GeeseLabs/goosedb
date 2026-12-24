@@ -712,9 +712,9 @@ impl WorkbenchApp {
                 self.run_started_ns = None;
                 self.pending_force_expanded = false;
                 self.session.once = None;
-                self.script_queue.clear();
-                self.script_depth = 0;
                 if interrupted {
+                    self.script_queue.clear();
+                    self.script_depth = 0;
                     self.status = StatusKind::Cancelled;
                     self.status_detail = "Cancelled".to_owned();
                     self.transcript.finish_running(TurnBody::Cancelled);
@@ -722,6 +722,7 @@ impl WorkbenchApp {
                     self.status = StatusKind::Error;
                     self.status_detail = "Error".to_owned();
                     self.transcript.finish_running(TurnBody::Error(message));
+                    self.pump_script_queue(now_ns);
                 }
             }
             BackendEvent::CatalogRefreshed {

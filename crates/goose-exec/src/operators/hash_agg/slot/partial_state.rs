@@ -356,9 +356,11 @@ impl AggSpec {
             let mut values = MutableBuffer::with_capacity(views.len());
             let mut valid = MutableBitmap::with_capacity(views.len());
             for view in views.iter() {
-                let v =
-                    crate::operators::hash_agg::moments::Moments::decode(view.0.as_bytes(buffers))?
-                        .finish(self.func);
+                let v = crate::operators::hash_agg::moments::Moments::decode_for(
+                    self.func,
+                    view.0.as_bytes(buffers),
+                )?
+                .finish(self.func);
                 valid.push(v.is_some());
                 values.push(v.unwrap_or_default());
             }

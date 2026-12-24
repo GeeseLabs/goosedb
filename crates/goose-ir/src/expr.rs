@@ -1032,6 +1032,12 @@ impl Expr {
         match self {
             Expr::Column { name, .. } => name.clone(),
             Expr::Literal(v) => format!("{v}"),
+            Expr::ScalarSubquery(plan) => plan
+                .schema()
+                .fields
+                .first()
+                .filter(|field| !field.name.is_empty())
+                .map_or_else(|| "scalar_subquery".to_owned(), |field| field.name.clone()),
             Expr::Aggregate {
                 func,
                 args,

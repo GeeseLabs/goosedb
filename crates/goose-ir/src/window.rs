@@ -44,6 +44,11 @@ pub enum WindowFunc {
     FirstValue,
     LastValue,
     NthValue,
+    StddevSamp,
+    SkewnessSamp,
+    SkewnessPop,
+    KurtosisSamp,
+    KurtosisPop,
 }
 
 impl WindowFunc {
@@ -82,6 +87,11 @@ impl WindowFunc {
             | Self::NthValue => return None,
             Self::Sum => AggFunc::Sum,
             Self::Avg => AggFunc::Avg,
+            Self::StddevSamp => AggFunc::StddevSampCentered,
+            Self::SkewnessSamp => AggFunc::SkewnessSamp,
+            Self::SkewnessPop => AggFunc::SkewnessPop,
+            Self::KurtosisSamp => AggFunc::KurtosisSamp,
+            Self::KurtosisPop => AggFunc::KurtosisPop,
             Self::Min => AggFunc::Min,
             Self::Max => AggFunc::Max,
             Self::Count => AggFunc::Count,
@@ -311,7 +321,14 @@ impl WindowExpr {
             | WindowFunc::DenseRank
             | WindowFunc::Ntile
             | WindowFunc::Count => DataType::Int64,
-            WindowFunc::Avg | WindowFunc::PercentRank | WindowFunc::CumeDist => DataType::Float64,
+            WindowFunc::StddevSamp
+            | WindowFunc::SkewnessSamp
+            | WindowFunc::SkewnessPop
+            | WindowFunc::KurtosisSamp
+            | WindowFunc::KurtosisPop
+            | WindowFunc::Avg
+            | WindowFunc::PercentRank
+            | WindowFunc::CumeDist => DataType::Float64,
             WindowFunc::Sum => match self.args.first().map(Expr::get_type) {
                 Some(DataType::Decimal(_, s)) => DataType::Decimal(38, s),
                 Some(dt) if dt.is_signed_integer() => DataType::Int64,
@@ -508,9 +525,15 @@ impl WindowExpr {
             (WindowFunc::Sum, Some(dt)) if dt.is_signed_integer() => DataType::Int64,
             (WindowFunc::Sum, Some(dt)) if dt.is_unsigned_integer() => DataType::UInt64,
             (WindowFunc::Sum, Some(DataType::Float32 | DataType::Float64)) => DataType::Float64,
-            (WindowFunc::Avg, Some(dt)) if dt.is_numeric() || dt == DataType::Null => {
-                DataType::Float64
-            }
+            (
+                WindowFunc::Avg
+                | WindowFunc::StddevSamp
+                | WindowFunc::SkewnessSamp
+                | WindowFunc::SkewnessPop
+                | WindowFunc::KurtosisSamp
+                | WindowFunc::KurtosisPop,
+                Some(dt),
+            ) if dt.is_numeric() || dt == DataType::Null => DataType::Float64,
             (WindowFunc::Sum, Some(DataType::Null)) => DataType::Null,
             (WindowFunc::Min | WindowFunc::Max, Some(dt)) => dt,
             (
@@ -580,6 +603,11 @@ impl WindowExpr {
             WindowFunc::CumeDist => "CUME_DIST",
             WindowFunc::Sum => "SUM",
             WindowFunc::Avg => "AVG",
+            WindowFunc::StddevSamp => "STDDEV_SAMP",
+            WindowFunc::SkewnessSamp => "SKEWNESS_SAMP",
+            WindowFunc::SkewnessPop => "SKEWNESS_POP",
+            WindowFunc::KurtosisSamp => "KURTOSIS_SAMP",
+            WindowFunc::KurtosisPop => "KURTOSIS_POP",
             WindowFunc::Min => "MIN",
             WindowFunc::Max => "MAX",
             WindowFunc::Count => "COUNT",

@@ -719,6 +719,8 @@ mod scan_projection_tests {
         use goose_ir::lit;
 
         for (func, args, data_type) in [
+            (ScalarFunc::Ascii, vec![lit("中")], DataType::Int32),
+            (ScalarFunc::Chr, vec![lit(20013i64)], DataType::Utf8),
             (
                 ScalarFunc::DateParse,
                 vec![lit("2024-04-28"), lit("%Y-%m-%d")],
@@ -744,6 +746,26 @@ mod scan_projection_tests {
             encode_expr(&mut writer, &expr);
             let decoded = decode_expr(&mut BufReader::new(&writer.buf)).unwrap();
             assert_eq!(decoded, expr);
+        }
+    }
+
+    #[test]
+    fn moment_aggregates_roundtrip() {
+        use goose_ir::AggFunc::*;
+        for func in [SkewnessSamp, SkewnessPop, KurtosisSamp, KurtosisPop] {
+            let expr = goose_ir::Expr::Aggregate {
+                func,
+                args: vec![goose_ir::lit(1i64)],
+                order_by: vec![],
+                distinct: false,
+                ignore_nulls: false,
+                limit: None,
+                filter: None,
+                data_type: DataType::Float64,
+            };
+            let mut writer = BufWriter::new();
+            encode_expr(&mut writer, &expr);
+            assert_eq!(decode_expr(&mut BufReader::new(&writer.buf)).unwrap(), expr);
         }
     }
 

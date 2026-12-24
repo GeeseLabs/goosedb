@@ -1409,6 +1409,10 @@ impl SessionContext {
         );
     }
 
+    pub fn set_max_recursion_depth(&mut self, limit: u64) {
+        self.config.max_recursion_iterations = limit;
+    }
+
     /// Overrides the workspace preference on a request-local session.
     pub fn set_stage_execution_mode(&mut self, mode: goose_ir::StageExecutionMode) {
         self.config.stage_execution_mode = mode;

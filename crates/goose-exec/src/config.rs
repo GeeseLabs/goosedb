@@ -565,7 +565,7 @@ pub struct ExecutionConfig {
     /// Optional git commit identifier emitted in execution flow sampling headers.
     pub build_commit: Option<String>,
     /// Iterations a recursive CTE may run before the query fails. The planner stores the limit
-    /// in the plan, so it also applies on remote workers.
+    /// in the plan, so it also applies on remote workers. Zero disables the iteration limit.
     pub max_recursion_iterations: u64,
     /// Diagnostic physical planning overrides.
     pub plan_overrides: PlanOverrides,

@@ -39,6 +39,43 @@ fn join_count(join: &str, predicate: &str) {
 }
 
 #[test]
+fn moment_aggregates_and_sliding_frames() {
+    let mut config = goose_exec::ExecutionConfig::default()
+        .with_num_drivers(4)
+        .with_batch_size(2);
+    config.plan_overrides.aggregate_phases = goose_exec::config::AggregatePhases::Split;
+    let ctx = SessionContext::with_config(config);
+    let query = |sql| collect_rows(&ctx.fixture_query(sql).unwrap().collect().unwrap());
+    let actual = query(
+        "SELECT skewness(x), skewness_pop(x), kurtosis(x), kurtosis_pop(x)
+                        FROM (VALUES (5), (11), (0), (0), (NULL)) t(x)",
+    );
+    let reference = query(
+        "WITH t AS (SELECT x, count(*) OVER () n, avg(x) OVER () m, stddev(x) OVER () s
+                    FROM (VALUES (5), (11), (0), (0)) v(x)),
+         r AS (SELECT n, n*(sum(power(x-m,3))/((n-1)*(n-2)*power(s,3))) skew,
+                n*(n+1)*sum(power(x-m,4))/((n-1)*(n-2)*(n-3)*power(s,4))
+                - 3*power(n-1,2)/((n-2)*(n-3)) kurt FROM t GROUP BY n,s)
+         SELECT skew, skew*(n-2)/sqrt(n*(n-1)), kurt,
+                (kurt*(n-2)*(n-3)/(n-1)-6)/(n+1) FROM r",
+    );
+    assert_eq!(actual, reference);
+    assert_scalar(
+        "SELECT count(*) FROM (
+            SELECT skewness(x) OVER (ORDER BY i ROWS 2 PRECEDING) s,
+                   kurtosis_samp(x) OVER (ORDER BY i ROWS 3 PRECEDING) k
+            FROM (VALUES (1,1), (2,1), (3,1), (4,3), (5,3)) t(i,x)
+         ) WHERE s IS NOT NULL AND k IS NOT NULL",
+        ScalarValue::Int64(2),
+    );
+    assert_scalar(
+        "SELECT skewness(x) IS NULL AND kurtosis(x) IS NULL AND skewness_pop(1) IS NULL
+            AND kurtosis_pop(NULL) IS NULL FROM (VALUES (1), (2)) t(x)",
+        ScalarValue::Boolean(true),
+    );
+}
+
+#[test]
 fn numeric_range_keeps_fractional_boundaries_exact() {
     let batches = SessionContext::new()
         .fixture_query(
