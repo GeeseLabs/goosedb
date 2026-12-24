@@ -76,6 +76,7 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[cfg(unix)]
 #[repr(C)]
 struct PosixRusage {
     ru_utime: [i64; 2],
@@ -84,11 +85,13 @@ struct PosixRusage {
     _rest: [i64; 13],
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn getrusage(who: i32, usage: *mut PosixRusage) -> i32;
 }
 
 /// Returns process peak resident set size (RSS) in MiB via `getrusage(RUSAGE_SELF)`.
+#[cfg(unix)]
 fn peak_rss_mib() -> f64 {
     let mut usage = PosixRusage {
         ru_utime: [0; 2],
@@ -109,6 +112,11 @@ fn peak_rss_mib() -> f64 {
     {
         usage.ru_maxrss as f64 / 1024.0
     }
+}
+
+#[cfg(not(unix))]
+fn peak_rss_mib() -> f64 {
+    0.0
 }
 
 // =============================================================================
