@@ -166,21 +166,22 @@ SortExec: [id ASC NULLS LAST]
 
 === watermark w=1 ===
 SortExec: [version_id ASC NULLS LAST]
-└─ ProjectExec
-   └─ FilterExec
-      └─ HashJoinExec (Single): on=[], build=right
-         ├─ MorselScanExec: web projection=[version_id, updated_at]
-         └─ ProjectExec
-            └─ HashAggExec (Single): keys=[], aggs=[MAX(updated_at)]
-               └─ MorselScanExec: target_tbl projection=[updated_at]
+└─ RangeJoinExec (Inner): on=[], filter=(updated_at > __subquery_0), pruned_cols=(1+0), build=right
+   ├─ MorselScanExec: web projection=[version_id, updated_at]
+   └─ HashJoinExec (Single): on=[], build=right
+      ├─ EmptyRelationExec: one_row=true
+      └─ ProjectExec
+         └─ HashAggExec (Single): keys=[], aggs=[MAX(updated_at)]
+            └─ MorselScanExec: target_tbl projection=[updated_at]
 
 === watermark w=4 ===
 SortExec: [version_id ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
-   └─ ProjectExec
-      └─ FilterExec
+   └─ RangeJoinExec (Inner): on=[], filter=(updated_at > __subquery_0), pruned_cols=(1+0), build=right
+      ├─ MorselScanExec: web projection=[version_id, updated_at]
+      └─ ShuffleExchangeExec: Broadcast
          └─ HashJoinExec (Single): on=[], build=right
-            ├─ MorselScanExec: web projection=[version_id, updated_at]
+            ├─ EmptyRelationExec: one_row=true
             └─ ShuffleExchangeExec: Broadcast
                └─ ProjectExec
                   └─ HashAggExec (Final): keys=[], aggs=[MAX(updated_at)]
