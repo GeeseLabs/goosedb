@@ -2657,12 +2657,12 @@ impl ShufflePartitionStore {
             .attempts
             .lock()
             .iter()
-            .filter(|&(&(j, _), attempt)| j == job_id && !attempt.consume_once)
+            .filter(|&(&(j, _), _)| j == job_id)
             .map(|(_, attempt)| Arc::clone(attempt))
             .collect();
-        // Prefer evicting already-sealed attempts before active unsealed producers.
-        attempts.sort_by_key(|a| !a.sealed.load(Ordering::Acquire));
-        let mut selected: Vec<(Arc<AttemptPartitions>, usize, usize, ChunkPayload)> = Vec::new();
+        // Prefer evicting non-pipelined and already-sealed attempts before active pipelined ones.
+        attempts.sort_by_key(|a| (a.consume_once, !a.sealed.load(Ordering::Acquire)));
+        let mut selected: Vec<(Arc<AttemptPartitions>, usize, u64, ChunkPayload)> = Vec::new();
         let mut remaining = target_bytes;
         for attempt in attempts {
             for (p_idx, part_mu) in attempt.partitions.iter().enumerate() {
@@ -2670,14 +2670,19 @@ impl ShufflePartitionStore {
                     break;
                 }
                 let part = part_mu.lock();
-                for (c_idx, chunk) in part.chunks.iter().enumerate() {
+                for chunk in &part.chunks {
                     if remaining == 0 {
                         break;
                     }
                     match &chunk.loc {
                         ChunkLoc::HotWire { payload, .. } => {
                             remaining = remaining.saturating_sub(payload.len());
-                            selected.push((Arc::clone(&attempt), p_idx, c_idx, payload.clone()));
+                            selected.push((
+                                Arc::clone(&attempt),
+                                p_idx,
+                                chunk.byte_offset,
+                                payload.clone(),
+                            ));
                         }
                         ChunkLoc::HotLocal {
                             batch,
@@ -2701,7 +2706,7 @@ impl ShufflePartitionStore {
                                 .saturating_add(wire_charge.lock().bytes())
                                 .max(bytes.len());
                             remaining = remaining.saturating_sub(freed);
-                            selected.push((Arc::clone(&attempt), p_idx, c_idx, bytes));
+                            selected.push((Arc::clone(&attempt), p_idx, chunk.byte_offset, bytes));
                         }
                         ChunkLoc::PendingSpill { .. }
                         | ChunkLoc::Draining
@@ -2717,30 +2722,32 @@ impl ShufflePartitionStore {
         let mut writer = spill
             .create_spill_file("exchange")
             .map_err(|e| DistributedError::from_io_value(&e))?;
-        let mut written = 0u64;
         for (_, _, _, payload) in &selected {
             if cancelled.load(Ordering::Acquire) {
                 return Err(DistributedError::cancelled(
                     "Shuffle hot eviction cancelled",
                 ));
             }
-            let bytes = writer
+            let _ = writer
                 .write_wire_chunk(payload)
                 .map_err(|e| DistributedError::from_io_value(&e))?;
-            written = written.saturating_add(bytes);
         }
         let reader: Arc<dyn SpillFileReader> = Arc::from(
             writer
                 .finish()
                 .map_err(|e| DistributedError::from_io_value(&e))?,
         );
-        for (chunk_idx, (attempt, p_idx, c_idx, _)) in selected.into_iter().enumerate() {
+        let mut total_freed_mem = 0u64;
+        for (chunk_idx, (attempt, p_idx, byte_offset, _)) in selected.into_iter().enumerate() {
             if attempt.cancelled.load(Ordering::Acquire) {
                 continue;
             }
             let mut part = attempt.partitions[p_idx].lock();
             let mut freed_mem = 0usize;
-            if let Some(chunk) = part.chunks.get_mut(c_idx)
+            if let Ok(c_idx) = part
+                .chunks
+                .binary_search_by_key(&byte_offset, |c| c.byte_offset)
+                && let Some(chunk) = part.chunks.get_mut(c_idx)
                 && matches!(
                     chunk.loc,
                     ChunkLoc::HotWire { .. } | ChunkLoc::HotLocal { .. }
@@ -2759,9 +2766,23 @@ impl ShufflePartitionStore {
             }
             if freed_mem > 0 {
                 part.hot_bytes = part.hot_bytes.saturating_sub(freed_mem);
+                total_freed_mem = total_freed_mem.saturating_add(freed_mem as u64);
             }
         }
-        Ok(written)
+        if total_freed_mem > 0 {
+            self.notify_space();
+        }
+        Ok(total_freed_mem)
+    }
+
+    fn has_inflight_drains(&self, job_id: u64) -> bool {
+        if self.reservoir.has_inflight_slots() {
+            return true;
+        }
+        self.attempts
+            .lock()
+            .iter()
+            .any(|(&(j, _), a)| j == job_id && *a.inflight_drains.lock() > 0)
     }
 
     fn get_attempt(
@@ -2826,9 +2847,11 @@ impl ShufflePartitionStore {
         peak: usize,
         non_blocking: bool,
     ) -> Result<Option<ReplayLease>, DistributedError> {
+        const MAX_TRANSIENT_WAITS: u32 = 20;
         let mut users = self.replays.users.lock();
         let mut memory = MemoryReservation::new(Some(self.pool.clone()), "ShufflePartitionReplay");
-        let mut evicted_once = false;
+        let mut can_evict = true;
+        let mut transient_waits = 0u32;
         loop {
             if self.is_attempt_dropped(job_id, attempt) {
                 return Err(DistributedError::cancelled("Shuffle replay cancelled"));
@@ -2842,23 +2865,54 @@ impl ShufflePartitionStore {
                     }));
                 }
                 Err(_) if non_blocking => return Ok(None),
-                Err(_) if !evicted_once && peak <= self.pool.limit_bytes() => {
-                    evicted_once = true;
+                Err(_) if can_evict && peak <= self.pool.limit_bytes() => {
                     let evict_target = peak.max(self.pool.limit_bytes() / 2);
-                    let evicted = MutexGuard::unlocked(&mut users, || {
+                    let freed = MutexGuard::unlocked(&mut users, || {
                         self.evict_for_headroom(job_id, attempt, evict_target)
                     })?;
-                    if evicted > 0 {
+                    if freed > 0 {
+                        // Keep `can_evict = true` so if concurrent producers refill the pool
+                        // before our next `try_grow`, we can evict another batch.
+                        transient_waits = 0;
                         continue;
                     }
-                    if self.reservoir.has_inflight_slots() {
-                        MutexGuard::unlocked(&mut users, || {
-                            self.reservoir
-                                .wait_for_slot_or_space(Duration::from_millis(5));
-                        });
-                        evicted_once = false;
-                        continue;
-                    }
+                    can_evict = false;
+                }
+                Err(_)
+                    if peak <= self.pool.limit_bytes()
+                        && MutexGuard::unlocked(&mut users, || {
+                            self.has_inflight_drains(job_id)
+                        }) =>
+                {
+                    MutexGuard::unlocked(&mut users, || {
+                        let wait = QueryDeadline::current().cap(Duration::from_millis(5));
+                        if !wait.is_zero() {
+                            self.reservoir.wait_for_slot_or_space(wait);
+                        }
+                    });
+                    can_evict = true;
+                    transient_waits = 0;
+                    continue;
+                }
+                Err(_)
+                    if *users == 0
+                        && peak <= self.pool.limit_bytes()
+                        && transient_waits < MAX_TRANSIENT_WAITS
+                        && self.pool.reserved_bytes().saturating_add(peak)
+                            > self.pool.limit_bytes() =>
+                {
+                    // A concurrent hot fetch/encode may momentarily hold a cloned
+                    // `Arc<MemoryReservation>` after eviction; wait briefly for it to drop
+                    // before escalating to `arbiter.retry` / OOM.
+                    transient_waits += 1;
+                    MutexGuard::unlocked(&mut users, || {
+                        let wait = QueryDeadline::current().cap(Duration::from_millis(5));
+                        if !wait.is_zero() {
+                            self.reservoir.wait_for_slot_or_space(wait);
+                        }
+                    });
+                    can_evict = true;
+                    continue;
                 }
                 Err(err) if *users == 0 && peak <= self.pool.limit_bytes() => {
                     let Some(arbiter) = self.job_arbiters.lock().get(&job_id).cloned() else {
@@ -2890,6 +2944,8 @@ impl ShufflePartitionStore {
                     self.replays
                         .changed
                         .wait_for(&mut users, Duration::from_millis(10));
+                    can_evict = true;
+                    transient_waits = 0;
                 }
             }
         }
