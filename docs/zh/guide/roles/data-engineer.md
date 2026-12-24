@@ -1,0 +1,102 @@
+---
+title: 日常操作手册 · 数据工程师与湖仓构建者
+description: 数据工程师使用 GooseDB 构建湖仓的日常操作——Iceberg v3 增量写入与 OPTIMIZE、.goose 热加速层物化、读写 Flock 隔离及用 Profile Diff 定位性能退化。
+source: /guide/roles/data-engineer
+---
+
+# 日常操作手册 · 数据工程师与湖仓构建者
+
+数据工程师关心数据新鲜度、文件布局、云成本与流水线 SLA。GooseDB 让你用同一份二进制在 CI、批处理任务和生产 Flock 中直接以 SQL 驱动 Parquet、Apache Iceberg（读 v1–v3，写 v2–v3）与原生 `.goose` 热加速层。
+
+## 1. 日常增量写入 Iceberg v3
+
+在 `Goosefile.toml` 挂载 S3 目录型 Iceberg 仓库或 Iceberg REST Catalog 后，直接用 SQL 跑幂等增量装载：
+
+```sql
+-- 将当日落地层 Parquet 增量写入分区 Iceberg v3 表
+INSERT INTO lake.silver.events
+SELECT
+  event_id,
+  CAST(event_ts AS TIMESTAMP) AS event_ts,
+  CAST(event_ts AS DATE) AS event_date,
+  service,
+  amount
+FROM landing.raw_events
+WHERE event_date = DATE '2026-12-24';
+```
+
+需要回刷分区时使用 `INSERT OVERWRITE` 或 `COPY ... TO ... (MODE OVERWRITE)`。若仓库中已有仅含 `v*.metadata.json` 的存量 Iceberg 目录，先执行一次 `REGISTER TABLE` 纳入目录指针管理再进行写入。
+
+## 2. 合并小文件与维护快照窗口
+
+高频微批追加会产生大量小 Parquet 与删除文件，拖慢 BI 查询。定期在写入 Flock 上执行 `OPTIMIZE TABLE`：
+
+```sql
+-- 合并小文件并应用删除向量
+OPTIMIZE TABLE lake.silver.events;
+```
+
+请为下游只读分析 Flock 留出足够的快照保留窗口，防止正在扫描旧快照的 BI 查询被提前过期（详见 [跨 Flock 共享数据](../share-across-flocks.md)）。
+
+## 3. 物化 `.goose` 热分析集市
+
+针对高频查询的核心看板表或本地 NVMe 热数据层，可物化为单文件 `.goose` 表并按列定制编码与压缩：
+
+```sql
+CREATE TABLE './marts/orders_hot.goose' (
+  order_id BIGINT NOT NULL ENCODING 'delta',
+  customer_id BIGINT NOT NULL ENCODING 'pfor',
+  order_date DATE NOT NULL,
+  region VARCHAR ENCODING 'dict',
+  amount DECIMAL(15, 2) COMPRESSION 'zstd(3)'
+) AS
+SELECT order_id, customer_id, order_date, region, amount
+FROM lake.silver.orders
+WHERE order_date >= DATE '2026-01-01';
+```
+
+`.goose` 在对象存储上一次 64 KiB 尾部范围读即可打开，并内置 Stripe Zone Map、`PGI1` 页索引与可选 XXH3-64 布隆过滤器。
+
+## 4. 用独立 Flock 隔离 ETL 写入与 BI 查询
+
+不要让夜间全量回刷把 BI 集群温热的 NVMe 块缓存冲掉或抢占 Shuffle 内存：
+
+- **写入 Flock（`etl-flock`）**：授予 `write_roles`，设置 `stage_execution_mode = "batch"`，让 TB 级 Shuffle 物化落盘并启用 AQE（广播晋升、分区合并、倾斜拆分）。
+- **只读 Flock（`bi-flock`）**：以 `read_only = true` 挂载同一份 S3 Iceberg 仓库——零数据拷贝、完全独立的内存预算与对象缓存。
+
+## 5. 后台提交批作业与用 Profile Diff 查退化
+
+调度任务推荐用 `--detach` 与 `--tag` 提交，避免终端断连中断跟踪：
+
+```sh
+export GOOSE_CONNECT=https://etl-flock.internal
+export GOOSE_TOKEN="$(cat /run/secrets/etl-token)"
+
+goose sql --detach --tag nightly_silver -f pipelines/build_silver.sql
+goose job wait @nightly_silver
+```
+
+当某晚作业耗时突然翻倍时：
+
+1. 拉取基线作业与慢作业的标准 `.gprof.jsonl`：
+
+```sh
+curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
+  "$GOOSE_CONNECT/api/v1/jobs/$BASELINE_ID/profile" -o baseline.gprof.jsonl
+
+curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
+  "$GOOSE_CONNECT/api/v1/jobs/$SLOW_ID/profile" -o slow.gprof.jsonl
+```
+
+2. 打开 **Console → Profile (`⌘4`)**，载入 `slow.gprof.jsonl` 并在 **Diff** 视图对比 `baseline.gprof.jsonl`。
+3. 依次核对三个核心信号：
+   - **扫描裁剪率变化**：`executed_pruned_files` 是否因谓词失效或小文件堆积而骤降；
+   - **内存与落盘曲线**：`disk_bytes` 是否陡增（缺少分区过滤或数据倾斜触发 Grace Hash Join）；
+   - **关键路径与分片长尾（`shuffle.critical_path`）**：是否有单个 Worker 分片耗时超过阶段中位数的 `1.5×`。
+
+## 相关指南与参考
+
+- [Parquet、Iceberg 与云对象存储](../data-sources.md)
+- [跨 Flock 共享数据](../share-across-flocks.md)
+- [性能剖析与可观测性](../profiling.md)
+- [DDL / DML 与维护参考 (EN)](/reference/sql/dml-and-ddl) · [原生 `.goose` 格式 (EN)](/reference/formats/goose-format)
