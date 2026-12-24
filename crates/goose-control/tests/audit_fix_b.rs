@@ -576,3 +576,43 @@ async fn partial_result(mode: Option<&str>, cancel: bool) {
         control.jobs.page(&local, 0, 10).unwrap()
     );
 }
+
+#[test]
+fn restricted_control_plane_rejects_temp_view_local_paths_at_bind_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let parquet_path = dir.path().join("secret.parquet");
+    let path_str = parquet_path.to_str().unwrap();
+
+    let restricted = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: false,
+        ..Default::default()
+    });
+    let sql = format!("CREATE TEMP VIEW tv AS SELECT * FROM '{path_str}'");
+    let describe_err = restricted.describe_sql_schema(&sql).unwrap_err();
+    assert_eq!(describe_err.code, ErrorCode::AccessDenied);
+    assert!(
+        describe_err
+            .message
+            .contains("CREATE TEMP VIEW cannot access local paths"),
+        "{describe_err}"
+    );
+    let exec_err = restricted.execute_sql(&sql, None).unwrap_err();
+    assert_eq!(exec_err.code, ErrorCode::AccessDenied);
+
+    let local = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    });
+    local
+        .execute_sql(&format!("COPY (SELECT 42 AS id) TO '{path_str}'"), None)
+        .unwrap();
+    local.describe_sql_schema(&sql).unwrap();
+    local.execute_sql(&sql, None).unwrap();
+    assert_eq!(
+        local
+            .execute_sql("SELECT id FROM tv", Some(10))
+            .unwrap()
+            .rows,
+        vec![vec![json!(42)]]
+    );
+}

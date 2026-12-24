@@ -151,6 +151,14 @@ pub trait SchemaProvider {
         message
     }
 
+    /// Returns whether session-local `CREATE TEMP VIEW` definitions may reference local paths
+    /// or table functions. Persisted catalog `CREATE VIEW` definitions always require named
+    /// catalog relations. Defaults to `false` (fail-closed); providers that enforce session
+    /// local-path policies opt in explicitly.
+    fn allow_temp_view_local_sources(&self) -> bool {
+        false
+    }
+
     /// Validates mount-level write access before planning a named table mutation.
     fn validate_table_write(&self, _name: &str, _temporary: bool) -> exn::Result<(), SqlError> {
         Ok(())
@@ -558,7 +566,11 @@ impl<'a> SqlBinder<'a> {
                         );
                     }
                 }
-                sources::validate_view_query(&view.query)?;
+                sources::validate_view_query(
+                    &view.query,
+                    view.temporary,
+                    self.provider.allow_temp_view_local_sources(),
+                )?;
                 let span = view.query_sql_span;
                 let query_sql = sql[span.start..span.end].trim().to_owned();
                 let name = view

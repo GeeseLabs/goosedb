@@ -114,7 +114,7 @@ The password is a client token. It alone selects the principal, so the user and 
 - The listener does not offer TLS. Use a private network or a TLS tunnel for remote clients, because the token is sent in clear text.
 - `BEGIN`, `COMMIT` and `ROLLBACK` are accepted around queries, but each query reads its own snapshot. Statements that change data fail inside a transaction block, because they could not be rolled back. Enable autocommit in the driver to write.
 - `SET statement_timeout` and `SET default_transaction_read_only` take effect. Other session settings are accepted for compatibility and do not change query results.
-- `pg_catalog` and `information_schema` tables do not exist. SQL editors can run queries, but their schema browsers stay empty or report an error. Use `SHOW TABLES` and `DESCRIBE`.
+- Read-only `information_schema.schemata`, `information_schema.tables`, `information_schema.views`, and `information_schema.columns` views are available alongside `SHOW TABLES` and `DESCRIBE`. `pg_catalog` system tables do not exist (only basic connection probes such as `version()`, `current_database()`, `current_schema()`, and `current_user` are answered), so schema browsers that rely on `pg_catalog` may stay empty or report an error.
 - `UINT64` columns are sent as `NUMERIC` and `VARIANT` columns as `JSON`. `TIMESTAMP` values have no time zone and are in UTC.
 
 ## Pool Routing & Lifecycle Flags

@@ -169,7 +169,11 @@ impl StatementSources {
     }
 }
 
-pub(super) fn validate_view_query(query: &Query) -> exn::Result<(), SqlError> {
+pub(super) fn validate_view_query(
+    query: &Query,
+    temporary: bool,
+    allow_local_sources: bool,
+) -> exn::Result<(), SqlError> {
     if !is_read_only_query(query) {
         exn::bail!(SqlError::invalid_sql(
             "CREATE VIEW requires a single read-only query"
@@ -188,9 +192,17 @@ pub(super) fn validate_view_query(query: &Query) -> exn::Result<(), SqlError> {
         .iter()
         .any(|s| matches!(s, StatementSource::Local))
     {
-        exn::bail!(SqlError::invalid_sql(
-            "CREATE VIEW cannot access local paths or table functions"
-        ));
+        if !temporary {
+            exn::bail!(SqlError::invalid_sql(
+                "CREATE VIEW cannot access local paths or table functions"
+            ));
+        }
+        if !allow_local_sources {
+            exn::bail!(SqlError::new(
+                goose_ir::ErrorCode::AccessDenied,
+                "CREATE TEMP VIEW cannot access local paths or table functions when local access is restricted"
+            ));
+        }
     }
     Ok(())
 }

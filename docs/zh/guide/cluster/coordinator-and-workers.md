@@ -152,7 +152,7 @@ PGPASSWORD="$(cat /etc/goose-auth/client-token)" psql -h 127.0.0.1 -U analyst la
 - 该端口不提供 TLS，token 以明文传输。远程客户端请使用私有网络或 TLS 隧道。
 - 查询可以放在 `BEGIN`、`COMMIT`、`ROLLBACK` 之间，但每条查询读取各自的快照。事务块内的写语句无法回滚，因此会报错；写入时请在驱动中启用 autocommit。
 - `SET statement_timeout` 和 `SET default_transaction_read_only` 会生效，其他会话设置仅为兼容而接受，不影响查询结果。
-- 不提供 `pg_catalog` 和 `information_schema` 表。SQL 编辑器可以执行查询，但结构浏览器会为空或报错，请使用 `SHOW TABLES` 和 `DESCRIBE`。
+- 提供只读的 `information_schema.schemata`、`information_schema.tables`、`information_schema.views` 和 `information_schema.columns` 视图，同时支持 `SHOW TABLES` 与 `DESCRIBE`。不提供 `pg_catalog` 系统表（仅响应 `version()`、`current_database()`、`current_schema()`、`current_user` 等基础连接探测），因此依赖 `pg_catalog` 的客户端结构浏览器仍可能为空或报错。
 - `UINT64` 列以 `NUMERIC` 发送，`VARIANT` 列以 `JSON` 发送。`TIMESTAMP` 不带时区，值为 UTC。
 
 ## 静态池路由与生命周期参数

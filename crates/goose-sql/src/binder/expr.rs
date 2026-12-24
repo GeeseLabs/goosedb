@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) mod display;
 pub(super) mod function;
 mod interval;
 mod resolve;

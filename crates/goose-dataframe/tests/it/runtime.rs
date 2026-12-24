@@ -981,3 +981,74 @@ read_only=false"#,
     assert!(ctx.fixture_output("SELECT * FROM t").is_err());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn sql_ux_projection_names_and_temp_view_local_paths() {
+    let mut ctx = SessionContext::new();
+
+    // 1. Unaliased projection column names preserve user AST expressions.
+    let SqlOutput::Rows {
+        schema, batches, ..
+    } = ctx
+        .fixture_output("SELECT DATE '2024-01-01' + 1, current_date - 7, 1::text")
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    let col_names: Vec<&str> = schema.fields().iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        col_names,
+        ["DATE '2024-01-01' + 1", "CURRENT_DATE - 7", "1::TEXT"]
+    );
+    assert_eq!(
+        batches[0].column(2).get_scalar(0),
+        ScalarValue::Utf8("1".into())
+    );
+
+    // 2. CREATE TEMP VIEW on local file path obeys session local path policy.
+    let dir = tempfile::tempdir().unwrap();
+    let parquet_path = dir.path().join("items.parquet");
+    let path_str = parquet_path.to_str().unwrap();
+    ctx.execute_etl_sql(&format!(
+        "COPY (SELECT 10 AS id, 'goose' AS label UNION ALL SELECT 20, 'duck') TO '{path_str}'"
+    ))
+    .unwrap();
+    ctx.execute_etl_sql(&format!(
+        "CREATE TEMP VIEW local_tv AS SELECT id, label FROM '{path_str}'"
+    ))
+    .unwrap();
+    assert_eq!(
+        scalar(ctx.fixture_output("SELECT SUM(id) FROM local_tv").unwrap()),
+        ScalarValue::Int64(30)
+    );
+
+    // Restricted sandbox (local paths disabled) blocks CREATE TEMP VIEW on local paths.
+    let mut confined =
+        SessionContext::new().with_location_policy(goose_io::LocationPolicy::confined(Vec::new()));
+    let confined_err = confined
+        .execute_etl_sql(&format!(
+            "CREATE TEMP VIEW blocked_tv AS SELECT * FROM '{path_str}'"
+        ))
+        .unwrap_err();
+    assert_eq!(confined_err.code, goose_ir::ErrorCode::AccessDenied);
+
+    // [access] catalog_filter denying ad-hoc local paths blocks CREATE TEMP VIEW too.
+    let mut filtered = SessionContext::new();
+    filtered.set_catalog_filter(|_, _, _, _| false);
+    let filtered_err = filtered
+        .execute_etl_sql(&format!(
+            "CREATE TEMP VIEW denied_tv AS SELECT * FROM '{path_str}'"
+        ))
+        .unwrap_err();
+    assert_eq!(filtered_err.code, goose_ir::ErrorCode::AccessDenied);
+
+    // Persisted CREATE VIEW still rejects local paths.
+    let view_err = ctx
+        .execute_etl_sql(&format!(
+            "CREATE VIEW persisted_v AS SELECT * FROM '{path_str}'"
+        ))
+        .unwrap_err();
+    assert_eq!(view_err.code, goose_ir::ErrorCode::InvalidSql);
+
+    drop(dir);
+}

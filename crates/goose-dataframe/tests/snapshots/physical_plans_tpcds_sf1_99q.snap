@@ -8198,12 +8198,12 @@ TopNExec: fetch=100, [segment ASC NULLS FIRST, num_customers ASC NULLS FIRST, se
                      │  │                          └─ MorselScanExec: item projection=[i_item_sk], filters=[(i_category = 'Women'), (i_class = 'maternity')]
                      │  └─ LimitExec: skip=0, fetch=2
                      │     └─ ProjectExec
-                     │        └─ HashAggExec (Single): keys=[(d_month_seq + 1)], aggs=[]
+                     │        └─ HashAggExec (Single): keys=[d_month_seq + 1], aggs=[]
                      │           └─ ProjectExec
                      │              └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
                      └─ LimitExec: skip=0, fetch=2
                         └─ ProjectExec
-                           └─ HashAggExec (Single): keys=[(d_month_seq + 3)], aggs=[]
+                           └─ HashAggExec (Single): keys=[d_month_seq + 3], aggs=[]
                               └─ ProjectExec
                                  └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
 ---- physical plan, workers=4
@@ -8257,9 +8257,9 @@ TopNExec: fetch=100, [segment ASC NULLS FIRST, num_customers ASC NULLS FIRST, se
                                     │        └─ ShuffleExchangeExec: Single
                                     │           └─ LimitExec: skip=0, fetch=2
                                     │              └─ ProjectExec
-                                    │                 └─ HashAggExec (Final): keys=[(d_month_seq + 1)], aggs=[]
-                                    │                    └─ ShuffleExchangeExec: Hash([(d_month_seq + 1)], 4)
-                                    │                       └─ HashAggExec (Partial): keys=[(d_month_seq + 1)], aggs=[]
+                                    │                 └─ HashAggExec (Final): keys=[d_month_seq + 1], aggs=[]
+                                    │                    └─ ShuffleExchangeExec: Hash([d_month_seq + 1], 4)
+                                    │                       └─ HashAggExec (Partial): keys=[d_month_seq + 1], aggs=[]
                                     │                          └─ ProjectExec
                                     │                             └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
                                     └─ ShuffleExchangeExec: Broadcast
@@ -8267,9 +8267,9 @@ TopNExec: fetch=100, [segment ASC NULLS FIRST, num_customers ASC NULLS FIRST, se
                                           └─ ShuffleExchangeExec: Single
                                              └─ LimitExec: skip=0, fetch=2
                                                 └─ ProjectExec
-                                                   └─ HashAggExec (Final): keys=[(d_month_seq + 3)], aggs=[]
-                                                      └─ ShuffleExchangeExec: Hash([(d_month_seq + 3)], 4)
-                                                         └─ HashAggExec (Partial): keys=[(d_month_seq + 3)], aggs=[]
+                                                   └─ HashAggExec (Final): keys=[d_month_seq + 3], aggs=[]
+                                                      └─ ShuffleExchangeExec: Hash([d_month_seq + 3], 4)
+                                                         └─ HashAggExec (Partial): keys=[d_month_seq + 3], aggs=[]
                                                             └─ ProjectExec
                                                                └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
 ---- physical plan, workers=16
@@ -8323,9 +8323,9 @@ TopNExec: fetch=100, [segment ASC NULLS FIRST, num_customers ASC NULLS FIRST, se
                                     │        └─ ShuffleExchangeExec: Single
                                     │           └─ LimitExec: skip=0, fetch=2
                                     │              └─ ProjectExec
-                                    │                 └─ HashAggExec (Final): keys=[(d_month_seq + 1)], aggs=[]
-                                    │                    └─ ShuffleExchangeExec: Hash([(d_month_seq + 1)], 16)
-                                    │                       └─ HashAggExec (Partial): keys=[(d_month_seq + 1)], aggs=[]
+                                    │                 └─ HashAggExec (Final): keys=[d_month_seq + 1], aggs=[]
+                                    │                    └─ ShuffleExchangeExec: Hash([d_month_seq + 1], 16)
+                                    │                       └─ HashAggExec (Partial): keys=[d_month_seq + 1], aggs=[]
                                     │                          └─ ProjectExec
                                     │                             └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
                                     └─ ShuffleExchangeExec: Broadcast
@@ -8333,9 +8333,9 @@ TopNExec: fetch=100, [segment ASC NULLS FIRST, num_customers ASC NULLS FIRST, se
                                           └─ ShuffleExchangeExec: Single
                                              └─ LimitExec: skip=0, fetch=2
                                                 └─ ProjectExec
-                                                   └─ HashAggExec (Final): keys=[(d_month_seq + 3)], aggs=[]
-                                                      └─ ShuffleExchangeExec: Hash([(d_month_seq + 3)], 16)
-                                                         └─ HashAggExec (Partial): keys=[(d_month_seq + 3)], aggs=[]
+                                                   └─ HashAggExec (Final): keys=[d_month_seq + 3], aggs=[]
+                                                      └─ ShuffleExchangeExec: Hash([d_month_seq + 3], 16)
+                                                         └─ HashAggExec (Partial): keys=[d_month_seq + 3], aggs=[]
                                                             └─ ProjectExec
                                                                └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 12), (d_year = 1998)]
 

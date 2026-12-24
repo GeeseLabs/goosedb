@@ -448,6 +448,10 @@ fn df_to_sql(err: exn::Exn<DataFrameError>) -> exn::Exn<goose_sql::SqlError> {
 }
 
 impl SchemaProvider for SessionContext {
+    fn allow_temp_view_local_sources(&self) -> bool {
+        self.temp_view_allows_local_sources()
+    }
+
     fn candidate_table_names(&self, parts: &[String]) -> Vec<String> {
         use goose_io::mounts::MountKind;
         if !self.catalog_suggestions {
@@ -1371,6 +1375,18 @@ impl SessionContext {
     pub fn set_location_policy(&mut self, policy: goose_io::LocationPolicy) {
         self.location_policy = policy;
         self.clear_adhoc_sources();
+    }
+
+    pub(in crate::context) fn temp_view_allows_local_sources(&self) -> bool {
+        let local_disabled = matches!(
+            &self.location_policy().local,
+            goose_io::LocalPathPolicy::Confined { roots } if roots.is_empty()
+        );
+        let untrusted_workspace = self
+            .runtime
+            .workspace_posture()
+            .is_some_and(|p| *p != goose_io::workspace::TrustPosture::TrustedHost);
+        !local_disabled && !untrusted_workspace
     }
 
     pub fn location_policy(&self) -> &goose_io::LocationPolicy {

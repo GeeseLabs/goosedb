@@ -1938,3 +1938,114 @@ fn remote_ddl_targets_the_default_catalog() {
         assert!(!goose_sql::statement_sources(sql).unwrap().read_only);
     }
 }
+
+#[test]
+fn unnamed_projections_preserve_user_ast_names_and_temp_view_local_policy() {
+    let catalog = test_catalog();
+    let plan = match sql_to_plan(
+        "SELECT DATE '2024-01-01' + 1, current_date - 7, 1::text, CAST(1 AS VARCHAR), 7 DIV 2, EXTRACT(EPOCH FROM DATE '2024-01-01')",
+        &catalog,
+    )
+    .unwrap()
+    {
+        SqlStatement::Query(plan) => plan,
+        other => panic!("expected query plan, got {other:?}"),
+    };
+    let schema = plan.schema();
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "DATE '2024-01-01' + 1",
+            "CURRENT_DATE - 7",
+            "1::TEXT",
+            "CAST(1 AS VARCHAR)",
+            "7 DIV 2",
+            "EXTRACT(EPOCH FROM DATE '2024-01-01')",
+        ]
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("Utf8") || n.contains("DATE_ADD"))
+    );
+
+    let agg_plan = match sql_to_plan(
+        "SELECT o.o_custkey, count(*), bit_and_agg(o.o_orderkey), percentile_cont(0.5) WITHIN GROUP (ORDER BY o.o_shippriority) FROM orders o GROUP BY o.o_custkey",
+        &catalog,
+    )
+    .unwrap()
+    {
+        SqlStatement::Query(plan) => plan,
+        other => panic!("expected query plan, got {other:?}"),
+    };
+    let agg_schema = agg_plan.schema();
+    let agg_names: Vec<&str> = agg_schema
+        .fields()
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(
+        agg_names,
+        [
+            "o_custkey",
+            "COUNT(*)",
+            "BIT_AND_AGG(o.o_orderkey)",
+            "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY o.o_shippriority)",
+        ]
+    );
+
+    struct LocalViewCatalog {
+        allow_local: bool,
+    }
+    impl SchemaProvider for LocalViewCatalog {
+        fn allow_temp_view_local_sources(&self) -> bool {
+            self.allow_local
+        }
+        fn table_schema(&self, name: &str) -> Option<Schema> {
+            (name == "./local.parquet")
+                .then(|| Schema::new(vec![Field::new("id", DataType::Int64, false)]))
+        }
+    }
+    let allowed = LocalViewCatalog { allow_local: true };
+    assert!(matches!(
+        sql_to_plan("CREATE TEMP VIEW tv AS SELECT * FROM './local.parquet'", &allowed).unwrap(),
+        SqlStatement::CreateView { view, .. } if view.temporary
+    ));
+    let non_temp_err =
+        sql_to_plan("CREATE VIEW v AS SELECT * FROM './local.parquet'", &allowed).unwrap_err();
+    assert_eq!(non_temp_err.code, ErrorCode::InvalidSql);
+    assert!(
+        non_temp_err
+            .message
+            .contains("CREATE VIEW cannot access local paths")
+    );
+
+    let restricted = LocalViewCatalog { allow_local: false };
+    let restricted_err = sql_to_plan(
+        "CREATE TEMP VIEW tv AS SELECT * FROM './local.parquet'",
+        &restricted,
+    )
+    .unwrap_err();
+    assert_eq!(restricted_err.code, ErrorCode::AccessDenied);
+    assert!(
+        restricted_err
+            .message
+            .contains("CREATE TEMP VIEW cannot access local paths")
+    );
+
+    // Default SchemaProvider implementation is fail-closed for TEMP VIEW local paths.
+    struct DefaultCatalog;
+    impl SchemaProvider for DefaultCatalog {
+        fn table_schema(&self, name: &str) -> Option<Schema> {
+            (name == "./local.parquet")
+                .then(|| Schema::new(vec![Field::new("id", DataType::Int64, false)]))
+        }
+    }
+    let default_err = sql_to_plan(
+        "CREATE TEMP VIEW tv AS SELECT * FROM './local.parquet'",
+        &DefaultCatalog,
+    )
+    .unwrap_err();
+    assert_eq!(default_err.code, ErrorCode::AccessDenied);
+}

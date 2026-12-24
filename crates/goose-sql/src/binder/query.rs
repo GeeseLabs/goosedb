@@ -569,7 +569,10 @@ impl SqlBinder<'_> {
                     });
                     let output = match name {
                         Some(n) => NamedExpr::with_name(expr, n),
-                        None => NamedExpr::unnamed(expr),
+                        None => match super::expr::display::format_unnamed_expr(e) {
+                            Some(n) => NamedExpr::with_name(expr, n),
+                            None => NamedExpr::unnamed(expr),
+                        },
                     };
                     proj_exprs.push(output.at(e.span));
                 }
