@@ -21,6 +21,7 @@ use goose_exec::test_utils::operators::hash_agg::HashAggMode;
 use goose_exec::test_utils::operators::hash_agg::exec::HashAggExec;
 use goose_exec::test_utils::operators::hash_agg::spill::*;
 use goose_exec::test_utils::operators::hash_join::spill::StagedSpillPartition;
+use goose_exec::test_utils::spill_buffer::BatchStream;
 use goose_exec::test_utils::spill_buffer::SpillableBatchBuffer;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
@@ -342,6 +343,99 @@ fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidSql);
     assert!(err.message.contains("ORDER BY"), "{err}");
+}
+
+#[test]
+fn temporal_medians_match_grouped_replay() {
+    use ScalarValue::Date32;
+    use ScalarValue::Int32;
+    use ScalarValue::Null;
+    use ScalarValue::TimestampMicros;
+    let date = DataType::Date32;
+    let ts = DataType::TimestampMicros;
+    let days = vec![
+        Date32(0),
+        Null(date.clone()),
+        Date32(-1),
+        Date32(7),
+        Date32(1),
+        Date32(3),
+        Null(date.clone()),
+        Null(date.clone()),
+    ];
+    let times = vec![
+        TimestampMicros(i64::MIN),
+        Null(ts.clone()),
+        TimestampMicros(i64::MAX),
+        TimestampMicros(i64::MAX),
+        TimestampMicros(i64::MAX - 2),
+        TimestampMicros(5),
+        Null(ts.clone()),
+        Null(ts.clone()),
+    ];
+    let batch = crate::unit::operators::batch(vec![
+        (
+            "k",
+            DataType::Int32,
+            [0, 0, 0, 1, 1, 1, 2, 2].map(Int32).to_vec(),
+        ),
+        ("d", date.clone(), days),
+        ("t", ts.clone(), times),
+    ]);
+    let aggs = [("d", date.clone()), ("t", ts.clone())].map(|(name, data_type)| Expr::Aggregate {
+        func: AggFunc::Median,
+        args: vec![col(name)],
+        distinct: false,
+        filter: None,
+        order_by: vec![],
+        data_type,
+        ignore_nulls: false,
+        limit: None,
+    });
+    let exec = HashAggExec::new(
+        vec![col("k")],
+        &aggs,
+        &batch.schema,
+        HashAggMode::Single,
+        batch.schema.clone(),
+        4,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    let agg = DistinctAggregation {
+        exec: &exec,
+        resources: goose_exec::test_utils::operators::distinct::SetResources {
+            pool: None,
+            spill: None,
+            metrics: OperatorMetrics::new_arc(),
+        },
+        batch_size: 4,
+        cancelled: None,
+        parent_cancelled: None,
+    };
+    let expected = [
+        vec![Int32(0), Date32(-1), TimestampMicros(-1)],
+        vec![Int32(1), Date32(3), TimestampMicros(i64::MAX - 2)],
+        vec![Int32(2), Null(date), Null(ts)],
+    ];
+    let input = |range: std::ops::Range<usize>| {
+        BatchStream::from_references(range.map(|row| batch.slice(row, 1)).collect())
+    };
+    for drivers in [1, 2] {
+        let batches = agg
+            .evaluate(input(0..batch.num_rows), drivers)
+            .unwrap()
+            .into_batches()
+            .unwrap();
+        let mut rows: Vec<_> = batches.iter().flat_map(super::rows_of).collect();
+        rows.sort();
+        assert_eq!(rows, expected);
+    }
+    // Replay each group through spill radix selection, including an empty input.
+    for (k, range) in [(0, 0..3), (1, 3..6), (2, 6..8), (2, 0..0)] {
+        let out = agg.finish_group(&input(range), &[Int32(k)]).unwrap();
+        assert_eq!(out.get_row(0), expected[k as usize]);
+    }
 }
 
 #[test]

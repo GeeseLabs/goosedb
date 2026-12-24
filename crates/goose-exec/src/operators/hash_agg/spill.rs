@@ -1266,7 +1266,7 @@ impl DistinctAggregation<'_> {
         spec: &super::AggSpec,
     ) -> exn::Result<ScalarValue, ExecError> {
         let Some(q) = spec.quantile() else {
-            return Ok(ScalarValue::Null(DataType::Float64));
+            return Ok(ScalarValue::Null(spec.output_type.clone()));
         };
         // Fixed-width radix selection locates both adjacent ranks in replayable spill
         // input without growing state with the size of a skewed group.
@@ -1292,11 +1292,10 @@ impl DistinctAggregation<'_> {
                 }
                 let values = prepared_arg.eval(expr, &batch, batch.selection.as_ref())?;
                 for row in 0..values.len() {
-                    let Some(value) = super::extended::quantile_sample(&values.get_scalar(row))
+                    let Some(key) = super::extended::quantile_sample(&values.get_scalar(row))
                     else {
                         continue;
                     };
-                    let key = ordered_float_key(value);
                     let head = (key >> shift) & !0xff;
                     let byte = ((key >> shift) & 0xff) as usize;
                     for (idx, prefix) in prefixes.iter().enumerate() {
@@ -1310,7 +1309,7 @@ impl DistinctAggregation<'_> {
             if shift == 56 {
                 let total = counts[0].iter().sum();
                 if total == 0 {
-                    return Ok(ScalarValue::Null(DataType::Float64));
+                    return Ok(ScalarValue::Null(spec.output_type.clone()));
                 }
                 let (lo, hi, t) = super::extended::quantile_index(total, q);
                 ranks = [lo, hi];
@@ -1326,11 +1325,12 @@ impl DistinctAggregation<'_> {
                 }
             }
         }
-        Ok(ScalarValue::Float64(super::extended::interpolate(
-            float_from_key(prefixes[0]),
-            float_from_key(prefixes[1]),
+        Ok(super::extended::quantile_result(
+            &spec.output_type,
+            prefixes[0],
+            prefixes[1],
             fraction,
-        )))
+        ))
     }
 }
 
@@ -1341,15 +1341,4 @@ fn select_input(batch: RowVector, spec: &super::AggSpec) -> exn::Result<RowVecto
     } else {
         Ok(batch.compact())
     }
-}
-
-const SIGN: u64 = 1 << 63;
-
-fn ordered_float_key(value: f64) -> u64 {
-    let bits = value.to_bits();
-    if bits & SIGN == 0 { bits ^ SIGN } else { !bits }
-}
-
-fn float_from_key(key: u64) -> f64 {
-    f64::from_bits(if key & SIGN == 0 { !key } else { key ^ SIGN })
 }

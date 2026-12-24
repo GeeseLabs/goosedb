@@ -68,10 +68,14 @@ Declare Iceberg time-of-day columns as `TIME` or `TIME(6)`. SQL reads and writes
 
 ## `INSERT`, `COPY TO` & `COPY FROM`
 
+GooseDB is an analytical engine designed for appends and partition replacement. It intentionally omits row-level `UPDATE`, `DELETE` and `MERGE` and does not enforce `PRIMARY KEY` constraints. Use `INSERT OVERWRITE` to replace the table contents or replace the affected Iceberg partitions.
+
+For Iceberg tables, batch rows in a multi-row `INSERT` or use `COPY FROM` to avoid committing a new snapshot for each row.
+
 ```sql
 INSERT INTO events (id, event_date, payload) VALUES (1, DATE '2026-01-15', PARSE_JSON('{"ok":true}'));
 INSERT OVERWRITE events SELECT id, event_date, payload FROM staging_events;
-COPY (SELECT * FROM './raw/*.csv' WHERE amount > 100) TO './out.goose' (FORMAT GOOSE, TABLE 'orders', PROFILE 'compact_archive');
+COPY (SELECT * FROM './raw/*.csv' WHERE amount > 100) TO './out.goose' (FORMAT GOOSE, PROFILE 'compact_archive');
 COPY orders TO 's3://bucket/exports/orders/' (FORMAT PARQUET, PARTITION_BY (order_year), OVERWRITE = TRUE);
 COPY orders FROM './imports/orders.parquet';
 COPY orders FROM './imports/orders.csv' WITH (DELIMITER ',', HEADER TRUE, OVERWRITE FALSE);
@@ -97,7 +101,6 @@ Pass table and sink options via `WITH (...)` or `COPY ... [WITH] (...)`:
 | Option | Values / Scope |
 | --- | --- |
 | `format` | `parquet`, `iceberg`, `jsonl` (`ndjson`, `json`), `csv`, `goose`, or custom format plugin |
-| `table` | `COPY ... TO` with `FORMAT GOOSE`: physical table name inside the `.goose` container |
 | `profile` | `fast_query` (`fast`), `balanced` (`default`), `compact_archive` (`compact`, `archive`) |
 | `overwrite` | Bare flag or boolean (`TRUE` overwrites, `FALSE` fails if target exists on `CREATE`/`COPY TO` or appends on `COPY FROM`) |
 | `location` | Destination path or URI |
