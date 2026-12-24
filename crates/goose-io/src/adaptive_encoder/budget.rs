@@ -77,7 +77,11 @@ impl ParquetMemory {
             let (groups, pending, output) = state(writer);
             if self.group_work.saturating_add(work) > self.target_work {
                 if pending > 0 {
-                    self.flush(writer)?;
+                    if writer.writer.is_none() {
+                        self.drain_sample(writer)?;
+                    } else {
+                        self.flush(writer)?;
+                    }
                     continue;
                 }
                 if rows > 1 {
@@ -96,7 +100,11 @@ impl ParquetMemory {
                     return Err(error);
                 }
                 if pending > 0 {
-                    self.flush(writer)?;
+                    if writer.writer.is_none() {
+                        self.drain_sample(writer)?;
+                    } else {
+                        self.flush(writer)?;
+                    }
                     continue;
                 }
                 if relieve()? {
@@ -128,15 +136,7 @@ impl ParquetMemory {
             }
             let (now_groups, now_pending, output) = state(writer);
             self.group_work = match &writer.writer {
-                Some(ActiveAdaptiveArrowWriter::Remote(w)) => {
-                    w.memory_size().saturating_add(w.in_progress_size())
-                }
-                Some(ActiveAdaptiveArrowWriter::File(w)) => {
-                    w.memory_size().saturating_add(w.in_progress_size())
-                }
-                Some(ActiveAdaptiveArrowWriter::Memory(w)) => {
-                    w.memory_size().saturating_add(w.in_progress_size())
-                }
+                Some(_) => active_work(writer),
                 None => self.group_work.saturating_add(work),
             };
             // Keep room to flush the pending group even if other operators consume the remaining
@@ -148,9 +148,17 @@ impl ParquetMemory {
                 )
                 .saturating_add(self.group_work);
             while let Err(err) = (self.resize)(held) {
-                if err.code != ErrorCode::MemoryLimitExceeded || !relieve()? {
+                if err.code != ErrorCode::MemoryLimitExceeded {
                     return Err(err);
                 }
+                if relieve()? {
+                    continue;
+                }
+                if now_pending > 0 {
+                    self.flush(writer)?;
+                    break;
+                }
+                return Err(err);
             }
             offset += rows;
             if allow_roll && self.should_roll(writer) {
@@ -168,6 +176,22 @@ impl ParquetMemory {
             .saturating_mul(self.group_footer)
             .saturating_add(output)
             > self.target_work.max(self.group_footer.saturating_mul(4))
+    }
+
+    fn drain_sample(&mut self, writer: &mut AdaptiveParquetWriter) -> exn::Result<(), IoError> {
+        writer.initialize_writer()?;
+        self.group_work = active_work(writer);
+        let (groups, pending, output) = state(writer);
+        let held = self
+            .base(groups.saturating_add(usize::from(pending > 0)), output)
+            .saturating_add(self.group_work);
+        if let Err(err) = (self.resize)(held) {
+            if err.code == ErrorCode::MemoryLimitExceeded && pending > 0 {
+                return self.flush(writer);
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn flush(&mut self, writer: &mut AdaptiveParquetWriter) -> exn::Result<(), IoError> {
@@ -194,6 +218,21 @@ impl ParquetMemory {
         self.fixed
             .saturating_add(groups.saturating_mul(self.group_footer))
             .saturating_add(output.saturating_mul(2))
+    }
+}
+
+fn active_work(writer: &AdaptiveParquetWriter) -> usize {
+    match &writer.writer {
+        Some(ActiveAdaptiveArrowWriter::Remote(w)) => {
+            w.memory_size().saturating_add(w.in_progress_size())
+        }
+        Some(ActiveAdaptiveArrowWriter::File(w)) => {
+            w.memory_size().saturating_add(w.in_progress_size())
+        }
+        Some(ActiveAdaptiveArrowWriter::Memory(w)) => {
+            w.memory_size().saturating_add(w.in_progress_size())
+        }
+        None => 0,
     }
 }
 

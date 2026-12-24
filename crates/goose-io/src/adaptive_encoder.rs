@@ -1071,8 +1071,13 @@ impl AdaptiveParquetWriter {
     }
 
     fn sampling(&self) -> bool {
+        let sample_bytes = match self.bounded_work_bytes {
+            Some(work) if work / self.schema.len().max(1) < 64 * 1024 => 0,
+            Some(work) => SAMPLE_BYTES.min(work / 8),
+            None => SAMPLE_BYTES,
+        };
         self.buffered_rows < SAMPLE_ROWS.min(self.plan.chosen_row_group_rows)
-            && self.buffered_est_bytes < SAMPLE_BYTES
+            && self.buffered_est_bytes < sample_bytes
     }
 
     fn write_compact(&mut self, batch: &RowVector, bytes: usize) -> exn::Result<(), IoError> {
@@ -1127,6 +1132,7 @@ impl AdaptiveParquetWriter {
         let mut blooms = Vec::new();
         let mut total = 0u64;
         let mut widest = 1;
+        let auto = |v: &String| v.trim().eq_ignore_ascii_case("auto");
         for (idx, (field, column)) in self
             .schema
             .fields
@@ -1137,6 +1143,19 @@ impl AdaptiveParquetWriter {
             if emergency {
                 column.data_page_size_limit = column.data_page_size_limit.min((work / 8).max(1024));
                 column.statistics = "CHUNK".into();
+                if work < 64 * 1024
+                    && column.dictionary_enabled
+                    && self
+                        .config
+                        .column_encodings
+                        .get(&field.name)
+                        .is_none_or(auto)
+                {
+                    column.dictionary_enabled = false;
+                    column.dictionary_page_size_limit = 0;
+                    column.encoding.clone_from(&column.fallback_encoding);
+                    column.reason.push_str("; dict=off(memory limit)");
+                }
             }
             if rows == 0 {
                 continue;
@@ -1155,13 +1174,14 @@ impl AdaptiveParquetWriter {
             total += bytes;
             widest = widest.max(bytes);
             let sorted = p.is_sorted_asc || p.is_sorted_desc;
-            let auto = |v: &String| v.trim().eq_ignore_ascii_case("auto");
-            if self
-                .config
-                .column_encodings
-                .get(&field.name)
-                .is_none_or(auto)
-                && (work < 64 * 1024 || (p.ndv_ratio > 0.45 && p.avg_run_length < 1.5))
+            if work >= 64 * 1024
+                && self
+                    .config
+                    .column_encodings
+                    .get(&field.name)
+                    .is_none_or(auto)
+                && p.ndv_ratio > 0.45
+                && p.avg_run_length < 1.5
             {
                 column.dictionary_enabled = false;
                 column.dictionary_page_size_limit = 0;
@@ -1183,19 +1203,16 @@ impl AdaptiveParquetWriter {
                 };
                 column.encoding = encoding.to_string();
                 column.fallback_encoding.clone_from(&column.encoding);
-                column.reason.push_str(if work < 64 * 1024 {
-                    "; dict=off(memory limit)"
-                } else {
-                    "; dict=off(high NDV)"
-                });
+                column.reason.push_str("; dict=off(high NDV)");
             }
-            if self
-                .config
-                .column_compressions
-                .get(&field.name)
-                .or(self.config.compression_override.as_ref())
-                .is_none_or(auto)
-                && p.probe_uncompressed_bytes > 0
+            if !emergency
+                && self
+                    .config
+                    .column_compressions
+                    .get(&field.name)
+                    .or(self.config.compression_override.as_ref())
+                    .is_none_or(auto)
+                && p.probe_uncompressed_bytes >= 1024
             {
                 if p.zstd1_ratio < 1.08 {
                     column.compression = "UNCOMPRESSED".into();
@@ -1218,7 +1235,7 @@ impl AdaptiveParquetWriter {
             }
             self.profiles.push(p);
         }
-        if total > 0 {
+        if total > 0 && (!emergency || rows >= 64) {
             self.plan.chosen_row_group_rows = group_rows(&self.config, total, widest);
             self.plan.estimated_row_group_bytes =
                 total.saturating_mul(self.plan.chosen_row_group_rows as u64);
@@ -1234,7 +1251,7 @@ impl AdaptiveParquetWriter {
                 .set_statistics_enabled(EnabledStatistics::Chunk)
                 .set_offset_index_disabled(true)
                 .set_write_batch_size(64);
-        } else {
+        } else if self.config.row_group_rows_override.is_none() {
             builder = builder.set_max_row_group_bytes(Some(
                 usize::try_from(self.config.target_row_group_bytes)
                     .unwrap_or(usize::MAX)
