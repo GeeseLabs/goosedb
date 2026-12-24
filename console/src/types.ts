@@ -1,5 +1,5 @@
 export type Palette = "paper" | "slate" | "dark";
-export type PageId = "sql" | "jobs" | "cluster";
+export type PageId = "sql" | "jobs" | "cluster" | "profile";
 export type StageExecutionMode = "auto" | "interactive" | "batch";
 
 export interface HealthResponse {
@@ -259,6 +259,8 @@ export interface MetricsDto {
   pruned_row_groups: number;
   pruned_files: number;
   file_counts_incomplete?: boolean;
+  spilled_bytes?: number;
+  spill_files?: number;
   scan_timing?: ScanTimingDto | null;
 }
 
@@ -311,7 +313,25 @@ export interface ShuffleProfileDto {
   prior_attempt_missing?: boolean;
 }
 
+export interface QueryTimingDto {
+  planning_ns: number;
+  open_job_ns: number;
+  final_stage_ns: number;
+  result_collect_ns: number;
+  clear_job_ns: number;
+  post_exec_ns: number;
+}
+
+export interface StageMemoryDto {
+  stage_id: number;
+  dispatched_bytes?: number | null;
+  effective_bytes: Array<number | null>;
+}
+
 export interface ProfileNodeDto {
+  query_timing_ns?: QueryTimingDto | null;
+  stage_memory?: StageMemoryDto[];
+  omitted_stage_memory_count?: number;
   shuffle?: ShuffleProfileDto;
   local_operator_ids?: string[];
   operator: string;

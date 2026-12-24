@@ -1,5 +1,6 @@
 import {
   Activity,
+  Layers,
   LogOut,
   Menu,
   Moon,
@@ -28,9 +29,11 @@ import {
   type WorkerSamplePoint,
 } from "./components/Charts";
 import { CommandPalette } from "./components/CommandPalette";
+import { ProfilePlayer } from "./components/ProfilePlayer";
 import { RefreshControl } from "./components/RefreshControl";
 import { getConsoleCapabilities } from "./lib/posture";
 import { fmtBytes, statePillTone } from "./lib/format";
+import { fromJobRecord, type ParsedProfile, parseProfileText } from "./lib/profile";
 import { readInitialPage, resolvePageId, WORKSPACE_META, WORKSPACE_ORDER } from "./lib/routing";
 import { ClusterPage } from "./pages/ClusterPage";
 import { JobsPage } from "./pages/JobsPage";
@@ -118,6 +121,7 @@ export function App() {
   const [localFiles, setLocalFiles] = useState<LocalFilesResponse | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [jobsTotal, setJobsTotal] = useState(0);
+  const [activeProfile, setActiveProfile] = useState<ParsedProfile | null>(null);
   const [jobsNextCursor, setJobsNextCursor] = useState<string | null>(null);
   const [loadingMoreJobs, setLoadingMoreJobs] = useState(false);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -364,6 +368,21 @@ export function App() {
     setPage("sql");
   }
 
+  async function loadJobIntoProfile(job: JobRecord): Promise<ParsedProfile> {
+    try {
+      const ndjson = await api.jobProfile(job.job_id, false);
+      return parseProfileText(ndjson, `${job.job_id}.gprof.jsonl`);
+    } catch {
+      return fromJobRecord(job, false);
+    }
+  }
+
+  function handleOpenJobInPlayer(job: JobRecord) {
+    setPage("profile");
+    setActiveProfile(fromJobRecord(job, false));
+    void loadJobIntoProfile(job).then((loaded) => setActiveProfile(loaded));
+  }
+
   function handleInspectQueryId(queryId: string) {
     const matchingJob = jobs.find((j) => j.job_id === queryId);
     if (matchingJob) handleOpenJobInStudio(matchingJob, "profile");
@@ -393,6 +412,12 @@ export function App() {
       icon: Server,
       badge: workerCount,
       shortcut: WORKSPACE_META.cluster.shortcut,
+    },
+    {
+      id: "profile",
+      label: WORKSPACE_META.profile.label,
+      icon: Layers,
+      shortcut: WORKSPACE_META.profile.shortcut,
     },
   ];
 
@@ -724,6 +749,7 @@ export function App() {
                     refreshControl={refreshControl}
                     onReload={() => void refreshAll(true)}
                     onOpenJobInStudio={(j) => handleOpenJobInStudio(j, "profile")}
+                    onOpenJobInPlayer={handleOpenJobInPlayer}
                     onToast={pushToast}
                   />
                 )}
@@ -740,6 +766,13 @@ export function App() {
                     onReload={() => void refreshAll(true)}
                     onNavigateSql={() => setPage("sql")}
                     onToast={pushToast}
+                  />
+                )}
+                {page === "profile" && (
+                  <ProfilePlayer
+                    initialProfile={activeProfile}
+                    recentJobs={jobs}
+                    onLoadJob={loadJobIntoProfile}
                   />
                 )}
               </>

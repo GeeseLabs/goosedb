@@ -222,6 +222,19 @@ export const api = {
   cancelJob(jobId: string): Promise<JobRecord> {
     return requestJson(`/api/v1/jobs/${jobId}`, { method: "DELETE" });
   },
+  async jobProfile(jobId: string, redacted = false, signal?: AbortSignal): Promise<string> {
+    const query = redacted ? "?redacted=true" : "";
+    const res = await fetch(`/api/v1/jobs/${jobId}/profile${query}`, {
+      headers: authHeaders({ Accept: "application/x-ndjson" }),
+      signal,
+    });
+    if (res.status === 401) {
+      onUnauthorizedHandler?.();
+    }
+    const text = await res.text();
+    if (!res.ok) throw errorFromResponse(res.status, text);
+    return text;
+  },
   validateWorkspace(dsl: string, signal?: AbortSignal): Promise<WorkspaceValidationResponse> {
     return requestJson("/api/v1/workspaces/validate", {
       method: "POST",

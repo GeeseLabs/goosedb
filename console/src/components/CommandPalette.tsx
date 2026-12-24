@@ -50,6 +50,7 @@ export function CommandPalette({
       { id: "p-sql", label: "SQL", category: "Workspace", run: () => onNavigate("sql") },
       { id: "p-jobs", label: "Jobs", category: "Workspace", run: () => onNavigate("jobs") },
       { id: "p-cluster", label: "Cluster", category: "Workspace", run: () => onNavigate("cluster") },
+      { id: "p-profile", label: "Profile Player", category: "Workspace", run: () => onNavigate("profile") },
       ...(canOverrideWorkspace
         ? [{ id: "a-ws", label: "Open Workspace Mounts", category: "Action", run: onOpenWorkspace }]
         : []),
