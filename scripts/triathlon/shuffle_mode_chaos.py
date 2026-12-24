@@ -1014,11 +1014,11 @@ def _make_s3_handler(state: _S3State) -> type[BaseHTTPRequestHandler]:
                 md5 = hashlib.md5()
                 total_size = 0
                 with out_path.open("wb") as out_fh:
-                    for pn in part_nums:
-                        part_info = mp.parts.get(pn)
+                    for part_no in part_nums:
+                        part_info = mp.parts.get(part_no)
                         if part_info is None:
                             out_path.unlink(missing_ok=True)
-                            self._send_xml_error(400, "InvalidPart", f"Missing part {pn}")
+                            self._send_xml_error(400, "InvalidPart", f"Missing part {part_no}")
                             return
                         p_data = part_info[0].read_bytes()
                         out_fh.write(p_data)
