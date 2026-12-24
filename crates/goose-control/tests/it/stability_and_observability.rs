@@ -409,7 +409,7 @@ async fn ws_tunnel_heartbeat_waiters_stay_aligned_across_send_heartbeat_and_canc
 
     // 2. Tracked heartbeat polled once (enqueued onto wire) and then cancelled/dropped mid-flight.
     {
-        let mut hb = Box::pin(client.heartbeat(0, 1, None, Duration::from_secs(5)));
+        let mut hb = std::pin::pin!(client.heartbeat(0, 1, None, Duration::from_secs(5)));
         std::future::poll_fn(|cx| {
             assert!(std::future::Future::poll(hb.as_mut(), cx).is_pending());
             std::task::Poll::Ready(())

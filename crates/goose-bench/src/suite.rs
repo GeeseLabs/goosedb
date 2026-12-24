@@ -1680,12 +1680,10 @@ pub fn compare_reports_with_options(
                     base_median_ms: Some(base.median_ms),
                     curr_median_ms: curr.median_ms,
                     delta_pct: Some(delta_pct),
-                    noise_pct: (verdict == ComparisonVerdict::WithinNoise).then(|| {
-                        (
-                            100.0 * base.mad_ms / base.median_ms,
-                            100.0 * curr.mad_ms / curr.median_ms,
-                        )
-                    }),
+                    noise_pct: (verdict == ComparisonVerdict::WithinNoise).then_some((
+                        100.0 * base.mad_ms / base.median_ms,
+                        100.0 * curr.mad_ms / curr.median_ms,
+                    )),
                     verdict,
                 });
             }
