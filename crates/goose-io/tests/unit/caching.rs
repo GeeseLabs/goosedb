@@ -493,13 +493,15 @@ async fn stalled_scan_publication_releases_readers_and_warm_close_waits_for_it()
         assert_eq!(bytes.as_ref(), &[1]);
     }
     assert_eq!(inner.gets.load(Ordering::Relaxed), 1);
-    let mut close = std::pin::pin!(cache.close_warm());
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(close.as_mut().poll(cx).is_pending()))
-            .await
-    );
-    drop(publish);
-    close.await.unwrap();
+    {
+        let mut close = std::pin::pin!(cache.close_warm());
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(close.as_mut().poll(cx).is_pending()))
+                .await
+        );
+        drop(publish);
+        close.await.unwrap();
+    }
     drop(cache);
     let warm = CachingObjectStore::open(&dir, &settings, inner.clone())
         .await
