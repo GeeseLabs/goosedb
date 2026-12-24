@@ -504,3 +504,122 @@ fn iceberg_uuid_fixed_and_nanosecond_columns_work_in_sql() {
     assert_eq!(error.code, ErrorCode::InvalidSql);
     assert_eq!(single_i64(&mut ctx, "SELECT COUNT(*) FROM events"), 2);
 }
+
+#[test]
+fn optimize_incremental_replaces_preserve_appends_and_completed_batches() {
+    let dir = TestDir::new("incremental_compaction");
+    let root = dir.path().join("events");
+    let mut ctx = SessionContext::with_config(ExecutionConfig {
+        num_drivers: 1,
+        ..Default::default()
+    });
+    ctx.execute_etl_sql(&format!(
+        "CREATE ICEBERG TABLE events(id BIGINT) LOCATION '{}'",
+        root.display()
+    ))
+    .unwrap();
+    for id in 0..6 {
+        ctx.execute_etl_sql(&format!("INSERT INTO events VALUES ({id})"))
+            .unwrap();
+    }
+    let optimize =
+        "OPTIMIZE events (FORCE, STRATEGY 'binpack', TARGET_FILE_SIZE '1B', BATCH_GROUPS 2)";
+    let replaces = "SELECT count(*) FROM events.snapshots WHERE operation = 'replace'";
+    // Force the third LPT input to fail after publishing the first pair.
+    let config = goose_io::DataCompactionConfig {
+        target_file_size_bytes: 1,
+        force_rewrite_all: true,
+        ..Default::default()
+    };
+    let plan = goose_io::plan_data_compaction(&root, &config).unwrap();
+    assert_eq!(plan.groups.len(), 6);
+    let path = goose_io::iceberg::metadata::resolve_iceberg_path(
+        &root,
+        &plan.groups[2].input_file_paths[0],
+    );
+    let original = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"truncated").unwrap();
+    assert!(ctx.execute_etl_sql(optimize).is_err());
+    std::fs::write(&path, original).unwrap();
+    assert_eq!(single_i64(&mut ctx, replaces), 1);
+
+    let mut writer = SessionContext::new();
+    writer.register_iceberg("events", &root, None).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            writer
+                .execute_etl_sql("INSERT INTO events VALUES (6)")
+                .unwrap()
+        });
+        ctx.execute_etl_sql(optimize).unwrap();
+    });
+    let mut reader = SessionContext::new();
+    reader.register_iceberg("events", &root, None).unwrap();
+    assert!((4..=5).contains(&single_i64(&mut reader, replaces)));
+    assert_eq!(
+        single_i64(&mut reader, "SELECT count(DISTINCT id) FROM events"),
+        7
+    );
+    assert_eq!(single_i64(&mut reader, "SELECT count(*) FROM events"), 7);
+}
+
+#[test]
+fn optimize_cluster_ranges_and_curves() {
+    let dir = TestDir::new("optimize_cluster");
+    let root = dir.path().join("points");
+    let mut ctx = SessionContext::with_config(ExecutionConfig {
+        num_drivers: 4,
+        ..Default::default()
+    });
+    ctx.execute_etl_sql(&format!(
+        "CREATE ICEBERG TABLE points(x BIGINT, y BIGINT) LOCATION '{}'",
+        root.display()
+    ))
+    .unwrap();
+    for offset in 0..2 {
+        ctx.execute_etl_sql(&format!(
+            "INSERT INTO points SELECT id * 2 + {offset}, id % 11 FROM range(8192) r(id)"
+        ))
+        .unwrap();
+    }
+    let snapshots = "SELECT count(*) FROM points.snapshots";
+    let before = single_i64(&mut ctx, snapshots);
+    ctx.execute_etl_sql("OPTIMIZE points (STRATEGY 'binpack', MIN_FILE_SIZE '1B')")
+        .unwrap();
+    assert_eq!(single_i64(&mut ctx, snapshots), before);
+    let cluster = "OPTIMIZE points (STRATEGY 'CLUSTER', CLUSTER BY (x), TARGET_FILE_SIZE '16KiB')";
+    ctx.execute_etl_sql(cluster).unwrap();
+    let table = goose_io::IcebergTableSource::open("points", &root, None).unwrap();
+    let mut ranges: Vec<_> = table
+        .try_data_files()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            let id = table.field_ids()[0];
+            let decode = |bytes: &[u8]| i64::from_le_bytes(bytes.try_into().unwrap());
+            (
+                decode(&file.lower_bounds[&id]),
+                decode(&file.upper_bounds[&id]),
+            )
+        })
+        .collect();
+    ranges.sort();
+    assert!(
+        ranges.len() > 1 && ranges.windows(2).all(|w| w[0].1 < w[1].0),
+        "{ranges:?}"
+    );
+    ctx.execute_etl_sql("OPTIMIZE points (CLUSTER BY (x), TARGET_FILE_SIZE '16KiB')")
+        .unwrap();
+    assert_eq!(single_i64(&mut ctx, snapshots), before + 1);
+    for strategy in ["zorder", "hilbert"] {
+        ctx.execute_etl_sql(&format!("OPTIMIZE points (STRATEGY '{strategy}', CLUSTER_BY (x, y), FORCE, MAX_BATCH_BYTES '1GB')")).unwrap();
+        assert_eq!(
+            single_i64(&mut ctx, "SELECT count(DISTINCT x) FROM points"),
+            16384
+        );
+    }
+    assert!(
+        ctx.execute_etl_sql("OPTIMIZE points (STRATEGY 'zorder', CLUSTER BY (x,y,x,y,x))")
+            .is_err()
+    );
+}

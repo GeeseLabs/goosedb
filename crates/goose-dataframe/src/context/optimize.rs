@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 use goose_exec::DistributedError;
@@ -24,17 +27,19 @@ use goose_exec::distributed::protocol::WireMessage;
 use goose_exec::distributed::transport::send_rpc;
 use goose_exec::distributed::transport::spawn_rpc;
 use goose_exec::pool::MorselThreadPool;
+use goose_exec::pool::QuantumStep;
 use goose_io::IcebergTableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::CatalogTableTarget;
 use goose_io::iceberg::CompactionGroupOutcome;
-use goose_io::iceberg::CompactionGroupTask;
 use goose_io::iceberg::DataCompactionConfig;
 use goose_io::iceberg::DataCompactionPlan;
 use goose_io::iceberg::DataCompactionReport;
+use goose_io::iceberg::compact::CompactionExecution;
+use goose_io::iceberg::compact::CompactionRequest;
 use goose_io::iceberg::compact::CompactionRun;
+use goose_io::iceberg::compact::CompactionStrategy;
 use goose_io::iceberg::decode_compaction_outcome_json;
-use goose_io::iceberg::encode_compaction_task_json;
 use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
 use goose_io::mounts::MountKind;
 use goose_ir::ScalarValue;
@@ -43,7 +48,6 @@ use goose_ir::SinkFormat;
 use goose_sql::ContextOptions;
 use goose_sql::ContextTarget;
 use goose_sql::OptimizeKind;
-use parking_lot::Mutex;
 
 use super::SessionContext;
 use super::SqlOutput;
@@ -106,14 +110,38 @@ impl OptimizeOptions {
             .map(|value| value.parse::<goose_io::EncoderProfile>())
             .transpose()
             .map_err(|e| DataFrameError::new(e.code, e.message))?;
-        let sort_by = options.remove("sort_by").map_or_else(Vec::new, |value| {
+        let defaults = DataCompactionConfig::default();
+        let strategy = match options
+            .remove("strategy")
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("auto") => CompactionStrategy::Auto,
+            Some("binpack") => CompactionStrategy::Binpack,
+            Some("cluster") => CompactionStrategy::Cluster,
+            Some("zorder") => CompactionStrategy::ZOrder,
+            Some("hilbert") => CompactionStrategy::Hilbert,
+            _ => exn::bail!(DataFrameError::invalid_sql("Unknown OPTIMIZE strategy")),
+        };
+        let batch_groups = read_u64(&mut options, "batch_groups")?
+            .map(usize::try_from)
+            .transpose()
+            .map_err(|_| DataFrameError::invalid_sql("Invalid OPTIMIZE batch_groups"))?
+            .unwrap_or(defaults.batch_groups);
+        let max_batch_bytes =
+            read_byte_size(&mut options, "max_batch_bytes")?.unwrap_or(defaults.max_batch_bytes);
+        let max_group_bytes = read_byte_size(&mut options, "max_group_bytes")?;
+        let max_file_size_bytes = read_byte_size(&mut options, "max_file_size")?;
+        let columns = |value: String| {
             value
                 .split(',')
                 .map(str::trim)
                 .filter(|part| !part.is_empty())
                 .map(str::to_owned)
                 .collect()
-        });
+        };
+        let sort_by = options.remove("sort_by").map_or_else(Vec::new, columns);
+        let cluster_by = options.remove("cluster_by").map_or_else(Vec::new, columns);
         if !expire_snapshots && options.contains_key("retain_last") {
             exn::bail!(DataFrameError::invalid_sql(
                 "OPTIMIZE RETAIN_LAST requires EXPIRE_SNAPSHOTS"
@@ -152,12 +180,18 @@ impl OptimizeOptions {
             dry_run,
             explicit_profile: profile,
             data_config: DataCompactionConfig {
+                strategy,
+                cluster_by,
+                batch_groups,
+                max_batch_bytes,
+                max_group_bytes,
+                max_file_size_bytes,
                 target_file_size_bytes,
                 min_file_size_bytes,
                 force_rewrite_all,
                 sort_by,
                 encoder: goose_io::AdaptiveEncoderConfig::with_profile(profile.unwrap_or_default()),
-                ..DataCompactionConfig::default()
+                ..defaults
             },
         })
     }
@@ -564,14 +598,14 @@ pub fn execute_optimize_target_with_cancel(
             if let Some(profile) = options.explicit_profile {
                 config.encoder.profile = profile;
             }
-            let (report, _, workers_used) = execute_data_compaction_with_cancel(
-                &plan,
-                catalog,
+            let (report, workers_used) = execute_data_compaction_with_cancel(
+                plan,
+                target,
                 &config,
                 worker_addrs,
                 local_threads,
-                creds,
                 cancel,
+                committed,
             )
             .map_err(DataFrameError::from_distributed)?;
             counts.files_after = (report.data_files_after + report.delete_files_after) as u64;
@@ -667,8 +701,7 @@ fn cancelled_maintenance(
 struct RemoteCompactionCleanup<'a> {
     location: &'a str,
     snapshot: i64,
-    run: &'a str,
-    staging: &'a Path,
+    run: String,
     credentials: &'a StorageCredentials,
     armed: bool,
 }
@@ -676,36 +709,47 @@ struct RemoteCompactionCleanup<'a> {
 impl Drop for RemoteCompactionCleanup<'_> {
     fn drop(&mut self) {
         if self.armed {
-            goose_io::cleanup_staging_dir(self.staging);
             goose_io::iceberg::cleanup_aborted_remote_compaction(
                 self.location,
                 self.snapshot,
-                self.run,
+                &self.run,
                 self.credentials,
             );
         }
     }
 }
 
+struct WorkerJob<'a> {
+    id: u64,
+    workers: &'a [String],
+    done: bool,
+}
+
+impl Drop for WorkerJob<'_> {
+    fn drop(&mut self) {
+        for addr in self.workers {
+            if !self.done {
+                let _ = send_rpc(addr, &WireMessage::CancelJob { job_id: self.id });
+            }
+            let _ = send_rpc(addr, &WireMessage::ClearJob { job_id: self.id });
+        }
+    }
+}
+
 fn execute_data_compaction_with_cancel(
-    plan: &DataCompactionPlan,
-    catalog: Option<&CatalogTableTarget>,
+    mut plan: DataCompactionPlan,
+    target: &OptimizeLocation,
     config: &DataCompactionConfig,
     worker_addrs: &[String],
     local_threads: usize,
-    credentials: &StorageCredentials,
     cancel: Option<&AtomicBool>,
-) -> exn::Result<(DataCompactionReport, bool, usize), DistributedError> {
+    committed: &mut bool,
+) -> exn::Result<(DataCompactionReport, usize), DistributedError> {
     use goose_io::iceberg::*;
     let io = DistributedError::from_io;
-    if plan.groups.is_empty() {
-        let report = if let Some(table) = catalog {
-            commit_data_compaction_catalog(plan, table, Vec::new(), credentials).map_err(io)?
-        } else {
-            commit_data_compaction_location(plan, Vec::new(), credentials).map_err(io)?
-        };
-        return Ok((report, false, 0));
-    }
+    let credentials = &target.credentials;
+    let groups = std::mem::take(&mut plan.groups);
+    let mut batch = plan.clone();
     let remote_location = plan
         .table_location
         .as_deref()
@@ -714,125 +758,206 @@ fn execute_data_compaction_with_cancel(
     let local = if remote {
         None
     } else {
-        CompactionRun::start(Path::new(&plan.table_dir), true).map_err(io)?
+        CompactionRun::start(&plan.table_dir, true).map_err(io)?
     };
-    let run_id = local
-        .as_ref()
-        .map(|run| run.run_id().to_owned())
-        .unwrap_or_else(goose_io::new_run_id);
-    let staging = local
-        .as_ref()
-        .map(|run| run.staging_dir().to_path_buf())
-        .unwrap_or_else(|| remote_compaction_staging_dir(&run_id));
     let job_id = next_distributed_job_id();
+    let mut job = WorkerJob {
+        id: job_id,
+        workers: worker_addrs,
+        done: false,
+    };
+    let mut leases = Vec::new();
+    for (idx, addr) in worker_addrs.iter().enumerate() {
+        let WireMessage::Pong { cpu_cores, .. } = send_rpc(addr, &WireMessage::ping())? else {
+            exn::bail!(DistributedError::transport("Compaction worker unavailable"));
+        };
+        let open = WireMessage::OpenJob {
+            job_id,
+            profile_shuffle: false,
+            scan_credit: None,
+            read_limits: Default::default(),
+        };
+        if !matches!(send_rpc(addr, &open)?, WireMessage::Ack) {
+            exn::bail!(DistributedError::transport("Compaction job refused"));
+        }
+        for slot in 0..cpu_cores.clamp(1, 4) {
+            leases.push((slot, idx));
+        }
+    }
+    leases.sort_unstable();
+    leases.truncate(groups.len());
+    let pool = MorselThreadPool::current_or_global();
+    let threads = local_threads.max(1);
+    let active = threads.min(groups.len());
+    let width = if leases.is_empty() {
+        active
+    } else {
+        leases.len()
+    };
     let wire_creds = if remote {
         credentials.to_wire_entries()
     } else {
         Vec::new()
     };
-    let mut cleanup = remote_location.map(|location| RemoteCompactionCleanup {
-        location,
-        snapshot: plan.base_snapshot_id,
-        run: &run_id,
-        staging: &staging,
-        credentials,
-        armed: true,
-    });
     let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let outcomes = Mutex::new(Vec::with_capacity(plan.groups.len()));
-    let error = Mutex::new(None);
-    let execute_tasks = |worker_id: usize, address: Option<&str>| {
-        while !failed.load(Ordering::Acquire) && !maintenance_cancelled(cancel) {
-            let Some(group) = plan.groups.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                break;
-            };
-            let task = CompactionGroupTask {
-                table_dir: plan.table_dir.clone(),
-                table_location: plan.table_location.clone(),
-                base_metadata_location: plan.base_metadata_location.clone(),
-                storage_credentials: wire_creds.clone(),
-                base_snapshot_id: plan.base_snapshot_id,
-                group_id: group.group_id,
-                partition_spec_id: group.partition_spec_id,
-                input_file_paths: group.input_file_paths.clone(),
-                target_file_size_bytes: config.target_file_size_bytes,
-                sort_by: config.sort_by.clone(),
-                encoder: config.encoder.clone(),
-                staging_dir: staging.clone(),
-                run_id: run_id.clone(),
-                worker_id,
-            };
-            let outcome = if let Some(address) = address {
-                run_worker_task(address, job_id, &task)
-            } else {
-                execute_compaction_group_location(&task, credentials).map_err(io)
-            };
-            match outcome {
-                Ok(outcome) => outcomes.lock().push(outcome),
-                Err(err) => {
-                    failed.store(true, Ordering::Release);
-                    error.lock().get_or_insert(err);
-                    break;
-                }
-            }
+    let stopped = Arc::new(AtomicBool::new(false));
+    let produce = |worker_id: usize, tx: &mpsc::SyncSender<_>| {
+        if stopped.load(Ordering::Acquire) || maintenance_cancelled(cancel) {
+            return false;
         }
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(group) = groups.get(index) else {
+            return false;
+        };
+        // A distinct upload prefix per group also covers lost RPC replies.
+        let run_id = local
+            .as_ref()
+            .map(|r| r.run_id().to_owned())
+            .unwrap_or_else(goose_io::new_run_id);
+        let cleanup = remote_location.map(|location| RemoteCompactionCleanup {
+            location,
+            snapshot: plan.base_snapshot_id,
+            run: run_id.clone(),
+            credentials,
+            armed: true,
+        });
+        let task = CompactionGroupTask {
+            table_dir: plan.table_dir.clone(),
+            table_location: plan.table_location.clone(),
+            base_metadata_location: plan.base_metadata_location.clone(),
+            storage_credentials: wire_creds.clone(),
+            base_snapshot_id: plan.base_snapshot_id,
+            group_id: group.group_id,
+            partition_spec_id: group.partition_spec_id,
+            input_file_paths: group.input_file_paths.clone(),
+            target_file_size_bytes: config.target_file_size_bytes,
+            sort_by: plan.order.columns.clone(),
+            encoder: config.encoder.clone(),
+            staging_dir: local
+                .as_ref()
+                .map(|r| r.staging_dir().to_owned())
+                .unwrap_or_else(|| remote_compaction_staging_dir(&run_id)),
+            run_id,
+            worker_id,
+        };
+        let request = CompactionRequest {
+            task,
+            strategy: plan.order.strategy,
+            directions: plan.order.directions.clone(),
+        };
+        let outcome = if let Some(address) = worker_addrs.get(worker_id) {
+            run_worker_task(address, job_id, &request)
+        } else {
+            let scope = |count, f: &(dyn Fn(usize) + Sync)| pool.scope(count, &|i| f(i));
+            let work = CompactionExecution::from(&request).parallel(threads / active, &scope);
+            execute_compaction_group_location(work, credentials).map_err(io)
+        };
+        let ok = outcome.is_ok();
+        tx.send((index, outcome, cleanup)).is_ok() && ok
     };
-    let distributed = !worker_addrs.is_empty();
-    if distributed {
-        std::thread::scope(|scope| {
-            for (idx, addr) in worker_addrs.iter().enumerate() {
-                let execute_tasks = &execute_tasks;
-                spawn_rpc(scope, move || execute_tasks(idx, Some(addr)));
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel(width);
+        let produce = &produce;
+        if leases.is_empty() {
+            let budget = goose_vector::ScanByteBudget::current().with_cancellation(stopped.clone());
+            let pool = &pool;
+            spawn_rpc(scope, move || {
+                let _guard = budget.enter();
+                pool.scope_quanta(active, &|_| (), &|idx, (), quantum| {
+                    while produce(idx, &tx) {
+                        if quantum.should_yield() {
+                            return QuantumStep::Continue(());
+                        }
+                    }
+                    QuantumStep::Done
+                });
+            });
+        } else {
+            for (_, worker) in leases {
+                let sender = tx.clone();
+                spawn_rpc(scope, move || while produce(worker, &sender) {});
             }
-        });
-    } else {
-        MorselThreadPool::global().scope(local_threads.clamp(1, plan.groups.len()), &|idx| {
-            execute_tasks(idx, None)
-        });
-    }
-    let committed = if let Some(err) = error.into_inner() {
-        Err(err)
-    } else if maintenance_cancelled(cancel) {
-        Err(DistributedError::cancelled("OPTIMIZE cancelled").into())
-    } else {
-        let outcomes = outcomes.into_inner();
-        let used = if distributed {
-            outcomes
-                .iter()
-                .map(|o| o.worker_id)
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-        } else {
-            0
+            drop(tx);
+        }
+        let mut run = || -> exn::Result<_, DistributedError> {
+            let mut used = HashSet::new();
+            let mut outcomes = Vec::new();
+            let mut uncommitted = Vec::new();
+            let mut bytes = 0u64;
+            let mut remaining = groups.len();
+            loop {
+                if maintenance_cancelled(cancel) {
+                    exn::bail!(DistributedError::cancelled("OPTIMIZE cancelled"));
+                }
+                let (idx, outcome, cleanup) = match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(result) => result,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => exn::bail!(DistributedError::cancelled("Compaction interrupted")),
+                };
+                let outcome = outcome?;
+                if !worker_addrs.is_empty() {
+                    used.insert(outcome.worker_id);
+                }
+                if let Some(guard) = cleanup {
+                    uncommitted.push((outcome.group_id, guard));
+                }
+                bytes = bytes.saturating_add(groups[idx].input_bytes);
+                batch.groups.push(groups[idx].clone());
+                outcomes.push(outcome);
+                remaining -= 1;
+                if remaining > 0
+                    && (config.batch_groups == 0
+                        || (outcomes.len() < config.batch_groups && bytes < config.max_batch_bytes))
+                {
+                    continue;
+                }
+                if maintenance_cancelled(cancel) {
+                    exn::bail!(DistributedError::cancelled("OPTIMIZE cancelled"));
+                }
+                let completed = std::mem::take(&mut outcomes);
+                let report = if let Some(table) = &target.catalog {
+                    commit_data_compaction_catalog(&batch, table, completed, credentials)
+                } else {
+                    commit_data_compaction_location(&batch, completed, credentials)
+                }
+                .map_err(io)?;
+                *committed |= report.committed;
+                for (id, mut guard) in uncommitted.drain(..) {
+                    guard.armed = report.conflicted_groups.contains(&id);
+                    drop(guard);
+                }
+                if remaining == 0 {
+                    return Ok((report, used.len()));
+                }
+                batch.groups.clear();
+                bytes = 0;
+            }
         };
-        let commit_result = if let Some(table) = catalog {
-            commit_data_compaction_catalog(plan, table, outcomes, credentials)
-        } else {
-            commit_data_compaction_location(plan, outcomes, credentials)
-        };
-        commit_result
-            .map_err(io)
-            .map(|report| (report, distributed, used))
-    };
-    if committed.is_ok()
-        && let Some(cleanup) = &mut cleanup
-    {
-        cleanup.armed = false;
-    }
-    committed
+        let result = run();
+        stopped.store(true, Ordering::Release);
+        drop(rx);
+        job.done = result.is_ok();
+        drop(job);
+        result
+    })
 }
 
 fn run_worker_task(
     address: &str,
     job_id: u64,
-    task: &CompactionGroupTask,
+    task: &CompactionRequest,
 ) -> exn::Result<CompactionGroupOutcome, DistributedError> {
     let io = DistributedError::from_io;
-    let task_json = encode_compaction_task_json(task).map_err(io)?;
+    let task_json = task.encode().map_err(io)?;
     match send_rpc(
         address,
-        &WireMessage::RunCompactionTask { job_id, task_json },
+        &WireMessage::RunCompactionTaskV2 {
+            job_id,
+            group_id: task.group_id as u64,
+            task_json,
+            deadline: goose_vector::QueryDeadline::current(),
+            tenant: goose_ir::TenantTag::current(),
+        },
     )? {
         WireMessage::CompactionTaskResult { outcome_json } => {
             let result = decode_compaction_outcome_json(&outcome_json).map_err(io)?;

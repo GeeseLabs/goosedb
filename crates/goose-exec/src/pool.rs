@@ -736,6 +736,11 @@ pub struct MorselThreadPool {
 
 impl MorselThreadPool {
     pub fn global() -> Arc<Self> {
+        Self::current_or_global()
+    }
+
+    /// Prefer the current worker's WFQ pool, preserving simulation isolation.
+    pub fn current_or_global() -> Arc<Self> {
         // A simulation runtime on the current context outranks a worker node's pool:
         // its drivers must never reach host threads.
         if simulation_active() {

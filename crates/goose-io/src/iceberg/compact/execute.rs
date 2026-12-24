@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fastant::Instant;
+use goose_ir::ScalarValue;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
@@ -29,7 +30,9 @@ use goose_vector::SpillFileWriter;
 use super::COMPACTION_STAGING;
 use super::CompactionGroupOutcome;
 use super::CompactionGroupTask;
+use super::CompactionRequest;
 use super::CompactionStagedOutput;
+use super::CompactionStrategy;
 use super::DEFAULT_COMPACT_TARGET_FILE_BYTES;
 use super::RUN_LOCK;
 use super::open_run_lock;
@@ -70,8 +73,61 @@ use crate::spill::DiskSpillFileWriter;
 use crate::spill::DiskSpillRuntime;
 use crate::table_source::TableSource;
 
+type Scope<'a> = dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Sync + 'a;
+
+#[derive(Clone, Copy)]
+pub struct CompactionExecution<'a> {
+    task: &'a CompactionGroupTask,
+    strategy: CompactionStrategy,
+    directions: &'a [(bool, bool)],
+    parallel: Option<(usize, &'a Scope<'a>)>,
+}
+
+impl<'a> From<&'a CompactionGroupTask> for CompactionExecution<'a> {
+    fn from(task: &'a CompactionGroupTask) -> Self {
+        Self {
+            task,
+            strategy: CompactionStrategy::Cluster,
+            directions: &[],
+            parallel: None,
+        }
+    }
+}
+
+impl<'a> From<&'a CompactionRequest> for CompactionExecution<'a> {
+    fn from(request: &'a CompactionRequest) -> Self {
+        Self {
+            task: request,
+            strategy: request.strategy,
+            directions: &request.directions,
+            parallel: None,
+        }
+    }
+}
+
+impl<'a> CompactionExecution<'a> {
+    pub fn parallel(mut self, threads: usize, scope: &'a Scope<'a>) -> Self {
+        self.parallel = (threads > 1).then_some((threads, scope));
+        self
+    }
+}
+
+fn checkpoint() -> exn::Result<(), IoError> {
+    if goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
+        || goose_vector::ScanByteBudget::current()
+            .read_cancellation()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+    {
+        exn::bail!(IoError::new(
+            goose_ir::ErrorCode::Cancelled,
+            "Compaction cancelled"
+        ));
+    }
+    Ok(())
+}
+
 pub fn execute_managed_compaction_group(
-    task: &CompactionGroupTask,
+    task: &CompactionRequest,
 ) -> exn::Result<CompactionGroupOutcome, IoError> {
     if is_remote_uri(&task.location()) {
         let creds = StorageCredentials::from_wire_entries(task.storage_credentials.clone())?;
@@ -82,7 +138,7 @@ pub fn execute_managed_compaction_group(
             "Worker compaction requires an active coordinator staging directory",
         )));
     }
-    execute_compaction_group(task)
+    execute_local(task.into())
 }
 
 /// Executes one bin-packed compaction group: scans the input files (applying schema evolution
@@ -93,6 +149,11 @@ pub fn execute_managed_compaction_group(
 pub fn execute_compaction_group(
     task: &CompactionGroupTask,
 ) -> exn::Result<CompactionGroupOutcome, IoError> {
+    execute_local(task.into())
+}
+
+fn execute_local(work: CompactionExecution<'_>) -> exn::Result<CompactionGroupOutcome, IoError> {
+    let task = work.task;
     let t0 = Instant::now();
     validate_maintenance_layout(&task.table_dir)?;
     validate_sink_run_id(&task.run_id)?;
@@ -167,20 +228,22 @@ pub fn execute_compaction_group(
     })?;
 
     let mut sink = PartOutputSink::Local { task };
-    execute_compaction_pipeline(&src, task, &mut sink, t0)
+    execute_compaction_pipeline(&src, work, &mut sink, t0)
 }
 
 /// Executes one compaction group for a local or remote Iceberg table. For remote object-storage
 /// tables, workers upload compacted Parquet files directly to object storage under
 /// `data/compact-{base_snapshot_id}-{run_id}/` along with precomputed footer stats and delete
 /// their local temporary files immediately so Coordinator never reads worker-local `/tmp`.
-pub fn execute_compaction_group_location(
-    task: &CompactionGroupTask,
+pub fn execute_compaction_group_location<'a>(
+    request: impl Into<CompactionExecution<'a>>,
     credentials: &StorageCredentials,
 ) -> exn::Result<CompactionGroupOutcome, IoError> {
+    let work = request.into();
+    let task = work.task;
     let location = task.location();
     if !is_remote_uri(&location) {
-        return execute_compaction_group(task);
+        return execute_local(work);
     }
 
     let t0 = Instant::now();
@@ -251,7 +314,7 @@ pub fn execute_compaction_group_location(
         active_schema: &active_schema,
         uploaded_guard,
     };
-    let outcome = execute_compaction_pipeline(&src, task, &mut sink, t0)?;
+    let outcome = execute_compaction_pipeline(&src, work, &mut sink, t0)?;
 
     // Ownership of uploaded remote files transfers to Coordinator commit / abort cleanup.
     if let PartOutputSink::Remote {
@@ -524,6 +587,12 @@ struct RollingPartWriter<'a, 's> {
     outputs: Vec<CompactionStagedOutput>,
     total_rows: u64,
     total_bytes: u64,
+    parallel: Option<(usize, &'a Scope<'a>)>,
+    pending: Vec<goose_vector::SinkEncodeTask>,
+    rows_per_part: u64,
+    part_rows: u64,
+    split_keys: Vec<usize>,
+    last_key: Vec<ScalarValue>,
 }
 
 impl<'a, 's> RollingPartWriter<'a, 's> {
@@ -552,29 +621,90 @@ impl<'a, 's> RollingPartWriter<'a, 's> {
             outputs: Vec::new(),
             total_rows: 0,
             total_bytes: 0,
+            parallel: None,
+            pending: Vec::new(),
+            rows_per_part: 0,
+            part_rows: 0,
+            split_keys: Vec::new(),
+            last_key: Vec::new(),
         }
     }
 
     fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
-        if batch.num_rows == 0 {
-            return Ok(());
+        checkpoint()?;
+        let mut start = 0;
+        while start < batch.num_rows {
+            if self.active.is_none() {
+                self.active = Some(self.sink.open_writer(
+                    self.src,
+                    self.field_ids,
+                    self.format,
+                    self.file_seq,
+                )?);
+                self.file_seq += 1;
+            }
+            let mut end = batch.num_rows;
+            if self.rows_per_part > 0 {
+                end = end.min(start + self.rows_per_part.saturating_sub(self.part_rows) as usize);
+                // Never split a run of equal clustering keys, even across merge blocks.
+                if !self.split_keys.is_empty() {
+                    let key = |r| {
+                        self.split_keys
+                            .iter()
+                            .map(|&k| batch.column(k).get_scalar(r))
+                            .collect::<Vec<_>>()
+                    };
+                    if end > start {
+                        self.last_key = key(end - 1);
+                    }
+                    while end < batch.num_rows && key(end) == self.last_key {
+                        end += 1;
+                    }
+                }
+            }
+            let (w, _) = self.active.as_mut().unwrap();
+            if end > start {
+                let piece = batch.slice(start, end - start);
+                self.part_rows += piece.num_rows as u64;
+                if let (Some(_), CompactionPartWriter::Parquet(writer)) = (self.parallel, &mut *w) {
+                    self.pending.extend(writer.prepare_shared_batch(&piece)?);
+                } else {
+                    w.write_batch(&piece)?;
+                }
+            }
+            if end < batch.num_rows
+                || (self.rows_per_part == 0
+                    && self.target_file_size_bytes > 0
+                    && w.estimated_bytes_written() >= self.target_file_size_bytes)
+            {
+                let (w, rel) = self.active.take().unwrap();
+                self.finalize_part(w, rel)?;
+                self.part_rows = 0;
+            } else if self.parallel.is_some_and(|(n, _)| self.pending.len() >= n) {
+                self.flush_encoders()?;
+            }
+            start = end;
         }
-        if self.active.is_none() {
-            let opened =
-                self.sink
-                    .open_writer(self.src, self.field_ids, self.format, self.file_seq)?;
-            self.file_seq += 1;
-            self.active = Some(opened);
-        }
-        let should_roll = {
-            let (w, _) = self.active.as_mut().expect("active writer checked above");
-            w.write_batch(batch)?;
-            self.target_file_size_bytes > 0
-                && w.estimated_bytes_written() >= self.target_file_size_bytes
-        };
-        if should_roll {
-            let (w, rel) = self.active.take().expect("active writer checked above");
-            self.finalize_part(w, rel)?;
+        Ok(())
+    }
+
+    fn flush_encoders(&mut self) -> exn::Result<(), IoError> {
+        if !self.pending.is_empty() {
+            let (_, scope) = self.parallel.unwrap();
+            let count = self.pending.len();
+            // Tickets append in creation order. Claim in execution order so
+            // even a single available driver always makes progress.
+            let tasks = parking_lot::Mutex::new(std::mem::take(&mut self.pending).into_iter());
+            let error = parking_lot::Mutex::new(None);
+            scope(count, &|_| {
+                let task = tasks.lock().next().unwrap();
+                if let Err(e) = task() {
+                    error.lock().get_or_insert(e);
+                }
+            });
+            if let Some(e) = error.into_inner() {
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -584,6 +714,7 @@ impl<'a, 's> RollingPartWriter<'a, 's> {
         writer: CompactionPartWriter,
         rel: String,
     ) -> exn::Result<(), IoError> {
+        self.flush_encoders()?;
         let out = self.sink.finish_writer(writer, rel)?;
         self.total_rows += out.rows_written;
         self.total_bytes += out.bytes_written;
@@ -601,10 +732,12 @@ impl<'a, 's> RollingPartWriter<'a, 's> {
 
 fn execute_compaction_pipeline(
     src: &IcebergTableSource,
-    task: &CompactionGroupTask,
+    work: CompactionExecution<'_>,
     sink: &mut PartOutputSink<'_>,
     t0: Instant,
 ) -> exn::Result<CompactionGroupOutcome, IoError> {
+    let task = work.task;
+    checkpoint()?;
     // Opening the source reloads metadata after the worker validates the output spec.
     reject_nested_fields(src.iceberg_fields())?;
     reject_nanosecond_fields(src.iceberg_fields())?;
@@ -617,6 +750,20 @@ fn execute_compaction_pipeline(
     let mut rolling =
         RollingPartWriter::new(src, &field_ids, format, task.target_file_size_bytes, sink);
 
+    rolling.parallel = work.parallel;
+    if !task.sort_by.is_empty() || work.parallel.is_some() {
+        let files = src.try_data_files()?;
+        let bytes = files
+            .iter()
+            .map(|f| f.file_size_in_bytes.max(0) as u64)
+            .sum::<u64>();
+        let rows = files
+            .iter()
+            .map(|f| f.record_count.max(0) as u64)
+            .sum::<u64>();
+        let parts = bytes.div_ceil(task.target_file_size_bytes.max(1)).max(1);
+        rolling.rows_per_part = rows.div_ceil(parts).max(1);
+    }
     if task.sort_by.is_empty() {
         for morsel in &morsels {
             for batch in src.read_morsel(morsel, 8192)? {
@@ -634,7 +781,25 @@ fn execute_compaction_pipeline(
                     .ok_or_else(|| IoError::internal(format!("Unknown sort column '{c}'")))
             })
             .collect::<Result<_, _>>()?;
-        compact_sorted(src, &morsels, &sort_indices, &mut rolling)?;
+        let curve = matches!(
+            work.strategy,
+            CompactionStrategy::ZOrder | CompactionStrategy::Hilbert
+        );
+        let bounds = if curve {
+            if !(1..=4).contains(&sort_indices.len()) {
+                exn::bail!(IoError::invalid_sql("Invalid curve dimension"));
+            }
+            curve_bounds(src, &morsels, &sort_indices)?
+        } else {
+            rolling.split_keys.clone_from(&sort_indices);
+            Vec::new()
+        };
+        let spec = SortSpec {
+            columns: sort_indices,
+            work,
+            bounds,
+        };
+        compact_sorted(src, &morsels, &spec, &mut rolling)?;
     }
 
     let (outputs, total_rows, total_bytes) = rolling.finish_all()?;
@@ -657,7 +822,7 @@ const BATCH_ROWS: usize = 8192;
 fn compact_sorted(
     src: &IcebergTableSource,
     morsels: &[crate::IoMorsel],
-    keys: &[usize],
+    keys: &SortSpec<'_>,
     rolling: &mut RollingPartWriter<'_, '_>,
 ) -> exn::Result<(), IoError> {
     let budget = goose_ir::GlobalContext::current()
@@ -672,6 +837,7 @@ fn compact_sorted(
 
     for morsel in morsels {
         src.read_morsel_streaming(morsel, BATCH_ROWS, budget, &mut |batch| {
+            checkpoint()?;
             let batch = batch.into_compact();
             if batch.num_rows == 0 {
                 return Ok(true);
@@ -726,7 +892,7 @@ fn compact_sorted(
 fn spill_sorted(
     disk: &DiskSpillRuntime,
     batches: &mut Vec<RowVector>,
-    keys: &[usize],
+    keys: &SortSpec<'_>,
     block: usize,
 ) -> exn::Result<DiskSpillFileReader, IoError> {
     let mut file = disk.create_disk_spill_file("compact_sort")?;
@@ -752,23 +918,191 @@ fn write_blocks(
 
 type Emit<'a> = dyn FnMut(&RowVector) -> exn::Result<(), IoError> + 'a;
 
-fn sort_keys(batch: &RowVector, columns: &[usize]) -> Vec<FlatVector> {
-    columns.iter().map(|&c| batch.column(c).to_flat()).collect()
+struct SortSpec<'a> {
+    columns: Vec<usize>,
+    work: CompactionExecution<'a>,
+    bounds: Vec<(u128, u128)>,
+}
+
+fn coordinate(value: ScalarValue) -> u128 {
+    use ScalarValue::*;
+    let signed = |v: i128| (v as u128) ^ (1 << 127);
+    let prefix = |bytes: &[u8]| {
+        let mut buf = [0; 8];
+        let n = bytes.len().min(8);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        u64::from_be_bytes(buf) as u128
+    };
+    match value {
+        Date32(v) => signed(v.into()),
+        TimestampMicros(v) => signed(v.into()),
+        Decimal128(v, ..) => signed(v),
+        Boolean(v) => v as u128,
+        Float32(v) => coordinate(Float64(v.into())),
+        Float64(v) => {
+            let bits = goose_ir::types::canonical_f64_bits(v);
+            (if bits >> 63 == 0 {
+                bits ^ (1 << 63)
+            } else {
+                !bits
+            }) as u128
+        }
+        Utf8(s) => prefix(s.as_bytes()),
+        Binary(b) => prefix(&b),
+        _ => value.as_integer().map_or(0, signed),
+    }
+}
+
+fn curve_bounds(
+    src: &IcebergTableSource,
+    morsels: &[crate::IoMorsel],
+    keys: &[usize],
+) -> exn::Result<Vec<(u128, u128)>, IoError> {
+    let files = src.try_data_files()?;
+    let ids = src.field_ids();
+    let mut bounds = vec![(u128::MAX, 0); keys.len()];
+    for (slot, &k) in bounds.iter_mut().zip(keys) {
+        let decode = |b: &std::collections::HashMap<i32, Vec<u8>>| {
+            super::plan::bound(
+                &src.iceberg_fields()[k],
+                b.get(&ids[k])?,
+                &src.schema().fields[k].data_type,
+            )
+            .map(coordinate)
+        };
+        for file in &files {
+            if let (Some(lo), Some(hi)) = (decode(&file.lower_bounds), decode(&file.upper_bounds)) {
+                slot.0 = slot.0.min(lo);
+                slot.1 = slot.1.max(hi);
+            } else {
+                // One normalization domain for all runs, including imported files without stats.
+                for m in morsels {
+                    checkpoint()?;
+                    for batch in src.read_morsel(m, BATCH_ROWS)? {
+                        for (range, &col) in bounds.iter_mut().zip(keys) {
+                            for r in 0..batch.num_rows {
+                                let v = batch.column(col).get_scalar(r);
+                                if !v.is_null() {
+                                    let c = coordinate(v);
+                                    range.0 = range.0.min(c);
+                                    range.1 = range.1.max(c);
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(bounds);
+            }
+        }
+    }
+    Ok(bounds)
+}
+
+fn curve_key(spec: &SortSpec<'_>, columns: &[FlatVector], row: usize) -> u64 {
+    let n = columns.len();
+    let bits = 64 / n;
+    let max = u64::MAX >> (64 - bits);
+    let mut axes = [0u64; 4];
+    for (i, &(lo, hi)) in spec.bounds.iter().enumerate() {
+        let v = coordinate(columns[i].get_scalar(row)).saturating_sub(lo);
+        let width = hi.saturating_sub(lo).max(1);
+        let delta = v.min(width);
+        axes[i] = if let Some(x) = delta.checked_mul(max as u128) {
+            (x / width) as u64
+        } else {
+            (delta as f64 / width as f64 * max as f64) as u64
+        };
+    }
+    if spec.work.strategy == CompactionStrategy::Hilbert && n > 1 {
+        // Skilling's axes-to-transpose transform, then Gray encode.
+        let mut q = 1 << (bits - 1);
+        let mut mask = 0;
+        while q > 1 {
+            for i in 0..n {
+                if axes[i] & q != 0 {
+                    axes[0] ^= q - 1;
+                } else {
+                    let t = (axes[0] ^ axes[i]) & (q - 1);
+                    axes[0] ^= t;
+                    axes[i] ^= t;
+                }
+            }
+            q >>= 1;
+        }
+        for i in 1..n {
+            axes[i] ^= axes[i - 1];
+        }
+        q = 1 << (bits - 1);
+        while q > 1 {
+            if axes[n - 1] & q != 0 {
+                mask ^= q - 1;
+            }
+            q >>= 1;
+        }
+        for axis in &mut axes[..n] {
+            *axis ^= mask;
+        }
+    }
+    let mut index = 0;
+    for bit in (0..bits).rev() {
+        for axis in &axes[..n] {
+            index = (index << 1) | ((axis >> bit) & 1);
+        }
+    }
+    index
+}
+
+struct SortKeys {
+    columns: Vec<FlatVector>,
+    directions: Vec<(bool, bool)>,
+    curve: Vec<u64>,
+}
+
+fn sort_keys(batch: &RowVector, spec: &SortSpec<'_>) -> SortKeys {
+    let columns: Vec<_> = spec
+        .columns
+        .iter()
+        .map(|&c| batch.column(c).to_flat())
+        .collect();
+    let curve = if spec.bounds.is_empty() {
+        Vec::new()
+    } else {
+        (0..batch.num_rows)
+            .map(|r| curve_key(spec, &columns, r))
+            .collect()
+    };
+    SortKeys {
+        columns,
+        directions: spec.work.directions.to_vec(),
+        curve,
+    }
 }
 
 fn sort_run(
     batches: &mut Vec<RowVector>,
-    columns: &[usize],
+    columns: &SortSpec<'_>,
     emit: &mut Emit<'_>,
 ) -> exn::Result<(), IoError> {
     let batch =
         RowVector::concat(batches[0].schema.clone(), batches).map_err(IoError::from_vector)?;
     batches.clear();
     let keys = sort_keys(&batch, columns);
+    let cmp =
+        |&a: &u32, &b: &u32| compare_keys(&keys, a as usize, &keys, b as usize).then(a.cmp(&b));
     let mut order: Vec<u32> = (0..batch.num_rows as u32).collect();
-    order.sort_unstable_by(|&a, &b| {
-        compare_keys(&keys, a as usize, &keys, b as usize).then(a.cmp(&b))
-    });
+    if let Some((threads, scope)) = columns.work.parallel
+        && batch.num_rows > BATCH_ROWS
+    {
+        let parts: Vec<_> = order
+            .chunks_mut(batch.num_rows.div_ceil(threads))
+            .map(parking_lot::Mutex::new)
+            .collect();
+        scope(parts.len(), &|i| parts[i].lock().sort_unstable_by(cmp));
+        // The stable sort detects and merges the already ordered slices.
+        order.sort_by(cmp);
+    } else {
+        order.sort_unstable_by(cmp);
+    }
     for indices in order.chunks(BATCH_ROWS) {
         emit(&batch.take(indices))?;
     }
@@ -778,7 +1112,7 @@ fn sort_run(
 struct Head {
     run: usize,
     row: usize,
-    keys: Vec<FlatVector>,
+    keys: SortKeys,
 }
 
 impl Ord for Head {
@@ -800,7 +1134,7 @@ impl Eq for Head {}
 
 fn merge_runs(
     files: Vec<DiskSpillFileReader>,
-    keys: &[usize],
+    keys: &SortSpec<'_>,
     emit: &mut Emit<'_>,
 ) -> exn::Result<(), IoError> {
     let mut heap = BinaryHeap::new();
@@ -818,6 +1152,7 @@ fn merge_runs(
     let mut start = [0; MERGE_FAN_IN];
     let mut order = Vec::with_capacity(BATCH_ROWS);
     while !heap.is_empty() {
+        checkpoint()?;
         let mut counts = [0; MERGE_FAN_IN];
         let mut depleted = None;
         while order.len() < BATCH_ROWS {
@@ -874,10 +1209,27 @@ fn merge_runs(
     Ok(())
 }
 
-fn compare_keys(left: &[FlatVector], a: usize, right: &[FlatVector], b: usize) -> Ordering {
-    left.iter()
-        .zip(right)
-        .map(|(l, r)| compare_flat_at(l, a, r, b))
+fn compare_keys(left: &SortKeys, a: usize, right: &SortKeys, b: usize) -> Ordering {
+    if !left.curve.is_empty() {
+        let cmp = left.curve[a].cmp(&right.curve[b]);
+        if !cmp.is_eq() {
+            return cmp;
+        }
+    }
+    left.columns
+        .iter()
+        .zip(&right.columns)
+        .enumerate()
+        .map(|(i, (l, r))| {
+            let (desc, last) = left.directions.get(i).copied().unwrap_or_default();
+            let cmp = compare_flat_at(l, a, r, b);
+            let reverse = if l.is_null(a) || r.is_null(b) {
+                last
+            } else {
+                desc
+            };
+            if reverse { cmp.reverse() } else { cmp }
+        })
         .find(|c| !c.is_eq())
         .unwrap_or(Ordering::Equal)
 }

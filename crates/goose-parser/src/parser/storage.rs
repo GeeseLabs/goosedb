@@ -91,10 +91,11 @@ fn option(i: Grammar<'_>) -> Parsed<'_, SqlOption> {
     let key = rule! {#string | #id};
     let suffix = rule! {"." ~ ^#ident}.map(|(_, id)| id);
     let partition = rule! {"PARTITION" ~ "BY"}.map(|_| ("partition_by".to_owned(), None));
+    let cluster = rule! {"CLUSTER" ~ "BY"}.map(|_| ("cluster_by".to_owned(), None));
     let name = rule! {#key ~ #suffix?};
     let assigned = rule! {"=" ~ ^#value}.map(|(_, v)| v);
     let flag = rule! {&("," | ")")}.map(|_| OptionValue::Flag);
-    spanned(rule! {(#partition | #name) ~ ^(#assigned | #flag | #value)})
+    spanned(rule! {(#partition | #cluster | #name) ~ ^(#assigned | #flag | #value)})
         .map(|(((key, member), value), span)| SqlOption {
             key,
             member,

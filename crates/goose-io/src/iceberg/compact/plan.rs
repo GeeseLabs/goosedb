@@ -13,14 +13,18 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::path::PathBuf;
 
+use goose_ir::DataType;
 use goose_ir::ScalarValue;
 
 use super::CatalogTableTarget;
 use super::CompactBackend;
 use super::CompactionGroupPlan;
+use super::CompactionOrder;
+use super::CompactionStrategy;
 use super::DataCompactionConfig;
 use super::DataCompactionPlan;
 use super::TrackedManifestEntry;
@@ -29,6 +33,9 @@ use super::partition_specs_map;
 use super::validate_output_specs;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
+use crate::iceberg::manifest::decode_iceberg_bound;
+use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
@@ -96,8 +103,21 @@ fn plan_with_backend(
     let meta = &loaded_table.metadata;
     let mut write_options = crate::iceberg::metadata::read_write_options(&meta.properties)?;
     write_options.write_origin = config.write_origin.clone();
+    let order = resolve_order(meta, config)?;
+    let schema = meta.current_schema()?;
+    let (ir, _) = iceberg_schema_to_ir(schema)?;
+    let mut keys = Vec::new();
+    for name in &order.columns {
+        let idx = ir.index_of(name).ok_or_else(|| {
+            IoError::invalid_sql(format!(
+                "Compaction sort column '{name}' does not exist in table schema"
+            ))
+        })?;
+        keys.push((&schema.fields[idx], &ir.fields[idx].data_type));
+    }
     let Some(snapshot) = meta.resolve_snapshot(None)? else {
         return Ok(DataCompactionPlan {
+            order,
             write_options,
             table_dir,
             table_location,
@@ -113,16 +133,6 @@ fn plan_with_backend(
             groups: Vec::new(),
         });
     };
-
-    // Validate `sort_by` columns up front.
-    let (ir_schema, _) = iceberg_schema_to_ir(meta.current_schema()?)?;
-    for col in &config.sort_by {
-        if ir_schema.index_of(col).is_none() {
-            return Err(exn::Exn::new(IoError::data_corruption(format!(
-                "Compaction sort column '{col}' does not exist in table schema"
-            ))));
-        }
-    }
 
     let mut loaded = backend.load_snapshot_entries(meta, snapshot)?;
     let partition_specs = partition_specs_map(meta);
@@ -159,6 +169,30 @@ fn plan_with_backend(
             .first()
             .map(|(i, _)| i.entry.data_file.partition.clone())
             .unwrap_or_default();
+
+        if !keys.is_empty() {
+            for bin in cluster_bins(items, &keys, config, &order) {
+                let mut group = CompactionGroupPlan {
+                    group_id: next_group_id,
+                    partition_spec_id: spec_id,
+                    partition_values: part_values.clone(),
+                    input_file_paths: Vec::new(),
+                    input_bytes: 0,
+                    input_rows: 0,
+                    has_deletes: false,
+                };
+                for (item, deletes) in bin {
+                    let file = item.entry.data_file;
+                    group.input_file_paths.push(file.file_path);
+                    group.input_rows += file.record_count.max(0) as u64;
+                    group.input_bytes += file.file_size_in_bytes as u64;
+                    group.has_deletes |= deletes;
+                }
+                groups.push(group);
+                next_group_id += 1;
+            }
+            continue;
+        }
 
         let mut candidates: Vec<(TrackedManifestEntry, bool)> = items
             .into_iter()
@@ -243,7 +277,9 @@ fn plan_with_backend(
     if !groups.is_empty() {
         validate_output_specs(meta, all_spec_ids)?;
     }
+    groups.sort_by_key(|group| std::cmp::Reverse(group.input_bytes));
     Ok(DataCompactionPlan {
+        order,
         write_options,
         table_dir,
         table_location,
@@ -258,4 +294,211 @@ fn plan_with_backend(
         total_data_bytes_before,
         groups,
     })
+}
+
+fn resolve_order(
+    meta: &IcebergTableMetadata,
+    config: &DataCompactionConfig,
+) -> exn::Result<CompactionOrder, IoError> {
+    use CompactionStrategy::*;
+    let mut strategy = config.strategy;
+    let mut columns = config.cluster_by.clone();
+    if !config.sort_by.is_empty() {
+        if !columns.is_empty() {
+            exn::bail!(IoError::invalid_sql("Specify either CLUSTER BY or SORT_BY"));
+        }
+        columns.clone_from(&config.sort_by);
+    }
+    let mut directions = Vec::new();
+    if strategy == Binpack {
+        columns.clear();
+    } else if columns.is_empty()
+        && let Some(id) = meta
+            .extra
+            .get("default-sort-order-id")
+            .and_then(|v| v.as_i64())
+            .filter(|id| *id > 0)
+        && let Some(fields) = meta
+            .extra
+            .get("sort-orders")
+            .and_then(|v| v.as_array())
+            .and_then(|orders| orders.iter().find(|o| o["order-id"] == id))
+            .and_then(|o| o["fields"].as_array())
+    {
+        let schema = meta.current_schema()?;
+        for key in fields.iter().filter(|key| key["transform"] == "identity") {
+            if let Some(field) = schema.fields.iter().find(|f| key["source-id"] == f.id) {
+                columns.push(field.name.clone());
+                directions.push((
+                    key["direction"] == "desc",
+                    key["null-order"] == "nulls-last",
+                ));
+            }
+        }
+    }
+    if strategy == Auto {
+        strategy = if columns.is_empty() { Binpack } else { Cluster };
+    }
+    if strategy != Binpack && columns.is_empty()
+        || matches!(strategy, ZOrder | Hilbert) && columns.len() > 4
+    {
+        exn::bail!(IoError::invalid_sql(
+            "Clustering needs keys (1 to 4 for ZORDER or HILBERT)"
+        ));
+    }
+    Ok(CompactionOrder {
+        strategy,
+        columns,
+        directions,
+    })
+}
+
+// Narrow integers widen on disk. The field handles UUID text and fixed-width binary.
+pub(super) fn bound(field: &IcebergField, bytes: &[u8], ty: &DataType) -> Option<ScalarValue> {
+    match ty {
+        DataType::Int8 | DataType::Int16 | DataType::UInt8 | DataType::UInt16 => {
+            decode_iceberg_bound(bytes, &DataType::Int32)
+        }
+        DataType::UInt32 | DataType::UInt64 => decode_iceberg_bound(bytes, &DataType::Int64),
+        _ => field.decode_bound(bytes, ty),
+    }
+}
+
+type Input = (TrackedManifestEntry, bool);
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Endpoint {
+    Asc(ScalarValue),
+    Desc(std::cmp::Reverse<ScalarValue>),
+}
+
+fn cluster_bins(
+    items: Vec<Input>,
+    keys: &[(&IcebergField, &DataType)],
+    config: &DataCompactionConfig,
+    order: &CompactionOrder,
+) -> Vec<Vec<Input>> {
+    let mut files: Vec<_> = items
+        .into_iter()
+        .map(|item| {
+            let file = &item.0.entry.data_file;
+            let bounds = keys
+                .iter()
+                .enumerate()
+                .map(|(k, (field, ty))| {
+                    let lo = bound(field, file.lower_bounds.get(&field.id)?, ty)?;
+                    let hi = bound(field, file.upper_bounds.get(&field.id)?, ty)?;
+                    if lo > hi {
+                        return None;
+                    }
+                    if order.directions.get(k).is_some_and(|d| d.0) {
+                        Some((
+                            Endpoint::Desc(std::cmp::Reverse(hi)),
+                            Endpoint::Desc(std::cmp::Reverse(lo)),
+                        ))
+                    } else {
+                        Some((Endpoint::Asc(lo), Endpoint::Asc(hi)))
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|pairs| pairs.into_iter().unzip::<_, _, Vec<_>, Vec<_>>());
+            (bounds, item)
+        })
+        .collect();
+    files.sort_by(|(a, x), (b, y)| {
+        a.cmp(b).then_with(|| {
+            x.0.entry
+                .data_file
+                .file_path
+                .cmp(&y.0.entry.data_file.file_path)
+        })
+    });
+    // Missing bounds span the partition. For closed intervals count starts through
+    // our end, minus ends strictly before our start, minus the file itself.
+    let n = files.len();
+    let mut degree = vec![0; n];
+    let mut cuts = vec![0isize; n + 1];
+    let mut ends: Vec<_> = files
+        .iter()
+        .filter_map(|(r, _)| r.as_ref().map(|(_, hi)| hi))
+        .collect();
+    ends.sort_unstable();
+    for (i, (range, _)) in files.iter().enumerate() {
+        if order.strategy == CompactionStrategy::Cluster {
+            let before = range
+                .as_ref()
+                .map_or(0, |(lo, _)| ends.partition_point(|hi| *hi < lo));
+            let through = range.as_ref().map_or(n, |(_, hi)| {
+                files.partition_point(|(r, _)| r.as_ref().is_none_or(|(lo, _)| lo <= hi))
+            });
+            degree[i] = through - before - 1;
+            cuts[i] = (i - before) as isize;
+        } else {
+            for (j, (other, _)) in files.iter().enumerate().skip(i + 1) {
+                if let (Some((lo, hi)), Some((a, b))) = (range, other) {
+                    if a[0] > hi[0] {
+                        break;
+                    }
+                    if (0..keys.len()).any(|k| a[k] > hi[k] || b[k] < lo[k]) {
+                        continue;
+                    }
+                }
+                degree[i] += 1;
+                degree[j] += 1;
+                cuts[i + 1] += 1;
+                cuts[j + 1] -= 1;
+            }
+        }
+    }
+    if order.strategy != CompactionStrategy::Cluster {
+        for i in 1..n {
+            cuts[i] += cuts[i - 1];
+        }
+    }
+    let max = config
+        .max_file_size_bytes
+        .unwrap_or_else(|| config.target_file_size_bytes.saturating_mul(2));
+    let cap = config
+        .max_group_bytes
+        .unwrap_or_else(|| config.target_file_size_bytes.saturating_mul(8));
+    let mut bins = Vec::new();
+    let mut pending = VecDeque::new();
+    // Monotone queue of candidate cuts keeps splitting linear after the sweep.
+    let mut minima: VecDeque<usize> = VecDeque::new();
+    let mut bytes = 0u64;
+    for (i, (_, item)) in files.into_iter().enumerate() {
+        let size = item.0.entry.data_file.file_size_in_bytes as u64;
+        if !config.force_rewrite_all
+            && !item.1
+            && (config.min_file_size_bytes..=max).contains(&size)
+            && degree[i] == 0
+        {
+            continue;
+        }
+        // Keep adjacent small intervals together. Prefer the least overlap at
+        // a forced split, breaking ties in favour of filling the group.
+        while minima.back().is_some_and(|&j| cuts[j] >= cuts[i]) {
+            minima.pop_back();
+        }
+        minima.push_back(i);
+        while !pending.is_empty() && bytes.saturating_add(size) > cap {
+            let cut = minima.pop_front().unwrap();
+            let mut bin = Vec::new();
+            while pending.front().is_some_and(|&(j, _, _)| j < cut) {
+                let (_, len, input) = pending.pop_front().unwrap();
+                bytes -= len;
+                bin.push(input);
+            }
+            bins.push(bin);
+        }
+        if pending.is_empty() {
+            minima.clear();
+        }
+        pending.push_back((i, size, item));
+        bytes += size;
+    }
+    if !pending.is_empty() {
+        bins.push(pending.into_iter().map(|(_, _, item)| item).collect());
+    }
+    bins
 }

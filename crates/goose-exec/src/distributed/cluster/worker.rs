@@ -841,6 +841,12 @@ fn dispatch_worker_request(
         None
     };
     let _job_stage = match &msg {
+        WireMessage::RunCompactionTaskV2 { job_id, .. } => {
+            match state.inbox.enter_stage(*job_id, false) {
+                Ok(guard) => Some(guard),
+                Err(e) => return WireMessage::error(e.code, e.message),
+            }
+        }
         WireMessage::RunStage {
             job_id, stage_id, ..
         }
@@ -862,7 +868,8 @@ fn dispatch_worker_request(
             Ok(guard) => Some(guard),
             Err(e) => return WireMessage::error(e.code, e.message),
         },
-        WireMessage::RunSinkStage { job_id, .. } => {
+        WireMessage::RunCompactionTaskV2 { job_id, .. }
+        | WireMessage::RunSinkStage { job_id, .. } => {
             match state.inbox.enter_attempt(*job_id, None) {
                 Ok(guard) => Some(guard),
                 Err(e) => return WireMessage::error(e.code, e.message),
@@ -1198,13 +1205,16 @@ fn dispatch_worker_request(
             execute_worker_stage(state, stage, socket, Arc::clone(cancelled))
                 .unwrap_or_else(|e| WireMessage::from_distributed(e.with_context(origin)))
         }
-        WireMessage::RunCompactionTask {
-            job_id: _,
-            task_json,
-        } => match require_storage().and_then(|s| s.execute_compaction_task_json(&task_json)) {
-            Ok(outcome_json) => WireMessage::CompactionTaskResult { outcome_json },
-            Err(e) => io_err(e),
-        },
+        WireMessage::RunCompactionTask { task_json, .. }
+        | WireMessage::RunCompactionTaskV2 { task_json, .. } => {
+            let result = state.cpu_pool.map(1, 1, |_| {
+                require_storage().and_then(|s| s.execute_compaction_task_json(&task_json))
+            });
+            match result.into_iter().next().unwrap() {
+                Ok(outcome_json) => WireMessage::CompactionTaskResult { outcome_json },
+                Err(e) => io_err(e),
+            }
+        }
         WireMessage::CoalesceShuffleSegments {
             job_id,
             exchange_id,
