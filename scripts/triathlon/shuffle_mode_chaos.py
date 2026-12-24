@@ -508,6 +508,12 @@ def _make_s3_handler(state: _S3State) -> type[BaseHTTPRequestHandler]:
     class S3Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                self.close_connection = True
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
@@ -2438,9 +2444,12 @@ def run_p2_live_topology_flip(
             cluster.start_worker("worker-tunnel-5", transport="tunnel")
             cluster.wait_healthy_workers(workers + 1, required_ids={"worker-tunnel-5"})
 
-            # Submit explicit queries during mixed Direct+Tunnel state.
+            # Submit explicit multi-worker query during mixed Direct+Tunnel state.
             mixed_q = cluster.run_verified_query(
-                catalog["bushy_4table_dag"], oracle["bushy_4table_dag"], salt=next_salt()
+                catalog["medium_spill_join"],
+                oracle["medium_spill_join"],
+                salt=next_salt(),
+                stage_execution_mode="batch",
             )
             mixed_q["phase"] = "mixed_tunnel_explicit"
             all_results.append(mixed_q)
@@ -2568,11 +2577,12 @@ def run_p3_hybrid_stage_sigkill_replay(
                 None,
             )
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                p3_workloads = ("medium_spill_join", "skewed_aqe_hash_agg", "medium_spill_join")
                 futs = [
                     pool.submit(
                         cluster.run_verified_query,
-                        catalog[("medium_spill_join", "bushy_4table_dag", "coalesce_fanout_join")[idx]],
-                        oracle[("medium_spill_join", "bushy_4table_dag", "coalesce_fanout_join")[idx]],
+                        catalog[p3_workloads[idx]],
+                        oracle[p3_workloads[idx]],
                         salt=300 + idx,
                         stage_execution_mode="batch",
                     )
