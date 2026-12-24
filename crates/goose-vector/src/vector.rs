@@ -1969,7 +1969,7 @@ impl Vector {
                         }
                     }
                 }
-                builder.finish()
+                builder.try_finish()?
             }
             DataType::Null => return Ok(Vector::new_null(DataType::Null, total_len)),
             _ => exn::bail!(VectorError::type_mismatch(format!(

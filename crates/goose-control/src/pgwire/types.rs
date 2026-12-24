@@ -417,7 +417,7 @@ fn decode_pg_date(text: &str) -> Option<String> {
             format!("{astro_year:04}-{month_s}-{day_s}")
         }
     } else {
-        if year == 0 && trailing.eq_ignore_ascii_case("AD") {
+        if year == 0 {
             return None;
         }
         format!("{year_s}-{month_s}-{day_s}")

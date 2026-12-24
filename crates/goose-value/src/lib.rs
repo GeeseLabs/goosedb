@@ -213,6 +213,13 @@ impl ScalarValue {
         if &self.data_type() == target {
             return Ok(self.clone());
         }
+        if !is_cast_supported(&self.data_type(), target) {
+            return Err(IrError::type_mismatch(format!(
+                "Unsupported cast from {:?} to {:?}",
+                self.data_type(),
+                target
+            )));
+        }
         if self.is_null() {
             return Ok(ScalarValue::Null(target.clone()));
         }

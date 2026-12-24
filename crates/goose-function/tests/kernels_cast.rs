@@ -100,6 +100,10 @@ fn flat_cast_matrix_agrees_with_scalar_conversions() {
             } else {
                 let err = try_cast_vector(&input, target).unwrap_err();
                 assert_eq!(err.code, goose_ir::ErrorCode::TypeMismatch);
+                let null_err = ScalarValue::Null(source.data_type())
+                    .cast_to(target)
+                    .unwrap_err();
+                assert_eq!(null_err.code(), goose_ir::ErrorCode::TypeMismatch);
             }
         }
     }

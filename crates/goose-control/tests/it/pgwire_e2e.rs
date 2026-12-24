@@ -729,7 +729,9 @@ async fn extended_queries_bind_text_and_binary_parameters() {
     for invalid_date in [
         "2025-01-01garbage",
         "2025-01-01 garbage",
+        "0000-01-01",
         "0000-01-01 BC",
+        "0000-01-01 AD",
         "2025-02-29",
         "2025-01-01 +99:00",
     ] {
