@@ -447,19 +447,79 @@ jobs:
         run: |
           docker buildx build --check .
           ctx="$(mktemp -d)"
-          trap 'rm -rf "$ctx"' EXIT
+          server_pid=""
+          cids=""
+          cleanup() {
+            for cid in $cids; do
+              docker rm -f "$cid" >/dev/null 2>&1 || true
+            done
+            if [ -n "$server_pid" ]; then
+              kill "$server_pid" >/dev/null 2>&1 || true
+            fi
+            rm -rf "$ctx"
+          }
+          trap cleanup EXIT
           mkdir -p "$ctx/dist/amd64"
-          printf '#!/bin/sh\necho "goose smoke"\n' > "$ctx/dist/amd64/goose"
+          cat <<'EOF' > "$ctx/dist/amd64/goose"
+          #!/bin/sh
+          if [ "${1:-}" = "--version" ]; then
+            echo "goose smoke"
+            exit 0
+          fi
+          sleep 60
+          EOF
           chmod +x "$ctx/dist/amd64/goose"
           cp Dockerfile "$ctx/Dockerfile"
           docker buildx build --load --target release -t goosedb-docker-check "$ctx"
-          test "$(docker run --rm goosedb-docker-check)" = "goose smoke"
+          test "$(docker run --rm goosedb-docker-check --version)" = "goose smoke"
           docker run --rm --entrypoint sh goosedb-docker-check -eu -c '
             test "$(id -u)" = "10001"
             command -v curl >/dev/null
+            test -x /usr/local/bin/goose-healthcheck
             test -d /scratch && test -w /scratch
           '
-          docker inspect --format '{{json .Config.Healthcheck.Test}}' goosedb-docker-check | grep -Fq '/healthz'
+          docker inspect --format '{{json .Config.Healthcheck.Test}}' goosedb-docker-check | grep -Fq '/usr/local/bin/goose-healthcheck'
+
+          # Worker role does not listen on HTTP /healthz and must stay healthy.
+          worker_cid="$(docker run -d goosedb-docker-check worker --coordinator http://127.0.0.1:8080)"
+          cids="$cids $worker_cid"
+          docker exec "$worker_cid" /usr/local/bin/goose-healthcheck
+
+          # Serve role must fail when /healthz is unreachable.
+          serve_fail_cid="$(docker run -d goosedb-docker-check serve --http 0.0.0.0:18081)"
+          cids="$cids $serve_fail_cid"
+          if docker exec "$serve_fail_cid" /usr/local/bin/goose-healthcheck; then
+            echo "Expected serve healthcheck to fail when /healthz is down" >&2
+            exit 1
+          fi
+
+          # Serve role must probe /healthz on both --http and GOOSE_HTTP_ADDR ports.
+          python3 - <<'PY' &
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  code = 200 if self.path == "/healthz" else 404
+                  self.send_response(code)
+                  self.end_headers()
+                  self.wfile.write(b"ok")
+              def log_message(self, *args):
+                  pass
+          HTTPServer(("127.0.0.1", 18080), H).serve_forever()
+          PY
+          server_pid=$!
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.1
+          done
+          serve_flag_cid="$(docker run -d --network host goosedb-docker-check serve --http 0.0.0.0:18080)"
+          cids="$cids $serve_flag_cid"
+          docker exec "$serve_flag_cid" /usr/local/bin/goose-healthcheck
+
+          serve_env_cid="$(docker run -d --network host -e GOOSE_HTTP_ADDR=0.0.0.0:18080 goosedb-docker-check serve)"
+          cids="$cids $serve_env_cid"
+          docker exec "$serve_env_cid" /usr/local/bin/goose-healthcheck
 
   required:
     if: ${{ always() }}

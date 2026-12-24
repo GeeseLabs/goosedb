@@ -105,16 +105,21 @@ jobs:
 
           cargo = tomllib.load(open("Cargo.toml", "rb"))
           chart_yaml = open("deploy/helm/goosedb/Chart.yaml", "r", encoding="utf-8").read()
+          dbt_project_yaml = open("python/dbt-goosedb/dbt/include/goosedb/dbt_project.yml", "r", encoding="utf-8").read()
+          dbt_version_py = open("python/dbt-goosedb/dbt/adapters/goosedb/__version__.py", "r", encoding="utf-8").read()
 
           def yaml_scalar(text: str, key: str) -> str:
               match = re.search(rf"^{key}:\s*['\"]?([^'\"#\n]+?)['\"]?\s*(?:#.*)?$", text, re.MULTILINE)
               return match.group(1).strip() if match else "<missing>"
 
+          dbt_version_match = re.search(r'^version\s*=\s*["\']([^"\']+)["\']\s*$', dbt_version_py, re.MULTILINE)
           pep440_sources = {
               "python/pyproject.toml [project].version":
                   tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"],
               "python/dbt-goosedb/pyproject.toml [project].version":
                   tomllib.load(open("python/dbt-goosedb/pyproject.toml", "rb"))["project"]["version"],
+              "python/dbt-goosedb/dbt/adapters/goosedb/__version__.py version":
+                  dbt_version_match.group(1) if dbt_version_match else "<missing>",
           }
           semver_sources = {
               "Cargo.toml [workspace.package].version":
@@ -123,6 +128,8 @@ jobs:
                   json.load(open("console/package.json", "r", encoding="utf-8"))["version"],
               "deploy/helm/goosedb/Chart.yaml version":
                   yaml_scalar(chart_yaml, "version"),
+              "python/dbt-goosedb/dbt/include/goosedb/dbt_project.yml version":
+                  yaml_scalar(dbt_project_yaml, "version"),
           }
           for dep_name, dep_spec in cargo["workspace"].get("dependencies", {}).items():
               if (
@@ -175,8 +182,8 @@ jobs:
               output.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
 
           print(
-              f"Cargo.toml, console/package.json, Chart.yaml, and goose.h report {tag}; "
-              f"python/pyproject.toml and python/dbt-goosedb/pyproject.toml report PEP 440 {pep440_tag}"
+              f"Cargo.toml, console/package.json, Chart.yaml, dbt_project.yml, and goose.h report {tag}; "
+              f"python/pyproject.toml, python/dbt-goosedb/pyproject.toml, and __version__.py report PEP 440 {pep440_tag}"
           )
           PY
 
