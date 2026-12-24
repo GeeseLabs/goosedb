@@ -135,11 +135,13 @@ pub struct FlatSetU32 {
 }
 
 impl FlatSetU32 {
+    #[cfg(feature = "test-utils")]
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    #[cfg(feature = "test-utils")]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -264,11 +266,13 @@ pub struct FlatSetU64 {
 }
 
 impl FlatSetU64 {
+    #[cfg(feature = "test-utils")]
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    #[cfg(feature = "test-utils")]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -400,11 +404,13 @@ pub struct FlatSetU128 {
 }
 
 impl FlatSetU128 {
+    #[cfg(feature = "test-utils")]
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    #[cfg(feature = "test-utils")]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -556,16 +562,19 @@ impl FlatSetBytes {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    #[cfg(feature = "test-utils")]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    #[cfg(feature = "test-utils")]
     #[inline]
     pub fn sealed_page_count(&self) -> usize {
         self.pages.len()

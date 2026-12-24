@@ -104,15 +104,40 @@ jobs:
               sys.exit(1)
 
           cargo = tomllib.load(open("Cargo.toml", "rb"))
-          py_version = tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"]
+          chart_yaml = open("deploy/helm/goosedb/Chart.yaml", "r", encoding="utf-8").read()
+          dbt_project_yaml = open("python/dbt-goosedb/dbt/include/goosedb/dbt_project.yml", "r", encoding="utf-8").read()
+          dbt_version_py = open("python/dbt-goosedb/dbt/adapters/goosedb/__version__.py", "r", encoding="utf-8").read()
+
+          def yaml_scalar(text: str, key: str) -> str:
+              match = re.search(rf"^{key}:\s*['\"]?([^'\"#\n]+?)['\"]?\s*(?:#.*)?$", text, re.MULTILINE)
+              return match.group(1).strip() if match else "<missing>"
+
+          dbt_version_match = re.search(r'^version\s*=\s*["\']([^"\']+)["\']\s*$', dbt_version_py, re.MULTILINE)
+          pep440_sources = {
+              "python/pyproject.toml [project].version":
+                  tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"],
+              "python/dbt-goosedb/pyproject.toml [project].version":
+                  tomllib.load(open("python/dbt-goosedb/pyproject.toml", "rb"))["project"]["version"],
+              "python/dbt-goosedb/dbt/adapters/goosedb/__version__.py version":
+                  dbt_version_match.group(1) if dbt_version_match else "<missing>",
+          }
           semver_sources = {
               "Cargo.toml [workspace.package].version":
                   cargo["workspace"]["package"]["version"],
               "console/package.json version":
                   json.load(open("console/package.json", "r", encoding="utf-8"))["version"],
+              "deploy/helm/goosedb/Chart.yaml version":
+                  yaml_scalar(chart_yaml, "version"),
+              "python/dbt-goosedb/dbt/include/goosedb/dbt_project.yml version":
+                  yaml_scalar(dbt_project_yaml, "version"),
           }
           for dep_name, dep_spec in cargo["workspace"].get("dependencies", {}).items():
-              if isinstance(dep_spec, dict) and dep_name.startswith("goose-") and "path" in dep_spec and "version" in dep_spec:
+              if (
+                  isinstance(dep_spec, dict)
+                  and (dep_name == "goosedb" or dep_name.startswith("goose-"))
+                  and "path" in dep_spec
+                  and "version" in dep_spec
+              ):
                   semver_sources[f"Cargo.toml [workspace.dependencies].{dep_name}.version"] = dep_spec["version"]
 
           mismatched = [
@@ -120,10 +145,16 @@ jobs:
               for name, value in semver_sources.items()
               if value != tag
           ]
-          if py_version != pep440_tag:
+          chart_app_version = yaml_scalar(chart_yaml, "appVersion")
+          if chart_app_version != f"v{tag}":
               mismatched.append(
-                  f"python/pyproject.toml [project].version is {py_version} (expected PEP 440 {pep440_tag})"
+                  f"deploy/helm/goosedb/Chart.yaml appVersion is {chart_app_version} (expected v{tag})"
               )
+          for name, value in pep440_sources.items():
+              if value != pep440_tag:
+                  mismatched.append(
+                      f"{name} is {value} (expected PEP 440 {pep440_tag})"
+                  )
 
           header = open("crates/goose-dataframe/include/goose.h", "r", encoding="utf-8").read()
           for macro, expected in [
@@ -151,8 +182,8 @@ jobs:
               output.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
 
           print(
-              f"Cargo.toml, console/package.json, and goose.h report {tag}; "
-              f"python/pyproject.toml reports PEP 440 {pep440_tag}"
+              f"Cargo.toml, console/package.json, Chart.yaml, dbt_project.yml, and goose.h report {tag}; "
+              f"python/pyproject.toml, python/dbt-goosedb/pyproject.toml, and __version__.py report PEP 440 {pep440_tag}"
           )
           PY
 
@@ -596,7 +627,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
-    needs: [version-guard, package, package-musl, package-windows, python, install-gate, install-gate-musl]
+    needs: [version-guard, package, package-musl, package-windows, python, install-gate, install-gate-musl, docker]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:

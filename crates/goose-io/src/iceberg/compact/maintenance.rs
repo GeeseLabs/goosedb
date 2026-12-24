@@ -577,18 +577,30 @@ fn remove_orphan_files_remote(
     let mut orphan_files_deleted = 0usize;
     let mut bytes_reclaimed = 0u64;
     let mut last_head_refresh: Option<Instant> = None;
+    let root_key = object_key(&head.metadata.location)?;
     for entry in all_entries {
-        if !crate::is_remote_uri(&entry.uri)
-            && (Path::new(&entry.uri)
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-                || !Path::new(&object_key(&entry.uri)?)
-                    .starts_with(object_key(&head.metadata.location)?))
-        {
+        if entry.is_dir {
             continue;
         }
-        if entry.is_dir
-            || live_keys.contains(&entry.uri)
+        let entry_key = if crate::is_remote_uri(&entry.uri) {
+            object_key(&entry.uri)?
+        } else {
+            let local_path = Path::new(&entry.uri);
+            if local_path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                || std::fs::symlink_metadata(local_path)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                continue;
+            }
+            let key = object_key(&entry.uri)?;
+            if !Path::new(&key).starts_with(&root_key) {
+                continue;
+            }
+            key
+        };
+        if live_keys.contains(&entry_key)
             || entry
                 .last_modified_ms
                 .is_none_or(|modified| modified >= cutoff)
@@ -603,7 +615,7 @@ fn remove_orphan_files_remote(
                 head = latest;
             }
         }
-        if live_keys.contains(&entry.uri) {
+        if live_keys.contains(&entry_key) {
             continue;
         }
         orphan_paths.push(entry.uri.clone());
@@ -948,12 +960,15 @@ fn object_key(uri: &str) -> exn::Result<String, IoError> {
         crate::canonicalize_remote_uri(uri)
     } else {
         let path = crate::local_path_from_location(uri)?;
-        let resolved = crate::LocalPathPolicy::resolve_path(&path)?;
-        if path != resolved {
+        if path
+            .components()
+            .any(|comp| matches!(comp, std::path::Component::ParentDir))
+        {
             exn::bail!(IoError::invalid_sql(
                 "Expected a canonical local Iceberg object path"
             ))
         }
+        let resolved = crate::LocalPathPolicy::resolve_path(&path)?;
         Ok(resolved.to_string_lossy().into_owned())
     }
 }

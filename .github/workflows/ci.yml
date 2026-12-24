@@ -46,6 +46,7 @@ jobs:
       python: ${{ steps.scope.outputs.python }}
       clients: ${{ steps.scope.outputs.clients }}
       fuzz: ${{ steps.scope.outputs.fuzz }}
+      docker: ${{ steps.scope.outputs.docker }}
     steps:
       - id: scope
         env:
@@ -55,7 +56,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           all_true() {
-            for k in code docs python clients fuzz; do
+            for k in code docs python clients fuzz docker; do
               echo "$k=true" >> "$GITHUB_OUTPUT"
             done
           }
@@ -100,6 +101,11 @@ jobs:
             echo "fuzz=true" >> "$GITHUB_OUTPUT"
           else
             echo "fuzz=false" >> "$GITHUB_OUTPUT"
+          fi
+          if has_match '^Dockerfile$|^\.github/workflows/(ci|release)\.yml$'; then
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docker=false" >> "$GITHUB_OUTPUT"
           fi
           sed 's/^/  /' files.txt
 
@@ -426,9 +432,98 @@ jobs:
               fi
             '
 
+  docker:
+    needs: changes
+    if: ${{ needs.changes.outputs.docker == 'true' }}
+    name: Dockerfile validation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Check Dockerfile and release runtime layer
+        shell: bash
+        run: |
+          docker buildx build --check .
+          ctx="$(mktemp -d)"
+          server_pid=""
+          cids=""
+          cleanup() {
+            for cid in $cids; do
+              docker rm -f "$cid" >/dev/null 2>&1 || true
+            done
+            if [ -n "$server_pid" ]; then
+              kill "$server_pid" >/dev/null 2>&1 || true
+            fi
+            rm -rf "$ctx"
+          }
+          trap cleanup EXIT
+          mkdir -p "$ctx/dist/amd64"
+          cat <<'EOF' > "$ctx/dist/amd64/goose"
+          #!/bin/sh
+          if [ "${1:-}" = "--version" ]; then
+            echo "goose smoke"
+            exit 0
+          fi
+          sleep 60
+          EOF
+          chmod +x "$ctx/dist/amd64/goose"
+          cp Dockerfile "$ctx/Dockerfile"
+          docker buildx build --load --target release -t goosedb-docker-check "$ctx"
+          test "$(docker run --rm goosedb-docker-check --version)" = "goose smoke"
+          docker run --rm --entrypoint sh goosedb-docker-check -eu -c '
+            test "$(id -u)" = "10001"
+            command -v curl >/dev/null
+            test -x /usr/local/bin/goose-healthcheck
+            test -d /scratch && test -w /scratch
+          '
+          docker inspect --format '{{json .Config.Healthcheck.Test}}' goosedb-docker-check | grep -Fq '/usr/local/bin/goose-healthcheck'
+
+          # Worker role does not listen on HTTP /healthz and must stay healthy.
+          worker_cid="$(docker run -d goosedb-docker-check worker --coordinator http://127.0.0.1:8080)"
+          cids="$cids $worker_cid"
+          docker exec "$worker_cid" /usr/local/bin/goose-healthcheck
+
+          # Serve role must fail when /healthz is unreachable.
+          serve_fail_cid="$(docker run -d goosedb-docker-check serve --http 0.0.0.0:18081)"
+          cids="$cids $serve_fail_cid"
+          if docker exec "$serve_fail_cid" /usr/local/bin/goose-healthcheck; then
+            echo "Expected serve healthcheck to fail when /healthz is down" >&2
+            exit 1
+          fi
+
+          # Serve role must probe /healthz on both --http and GOOSE_HTTP_ADDR ports.
+          python3 - <<'PY' &
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  code = 200 if self.path == "/healthz" else 404
+                  self.send_response(code)
+                  self.end_headers()
+                  self.wfile.write(b"ok")
+              def log_message(self, *args):
+                  pass
+          HTTPServer(("127.0.0.1", 18080), H).serve_forever()
+          PY
+          server_pid=$!
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.1
+          done
+          serve_flag_cid="$(docker run -d --network host goosedb-docker-check serve --http 0.0.0.0:18080)"
+          cids="$cids $serve_flag_cid"
+          docker exec "$serve_flag_cid" /usr/local/bin/goose-healthcheck
+
+          serve_env_cid="$(docker run -d --network host -e GOOSE_HTTP_ADDR=0.0.0.0:18080 goosedb-docker-check serve)"
+          cids="$cids $serve_env_cid"
+          docker exec "$serve_env_cid" /usr/local/bin/goose-healthcheck
+
   required:
     if: ${{ always() }}
-    needs: [changes, check, test, python-install-gate, clients, test-msrv, allocator-arm64, windows-x64, musl-static-cli]
+    needs: [changes, check, test, python-install-gate, clients, docker, test-msrv, test-macos, allocator-arm64, windows-x64, musl-static-cli]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every gate to pass

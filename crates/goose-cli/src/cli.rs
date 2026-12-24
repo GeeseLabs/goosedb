@@ -36,16 +36,6 @@ pub enum LogLevelArg {
 }
 
 impl LogLevelArg {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Error => "error",
-            Self::Warn => "warn",
-            Self::Info => "info",
-            Self::Debug => "debug",
-            Self::Trace => "trace",
-        }
-    }
-
     pub fn parse_env(raw: &str) -> exn::Result<Self, CliError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "error" => Ok(Self::Error),
@@ -68,13 +58,6 @@ pub enum LogFormatArg {
 }
 
 impl LogFormatArg {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Json => "json",
-        }
-    }
-
     pub fn parse_env(raw: &str) -> exn::Result<Self, CliError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "text" | "plain" => Ok(Self::Text),

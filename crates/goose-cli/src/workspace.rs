@@ -173,6 +173,7 @@ pub(crate) async fn load_server(
     }
 }
 
+#[cfg(feature = "test-utils")]
 pub async fn load(
     location: Option<&str>,
     posture: WorkspacePosture,

@@ -793,6 +793,7 @@ pub(crate) fn local_goose_revision(location: &str) -> Option<String> {
     } else {
         vec![path]
     };
+    let paths: Vec<PathBuf> = paths.iter().map(|p| normalize_local_path(p)).collect();
     let stamps = crate::catalog_refresh::parquet_stamps(&paths).ok()?;
     Some(goose_revision(&stamps))
 }
@@ -1046,7 +1047,7 @@ fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerprint> {
                         if live_norm != bound_norm {
                             return None;
                         }
-                        let stamps = crate::catalog_refresh::parquet_stamps(&discovered).ok()?;
+                        let stamps = crate::catalog_refresh::parquet_stamps(&live_norm).ok()?;
                         if revision? != goose_revision(&stamps) {
                             return None;
                         }

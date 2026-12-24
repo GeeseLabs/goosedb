@@ -189,6 +189,55 @@ fn replaced_file_cannot_inherit_pinned_reader_results() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn replaced_file_through_symlinked_dir_caches_and_invalidates() {
+    let control = cached_control();
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let path = link.join("items.goose");
+    let replacement = link.join("next.goose");
+    for (file, id) in [(&path, 1), (&replacement, 2)] {
+        control
+            .execute_sql(
+                &format!(
+                    "COPY (SELECT {id} AS id) TO '{}' (FORMAT GOOSE)",
+                    file.display()
+                ),
+                None,
+            )
+            .unwrap();
+    }
+    let register = || {
+        control
+            .catalog
+            .register_location("items", path.to_str().unwrap(), Default::default())
+            .unwrap()
+    };
+    register();
+    let sql = "SELECT id FROM items";
+    for _ in 0..2 {
+        assert_eq!(
+            control.execute_sql(sql, Some(1)).unwrap().rows,
+            vec![vec![json!(1)]]
+        );
+    }
+    let before = control.result_cache_stats();
+    assert_eq!(before.hits, 1);
+    std::fs::rename(replacement, &path).unwrap();
+    control.execute_sql(sql, Some(1)).unwrap();
+    let after = control.result_cache_stats();
+    assert_eq!((after.hits, after.entries), (before.hits, before.entries));
+    register();
+    assert_eq!(
+        control.execute_sql(sql, Some(1)).unwrap().rows,
+        vec![vec![json!(2)]]
+    );
+}
+
 #[test]
 fn cached_variants_preserve_their_binary_type() {
     let control = cached_control();

@@ -143,6 +143,7 @@ impl WindowKeys {
         self.get(expr)[index].eval(Self::key_expr(expr, index), batch, batch.selection.as_ref())
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn eval(
         &self,
         expr: &WindowExpr,

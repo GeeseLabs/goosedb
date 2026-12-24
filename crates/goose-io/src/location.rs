@@ -483,8 +483,12 @@ pub fn same_storage_location(a: &str, b: &str) -> bool {
     }
     let pa = crate::local_path_from_location(a).unwrap_or_else(|_| PathBuf::from(a));
     let pb = crate::local_path_from_location(b).unwrap_or_else(|_| PathBuf::from(b));
-    let ca = std::fs::canonicalize(&pa).unwrap_or(pa);
-    let cb = std::fs::canonicalize(&pb).unwrap_or(pb);
+    let ca = crate::LocalPathPolicy::resolve_path(&pa)
+        .or_else(|_| std::fs::canonicalize(&pa))
+        .unwrap_or(pa);
+    let cb = crate::LocalPathPolicy::resolve_path(&pb)
+        .or_else(|_| std::fs::canonicalize(&pb))
+        .unwrap_or(pb);
     ca == cb
 }
 
