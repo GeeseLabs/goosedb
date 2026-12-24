@@ -44,6 +44,7 @@ import ScaleClusterCurveWidget from './components/blog/ScaleClusterCurveWidget.v
 import ScaleSingleNodeWidget from './components/blog/ScaleSingleNodeWidget.vue'
 import ShuffleBreakevenWidget from './components/blog/ShuffleBreakevenWidget.vue'
 import ShuffleQuerySplitWidget from './components/blog/ShuffleQuerySplitWidget.vue'
+import ShuffleReservoirWidget from './components/blog/ShuffleReservoirWidget.vue'
 import ShuffleTrendWidget from './components/blog/ShuffleTrendWidget.vue'
 import ThreadHeatWidget from './components/blog/ThreadHeatWidget.vue'
 import Layout from './Layout.vue'
@@ -78,6 +79,7 @@ export default {
     app.component('ShuffleBreakevenWidget', ShuffleBreakevenWidget)
     app.component('ShuffleTrendWidget', ShuffleTrendWidget)
     app.component('ShuffleQuerySplitWidget', ShuffleQuerySplitWidget)
+    app.component('ShuffleReservoirWidget', ShuffleReservoirWidget)
     app.component('ScaleSingleNodeWidget', ScaleSingleNodeWidget)
     app.component('ScaleClusterCurveWidget', ScaleClusterCurveWidget)
     app.component('DdzRfArchWidget', DdzRfArchWidget)

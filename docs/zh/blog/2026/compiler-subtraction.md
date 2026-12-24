@@ -15,6 +15,9 @@ sidebar: false
 prev:
   text: "零改 C++：我们在 duckdb-scales-zero 上用纯 SQL 搓出了一套三层跨 Stage Runtime Filter"
   link: /zh/blog/2026/pure-sql-runtime-filter
+next:
+  text: "内存安全靠证明，不靠基数猜测"
+  link: /zh/blog/2026/memory-safety-by-proof
 ---
 
 这周我们没往 GooseDB 里堆新算子，反倒花了一整周做减法：逻辑计划 `LogicalPlan` 从 21 种节点砍到 13 种，表达式 `Expr` 从 22 种砍到 18 种；计划期在线抽样的数据文件 I/O 拆掉了，执行期那些特化快路径也都接上了消融总闸。顺手还删掉 3 条看起来连 5% 跑分都赚不回来的快路径——然后两天后，又老老实实把其中 2 条换了副更干净的骨架请回来。**加一条特化很快，把系统变小才难。**
