@@ -21,7 +21,7 @@
   "containerDefinitions": [
     {
       "name": "init-scratch",
-      "image": "ghcr.io/geeselabs/goosedb:v1.0.0",
+      "image": "ghcr.io/geeselabs/goosedb:${GOOSE_VERSION}",
       "essential": false,
       "user": "0:0",
       "readonlyRootFilesystem": true,
@@ -48,7 +48,7 @@
     },
     {
       "name": "coordinator",
-      "image": "ghcr.io/geeselabs/goosedb:v1.0.0",
+      "image": "ghcr.io/geeselabs/goosedb:${GOOSE_VERSION}",
       "essential": true,
       "dependsOn": [
         {

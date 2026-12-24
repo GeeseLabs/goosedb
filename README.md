@@ -42,9 +42,12 @@ GooseDB is an open-source analytical SQL engine written in Rust. Query Parquet, 
 
 ### Single Binary CLI & Embedded Console
 
-Install `goose` from a [GitHub Release](https://github.com/GeeseLabs/GooseDB/releases) or build locally (`cargo build --locked --release -p goose-cli`), then query Parquet, CSV, JSONL, and Apache Iceberg with zero server setup:
+Install `goose` on Linux (`x86_64`/`aarch64`, `glibc >= 2.28` or static `musl`) or macOS Apple Silicon (pass `--pre` for `v1.0` release candidates), download the Windows x64 zip (`goose-<tag>-x86_64-pc-windows-msvc.zip`) from [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases), or build locally (`cargo build --locked --release -p goose-cli`), then query Parquet, CSV, JSONL, and Apache Iceberg with zero server setup:
 
 ```sh
+# Install the latest release candidate (omit `--pre` once v1.0.0 stable ships)
+curl -fsSL https://goosedb.org/install.sh | sh -s -- --pre
+
 # Query local Parquet, CSV, and Apache Iceberg directly
 goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet' (FORMAT PARQUET)"
 goose "SELECT o_orderstatus, COUNT(*) FROM read_parquet('./orders.parquet') GROUP BY 1"
@@ -61,10 +64,10 @@ goose inspect ./orders.parquet                              # schema & file stat
 goose serve --http 127.0.0.1:8080
 ```
 
-Or embed directly in Python (zero third-party Python dependencies, zero-copy Arrow export to PyArrow / Polars):
+Or embed directly in Python (zero third-party Python dependencies, zero-copy Arrow export to PyArrow / Polars; pass `--pre` while `v1.0` is in release candidate):
 
 ```sh
-python -m pip install pygoose
+python -m pip install --pre pygoose
 ```
 
 ```python
@@ -122,7 +125,8 @@ goose serve --http 127.0.0.1:8080
 goose worker --join http://127.0.0.1:8080
 
 # Or bring up a 1-coordinator + 2-worker Docker Compose cluster with Web Console
-docker compose -f deploy/compose.yaml up -d --wait
+GOOSE_VERSION=v1.0.0-rc1 docker compose -f deploy/compose.yaml up -d --wait
+# (Or build locally: docker compose -f deploy/compose.yaml -f deploy/compose.local.yaml up --build -d --wait)
 ```
 
 Submit interactive or detached jobs from the CLI or Python:

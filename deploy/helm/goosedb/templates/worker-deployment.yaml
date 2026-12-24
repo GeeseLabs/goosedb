@@ -44,6 +44,9 @@ spec:
             - name: POD_NAME
               valueFrom:
                 fieldRef: {fieldPath: metadata.name}
+            - name: POD_IP
+              valueFrom:
+                fieldRef: {fieldPath: status.podIP}
             - name: GOOSE_COORDINATOR_URL
               value: "http://{{ $name }}-coordinator:8080"
           command:

@@ -25,7 +25,7 @@ The behavior layer runs each standard suite with one and four local drivers. The
 - Differential parity tests compare the four modes directly.
 - `goose-exec/tests/sql_adversarial_diff.rs` checks NULL, NaN, subquery, window, grouping-set and outer-join edge cases against a reference evaluator written over plain Rust values, and `goose-io/tests/goose_db_corrupt_adversarial.rs` checks that truncated, bit-flipped and re-sealed `.goose` files fail cleanly on local and object-store reads.
 - TPC-H runs across storage formats: 264 runs in total.
-- `./scripts/verify-release.sh` checks all 12 `goose.h` exports (including `goose_session_last_error_json`) and builds a C11 smoke test.
+- `./scripts/verify-release.sh` checks all 16 `goose.h` exports (including `goose_session_last_error_json`) and builds a C11 smoke test.
 - The Python tests (`python/tests/test_goose.py`) run with `python3 -m unittest discover -s python/tests`. They cover the standard-library path and the PyArrow Arrow C Stream path.
 - `goose-test-s3` runs interoperability tests against a pinned S3 test service.
 - `goose-bench` is a fixed-seed benchmark suite, run with `cargo x bench`. It includes SSB and sink benchmarks.

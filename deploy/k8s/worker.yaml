@@ -57,8 +57,8 @@ spec:
                 path: cluster-token
       containers:
         - name: worker
-          # Keep pinned to the same release tag as goose-coordinator (for example v1.0.0-rc1 or v1.0.0).
-          image: ghcr.io/geeselabs/goosedb:v1.0.0
+          # Substitute ${GOOSE_VERSION} with the same published release tag as goose-coordinator (for example v1.0.0-rc1).
+          image: ghcr.io/geeselabs/goosedb:${GOOSE_VERSION}
           imagePullPolicy: IfNotPresent
           securityContext:
             readOnlyRootFilesystem: true

@@ -5,17 +5,17 @@ description: GooseDB 安装与源码构建指南，涵盖 pygoose Python 包、g
 
 # 安装与构建
 
-安装 `pygoose` 后就能在 Python 进程内查询文件或连接远端服务。要启动 Coordinator 或从终端执行 SQL，请单独构建 `goose` 命令行工具或使用 Docker Compose。
+安装 `pygoose` 后就能在 Python 进程内查询文件或连接远端服务。要启动 Coordinator 或从终端执行 SQL，请单独安装 `goose` 命令行工具或使用 Docker Compose。
+
+`v1.0` 候选发布期间（`v1.0.0-rc1`），请在 `pip` 和 `install.sh` 中加上 `--pre`（或指定 `GOOSE_VERSION=v1.0.0-rc1`）。如需从本地源码一并构建命令行与 Python 绑定，可参阅[从本地到集群](./local-to-cluster.md)。
 
 | 目标组件 | 获取方式 | 环境要求 |
 | --- | --- | --- |
-| **Python（`pygoose`）** | `pip install pygoose`（PyPI 预编译 Wheel） | `Python 3.10+`，零第三方 Python 依赖 |
-| **`goose` CLI** | 一键安装脚本、[GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) 预编译包或源码 `cargo build --locked --release -p goose-cli` | Linux `x86_64`/`aarch64`（`glibc >= 2.28` 或静态 `musl`）、macOS `14+` `arm64`；源码构建需 `Rust 1.98.0+` |
-| **C11 库与头文件（`goose.h`）** | GitHub Releases C SDK 预编译包、源码 `cargo build --locked --release -p goose-dataframe` 或 Docker `cabi` 目标 | Linux `glibc`、macOS `arm64`；源码构建需 `Rust 1.98.0+` 或 Docker |
-| **容器镜像与本地集群** | `ghcr.io/geeselabs/goosedb:<tag>` 多架构镜像或 `docker compose -f deploy/compose.yaml up --build` | Docker 与 Docker Compose（`linux/amd64`, `linux/arm64`） |
+| **Python（`pygoose`）** | `pip install --pre pygoose`（PyPI 预编译 Wheel） | `Python 3.10+`，零第三方 Python 依赖；Linux `x86_64`/`aarch64`（`glibc >= 2.28`）、macOS `14+` `arm64`、Windows `x86_64`（`win_amd64`） |
+| **`goose` CLI** | 一键安装脚本（`--pre`）、[GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) 预编译包或源码 `cargo build --locked --release -p goose-cli` | Linux `x86_64`/`aarch64`（`glibc >= 2.28` 或静态 `musl`）、macOS `14+` `arm64`、Windows `x86_64`（`msvc`）；源码构建需 `Rust 1.98.0+` |
+| **C11 库与头文件（`goose.h`）** | GitHub Releases C SDK 预编译包、源码 `cargo build --locked --release -p goose-dataframe` 或 Docker `cabi` 目标 | Linux `glibc`、macOS `arm64`、Windows `x86_64`（`msvc`）；源码构建需 `Rust 1.98.0+` 或 Docker |
+| **容器镜像与本地集群** | `ghcr.io/geeselabs/goosedb:<tag>` 多架构镜像或 `docker compose -f deploy/compose.yaml -f deploy/compose.local.yaml up --build` | Docker 与 Docker Compose（`linux/amd64`, `linux/arm64`） |
 | **TypeScript 与 Go 远程客户端** | 从源码仓库 `sdks/typescript` 与 `sdks/go` 引用 | `Node.js 24+` 或 `Go 1.22+` |
-
-开发版的目录路由和作业恢复需要[用同一份源码构建命令行和 Python 客户端](./local-to-cluster.md)。
 
 ## Python 包（`pygoose`）
 
@@ -23,13 +23,14 @@ description: GooseDB 安装与源码构建指南，涵盖 pygoose Python 包、g
 
 - **Linux `x86_64` 与 `aarch64`**：基于 `manylinux_2_28`，要求系统 `glibc >= 2.28`。
 - **macOS Apple Silicon（`arm64`）**：支持 macOS 14.0 及以上版本。
+- **Windows x64（`win_amd64`）**：预编译原生动态库内置于 Wheel 中。
 
-使用 `pip` 或 `uv` 安装并验证内置引擎版本：
+使用 `pip` 或 `uv` 安装并验证内置引擎版本（`v1.0` 候选发布期间加 `--pre` / `--prerelease=allow`）：
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install pygoose
+python3 -m pip install --pre pygoose
 python3 - <<'PY'
 import pygoose
 print(pygoose.version())
@@ -41,18 +42,21 @@ PY
 
 ## `goose` CLI 与 C11 库（预编译包或源码编译）
 
-每个正式版本都会在 [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) 发布预编译压缩包与 `SHA256SUMS`：
+每个带标签的版本都会在 [GitHub Releases](https://github.com/GeeseLabs/GooseDB/releases) 发布预编译压缩包与 `SHA256SUMS`：
 
 - CLI 二进制包：
   - Linux `glibc >= 2.28`：`goose-<tag>-{x86_64,aarch64}-unknown-linux-gnu.tar.gz`
   - Linux 静态 `musl`（零动态库依赖，适配 Alpine / 极简容器 / 旧版 Linux）：`goose-<tag>-{x86_64,aarch64}-unknown-linux-musl.tar.gz`
   - macOS 14+ Apple Silicon：`goose-<tag>-aarch64-apple-darwin.tar.gz`
-- C11 SDK 包：`libgoose_dataframe-<tag>-<target>.tar.gz`（含 `lib/libgoose_dataframe.{so,dylib}`、`lib/libgoose_dataframe.a` 与 `include/goose.h`）
+  - Windows x64（`msvc`）：`goose-<tag>-x86_64-pc-windows-msvc.zip`
+- C11 SDK 包：
+  - Linux `glibc` 与 macOS `arm64`：`libgoose_dataframe-<tag>-<target>.tar.gz`（含 `lib/libgoose_dataframe.{so,dylib}`、`lib/libgoose_dataframe.a` 与 `include/goose.h`）
+  - Windows x64（`msvc`）：`libgoose_dataframe-<tag>-x86_64-pc-windows-msvc.zip`（含 `goose_dataframe.dll`、导入/静态库与 `include/goose.h`）
 
-在 Linux 和 macOS 上可直接运行安装脚本（自动识别 Alpine `musl`，也可通过 `GOOSE_LIBC=musl` 强制拉取静态版）：
+在 Linux 和 macOS 上可直接运行安装脚本（自动识别 Alpine `musl`，也可通过 `GOOSE_LIBC=musl` 强制拉取静态版；候选版本加 `--pre` 或指定 `GOOSE_VERSION=v1.0.0-rc1`）：
 
 ```sh
-curl -fsSL https://goosedb.org/install.sh | sh
+curl -fsSL https://goosedb.org/install.sh | sh -s -- --pre
 ```
 
 如需从源码编译，GooseDB 工作区要求 **`Rust 1.98.0+`**（Rust 2024 Edition）。编译生成的 `goose` 可执行文件没有外部运行时依赖。
@@ -79,23 +83,27 @@ cargo build --locked --release -p goose-dataframe
 docker build --target cabi --output dist .
 ```
 
-完整的 12 个导出符号与内存所有权约定请参阅 [C ABI 与 Rust 嵌入](./embed/c-abi-and-rust.md)。
+完整的 16 个导出符号与内存所有权约定请参阅 [C ABI 与 Rust 嵌入](./embed/c-abi-and-rust.md)。
 
 ## 容器镜像与本地集群（Docker Compose）
 
-正式版本同时向 GitHub Container Registry 发布多架构镜像（`linux/amd64`、`linux/arm64`：`ghcr.io/geeselabs/goosedb:<tag>`），可直接拉起带临时开发令牌的单节点 Coordinator：
+带标签的版本同时向 GitHub Container Registry 发布多架构镜像（`linux/amd64`、`linux/arm64`：`ghcr.io/geeselabs/goosedb:<tag>`），可直接拉起带临时开发令牌的单节点 Coordinator：
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/geeselabs/goosedb:<tag> \
   serve --http 0.0.0.0:8080 --dev-token
 ```
 
-仓库内置的 `deploy/compose.yaml` 会从本地源码构建单镜像并启动 1 个 Coordinator 与 2 个直连 TCP Worker，同时自动挂载 `http://127.0.0.1:8080/` 上的离线 Web Console：
+仓库内置的 `deploy/compose.yaml` 默认拉取 GHCR 镜像并启动 1 个 Coordinator 与 2 个直连 TCP Worker，同时自动挂载 `http://127.0.0.1:8080/` 上的离线 Web Console；叠加 `deploy/compose.local.yaml` 可改为从本地源码构建：
 
 ```sh
 git clone https://github.com/GeeseLabs/GooseDB.git
 cd GooseDB
-docker compose -f deploy/compose.yaml up --build
+# 拉取已发布镜像（例如 v1.0.0-rc1）
+GOOSE_VERSION=v1.0.0-rc1 docker compose -f deploy/compose.yaml up -d
+
+# 或从本地源码构建
+docker compose -f deploy/compose.yaml -f deploy/compose.local.yaml up --build
 ```
 
 默认只在本机回环地址发布服务。可以用 `GOOSE_HTTP_PORT=127.0.0.1:9090` 更改宿主机端口。默认客户端开发令牌为 `goose-dev-token`，集群内部 Worker 注册令牌为 `goose-dev-cluster-token`，均可在启动前通过环境变量 `GOOSE_CLIENT_TOKEN` 与 `GOOSE_CLUSTER_TOKEN` 覆盖。生产部署与多节点拓扑请参阅 [Coordinator 与 Worker 集群](./cluster/coordinator-and-workers.md)。

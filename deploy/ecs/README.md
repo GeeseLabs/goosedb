@@ -10,7 +10,7 @@ Reference JSON and TOML manifests for running a GooseDB coordinator and stateles
 
 ## Prerequisites
 
-1. **Pin the image tag**: Replace `ghcr.io/geeselabs/goosedb:v1.0.0` in both task definitions with your target release tag (for example `v1.0.0-rc1` or `v1.0.0`). Both `ARM64` (Graviton) and `X86_64` are supported.
+1. **Pin the image tag**: Substitute `${GOOSE_VERSION}` in `ghcr.io/geeselabs/goosedb:${GOOSE_VERSION}` across both task definitions with your target published release tag (for example `v1.0.0-rc1`). Both `ARM64` (Graviton) and `X86_64` are supported.
 2. **IAM roles**:
    - **Task Execution Role** (`executionRoleArn`): `AmazonECSTaskExecutionRolePolicy` plus `secretsmanager:GetSecretValue` on `goose/client-token` and `goose/cluster-token`, and `ssm:GetParameters` on `/goose/Goosefile.toml`.
    - **Task Role** (`taskRoleArn`): S3/Glue/object-store permissions needed by your `Goosefile.toml` buckets. Because `Goosefile.toml` uses `type = "aws_chain"`, GooseDB authenticates directly through the ECS task credentials chain with no static `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`.
@@ -47,8 +47,9 @@ Reference JSON and TOML manifests for running a GooseDB coordinator and stateles
 Replace account IDs, region, subnet IDs, and security groups before running:
 
 ```sh
-aws ecs register-task-definition --cli-input-json file://deploy/ecs/coordinator-task-definition.json
-aws ecs register-task-definition --cli-input-json file://deploy/ecs/worker-task-definition.json
+export GOOSE_VERSION=v1.0.0-rc1
+aws ecs register-task-definition --cli-input-json "$(envsubst '${GOOSE_VERSION}' < deploy/ecs/coordinator-task-definition.json)"
+aws ecs register-task-definition --cli-input-json "$(envsubst '${GOOSE_VERSION}' < deploy/ecs/worker-task-definition.json)"
 
 # Coordinator service (1 task; use maximumPercent=100,minimumHealthyPercent=0 when --state-uri is enabled)
 aws ecs create-service \

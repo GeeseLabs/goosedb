@@ -1,6 +1,6 @@
 # goose Deployment Guide
 
-goose ships as a single binary (`goose`) with subcommands for local and remote SQL (`sql`, `job`, `workspace`, `config`, `profile`), local managed Flocks (`flock`), the HTTP coordinator (`serve`), and stateless workers (`worker`).
+goose ships as a single binary (`goose`) with subcommands for local and remote SQL (`sql`, `job`, `workspace`, `config`, `perf`), local managed Flocks (`flock`), the HTTP coordinator (`serve`), and stateless workers (`worker`).
 
 ## Local CLI
 
@@ -64,21 +64,24 @@ docker compose -f deploy/compose.yaml up -d
 docker compose -f deploy/compose.yaml -f deploy/compose.local.yaml up --build
 ```
 
-The Kubernetes manifests reference `ghcr.io/geeselabs/goosedb:v1.0.0` (replace the tag with the exact release you are deploying, such as `v1.0.0-rc1` or `v1.0.0`, on both `coordinator.yaml` and `worker.yaml`) and deploy a fixed static worker pool (`replicas: 2` in `deploy/k8s/worker.yaml`). Adjust `replicas` (or run `kubectl scale deployment/goose-worker --replicas=<N>`) to resize the static pool. Follow the [rollout commands](../../docs/guide/cluster/operations-runbook.md) when upgrading.
+The Kubernetes manifests parameterize the container tag as `ghcr.io/geeselabs/goosedb:${GOOSE_VERSION}` (set `GOOSE_VERSION` to the exact release you are deploying, such as `v1.0.0-rc1`, on both `coordinator.yaml` and `worker.yaml`) and deploy a fixed static worker pool (`replicas: 2` in `deploy/k8s/worker.yaml`). Adjust `replicas` (or run `kubectl scale deployment/goose-worker --replicas=<N>`) to resize the static pool. Follow the [rollout commands](../../docs/guide/cluster/operations-runbook.md) when upgrading.
 
 The worker checks the coordinator's `/readyz` endpoint from inside its Pod before registering. If the Service is still coming up, the startup command resolves its name again on each retry. It allows thirty retries one second apart, with a two-second timeout per request. Custom images need `/bin/sh` and `curl`, both included in the repository image.
 
 The Kubernetes manifests mount `ConfigMap/goose-workspace` (`Goosefile`) at `/etc/goose/Goosefile` passed via `--workspace /etc/goose/Goosefile`, mount `Secret/goose-auth` (`0400`) with isolated `token` and `cluster-token` keys, enforce Pod Security Standards (`restricted`: non-root UID `10001`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`, `RuntimeDefault` seccomp), use `strategy: type: Recreate` on `goose-coordinator` so `--state-uri` object-store leases are never preempted by a surging pod during rollouts, configure `preStop` drains (`terminationGracePeriodSeconds: 40`), let workers inherit container cgroup CPU/memory limits automatically, and isolate worker RPC port `9001` via `networkpolicy.yaml`:
 
 ```sh
-# Quick local Docker run using the published image (default CMD fails closed without auth)
-docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/geeselabs/goosedb:v1.0.0 serve --http 0.0.0.0:8080 --dev-token
+# Quick local Docker run using a published release tag (default CMD fails closed without auth)
+export GOOSE_VERSION=v1.0.0-rc1
+docker run --rm -p 127.0.0.1:8080:8080 "ghcr.io/geeselabs/goosedb:${GOOSE_VERSION}" serve --http 0.0.0.0:8080 --dev-token
 
 # Kubernetes deployment with separated client and cluster credentials
 kubectl create secret generic goose-auth \
   --from-file=token=/secure/path/to/client-token \
   --from-file=cluster-token=/secure/path/to/cluster-token
-kubectl apply -f deploy/k8s/coordinator.yaml -f deploy/k8s/worker.yaml -f deploy/k8s/networkpolicy.yaml
+envsubst '${GOOSE_VERSION}' < deploy/k8s/coordinator.yaml | kubectl apply -f -
+envsubst '${GOOSE_VERSION}' < deploy/k8s/worker.yaml | kubectl apply -f -
+kubectl apply -f deploy/k8s/networkpolicy.yaml
 kubectl port-forward svc/goose-coordinator 8080:8080
 ```
 

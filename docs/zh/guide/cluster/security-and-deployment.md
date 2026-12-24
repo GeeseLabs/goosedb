@@ -143,8 +143,9 @@ docker build --target cabi --output dist .   # 导出 Linux libgoose_dataframe.{
 kubectl create secret generic goose-auth \
   --from-file=token=/secure/path/to/client-token \
   --from-file=cluster-token=/secure/path/to/cluster-token
-kubectl apply -f deploy/k8s/coordinator.yaml
-kubectl apply -f deploy/k8s/worker.yaml
+export GOOSE_VERSION=v1.0.0-rc1
+envsubst '${GOOSE_VERSION}' < deploy/k8s/coordinator.yaml | kubectl apply -f -
+envsubst '${GOOSE_VERSION}' < deploy/k8s/worker.yaml | kubectl apply -f -
 ```
 
 `coordinator.yaml` 同时挂载 `token` 与 `cluster-token`，而 `worker.yaml` 仅挂载 `cluster-token` 并以固定静态池（`replicas: 2`）运行。

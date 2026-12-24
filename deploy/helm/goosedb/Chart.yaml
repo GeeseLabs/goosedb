@@ -17,4 +17,4 @@ name: goosedb
 description: GooseDB HTTP coordinator and stateless SQL workers
 type: application
 version: 0.1.0
-appVersion: "v1.0.0"
+appVersion: "v1.0.0-rc1"

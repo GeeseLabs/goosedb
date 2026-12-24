@@ -31,7 +31,7 @@ source: /reference/index
 | --- | --- |
 | [CLI 与配置参数 (EN)](../../reference/cli.md) | `goose` 各子命令参数、TOML 配置文件层级、环境变量与退出状态码 |
 | [Python API (`pygoose`) (EN)](../../reference/clients/python.md) | 零依赖 `pygoose` 连接、并发会话、参数化查询与 Apache Arrow C Stream 零拷贝消费接口 |
-| [C11 ABI 与头文件 (`goose.h`) (EN)](../../reference/clients/c-abi.md) | 稳定的 12 符号 C11 ABI 生命周期、内存所有权、流式结果集与错误码契约 |
+| [C11 ABI 与头文件 (`goose.h`) (EN)](../../reference/clients/c-abi.md) | 稳定的 16 符号 C11 ABI 生命周期、内存所有权、流式结果集与错误码契约 |
 
 ## HTTP API、监控指标与 Web Console
 

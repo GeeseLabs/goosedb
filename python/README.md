@@ -4,14 +4,14 @@ Run SQL in Python 3.10+ or send it to a GooseDB coordinator. `pygoose` has no th
 
 ## Installation
 
-Install the platform wheel and query the built-in sample. Linux `manylinux_2_28` and macOS 14+ Apple silicon wheels bundle the native library.
+Install the platform wheel and query the built-in sample. Linux `manylinux_2_28`, macOS 14+ Apple silicon, and Windows x64 (`win_amd64`) wheels bundle the native library. Pass `--pre` while `v1.0` is in release candidate (or `uv pip install --prerelease=allow pygoose`).
 
 If you already have a virtual environment active, skip the first two lines.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install pygoose
+python3 -m pip install --pre pygoose
 ```
 
 ```python
