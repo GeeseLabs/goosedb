@@ -1510,6 +1510,7 @@ impl LocalTopNState {
 
     /// Creates a `LocalTopNState` backed by the unboxed columnar candidate buffer regardless of
     /// `fetch` size.
+    #[cfg(feature = "test-utils")]
     pub fn new_columnar_with_pool(
         fetch: usize,
         compiled: Arc<SortPrograms>,

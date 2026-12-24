@@ -12,16 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "test-utils")]
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
+#[cfg(feature = "test-utils")]
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::WindowExpr;
+#[cfg(feature = "test-utils")]
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
+#[cfg(feature = "test-utils")]
 use goose_vector::StringView;
 use goose_vector::Vector;
 
@@ -31,16 +35,21 @@ use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 
 // A bounded cache per driver. Collisions and untracked keys pass to the exact window.
+#[cfg(feature = "test-utils")]
 const SLOTS: usize = 64;
+#[cfg(feature = "test-utils")]
 pub const PROBES: usize = 4;
+#[cfg(feature = "test-utils")]
 const MAX_RANK: usize = 100;
 
+#[cfg(feature = "test-utils")]
 #[derive(Default)]
 pub struct Boundary {
     heap: BinaryHeap<Reverse<i128>>,
     previous: Option<i128>,
 }
 
+#[cfg(feature = "test-utils")]
 impl Boundary {
     pub fn keep(&mut self, score: i128, k: usize) -> bool {
         if self.previous.is_some_and(|cutoff| score < cutoff) {
@@ -64,18 +73,21 @@ impl Boundary {
     }
 }
 
+#[cfg(feature = "test-utils")]
 #[derive(Default)]
 pub struct Slot {
     key: Option<StringView>,
     pub boundary: Boundary,
 }
 
+#[cfg(feature = "test-utils")]
 pub struct PartitionCutoffs {
     pub slots: [Slot; SLOTS],
     null: Boundary,
     _reservation: MemoryReservation,
 }
 
+#[cfg(feature = "test-utils")]
 impl PartitionCutoffs {
     pub fn new(pool: Option<&Arc<MemoryPool>>, k: usize) -> Option<Box<Self>> {
         let mut reservation = MemoryReservation::new(pool.cloned(), "WindowExec partition cutoffs");
@@ -116,6 +128,7 @@ impl PartitionCutoffs {
 
 /// A driver that already saw k better rows in the same partition can drop a
 /// strictly worse row. Keeping ties, NULL sort keys and cache misses is conservative.
+#[cfg(feature = "test-utils")]
 pub fn filter_compiled(
     batch: RowVector,
     expr: &WindowExpr,

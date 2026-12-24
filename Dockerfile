@@ -1,9 +1,9 @@
 # Multi-stage build for Linux amd64 and arm64. The default target runs Goose.
 FROM rust:1-slim-bookworm AS builder
 
-# The Linux allocator builds jemalloc from source.
+# The Linux allocator builds jemalloc from source, and aws-lc-sys builds with cmake and perl.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends make \
+    && apt-get install -y --no-install-recommends make cmake perl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -39,6 +39,9 @@ WORKDIR /home/goose
 
 # HTTP and Console and an optional fixed reverse-worker TCP port.
 EXPOSE 8080 9001
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:8080/healthz"]
 
 ENTRYPOINT ["/usr/local/bin/goose"]
 CMD ["serve", "--http", "0.0.0.0:8080"]

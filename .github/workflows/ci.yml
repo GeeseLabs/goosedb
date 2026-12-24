@@ -46,6 +46,7 @@ jobs:
       python: ${{ steps.scope.outputs.python }}
       clients: ${{ steps.scope.outputs.clients }}
       fuzz: ${{ steps.scope.outputs.fuzz }}
+      docker: ${{ steps.scope.outputs.docker }}
     steps:
       - id: scope
         env:
@@ -55,7 +56,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           all_true() {
-            for k in code docs python clients fuzz; do
+            for k in code docs python clients fuzz docker; do
               echo "$k=true" >> "$GITHUB_OUTPUT"
             done
           }
@@ -100,6 +101,11 @@ jobs:
             echo "fuzz=true" >> "$GITHUB_OUTPUT"
           else
             echo "fuzz=false" >> "$GITHUB_OUTPUT"
+          fi
+          if has_match '^Dockerfile$|^\.github/workflows/(ci|release)\.yml$'; then
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docker=false" >> "$GITHUB_OUTPUT"
           fi
           sed 's/^/  /' files.txt
 
@@ -426,9 +432,38 @@ jobs:
               fi
             '
 
+  docker:
+    needs: changes
+    if: ${{ needs.changes.outputs.docker == 'true' }}
+    name: Dockerfile validation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Check Dockerfile and release runtime layer
+        shell: bash
+        run: |
+          docker buildx build --check .
+          ctx="$(mktemp -d)"
+          trap 'rm -rf "$ctx"' EXIT
+          mkdir -p "$ctx/dist/amd64"
+          printf '#!/bin/sh\necho "goose smoke"\n' > "$ctx/dist/amd64/goose"
+          chmod +x "$ctx/dist/amd64/goose"
+          cp Dockerfile "$ctx/Dockerfile"
+          docker buildx build --load --target release -t goosedb-docker-check "$ctx"
+          test "$(docker run --rm goosedb-docker-check)" = "goose smoke"
+          docker run --rm --entrypoint sh goosedb-docker-check -eu -c '
+            test "$(id -u)" = "10001"
+            command -v curl >/dev/null
+            test -d /scratch && test -w /scratch
+          '
+          docker inspect --format '{{json .Config.Healthcheck.Test}}' goosedb-docker-check | grep -Fq '/healthz'
+
   required:
     if: ${{ always() }}
-    needs: [changes, check, test, python-install-gate, clients, test-msrv, allocator-arm64, windows-x64, musl-static-cli]
+    needs: [changes, check, test, python-install-gate, clients, docker, test-msrv, test-macos, allocator-arm64, windows-x64, musl-static-cli]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every gate to pass

@@ -310,6 +310,20 @@ async fn tables_complete_their_lifecycle_in_every_kind_of_storage() {
     blocking(move || check_lifecycle(&client, &catalog)).await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn symlinked_local_rest_storage_completes_lifecycle() {
+    let dir = TestDir::new("rest-writes-symlink");
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let catalog = MockRestCatalog::new(TableStorage::Local(link));
+    let server = catalog.start().await;
+    let client = Client::attach(&server, "");
+    blocking(move || check_lifecycle(&client, &catalog)).await;
+}
+
 const APPEND: &str = "INSERT INTO lake.sales.t VALUES (100)";
 const OVERWRITE: &str = "INSERT OVERWRITE lake.sales.t VALUES (100)";
 const COMPACT: &str = "OPTIMIZE lake.sales.t";
