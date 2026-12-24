@@ -297,6 +297,18 @@ impl RowVector {
         }
     }
 
+    /// Visits retained allocations, reporting `(id, bytes, is_exclusive)` where `is_exclusive`
+    /// is `true` only when every owning `Arc` along the backing path currently has `strong_count ==
+    /// 1`.
+    pub fn visit_allocations_classified(&self, mut visit: impl FnMut(usize, usize, bool)) {
+        if let Some(sel) = &self.selection {
+            sel.visit_allocations_classified(&mut visit);
+        }
+        for col in &self.columns {
+            col.visit_allocations_classified(&mut visit);
+        }
+    }
+
     /// Lower bound on heap bytes released by removing this row batch from a buffer.
     /// Only uniquely owned backing allocations count. Multiple slices of one slab can
     /// conservatively understate what the buffer will free.

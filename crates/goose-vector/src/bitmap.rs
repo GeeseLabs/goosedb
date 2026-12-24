@@ -106,6 +106,14 @@ impl Bitmap {
         self.words.visit_backing::<EXCLUSIVE>(visit);
     }
 
+    pub(crate) fn visit_backing_classified(
+        &self,
+        parent_exclusive: bool,
+        visit: &mut impl FnMut(usize, usize, bool),
+    ) {
+        self.words.visit_backing_classified(parent_exclusive, visit);
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -833,25 +841,31 @@ impl SelectivityVector {
 
     /// Visits live backing allocations without triggering lazy conversions.
     pub fn visit_allocations(&self, mut visit: impl FnMut(usize, usize)) {
-        let Some(partial) = self.partial.as_deref() else {
+        self.visit_allocations_classified(|id, bytes, _| visit(id, bytes));
+    }
+
+    /// Visits live backing allocations, reporting whether each allocation is exclusively owned.
+    pub fn visit_allocations_classified(&self, mut visit: impl FnMut(usize, usize, bool)) {
+        let Some(partial) = self.partial.as_ref() else {
             return;
         };
-        match partial {
+        let parent_exclusive = Arc::strong_count(partial) == 1;
+        match partial.as_ref() {
             PartialSelection::Empty(bm) => {
                 if let Some(b) = bm.get() {
-                    b.visit_allocation(&mut visit);
+                    b.visit_backing_classified(parent_exclusive, &mut visit);
                 }
             }
             PartialSelection::Indices { indices, bitmap } => {
-                indices.visit_allocation(&mut visit);
+                indices.visit_backing_classified(parent_exclusive, &mut visit);
                 if let Some(b) = bitmap.get() {
-                    b.visit_allocation(&mut visit);
+                    b.visit_backing_classified(parent_exclusive, &mut visit);
                 }
             }
             PartialSelection::Bitmap { bitmap, indices } => {
-                bitmap.visit_allocation(&mut visit);
+                bitmap.visit_backing_classified(parent_exclusive, &mut visit);
                 if let Some(i) = indices.get() {
-                    i.visit_allocation(&mut visit);
+                    i.visit_backing_classified(parent_exclusive, &mut visit);
                 }
             }
         }

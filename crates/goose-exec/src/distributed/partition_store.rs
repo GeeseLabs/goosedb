@@ -2017,9 +2017,10 @@ impl ShuffleAttemptWriter {
         )
     }
 
-    /// Stores a local [`RowVector`] zero-copy for same-worker consumers when memory stays below
-    /// the 25% hot local cap. Returns `Ok(true)` if admitted locally, or `Ok(false)` if the
-    /// caller should encode and call [`Self::append_wire`].
+    /// Stores a local [`RowVector`] zero-copy for same-worker consumers while the shuffle
+    /// reservoir remains below its high-watermark drain threshold (`65%` of pool limit) and not
+    /// actively draining down to the `45%` low watermark. Returns `Ok(true)` if admitted locally,
+    /// or `Ok(false)` if the caller should encode and call [`Self::append_wire`].
     pub fn try_append_local_rows(
         &self,
         partition_id: u16,
@@ -2040,7 +2041,7 @@ impl ShuffleAttemptWriter {
         if self.store.reservoir.is_draining() {
             return Ok(false);
         }
-        let cap = self.store.pool.limit_bytes() / 4;
+        let cap = self.store.reservoir.config().high_watermark;
         if self.store.pool.reserved_bytes() >= cap {
             return Ok(false);
         }

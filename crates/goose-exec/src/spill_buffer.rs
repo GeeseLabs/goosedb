@@ -245,11 +245,18 @@ impl BatchStream {
         for (segment, _) in stream.segments.into_inner() {
             check()?;
             parts.push(match segment {
-                Segment::Memory(slots) => BatchCursor {
-                    backing: BatchBacking::Resident(Arc::new(slots)),
-                    replay_pool: replay_pool.clone(),
-                    next: 0,
-                },
+                Segment::Memory(mut slots) => {
+                    for slot in &mut slots {
+                        if let Some(res) = slot.reservation.as_mut() {
+                            res.promote_exclusive_slabs(&slot.batch);
+                        }
+                    }
+                    BatchCursor {
+                        backing: BatchBacking::Resident(Arc::new(slots)),
+                        replay_pool: replay_pool.clone(),
+                        next: 0,
+                    }
+                }
                 Segment::Indexed(cursor) => BatchCursor {
                     replay_pool: replay_pool.clone(),
                     ..cursor
@@ -419,9 +426,33 @@ impl BatchStream {
         Ok(Some((batch, reservation)))
     }
 
+    fn ensure_memory_slabs_shared(&self) {
+        let needs_promote = self.segments.read().iter().any(|(segment, _)| {
+            matches!(segment, Segment::Memory(slots) if slots.iter().any(|s| {
+                s.reservation
+                    .as_ref()
+                    .is_some_and(MemoryReservation::has_exclusive_slabs)
+            }))
+        });
+        if !needs_promote {
+            return;
+        }
+        let mut segments = self.segments.write();
+        for (segment, _) in segments.iter_mut() {
+            if let Segment::Memory(slots) = segment {
+                for slot in slots.iter_mut() {
+                    if let Some(res) = slot.reservation.as_mut() {
+                        res.promote_exclusive_slabs(&slot.batch);
+                    }
+                }
+            }
+        }
+    }
+
     /// Borrow the backing vector allocations for parallel replay, leaving the live
     /// reservations with the stream. Disk and pull segments use sequential replay.
     pub fn memory_batches(&self) -> Option<Vec<RowVector>> {
+        self.ensure_memory_slabs_shared();
         let segments = self.segments.read();
         let mut result = Vec::new();
         for (segment, seg_transform) in segments.iter() {
@@ -451,6 +482,7 @@ impl BatchStream {
         pool: Option<&Arc<MemoryPool>>,
         mut visit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
+        self.ensure_memory_slabs_shared();
         for (segment, seg_transform) in self.segments.read().iter() {
             let combined = seg_transform.then(&self.transform);
             let mut visit = |mut batch: RowVector| {
@@ -670,20 +702,36 @@ pub fn finish_spill_partitions<T: Send + Sync>(
     Ok(BatchStream::concat(streams.into_iter().flatten()))
 }
 
+fn classify_batch_allocations(batch: &RowVector, pool: &MemoryPool) -> (usize, SharedSlabs) {
+    let mut exclusive = 0usize;
+    let mut slabs = SharedSlabs::default();
+    let check_existing = pool.has_any_tracked_slabs();
+    batch.visit_allocations_classified(|id, size, is_exclusive| {
+        let key = (id, size);
+        if is_exclusive && (!check_existing || !pool.has_tracked_slab(key)) {
+            exclusive = exclusive.saturating_add(size);
+        } else {
+            slabs.insert(key, size);
+        }
+    });
+    (exclusive, slabs)
+}
+
 pub fn charge_batch(
     batch: &RowVector,
     pool: Option<Arc<MemoryPool>>,
     label: &'static str,
     donor: Option<&mut MemoryReservation>,
 ) -> exn::Result<MemoryReservation, ExecError> {
-    let track = pool.is_some();
-    let mut reservation = MemoryReservation::new(pool, label);
-    if track {
-        let mut slabs = SharedSlabs::default();
-        batch.visit_allocations(|id, size| {
-            slabs.insert((id, size), size);
-        });
-        reservation.charge_batch(batch_private_bytes(batch), slabs, donor)?;
+    let mut reservation = MemoryReservation::new(pool.clone(), label);
+    if let Some(pool) = pool.as_deref() {
+        let (exclusive, slabs) = classify_batch_allocations(batch, pool);
+        reservation.charge_batch_with_exclusive(
+            batch_private_bytes(batch),
+            exclusive,
+            slabs,
+            donor,
+        )?;
     }
     Ok(reservation)
 }
@@ -696,17 +744,15 @@ pub fn try_precharge_batch(
     wave_budget: Option<&std::sync::atomic::AtomicUsize>,
 ) -> exn::Result<Option<(usize, MemoryReservation)>, ExecError> {
     let private = batch_private_bytes(batch);
-    let track = pool.is_some();
-    let mut reservation = MemoryReservation::new(pool, label);
-    if track {
-        let mut slabs = SharedSlabs::default();
-        batch.visit_allocations(|id, size| {
-            slabs.insert((id, size), size);
-        });
+    let mut reservation = MemoryReservation::new(pool.clone(), label);
+    let mut direct = private;
+    if let Some(pool) = pool.as_deref() {
+        let (exclusive, slabs) = classify_batch_allocations(batch, pool);
+        direct = private.saturating_add(exclusive);
         if let Some(budget) = wave_budget {
             let est = slabs
                 .values()
-                .fold(private, |sum, &size| sum.saturating_add(size));
+                .fold(direct, |sum, &size| sum.saturating_add(size));
             let mut rem = budget.load(std::sync::atomic::Ordering::Relaxed);
             loop {
                 let Some(next) = rem.checked_sub(est) else {
@@ -723,7 +769,7 @@ pub fn try_precharge_batch(
                 }
             }
         }
-        match reservation.charge_batch(private, slabs, None) {
+        match reservation.charge_batch_with_exclusive(private, exclusive, slabs, None) {
             Ok(()) => {}
             Err(err) if err.code == ErrorCode::MemoryLimitExceeded && allow_spill => {
                 return Ok(None);
@@ -731,7 +777,7 @@ pub fn try_precharge_batch(
             Err(err) => return Err(err),
         }
     }
-    Ok(Some((private, reservation)))
+    Ok(Some((direct, reservation)))
 }
 
 fn batch_private_bytes(batch: &RowVector) -> usize {
@@ -897,18 +943,17 @@ impl SpillableBatchBuffer {
             self.metrics.add_spilled_bytes(bytes);
         } else {
             let private = batch_private_bytes(&batch);
-            let mut slabs = SharedSlabs::default();
-            if self.pool.is_some() {
-                batch.visit_allocations(|id, size| {
-                    slabs.insert((id, size), size);
-                });
-            }
+            let (exclusive, slabs) = match self.pool.as_deref() {
+                Some(pool) => classify_batch_allocations(&batch, pool),
+                None => (0, SharedSlabs::default()),
+            };
+            let direct = private.saturating_add(exclusive);
             let live_bytes = self.soft_limit.map(|_| {
                 slabs
                     .iter()
                     .filter(|(key, _)| !self.slabs.contains(key))
                     .fold(
-                        self.memory_bytes.saturating_add(private),
+                        self.memory_bytes.saturating_add(direct),
                         |sum, (_, size)| sum.saturating_add(*size),
                     )
             });
@@ -917,7 +962,7 @@ impl SpillableBatchBuffer {
                 .zip(self.soft_limit)
                 .is_none_or(|(live, cap)| live <= cap);
             let spill = if fits_soft_limit {
-                match reservation.charge_batch(private, slabs, donor) {
+                match reservation.charge_batch_with_exclusive(private, exclusive, slabs, donor) {
                     Ok(()) => false,
                     Err(err)
                         if err.code == ErrorCode::MemoryLimitExceeded && self.runtime.is_some() =>

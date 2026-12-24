@@ -505,3 +505,286 @@ fn executions_below_an_arbitrated_pool_share_its_arbiter() {
     // The root keeps its own arbiter and per-execution behavior.
     assert!(!Arc::ptr_eq(root.spill_arbiter_ref(), &job));
 }
+
+#[test]
+fn adaptive_quantum_amortizes_small_grows_preserves_ceiling_and_zeros_on_drop() {
+    // 1. Small pools (< 32 MiB) stay strictly byte-exact (quantum == 0).
+    let small_pool = MemoryPool::new(16 << 20);
+    assert_eq!(small_pool.reservation_max_quantum(), 0);
+    let mut small_res = MemoryReservation::new(Some(Arc::clone(&small_pool)), "small");
+    for _ in 0..16 {
+        small_res.try_grow(8192).unwrap();
+    }
+    assert_eq!(small_res.slack_bytes(), 0);
+    assert_eq!(small_pool.reserved_bytes(), small_res.bytes());
+    drop(small_res);
+    assert_eq!(small_pool.reserved_bytes(), 0);
+
+    // 2. Large pools (>= 32 MiB) scale quantum = min(limit / 256, 2 MiB), keep one-shot large
+    //    allocations exact, engage wholesale caching for repeated small grows, return excess slack
+    //    on shrink > 2q, fall back to exact shortfall near the ceiling, and flush slack on failure
+    //    or drop.
+    let limit = 64 << 20;
+    let pool = MemoryPool::new(limit);
+    let max_q = pool.reservation_max_quantum();
+    assert_eq!(max_q, 256 << 10);
+    assert_eq!(MemoryPool::new(1 << 30).reservation_max_quantum(), 2 << 20);
+
+    let mut oneshot = MemoryReservation::new(Some(Arc::clone(&pool)), "oneshot");
+    oneshot.try_grow(4 << 20).unwrap();
+    assert_eq!(oneshot.slack_bytes(), 0);
+    assert_eq!(pool.reserved_bytes(), 4 << 20);
+    drop(oneshot);
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    let mut res = MemoryReservation::new(Some(Arc::clone(&pool)), "stream");
+    for _ in 0..64 {
+        res.try_grow(16 << 10).unwrap();
+    }
+    assert_eq!(res.bytes(), 1 << 20);
+    assert!(res.slack_bytes() > 0 && res.slack_bytes() <= max_q);
+    assert_eq!(pool.reserved_bytes(), res.bytes() + res.slack_bytes());
+
+    // Subsequent small grow fits inside local slack with zero pool counter movement.
+    let pool_before = pool.reserved_bytes();
+    let slack_before = res.slack_bytes();
+    res.try_grow(4096).unwrap();
+    assert_eq!(pool.reserved_bytes(), pool_before);
+    assert_eq!(res.slack_bytes(), slack_before - 4096);
+
+    // Shrinking past 2 * q flushes excess back to the pool; shrinking to 0 flushes everything.
+    res.shrink(768 << 10);
+    assert!(res.slack_bytes() <= max_q);
+    res.shrink(res.bytes());
+    assert_eq!(res.bytes(), 0);
+    assert_eq!(res.slack_bytes(), 0);
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    // Near-ceiling fallback: exact shortfall succeeds even when shortfall + q exceeds limit;
+    // impossible growth fails and flushes idle slack back to pool.
+    let mut blocker = MemoryReservation::new(Some(Arc::clone(&pool)), "blocker");
+    blocker.try_grow(limit - (512 << 10)).unwrap();
+    for _ in 0..8 {
+        res.try_grow(32 << 10).unwrap();
+    }
+    let rem = pool.available_bytes() + res.slack_bytes();
+    if rem > 0 {
+        res.try_grow(rem).unwrap();
+        assert_eq!(pool.available_bytes(), 0);
+    }
+    let err = res.try_grow(1).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(res.slack_bytes(), 0);
+    drop(res);
+    drop(blocker);
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    // 3. 16-thread concurrent small grow/shrink stress preserves strict ceiling and zeroes out.
+    let barrier = std::sync::Barrier::new(16);
+    std::thread::scope(|scope| {
+        for _ in 0..16 {
+            let pool = Arc::clone(&pool);
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                let mut local = MemoryReservation::new(Some(pool), "worker");
+                for iter in 0..2000usize {
+                    local.try_grow(4096).unwrap();
+                    if iter % 32 == 31 {
+                        local.shrink(64 << 10);
+                    }
+                }
+            });
+        }
+    });
+    assert!(pool.peak_bytes() <= limit);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn exclusive_buffer_fast_path_bypasses_slab_table_and_handles_post_charge_clone_symmetrically() {
+    use goose_exec::metrics::OperatorMetrics;
+    use goose_exec::test_utils::spill_buffer::SpillableBatchBuffer;
+    use goose_exec::test_utils::spill_buffer::charge_batch;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let make_batch = |base: i64| {
+        let ids: Vec<ScalarValue> = (0..128).map(|i| ScalarValue::Int64(base + i)).collect();
+        let strs: Vec<ScalarValue> = (0..128)
+            .map(|i| ScalarValue::Utf8(format!("row_{base}_{i:04}_payload_data")))
+            .collect();
+        RowVector::new(
+            Arc::clone(&schema),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &strs).unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+
+    // 1. Fresh exclusive batch bypasses the 64-shard SlabKey table completely.
+    let pool = MemoryPool::new(16 << 20);
+    let batch = make_batch(0);
+    let res1 = charge_batch(&batch, Some(Arc::clone(&pool)), "Exclusive1", None).unwrap();
+    assert!(res1.exclusive_bytes() > 0);
+    assert_eq!(pool.live_slab_count(), 0);
+    assert_eq!(pool.reserved_bytes(), res1.bytes());
+
+    // 2. Post-charge clone followed by second charge & both drop orders stay strictly symmetric.
+    let cloned = batch.clone();
+    let res2 = charge_batch(&cloned, Some(Arc::clone(&pool)), "SharedAfterClone", None).unwrap();
+    assert_eq!(res2.exclusive_bytes(), 0);
+    assert!(pool.live_slab_count() > 0);
+    drop(res1);
+    assert!(pool.reserved_bytes() > 0);
+    drop(res2);
+    assert_eq!(pool.reserved_bytes(), 0);
+    assert_eq!(pool.live_slab_count(), 0);
+
+    // Reverse drop order (res2 before res1).
+    let batch2 = make_batch(1000);
+    let r1 = charge_batch(&batch2, Some(Arc::clone(&pool)), "Exclusive2", None).unwrap();
+    let cloned2 = batch2.clone();
+    let r2 = charge_batch(&cloned2, Some(Arc::clone(&pool)), "SharedAfterClone2", None).unwrap();
+    drop(r2);
+    assert_eq!(pool.live_slab_count(), 0);
+    assert_eq!(pool.reserved_bytes(), r1.bytes());
+    drop(r1);
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    // 3. SpillableBatchBuffer -> into_replayable promotes exclusive slabs before sharing so
+    //    multi-reader CTE replay deduplicates without double-charging and zeroes cleanly.
+    let mut buf = SpillableBatchBuffer::new(
+        Some(Arc::clone(&pool)),
+        None,
+        OperatorMetrics::new_arc(),
+        "ReplayExclusive",
+    );
+    buf.push(make_batch(2000)).unwrap();
+    assert_eq!(pool.live_slab_count(), 0);
+    let stored = buf
+        .finish()
+        .unwrap()
+        .into_replayable(
+            SpillableBatchBuffer::new(
+                Some(Arc::clone(&pool)),
+                None,
+                OperatorMetrics::new_arc(),
+                "ReplayMat",
+            ),
+            &|| Ok(()),
+        )
+        .unwrap();
+    assert!(pool.live_slab_count() > 0);
+    let held_after_promote = pool.reserved_bytes();
+    let reader_a = stored.reader(Arc::clone(&schema));
+    let reader_b = stored.reader(Arc::clone(&schema));
+    let (_, charge_a) = reader_a
+        .next_charged_batch(Some(Arc::clone(&pool)), "ReaderA")
+        .unwrap()
+        .unwrap();
+    let (_, charge_b) = reader_b
+        .next_charged_batch(Some(Arc::clone(&pool)), "ReaderB")
+        .unwrap()
+        .unwrap();
+    // Readers only add small private headers; backing slabs are not double-charged.
+    assert!(pool.reserved_bytes() < held_after_promote + 2048);
+    drop((charge_a, charge_b, reader_a, reader_b, stored));
+    assert_eq!(pool.reserved_bytes(), 0);
+    assert_eq!(pool.live_slab_count(), 0);
+}
+
+#[test]
+fn scan_batch_floor_prevents_high_driver_fragmentation_and_contracts_under_tight_memory() {
+    let target_bytes = 4 << 20;
+    let scan_width = 160;
+    let batch_size = 4096;
+
+    // 1. Spillable high-driver scan (32 drivers, 32 MiB pool, 16 MiB available): without floor,
+    //    available / 32 / 4 / 2 = 64 KiB -> 409 rows (204 rows if deferred); with floor, preserves
+    //    >= 512 vectorized rows and 2x decode margin inside decoder_slot.
+    let (max_bytes, scan_slot) = compute_scan_slot_bytes(
+        target_bytes,
+        32 << 20,
+        16 << 20,
+        32,
+        scan_width,
+        batch_size,
+        false,
+    );
+    assert!(scan_slot * 32 <= (16 << 20) / 2);
+    let (headroom, read_rows) = compute_scan_headroom_and_rows(
+        target_bytes,
+        max_bytes,
+        scan_slot,
+        Some(16 << 20),
+        0,
+        32,
+        scan_width,
+        batch_size,
+    );
+    assert!(
+        read_rows >= 512,
+        "expected >= 512 rows, got {read_rows} (headroom={headroom})"
+    );
+    assert!(headroom <= scan_slot / 2);
+
+    // 2. Non-spillable high-driver scan (64 drivers, 32 MiB pool, 16 MiB available): limit / 64 / 4
+    //    = 128 KiB, available / 64 / 2 = 128 KiB -> preserves >= 512 rows.
+    let (_, read_rows_non_spill) = compute_scan_headroom_and_rows(
+        target_bytes,
+        (32 << 20) / 64 / 4,
+        0,
+        Some(16 << 20),
+        0,
+        64,
+        scan_width,
+        batch_size,
+    );
+    assert!(read_rows_non_spill >= 512, "got {read_rows_non_spill}");
+
+    // 3. Genuine tight memory smoothly contracts below 512 and down to 1 row at zero headroom.
+    let (tight_max, tight_slot) = compute_scan_slot_bytes(
+        target_bytes,
+        64 << 10,
+        16 << 10,
+        4,
+        scan_width,
+        batch_size,
+        false,
+    );
+    assert!(tight_slot * 4 <= 8 << 10);
+    let (_, tight_rows) = compute_scan_headroom_and_rows(
+        target_bytes,
+        tight_max,
+        tight_slot,
+        Some(16 << 10),
+        0,
+        4,
+        scan_width,
+        batch_size,
+    );
+    assert!((1..512).contains(&tight_rows), "got {tight_rows}");
+
+    let (_, zero_rows) = compute_scan_headroom_and_rows(
+        target_bytes,
+        tight_max,
+        0,
+        Some(0),
+        0,
+        4,
+        scan_width,
+        batch_size,
+    );
+    assert_eq!(zero_rows, 1);
+}

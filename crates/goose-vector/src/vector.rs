@@ -570,6 +570,52 @@ impl Vector {
         self.visit_backing::<false>(visit);
     }
 
+    /// Visits the backing allocations retained by this vector, reporting whether each
+    /// allocation is exclusively owned (`Arc::strong_count == 1` along its ownership chain).
+    pub fn visit_allocations_classified(&self, visit: &mut impl FnMut(usize, usize, bool)) {
+        self.visit_backing_classified(true, visit);
+    }
+
+    pub(crate) fn visit_backing_classified(
+        &self,
+        parent_exclusive: bool,
+        visit: &mut impl FnMut(usize, usize, bool),
+    ) {
+        match self {
+            Vector::Constant(c) => {
+                let exclusive = parent_exclusive && c.storage.is_exclusively_owned();
+                match c.value() {
+                    ScalarValue::Utf8(s) => {
+                        if s.capacity() > 0 {
+                            visit(s.as_ptr() as usize, s.capacity(), exclusive);
+                        }
+                    }
+                    ScalarValue::Binary(b) => {
+                        if b.capacity() > 0 {
+                            visit(b.as_ptr() as usize, b.capacity(), exclusive);
+                        }
+                    }
+                    ScalarValue::Variant(v) => {
+                        let b = v.as_bytes();
+                        if !b.is_empty() {
+                            visit(b.as_ptr() as usize, b.len(), false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Vector::Dictionary(d) => {
+                d.indices.visit_backing_classified(parent_exclusive, visit);
+                if let Some(n) = &d.nulls {
+                    n.visit_backing_classified(parent_exclusive, visit);
+                }
+                let values_exclusive = parent_exclusive && Arc::strong_count(&d.values) == 1;
+                d.values.visit_backing_classified(values_exclusive, visit);
+            }
+            Vector::Flat(f) => f.visit_backing_classified(parent_exclusive, visit),
+        }
+    }
+
     pub(crate) fn visit_backing<const EXCLUSIVE: bool>(
         &self,
         visit: &mut impl FnMut(usize, usize),

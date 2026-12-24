@@ -24,6 +24,11 @@ use crate::VectorError;
 use crate::spill_workspace::DEFAULT_SPILL_SLOTS;
 use crate::spill_workspace::SpillWorkspace;
 
+/// Cache-line-isolated wrapper eliminating false sharing on hot cross-core atomics.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
 #[inline]
 fn compute_spill_limit(shared_limit: usize) -> usize {
     (shared_limit / 16).min(64 << 20) & !4095
@@ -32,19 +37,19 @@ fn compute_spill_limit(shared_limit: usize) -> usize {
 #[derive(Debug)]
 struct ProcessCharges {
     /// Lock-free atomic counter for operator reservations, cache tiers, and memory-backed
-    /// spill pages. Physically isolated from `spill_workspace`.
-    data_active: Arc<AtomicUsize>,
+    /// spill pages. Physically isolated from `spill_workspace` and cache-line-aligned.
+    data_active: Arc<CachePadded<AtomicUsize>>,
     /// Dedicated FIFO spill workspace holding compact writer buffers and transient codec
     /// scratch permits. Never shares accounting with `data_active`.
     spill_workspace: Arc<SpillWorkspace>,
-    idle_buffers: AtomicUsize,
+    idle_buffers: CachePadded<AtomicUsize>,
     worker_limits: Mutex<Vec<usize>>,
-    largest_worker: AtomicUsize,
+    largest_worker: CachePadded<AtomicUsize>,
 }
 
 impl ProcessCharges {
     fn new(initial_limit: usize) -> Self {
-        let data_active = Arc::new(AtomicUsize::new(0));
+        let data_active = Arc::new(CachePadded(AtomicUsize::new(0)));
         let spill_limit = compute_spill_limit(initial_limit);
         let spill_workspace = SpillWorkspace::with_data_pool_counter(
             spill_limit,
@@ -54,9 +59,9 @@ impl ProcessCharges {
         Self {
             data_active,
             spill_workspace,
-            idle_buffers: AtomicUsize::new(0),
+            idle_buffers: CachePadded(AtomicUsize::new(0)),
             worker_limits: Mutex::new(Vec::new()),
-            largest_worker: AtomicUsize::new(0),
+            largest_worker: CachePadded(AtomicUsize::new(0)),
         }
     }
 }
@@ -80,6 +85,7 @@ impl Drop for WorkerLimit {
         limits.swap_remove(idx);
         self.charged
             .largest_worker
+            .0
             .store(limits.iter().copied().max().unwrap_or(0), Ordering::Release);
     }
 }
@@ -132,7 +138,7 @@ impl ContainerMemory {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             limits.push(limit);
-            charged.largest_worker.fetch_max(limit, Ordering::Release);
+            charged.largest_worker.0.fetch_max(limit, Ordering::Release);
             drop(limits);
             charged
                 .spill_workspace
@@ -164,6 +170,7 @@ impl ContainerMemory {
             };
             host.charged
                 .idle_buffers
+                .0
                 .try_update(Ordering::AcqRel, Ordering::Acquire, reserve)
                 .ok()?;
         }
@@ -178,7 +185,7 @@ impl ContainerMemory {
 
     fn shared_limit(&self) -> usize {
         self.limit
-            .max(self.charged.largest_worker.load(Ordering::Acquire))
+            .max(self.charged.largest_worker.0.load(Ordering::Acquire))
     }
 
     /// Dedicated spill workspace ceiling (`(shared_limit / 16).min(64 MiB) & !4095`).
@@ -193,7 +200,7 @@ impl ContainerMemory {
 
     /// Current active bytes charged to the lock-free operator data pool.
     pub fn data_active(&self) -> usize {
-        self.charged.data_active.load(Ordering::Acquire)
+        self.charged.data_active.0.load(Ordering::Acquire)
     }
 
     /// Returns the dedicated FIFO [`SpillWorkspace`] paired with this container envelope.
@@ -213,6 +220,7 @@ impl ContainerMemory {
         if let Err(used) =
             self.charged
                 .data_active
+                .0
                 .try_update(Ordering::AcqRel, Ordering::Acquire, reserve)
         {
             exn::bail!(VectorError::new(
@@ -227,7 +235,11 @@ impl ContainerMemory {
 
     /// Lock-free atomic release from the operator data pool.
     pub fn release(&self, bytes: usize) {
-        let previous = self.charged.data_active.fetch_sub(bytes, Ordering::AcqRel);
+        let previous = self
+            .charged
+            .data_active
+            .0
+            .fetch_sub(bytes, Ordering::AcqRel);
         debug_assert!(previous >= bytes);
     }
 }
@@ -244,6 +256,7 @@ impl Drop for RetainedBuffer {
             budget
                 .charged
                 .idle_buffers
+                .0
                 .fetch_sub(self.bytes, Ordering::AcqRel);
         }
     }

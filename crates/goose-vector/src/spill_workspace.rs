@@ -36,6 +36,7 @@ use std::time::Duration;
 use goose_ir::ErrorCode;
 
 use crate::VectorError;
+use crate::container_memory::CachePadded;
 
 /// Default maximum number of concurrent scratch permits allowed in a [`SpillWorkspace`].
 pub const DEFAULT_SPILL_SLOTS: usize = 8;
@@ -1091,7 +1092,7 @@ struct WorkspaceInner {
 pub struct SpillWorkspace {
     inner: Mutex<WorkspaceInner>,
     cv: Condvar,
-    data_pool_active: Option<Arc<AtomicUsize>>,
+    data_pool_active: Option<Arc<CachePadded<AtomicUsize>>>,
 }
 
 impl SpillWorkspace {
@@ -1103,7 +1104,7 @@ impl SpillWorkspace {
     pub(crate) fn with_data_pool_counter(
         total_bytes: usize,
         max_slots: usize,
-        data_pool_active: Option<Arc<AtomicUsize>>,
+        data_pool_active: Option<Arc<CachePadded<AtomicUsize>>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(WorkspaceInner {
@@ -1118,7 +1119,7 @@ impl SpillWorkspace {
     fn data_pool_active_bytes(&self) -> usize {
         self.data_pool_active
             .as_ref()
-            .map_or(0, |counter| counter.load(Ordering::Acquire))
+            .map_or(0, |counter| counter.0.load(Ordering::Acquire))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, WorkspaceInner> {

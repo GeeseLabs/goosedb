@@ -57,6 +57,10 @@ pub(super) use self::join_filters::UnionSemiFilterSpec;
 pub(super) use self::sink::topn_state;
 pub(super) use self::source::ScanTopN;
 pub(super) use self::stage::run_decomposed_pipeline;
+#[cfg(feature = "test-utils")]
+pub(crate) use self::table_scan::compute_scan_headroom_and_rows;
+#[cfg(feature = "test-utils")]
+pub(crate) use self::table_scan::compute_scan_slot_bytes;
 pub(super) use self::union::execute_filtered_union;
 use super::ExecutionContext;
 use super::grouping::partial::PartialSink;

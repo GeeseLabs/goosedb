@@ -60,6 +60,25 @@ impl StringBuffer {
         }
     }
 
+    pub(crate) fn visit_backing_classified(
+        &self,
+        parent_exclusive: bool,
+        visit: &mut impl FnMut(usize, usize, bool),
+    ) {
+        match self {
+            Self::Owned(v) => {
+                if v.capacity() > 0 {
+                    visit(
+                        v.as_ptr() as usize,
+                        v.capacity(),
+                        parent_exclusive && Arc::strong_count(v) == 1,
+                    );
+                }
+            }
+            Self::Aligned(b) => b.visit_backing_classified(parent_exclusive, visit),
+        }
+    }
+
     #[inline]
     pub fn identity_key(&self) -> (usize, usize) {
         let s = self.as_slice();

@@ -316,6 +316,41 @@ impl FlatVector {
         })
     }
 
+    pub(crate) fn visit_backing_classified(
+        &self,
+        parent_exclusive: bool,
+        visit: &mut impl FnMut(usize, usize, bool),
+    ) {
+        if let Some(n) = self.nulls() {
+            n.visit_backing_classified(parent_exclusive, visit);
+        }
+        crate::match_primitive_types!(|Kind, Prim| {
+            match self {
+                #(FlatVector::Kind { values, .. } => values.visit_backing_classified(parent_exclusive, visit),)*
+                FlatVector::Boolean { values, .. } => values.visit_backing_classified(parent_exclusive, visit),
+                FlatVector::Decimal128 { values, .. } => values.visit_backing_classified(parent_exclusive, visit),
+                FlatVector::Utf8 { views, buffers, .. } => {
+                    views.visit_backing_classified(parent_exclusive, visit);
+                    let bufs_exclusive = parent_exclusive && Arc::strong_count(buffers) == 1;
+                    for b in buffers.iter() {
+                        b.visit_backing_classified(bufs_exclusive, visit);
+                    }
+                }
+                FlatVector::Binary { views, buffers, .. } => {
+                    views.visit_backing_classified(parent_exclusive, visit);
+                    let bufs_exclusive = parent_exclusive && Arc::strong_count(buffers) == 1;
+                    for b in buffers.iter() {
+                        b.visit_backing_classified(bufs_exclusive, visit);
+                    }
+                }
+                FlatVector::Variant { slices, arena, .. } => {
+                    slices.visit_backing_classified(parent_exclusive, visit);
+                    arena.visit_backing_classified(parent_exclusive, visit);
+                }
+            }
+        })
+    }
+
     /// Repacks sparse variable-width slabs/arenas and oversized sliced buffers/bitmaps above
     /// 64 KiB, returning `None` when the vector is already compact.
     pub fn repack_sparse_slabs_opt(&self) -> Option<Self> {
