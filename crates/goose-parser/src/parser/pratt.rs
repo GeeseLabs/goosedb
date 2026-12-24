@@ -124,6 +124,11 @@ impl Grammar<'_> {
                             p.error("Unsupported -> operator. Use json_extract(col, '$.key')")
                         );
                     }
+                    if p.at("//") {
+                        return Err(p.error(
+                            "Unsupported operator '//'. Use a DIV b for integer division",
+                        ));
+                    }
                     return Ok(left);
                 };
                 if pivot_key && matches!(op, Operator::In(false)) {

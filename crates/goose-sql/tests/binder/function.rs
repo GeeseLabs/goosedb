@@ -160,4 +160,54 @@ fn unknown_sql_functions_suggest_close_matches_with_source_spans() {
     let unrelated = bind_error("SELECT xyzzy_nonexistent(a) FROM t");
     assert_eq!(unrelated.code, ErrorCode::InvalidSql);
     assert!(!unrelated.message.contains("Did you mean"), "{unrelated}");
+
+    for (sql, fname, expected_hint) in [
+        (
+            "SELECT list_contains([1, 2], 1)",
+            "LIST_CONTAINS",
+            "Use ARRAY_CONTAINS(array, element) instead",
+        ),
+        (
+            "SELECT epoch(DATE '2024-01-01')",
+            "EPOCH",
+            "Use EXTRACT(EPOCH FROM value) or EPOCH_MS(value) instead",
+        ),
+        (
+            "SELECT quantile_cont(a, 0.5) FROM t",
+            "QUANTILE_CONT",
+            "Use PERCENTILE_CONT(fraction) WITHIN GROUP (ORDER BY expr) instead",
+        ),
+        (
+            "SELECT json_extract_string('{\"a\":\"b\"}', '$.a')",
+            "JSON_EXTRACT_STRING",
+            "Use CAST(JSON_EXTRACT(variant, path) AS TEXT) instead",
+        ),
+        (
+            "SELECT json_extract_scalar('{\"a\":\"b\"}', '$.a')",
+            "JSON_EXTRACT_SCALAR",
+            "Use CAST(JSON_EXTRACT(variant, path) AS TEXT) instead",
+        ),
+        (
+            "SELECT bit_and(a) FROM t",
+            "BIT_AND",
+            "Use BIT_AND_AGG(expr) for bitwise aggregation",
+        ),
+        (
+            "SELECT bit_or(a) FROM t",
+            "BIT_OR",
+            "Use BIT_OR_AGG(expr) for bitwise aggregation",
+        ),
+        (
+            "SELECT bit_xor(a) FROM t",
+            "BIT_XOR",
+            "Use BIT_XOR_AGG(expr) for bitwise aggregation",
+        ),
+    ] {
+        let error = bind_error(sql);
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{sql}: {error}");
+        let expected = format!("Unsupported SQL function: {fname}. {expected_hint}");
+        assert_eq!(error.message, expected, "{sql}");
+        let formatted = error.format_with_source(sql);
+        assert!(formatted.contains('^'), "{sql}:\n{formatted}");
+    }
 }

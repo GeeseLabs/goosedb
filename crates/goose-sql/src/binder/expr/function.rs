@@ -598,11 +598,10 @@ impl SqlBinder<'_> {
                 "DATE_PART" | "IF" | "MOD" | "LOG" | "ROUND" | "SUBSTR" | "SUBSTRING"
             )
         {
-            let mut message = format!("Unsupported SQL function: {fname}");
-            if let Some(candidate) = suggest_sql_function(fname) {
-                message.push_str(&format!(". Did you mean '{candidate}'?"));
-            }
-            exn::bail!(SqlError::invalid_sql(message));
+            exn::bail!(SqlError::invalid_sql(unsupported_sql_function_message(
+                fname,
+                args_list.len()
+            )));
         }
         if matches!(spec, Some((ScalarFunc::DateAdd, _)))
             && let [
@@ -692,11 +691,10 @@ impl SqlBinder<'_> {
             }
             _ => {
                 let Some((func, arity)) = spec else {
-                    let mut message = format!("Unsupported SQL function: {fname}");
-                    if let Some(candidate) = suggest_sql_function(fname) {
-                        message.push_str(&format!(". Did you mean '{candidate}'?"));
-                    }
-                    exn::bail!(SqlError::invalid_sql(message));
+                    exn::bail!(SqlError::invalid_sql(unsupported_sql_function_message(
+                        fname,
+                        args_list.len()
+                    )));
                 };
                 if let Some(expected) = arity {
                     ensure_arity_untyped(fname, &bound_args, expected)?;
@@ -826,6 +824,34 @@ fn scalar_function_spec(name: &str) -> Option<(ScalarFunc, Option<usize>)> {
         _ => None,
     };
     Some((func, arity))
+}
+
+fn unsupported_function_hint(fname: &str, arg_count: usize) -> Option<&'static str> {
+    match (fname, arg_count) {
+        ("LIST_CONTAINS", _) => Some("Use ARRAY_CONTAINS(array, element) instead"),
+        ("EPOCH", _) => Some("Use EXTRACT(EPOCH FROM value) or EPOCH_MS(value) instead"),
+        ("QUANTILE_CONT", _) => {
+            Some("Use PERCENTILE_CONT(fraction) WITHIN GROUP (ORDER BY expr) instead")
+        }
+        ("JSON_EXTRACT_STRING" | "JSON_EXTRACT_SCALAR", _) => {
+            Some("Use CAST(JSON_EXTRACT(variant, path) AS TEXT) instead")
+        }
+        ("BIT_AND", 1) => Some("Use BIT_AND_AGG(expr) for bitwise aggregation"),
+        ("BIT_OR", 1) => Some("Use BIT_OR_AGG(expr) for bitwise aggregation"),
+        ("BIT_XOR", 1) => Some("Use BIT_XOR_AGG(expr) for bitwise aggregation"),
+        _ => None,
+    }
+}
+
+fn unsupported_sql_function_message(fname: &str, arg_count: usize) -> String {
+    if let Some(hint) = unsupported_function_hint(fname, arg_count) {
+        return format!("Unsupported SQL function: {fname}. {hint}");
+    }
+    let mut message = format!("Unsupported SQL function: {fname}");
+    if let Some(candidate) = suggest_sql_function(fname) {
+        message.push_str(&format!(". Did you mean '{candidate}'?"));
+    }
+    message
 }
 
 fn suggest_sql_function(name: &str) -> Option<&'static str> {
