@@ -587,8 +587,18 @@ fn optimize_cluster_ranges_and_curves() {
     ctx.execute_etl_sql("OPTIMIZE points (STRATEGY 'binpack', MIN_FILE_SIZE '1B')")
         .unwrap();
     assert_eq!(single_i64(&mut ctx, snapshots), before);
-    let cluster = "OPTIMIZE points (STRATEGY 'CLUSTER', CLUSTER BY (x), TARGET_FILE_SIZE '16KiB')";
-    ctx.execute_etl_sql(cluster).unwrap();
+    let total_input_bytes: u64 = goose_io::IcebergTableSource::open("points", &root, None)
+        .unwrap()
+        .try_data_files()
+        .unwrap()
+        .iter()
+        .map(|file| file.file_size_in_bytes.max(0) as u64)
+        .sum();
+    let split_target = total_input_bytes.div_ceil(2).max(1);
+    let cluster = format!(
+        "OPTIMIZE points (STRATEGY 'CLUSTER', CLUSTER BY (x), TARGET_FILE_SIZE '{split_target}B')"
+    );
+    ctx.execute_etl_sql(&cluster).unwrap();
     let table = goose_io::IcebergTableSource::open("points", &root, None).unwrap();
     let mut ranges: Vec<_> = table
         .try_data_files()
@@ -608,8 +618,10 @@ fn optimize_cluster_ranges_and_curves() {
         ranges.len() > 1 && ranges.windows(2).all(|w| w[0].1 < w[1].0),
         "{ranges:?}"
     );
-    ctx.execute_etl_sql("OPTIMIZE points (CLUSTER BY (x), TARGET_FILE_SIZE '16KiB')")
-        .unwrap();
+    ctx.execute_etl_sql(&format!(
+        "OPTIMIZE points (CLUSTER BY (x), TARGET_FILE_SIZE '{split_target}B')"
+    ))
+    .unwrap();
     assert_eq!(single_i64(&mut ctx, snapshots), before + 1);
     for strategy in ["zorder", "hilbert"] {
         ctx.execute_etl_sql(&format!("OPTIMIZE points (STRATEGY '{strategy}', CLUSTER_BY (x, y), FORCE, MAX_BATCH_BYTES '1GB')")).unwrap();

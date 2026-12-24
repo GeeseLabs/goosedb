@@ -775,6 +775,7 @@ pub struct AdaptiveParquetWriter {
     sorting_columns: Vec<SortingColumn>,
     writer: Option<ActiveAdaptiveArrowWriter>,
     parallel: Option<parallel::ParallelGroups>,
+    immediate: bool,
     failed: bool,
     bounded_work_bytes: Option<usize>,
 }
@@ -988,9 +989,15 @@ impl AdaptiveParquetWriter {
             sorting_columns: Vec::new(),
             writer: None,
             parallel: None,
+            immediate: false,
             failed: false,
             bounded_work_bytes: None,
         })
+    }
+
+    pub(crate) fn without_sampling(mut self) -> Self {
+        self.immediate = true;
+        self
     }
 
     /// Atomically reserve a new shard when the first row group is flushed.
@@ -1033,11 +1040,16 @@ impl AdaptiveParquetWriter {
         let rows = compact.num_rows;
         let est_bytes = estimate_batch_bytes(&compact);
         let res = if self.writer.is_none() {
-            self.buffer(compact, est_bytes);
-            if self.sampling() {
-                Ok(())
-            } else {
+            if self.immediate {
                 self.initialize_writer()
+                    .and_then(|()| self.write_compact(&compact, est_bytes))
+            } else {
+                self.buffer(compact, est_bytes);
+                if self.sampling() {
+                    Ok(())
+                } else {
+                    self.initialize_writer()
+                }
             }
         } else {
             self.write_compact(&compact, est_bytes)
@@ -1087,9 +1099,12 @@ impl AdaptiveParquetWriter {
 
     /// Estimated output size, including pending row groups.
     pub fn estimated_bytes_written(&self) -> u64 {
-        match &self.writer {
-            Some(w) => w.bytes_written(),
-            None => self.buffered_est_bytes as u64,
+        match (&self.writer, &self.parallel) {
+            (Some(w), _) => w.bytes_written(),
+            (None, Some(groups)) => groups
+                .bytes_written()
+                .saturating_add(self.buffered_est_bytes as u64),
+            (None, None) => self.buffered_est_bytes as u64,
         }
     }
 

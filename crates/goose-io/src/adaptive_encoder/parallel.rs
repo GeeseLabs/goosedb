@@ -134,6 +134,15 @@ pub(super) struct ParallelGroups {
 }
 
 impl ParallelGroups {
+    pub(super) fn bytes_written(&self) -> u64 {
+        match &self.commit.state.lock().file {
+            Some(GroupFile::Remote(f)) => f.bytes_written() as u64,
+            Some(GroupFile::File(f)) => f.bytes_written() as u64,
+            Some(GroupFile::Memory(f)) => f.bytes_written() as u64,
+            None => 0,
+        }
+    }
+
     fn new(
         schema: Arc<ArrowSchema>,
         writer: ActiveAdaptiveArrowWriter,

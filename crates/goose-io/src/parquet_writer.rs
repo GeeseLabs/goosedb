@@ -42,6 +42,7 @@ use parquet::file::writer::SerializedFileWriter;
 
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
+use crate::adaptive_encoder::EncoderProfile;
 use crate::arrow_batch::arrow_field;
 use crate::error::IoError;
 
@@ -582,7 +583,7 @@ impl StreamingParquetWriter {
     fn config(max_row_group_size: usize) -> AdaptiveEncoderConfig {
         AdaptiveEncoderConfig {
             row_group_rows_override: Some(max_row_group_size.max(1)),
-            ..Default::default()
+            ..AdaptiveEncoderConfig::with_profile(EncoderProfile::FastQuery)
         }
     }
 
@@ -608,11 +609,13 @@ impl StreamingParquetWriter {
         })?;
         let upload = ObjectWriter::buffered(store, key, writer, None, None);
         AdaptiveParquetWriter::new_remote(upload, schema, Self::config(max_row_group_size), None)
+            .map(AdaptiveParquetWriter::without_sampling)
             .map(Self)
     }
 
     pub fn new_in_memory(schema: &Schema, max_row_group_size: usize) -> exn::Result<Self, IoError> {
         AdaptiveParquetWriter::new_in_memory(schema, Self::config(max_row_group_size), None)
+            .map(AdaptiveParquetWriter::without_sampling)
             .map(Self)
     }
 
@@ -628,6 +631,7 @@ impl StreamingParquetWriter {
             Self::config(max_row_group_size),
             field_ids,
         )
+        .map(AdaptiveParquetWriter::without_sampling)
         .map(Self)
     }
 
