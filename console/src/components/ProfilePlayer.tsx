@@ -725,6 +725,16 @@ export function ProfilePlayer({
               Redacted
             </span>
           )}
+          {profile?.summary?.compaction && (
+            <span
+              className="mono rounded px-1.5 py-0.5 text-[10.5px]"
+              style={{ background: "var(--warn-soft)", color: "var(--warn-text)" }}
+              title={`Compacted to fit ${fmtBytes(profile.summary.compaction.budget_bytes)} budget (${fmtBytes(profile.summary.compaction.original_bytes)} -> ${fmtBytes(profile.summary.compaction.final_bytes)}; dropped ${profile.summary.compaction.dropped_ticks ?? 0} ticks, ${profile.summary.compaction.dropped_mem_samples ?? 0} mem samples, ${profile.summary.compaction.dropped_lane_bars ?? 0} lane bars${profile.summary.compaction.trimmed_sections?.length ? `; trimmed: ${profile.summary.compaction.trimmed_sections.join(", ")}` : ""})`}
+            >
+              Compacted ({fmtBytes(profile.summary.compaction.original_bytes)} →{" "}
+              {fmtBytes(profile.summary.compaction.final_bytes)})
+            </span>
+          )}
           <span
             className="inline-flex items-center gap-1 text-[11px]"
             style={{ color: "var(--ink-3)" }}

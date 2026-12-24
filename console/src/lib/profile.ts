@@ -25,6 +25,17 @@ import type {
 
 export const PROFILE_V1_FORMAT = "goose-profile-v1";
 export const PROFILE_V1_SCHEMA_VERSION = 1;
+export const MAX_CLIENT_PROFILE_BYTES = 64 * 1024 * 1024;
+
+export interface ProfileCompaction {
+  budget_bytes: number;
+  original_bytes: number;
+  final_bytes: number;
+  dropped_ticks?: number;
+  dropped_mem_samples?: number;
+  dropped_lane_bars?: number;
+  trimmed_sections?: string[];
+}
 
 export type ProfileCapability =
   | "dag"
@@ -136,6 +147,7 @@ export interface ProfileSummary {
   driver_intervals?: OfflineReport["driver_intervals"];
   dropped_intervals?: number;
   window_us?: number | null;
+  compaction?: ProfileCompaction | null;
 }
 
 export type SourceProfileFormat =
@@ -1000,6 +1012,11 @@ export function parseProfileText(rawText: string, fileName?: string): ParsedProf
 }
 
 export async function readProfileFile(file: File): Promise<ParsedProfile> {
+  if (!file.name.toLowerCase().endsWith(".gz") && file.size > MAX_CLIENT_PROFILE_BYTES) {
+    throw new Error(
+      `Profile file (${Math.round(file.size / (1024 * 1024))} MiB) exceeds the 64 MiB browser limit; re-export with --max-bytes 16MiB or gzip it first`,
+    );
+  }
   let text: string;
   if (file.name.toLowerCase().endsWith(".gz")) {
     if (typeof DecompressionStream === "undefined") {
@@ -1008,6 +1025,11 @@ export async function readProfileFile(file: File): Promise<ParsedProfile> {
     const ds = new DecompressionStream("gzip");
     const decompressed = file.stream().pipeThrough(ds);
     text = await new Response(decompressed).text();
+    if (text.length > MAX_CLIENT_PROFILE_BYTES) {
+      throw new Error(
+        `Decompressed profile (${Math.round(text.length / (1024 * 1024))} MiB) exceeds the 64 MiB browser limit; re-export with --max-bytes 16MiB`,
+      );
+    }
   } else {
     text = await file.text();
   }
