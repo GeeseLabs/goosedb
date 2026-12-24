@@ -4,7 +4,7 @@ A coordinator accepts SQL and workspaces from clients it does not fully trust. S
 
 ## Authentication
 
-Cryptography comes from `aws-lc-rs`. Encoding and constant-time comparison come from `base64` and `subtle`. `goose_io::auth` accepts:
+Cryptography and constant-time comparison come from `aws-lc-rs` (`aws_lc_rs::constant_time`). Encoding comes from `base64`. `goose_io::auth` accepts:
 
 - static tokens, stored as SHA-256 hashes in `[[auth.tokens]]`;
 - JWTs signed with `HS256`;
@@ -34,7 +34,9 @@ Tenants share resources fairly through the coordinator's pool, using the same WF
 ## HTTP request guards
 
 - On loopback, the `Host` header must name a loopback host.
-- `Origin` and CORS are checked for browser requests.
+- `Origin` and CORS are checked for browser requests; `GET /api/v1/internal/worker/channel` rejects any request carrying an `Origin` header to prevent cross-site WebSocket hijacking.
+- Local workbench sessions (`goose ui`) disable all `/api/v1/internal/worker/*` routes and remote worker registration.
+- Every HTTP response includes `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`.
 - A request with an unexpected content type gets `415`.
 
 ## Untrusted workspaces

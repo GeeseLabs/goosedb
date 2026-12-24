@@ -20,6 +20,7 @@
 //! `cache2`.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -169,9 +170,80 @@ pub const STAGE_SOURCE_KIND_MEMORY: u8 = 1;
 /// Wire tag for `EncodedStageScan` carrying a [`WorkerStorageProvider`]-decoded I/O payload.
 pub const STAGE_SOURCE_KIND_IO: u8 = 2;
 
+/// Strips credentials (userinfo), query strings, and fragments from a wire URI or grant prefix
+/// so `Debug` output can safely display location prefixes without leaking embedded secrets.
+pub fn redact_wire_uri(uri: &str) -> Cow<'_, str> {
+    let trimmed = uri.split(['?', '#']).next().unwrap_or(uri);
+    if let Some(scheme_end) = trimmed.find("://") {
+        let after_scheme = &trimmed[scheme_end + 3..];
+        let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let mut out = String::with_capacity(trimmed.len());
+            out.push_str(&trimmed[..scheme_end + 3]);
+            out.push_str(&authority[at_pos + 1..]);
+            out.push_str(&after_scheme[authority_end..]);
+            return Cow::Owned(out);
+        }
+    }
+    Cow::Borrowed(trimmed)
+}
+
 /// Serde-free wire representation of a single scoped storage credential grant:
 /// `(location_prefix, sorted_key_value_pairs, optional_expiry_epoch_ms)`.
-pub type WireGrantEntry = (String, Vec<(String, String)>, Option<i64>);
+///
+/// Its [`fmt::Debug`] implementation logs only the redacted location prefix, property count,
+/// and optional expiry so cloud credentials and tokens never leak into logs or error strings.
+#[derive(Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct WireGrantEntry(pub String, pub Vec<(String, String)>, pub Option<i64>);
+
+impl WireGrantEntry {
+    pub fn new(
+        prefix: impl Into<String>,
+        properties: Vec<(String, String)>,
+        expires_at_ms: Option<i64>,
+    ) -> Self {
+        Self(prefix.into(), properties, expires_at_ms)
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.0
+    }
+
+    pub fn redacted_prefix(&self) -> Cow<'_, str> {
+        redact_wire_uri(&self.0)
+    }
+
+    pub fn properties(&self) -> &[(String, String)] {
+        &self.1
+    }
+
+    pub fn expires_at_ms(&self) -> Option<i64> {
+        self.2
+    }
+
+    pub fn into_parts(self) -> (String, Vec<(String, String)>, Option<i64>) {
+        (self.0, self.1, self.2)
+    }
+}
+
+impl From<(String, Vec<(String, String)>, Option<i64>)> for WireGrantEntry {
+    fn from(
+        (prefix, properties, expires_at_ms): (String, Vec<(String, String)>, Option<i64>),
+    ) -> Self {
+        Self(prefix, properties, expires_at_ms)
+    }
+}
+
+impl fmt::Debug for WireGrantEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireGrantEntry")
+            .field("prefix", &self.redacted_prefix())
+            .field("property_count", &self.1.len())
+            .field("expires_at_ms", &self.2)
+            .finish()
+    }
+}
 
 /// Exact data file counts from static scan predicates, before runtime filters or split planning.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

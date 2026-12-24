@@ -1,0 +1,381 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use asyncband::shutdown as async_shutdown;
+use goose_control::BearerToken;
+use goose_control::ControlPlane;
+use goose_control::ControlPlaneConfig;
+use goose_control::HttpControlServer;
+use goose_control::JobOptions;
+use goose_control::MemoryJobStore;
+use goose_control::worker_channel::WorkerChannelClient;
+use goose_control::worker_channel::WorkerChannelConfig;
+use goose_exec::ExecutionConfig;
+use goose_exec::WorkerNode;
+use goose_ir::ErrorCode;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+
+struct RunningServer {
+    addr: SocketAddr,
+    shutdown: async_shutdown::Shutdown,
+    task: tokio::task::JoinHandle<exn::Result<(), goose_control::ControlError>>,
+}
+
+impl RunningServer {
+    async fn start(control: ControlPlane) -> Self {
+        let server = HttpControlServer::bind("127.0.0.1:0", control)
+            .await
+            .expect("bind loopback");
+        let addr = server.local_addr();
+        let (shutdown, guard) = async_shutdown::new();
+        let watch = guard.watch();
+        let task = tokio::spawn(async move { server.serve(watch).await });
+        Self {
+            addr,
+            shutdown,
+            task,
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    async fn stop(self) {
+        self.shutdown.request_shutdown();
+        let _ = self.task.await;
+    }
+}
+
+async fn raw_http_exchange(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> (u16, Vec<(String, String)>, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect loopback");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(payload) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if let Some(payload) = body {
+        stream.write_all(payload).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body_text) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let headers = lines
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        })
+        .collect();
+    (status, headers, body_text.to_owned())
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn assert_security_headers(headers: &[(String, String)], context: &str) {
+    assert_eq!(
+        header_value(headers, "x-content-type-options"),
+        Some("nosniff"),
+        "missing X-Content-Type-Options: nosniff on {context}: {headers:?}"
+    );
+    assert_eq!(
+        header_value(headers, "x-frame-options"),
+        Some("DENY"),
+        "missing X-Frame-Options: DENY on {context}: {headers:?}"
+    );
+}
+
+#[tokio::test]
+async fn worker_channel_rejects_any_origin_header_and_allows_native_worker() {
+    let cluster_key = "rc1-b-cluster-key-fixture";
+    let allowed_origin = "https://console.example.com";
+
+    // Case 1: unauthenticated loopback coordinator (classic CSWSH target from browser tabs).
+    let open_control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        cors_allow_origins: vec![allowed_origin.into()],
+        ..Default::default()
+    })
+    .with_job_store(Arc::new(MemoryJobStore::new(16)), JobOptions::default())
+    .unwrap();
+    let open_server = RunningServer::start(open_control).await;
+    let same_origin = format!("http://{}", open_server.addr);
+
+    for origin in [
+        "https://evil.example",
+        "null",
+        allowed_origin,
+        same_origin.as_str(),
+        "",
+    ] {
+        let (status, headers, body) = raw_http_exchange(
+            open_server.addr,
+            "GET",
+            "/api/v1/internal/worker/channel",
+            &[
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                ("Sec-WebSocket-Version", "13"),
+                ("Origin", origin),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            status, 403,
+            "expected 403 for Origin={origin:?} on unauthenticated worker channel: {body}"
+        );
+        assert_security_headers(&headers, "worker_channel Origin rejection");
+    }
+
+    // Native worker without Origin connects cleanly.
+    let mut worker = WorkerNode::start_tunnel_only(
+        ExecutionConfig::default().with_num_drivers(1),
+        goose_io::io_storage_provider_with_spill_dir(None),
+        None,
+        None,
+    )
+    .unwrap();
+    let client = WorkerChannelClient::connect(
+        &worker,
+        &WorkerChannelConfig {
+            coordinator_url: open_server.base_url(),
+            worker_id: "native-tunnel-w1".into(),
+            direct_tcp_addr: None,
+            http_addr: None,
+            auth_token: None,
+        },
+    )
+    .await
+    .expect("native worker without Origin must upgrade");
+    client.close().await;
+    tokio::task::spawn_blocking(move || worker.stop())
+        .await
+        .unwrap();
+    open_server.stop().await;
+
+    // Case 2: authenticated coordinator still rejects Origin even when valid cluster token is sent.
+    let auth_control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        cors_allow_origins: vec![allowed_origin.into()],
+        ..Default::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(16)),
+        JobOptions {
+            cluster_auth: BearerToken::new(cluster_key.into()).unwrap().into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let auth_server = RunningServer::start(auth_control).await;
+    let bearer = format!("Bearer {cluster_key}");
+    let (status, headers, body) = raw_http_exchange(
+        auth_server.addr,
+        "GET",
+        "/api/v1/internal/worker/channel",
+        &[
+            ("Authorization", &bearer),
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("Sec-WebSocket-Version", "13"),
+            ("Origin", allowed_origin),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "expected 403 even with valid cluster token when Origin is present: {body}"
+    );
+    assert_security_headers(&headers, "authenticated worker_channel Origin rejection");
+    auth_server.stop().await;
+}
+
+#[tokio::test]
+async fn ui_mode_disables_all_remote_worker_endpoints_and_registration() {
+    let control = ControlPlane::new(ControlPlaneConfig {
+        mode: "ui".into(),
+        num_threads: 1,
+        ..Default::default()
+    })
+    .with_job_store(Arc::new(MemoryJobStore::new(16)), JobOptions::default())
+    .unwrap();
+    assert!(!control.allows_remote_workers());
+
+    // Direct Rust API registration is refused in ui mode.
+    let err = control
+        .register_worker("ui-w1".into(), "127.0.0.1:9001".into(), None, 1)
+        .expect_err("register_worker must fail in ui mode");
+    assert_eq!(err.code, ErrorCode::AccessDenied);
+
+    let server = RunningServer::start(control).await;
+
+    // WebSocket worker channel upgrade is refused in ui mode even without Origin.
+    let (status, headers, body) = raw_http_exchange(
+        server.addr,
+        "GET",
+        "/api/v1/internal/worker/channel",
+        &[
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ("Sec-WebSocket-Version", "13"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "expected 403 on ui worker channel upgrade: {body}"
+    );
+    assert_security_headers(&headers, "ui worker channel rejection");
+
+    // All other /api/v1/internal/worker/* endpoints are also refused in ui mode.
+    let cases = [
+        ("GET", "/api/v1/internal/worker/bootstrap", None),
+        (
+            "POST",
+            "/api/v1/internal/worker/register",
+            Some(&br#"{"worker_id":"w1","rpc_addr":"127.0.0.1:9001","cpu_cores":1}"#[..]),
+        ),
+        (
+            "POST",
+            "/api/v1/internal/worker/heartbeat",
+            Some(&br#"{"worker_id":"w1","generation":"1","active_tasks":0}"#[..]),
+        ),
+        ("POST", "/api/v1/internal/worker/w1/drain", Some(&b"{}"[..])),
+        (
+            "POST",
+            "/api/v1/internal/worker/w1/undrain",
+            Some(&b"{}"[..]),
+        ),
+    ];
+    for (method, path, body) in cases {
+        let extra = if body.is_some() {
+            vec![("Content-Type", "application/json")]
+        } else {
+            Vec::new()
+        };
+        let (status, headers, resp_body) =
+            raw_http_exchange(server.addr, method, path, &extra, body).await;
+        assert_eq!(
+            status, 403,
+            "expected 403 for {method} {path} in ui mode: {resp_body}"
+        );
+        assert_security_headers(&headers, path);
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn http_responses_always_include_security_headers() {
+    let control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        num_threads: 1,
+        ..Default::default()
+    })
+    .with_job_store(Arc::new(MemoryJobStore::new(16)), JobOptions::default())
+    .unwrap();
+    let server = RunningServer::start(control).await;
+
+    // 1. HTML console
+    let (status, headers, _) = raw_http_exchange(server.addr, "GET", "/", &[], None).await;
+    assert_eq!(status, 200);
+    assert_security_headers(&headers, "GET /");
+
+    // 2. JSON health & cluster endpoints
+    for path in ["/healthz", "/api/v1/cluster"] {
+        let (status, headers, _) = raw_http_exchange(server.addr, "GET", path, &[], None).await;
+        assert_eq!(status, 200, "unexpected status for {path}");
+        assert_security_headers(&headers, path);
+    }
+
+    // 3. Error response (404)
+    let (status, headers, _) =
+        raw_http_exchange(server.addr, "GET", "/api/v1/does-not-exist", &[], None).await;
+    assert_eq!(status, 404);
+    assert_security_headers(&headers, "404 error");
+
+    // 4. Synchronous query response
+    let query_body = br#"{"sql":"SELECT 1 AS a"}"#;
+    let (status, headers, _) = raw_http_exchange(
+        server.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        Some(query_body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_security_headers(&headers, "POST /api/v1/query");
+
+    // 5. Streamed job results response (chunked NDJSON)
+    let job_body = br#"{"sql":"SELECT 1 AS a","wait_ms":5000}"#;
+    let (status, headers, resp_text) = raw_http_exchange(
+        server.addr,
+        "POST",
+        "/api/v1/jobs",
+        &[("Content-Type", "application/json")],
+        Some(job_body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_security_headers(&headers, "POST /api/v1/jobs");
+    let job_json: serde_json::Value = serde_json::from_str(&resp_text).unwrap();
+    let job_id = job_json["job_id"].as_str().unwrap();
+    let (status, headers, _) = raw_http_exchange(
+        server.addr,
+        "GET",
+        &format!("/api/v1/jobs/{job_id}/results"),
+        &[("Accept", "application/x-ndjson")],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_security_headers(&headers, "GET /api/v1/jobs/{id}/results stream");
+
+    server.stop().await;
+}

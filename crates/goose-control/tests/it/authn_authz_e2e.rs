@@ -855,7 +855,14 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
                     let wire = grant.to_wire_entries();
                     assert_eq!(wire[0].0, "s3://bucket/events");
                     assert!(wire[0].2.is_some());
-                    assert!(!serde_json::to_string(&wire).unwrap().contains(&jwt));
+                    assert!(!wire.iter().any(|entry| {
+                        entry.0.contains(&jwt)
+                            || entry
+                                .1
+                                .iter()
+                                .any(|(k, v)| k.contains(&jwt) || v.contains(&jwt))
+                    }));
+                    assert!(!format!("{wire:?}").contains(&jwt));
                     let worker =
                         goose_io::credentials::StorageCredentials::from_wire_entries(wire).unwrap();
                     assert!(worker.lookup_location_now(&location).unwrap().is_some());

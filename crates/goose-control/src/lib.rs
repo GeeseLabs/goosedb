@@ -1325,6 +1325,14 @@ impl ControlPlane {
             })
     }
 
+    /// Whether remote workers may register and connect to this control plane.
+    ///
+    /// Local workbench sessions (`goose ui`) run unauthenticated on loopback and never accept
+    /// remote worker registrations or outbound worker tunnels.
+    pub fn allows_remote_workers(&self) -> bool {
+        self.mode != "ui"
+    }
+
     /// Registers a catalog-free stateless worker in cluster state after a single `Ping`/`Pong`
     /// health probe (O(1) join with zero catalog lock and zero per-table RPCs).
     pub fn register_worker(
@@ -1356,6 +1364,11 @@ impl ControlPlane {
         use goose_exec::distributed::protocol::WireMessage;
         let _context = self.global.enter();
         let _tenant = self.enter_tenant();
+        if !self.allows_remote_workers() {
+            exn::bail!(ControlError::access_denied(
+                "Remote worker registration is disabled in ui mode"
+            ));
+        }
         ClusterState::validate_worker_endpoint(&worker_id, &rpc_addr)?;
         let observed = self.cluster.registration_snapshot(&worker_id);
         let auth = self.cluster.rpc_auth();

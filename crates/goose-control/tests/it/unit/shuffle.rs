@@ -72,9 +72,13 @@ secret_access_key.literal="fixture""#
             });
         request.configure_shuffle_for_test(&mut cfg).unwrap();
         assert_eq!(cfg.shuffle_credentials.len(), 1);
-        let (prefix, properties, _) = &cfg.shuffle_credentials[0];
-        assert_eq!(prefix, root);
-        assert!(properties.contains(&("s3.region".into(), region.into())));
+        let entry = &cfg.shuffle_credentials[0];
+        assert_eq!(entry.prefix(), root);
+        assert!(
+            entry
+                .properties()
+                .contains(&("s3.region".into(), region.into()))
+        );
     }
 }
 
@@ -121,9 +125,13 @@ internal=true"#,
     session.configure_shuffle_for_test(&mut cfg).unwrap();
     assert_eq!(cfg.shuffle_mode, goose_exec::ShuffleMode::ObjectStore);
     assert_eq!(cfg.shuffle_credentials.len(), 1);
-    let (prefix, properties, _) = &cfg.shuffle_credentials[0];
-    assert_eq!(prefix, root);
-    assert!(properties.contains(&("s3.endpoint".into(), "https://objects.invalid".into())));
+    let entry = &cfg.shuffle_credentials[0];
+    assert_eq!(entry.prefix(), root);
+    assert!(
+        entry
+            .properties()
+            .contains(&("s3.endpoint".into(), "https://objects.invalid".into()))
+    );
 
     // Explicit ControlPlaneConfig::shuffle_credentials takes precedence and stays isolated.
     let explicit = goose_io::credentials::StorageCredentials::from_properties(
@@ -161,6 +169,6 @@ internal=true"#,
     isolated_session
         .configure_shuffle_for_test(&mut isolated_cfg)
         .unwrap();
-    let (_, explicit_props, _) = &isolated_cfg.shuffle_credentials[0];
+    let explicit_props = isolated_cfg.shuffle_credentials[0].properties();
     assert!(explicit_props.contains(&("s3.region".into(), "explicit-region".into())));
 }
