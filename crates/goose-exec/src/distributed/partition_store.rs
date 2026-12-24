@@ -2056,7 +2056,7 @@ impl ShuffleAttemptWriter {
         ) else {
             return Ok(false);
         };
-        if self.store.pool.reserved_bytes() > cap {
+        if self.store.pool.reserved_bytes() >= cap {
             return Ok(false);
         }
         let mem_bytes = row_charge.bytes().max(1);
@@ -2088,6 +2088,10 @@ impl ShuffleAttemptWriter {
         drop(part);
         if advanced {
             self.attempt.notify_waiters();
+        }
+        let has_drain_tier = self.spill.is_some() || self.attempt.overflow_store.is_some();
+        if !self.attempt.consume_once && has_drain_tier && self.store.reservoir.is_draining() {
+            self.try_dispatch_drains(0);
         }
         Ok(true)
     }

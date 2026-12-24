@@ -368,6 +368,17 @@ pub mod memory_pool {
             slabs: SharedSlabs,
             donor: Option<&mut Self>,
         ) -> exn::Result<(), ExecError>;
+        fn charge_batch_with_exclusive(
+            &mut self,
+            private: usize,
+            exclusive: usize,
+            slabs: SharedSlabs,
+            donor: Option<&mut Self>,
+        ) -> exn::Result<(), ExecError>;
+        fn promote_exclusive_slabs(
+            &mut self,
+            batch: &goose_vector::RowVector,
+        ) -> exn::Result<(), ExecError>;
         fn shrink_to(&mut self, private: usize, live_slabs: SharedSlabs);
         fn clear(&mut self);
     }
@@ -408,6 +419,23 @@ pub mod memory_pool {
             donor: Option<&mut Self>,
         ) -> exn::Result<(), ExecError> {
             self.charge_batch(private, slabs, donor)
+        }
+
+        fn charge_batch_with_exclusive(
+            &mut self,
+            private: usize,
+            exclusive: usize,
+            slabs: SharedSlabs,
+            donor: Option<&mut Self>,
+        ) -> exn::Result<(), ExecError> {
+            self.charge_batch_with_exclusive(private, exclusive, slabs, donor)
+        }
+
+        fn promote_exclusive_slabs(
+            &mut self,
+            batch: &goose_vector::RowVector,
+        ) -> exn::Result<(), ExecError> {
+            self.promote_exclusive_slabs(batch)
         }
 
         fn shrink_to(&mut self, private: usize, live_slabs: SharedSlabs) {

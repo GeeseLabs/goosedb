@@ -92,7 +92,7 @@ impl BatchCursor {
                 reader.read_batch(index).map_err(ExecError::from_io)?
             }
         };
-        let reservation = charge_batch(&batch, pool, label, Some(&mut decode))?;
+        let reservation = charge_owned_batch_exclusive(&batch, pool, label, Some(&mut decode))?;
         Ok(BufferedBatch {
             batch,
             reservation: Some(reservation),
@@ -214,10 +214,17 @@ impl BatchStream {
         mut buffer: SpillableBatchBuffer,
         check: CheckCancelled<'_>,
     ) -> exn::Result<Self, ExecError> {
-        while let Some((batch, mut charge)) =
-            self.next_charged_batch_checking(buffer.pool.clone(), buffer.label, check)?
-        {
-            buffer.push_with_charge(batch, Some(&mut charge))?;
+        loop {
+            check()?;
+            let Some(BufferedBatch {
+                mut batch,
+                mut reservation,
+            }) = self.pop_owned(buffer.pool.clone(), buffer.label, check)?
+            else {
+                break;
+            };
+            self.transform.apply(&mut batch);
+            buffer.push_with_charge(batch, reservation.as_mut())?;
         }
         buffer.finish()
     }
@@ -248,7 +255,7 @@ impl BatchStream {
                 Segment::Memory(mut slots) => {
                     for slot in &mut slots {
                         if let Some(res) = slot.reservation.as_mut() {
-                            res.promote_exclusive_slabs(&slot.batch);
+                            res.promote_exclusive_slabs(&slot.batch)?;
                         }
                     }
                     BatchCursor {
@@ -372,9 +379,48 @@ impl BatchStream {
     }
 
     pub fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
-        Ok(self
-            .next_charged_batch(None, "BatchStream")?
-            .map(|(batch, _)| batch))
+        let Some(BufferedBatch {
+            mut batch,
+            reservation,
+        }) = self.pop_owned(None, "BatchStream", &|| Ok(()))?
+        else {
+            return Ok(None);
+        };
+        drop(reservation);
+        self.transform.apply(&mut batch);
+        Ok(Some(batch))
+    }
+
+    /// Drains all remaining batches into a `Vec<RowVector>` while holding their pool reservations
+    /// until collection completes. Batches stay encapsulated until the reservations drop on
+    /// return, so exclusive buffers remain on the lock-free fast path without slab promotion.
+    pub(crate) fn collect_bounded(
+        &self,
+        pool: &Arc<MemoryPool>,
+        label: &'static str,
+        check_cancelled: CheckCancelled<'_>,
+    ) -> exn::Result<Vec<RowVector>, ExecError> {
+        let mut batches = Vec::new();
+        let mut reservations = Vec::new();
+        loop {
+            check_cancelled()?;
+            let Some(BufferedBatch {
+                mut batch,
+                reservation,
+            }) = self.pop_owned(Some(Arc::clone(pool)), label, check_cancelled)?
+            else {
+                break;
+            };
+            self.transform.apply(&mut batch);
+            let reservation = match reservation {
+                Some(reservation) => reservation,
+                None => charge_owned_batch_exclusive(&batch, Some(Arc::clone(pool)), label, None)?,
+            };
+            batches.push(batch);
+            reservations.push(reservation);
+        }
+        drop(reservations);
+        Ok(batches)
     }
 
     pub fn next_charged_batch(
@@ -401,7 +447,10 @@ impl BatchStream {
         };
         self.transform.apply(&mut batch);
         let reservation = match reservation {
-            Some(reservation) => reservation,
+            Some(mut reservation) => {
+                reservation.promote_exclusive_slabs(&batch)?;
+                reservation
+            }
             None => charge_batch(&batch, pool, label, None)?,
         };
         Ok(Some((batch, reservation)))
@@ -417,16 +466,19 @@ impl BatchStream {
         check_cancelled()?;
         let Some(BufferedBatch {
             mut batch,
-            reservation,
+            mut reservation,
         }) = self.pop_owned(None, "BatchStream", check_cancelled)?
         else {
             return Ok(None);
         };
         self.transform.apply(&mut batch);
+        if let Some(res) = reservation.as_mut() {
+            res.promote_exclusive_slabs(&batch)?;
+        }
         Ok(Some((batch, reservation)))
     }
 
-    fn ensure_memory_slabs_shared(&self) {
+    fn ensure_memory_slabs_shared(&self) -> exn::Result<(), ExecError> {
         let needs_promote = self.segments.read().iter().any(|(segment, _)| {
             matches!(segment, Segment::Memory(slots) if slots.iter().any(|s| {
                 s.reservation
@@ -435,24 +487,27 @@ impl BatchStream {
             }))
         });
         if !needs_promote {
-            return;
+            return Ok(());
         }
         let mut segments = self.segments.write();
         for (segment, _) in segments.iter_mut() {
             if let Segment::Memory(slots) = segment {
                 for slot in slots.iter_mut() {
                     if let Some(res) = slot.reservation.as_mut() {
-                        res.promote_exclusive_slabs(&slot.batch);
+                        res.promote_exclusive_slabs(&slot.batch)?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Borrow the backing vector allocations for parallel replay, leaving the live
     /// reservations with the stream. Disk and pull segments use sequential replay.
     pub fn memory_batches(&self) -> Option<Vec<RowVector>> {
-        self.ensure_memory_slabs_shared();
+        if self.ensure_memory_slabs_shared().is_err() {
+            return None;
+        }
         let segments = self.segments.read();
         let mut result = Vec::new();
         for (segment, seg_transform) in segments.iter() {
@@ -482,7 +537,7 @@ impl BatchStream {
         pool: Option<&Arc<MemoryPool>>,
         mut visit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        self.ensure_memory_slabs_shared();
+        self.ensure_memory_slabs_shared()?;
         for (segment, seg_transform) in self.segments.read().iter() {
             let combined = seg_transform.then(&self.transform);
             let mut visit = |mut batch: RowVector| {
@@ -500,8 +555,14 @@ impl BatchStream {
                 }
                 Segment::Indexed(cursor) => {
                     for index in cursor.next..cursor.end() {
-                        let slot = cursor.read(index, pool.cloned(), "BatchStream replay")?;
-                        visit(slot.batch)?;
+                        let BufferedBatch {
+                            batch,
+                            mut reservation,
+                        } = cursor.read(index, pool.cloned(), "BatchStream replay")?;
+                        if let Some(res) = reservation.as_mut() {
+                            res.promote_exclusive_slabs(&batch)?;
+                        }
+                        visit(batch)?;
                     }
                 }
             }
@@ -705,10 +766,12 @@ pub fn finish_spill_partitions<T: Send + Sync>(
 fn classify_batch_allocations(batch: &RowVector, pool: &MemoryPool) -> (usize, SharedSlabs) {
     let mut exclusive = 0usize;
     let mut slabs = SharedSlabs::default();
-    let check_existing = pool.has_any_tracked_slabs();
     batch.visit_allocations_classified(|id, size, is_exclusive| {
         let key = (id, size);
-        if is_exclusive && (!check_existing || !pool.has_tracked_slab(key)) {
+        // Check `has_any_tracked_slabs()` AFTER observing `is_exclusive` (`Arc::strong_count == 1`,
+        // Acquire) so any sibling thread that registered `key` in `pool.slabs` and then dropped
+        // its `Arc` clone happens-before this check.
+        if is_exclusive && (!pool.has_any_tracked_slabs() || !pool.has_tracked_slab(key)) {
             exclusive = exclusive.saturating_add(size);
         } else {
             slabs.insert(key, size);
@@ -717,7 +780,9 @@ fn classify_batch_allocations(batch: &RowVector, pool: &MemoryPool) -> (usize, S
     (exclusive, slabs)
 }
 
-pub fn charge_batch(
+/// Charges an owned batch whose `RowVector` remains encapsulated alongside its `MemoryReservation`
+/// so no external caller can clone or re-charge its buffers while `exclusive_bytes` is held.
+fn charge_owned_batch_exclusive(
     batch: &RowVector,
     pool: Option<Arc<MemoryPool>>,
     label: &'static str,
@@ -736,18 +801,71 @@ pub fn charge_batch(
     Ok(reservation)
 }
 
-pub fn try_precharge_batch(
+/// Charges a borrowed batch against `pool`, registering all backing slabs in `pool.slabs` so
+/// subsequent clones, slices, or concatenations charged against the same pool deduplicate without
+/// double-charging.
+pub fn charge_batch(
     batch: &RowVector,
+    pool: Option<Arc<MemoryPool>>,
+    label: &'static str,
+    donor: Option<&mut MemoryReservation>,
+) -> exn::Result<MemoryReservation, ExecError> {
+    let mut reservation = MemoryReservation::new(pool.clone(), label);
+    if pool.is_some() {
+        let mut slabs = SharedSlabs::default();
+        batch.visit_allocations(|id, size| {
+            slabs.insert((id, size), size);
+        });
+        reservation.charge_batch(batch_private_bytes(batch), slabs, donor)?;
+    }
+    Ok(reservation)
+}
+
+/// An owned [`RowVector`] optionally paired with an off-lock pre-charged [`MemoryReservation`].
+///
+/// Encapsulating `batch` by value guarantees no external clone can be created while an exclusive
+/// reservation bypasses `pool.slabs`, until [`SpillableBatchBuffer::push_precharged`] absorbs it.
+pub struct PrechargedBatch {
+    batch: RowVector,
+    precharged: Option<(usize, MemoryReservation)>,
+}
+
+impl PrechargedBatch {
+    pub fn uncharged(batch: RowVector) -> Self {
+        Self {
+            batch,
+            precharged: None,
+        }
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn is_precharged(&self) -> bool {
+        self.precharged.is_some()
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn exclusive_bytes(&self) -> usize {
+        self.precharged
+            .as_ref()
+            .map_or(0, |(_, res)| res.exclusive_bytes())
+    }
+}
+
+pub fn try_precharge_batch(
+    batch: RowVector,
     pool: Option<Arc<MemoryPool>>,
     label: &'static str,
     allow_spill: bool,
     wave_budget: Option<&std::sync::atomic::AtomicUsize>,
-) -> exn::Result<Option<(usize, MemoryReservation)>, ExecError> {
-    let private = batch_private_bytes(batch);
+) -> exn::Result<PrechargedBatch, ExecError> {
+    if batch.active_rows() == 0 {
+        return Ok(PrechargedBatch::uncharged(batch));
+    }
+    let private = batch_private_bytes(&batch);
     let mut reservation = MemoryReservation::new(pool.clone(), label);
     let mut direct = private;
     if let Some(pool) = pool.as_deref() {
-        let (exclusive, slabs) = classify_batch_allocations(batch, pool);
+        let (exclusive, slabs) = classify_batch_allocations(&batch, pool);
         direct = private.saturating_add(exclusive);
         if let Some(budget) = wave_budget {
             let est = slabs
@@ -756,7 +874,7 @@ pub fn try_precharge_batch(
             let mut rem = budget.load(std::sync::atomic::Ordering::Relaxed);
             loop {
                 let Some(next) = rem.checked_sub(est) else {
-                    return Ok(None);
+                    return Ok(PrechargedBatch::uncharged(batch));
                 };
                 match budget.compare_exchange_weak(
                     rem,
@@ -772,12 +890,15 @@ pub fn try_precharge_batch(
         match reservation.charge_batch_with_exclusive(private, exclusive, slabs, None) {
             Ok(()) => {}
             Err(err) if err.code == ErrorCode::MemoryLimitExceeded && allow_spill => {
-                return Ok(None);
+                return Ok(PrechargedBatch::uncharged(batch));
             }
             Err(err) => return Err(err),
         }
     }
-    Ok(Some((direct, reservation)))
+    Ok(PrechargedBatch {
+        batch,
+        precharged: Some((direct, reservation)),
+    })
 }
 
 fn batch_private_bytes(batch: &RowVector) -> usize {
@@ -872,11 +993,8 @@ impl SpillableBatchBuffer {
 
     /// Appends a batch whose `MemoryReservation` was pre-charged off-lock via
     /// [`try_precharge_batch`], preserving identical soft-limit and spill semantics.
-    pub fn push_precharged(
-        &mut self,
-        batch: RowVector,
-        precharged: Option<(usize, MemoryReservation)>,
-    ) -> exn::Result<(), ExecError> {
+    pub fn push_precharged(&mut self, item: PrechargedBatch) -> exn::Result<(), ExecError> {
+        let PrechargedBatch { batch, precharged } = item;
         let rows = batch.active_rows();
         if rows == 0 {
             return Ok(());

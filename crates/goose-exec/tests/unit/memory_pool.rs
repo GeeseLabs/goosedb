@@ -537,6 +537,20 @@ fn adaptive_quantum_amortizes_small_grows_preserves_ceiling_and_zeros_on_drop() 
     drop(oneshot);
     assert_eq!(pool.reserved_bytes(), 0);
 
+    // Tiny multi-grow reservations (< 64 KiB logical bytes) stay 100% byte-exact with zero slack
+    // so small queries (e.g. EXPLAIN ANALYZE snapshots) do not inflate peak_reserved_bytes.
+    let exact_pool = MemoryPool::new(limit);
+    let mut tiny = MemoryReservation::new(Some(Arc::clone(&exact_pool)), "tiny_values");
+    for _ in 0..8 {
+        tiny.try_grow(512).unwrap();
+    }
+    assert_eq!(tiny.bytes(), 4096);
+    assert_eq!(tiny.slack_bytes(), 0);
+    assert_eq!(exact_pool.reserved_bytes(), 4096);
+    assert_eq!(exact_pool.peak_bytes(), 4096);
+    drop(tiny);
+    assert_eq!(exact_pool.reserved_bytes(), 0);
+
     let mut res = MemoryReservation::new(Some(Arc::clone(&pool)), "stream");
     for _ in 0..64 {
         res.try_grow(16 << 10).unwrap();
@@ -602,15 +616,17 @@ fn adaptive_quantum_amortizes_small_grows_preserves_ceiling_and_zeros_on_drop() 
 }
 
 #[test]
-fn exclusive_buffer_fast_path_bypasses_slab_table_and_handles_post_charge_clone_symmetrically() {
+fn exclusive_buffer_fast_path_bypasses_slab_table_and_prevents_post_charge_double_charging() {
     use goose_exec::metrics::OperatorMetrics;
     use goose_exec::test_utils::spill_buffer::SpillableBatchBuffer;
     use goose_exec::test_utils::spill_buffer::charge_batch;
+    use goose_exec::test_utils::spill_buffer::try_precharge_batch;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
     use goose_vector::RowVector;
+    use goose_vector::SelectivityVector;
     use goose_vector::Vector;
 
     let schema = Arc::new(Schema::new(vec![
@@ -632,37 +648,150 @@ fn exclusive_buffer_fast_path_bypasses_slab_table_and_handles_post_charge_clone_
         .unwrap()
     };
 
-    // 1. Fresh exclusive batch bypasses the 64-shard SlabKey table completely.
+    // 1. Owned containers (`try_precharge_batch` -> `SpillableBatchBuffer::push_precharged` ->
+    //    `next_batch`) bypass the 64-shard `pool.slabs` table completely and release cleanly.
     let pool = MemoryPool::new(16 << 20);
-    let batch = make_batch(0);
-    let res1 = charge_batch(&batch, Some(Arc::clone(&pool)), "Exclusive1", None).unwrap();
-    assert!(res1.exclusive_bytes() > 0);
+    let pre = try_precharge_batch(
+        make_batch(0),
+        Some(Arc::clone(&pool)),
+        "OwnedPrecharge",
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(pre.is_precharged());
+    assert!(pre.exclusive_bytes() > 0);
     assert_eq!(pool.live_slab_count(), 0);
-    assert_eq!(pool.reserved_bytes(), res1.bytes());
+    let mut owned_buf = SpillableBatchBuffer::new(
+        Some(Arc::clone(&pool)),
+        None,
+        OperatorMetrics::new_arc(),
+        "OwnedBuf",
+    );
+    owned_buf.push_precharged(pre).unwrap();
+    assert_eq!(pool.live_slab_count(), 0);
+    let owned_stream = owned_buf.finish().unwrap();
+    let popped = owned_stream.next_batch().unwrap().unwrap();
+    assert_eq!(popped.active_rows(), 128);
+    assert_eq!(pool.live_slab_count(), 0);
+    assert_eq!(pool.reserved_bytes(), 0);
 
-    // 2. Post-charge clone followed by second charge & both drop orders stay strictly symmetric.
+    // 2. Borrowed `charge_batch(&batch, ...)` deduplicates post-charge clones without 2x
+    //    double-charging while both reservations are simultaneously live, in both drop orders.
+    let batch = make_batch(100);
+    let res1 = charge_batch(&batch, Some(Arc::clone(&pool)), "Borrowed1", None).unwrap();
+    assert_eq!(res1.exclusive_bytes(), 0);
+    assert!(pool.live_slab_count() > 0);
+    let held_after_first = pool.reserved_bytes();
     let cloned = batch.clone();
     let res2 = charge_batch(&cloned, Some(Arc::clone(&pool)), "SharedAfterClone", None).unwrap();
     assert_eq!(res2.exclusive_bytes(), 0);
-    assert!(pool.live_slab_count() > 0);
+    // Backing slabs must be charged ONCE, not twice: only `res2`'s private header is added.
+    assert_eq!(
+        pool.reserved_bytes(),
+        held_after_first + res2.bytes(),
+        "post-charge clone must not double-charge backing slabs while res1 and res2 coexist"
+    );
     drop(res1);
-    assert!(pool.reserved_bytes() > 0);
+    assert_eq!(pool.reserved_bytes(), held_after_first);
     drop(res2);
     assert_eq!(pool.reserved_bytes(), 0);
     assert_eq!(pool.live_slab_count(), 0);
 
     // Reverse drop order (res2 before res1).
     let batch2 = make_batch(1000);
-    let r1 = charge_batch(&batch2, Some(Arc::clone(&pool)), "Exclusive2", None).unwrap();
+    let r1 = charge_batch(&batch2, Some(Arc::clone(&pool)), "Borrowed2", None).unwrap();
+    let held2 = pool.reserved_bytes();
     let cloned2 = batch2.clone();
     let r2 = charge_batch(&cloned2, Some(Arc::clone(&pool)), "SharedAfterClone2", None).unwrap();
+    assert_eq!(pool.reserved_bytes(), held2 + r2.bytes());
     drop(r2);
-    assert_eq!(pool.live_slab_count(), 0);
-    assert_eq!(pool.reserved_bytes(), r1.bytes());
+    assert_eq!(pool.reserved_bytes(), held2);
     drop(r1);
     assert_eq!(pool.reserved_bytes(), 0);
+    assert_eq!(pool.live_slab_count(), 0);
 
-    // 3. SpillableBatchBuffer -> into_replayable promotes exclusive slabs before sharing so
+    // 3. `next_charged_batch` promotes exclusive slabs BEFORE exposing `(batch, res)` so cloning
+    //    the returned batch and charging it into the same pool does not double-charge.
+    let mut expose_buf = SpillableBatchBuffer::new(
+        Some(Arc::clone(&pool)),
+        None,
+        OperatorMetrics::new_arc(),
+        "ExposePromote",
+    );
+    expose_buf.push(make_batch(1500)).unwrap();
+    assert_eq!(pool.live_slab_count(), 0);
+    let expose_stream = expose_buf.finish().unwrap();
+    let (exposed_batch, exposed_res) = expose_stream
+        .next_charged_batch(Some(Arc::clone(&pool)), "ExposeConsumer")
+        .unwrap()
+        .unwrap();
+    assert_eq!(exposed_res.exclusive_bytes(), 0);
+    assert!(pool.live_slab_count() > 0);
+    let held_exposed = pool.reserved_bytes();
+    let exposed_clone = exposed_batch.clone();
+    let clone_res =
+        charge_batch(&exposed_clone, Some(Arc::clone(&pool)), "ExposeClone", None).unwrap();
+    assert_eq!(pool.reserved_bytes(), held_exposed + clone_res.bytes());
+    drop((clone_res, exposed_res, exposed_clone, exposed_batch));
+    assert_eq!(pool.reserved_bytes(), 0);
+    assert_eq!(pool.live_slab_count(), 0);
+
+    // 4. `promote_exclusive_slabs` with lazy `SelectivityVector` `OnceLock` growth promotes ALL
+    //    slabs (never truncating column slabs) when headroom exists, and rolls back atomically when
+    //    the pool cannot admit the lazy delta.
+    let sel_indices: Vec<u32> = (0..128u32).step_by(2).collect();
+    let mut sel_batch = make_batch(1800);
+    sel_batch.selection = Some(SelectivityVector::from_sorted_u32_indices(
+        128,
+        &sel_indices,
+    ));
+    let mut init_exclusive = 0usize;
+    sel_batch.visit_allocations(|_, bytes| init_exclusive += bytes);
+    let mut prom_res = MemoryReservation::new(Some(Arc::clone(&pool)), "LazySelPromote");
+    prom_res
+        .charge_batch_with_exclusive(64, init_exclusive, SharedSlabs::default(), None)
+        .unwrap();
+    // Trigger lazy `OnceLock<Bitmap>` materialization after initial exclusive charge.
+    let _ = sel_batch.selection.as_ref().unwrap().bitmap();
+    let mut post_lazy_total = 0usize;
+    let mut expected_slab_count = 0usize;
+    sel_batch.visit_allocations(|_, bytes| {
+        post_lazy_total += bytes;
+        expected_slab_count += 1;
+    });
+    assert!(post_lazy_total > init_exclusive);
+    prom_res.promote_exclusive_slabs(&sel_batch).unwrap();
+    assert_eq!(prom_res.exclusive_bytes(), 0);
+    assert_eq!(pool.live_slab_count(), expected_slab_count);
+    assert_eq!(pool.reserved_bytes(), 64 + post_lazy_total);
+    drop(prom_res);
+    assert_eq!(pool.reserved_bytes(), 0);
+    assert_eq!(pool.live_slab_count(), 0);
+
+    // Atomic rollback when tight pool rejects the lazy `OnceLock` delta.
+    let mut sel_batch2 = make_batch(1900);
+    sel_batch2.selection = Some(SelectivityVector::from_sorted_u32_indices(
+        128,
+        &sel_indices,
+    ));
+    let mut init_exclusive2 = 0usize;
+    sel_batch2.visit_allocations(|_, bytes| init_exclusive2 += bytes);
+    let tight_pool = MemoryPool::new(64 + init_exclusive2);
+    let mut tight_res = MemoryReservation::new(Some(Arc::clone(&tight_pool)), "TightLazyPromote");
+    tight_res
+        .charge_batch_with_exclusive(64, init_exclusive2, SharedSlabs::default(), None)
+        .unwrap();
+    let _ = sel_batch2.selection.as_ref().unwrap().bitmap();
+    let err = tight_res.promote_exclusive_slabs(&sel_batch2).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(tight_res.exclusive_bytes(), init_exclusive2);
+    assert_eq!(tight_pool.live_slab_count(), 0);
+    assert_eq!(tight_pool.reserved_bytes(), 64 + init_exclusive2);
+    drop(tight_res);
+    assert_eq!(tight_pool.reserved_bytes(), 0);
+
+    // 5. `SpillableBatchBuffer` -> `into_replayable` promotes exclusive slabs before sharing so
     //    multi-reader CTE replay deduplicates without double-charging and zeroes cleanly.
     let mut buf = SpillableBatchBuffer::new(
         Some(Arc::clone(&pool)),
@@ -698,7 +827,10 @@ fn exclusive_buffer_fast_path_bypasses_slab_table_and_handles_post_charge_clone_
         .unwrap()
         .unwrap();
     // Readers only add small private headers; backing slabs are not double-charged.
-    assert!(pool.reserved_bytes() < held_after_promote + 2048);
+    assert_eq!(
+        pool.reserved_bytes(),
+        held_after_promote + charge_a.bytes() + charge_b.bytes()
+    );
     drop((charge_a, charge_b, reader_a, reader_b, stored));
     assert_eq!(pool.reserved_bytes(), 0);
     assert_eq!(pool.live_slab_count(), 0);

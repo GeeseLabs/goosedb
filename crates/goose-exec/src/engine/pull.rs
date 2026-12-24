@@ -1120,12 +1120,6 @@ impl BoundedBatchCollector {
         pool: &Arc<MemoryPool>,
         check: crate::spill_buffer::CheckCancelled<'_>,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
-        let mut collector = Self::new(Arc::clone(pool));
-        while let Some(batch) =
-            stream.next_charged_batch_checking(Some(Arc::clone(pool)), "ResultCollect", check)?
-        {
-            collector.push_charged(batch);
-        }
-        Ok(collector.into_batches())
+        stream.collect_bounded(pool, "ResultCollect", check)
     }
 }

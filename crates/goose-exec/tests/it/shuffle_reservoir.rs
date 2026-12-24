@@ -1358,12 +1358,29 @@ fn hot_local_admits_up_to_65pct_high_watermark_and_respects_45pct_drain_hysteres
         "HotLocal must admit zero-copy batches in the 25%..65% reservoir band"
     );
 
-    // Pin up to 66% (above the 65% high watermark): HotLocal must reject so caller falls back to
-    // wire encoding and triggers the 65% -> 45% drain gate.
-    pin.try_grow(limit * 26 / 100).unwrap();
+    // Pin right below high watermark so charging `batch` reaches `>= high_watermark`: HotLocal
+    // must reject even at the exact `== high_watermark` boundary (aligned with ShuffleProtocol).
+    let batch_charge = {
+        let before = pool.reserved_bytes();
+        let probe = goose_exec::test_utils::spill_buffer::charge_batch(
+            &batch.compact(),
+            Some(pool.clone()),
+            "probe",
+            None,
+        )
+        .unwrap();
+        let delta = pool.reserved_bytes() - before;
+        drop(probe);
+        delta
+    };
+    let exact_fill = cfg
+        .high_watermark
+        .saturating_sub(pool.reserved_bytes())
+        .saturating_sub(batch_charge);
+    pin.try_grow(exact_fill).unwrap();
     assert!(
         !writer.try_append_local_rows(0, &batch).unwrap(),
-        "HotLocal must stop admitting once reserved_bytes >= 65% high watermark"
+        "HotLocal must reject when post-charge reserved_bytes >= 65% high watermark"
     );
 
     // Release back below 45% low watermark: HotLocal resumes cleanly.

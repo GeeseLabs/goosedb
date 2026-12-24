@@ -596,20 +596,20 @@ pub(crate) fn finalize_standard_grouping_states(
                     |batch| {
                         let precharged = if batch.active_rows() > 0 {
                             crate::spill_buffer::try_precharge_batch(
-                                &batch,
+                                batch,
                                 out_pool.clone(),
                                 out_label,
                                 allow_spill,
                                 chunk_budget.as_ref(),
                             )?
                         } else {
-                            None
+                            crate::spill_buffer::PrechargedBatch::uncharged(batch)
                         };
-                        Ok(vec![(batch, precharged)])
+                        Ok(vec![precharged])
                     },
                 )?;
-                for (batch, precharged) in charged {
-                    buffer.push_precharged(batch, precharged)?;
+                for precharged in charged {
+                    buffer.push_precharged(precharged)?;
                 }
             }
         } else {

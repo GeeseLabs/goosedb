@@ -197,6 +197,10 @@ const QUANTUM_POOL_DIVISOR: usize = 256;
 /// Minimum consecutive small `try_grow` calls before engaging wholesale quantum prefetch, so
 /// one-shot allocations and tiny builds remain byte-exact without peak inflation.
 const QUANTUM_MIN_SMALL_GROWS: u8 = 4;
+/// Minimum logical reservation size (`64 KiB`) required before engaging wholesale quantum
+/// prefetch. Small queries and tiny operators remain strictly byte-exact while real streaming
+/// operators cross the threshold within 1-2 batches.
+const QUANTUM_MIN_ACTIVE_BYTES: usize = 64 << 10;
 
 /// Thread-safe per-query memory budget shared across all operators and driver threads.
 #[derive(Debug)]
@@ -913,7 +917,7 @@ impl MemoryReservation {
 
     #[inline]
     fn active_quantum(&self, logical_bytes: usize) -> usize {
-        if self.small_grows < QUANTUM_MIN_SMALL_GROWS || logical_bytes == 0 {
+        if self.small_grows < QUANTUM_MIN_SMALL_GROWS || logical_bytes < QUANTUM_MIN_ACTIVE_BYTES {
             return 0;
         }
         let Some(pool) = &self.pool else {
@@ -1268,15 +1272,21 @@ impl MemoryReservation {
     }
 
     /// Promotes exclusive buffer bytes held by this reservation into `pool.slabs` before the
-    /// owning batch is shared with multiple replay readers (e.g., materialized CTE replay).
-    /// Transfers already-reserved bytes atomically with zero extra admission requirement.
-    pub(crate) fn promote_exclusive_slabs(&mut self, batch: &RowVector) {
+    /// owning batch is shared or exposed alongside this reservation.
+    ///
+    /// If a lazy interior allocation (such as `SelectivityVector`'s `OnceLock` cache) appeared
+    /// after initial charging, reserves the incremental difference before mutating any shard so
+    /// either every live slab is promoted or the reservation rolls back untouched.
+    pub(crate) fn promote_exclusive_slabs(
+        &mut self,
+        batch: &RowVector,
+    ) -> exn::Result<(), ExecError> {
         if self.exclusive_bytes == 0 {
-            return;
+            return Ok(());
         }
         let Some(pool) = &self.pool else {
             self.exclusive_bytes = 0;
-            return;
+            return Ok(());
         };
         let mut to_promote = SharedSlabs::default();
         batch.visit_allocations(|id, size| {
@@ -1286,11 +1296,12 @@ impl MemoryReservation {
             }
         });
         let old_exclusive = self.exclusive_bytes;
-        self.bytes = self.bytes.saturating_sub(old_exclusive);
-        self.exclusive_bytes = 0;
         if to_promote.is_empty() {
+            self.bytes = self.bytes.saturating_sub(old_exclusive);
+            self.exclusive_bytes = 0;
             pool.release(old_exclusive);
-            return;
+            self.trim_excess_slack();
+            return Ok(());
         }
         let mut shard_ids: Vec<usize> = to_promote.keys().map(|&k| slab_shard_idx(k)).collect();
         shard_ids.sort_unstable();
@@ -1299,7 +1310,17 @@ impl MemoryReservation {
             .iter()
             .map(|&s| (s, pool.slabs[s].entries.write()))
             .collect();
-        let mut transferred = 0usize;
+        let new_slab_bytes = to_promote
+            .iter()
+            .filter(|(key, _)| {
+                let s = slab_shard_idx(**key);
+                let pos = shard_ids.binary_search(&s).expect("locked shard");
+                !guards[pos].1.contains_key(*key)
+            })
+            .fold(0usize, |sum, (_, &bytes)| sum.saturating_add(bytes));
+        if new_slab_bytes > old_exclusive {
+            pool.try_reserve(new_slab_bytes - old_exclusive, self.label)?;
+        }
         let slabs = self
             .slabs
             .get_or_insert_with(|| Box::new(SharedSlabs::default()));
@@ -1308,18 +1329,20 @@ impl MemoryReservation {
             let pos = shard_ids.binary_search(&s).expect("locked shard");
             if let Some((refs, _)) = guards[pos].1.get(&key) {
                 refs.fetch_add(1, Ordering::AcqRel);
-                slabs.insert(key, bytes);
-            } else if transferred.saturating_add(bytes) <= old_exclusive {
+            } else {
                 guards[pos].1.insert(key, (AtomicUsize::new(1), bytes));
                 pool.tracked_slabs.0.fetch_add(1, Ordering::Release);
-                slabs.insert(key, bytes);
-                transferred = transferred.saturating_add(bytes);
             }
+            slabs.insert(key, bytes);
         }
         drop(guards);
-        if old_exclusive > transferred {
-            pool.release(old_exclusive - transferred);
+        self.bytes = self.bytes.saturating_sub(old_exclusive);
+        self.exclusive_bytes = 0;
+        if old_exclusive > new_slab_bytes {
+            pool.release(old_exclusive - new_slab_bytes);
         }
+        self.trim_excess_slack();
+        Ok(())
     }
 
     /// Releases private capacity and slab memberships that no longer back live state.
