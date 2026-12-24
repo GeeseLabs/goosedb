@@ -470,9 +470,11 @@ impl SessionContext {
             if !child_adhoc.is_empty() {
                 let mut parent_adhoc = self.adhoc_sources.write();
                 for (k, v) in child_adhoc.iter() {
-                    parent_adhoc
-                        .entry(k.clone())
-                        .or_insert_with(|| Arc::clone(v));
+                    crate::context::scan_uri::cache_adhoc_source(
+                        &mut parent_adhoc,
+                        k,
+                        Arc::clone(v),
+                    );
                 }
             }
         }

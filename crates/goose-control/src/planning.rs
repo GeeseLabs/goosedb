@@ -45,6 +45,10 @@ impl ControlSchemaProvider<'_> {
 }
 
 impl SchemaProvider for ControlSchemaProvider<'_> {
+    fn allow_temp_view_local_sources(&self) -> bool {
+        self.session.allow_temp_view_local_sources()
+    }
+
     fn bind_catalog_definition(
         &self,
         name: &str,

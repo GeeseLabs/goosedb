@@ -1940,10 +1940,10 @@ fn remote_ddl_targets_the_default_catalog() {
 }
 
 #[test]
-fn unnamed_projections_preserve_user_ast_names_and_new_sql_functions_bind() {
+fn unnamed_projections_preserve_user_ast_names_and_temp_view_local_policy() {
     let catalog = test_catalog();
     let plan = match sql_to_plan(
-        "SELECT DATE '2024-01-01' + 1, current_date - 7, 1::text, 7 // 2, list_contains([1, 2], 2), epoch(INTERVAL '1 hour'), json_extract_string('{\"a\":\"ok\"}', '$.a')",
+        "SELECT DATE '2024-01-01' + 1, current_date - 7, 1::text, CAST(1 AS VARCHAR), 7 DIV 2, EXTRACT(EPOCH FROM DATE '2024-01-01')",
         &catalog,
     )
     .unwrap()
@@ -1959,10 +1959,9 @@ fn unnamed_projections_preserve_user_ast_names_and_new_sql_functions_bind() {
             "DATE '2024-01-01' + 1",
             "CURRENT_DATE - 7",
             "1::TEXT",
-            "7 // 2",
-            "LIST_CONTAINS([1, 2], 2)",
-            "EPOCH(INTERVAL '1 hour')",
-            "JSON_EXTRACT_STRING('{\"a\":\"ok\"}', '$.a')",
+            "CAST(1 AS VARCHAR)",
+            "7 DIV 2",
+            "EXTRACT(EPOCH FROM DATE '2024-01-01')",
         ]
     );
     assert!(
@@ -1972,7 +1971,7 @@ fn unnamed_projections_preserve_user_ast_names_and_new_sql_functions_bind() {
     );
 
     let agg_plan = match sql_to_plan(
-        "SELECT o.o_custkey, count(*), bit_and(o.o_orderkey), bit_or(o.o_orderkey), bit_xor(o.o_orderkey), quantile_cont(o.o_shippriority, 0.5), quantile_cont(o.o_shippriority, [0.25, 0.75]) FROM orders o GROUP BY o.o_custkey",
+        "SELECT o.o_custkey, count(*), bit_and_agg(o.o_orderkey), percentile_cont(0.5) WITHIN GROUP (ORDER BY o.o_shippriority) FROM orders o GROUP BY o.o_custkey",
         &catalog,
     )
     .unwrap()
@@ -1991,11 +1990,8 @@ fn unnamed_projections_preserve_user_ast_names_and_new_sql_functions_bind() {
         [
             "o_custkey",
             "COUNT(*)",
-            "BIT_AND(o.o_orderkey)",
-            "BIT_OR(o.o_orderkey)",
-            "BIT_XOR(o.o_orderkey)",
-            "QUANTILE_CONT(o.o_shippriority, 0.5)",
-            "QUANTILE_CONT(o.o_shippriority, [0.25, 0.75])",
+            "BIT_AND_AGG(o.o_orderkey)",
+            "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY o.o_shippriority)",
         ]
     );
 
@@ -2037,4 +2033,19 @@ fn unnamed_projections_preserve_user_ast_names_and_new_sql_functions_bind() {
             .message
             .contains("CREATE TEMP VIEW cannot access local paths")
     );
+
+    // Default SchemaProvider implementation is fail-closed for TEMP VIEW local paths.
+    struct DefaultCatalog;
+    impl SchemaProvider for DefaultCatalog {
+        fn table_schema(&self, name: &str) -> Option<Schema> {
+            (name == "./local.parquet")
+                .then(|| Schema::new(vec![Field::new("id", DataType::Int64, false)]))
+        }
+    }
+    let default_err = sql_to_plan(
+        "CREATE TEMP VIEW tv AS SELECT * FROM './local.parquet'",
+        &DefaultCatalog,
+    )
+    .unwrap_err();
+    assert_eq!(default_err.code, ErrorCode::AccessDenied);
 }

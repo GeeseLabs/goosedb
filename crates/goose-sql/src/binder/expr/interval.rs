@@ -180,40 +180,6 @@ impl Width {
             })
     }
 
-    pub(super) fn into_epoch_expr(self) -> exn::Result<UntypedExpr, SqlError> {
-        let mut total: Option<UntypedExpr> = None;
-        let to_f64 = |expr: UntypedExpr| UntypedExpr::Cast {
-            expr: Box::new(expr),
-            data_type: DataType::Float64,
-        };
-        if let Some(calendar) = self.calendar {
-            let (_, months_per_unit) = calendar.scale();
-            let seconds_per_unit = (months_per_unit as f64) * 30.0 * 86_400.0;
-            total = Some(binary(
-                to_f64(calendar.count),
-                BinaryOp::Mul,
-                UntypedExpr::Literal(ScalarValue::Float64(seconds_per_unit)),
-            ));
-        }
-        if let Some(fixed) = self.fixed {
-            let (_, micros_per_unit) = fixed.scale();
-            let term = binary(
-                binary(
-                    to_f64(fixed.count),
-                    BinaryOp::Mul,
-                    UntypedExpr::Literal(ScalarValue::Float64(micros_per_unit as f64)),
-                ),
-                BinaryOp::Div,
-                UntypedExpr::Literal(ScalarValue::Float64(1_000_000.0)),
-            );
-            total = Some(match total {
-                Some(prev) => binary(prev, BinaryOp::Add, term),
-                None => term,
-            });
-        }
-        Ok(total.unwrap_or_else(|| UntypedExpr::Literal(ScalarValue::Float64(0.0))))
-    }
-
     pub(in crate::binder) fn eval_range_offset(
         self,
     ) -> exn::Result<goose_ir::RangeOffset, SqlError> {

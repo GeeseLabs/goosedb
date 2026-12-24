@@ -951,10 +951,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                 else {
                     return Ok(Vector::new_null(dt, len));
                 };
-                if ((op == BinaryOp::Div && !lt.is_float() && !rt.is_float())
-                    || op == BinaryOp::IntDiv)
-                    && y == 0.0
-                {
+                if op == BinaryOp::Div && !lt.is_float() && !rt.is_float() && y == 0.0 {
                     if nulls.as_ref().is_none_or(Bitmap::any_set) {
                         exn::bail!(VectorError::division_by_zero("Division by zero"));
                     }
@@ -1008,10 +1005,6 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                     BinaryOp::Sub => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] - y),
                     BinaryOp::Mul => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] * y),
                     BinaryOp::Div => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] / y),
-                    BinaryOp::IntDiv => goose_vector::AlignedBuffer::from_fn(len, |i| {
-                        let q = (slice[i] / y).trunc();
-                        if q == 0.0 { 0.0 } else { q }
-                    }),
                     BinaryOp::Mod => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] % y),
                     _ => unreachable!(),
                 };
@@ -1041,13 +1034,6 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                             exn::bail!(VectorError::division_by_zero("Division by zero"));
                         }
                         BinaryOp::Div => x / y,
-                        BinaryOp::IntDiv if y == 0.0 => {
-                            exn::bail!(VectorError::division_by_zero("Division by zero"));
-                        }
-                        BinaryOp::IntDiv => {
-                            let q = (x / y).trunc();
-                            if q == 0.0 { 0.0 } else { q }
-                        }
                         BinaryOp::Mod => x % y,
                         _ => unreachable!(),
                     }
@@ -1677,18 +1663,6 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                 BinaryOp::Sub => $out.extend_exact($pairs.map(|(a, b)| a - b)),
                 BinaryOp::Mul => $out.extend_exact($pairs.map(|(a, b)| a * b)),
                 BinaryOp::Div => $out.extend_exact($pairs.map(|(a, b)| a / b)),
-                BinaryOp::IntDiv => {
-                    for (i, (a, b)) in $pairs.enumerate() {
-                        $out.push(if $nulls.is_some_and(|valid| !valid.is_set(i)) {
-                            0.0
-                        } else if b == 0.0 {
-                            exn::bail!(VectorError::division_by_zero("Division by zero"));
-                        } else {
-                            let q = (a / b).trunc();
-                            if q == 0.0 { 0.0 } else { q }
-                        });
-                    }
-                }
                 BinaryOp::Mod => {
                     for (i, (a, b)) in $pairs.enumerate() {
                         $out.push(if $nulls.is_some_and(|valid| !valid.is_set(i)) {
@@ -1753,13 +1727,6 @@ fn eval_scalar_arith(
                         BinaryOp::Sub => a - b,
                         BinaryOp::Mul => a * b,
                         BinaryOp::Div => a / b,
-                        BinaryOp::IntDiv if b == 0.0 => {
-                            exn::bail!(VectorError::division_by_zero("Division by zero"));
-                        }
-                        BinaryOp::IntDiv => {
-                            let q = (a / b).trunc();
-                            if q == 0.0 { 0.0 } else { q }
-                        }
                         BinaryOp::Mod => a % b,
                         _ => unreachable!(),
                     })),

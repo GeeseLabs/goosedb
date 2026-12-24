@@ -287,14 +287,22 @@ fn write_expr(out: &mut String, expr: &SqlExpr) -> Option<()> {
             write_expr(out, expr)?;
             out.push(')');
         }
-        ExprKind::Floor { expr, .. } => {
+        ExprKind::Floor { expr, field } => {
             out.push_str("FLOOR(");
             write_expr(out, expr)?;
+            if *field != DateTimeField::NoDateTime {
+                out.push_str(" TO ");
+                out.push_str(datetime_field_str(*field));
+            }
             out.push(')');
         }
-        ExprKind::Ceil { expr, .. } => {
+        ExprKind::Ceil { expr, field } => {
             out.push_str("CEIL(");
             write_expr(out, expr)?;
+            if *field != DateTimeField::NoDateTime {
+                out.push_str(" TO ");
+                out.push_str(datetime_field_str(*field));
+            }
             out.push(')');
         }
         ExprKind::Position { expr, r#in } => {
@@ -539,7 +547,7 @@ fn binary_op_str(op: BinaryOperator) -> &'static str {
         BinaryOperator::Minus => "-",
         BinaryOperator::Multiply => "*",
         BinaryOperator::Divide => "/",
-        BinaryOperator::IntegerDivide => "//",
+        BinaryOperator::IntegerDivide => "DIV",
         BinaryOperator::Modulo => "%",
         BinaryOperator::Eq => "=",
         BinaryOperator::NotEq => "<>",

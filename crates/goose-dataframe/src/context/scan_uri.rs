@@ -25,7 +25,7 @@ use crate::error::DataFrameError;
 
 const MAX_ADHOC_SOURCES: usize = 64;
 
-fn cache_adhoc_source(
+pub(in crate::context) fn cache_adhoc_source(
     cache: &mut HashMap<String, Arc<dyn TableSource>>,
     name: &str,
     source: Arc<dyn TableSource>,

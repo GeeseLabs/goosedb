@@ -153,9 +153,10 @@ pub trait SchemaProvider {
 
     /// Returns whether session-local `CREATE TEMP VIEW` definitions may reference local paths
     /// or table functions. Persisted catalog `CREATE VIEW` definitions always require named
-    /// catalog relations.
+    /// catalog relations. Defaults to `false` (fail-closed); providers that enforce session
+    /// local-path policies opt in explicitly.
     fn allow_temp_view_local_sources(&self) -> bool {
-        true
+        false
     }
 
     /// Validates mount-level write access before planning a named table mutation.

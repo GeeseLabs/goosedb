@@ -503,76 +503,6 @@ impl SqlBinder<'_> {
             .as_ref()
             .map(|p| self.lower_expr(p, scope, aliases).map(Box::new))
             .transpose()?;
-        if fname == "QUANTILE_CONT" {
-            if args_list.len() != 2 {
-                exn::bail!(SqlError::signature(format!(
-                    "Function QUANTILE_CONT expects 2 arguments, got {}",
-                    args_list.len()
-                )));
-            }
-            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(raw_q)) = &args_list[1]
-                && let Some(elements) = unwrap_array_literal(raw_q)
-            {
-                if filter
-                    .as_deref()
-                    .is_some_and(|e| self.specials.borrow().untyped_contains_special(e))
-                {
-                    exn::bail!(SqlError::invalid_sql(
-                        "FILTER expects a Boolean predicate without aggregate, window, or GROUPING functions"
-                    ));
-                }
-                let x = args.into_iter().next().expect("QUANTILE_CONT value arg");
-                let mut quantiles = Vec::with_capacity(elements.len());
-                for elem in elements {
-                    let q = self.lower_expr(elem, scope, aliases)?;
-                    quantiles.push(UntypedExpr::Aggregate {
-                        func: AggFunc::PercentileCont,
-                        order_by: Vec::new(),
-                        args: vec![x.clone(), q],
-                        distinct,
-                        ignore_nulls,
-                        limit,
-                        filter: filter.clone(),
-                    });
-                }
-                if quantiles.is_empty() {
-                    let schema = self.schema_with_specials(&scope.schema());
-                    let checked = goose_function::type_check(x.clone(), &schema)
-                        .map_err(SqlError::from_function)?;
-                    let dt = checked.get_type();
-                    if !dt.is_numeric() && dt != DataType::Null {
-                        exn::bail!(SqlError::invalid_sql(format!(
-                            "Invalid arguments for QUANTILE_CONT: expected numeric value, got {dt}"
-                        )));
-                    }
-                }
-                let count = UntypedExpr::Aggregate {
-                    func: AggFunc::Count,
-                    order_by: Vec::new(),
-                    args: vec![x],
-                    distinct: false,
-                    ignore_nulls: false,
-                    limit: None,
-                    filter,
-                };
-                return Ok(UntypedExpr::Case {
-                    operand: None,
-                    when_then: vec![(
-                        UntypedExpr::BinaryExpr {
-                            left: Box::new(count),
-                            op: BinaryOp::Eq,
-                            right: Box::new(UntypedExpr::Literal(ScalarValue::Int64(0))),
-                        },
-                        UntypedExpr::Literal(ScalarValue::Null(DataType::Variant)),
-                    )],
-                    else_expr: Some(Box::new(UntypedExpr::ScalarFunction {
-                        func: ScalarFunc::MakeArray,
-                        args: quantiles,
-                    })),
-                });
-            }
-            ensure_arity_untyped(fname, &args, 2)?;
-        }
         if let Some(keys) = clause_order_by {
             for key in keys {
                 order_by.push(UntypedSortExpr {
@@ -660,28 +590,6 @@ impl SqlBinder<'_> {
                 func: ScalarFunc::DateBin,
                 args,
             });
-        }
-        if fname == "EPOCH" {
-            let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = args_list else {
-                exn::bail!(SqlError::signature(format!(
-                    "Function EPOCH expects 1 arguments, got {}",
-                    args_list.len()
-                )));
-            };
-            return self.lower_epoch(arg, scope, aliases);
-        }
-        if fname == "DATE_PART"
-            && let [
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(unit_expr)),
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(val_expr)),
-            ] = args_list
-            && matches!(
-                self.lower_expr(unit_expr, scope, aliases)?,
-                UntypedExpr::Literal(ScalarValue::Utf8(ref unit))
-                    if unit.trim().eq_ignore_ascii_case("epoch")
-            )
-        {
-            return self.lower_epoch(val_expr, scope, aliases);
         }
         let spec = scalar_function_spec(fname);
         if spec.is_none()
@@ -827,16 +735,6 @@ impl SqlBinder<'_> {
     }
 }
 
-fn unwrap_array_literal(mut expr: &SqlExpr) -> Option<&[SqlExpr]> {
-    loop {
-        match &expr.kind {
-            ExprKind::Nested(inner) => expr = inner,
-            ExprKind::Array(items) => return Some(items.as_slice()),
-            _ => return None,
-        }
-    }
-}
-
 fn aggregate_func_kind(name: &str) -> Option<AggFunc> {
     Some(match name {
         "COUNT" => AggFunc::Count,
@@ -863,13 +761,13 @@ fn aggregate_func_kind(name: &str) -> Option<AggFunc> {
         "APPROX_PERCENTILE" => AggFunc::ApproxPercentile,
         "APPROX_QUANTILE" => AggFunc::ApproxQuantile,
         "APPROX_QUANTILES" => AggFunc::ApproxQuantiles,
-        "BIT_AND" | "BIT_AND_AGG" => AggFunc::BitAndAgg,
-        "BIT_OR" | "BIT_OR_AGG" => AggFunc::BitOrAgg,
-        "BIT_XOR" | "BIT_XOR_AGG" => AggFunc::BitXorAgg,
+        "BIT_AND_AGG" => AggFunc::BitAndAgg,
+        "BIT_OR_AGG" => AggFunc::BitOrAgg,
+        "BIT_XOR_AGG" => AggFunc::BitXorAgg,
         "MEDIAN" => AggFunc::Median,
         "MODE" => AggFunc::Mode,
         "PERCENTILE_DISC" => AggFunc::PercentileDisc,
-        "PERCENTILE_CONT" | "QUANTILE_CONT" => AggFunc::PercentileCont,
+        "PERCENTILE_CONT" => AggFunc::PercentileCont,
         _ => return None,
     })
 }
@@ -905,7 +803,6 @@ fn scalar_function_spec(name: &str) -> Option<(ScalarFunc, Option<usize>)> {
         "CEILING" => "CEIL",
         "POW" => "POWER",
         "CHAR_LENGTH" => "LENGTH",
-        "LIST_CONTAINS" => "ARRAY_CONTAINS",
         other => other,
     };
     let func = ScalarFunc::from_name(canonical)?;
@@ -914,15 +811,15 @@ fn scalar_function_spec(name: &str) -> Option<(ScalarFunc, Option<usize>)> {
         ExtractYear | Substring | ConcatStrict | Like | Round | ExtractMonth | ExtractDay
         | SamplePriority | MakeArray | DateBin | TimeBucket | ExtractEpoch | DateParse
         | VariantGet | VariantGetStr | VariantGetField | VariantGetFieldStr | IsNullValue
-        | JsonExtractScalar => return None,
+        | JsonExtractString | JsonExtractScalar => return None,
         Pi | Random | Uuid | UuidV7 => Some(0),
         FromUnixtime | Upper | Lower | Length | OctetLength | Hex | Unhex | Abs | ParseJson
         | TryParseJson | ToJson | VariantTypeof | ArrayLength | ObjectKeys | StripNullValues
         | JsonValid | ArrayCompact | ArrayDistinct | EpochMs | Md5 | Sha256 | Base64Encode
         | Base64Decode | TryBase64Decode | ZeroIfNull | NullIfZero | Cbrt | Sin | Cos | Tan
         | Asin | Acos | Atan | Degrees | Radians | IsNan | IsInf => Some(1),
-        ArrayElement | MakeMap | NullIf | JsonExtract | JsonExtractString | ArrayContains
-        | ArrayPosition | ArrayToString | ArraysOverlap | Log | Div0 | Atan2 => Some(2),
+        ArrayElement | MakeMap | NullIf | JsonExtract | ArrayContains | ArrayPosition
+        | ArrayToString | ArraysOverlap | Log | Div0 | Atan2 => Some(2),
         ArraySlice | MakeDate => Some(3),
         WidthBucket => Some(4),
         MakeTimestamp => Some(6),
@@ -961,19 +858,13 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
         "APPROX_PERCENTILE",
         "APPROX_QUANTILE",
         "APPROX_QUANTILES",
-        "BIT_AND",
         "BIT_AND_AGG",
-        "BIT_OR",
         "BIT_OR_AGG",
-        "BIT_XOR",
         "BIT_XOR_AGG",
         "MEDIAN",
         "MODE",
         "PERCENTILE_DISC",
         "PERCENTILE_CONT",
-        "QUANTILE_CONT",
-        "EPOCH",
-        "LIST_CONTAINS",
         "RANK",
         "DENSE_RANK",
         "ROW_NUMBER",
@@ -1015,6 +906,7 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
                 | ScalarFunc::VariantGetField
                 | ScalarFunc::VariantGetFieldStr
                 | ScalarFunc::IsNullValue
+                | ScalarFunc::JsonExtractString
                 | ScalarFunc::JsonExtractScalar
         ) {
             return None;

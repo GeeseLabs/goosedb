@@ -27,18 +27,9 @@ pub fn arithmetic_type(a: &DataType, op: BinaryOp, b: &DataType) -> Option<DataT
     if op == BinaryOp::IntDiv {
         if [a, b]
             .iter()
-            .any(|t| !t.is_numeric() && **t != DataType::Null)
+            .any(|t| parts(t).is_none() && **t != DataType::Null)
         {
             return None;
-        }
-        if a.is_float() || b.is_float() {
-            return if matches!(a, DataType::Float32 | DataType::Null)
-                && matches!(b, DataType::Float32 | DataType::Null)
-            {
-                Some(DataType::Float32)
-            } else {
-                Some(DataType::Float64)
-            };
         }
         return if matches!(a, DataType::Decimal(..)) || matches!(b, DataType::Decimal(..)) {
             Some(DataType::Decimal(38, 0))
@@ -99,10 +90,9 @@ pub fn arithmetic(a: &ScalarValue, op: BinaryOp, b: &ScalarValue) -> Result<Scal
         else {
             unreachable!()
         };
-        if (op == BinaryOp::Div
+        if op == BinaryOp::Div
             && coefficient(a).is_some()
-            && coefficient(b).is_some_and(|(c, _)| c == 0))
-            || (op == BinaryOp::IntDiv && y == 0.0)
+            && coefficient(b).is_some_and(|(c, _)| c == 0)
         {
             return Err(IrError::division_by_zero("Division by zero"));
         }
@@ -111,10 +101,6 @@ pub fn arithmetic(a: &ScalarValue, op: BinaryOp, b: &ScalarValue) -> Result<Scal
             BinaryOp::Sub => x - y,
             BinaryOp::Mul => x * y,
             BinaryOp::Div => x / y,
-            BinaryOp::IntDiv => {
-                let q = (x / y).trunc();
-                if q == 0.0 { 0.0 } else { q }
-            }
             BinaryOp::Mod => x % y,
             _ => return Err(IrError::type_mismatch("Expected arithmetic")),
         }));
