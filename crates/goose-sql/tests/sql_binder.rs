@@ -2064,7 +2064,7 @@ fn copy_from_pushes_column_types_and_read_csv_supports_columns_option() {
     }
     impl SchemaProvider for CaptureCatalog {
         fn table_schema(&self, name: &str) -> Option<Schema> {
-            (name == "orders").then(|| self.target_schema.clone())
+            matches!(name, "orders" | "./a.csv").then(|| self.target_schema.clone())
         }
         fn sink_target(&self, name: &str) -> Option<SinkTableTarget> {
             (name == "orders").then(|| SinkTableTarget {
@@ -2179,6 +2179,41 @@ fn copy_from_pushes_column_types_and_read_csv_supports_columns_option() {
             ("column_type_pos".into(), "Decimal(18,4)".into()),
         ]
     );
+    drop(specs);
+
+    // Negative: derived subqueries, column-renaming aliases, and WHERE subqueries must NOT leak
+    // outer INSERT column type hints onto inner CSV scans.
+    sql_to_plan(
+        "INSERT INTO orders (amount, zip) SELECT * FROM (SELECT zip, amount FROM './a.csv') sub",
+        &catalog,
+    )
+    .unwrap();
+    sql_to_plan(
+        "INSERT INTO orders (amount, zip) SELECT * FROM (SELECT zip, amount FROM read_csv('./a.csv')) sub",
+        &catalog,
+    )
+    .unwrap();
+    sql_to_plan(
+        "INSERT INTO orders BY NAME SELECT * FROM read_csv('./a.csv') AS t(amount, zip)",
+        &catalog,
+    )
+    .unwrap();
+    sql_to_plan(
+        "INSERT INTO orders BY NAME SELECT * FROM orders WHERE zip IN (SELECT zip FROM read_csv('./a.csv'))",
+        &catalog,
+    )
+    .unwrap();
+    let specs = catalog.captured.borrow();
+    assert_eq!(specs.len(), 11);
+    for idx in 8..11 {
+        let TableFunctionSpec::File { options, .. } = &specs[idx] else {
+            panic!("expected File spec at {idx}");
+        };
+        assert!(
+            options.is_empty(),
+            "unexpected leaked CSV hint at {idx}: {options:?}"
+        );
+    }
 
     // Validation: duplicate columns/types, duplicate keys, non-map, and invalid SQL type fail.
     for bad in [

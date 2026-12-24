@@ -1361,6 +1361,21 @@ fn is_passthrough_select_star(query: &crate::syntax::ast::Query) -> bool {
     {
         return false;
     }
+    if !matches!(
+        &select.from[0].relation,
+        crate::syntax::ast::TableFactor::Table {
+            name,
+            alias,
+            args,
+            sample: None,
+            version: None,
+            ..
+        } if alias.as_ref().is_none_or(|a| a.columns.is_empty())
+            && (args.is_some()
+                || matches!(name.0.as_slice(), [part] if part.quote_style == Some('\'')))
+    ) {
+        return false;
+    }
     matches!(
         &select.projection[0],
         crate::syntax::ast::SelectItem::Wildcard(opts)

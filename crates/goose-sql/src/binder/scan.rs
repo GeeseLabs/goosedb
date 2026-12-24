@@ -749,6 +749,7 @@ impl SqlBinder<'_> {
         &mut self,
         factor: &TableFactor,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
+        let insert_csv_hint = self.insert_csv_hint.take();
         if matches!(
             factor,
             TableFactor::Table {
@@ -923,7 +924,7 @@ impl SqlBinder<'_> {
                 } else {
                     bind_file_table_function(self.provider, &func_name, &table_args.args)?
                 };
-                if let Some(hint) = self.insert_csv_hint.take() {
+                if let Some(hint) = insert_csv_hint {
                     apply_insert_csv_hint(&mut spec, &hint);
                 }
                 let resolved = self
@@ -947,7 +948,7 @@ impl SqlBinder<'_> {
                 if matches!(name.0.as_slice(), [part] if part.quote_style == Some('\'')) {
                     self.provider.validate_source_read()?;
                     let location = crate::syntax::quoted_location(&raw_name)?;
-                    if let Some(hint) = self.insert_csv_hint.take()
+                    if let Some(hint) = insert_csv_hint
                         && let Some(kind) = super::etl::infer_copy_from_format(&location)
                         && matches!(kind.as_str(), "csv" | "tsv")
                     {
