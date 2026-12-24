@@ -123,13 +123,18 @@ fn compute_reachability(n: usize, edges: &[Vec<usize>]) -> Vec<Vec<bool>> {
     }
     for k in 0..n {
         for i in 0..n {
-            if !reach[i][k] {
+            if !reach[i][k] || i == k {
                 continue;
             }
-            for j in 0..n {
-                if reach[k][j] {
-                    reach[i][j] = true;
-                }
+            let (row_i, row_k) = if i < k {
+                let (head, tail) = reach.split_at_mut(k);
+                (&mut head[i], &tail[0])
+            } else {
+                let (head, tail) = reach.split_at_mut(i);
+                (&mut tail[0], &head[k])
+            };
+            for (dst, &src) in row_i.iter_mut().zip(row_k.iter()) {
+                *dst |= src;
             }
         }
     }
@@ -166,11 +171,11 @@ fn merge_preserves_acyclic(a: usize, b: usize, reach: &[Vec<bool>]) -> bool {
     if reach[a][b] || reach[b][a] {
         return false;
     }
-    for k in 0..reach.len() {
+    for (k, row_k) in reach.iter().enumerate() {
         if k == a || k == b {
             continue;
         }
-        if (reach[a][k] && reach[k][b]) || (reach[b][k] && reach[k][a]) {
+        if (reach[a][k] && row_k[b]) || (reach[b][k] && row_k[a]) {
             return false;
         }
     }

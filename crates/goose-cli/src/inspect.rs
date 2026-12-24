@@ -238,7 +238,7 @@ fn scan(
             Column {
                 field,
                 null_count: stat.nulls,
-                null_fraction: (row_count > 0).then(|| stat.nulls as f64 / row_count as f64),
+                null_fraction: (row_count > 0).then_some(stat.nulls as f64 / row_count as f64),
                 min,
                 max,
             }

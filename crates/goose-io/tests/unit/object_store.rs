@@ -204,28 +204,28 @@ fn cancelled_request_preserves_live_metrics_across_reset() {
         assert_eq!(metrics.snapshot().bytes_transferred, 0);
 
         let limiter = AsyncTokenBucket::new(1.0);
-        let mut transfer = Box::pin(limiter.transfer(60_000_000));
-        assert!(
-            transfer
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        let mut middle = Box::pin(limiter.transfer(60_000_000));
-        let mut next = Box::pin(limiter.transfer(1));
-        assert!(
-            middle
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        assert!(
-            next.as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        drop(middle);
-        drop(transfer);
+        let mut next = std::pin::pin!(limiter.transfer(1));
+        {
+            let mut transfer = std::pin::pin!(limiter.transfer(60_000_000));
+            assert!(
+                transfer
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            let mut middle = std::pin::pin!(limiter.transfer(60_000_000));
+            assert!(
+                middle
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(
+                next.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
         tokio::time::timeout(Duration::from_secs(1), next)
             .await
             .unwrap()
