@@ -217,11 +217,11 @@ impl ObjectStore for RotatingStore {
             use std::task::Poll;
             let _serial = self.serial.lock().await;
             let occupied = self.slots.acquire(1).await;
-            let mut request = Box::pin(
+            let mut request = std::pin::pin!(
                 self.operator
                     .read_with(key)
                     .range(start..start + len as u64)
-                    .into_future(),
+                    .into_future()
             );
             poll_fn(|cx| {
                 assert!(
