@@ -309,10 +309,13 @@ async fn unified_error_envelope_matches_across_query_jobs_and_job_record_without
 #[tokio::test]
 async fn decimal_parameters_preserve_json_digits() {
     let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
-    let body = br#"{"sql":"SELECT $plain, $fixed, $auto","params":{
+    let body = br#"{"sql":"SELECT $plain, $fixed, $auto, $big_int, $small_int, $sci","params":{
         "plain":12345678901234567890.1234,
         "fixed":{"type":"DECIMAL(24,4)","value":12345678901234567890.1234},
-        "auto":{"type":"DECIMAL","value":-12345678901234567890.123400}
+        "auto":{"type":"DECIMAL","value":-12345678901234567890.123400},
+        "big_int":123456789012345678901234,
+        "small_int":42,
+        "sci":1.5e2
     }}"#;
     let reply = http_request(
         "POST",
@@ -329,7 +332,10 @@ async fn decimal_parameters_preserve_json_digits() {
         json!([
             "12345678901234567890.1234",
             "12345678901234567890.1234",
-            "-12345678901234567890.123400"
+            "-12345678901234567890.123400",
+            "123456789012345678901234",
+            42,
+            150.0
         ])
     );
     server.stop().await;
