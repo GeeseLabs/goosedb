@@ -439,8 +439,9 @@ impl<'a> Session<'a> {
         self.check_transaction(command.as_ref())?;
         let formats = Formats::default();
         if let Some(command) = command {
-            if let Some(name) = command.column() {
-                self.wire.row_description(&[Column::text(name)], &formats);
+            let columns: Vec<Column> = command.columns().into_iter().map(Column::text).collect();
+            if !columns.is_empty() {
+                self.wire.row_description(&columns, &formats);
             }
             return self.session_command(&command);
         }
@@ -547,11 +548,13 @@ impl<'a> Session<'a> {
                 }
             }
             Command::Show(_) | Command::Constant(_) => {
-                let value = self.probe(command);
+                let values = self.probe_row(command);
                 self.wire.send(b'D', |out| {
-                    out.extend_from_slice(&1_i16.to_be_bytes());
-                    out.extend_from_slice(&(value.len() as i32).to_be_bytes());
-                    out.extend_from_slice(value.as_bytes());
+                    out.extend_from_slice(&(values.len() as i16).to_be_bytes());
+                    for value in values {
+                        out.extend_from_slice(&(value.len() as i32).to_be_bytes());
+                        out.extend_from_slice(value.as_bytes());
+                    }
                 });
             }
             Command::Nothing(_) | Command::TypeLookup => {}
@@ -567,21 +570,31 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn probe(&self, command: &Command) -> String {
-        match command {
-            Command::Show(TRANSACTION_READ_ONLY) => {
-                let read_only = self.read_only_transaction || self.client.settings.read_only;
-                if read_only { "on" } else { "off" }.to_owned()
-            }
-            Command::Show(name) => self.client.settings.get(name).to_owned(),
-            Command::Constant(Probe::Version) => format!(
+    fn probe_value(&self, probe: Probe) -> String {
+        match probe {
+            Probe::Version => format!(
                 "PostgreSQL {} on goose",
                 self.client.settings.get("server_version")
             ),
-            Command::Constant(Probe::Database) => self.client.database.clone(),
-            Command::Constant(Probe::Schema) => "main".to_owned(),
-            Command::Constant(Probe::User) => self.client.user.clone(),
-            _ => String::new(),
+            Probe::Database => self.client.database.clone(),
+            Probe::Schema => "main".to_owned(),
+            Probe::User => self.client.user.clone(),
+            Probe::Unlock => String::new(),
+        }
+    }
+
+    fn probe_row(&self, command: &Command) -> Vec<String> {
+        match command {
+            Command::Show(TRANSACTION_READ_ONLY) => {
+                let read_only = self.read_only_transaction || self.client.settings.read_only;
+                vec![if read_only { "on" } else { "off" }.to_owned()]
+            }
+            Command::Show(name) => vec![self.client.settings.get(name).to_owned()],
+            Command::Constant(probes) => probes
+                .iter()
+                .map(|col| self.probe_value(col.probe))
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -829,11 +842,12 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         if !matches!(prepared.statement, Statement::Query) {
-            let column = match &prepared.statement {
-                Statement::Session(command) => command.column(),
-                _ => None,
+            let columns = match &prepared.statement {
+                Statement::Session(command) => {
+                    command.columns().into_iter().map(Column::text).collect()
+                }
+                _ => Vec::new(),
             };
-            let columns = column.map(Column::text).into_iter().collect();
             prepared.described = Some(Arc::new(columns));
             return Ok(());
         }

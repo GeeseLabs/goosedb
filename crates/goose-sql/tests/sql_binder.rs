@@ -785,6 +785,10 @@ fn syntax_validation_shares_custom_forms_without_catalog_resolution() {
         "/* fixture */ CREATE OR REPLACE TEMPORARY TABLE t AS SELECT 1"
     ));
     assert!(mutates_temp_tables("DROP TEMP TABLE IF EXISTS t"));
+    assert!(mutates_temp_tables("CREATE TEMP VIEW v AS SELECT 1"));
+    assert!(mutates_temp_tables("DROP TEMP VIEW IF EXISTS v"));
+    assert!(!mutates_temp_tables("CREATE VIEW v AS SELECT 1"));
+    assert!(!mutates_temp_tables("DROP VIEW IF EXISTS v"));
     assert!(!mutates_temp_tables(
         "EXPLAIN CREATE TEMP TABLE IF NOT EXISTS t (x INT) AS SELECT 1"
     ));

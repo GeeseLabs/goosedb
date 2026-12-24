@@ -584,6 +584,7 @@ fn restricted_control_plane_rejects_temp_view_local_paths_at_bind_time() {
     let path_str = parquet_path.to_str().unwrap();
 
     let restricted = ControlPlane::new(ControlPlaneConfig {
+        mode: "test".into(),
         allow_local_paths: false,
         ..Default::default()
     });
@@ -600,6 +601,7 @@ fn restricted_control_plane_rejects_temp_view_local_paths_at_bind_time() {
     assert_eq!(exec_err.code, ErrorCode::AccessDenied);
 
     let local = ControlPlane::new(ControlPlaneConfig {
+        mode: "test".into(),
         allow_local_paths: true,
         ..Default::default()
     });

@@ -570,7 +570,7 @@ async fn result_formats_and_workspace_bound_retries() {
         rejected["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("Stateless HTTP"),
+            .contains("Stateless serve"),
         "{rejected}"
     );
     assert!(rejected.get("job_id").is_none(), "{rejected}");
