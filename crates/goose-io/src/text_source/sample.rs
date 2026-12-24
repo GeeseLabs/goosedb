@@ -53,6 +53,15 @@ fn options_fit(path: &str, opts: &TextScanOptions) -> bool {
             n.saturating_add(size_of::<String>())
                 .saturating_add(s.len())
         }))
+        .saturating_add(opts.column_types.iter().fold(0usize, |n, (k, _)| {
+            n.saturating_add(size_of::<(String, goose_ir::DataType)>())
+                .saturating_add(k.len())
+        }))
+        .saturating_add(
+            opts.positional_column_types
+                .len()
+                .saturating_mul(size_of::<goose_ir::DataType>()),
+        )
         <= MAX_ENTRY_BYTES / 2
 }
 
@@ -151,8 +160,15 @@ pub(super) fn sample_file(
     let document = *entry
         .json_document
         .get_or_init(|| document::detect(&sample));
-    let fields =
-        infer_schema_from_sample(format, &sample, options, record_limit, truncated, document)?;
+    let fields = infer_schema_from_sample(
+        format,
+        &sample,
+        options,
+        record_limit,
+        truncated,
+        document,
+        &entry.key,
+    )?;
     if let (Some(cache), Some(key)) = (cache, cache_key)
         && fields_fit(&fields)
         && crate::caching::file_version(path).ok() == Some(key.version)

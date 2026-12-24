@@ -138,18 +138,23 @@ fn names(i: Grammar<'_>) -> Parsed<'_, Vec<ObjectName>> {
 fn insert(i: Grammar<'_>) -> Parsed<'_, Statement> {
     // A parenthesized query starts the source, whereas a name starts the optional column list.
     let query_start = rule! { "WITH" | "SELECT" | "VALUES" | "(" };
-    let columns = rule! { "(" ~ !#query_start ~ #names ~ ^")" }.map(|(_, _, names, _)| names);
+    let columns =
+        rule! { "(" ~ !#query_start ~ #names ~ ^")" }.map(|(_, _, names, _)| (names, false));
+    let by_name = rule! { "BY" ~ ^"NAME" }.map(|_| (Vec::new(), true));
+    let target_cols = rule! { #by_name | #columns };
     let options = storage::options;
-    let (rest, (_, mode, _, table, columns, props, source)) = rule! {
-        "INSERT" ~ ^("INTO" | "OVERWRITE") ~ "TABLE"? ~ ^#name ~ #columns? ~ ("WITH" ~ #options)? ~ ^#query : "INSERT"
+    let (rest, (_, mode, _, table, target_cols, props, source)) = rule! {
+        "INSERT" ~ ^("INTO" | "OVERWRITE") ~ "TABLE"? ~ ^#name ~ #target_cols? ~ ("WITH" ~ #options)? ~ ^#query : "INSERT"
     }
     .parse(i)?;
+    let (columns, by_name) = target_cols.unwrap_or_default();
     Ok((
         rest,
         Statement::Insert {
             options: props.map(|(_, opts)| opts).unwrap_or_default(),
             table,
-            columns: columns.unwrap_or_default(),
+            columns,
+            by_name,
             source: Box::new(source),
             overwrite: mode.word("OVERWRITE"),
         },

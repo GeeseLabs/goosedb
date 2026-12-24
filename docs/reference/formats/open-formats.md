@@ -104,6 +104,7 @@ SELECT CAST(payload['route'] AS VARCHAR) AS route, COUNT(*) FROM read_json('./ev
 | `escape` | CSV, TSV | doubled quote | Single-byte escape character inside quoted fields |
 | `sample_size` | CSV, TSV | `8192` | Maximum rows sampled during schema inference |
 | `all_varchar` | CSV, TSV | `false` | Disable type inference and bind every column as `Utf8` |
+| `columns` / `types` | CSV, TSV | none | Per-column SQL type overrides as a map literal, e.g. `columns => {'order_no': 'VARCHAR', 'amount': 'DECIMAL(18, 4)'}` |
 | `null_padding` | CSV, TSV | `false` | Pad short rows with trailing `NULL` columns |
 | `header` | CSV, TSV | `true` | `false` generates column names `column0`, `column1`, ... |
 | `nullstr` / `null` | CSV, TSV | `""` & `"null"` | String or list of extra `NULL` markers (quoted strings in `Utf8` columns remain text) |

@@ -55,7 +55,7 @@ pub(crate) async fn copy(args: crate::cli::CopyArgs) -> exn::Result<(), CliError
         .collect::<Vec<_>>()
         .join(".");
     let prefix = if args.append {
-        format!("INSERT INTO {quoted_target}")
+        format!("INSERT INTO {quoted_target} BY NAME")
     } else {
         let replace = if args.overwrite { " OR REPLACE" } else { "" };
         format!("CREATE{replace} TABLE {quoted_target} AS")
@@ -71,7 +71,104 @@ pub(crate) async fn copy(args: crate::cli::CopyArgs) -> exn::Result<(), CliError
         },
         ..Default::default()
     };
-    run_sql(sql, Some(&format)).await
+    run_sql(
+        sql,
+        Some(&format),
+        args.append.then_some(quoted_target.as_str()),
+    )
+    .await
+}
+
+async fn describe_remote_column_types(
+    remote: &mut client::Remote,
+    quoted_target: &str,
+) -> std::collections::BTreeMap<String, goose_ir::DataType> {
+    let cancel = AtomicBool::new(false);
+    let mut column_types = std::collections::BTreeMap::new();
+    let Ok(client::RemoteStructuredOutcome::Output(output)) = remote
+        .execute_structured(
+            &format!("DESCRIBE {quoted_target}"),
+            &cancel,
+            &mut |_, _, _| {},
+        )
+        .await
+    else {
+        return column_types;
+    };
+    for batch in &output.batches {
+        for row in 0..batch.num_rows {
+            let values = batch.get_row(row);
+            if let [
+                goose_ir::ScalarValue::Utf8(name),
+                goose_ir::ScalarValue::Utf8(ty),
+                ..,
+            ] = values.as_slice()
+                && let Ok(dt) = goose_io::TextScanOptions::parse_column_type(ty)
+            {
+                column_types.insert(name.clone(), dt);
+            }
+        }
+    }
+    column_types
+}
+
+fn stage_typed_csv_as_parquet(
+    source_path: &str,
+    format: &str,
+    column_types: std::collections::BTreeMap<String, goose_ir::DataType>,
+) -> exn::Result<(tempfile::NamedTempFile, Option<tempfile::NamedTempFile>), CliError> {
+    use goose_io::TableSource as _;
+
+    let text_format = match format {
+        "tsv" => goose_io::TextFormat::Tsv,
+        _ => goose_io::TextFormat::Csv,
+    };
+    let mut stdin_tmp = None;
+    let csv_path = if source_path == "-" {
+        let mut file = tempfile::Builder::new()
+            .suffix(&format!(".{format}"))
+            .tempfile()
+            .map_err(repl::output_error)?;
+        std::io::copy(&mut input_file(source_path)?, &mut file).map_err(repl::output_error)?;
+        let path = file.path().to_string_lossy().into_owned();
+        stdin_tmp = Some(file);
+        path
+    } else {
+        source_path.to_owned()
+    };
+    let options = goose_io::TextScanOptions {
+        column_types,
+        allow_unmatched_column_types: true,
+        ..Default::default()
+    };
+    let source = goose_io::TextTableSource::open_locations_with_options(
+        "__goose_upload",
+        vec![csv_path],
+        Some(text_format),
+        options,
+        Default::default(),
+    )
+    .map_err(CliError::from_io)?;
+    let parquet_tmp = tempfile::Builder::new()
+        .suffix(".parquet")
+        .tempfile()
+        .map_err(repl::output_error)?;
+    let schema = source.schema();
+    let mut writer = goose_io::StreamingParquetWriter::new(parquet_tmp.path(), schema, 65_536)
+        .map_err(CliError::from_io)?;
+    let (morsels, _) = source
+        .plan_morsels(None, &[], 65_536)
+        .map_err(CliError::from_io)?;
+    for morsel in &morsels {
+        for batch in source
+            .read_morsel(morsel, 65_536)
+            .map_err(CliError::from_io)?
+        {
+            writer.write_batch(&batch).map_err(CliError::from_io)?;
+        }
+    }
+    writer.finish().map_err(CliError::from_io)?;
+    Ok((parquet_tmp, stdin_tmp))
 }
 
 fn input_format(path: &str, explicit: Option<&str>) -> exn::Result<String, CliError> {
@@ -150,10 +247,14 @@ async fn stage(
 }
 
 pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
-    run_sql(args, None).await
+    run_sql(args, None, None).await
 }
 
-async fn run_sql(args: SqlArgs, format: Option<&str>) -> exn::Result<(), CliError> {
+async fn run_sql(
+    args: SqlArgs,
+    format: Option<&str>,
+    copy_append_target: Option<&str>,
+) -> exn::Result<(), CliError> {
     let stdin_inputs = args.inputs.iter().filter(|s| s.ends_with("=-")).count();
     if stdin_inputs > 1
         || (stdin_inputs == 1
@@ -379,16 +480,40 @@ async fn run_sql(args: SqlArgs, format: Option<&str>) -> exn::Result<(), CliErro
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?;
-            let remote = client::Remote::from_target(&target)?.with_workspace(spec)?;
+            let mut remote = client::Remote::from_target(&target)?.with_workspace(spec)?;
             let mut interrupt = repl::Interrupt::new()?;
+            let mut upload_format = format;
+            let mut _typed_stage: Vec<tempfile::NamedTempFile> = Vec::new();
             let result = async {
+                if let Some(quoted_target) = copy_append_target
+                    && let Some(fmt @ ("csv" | "tsv")) = format
+                    && let Some(source_path) = parsed_inputs.get("__goose_upload").cloned()
+                {
+                    let column_types =
+                        describe_remote_column_types(&mut remote, quoted_target).await;
+                    if !column_types.is_empty() {
+                        let fmt_owned = fmt.to_owned();
+                        let (parquet_tmp, stdin_tmp) = spawn_blocking_in_context(move || {
+                            stage_typed_csv_as_parquet(&source_path, &fmt_owned, column_types)
+                        })
+                        .await
+                        .map_err(|e| CliError::internal(format!("Upload staging failed: {e}")))??;
+                        let parquet_path = parquet_tmp.path().to_string_lossy().into_owned();
+                        _typed_stage.push(parquet_tmp);
+                        if let Some(tmp) = stdin_tmp {
+                            _typed_stage.push(tmp);
+                        }
+                        parsed_inputs.insert("__goose_upload".to_owned(), parquet_path);
+                        upload_format = Some("parquet");
+                    }
+                }
                 tokio::select! {
                     biased;
                     received = interrupt.recv() => {
                         received?;
                         exn::bail!(CliError::interrupted());
                     }
-                    result = stage(&remote, &mut parsed_inputs, &mut coordinator_id, format) => result?,
+                    result = stage(&remote, &mut parsed_inputs, &mut coordinator_id, upload_format) => result?,
                 }
                 let mut out = io::BufWriter::new(io::stdout());
                 for range in statements {
@@ -472,6 +597,19 @@ async fn run_sql(args: SqlArgs, format: Option<&str>) -> exn::Result<(), CliErro
             let path = crate::job::local_result_file(input, files, &job_cache).await?;
             *input = path.to_string_lossy().into_owned();
         }
+    }
+    if let Some(quoted_target) = copy_append_target
+        && let Some(fmt @ ("csv" | "tsv")) = format
+        && let Some(input) = parsed_inputs.remove("__goose_upload")
+    {
+        let path = goose_ir::GlobalContext::current()
+            .absolute_path(std::path::Path::new(&input))
+            .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
+        let reader = if fmt == "tsv" { "read_tsv" } else { "read_csv" };
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        script = Some(format!(
+            "INSERT INTO {quoted_target} BY NAME SELECT * FROM {reader}('{escaped}')"
+        ));
     }
     crate::drilldown::add_inputs(&mut spec, parsed_inputs, mode.render.drafts.as_deref())?;
     crate::job::bind_job_tables(&mut spec, files, &job_cache).await?;

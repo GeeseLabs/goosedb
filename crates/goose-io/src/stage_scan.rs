@@ -733,6 +733,8 @@ pub(crate) mod test_internal {
         pub key: String,
         pub file_len: Option<u64>,
         pub csv_stripes: Option<Vec<(u64, u64)>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub csv_stripe_start_lines: Option<Vec<usize>>,
         pub hive_values: Vec<WireScalar>,
     }
 

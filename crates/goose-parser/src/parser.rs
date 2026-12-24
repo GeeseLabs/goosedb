@@ -47,6 +47,11 @@ pub fn parse(sql: &str) -> ParseResult<Statement> {
     complete(sql, &tokens, statement::statement)
 }
 
+pub fn parse_data_type(sql: &str) -> ParseResult<DataType> {
+    let tokens = crate::lexer::grammar_tokens(sql)?;
+    complete(sql, &tokens, expression::ty)
+}
+
 pub fn catalog_command(sql: &str) -> ParseResult<Option<crate::catalog::CatalogCommand>> {
     let tokens = crate::lexer::grammar_tokens(sql)?;
     input::optional_complete(sql, &tokens, catalog::command)

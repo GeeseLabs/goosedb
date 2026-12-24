@@ -2910,51 +2910,57 @@ mod text_files {
             9,\"\"\"\",\"\"\n";
         let path = dir.write("quotes.csv", body.as_bytes());
         let expected = vec![
-            vec![int(1), text("a \"quoted\" word"), int(10)],
-            vec![int(2), text("comma, inside"), null(DataType::Int64)],
-            vec![int(3), text("multi\r\nline"), int(30)],
-            vec![int(4), text(""), int(40)],
-            vec![int(5), null(DataType::Utf8), int(50)],
-            vec![int(6), text("NULL"), int(60)],
-            vec![int(7), null(DataType::Utf8), int(70)],
-            vec![int(8), text("  spaced  "), int(80)],
-            vec![int(9), text("\""), null(DataType::Int64)],
+            vec![int(1), text("a \"quoted\" word"), text("10")],
+            vec![int(2), text("comma, inside"), null(DataType::Utf8)],
+            vec![int(3), text("multi\r\nline"), text("30")],
+            vec![int(4), text(""), text("40")],
+            vec![int(5), null(DataType::Utf8), text("50")],
+            vec![int(6), text("NULL"), text("60")],
+            vec![int(7), null(DataType::Utf8), text("70")],
+            vec![int(8), text("  spaced  "), text("80")],
+            vec![int(9), text("\""), text("")],
         ];
         let packed = dir.write("quotes.csv.gz", &gzip(body.as_bytes()));
         for (path, stripe) in [(&path, 1), (&path, 5), (&path, 1 << 20), (&packed, 1)] {
             let source = open(path, TextFormat::Csv, TextScanOptions::default(), stripe).unwrap();
             assert_eq!(
                 types(&source),
-                [DataType::Int64, DataType::Utf8, DataType::Int64]
+                [DataType::Int64, DataType::Utf8, DataType::Utf8]
             );
             expect_rows(&source, &expected, &format!("{path:?} stripe {stripe}"));
         }
 
-        // Short rows are padded with NULL; long rows are corrupt unless skipped.
+        // Short and long rows are corrupt by default (`null_padding = false`); explicit
+        // `null_padding = true` pads short rows with NULL.
         let ragged = dir.write("ragged.csv", b"a,b,c\n1,2\n3,4,5,6\n7,8,9\n");
         let sampled_late = csv_options(|o| o.sample_size = 1);
         assert!(open(&ragged, TextFormat::Csv, TextScanOptions::default(), 3).is_err());
-        expect_corruption(
-            &open(&ragged, TextFormat::Csv, sampled_late, 3).unwrap(),
-            "ragged",
-        );
-        let skip = csv_options(|o| o.ignore_errors = true);
+        assert!(open(&ragged, TextFormat::Csv, sampled_late, 3).is_err());
+        let skip_default = csv_options(|o| o.ignore_errors = true);
         expect_rows(
-            &open(&ragged, TextFormat::Csv, skip, 3).unwrap(),
+            &open(&ragged, TextFormat::Csv, skip_default, 3).unwrap(),
+            &vec![vec![int(7), int(8), int(9)]],
+            "ragged ignore_errors default null_padding=false",
+        );
+        let padded_skip = csv_options(|o| {
+            o.ignore_errors = true;
+            o.null_padding = true;
+        });
+        expect_rows(
+            &open(&ragged, TextFormat::Csv, padded_skip, 3).unwrap(),
             &vec![
                 vec![int(1), int(2), null(DataType::Int64)],
                 vec![int(7), int(8), int(9)],
             ],
-            "ragged ignore_errors",
+            "ragged ignore_errors with null_padding=true",
         );
-        let strict_width = csv_options(|o| {
-            o.ignore_errors = true;
-            o.null_padding = false;
+        let padded_late = csv_options(|o| {
+            o.sample_size = 1;
+            o.null_padding = true;
         });
-        expect_rows(
-            &open(&ragged, TextFormat::Csv, strict_width, 3).unwrap(),
-            &vec![vec![int(7), int(8), int(9)]],
-            "ragged without padding",
+        expect_corruption(
+            &open(&ragged, TextFormat::Csv, padded_late, 3).unwrap(),
+            "ragged long row with null_padding=true",
         );
 
         // An unterminated quote at EOF is corrupt; recovery resumes at the next line.
@@ -3010,11 +3016,6 @@ mod text_files {
                 ],
             ),
             (
-                &["18446744073709551616", "-9223372036854775809"],
-                DataType::Float64,
-                vec![f(18446744073709551616.0), f(-9223372036854775809.0)],
-            ),
-            (
                 &["1.5", "-0.0", "1e308", "-1E-400", "2E2"],
                 DataType::Float64,
                 vec![f(1.5), f(-0.0), f(1e308), f(-0.0), f(200.0)],
@@ -3049,22 +3050,76 @@ mod text_files {
             }
         }
 
-        // Non-finite and non-decimal spellings stay text, with whitespace and `+` trimmed for
-        // numbers.
+        // Pure integer spellings overflowing i64/u64 stay lossless Utf8 in CSV (never rounded to
+        // Float64), while JSON numbers without string quotes remain Float64.
+        let overflow_cells = ["18446744073709551616", "-9223372036854775809"];
+        let overflow_csv = dir.write(
+            "overflow.csv",
+            format!("v\n{}\n", overflow_cells.join("\n")).as_bytes(),
+        );
+        let overflow_src = open(
+            &overflow_csv,
+            TextFormat::Csv,
+            TextScanOptions::default(),
+            5,
+        )
+        .unwrap();
+        assert_eq!(types(&overflow_src), [DataType::Utf8]);
+        expect_rows(
+            &overflow_src,
+            &overflow_cells.iter().map(|s| vec![text(s)]).collect(),
+            "overflow csv lossless utf8",
+        );
+        let overflow_jsonl = dir.write(
+            "overflow.jsonl",
+            overflow_cells
+                .iter()
+                .map(|v| format!("{{\"v\":{v}}}\n"))
+                .collect::<String>()
+                .as_bytes(),
+        );
+        let overflow_json_src = open(
+            &overflow_jsonl,
+            TextFormat::Jsonl,
+            TextScanOptions::default(),
+            5,
+        )
+        .unwrap();
+        assert_eq!(types(&overflow_json_src), [DataType::Float64]);
+        expect_rows(
+            &overflow_json_src,
+            &vec![
+                vec![f(18446744073709551616.0)],
+                vec![f(-9223372036854775809.0)],
+            ],
+            "overflow jsonl float64",
+        );
+
+        // Non-finite, non-decimal, and leading-`+` spellings stay text, while ordinary numeric
+        // whitespace is trimmed for integer columns.
         let csv = dir.write(
             "words.csv",
-            b"w,n\nNaN, +5\nInfinity,7 \n-Infinity,\t-8\ninf,+0\n1e309,0\n0x10,1\n",
+            b"w,n,plus\nNaN, 5,+5\nInfinity,7 ,+0\n-Infinity,\t-8,+8613800138000\ninf,0,12\n1e309,0,34\n0x10,1,56\n",
         );
         let source = open(&csv, TextFormat::Csv, TextScanOptions::default(), 4).unwrap();
-        assert_eq!(types(&source), [DataType::Utf8, DataType::Int64]);
+        assert_eq!(
+            types(&source),
+            [DataType::Utf8, DataType::Int64, DataType::Utf8]
+        );
         expect_rows(
             &source,
-            &["NaN", "Infinity", "-Infinity", "inf", "1e309", "0x10"]
-                .iter()
-                .zip([5, 7, -8, 0, 0, 1])
-                .map(|(w, n)| vec![text(w), int(n)])
-                .collect(),
-            "non-finite words",
+            &[
+                ("NaN", 5, "+5"),
+                ("Infinity", 7, "+0"),
+                ("-Infinity", -8, "+8613800138000"),
+                ("inf", 0, "12"),
+                ("1e309", 0, "34"),
+                ("0x10", 1, "56"),
+            ]
+            .iter()
+            .map(|(w, n, p)| vec![text(w), int(*n), text(p)])
+            .collect(),
+            "non-finite and leading-plus words",
         );
 
         // Values past the inferred type beyond the sample are corrupt, never wrapped or saturated.

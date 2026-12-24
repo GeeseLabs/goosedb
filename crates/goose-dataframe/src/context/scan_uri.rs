@@ -673,6 +673,32 @@ fn parse_scan_uri_options(
                 .null_strings
                 .get_or_insert_with(Vec::new)
                 .push(percent_decode_scan_param(v)?),
+            "column_type" | "column_type_hint" if matches!(kind, "csv" | "tsv") => {
+                let decoded = percent_decode_scan_param(v)?;
+                let Some((col, ty_str)) = decoded.rsplit_once('=') else {
+                    exn::bail!(goose_io::IoError::invalid_sql(format!(
+                        "Invalid {k} scan option '{decoded}'"
+                    )));
+                };
+                if col.is_empty() {
+                    exn::bail!(goose_io::IoError::invalid_sql(format!(
+                        "Empty column name in {k} scan option"
+                    )));
+                }
+                if k == "column_type_hint" {
+                    text_options.allow_unmatched_column_types = true;
+                }
+                text_options.column_types.insert(
+                    col.to_owned(),
+                    goose_io::TextScanOptions::parse_column_type(ty_str)?,
+                );
+            }
+            "column_type_pos" if matches!(kind, "csv" | "tsv") => {
+                let decoded = percent_decode_scan_param(v)?;
+                text_options
+                    .positional_column_types
+                    .push(goose_io::TextScanOptions::parse_column_type(&decoded)?);
+            }
             _ => exn::bail!(goose_io::IoError::invalid_sql(format!(
                 "Unknown '{kind}' scan option '{k}'"
             ))),

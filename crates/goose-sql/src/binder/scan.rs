@@ -749,6 +749,7 @@ impl SqlBinder<'_> {
         &mut self,
         factor: &TableFactor,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
+        let insert_csv_hint = self.insert_csv_hint.take();
         if matches!(
             factor,
             TableFactor::Table {
@@ -909,7 +910,7 @@ impl SqlBinder<'_> {
                 let func_name = object_name_str(name).to_ascii_lowercase();
                 let is_range = matches!(func_name.as_str(), "range" | "generate_series");
                 let is_sample = sample::is_sample_table_function(&func_name);
-                let spec = if is_range || is_sample {
+                let mut spec = if is_range || is_sample {
                     if !matches!(ident_parts(name).as_slice(), [part] if !part.quoted) {
                         exn::bail!(SqlError::invalid_sql(format!(
                             "Unsupported table function '{name}'"
@@ -923,6 +924,9 @@ impl SqlBinder<'_> {
                 } else {
                     bind_file_table_function(self.provider, &func_name, &table_args.args)?
                 };
+                if let Some(hint) = insert_csv_hint {
+                    apply_insert_csv_hint(&mut spec, &hint);
+                }
                 let resolved = self
                     .provider
                     .resolve_table_function(&spec)?
@@ -944,6 +948,26 @@ impl SqlBinder<'_> {
                 if matches!(name.0.as_slice(), [part] if part.quote_style == Some('\'')) {
                     self.provider.validate_source_read()?;
                     let location = crate::syntax::quoted_location(&raw_name)?;
+                    if let Some(hint) = insert_csv_hint
+                        && let Some(kind) = super::etl::infer_copy_from_format(&location)
+                        && matches!(kind.as_str(), "csv" | "tsv")
+                    {
+                        let mut spec = TableFunctionSpec::File {
+                            format: kind,
+                            location: location.clone(),
+                            snapshot_id: None,
+                            timestamp_ms: None,
+                            options: Vec::new(),
+                        };
+                        apply_insert_csv_hint(&mut spec, &hint);
+                        if let Some(resolved) = self.provider.resolve_table_function(&spec)? {
+                            return self.bind_resolved_source_scan(
+                                resolved,
+                                alias.as_ref(),
+                                raw_name,
+                            );
+                        }
+                    }
                     let schema =
                         self.provider
                             .table_schema_checked(&location)?
@@ -1376,6 +1400,7 @@ fn bind_file_table_function(
         };
         let key = match (custom, name.as_str()) {
             (false, "null") => "nullstr",
+            (false, "types") => "columns",
             (false, "path" | "location") => "uri",
             (false, "snapshot") => "snapshot_id",
             (false, "from_snapshot") => "from_snapshot_id",
@@ -1470,6 +1495,38 @@ fn bind_file_table_function(
                     options.push((key.to_owned(), text_option_string(value, key)?.to_owned()));
                 }
             }
+            ("csv" | "tsv", "columns") => {
+                let ExprKind::Map(entries) = &expr.kind else {
+                    exn::bail!(SqlError::invalid_sql(
+                        "'columns' requires a map literal such as {'col': 'VARCHAR'}"
+                    ));
+                };
+                let mut seen_cols = HashSet::new();
+                for (col_expr, ty_expr) in entries {
+                    let col_name = match &col_expr.kind {
+                        ExprKind::Identifier(id) => id.value.as_str(),
+                        _ => text_option_string(col_expr, key)?,
+                    };
+                    if col_name.is_empty() {
+                        exn::bail!(SqlError::invalid_sql(
+                            "'columns' column name cannot be empty"
+                        ));
+                    }
+                    if !seen_cols.insert(col_name.to_ascii_lowercase()) {
+                        exn::bail!(SqlError::invalid_sql(format!(
+                            "Duplicate column override '{col_name}' in '{key}'"
+                        )));
+                    }
+                    let ty_raw = text_option_string(ty_expr, key)?;
+                    let parsed = goose_parser::parse_data_type(ty_raw).map_err(|e| {
+                        SqlError::invalid_sql(format!(
+                            "Invalid SQL type '{ty_raw}' for column '{col_name}': {e}"
+                        ))
+                    })?;
+                    let dt = super::expr::bind_data_type(&parsed)?;
+                    options.push(("column_type".to_owned(), format!("{col_name}={dt}")));
+                }
+            }
             _ => exn::bail!(SqlError::invalid_sql(format!(
                 "{func_name}() does not support named argument '{key}'"
             ))),
@@ -1495,6 +1552,44 @@ fn bind_file_table_function(
         timestamp_ms: None,
         options,
     })
+}
+
+fn apply_insert_csv_hint(spec: &mut TableFunctionSpec, hint: &super::InsertCsvHint) {
+    let TableFunctionSpec::File {
+        format, options, ..
+    } = spec
+    else {
+        return;
+    };
+    if !matches!(format.as_str(), "csv" | "tsv") {
+        return;
+    }
+    if options
+        .iter()
+        .any(|(k, v)| k == "all_varchar" && v == "true")
+        || options.iter().any(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "column_type" | "column_type_hint" | "column_type_pos"
+            )
+        })
+    {
+        return;
+    }
+    let header_false = options.iter().any(|(k, v)| k == "header" && v == "false");
+    match hint {
+        super::InsertCsvHint::ByName(cols) if !header_false => {
+            for (name, dt) in cols {
+                options.push(("column_type_hint".to_owned(), format!("{name}={dt}")));
+            }
+        }
+        super::InsertCsvHint::ByPosition(types) => {
+            for dt in types {
+                options.push(("column_type_pos".to_owned(), dt.to_string()));
+            }
+        }
+        super::InsertCsvHint::ByName(_) => {}
+    }
 }
 
 /// A column alias list may rename a prefix of the relation's columns, each to a distinct name.

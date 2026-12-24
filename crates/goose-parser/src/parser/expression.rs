@@ -306,6 +306,13 @@ macro_rules! word_choice {
     };
 }
 
+fn map_literal(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    let entry = rule! { #expr ~ ^":" ~ ^#expr }.map(|(k, _, v)| (k, v));
+    enclosed_list("{", "}", entry, true)
+        .map(ExprKind::Map)
+        .parse(i)
+}
+
 #[stacksafe::stacksafe]
 pub(super) fn prefix(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     let Some(t) = i.peek() else {
@@ -336,6 +343,7 @@ pub(super) fn prefix(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
         Kind::Symbol => match t.text {
             "(" => parenthesized(i),
             "[" => array().parse(i),
+            "{" => map_literal(i),
             "-" | "+" | "~" => unary(i),
             _ => value().parse(i),
         },
