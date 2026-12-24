@@ -1178,7 +1178,7 @@ fn result_cache_bypasses_nondeterministic_subqueries_and_handles_directory_sourc
     control
         .execute_sql(
             &format!(
-                "CREATE TABLE goose_dir_t (v BIGINT NOT NULL) USING GOOSE LOCATION '{}' AS SELECT 10 AS v",
+                "CREATE TABLE goose_dir_t USING GOOSE LOCATION '{}' AS SELECT 10 AS v",
                 goose_dir.display()
             ),
             None,

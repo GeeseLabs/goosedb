@@ -935,13 +935,10 @@ impl SqlBinder<'_> {
         let input = self.bind_query(&query)?;
         let input = if let Some(schema) = declared {
             align_ctas_schema(input, &schema)?
+        } else if !partition_columns.is_empty() {
+            bind_inferred_partitions(input, &partition_columns, &mut options)?
         } else {
-            let input = widen_ctas_nullability(input)?;
-            if !partition_columns.is_empty() {
-                bind_inferred_partitions(input, &partition_columns, &mut options)?
-            } else {
-                input
-            }
+            input
         };
         let mut spec = if temporary {
             let mut spec = SinkSpec::new(
@@ -1027,17 +1024,6 @@ fn align_ctas_schema(input: LogicalPlan, schema: &Schema) -> exn::Result<Logical
         exprs,
         schema: schema.with_global_ids(),
     })
-}
-
-fn widen_ctas_nullability(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError> {
-    let mut schema = input.schema();
-    if schema.fields.iter().all(|field| field.nullable) {
-        return Ok(input);
-    }
-    for field in &mut schema.fields {
-        field.nullable = true;
-    }
-    align_ctas_schema(input, &schema)
 }
 
 fn copy_positions(

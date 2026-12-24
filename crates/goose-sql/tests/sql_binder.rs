@@ -2301,16 +2301,33 @@ fn insert_by_name_aligns_columns_and_ctas_defaults_nullable() {
         "{missing_err}"
     );
 
-    // Schema-less CTAS defaults inferred columns to nullable = true.
-    let ctas = sql_to_plan(
-        "CREATE TEMP TABLE ctas_default AS SELECT 1 AS id, 'abc' AS label",
+    // Schema-less CTAS from a CSV/text scan inherits nullable = true from inferred text columns.
+    catalog.tables.insert(
+        "./day1.csv".into(),
+        Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("label", DataType::Utf8, true),
+        ]),
+    );
+    let ctas_csv = sql_to_plan(
+        "CREATE TEMP TABLE ctas_from_csv AS SELECT * FROM './day1.csv'",
         &catalog,
     )
     .unwrap();
-    let (input, _) = sink(&ctas);
+    let (input, _) = sink(&ctas_csv);
     assert!(input.schema().fields.iter().all(|f| f.nullable));
 
-    // Explicit NOT NULL declaration in CTAS is preserved.
+    // Strongly-typed literal CTAS preserves non-null output types from the query.
+    let ctas_literal = sql_to_plan(
+        "CREATE TEMP TABLE ctas_literal AS SELECT 1 AS id, 'abc' AS label",
+        &catalog,
+    )
+    .unwrap();
+    let (input, _) = sink(&ctas_literal);
+    assert!(!input.schema().field(0).nullable);
+    assert!(!input.schema().field(1).nullable);
+
+    // Explicit NOT NULL / nullable declaration in CTAS is preserved.
     let ctas_not_null = sql_to_plan(
         "CREATE TEMP TABLE ctas_strict (id BIGINT NOT NULL, label VARCHAR) AS SELECT 1, 'abc'",
         &catalog,

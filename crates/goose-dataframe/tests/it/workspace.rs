@@ -1798,10 +1798,8 @@ fn copy_overwrite_refreshes_both_mount_names_on_every_execution_path() {
     for mode in ["direct", "logical", "physical"] {
         let dir = tempfile::tempdir().unwrap();
         let (mut ctx, _) = writable_directory(dir.path());
-        ctx.execute_etl_sql(
-            "CREATE TABLE files.events (id BIGINT NOT NULL) USING PARQUET AS SELECT 1 AS id",
-        )
-        .unwrap();
+        ctx.execute_etl_sql("CREATE TABLE files.events USING PARQUET AS SELECT 1 AS id")
+            .unwrap();
         let read = ctx
             .query_logical_plan("SELECT sum(id) FROM files.events")
             .unwrap();
