@@ -1850,6 +1850,11 @@ impl Coordinator {
             };
         let mut completed =
             CompletedExchange::from_stage_result(&part, &out, &bucket_stats, pull_directory);
+        if env.config.shuffle_mode == crate::ShuffleMode::Auto
+            && (out.object_store.is_some() || completed.has_remote_overflow)
+        {
+            prof.operator.push_str(" [auto object-store offload]");
+        }
         Self::maybe_coalesce_object_store_exchange(
             eid,
             &part,
@@ -2123,6 +2128,11 @@ impl Coordinator {
                 };
             let mut completed =
                 CompletedExchange::from_stage_result(&part, &prod_out, &stats, pull_directory);
+            if env.config.shuffle_mode == crate::ShuffleMode::Auto
+                && (prod_out.object_store.is_some() || completed.has_remote_overflow)
+            {
+                profile.operator.push_str(" [auto object-store offload]");
+            }
             Self::maybe_coalesce_object_store_exchange(
                 eid,
                 &part,
@@ -2472,6 +2482,11 @@ impl Coordinator {
                 &mid_stats,
                 mid_dir,
             );
+            if env.config.shuffle_mode == crate::ShuffleMode::Auto
+                && (mid_out.object_store.is_some() || mid_completed.has_remote_overflow)
+            {
+                mid_prof.operator.push_str(" [auto object-store offload]");
+            }
             Self::maybe_coalesce_object_store_exchange(
                 agg_split.mid_eid,
                 &agg_split.mid_partitioning,
@@ -2641,6 +2656,13 @@ impl Coordinator {
         };
         let mut range_completed =
             CompletedExchange::from_stage_result(&range_part, &range_out, &repart_stats, range_dir);
+        if env.config.shuffle_mode == crate::ShuffleMode::Auto
+            && (range_out.object_store.is_some() || range_completed.has_remote_overflow)
+        {
+            repart_prof
+                .operator
+                .push_str(" [auto object-store offload]");
+        }
         Self::maybe_coalesce_object_store_exchange(
             range_eid,
             &range_part,
