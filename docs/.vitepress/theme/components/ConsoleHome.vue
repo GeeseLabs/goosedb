@@ -2,6 +2,7 @@
 import { withBase } from 'vitepress'
 import { computed, ref } from 'vue'
 import { allMatrixRuns, publicBenchmarks } from '../matrixData'
+import SkylineBars from './SkylineBars.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -385,9 +386,19 @@ const quickLinks = computed<QuickLinkItem[]>(() =>
             </p>
           </div>
 
-          <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="sw-link">
-            {{ isZh ? '完整基准 →' : 'Full matrix →' }}
-          </a>
+          <div class="sw-bench-nav">
+            <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="sw-link">
+              {{ isZh ? '单机性能 →' : 'Performance →' }}
+            </a>
+            <span class="sw-nav-sep" aria-hidden="true">·</span>
+            <a :href="withBase(isZh ? '/zh/benchmarks/scale-out' : '/benchmarks/scale-out')" class="sw-link">
+              {{ isZh ? '弹性扩展 →' : 'Scale-Out →' }}
+            </a>
+            <span class="sw-nav-sep" aria-hidden="true">·</span>
+            <a :href="withBase(isZh ? '/zh/benchmarks/cost' : '/benchmarks/cost')" class="sw-link">
+              {{ isZh ? '云成本 →' : 'Cost →' }}
+            </a>
+          </div>
         </header>
 
         <!-- Single Bar-Pair Architectural Grid (Wall Time Only) -->
@@ -419,6 +430,14 @@ const quickLinks = computed<QuickLinkItem[]>(() =>
             </div>
           </div>
         </div>
+
+        <!-- 121-Query Swiss Skyline (Pure HTML/CSS, Zero Stretch) -->
+        <SkylineBars
+          :queries="s64Run.queries"
+          :lang="lang"
+          :peer-label="`DuckDB ${pub.duckdb_version}`"
+          compact
+        />
 
         <!-- Collapsed Details Drawer (Closed by Default) -->
         <details class="adhd-details">
@@ -457,9 +476,23 @@ const quickLinks = computed<QuickLinkItem[]>(() =>
 
             <div class="adhd-method">
               <span class="adhd-method-spec">{{ methodologyLine }}</span>
-              <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')" class="sw-link">
-                {{ isZh ? '复现脚本 →' : 'Reproduce →' }}
-              </a>
+              <div class="sw-bench-nav">
+                <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="sw-link">
+                  {{ isZh ? '单机性能 →' : 'Performance →' }}
+                </a>
+                <span class="sw-nav-sep" aria-hidden="true">·</span>
+                <a :href="withBase(isZh ? '/zh/benchmarks/scale-out' : '/benchmarks/scale-out')" class="sw-link">
+                  {{ isZh ? '弹性扩展 →' : 'Scale-Out →' }}
+                </a>
+                <span class="sw-nav-sep" aria-hidden="true">·</span>
+                <a :href="withBase(isZh ? '/zh/benchmarks/cost' : '/benchmarks/cost')" class="sw-link">
+                  {{ isZh ? '云成本 →' : 'Cost →' }}
+                </a>
+                <span class="sw-nav-sep" aria-hidden="true">·</span>
+                <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')" class="sw-link">
+                  {{ isZh ? '复现脚本 →' : 'Reproduce →' }}
+                </a>
+              </div>
             </div>
           </div>
         </details>
@@ -875,6 +908,19 @@ const quickLinks = computed<QuickLinkItem[]>(() =>
 .sw-link:hover {
   text-decoration: underline;
   text-underline-offset: 3px;
+}
+
+.sw-bench-nav {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.sw-nav-sep {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-muted);
 }
 
 /* =========================================================================

@@ -182,7 +182,9 @@ export const sidebarEn: DefaultTheme.Sidebar = {
     {
       text: 'Benchmarks',
       items: [
-        { text: 'Matrix (SF1000 & SF100)', link: '/benchmarks/' },
+        { text: 'Performance', link: '/benchmarks/' },
+        { text: 'Scale-Out', link: '/benchmarks/scale-out' },
+        { text: 'Cloud Cost', link: '/benchmarks/cost' },
         { text: 'Operators & functions', link: '/benchmarks/operators' },
         { text: 'Execution flow (Q9 & Q1)', link: '/benchmarks/flow' },
         { text: 'Reproduce', link: '/benchmarks/reproduce' },

@@ -6,7 +6,7 @@ source: /benchmarks/reproduce
 
 # 复现基准测试
 
-复现 [AWS Graviton4 `m8gd` 四档公开基准矩阵](./index.md)（`GooseDB 948434d7` 对比 `DuckDB 2.0.1`，测试日期 `2026-12-23`）以及历史 `SF100` 配对测试所需的全部脚本均位于仓库的 `benchmarks/` 与 `scripts/bench/` 目录下。
+复现 GooseDB [单机性能](./index.md)、[弹性扩展](./scale-out.md)与[云成本对比](./cost.md)公开基准套件（`GooseDB 948434d7` & `03e7a275` 对比 `DuckDB 2.0.1` 与 `Amazon Athena`）以及历史 `SF100` 配对测试所需的全部脚本均位于仓库的 `benchmarks/` 与 `scripts/bench/` 目录下。
 
 ## 1. 公开基准基线（`2026-12-23`）
 
@@ -166,7 +166,51 @@ python3 benchmarks/runners/distributed_flock.py \
 
 在 4 节点集群上将 `--tier` 设为 `D-64` 即可复现 `D-64` 锚点测试。
 
-## 5. 本地 SF100 冷启动配对测试（`scripts/bench/`）
+## 5. 复现 1 TB 云端扩展对决 Amazon Athena（Trino 与 `120 DPU` DuckDB）与热 NVMe
+
+2026 年 12 月的 1 TB 云端扩展与云账单评测（单提交 [`03e7a275`](https://github.com/GeeseLabs/GooseDB/commit/03e7a275)，展示于[弹性扩展](./scale-out.md)与[云成本对比](./cost.md)）在 AWS `us-east-1` 上严格拆分为两条单一机型轨道：
+
+- **轨道 1（`m8gd.2xlarge`，`1× → 5× → 10× → 20×`，`8 → 160` Worker vCPU，单机 `474 GB` 本地 NVMe）**：水平扩展阶梯，以及同套 `20× m8gd.2xlarge` + `1× m8gd.xlarge` Coordinator（`164c`，按需 `$9.4566/hr`）同构建上的 Pass 1 首轮冷填充 → Pass 2 热 NVMe 对比（显式关闭结果缓存 `--result-cache-bytes 0`）。
+- **轨道 2（`m8g.8xlarge`，`1× → 4× → 8× → 15×`，`32 → 480` Worker vCPU，无本地 NVMe）**：严格纯冷 S3 直读（`--cache-disk 0 --cache-memory 0`），在 `15× m8g.8xlarge` + `1× m8g.4xlarge` Coordinator（`496c`，按需 `$22.2720/hr`）上与 Amazon Athena DuckDB Scales 自动扩缩（`120 DPU` = `480 vCPU`，`$0.35/DPU-hr`）及 Athena Engine v3 Trino（`$5/TB`，扫描 `2,714.8 GiB`）做 1:1 同核对决。
+
+### 轨道 1：本地 NVMe 块缓存（显式关闭查询结果缓存）
+
+在 Coordinator 启动参数中显式传入 `--result-cache-bytes 0`，确保 Pass 2 每条查询都完整执行分布式 SQL 计划，只受益于本地 NVMe 与内存块缓存而非结果缓存复用：
+
+```sh
+# Coordinator（1× m8gd.xlarge）
+goose serve \
+  -w benchmarks/workspaces/tpch_sf1000.Goosefile.toml \
+  --http 0.0.0.0:8080 \
+  --cluster-token-file /etc/goose-auth/cluster-token \
+  --token-file /etc/goose-auth/client-token \
+  --scratch-dir /mnt/nvme/scratch \
+  --result-cache-bytes 0
+
+# Worker（20× m8gd.2xlarge —— 自动探测 --scratch-dir 下的本地 NVMe 块缓存）
+goose worker \
+  --join http://<coord-ip>:8080 \
+  --cluster-token-file /etc/goose-auth/cluster-token \
+  --scratch-dir /mnt/nvme/scratch
+```
+
+在同一套集群与同一构建上连续执行 Pass 1（冷填充）与 Pass 2（热 NVMe），并在全部 20 台 Worker 上采集 `/proc/net/dev` 接收字节减去节点间 Shuffle 发送字节，核验 S3 入流量降幅（TPC-H Parquet `-88.6%`、TPC-H `.goose` `-92.0%`、TPC-DS Parquet `-78.3%`）。
+
+### 轨道 2：480 vCPU 1:1 纯冷 S3 直读（`cache=0`）
+
+在 `m8g.8xlarge`（`1× / 4× / 8× / 15×`）上执行无缓存纯冷 S3 测试时，为每台 Worker 显式传入 `--cache-disk 0 --cache-memory 0`，并搭配独立 `m8g.4xlarge` Coordinator：
+
+```sh
+# Worker（15× m8g.8xlarge —— 纯冷 S3 直读，关闭全部本地块缓存）
+goose worker \
+  --join http://<coord-ip>:8080 \
+  --cluster-token-file /etc/goose-auth/cluster-token \
+  --scratch-dir /mnt/ebs/scratch \
+  --cache-disk 0 \
+  --cache-memory 0
+```
+
+## 6. 本地 SF100 冷启动配对测试（`scripts/bench/`）
 
 如需在无 S3 / 无多机环境下本地复现历史 `SF100`（`i8g.4xlarge`）单机配对测试：
 
@@ -188,7 +232,7 @@ python3 scripts/bench/paired_cold.py \
 
 > 在 macOS 或较小规格笔记本上复现时，可调整 `--threads` 与 `--memory-gib`，并在无法使用 Linux `mincore()` 驱逐缓存时传入 `--allow-warm-cache`。
 
-## 6. GooseDB 单引擎回归套件（`cargo x bench`）
+## 7. GooseDB 单引擎回归套件（`cargo x bench`）
 
 用于提交间的快速单引擎性能回归检测：
 

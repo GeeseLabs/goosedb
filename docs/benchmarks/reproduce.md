@@ -5,7 +5,7 @@ description: Step-by-step instructions and repository scripts to reproduce the 4
 
 # Reproduce Benchmarks
 
-Everything needed to reproduce the [4-tier AWS Graviton4 `m8gd` public benchmark suite](./index.md) (`GooseDB 948434d7` vs `DuckDB 2.0.1`, measured `2026-12-23`) and the historical `SF100` comparison lives in `benchmarks/` and `scripts/bench/`.
+Everything needed to reproduce the GooseDB [Performance](./index.md), [Scale-Out](./scale-out.md), and [Cloud Cost](./cost.md) public benchmark suites (`GooseDB 948434d7` & `03e7a275` vs `DuckDB 2.0.1` and `Amazon Athena`) plus the historical `SF100` comparison lives in `benchmarks/` and `scripts/bench/`.
 
 ## 1. Published Benchmark Baseline (`2026-12-23`)
 
@@ -165,7 +165,51 @@ python3 benchmarks/runners/distributed_flock.py \
 
 Use `--tier D-64` on a 4-worker cluster to reproduce the `D-64` anchor runs.
 
-## 5. Local SF100 Paired Cold-Cache Comparison (`scripts/bench/`)
+## 5. Reproduce 1 TB Cloud Scale-Out vs. Amazon Athena (Trino & `120 DPU` DuckDB) & Hot NVMe
+
+The December 2026 1 TB cloud scale-out and cloud cost suite (single commit [`03e7a275`](https://github.com/GeeseLabs/GooseDB/commit/03e7a275), shown on [Scale-Out](./scale-out.md) and [Cloud Cost](./cost.md)) separates two single-instance-family tracks on AWS `us-east-1`:
+
+- **Track 1 (`m8gd.2xlarge`, `1× → 5× → 10× → 20×`, `8 → 160` worker vCPU, `474 GB` local NVMe/node)**: Elastic scale-out plus same-cluster Pass 1 Cold Fill → Pass 2 Hot NVMe (`--result-cache-bytes 0`) on `20× m8gd.2xlarge` + `1× m8gd.xlarge` coordinator (`164c`, `$9.4566/hr` On-Demand).
+- **Track 2 (`m8g.8xlarge`, `1× → 4× → 8× → 15×`, `32 → 480` worker vCPU, no local NVMe)**: Strict pure Cold-S3 Direct (`--cache-disk 0 --cache-memory 0`) 1:1 matched-vCPU comparison against Amazon Athena DuckDB Scales Auto (`120 DPU` = `480 vCPU`, `$0.35/DPU-hr`) and Athena Engine v3 Trino (`$5/TB` scanned, `2,714.8 GiB`) on `15× m8g.8xlarge` + `1× m8g.4xlarge` coordinator (`496c`, `$22.2720/hr` On-Demand).
+
+### Track 1: Hot NVMe block cache with query result cache disabled
+
+Start the coordinator with `--result-cache-bytes 0` so Pass 2 executes every full distributed SQL plan against local NVMe and RAM block cache without returning cached query results:
+
+```sh
+# Coordinator (1× m8gd.xlarge)
+goose serve \
+  -w benchmarks/workspaces/tpch_sf1000.Goosefile.toml \
+  --http 0.0.0.0:8080 \
+  --cluster-token-file /etc/goose-auth/cluster-token \
+  --token-file /etc/goose-auth/client-token \
+  --scratch-dir /mnt/nvme/scratch \
+  --result-cache-bytes 0
+
+# Workers (20× m8gd.2xlarge — auto-detects local NVMe disk cache under --scratch-dir)
+goose worker \
+  --join http://<coord-ip>:8080 \
+  --cluster-token-file /etc/goose-auth/cluster-token \
+  --scratch-dir /mnt/nvme/scratch
+```
+
+Run Pass 1 (Cold Fill) immediately followed by Pass 2 (Hot NVMe) on the exact same cluster and build, capturing `/proc/net/dev` RX minus inter-node shuffle TX across all 20 workers to verify S3 ingress reduction (`-88.6%` TPC-H Parquet, `-92.0%` TPC-H `.goose`, `-78.3%` TPC-DS Parquet).
+
+### Track 2: 480 vCPU 1:1 Pure Cold-S3 Direct (`cache=0`)
+
+To disable both local disk cache and RAM object cache for pure Cold-S3 runs on `m8g.8xlarge` (`1× / 4× / 8× / 15×`), pass `--cache-disk 0 --cache-memory 0` to every worker alongside a dedicated `m8g.4xlarge` coordinator:
+
+```sh
+# Workers (15× m8g.8xlarge — pure cold S3, zero local block cache)
+goose worker \
+  --join http://<coord-ip>:8080 \
+  --cluster-token-file /etc/goose-auth/cluster-token \
+  --scratch-dir /mnt/ebs/scratch \
+  --cache-disk 0 \
+  --cache-memory 0
+```
+
+## 6. Local SF100 Paired Cold-Cache Comparison (`scripts/bench/`)
 
 To reproduce the smaller single-node `SF100` (`i8g.4xlarge`) history locally without S3 or multi-node infrastructure:
 
@@ -187,7 +231,7 @@ python3 scripts/bench/paired_cold.py \
 
 > On macOS or smaller laptops, adjust `--threads` and `--memory-gib` and pass `--allow-warm-cache` when Linux `mincore()` eviction is unavailable.
 
-## 6. GooseDB-Only Regression Suite (`cargo x bench`)
+## 7. GooseDB-Only Regression Suite (`cargo x bench`)
 
 For fast single-engine regression checks between commits:
 
