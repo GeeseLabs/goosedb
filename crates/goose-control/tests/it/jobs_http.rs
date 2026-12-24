@@ -574,6 +574,45 @@ async fn result_formats_and_workspace_bound_retries() {
         "{rejected}"
     );
     assert!(rejected.get("job_id").is_none(), "{rejected}");
+    for ddl in ["CREATE TABLE t (a INT)", "CREATE TABLE t AS SELECT 1"] {
+        let (_, failed_ddl) = call(
+            &base,
+            "POST",
+            "/api/v1/jobs",
+            Some(json!({"sql": ddl, "wait_ms": 5000})),
+        )
+        .await;
+        assert_eq!(failed_ddl["state"], "FAILED", "{ddl}: {failed_ddl}");
+        let failed_json = failed_ddl.to_string();
+        assert!(
+            failed_ddl["error"]
+                .as_str()
+                .unwrap()
+                .contains("Configure --catalog <dir> or specify LOCATION '<path>'"),
+            "{ddl}: {failed_ddl}"
+        );
+        assert!(
+            !failed_json.contains("CREATE TEMP TABLE"),
+            "{ddl}: {failed_ddl}"
+        );
+        let (dry_status, dry_err) = call(
+            &base,
+            "POST",
+            "/api/v1/query",
+            Some(json!({"sql": ddl, "dry_run": true})),
+        )
+        .await;
+        assert_eq!(dry_status, 400, "{ddl}: {dry_err}");
+        let dry_json = dry_err.to_string();
+        assert!(
+            dry_err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Configure --catalog <dir> or specify LOCATION '<path>'"),
+            "{ddl}: {dry_err}"
+        );
+        assert!(!dry_json.contains("CREATE TEMP TABLE"), "{ddl}: {dry_err}");
+    }
     let (_, rejected) = call(
         &base,
         "POST",

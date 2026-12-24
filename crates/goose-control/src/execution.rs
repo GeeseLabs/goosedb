@@ -1909,6 +1909,29 @@ impl ControlPlane {
         Ok((response, sink_post_commit))
     }
 
+    pub(super) fn adapt_stateless_error(
+        &self,
+        err: exn::Exn<ControlError>,
+    ) -> exn::Exn<ControlError> {
+        if self.mode != "serve" {
+            return err;
+        }
+        let Some(message) = rewrite_stateless_temp_hint(&err.message) else {
+            return err;
+        };
+        let mut mapped = (*err).clone();
+        mapped.message = message;
+        if let Some(report) = mapped.report.as_deref_mut() {
+            report.message = mapped.message.clone();
+            for cause in &mut report.causes {
+                if let Some(rewritten) = rewrite_stateless_temp_hint(&cause.message) {
+                    cause.message = rewritten;
+                }
+            }
+        }
+        err.raise(mapped)
+    }
+
     fn map_worker_exec_error(
         &self,
         err: exn::Exn<goose_exec::DistributedError>,
@@ -1938,6 +1961,24 @@ pub(super) fn stateless_temp_error() -> ControlError {
     ControlError::invalid_sql(
         "Stateless serve does not persist temporary tables or views across requests. Use a WITH CTE, CREATE VIEW (on a writable catalog mount), or write to a mounted .goose or Iceberg table",
     )
+}
+
+fn rewrite_stateless_temp_hint(message: &str) -> Option<String> {
+    if let Some(prefix) =
+        message.strip_suffix(", specify LOCATION '<path>', or use CREATE TEMP TABLE")
+    {
+        return Some(format!("{prefix} or specify LOCATION '<path>'"));
+    }
+    if let Some(prefix) = message.strip_suffix(". Use CREATE TEMP TABLE AS for memory") {
+        return Some(prefix.to_owned());
+    }
+    if message == "Use CREATE TEMP TABLE for in-memory tables" {
+        return Some(stateless_temp_error().message);
+    }
+    if let Some(prefix) = message.strip_suffix(" or use CREATE TEMP VIEW") {
+        return Some(prefix.to_owned());
+    }
+    None
 }
 
 fn retry_workers(
