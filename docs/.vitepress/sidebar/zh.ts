@@ -120,9 +120,11 @@ export const sidebarZh: DefaultTheme.Sidebar = {
     {
       text: '基准测试',
       items: [
-        { text: '基准矩阵（SF1000 & SF100）', link: '/zh/benchmarks/' },
+        { text: '单机性能', link: '/zh/benchmarks/' },
+        { text: '弹性扩展', link: '/zh/benchmarks/scale-out' },
+        { text: '云成本对比', link: '/zh/benchmarks/cost' },
         { text: '算子与函数', link: '/zh/benchmarks/operators' },
-        { text: '执行数据流回放（Q9 / Q1）', link: '/zh/benchmarks/flow' },
+        { text: '执行流剖析 (Q9 & Q1)', link: '/zh/benchmarks/flow' },
         { text: '复现指南', link: '/zh/benchmarks/reproduce' },
       ],
     },
