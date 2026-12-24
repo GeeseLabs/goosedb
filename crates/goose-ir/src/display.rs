@@ -573,7 +573,10 @@ impl LogicalPlan {
                     .map(|(i, e)| {
                         let rendered = labels.expr(e).to_string();
                         match schema.fields.get(i) {
-                            Some(field) if field.name != e.output_name() => {
+                            Some(field)
+                                if matches!(e, Expr::ScalarSubquery(_))
+                                    || field.name != e.output_name() =>
+                            {
                                 format!("{rendered} AS {}", field.name)
                             }
                             _ => rendered,
@@ -613,7 +616,10 @@ impl LogicalPlan {
                         .map(|(i, e)| {
                             let rendered = labels.expr(e).to_string();
                             match schema.fields.get(offset + i) {
-                                Some(field) if field.name != e.output_name() => {
+                                Some(field)
+                                    if matches!(e, Expr::ScalarSubquery(_))
+                                        || field.name != e.output_name() =>
+                                {
                                     format!("{rendered} AS {}", field.name)
                                 }
                                 _ => rendered,
