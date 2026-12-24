@@ -122,7 +122,7 @@ pub fn cleanup_aborted_remote_compaction(
 }
 
 /// Atomically commits completed compaction group outputs into a new Iceberg `replace` snapshot
-/// with optimistic concurrency control (`current_snapshot_id == plan.base_snapshot_id`).
+/// after revalidating the planned inputs under the local publication lock.
 pub fn commit_data_compaction(
     plan: &DataCompactionPlan,
     outcomes: Vec<CompactionGroupOutcome>,
@@ -221,7 +221,10 @@ fn commit_data_compaction_remote(
         commit_data_compaction_with_backend(plan, &backend, Some(&canonical), outcomes, t0)
     });
     for dir in &staging_dirs {
-        cleanup_staging_dir(dir);
+        // Managed local catalog runs can still have other groups writing here.
+        if !dir.join(super::RUN_LOCK).exists() {
+            cleanup_staging_dir(dir);
+        }
     }
     res
 }
@@ -252,6 +255,7 @@ fn commit_data_compaction_once(
             new_snapshot_id: None,
             format_version: plan.format_version,
             groups_compacted: 0,
+            conflicted_groups: Vec::new(),
             data_files_before: plan.total_data_files_before,
             data_files_after: plan.total_data_files_before,
             files_rewritten: 0,
@@ -280,28 +284,12 @@ fn commit_data_compaction_once(
     };
     let base_moved = loaded_table.metadata.current_snapshot_id != Some(plan.base_snapshot_id)
         || loaded_table.prev_ver != plan.base_metadata_version;
-    if base_moved && !backend.is_rest() {
-        retain_worker_files();
-        return Err(exn::Exn::new(IoError::cas_conflict(format!(
-            "Iceberg compaction conflict: expected snapshot {} at metadata v{}, found {:?} at v{} (retry compaction)",
-            plan.base_snapshot_id,
-            plan.base_metadata_version,
-            loaded_table.metadata.current_snapshot_id,
-            loaded_table.prev_ver
-        ))));
-    }
-
-    // Adopt worker uploads only after checking the base. A replay with a stale base
-    // can refer to objects that a previous attempt already published.
+    // Worker uploads belong to the run, not the attempt. A CAS loser only
+    // owns the manifests and coordinator uploads created by that attempt.
     let mut guard = match backend {
         CompactBackend::Local(dir) => ManifestWriteGuard::local(dir),
         CompactBackend::Remote { store, .. } => {
-            let mut remote_artifacts = RemoteCommitArtifacts::new(Arc::clone(store));
-            // A rebased attempt publishes the same worker files again. The cleanup of the
-            // compaction run removes them if every attempt fails.
-            if !backend.is_rest() {
-                remote_artifacts.keys.clone_from(&worker_uris);
-            }
+            let remote_artifacts = RemoteCommitArtifacts::new(Arc::clone(store));
             let base = loaded_table.catalog_base.take();
             ManifestWriteGuard::remote(Arc::clone(store), remote_artifacts, base)
         }
@@ -323,17 +311,47 @@ fn commit_data_compaction_once(
     let bytes_before = backend.data_file_bytes(&metadata.location, &mut loaded.data)?;
 
     let mut outcome_by_group = validate_group_outcomes(plan.groups.len(), outcomes)?;
-    let compacted_keys: HashSet<FileRefKey> = plan
+    if plan
         .groups
         .iter()
-        .flat_map(|g| g.input_file_paths.iter())
-        .map(|fp| backend.file_key(&metadata.location, fp))
-        .collect();
-    if base_moved {
-        check_compaction_rebase(plan, backend, metadata, &loaded, &compacted_keys).inspect_err(
-            // A replay can refer to files that an earlier attempt already published.
-            |_| retain_worker_files(),
-        )?;
+        .any(|g| !outcome_by_group.contains_key(&g.group_id))
+    {
+        exn::bail!(IoError::internal("Missing compaction outcome"));
+    }
+    let mut compacted_keys = HashSet::new();
+    let mut conflicted_groups = Vec::new();
+    let safe = if base_moved
+        || metadata.table_uuid != plan.base_table_uuid
+        || metadata.current_schema_id != plan.base_schema_id
+    {
+        Some(
+            check_compaction_rebase(plan, backend, metadata, &loaded)
+                .inspect_err(|_| retain_worker_files())?,
+        )
+    } else {
+        None
+    };
+    for group in &plan.groups {
+        let keys = group
+            .input_file_paths
+            .iter()
+            .map(|fp| backend.file_key(&metadata.location, fp));
+        if safe
+            .as_ref()
+            .is_some_and(|live| keys.clone().any(|key| !live.contains(&key)))
+        {
+            conflicted_groups.push(group.group_id);
+            outcome_by_group.remove(&group.group_id);
+        } else {
+            compacted_keys.extend(keys);
+        }
+    }
+    if conflicted_groups.len() == plan.groups.len() {
+        // A replay may refer to files already published by an earlier attempt.
+        retain_worker_files();
+        exn::bail!(IoError::cas_conflict(
+            "Iceberg compaction conflict: rewritten files were removed or deleted"
+        ));
     }
 
     let ids = SnapshotVersionIds::allocate(metadata, loaded_table.prev_ver)?;
@@ -368,12 +386,9 @@ fn commit_data_compaction_once(
     let snapshot_first_row_id = ids.is_v3.then_some(metadata.next_row_id.unwrap_or(0));
 
     for group in &plan.groups {
-        let outcome = outcome_by_group.remove(&group.group_id).ok_or_else(|| {
-            IoError::internal(format!(
-                "Missing outcome for compaction group {}",
-                group.group_id
-            ))
-        })?;
+        let Some(outcome) = outcome_by_group.remove(&group.group_id) else {
+            continue;
+        };
         let before_group_rows = rows_rewritten;
         for out_file in outcome.outputs {
             validate_relative_file(Path::new(&out_file.relative_name))?;
@@ -573,7 +588,8 @@ fn commit_data_compaction_once(
         base_snapshot_id: Some(plan.base_snapshot_id),
         new_snapshot_id: Some(ids.next_snap),
         format_version: ids.eff_ver,
-        groups_compacted: plan.groups.len(),
+        groups_compacted: plan.groups.len() - conflicted_groups.len(),
+        conflicted_groups,
         data_files_before,
         data_files_after,
         files_rewritten,
@@ -597,8 +613,7 @@ fn check_compaction_rebase(
     backend: &CompactBackend,
     metadata: &IcebergTableMetadata,
     loaded: &LoadedSnapshotEntries,
-    compacted_keys: &HashSet<FileRefKey>,
-) -> exn::Result<(), IoError> {
+) -> exn::Result<HashSet<FileRefKey>, IoError> {
     let conflict = |reason: &str| {
         IoError::cas_conflict(format!(
             "Iceberg compaction conflict: {reason} since snapshot {} (retry compaction)",
@@ -625,22 +640,20 @@ fn check_compaction_rebase(
         .cloned()
         .collect();
     let specs = partition_specs_map(metadata);
-    let mut live = 0;
+    let mut live = HashSet::new();
     for file in &loaded.data {
-        let key = backend.file_key(&metadata.location, &file.entry.data_file.file_path);
-        if !compacted_keys.contains(&key) {
-            continue;
-        }
-        live += 1;
-        if backend.data_file_has_applicable_deletes(&metadata.location, file, &new_deletes, &specs)
+        if file.effective_seq <= base.sequence_number
+            && !backend.data_file_has_applicable_deletes(
+                &metadata.location,
+                file,
+                &new_deletes,
+                &specs,
+            )
         {
-            exn::bail!(conflict("another writer deleted rows of a rewritten file"));
+            live.insert(backend.file_key(&metadata.location, &file.entry.data_file.file_path));
         }
     }
-    if live != compacted_keys.len() {
-        exn::bail!(conflict("another writer removed a rewritten file"));
-    }
-    Ok(())
+    Ok(live)
 }
 
 fn validate_group_outcomes(

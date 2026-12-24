@@ -32,6 +32,7 @@ pub use commit::commit_data_compaction_location;
 pub use commit::rewrite_manifests;
 pub use commit::rewrite_manifests_catalog;
 pub use commit::rewrite_manifests_location;
+pub use execute::CompactionExecution;
 pub use execute::execute_compaction_group;
 pub use execute::execute_compaction_group_location;
 pub use execute::execute_managed_compaction_group;
@@ -109,9 +110,34 @@ pub const DEFAULT_COMPACT_TARGET_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_COMPACT_MIN_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_COMPACT_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompactionStrategy {
+    #[default]
+    Auto,
+    Binpack,
+    Cluster,
+    ZOrder,
+    Hilbert,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompactionOrder {
+    pub strategy: CompactionStrategy,
+    pub columns: Vec<String>,
+    /// (descending, nulls last) for inherited Iceberg sort fields.
+    pub directions: Vec<(bool, bool)>,
+}
+
 /// Configuration for Apache Iceberg data compaction (`rewrite_data_files`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DataCompactionConfig {
+    pub strategy: CompactionStrategy,
+    pub cluster_by: Vec<String>,
+    pub batch_groups: usize,
+    pub max_batch_bytes: u64,
+    pub max_group_bytes: Option<u64>,
+    pub max_file_size_bytes: Option<u64>,
     pub target_file_size_bytes: u64,
     pub min_file_size_bytes: u64,
     pub min_input_files: usize,
@@ -131,6 +157,12 @@ pub struct DataCompactionConfig {
 impl Default for DataCompactionConfig {
     fn default() -> Self {
         Self {
+            strategy: CompactionStrategy::Auto,
+            cluster_by: Vec::new(),
+            batch_groups: 64,
+            max_batch_bytes: 1 << 30,
+            max_group_bytes: None,
+            max_file_size_bytes: None,
             target_file_size_bytes: DEFAULT_COMPACT_TARGET_FILE_BYTES,
             min_file_size_bytes: DEFAULT_COMPACT_MIN_FILE_BYTES,
             min_input_files: 2,
@@ -158,6 +190,7 @@ pub struct CompactionGroupPlan {
 /// Full data compaction plan anchored to `base_snapshot_id` for optimistic concurrency control.
 #[derive(Debug, Clone)]
 pub struct DataCompactionPlan {
+    pub order: CompactionOrder,
     pub write_options: goose_ir::SinkOptions,
     pub table_dir: PathBuf,
     /// Unified location URI (remote `s3://`/`gs://`/`az://` or local path).
@@ -250,6 +283,8 @@ pub struct DataCompactionReport {
     pub new_snapshot_id: Option<i64>,
     pub format_version: u8,
     pub groups_compacted: usize,
+    #[serde(default)]
+    pub conflicted_groups: Vec<usize>,
     pub data_files_before: usize,
     pub data_files_after: usize,
     pub files_rewritten: usize,
@@ -304,7 +339,31 @@ pub fn encode_compaction_task_json(task: &CompactionGroupTask) -> exn::Result<Ve
     })
 }
 
-pub fn decode_compaction_task_json(bytes: &[u8]) -> exn::Result<CompactionGroupTask, IoError> {
+/// Extended task envelope. Plain tasks still decode with their original SORT_BY.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CompactionRequest {
+    #[serde(flatten)]
+    pub task: CompactionGroupTask,
+    #[serde(default)]
+    pub strategy: CompactionStrategy,
+    #[serde(default)]
+    pub directions: Vec<(bool, bool)>,
+}
+
+impl std::ops::Deref for CompactionRequest {
+    type Target = CompactionGroupTask;
+    fn deref(&self) -> &Self::Target {
+        &self.task
+    }
+}
+
+impl CompactionRequest {
+    pub fn encode(&self) -> exn::Result<Vec<u8>, IoError> {
+        serde_json::to_vec(self).map_err(|e| IoError::internal(e.to_string()).into())
+    }
+}
+
+pub fn decode_compaction_task_json(bytes: &[u8]) -> exn::Result<CompactionRequest, IoError> {
     serde_json::from_slice(bytes).map_err(|e| {
         exn::Exn::new(IoError::internal(format!(
             "Failed to decode CompactionGroupTask: {e}"
@@ -549,7 +608,7 @@ pub(super) enum CatalogBase {
 /// Result of a maintenance commit against the revision it was built on.
 pub(super) enum Attempt<T> {
     Done(T),
-    /// Another writer committed to the REST table first and nothing was published. The action
+    /// Another writer committed to the table first and nothing was published. The action
     /// can run again on the current table.
     Overtaken(exn::Exn<IoError>),
 }
@@ -1279,28 +1338,32 @@ impl<'a> ManifestWriteGuard<'a> {
                 artifacts,
                 catalog: None,
             } => {
-                write_remote_metadata_and_hint(
+                match write_remote_metadata_and_hint(
                     store,
                     &metadata.location,
                     metadata,
                     next_ver,
                     prior_log,
                     Some(artifacts),
-                )?;
-                Ok(Attempt::Done(()))
+                ) {
+                    Ok(_) => Ok(Attempt::Done(())),
+                    Err(err) if err.code == goose_ir::ErrorCode::CasConflict => {
+                        Ok(Attempt::Overtaken(err))
+                    }
+                    Err(err) => Err(err),
+                }
             }
             Self::Remote {
                 artifacts,
                 catalog: Some(base),
                 ..
             } => {
-                let rebase = matches!(base, CatalogBase::Rest(_));
                 match base.publish(metadata, prior_log, origin) {
                     Ok(()) => {
                         artifacts.keys.clear();
                         Ok(Attempt::Done(()))
                     }
-                    Err(err) if rebase && err.code == goose_ir::ErrorCode::CasConflict => {
+                    Err(err) if err.code == goose_ir::ErrorCode::CasConflict => {
                         Ok(Attempt::Overtaken(err))
                     }
                     // Every other error means that the catalog applied nothing or was never

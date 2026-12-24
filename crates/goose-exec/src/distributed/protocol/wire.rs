@@ -1051,6 +1051,14 @@ pub enum WireMessage {
         job_id: u64,
         attempt: u64,
     },
+    /// Scheduled form of RunCompactionTask. Keep the original wire tag for legacy callers.
+    RunCompactionTaskV2 {
+        job_id: u64,
+        group_id: u64,
+        task_json: Vec<u8>,
+        tenant: goose_ir::TenantTag,
+        deadline: goose_vector::QueryDeadline,
+    },
 }
 
 impl std::fmt::Debug for WireMessage {
@@ -1286,7 +1294,10 @@ impl std::fmt::Debug for WireMessage {
                 .field("peak_memory_bytes", peak_memory_bytes)
                 .field("effective_memory_limit_bytes", effective_memory_limit_bytes)
                 .finish_non_exhaustive(),
-            Self::RunCompactionTask { job_id, task_json } => f
+            Self::RunCompactionTask { job_id, task_json }
+            | Self::RunCompactionTaskV2 {
+                job_id, task_json, ..
+            } => f
                 .debug_struct("RunCompactionTask")
                 .field("job_id", job_id)
                 .field("task_json_len", &task_json.len())
@@ -1379,7 +1390,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Peers must agree on the derived `rkyv` control layout and the stage frame layout. Every
 /// control and stage frame ends with this tag.
-const WORKER_LAYOUT: [u8; 4] = *b"X9RK";
+const WORKER_LAYOUT: [u8; 4] = *b"XARK";
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1637,6 +1648,7 @@ fn validate_split_policy(policy: &StageSplitPolicy) -> exn::Result<(), Distribut
 
 fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), DistributedError> {
     match msg {
+        WireMessage::RunCompactionTaskV2 { tenant, .. } => validate_tenant(tenant)?,
         WireMessage::ShuffleProfile { edges, .. } => {
             use crate::metrics::shuffle::HASH_SAMPLE;
             use crate::metrics::shuffle::MAX_PEERS;
@@ -1770,7 +1782,9 @@ impl WireMessage {
 
     pub fn stage_tenant(&self) -> goose_ir::TenantTag {
         match self {
-            Self::RunStage { tenant, .. } | Self::RunSinkStage { tenant, .. } => tenant.clone(),
+            Self::RunCompactionTaskV2 { tenant, .. }
+            | Self::RunStage { tenant, .. }
+            | Self::RunSinkStage { tenant, .. } => tenant.clone(),
             _ => goose_ir::TenantTag::default(),
         }
     }
@@ -1786,7 +1800,8 @@ impl WireMessage {
 
     pub(crate) fn stage_deadline(&self) -> goose_vector::QueryDeadline {
         match self {
-            Self::PreparePipelineStage { deadline, .. }
+            Self::RunCompactionTaskV2 { deadline, .. }
+            | Self::PreparePipelineStage { deadline, .. }
             | Self::RunStage { deadline, .. }
             | Self::RunSinkStage { deadline, .. } => *deadline,
             _ => Default::default(),
@@ -1838,6 +1853,9 @@ impl WireMessage {
 
     pub(in crate::distributed) fn stage_identity(&self) -> Option<(u64, u64)> {
         match self {
+            Self::RunCompactionTaskV2 {
+                job_id, group_id, ..
+            } => Some((*job_id, *group_id)),
             Self::RunCompactionTask { job_id, .. }
             | Self::CoalesceShuffleSegments { job_id, .. } => Some((*job_id, 0)),
             Self::RunStage {

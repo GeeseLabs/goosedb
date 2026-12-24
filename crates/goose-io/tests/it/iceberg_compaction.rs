@@ -182,7 +182,26 @@ fn compaction_absorbs_v3_deletion_vectors_and_rejects_concurrent_snapshot_confli
     )
     .unwrap();
 
-    // 1. Test OCC conflict: plan on snapshot 1, append snapshot 2 concurrently, then try to commit
+    let (_, path) =
+        goose_io::iceberg::metadata::find_latest_metadata_file_with_version(&dir.join("metadata"))
+            .unwrap();
+    let mut meta = goose_io::IcebergTableMetadata::load_from_file(&path).unwrap();
+    let id = meta.current_schema().unwrap().fields[0].id;
+    meta.extra.insert("default-sort-order-id".into(), json!(2));
+    meta.extra.insert(
+        "sort-orders".into(),
+        json!([{"order-id":2,"fields":[
+            {"source-id":id,"transform":"identity","direction":"desc","null-order":"nulls-last"}
+        ]}]),
+    );
+    std::fs::write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let inherited = plan_data_compaction(&dir, &DataCompactionConfig::default())
+        .unwrap()
+        .order;
+    assert_eq!(inherited.columns, ["id"]);
+    assert_eq!(inherited.directions, [(true, true)]);
+
+    // 1. Test OCC rebase: plan on snapshot 1, append snapshot 2 concurrently, then try to commit
     let cfg = DataCompactionConfig {
         sort_by: vec!["id".into()],
         ..Default::default()
@@ -233,14 +252,6 @@ fn compaction_absorbs_v3_deletion_vectors_and_rejects_concurrent_snapshot_confli
     let so = sw.finish().unwrap();
     commit_sink(&sink_cfg, &schema, vec![so]).unwrap();
 
-    // Stale compaction commit MUST fail with conflict error and clean up its staging dir!
-    let err = commit_data_compaction(&stale_plan, vec![stale_outcome]).unwrap_err();
-    assert!(err.message.contains("conflict"), "unexpected error: {err}");
-    assert!(
-        !staging.exists(),
-        "staging dir should be cleaned up on OCC conflict"
-    );
-
     // Repack the original and appended manifests before rewriting data. Existing
     // file IDs must be explicit so regrouping cannot change either file's range.
     let rewritten = goose_io::rewrite_manifests(&dir, 1 << 20).unwrap();
@@ -265,7 +276,13 @@ fn compaction_absorbs_v3_deletion_vectors_and_rejects_concurrent_snapshot_confli
     starts.sort();
     assert_eq!(starts, [0, 4]);
 
-    // 2. Fresh compaction absorbs the Puffin DV, merges both files, and sorts by `id`!
+    let rebased = commit_data_compaction(&stale_plan, vec![stale_outcome]).unwrap();
+    assert_eq!(rebased.data_files_after, 2);
+    assert_eq!(rebased.delete_files_absorbed, 1);
+    assert_eq!(rebased.rows_rewritten, 2);
+    assert!(!staging.exists());
+
+    // 2. Merge both files and sort by id.
     let config = DataCompactionConfig {
         sort_by: vec!["id".into()],
         ..Default::default()
@@ -278,9 +295,9 @@ fn compaction_absorbs_v3_deletion_vectors_and_rejects_concurrent_snapshot_confli
     assert!(!meta.snapshots.iter().any(|s| s.snapshot_id == id));
     assert_eq!(d.data_files_before, 2);
     assert_eq!(d.data_files_after, 1);
-    assert_eq!(d.delete_files_before, 1);
+    assert_eq!(d.delete_files_before, 0);
     assert_eq!(d.delete_files_after, 0);
-    assert_eq!(d.delete_files_absorbed, 1);
+    assert_eq!(d.delete_files_absorbed, 0);
     assert_eq!(d.rows_rewritten, 3);
 
     // Read compacted table: rows MUST be strictly sorted `[5, 10, 40]` with 0 delete files!
@@ -350,6 +367,43 @@ fn compaction_absorbs_v3_deletion_vectors_and_rejects_concurrent_snapshot_confli
         });
         assert_eq!(lineage, expected);
     }
+
+    // 3. Concurrent rewrite/delete of the planned input file MUST reject stale commit with
+    //    CasConflict and clean up its staging directory without dropping data.
+    let conflict_cfg = DataCompactionConfig {
+        force_rewrite_all: true,
+        sort_by: vec!["id".into()],
+        ..Default::default()
+    };
+    let conflict_plan = goose_io::plan_data_compaction(&dir, &conflict_cfg).unwrap();
+    assert_eq!(conflict_plan.groups.len(), 1);
+    let conflict_staging = staging_dir_for(&dir, "occ_conflict");
+    let conflict_outcome = execute_compaction_group(&CompactionGroupTask {
+        table_dir: dir.path().to_path_buf(),
+        table_location: None,
+        base_metadata_location: None,
+        storage_credentials: Vec::new(),
+        base_snapshot_id: conflict_plan.base_snapshot_id,
+        group_id: conflict_plan.groups[0].group_id,
+        partition_spec_id: conflict_plan.groups[0].partition_spec_id,
+        input_file_paths: conflict_plan.groups[0].input_file_paths.clone(),
+        target_file_size_bytes: conflict_cfg.target_file_size_bytes,
+        sort_by: conflict_cfg.sort_by.clone(),
+        encoder: conflict_cfg.encoder.clone(),
+        staging_dir: conflict_staging.clone(),
+        run_id: "occ_conflict".into(),
+        worker_id: 0,
+    })
+    .unwrap();
+    assert!(conflict_staging.exists());
+    assert!(compact(&conflict_plan, &conflict_cfg).committed);
+    let err = commit_data_compaction(&conflict_plan, vec![conflict_outcome]).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::CasConflict);
+    assert!(err.message.contains("conflict"), "unexpected error: {err}");
+    assert!(
+        !conflict_staging.exists(),
+        "staging dir should be cleaned up on OCC conflict"
+    );
 }
 
 #[test]
@@ -452,11 +506,35 @@ fn garbage_collection_requires_readable_references_and_preserves_statistics() {
             .snapshots_after,
         1
     );
-    assert!(
-        commit_data_compaction(&plan, vec![])
-            .unwrap_err()
-            .message
-            .contains("compaction conflict")
+    let mut subset = plan.clone();
+    subset.groups.truncate(1);
+    assert!(compact(&subset, &DataCompactionConfig::default()).committed);
+    let report = compact(&plan, &DataCompactionConfig::default());
+    assert_eq!(report.conflicted_groups, [subset.groups[0].group_id]);
+    assert_eq!(report.groups_compacted, plan.groups.len() - 1);
+    assert_eq!(
+        goose_io::expire_snapshots(&dir, 1, None)
+            .unwrap()
+            .snapshots_after,
+        1
     );
+    let expired_staging = staging_dir_for(&dir, "gc_expired_base");
+    std::fs::create_dir_all(&expired_staging).unwrap();
+    let expired_outcome = goose_io::CompactionGroupOutcome {
+        group_id: subset.groups[0].group_id,
+        staging_dir: expired_staging.clone(),
+        outputs: Vec::new(),
+        rows_written: 0,
+        bytes_written: 0,
+        worker_id: 0,
+        elapsed_ms: 0.0,
+    };
+    let expired_err = commit_data_compaction(&subset, vec![expired_outcome]).unwrap_err();
+    assert_eq!(expired_err.code, goose_ir::ErrorCode::CasConflict);
+    assert!(
+        expired_err.message.contains("compaction conflict"),
+        "unexpected error: {expired_err}"
+    );
+    assert!(!expired_staging.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
