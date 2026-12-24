@@ -1063,18 +1063,37 @@ fn auto_shuffle_mode_offloads_heavy_tight_memory_stages_and_keeps_light_queries_
     );
     assert_dir_empty_or_missing(&shuffle_dir);
 
-    // 3. Tier-3 (dynamic object-store overflow): with `shuffle_uri` configured under the 2 MiB
-    //    worker cap (`C_local = 1`), heavy exchanges saturate the local drain slot and overflow
-    //    work-conservingly into object storage, emit `[auto object-store offload]`, match the
-    //    oracle, and leave zero objects after cleanup.
+    for mut w in workers.drain(..) {
+        w.stop();
+    }
+
+    // 3. Tier-3 (deterministic dynamic object-store overflow): dedicated workers with a 512 KiB
+    //    shuffle pool (`worker_inbox_limit_bytes`, `332 KiB` high watermark), a 16 MiB operator
+    //    pool so in-memory HashJoin/HashAgg run cleanly without a local scratch dir, and NO local
+    //    spill disk (`spill_dir = None`) MUST overflow heavy exchanges to object storage regardless
+    //    of disk speed or scheduling order, emit `[auto object-store offload]`, match the oracle,
+    //    and leave zero objects after cleanup.
+    let mut overflow_workers: Vec<_> = (0..4)
+        .map(|_| {
+            start_worker(
+                ExecutionConfig {
+                    memory_limit_bytes: Some(16 << 20),
+                    worker_inbox_limit_bytes: 512 << 10,
+                    ..worker_cfg.clone()
+                },
+                io_storage_provider_with_spill_dir(None),
+            )
+        })
+        .collect();
+    let overflow_addrs: Vec<String> = overflow_workers.iter().map(|w| w.addr()).collect();
     let mut offload_ctx = SessionContext::with_config(ExecutionConfig {
         execution_mode: ExecutionMode::DistributedTcp {
-            worker_addrs: addrs,
+            worker_addrs: overflow_addrs,
         },
         shuffle_mode: ShuffleMode::Auto,
         shuffle_uri: Some(shuffle_uri),
-        memory_limit_bytes: Some(2 << 20),
-        remote_stage_memory_limit_bytes: Some(2 << 20),
+        memory_limit_bytes: Some(16 << 20),
+        remote_stage_memory_limit_bytes: Some(16 << 20),
         stage_execution_mode: StageExecutionMode::Auto,
         ..worker_cfg
     });
@@ -1134,7 +1153,7 @@ fn auto_shuffle_mode_offloads_heavy_tight_memory_stages_and_keeps_light_queries_
     );
     assert_dir_empty_or_missing(&shuffle_dir);
 
-    for mut w in workers.drain(..) {
+    for mut w in overflow_workers.drain(..) {
         w.stop();
     }
 }
