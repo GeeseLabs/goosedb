@@ -138,7 +138,7 @@ fn binding_errors_do_not_contaminate_the_next_query() {
 }
 
 #[test]
-fn track_h5_csv_timestamp_and_partial_insert_end_to_end() {
+fn csv_leading_zero_minute_timestamp_and_partial_insert_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open("", Default::default()).unwrap();
     let session = db.session(Default::default()).unwrap();

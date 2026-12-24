@@ -613,7 +613,12 @@ impl S3CasCatalogAdapter {
         json_str(&obj.bytes, "metadata_location")
     }
 
-    fn map_table_error(&self, ident: &TableIdent, err: anyhow::Error) -> exn::Exn<IoError> {
+    fn map_table_error(
+        &self,
+        ident: &TableIdent,
+        err: anyhow::Error,
+        is_load: bool,
+    ) -> exn::Exn<IoError> {
         if err.is::<DurabilityUncertain>()
             || err.downcast_ref::<IoErrBridge>().is_some()
             || err.downcast_ref::<CatalogError>().is_some()
@@ -621,17 +626,46 @@ impl S3CasCatalogAdapter {
         {
             return map_cas_error(err);
         }
+        let mut io_not_found = false;
+        let mut has_other_io = false;
+        let mut has_json_err = false;
+        for cause in err.chain() {
+            if cause.is::<serde_json::Error>() {
+                has_json_err = true;
+            }
+            if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+                if io_err.kind() == std::io::ErrorKind::NotFound {
+                    io_not_found = true;
+                } else {
+                    has_other_io = true;
+                }
+            }
+        }
+        if has_other_io || (!is_load && !has_json_err) {
+            return map_cas_error(err);
+        }
         if let Some(meta_loc) = self.table_metadata_location(ident) {
             let detail = format!("{err:#}");
             let label = crate::redact_uri(&meta_loc);
-            if !detail.contains(&meta_loc) && !detail.contains(&label) {
-                let prefix = if err.chain().any(|cause| cause.is::<serde_json::Error>()) {
-                    "Failed to parse Iceberg TableMetadata"
-                } else {
-                    "Failed to load Iceberg TableMetadata"
-                };
-                return IoError::data_corruption(format!("{prefix} {label}: {detail}")).into();
-            }
+            let local_path = crate::local_path_from_location(&meta_loc)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            let already_has_path = detail.contains(&meta_loc)
+                || detail.contains(&label)
+                || local_path.as_deref().is_some_and(|p| detail.contains(p));
+            let prefix = if has_json_err {
+                "Failed to parse Iceberg TableMetadata"
+            } else if io_not_found {
+                "Missing Iceberg TableMetadata"
+            } else {
+                "Failed to load Iceberg TableMetadata"
+            };
+            let msg = if already_has_path {
+                format!("{prefix}: {detail}")
+            } else {
+                format!("{prefix} {label}: {detail}")
+            };
+            return IoError::data_corruption(msg).into();
         }
         map_cas_error(err)
     }
@@ -656,7 +690,7 @@ impl S3CasCatalogAdapter {
             {
                 Ok(None)
             }
-            Err(err) => Err(self.map_table_error(&ident, err)),
+            Err(err) => Err(self.map_table_error(&ident, err, true)),
         }
     }
 
@@ -770,7 +804,7 @@ impl S3CasCatalogAdapter {
                 next,
                 &super::ownership::write_origin(origin),
             )
-            .map_err(|err| self.map_table_error(&ident, err))
+            .map_err(|err| self.map_table_error(&ident, err, false))
     }
 
     pub fn drop_table(
@@ -782,7 +816,7 @@ impl S3CasCatalogAdapter {
         let ident = build_ident(namespace, name)?;
         self.inner
             .drop_table(&ident, purge)
-            .map_err(|err| self.map_table_error(&ident, err))
+            .map_err(|err| self.map_table_error(&ident, err, false))
     }
 
     /// Drops a table after checking the caller against the current catalog metadata.
@@ -796,7 +830,7 @@ impl S3CasCatalogAdapter {
         let ident = build_ident(namespace, name)?;
         self.inner
             .drop_table_with_origin(&ident, purge, &super::ownership::write_origin(origin))
-            .map_err(|err| self.map_table_error(&ident, err))
+            .map_err(|err| self.map_table_error(&ident, err, false))
     }
 
     pub fn rename_table(
@@ -810,7 +844,7 @@ impl S3CasCatalogAdapter {
         let to = build_ident(to_namespace, to_name)?;
         self.inner
             .rename_table(&from, &to)
-            .map_err(|err| self.map_table_error(&from, err))
+            .map_err(|err| self.map_table_error(&from, err, false))
     }
 
     /// Renames a table after checking the caller against the current catalog metadata. The
@@ -827,7 +861,7 @@ impl S3CasCatalogAdapter {
         let to = build_ident(to_namespace, to_name)?;
         self.inner
             .rename_table_with_origin(&from, &to, &super::ownership::write_origin(origin))
-            .map_err(|err| self.map_table_error(&from, err))
+            .map_err(|err| self.map_table_error(&from, err, false))
     }
 
     /// Creates a view. A table or view with the same name makes this fail as already existing.

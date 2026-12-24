@@ -434,14 +434,52 @@ fn truncated_catalog_metadata_error_includes_metadata_path() {
         .unwrap();
     let meta_path =
         goose_io::local_path_from_location(&committed.pointer.metadata_location).unwrap();
+    let meta_file_name = meta_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let raw = std::fs::read(&meta_path).unwrap();
     assert!(raw.len() > 100);
-    std::fs::write(&meta_path, &raw[..100]).unwrap();
 
+    // 1. Transition failure on commit_table must stay ErrorCode::Internal (not misclassified as
+    //    existing metadata corruption).
+    let mut bad_next_json = committed.metadata.json().clone();
+    bad_next_json["location"] = serde_json::json!("file:///wrong/location");
+    let bad_next =
+        goose_iceberg_spec::TableMetadata::parse(&serde_json::to_vec(&bad_next_json).unwrap())
+            .unwrap();
+    let commit_err = cat
+        .commit_table(&ns, "corrupt_events", &committed.etag, &bad_next)
+        .unwrap_err();
+    assert_eq!(
+        commit_err.code,
+        goose_ir::ErrorCode::Internal,
+        "{commit_err}"
+    );
+
+    // 2. Truncated metadata.json reports DataCorruption with the metadata path exactly once.
+    std::fs::write(&meta_path, &raw[..100]).unwrap();
     let err = cat.load_table(&ns, "corrupt_events").unwrap_err();
     assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+    assert_eq!(
+        err.message.matches(&meta_file_name).count(),
+        1,
+        "expected metadata.json path exactly once in error: {err}"
+    );
     assert!(
-        err.message.contains(".metadata.json") && err.message.contains("corrupt_events"),
-        "expected metadata.json path in error: {err}"
+        err.message.contains("corrupt_events"),
+        "expected table path in error: {err}"
+    );
+
+    // 3. Missing metadata.json behind a live pointer reports DataCorruption without duplicating the
+    //    path already attached by LocalFsCasStore::get.
+    std::fs::remove_file(&meta_path).unwrap();
+    let missing_err = cat.load_table(&ns, "corrupt_events").unwrap_err();
+    assert_eq!(missing_err.code, goose_ir::ErrorCode::DataCorruption);
+    assert_eq!(
+        missing_err.message.matches(&meta_file_name).count(),
+        1,
+        "expected missing metadata.json path exactly once in error: {missing_err}"
     );
 }

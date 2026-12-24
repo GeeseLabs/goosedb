@@ -191,11 +191,13 @@ pub(crate) fn serialize_iceberg_metadata_json(
     let meta_log = fields
         .entry("metadata-log")
         .or_insert_with(|| serde_json::json!([]));
-    if let (Some((prev_ts, prev_uri)), Some(arr)) = (prior_meta_log, meta_log.as_array_mut()) {
-        arr.push(serde_json::json!({
-            "timestamp-ms": prev_ts,
-            "metadata-file": prev_uri,
-        }));
+    if let Some(arr) = meta_log.as_array_mut() {
+        if let Some((prev_ts, prev_uri)) = prior_meta_log {
+            arr.push(serde_json::json!({
+                "timestamp-ms": prev_ts,
+                "metadata-file": prev_uri,
+            }));
+        }
         const DEFAULT_PREVIOUS_VERSIONS_MAX: usize = 100;
         let max_entries = metadata
             .properties
