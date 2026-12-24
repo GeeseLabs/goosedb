@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::Write;
 use std::sync::Arc;
 
 use arrow_schema::Schema as ArrowSchema;
@@ -22,14 +21,14 @@ use goose_vector::SinkEncodeTask;
 use goose_vector::source::SinkIoWait;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
-use parquet::arrow::arrow_writer::ArrowColumnChunk;
-use parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory;
-use parquet::arrow::arrow_writer::compute_leaves;
 use parquet::file::writer::SerializedFileWriter;
 
 use super::*;
 use crate::io_channel::AsyncIoSignal;
 use crate::local_io::AdmittedFile;
+use crate::parquet_writer::EncodedColumn;
+use crate::parquet_writer::GroupFactory;
+use crate::parquet_writer::append_group;
 
 pub(super) enum Output {
     Remote(Box<SerializedFileWriter<crate::parquet_writer::Upload>>),
@@ -41,18 +40,6 @@ enum GroupFile {
     Remote(SerializedFileWriter<crate::parquet_writer::Upload>),
     File(SerializedFileWriter<AdmittedFile>),
     Memory(SerializedFileWriter<Vec<u8>>),
-}
-
-fn append<W: Write + Send>(
-    file: &mut SerializedFileWriter<W>,
-    columns: Vec<ArrowColumnChunk>,
-) -> parquet::errors::Result<()> {
-    let mut group = file.next_row_group()?;
-    for column in columns {
-        column.append_to_row_group(&mut group)?;
-    }
-    group.close()?;
-    Ok(())
 }
 
 fn parquet_error(error: parquet::errors::ParquetError) -> IoError {
@@ -101,7 +88,7 @@ impl Drop for Ticket {
 }
 
 impl Ticket {
-    fn append(&mut self, chunks: Vec<ArrowColumnChunk>) -> exn::Result<(), IoError> {
+    fn append(&mut self, chunks: Vec<EncodedColumn>) -> exn::Result<(), IoError> {
         // Only the current ticket may take the file. Never hold the
         // ordering mutex across a driver suspension, including upload I/O.
         let mut file = loop {
@@ -123,9 +110,9 @@ impl Ticket {
             }
         };
         let result = match &mut file {
-            GroupFile::Remote(f) => append(f, chunks),
-            GroupFile::File(f) => append(f, chunks),
-            GroupFile::Memory(f) => append(f, chunks),
+            GroupFile::Remote(f) => append_group(f, chunks),
+            GroupFile::File(f) => append_group(f, chunks),
+            GroupFile::Memory(f) => append_group(f, chunks),
         };
         let mut state = self.commit.state.lock();
         state.file = Some(file);
@@ -140,7 +127,7 @@ impl Ticket {
 
 pub(super) struct ParallelGroups {
     schema: Arc<ArrowSchema>,
-    factory: Arc<ArrowRowGroupWriterFactory>,
+    factory: Arc<GroupFactory>,
     commit: Arc<GroupCommit>,
     assigned: usize,
     rows_per_group: usize,
@@ -200,22 +187,12 @@ impl ParallelGroups {
             let mut current = batches.next().transpose()?;
             let mut offset = 0;
             while current.is_some() {
-                let mut writers = factory
-                    .create_column_writers(ticket.index)
-                    .map_err(parquet_error)?;
+                let mut writers = factory.group(ticket.index).map_err(parquet_error)?;
                 let mut remaining = limit;
                 while let Some(batch) = &current {
                     let count = remaining.min(batch.num_rows() - offset);
                     let part = batch.slice(offset, count);
-                    let mut columns = writers.iter_mut();
-                    for (field, array) in schema.fields.iter().zip(part.columns()) {
-                        for leaf in compute_leaves(field, array).map_err(parquet_error)? {
-                            let writer = columns
-                                .next()
-                                .ok_or_else(|| IoError::internal("Parquet leaf count mismatch"))?;
-                            writer.write(&leaf).map_err(parquet_error)?;
-                        }
-                    }
+                    writers.write(&part).map_err(parquet_error)?;
                     offset += count;
                     remaining -= count;
                     if offset == batch.num_rows() {
@@ -226,11 +203,7 @@ impl ParallelGroups {
                         break;
                     }
                 }
-                let chunks = writers
-                    .into_iter()
-                    .map(|w| w.close())
-                    .collect::<parquet::errors::Result<Vec<_>>>()
-                    .map_err(parquet_error)?;
+                let chunks = writers.close().map_err(parquet_error)?;
                 ticket.append(chunks)?;
             }
             ticket.complete = true;

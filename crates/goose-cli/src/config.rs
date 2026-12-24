@@ -665,10 +665,22 @@ pub fn resolve_explicit_credential(
 }
 
 pub fn env_credential() -> exn::Result<Option<String>, CliError> {
-    if let Some(t) = non_empty_env("GOOSE_TOKEN") {
+    let credential = |key: &str| {
+        goose_ir::GlobalContext::current()
+            .env_var_os(key)
+            .map(|value| {
+                value
+                    .into_string()
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .ok_or_else(|| CliError::invalid_arg(format!("{key} must be non-empty UTF-8")))
+            })
+            .transpose()
+    };
+    if let Some(t) = credential("GOOSE_TOKEN")? {
         return Ok(Some(t));
     }
-    if let Some(file) = non_empty_env("GOOSE_TOKEN_FILE") {
+    if let Some(file) = credential("GOOSE_TOKEN_FILE")? {
         return read_token(Path::new(&file)).map(Some);
     }
     Ok(None)

@@ -1173,10 +1173,8 @@ impl ParquetMorselCursor {
         self.phase = CursorPhase::Done;
         MorselPoll::Done
     }
-}
 
-impl MorselBatchCursor for ParquetMorselCursor {
-    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
+    fn poll_next_batch_inner(&mut self) -> exn::Result<MorselPoll, IoError> {
         loop {
             let phase = std::mem::replace(&mut self.phase, CursorPhase::Done);
             match phase {
@@ -2196,6 +2194,23 @@ impl MorselBatchCursor for ParquetMorselCursor {
                 }
             }
         }
+    }
+}
+
+impl MorselBatchCursor for ParquetMorselCursor {
+    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
+        self.poll_next_batch_inner().map_err(|err| {
+            if err.code == goose_ir::ErrorCode::DataCorruption && !self.morsel.file_key.is_empty() {
+                let redacted = crate::redact_uri(&self.morsel.file_key);
+                if !err.message.contains(&redacted) && !err.message.contains(&*self.morsel.file_key)
+                {
+                    let mut detail = (*err).clone();
+                    detail.message = format!("{redacted}: {}", detail.message);
+                    return err.raise(detail);
+                }
+            }
+            err
+        })
     }
 }
 

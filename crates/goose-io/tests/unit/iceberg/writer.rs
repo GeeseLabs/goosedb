@@ -1451,6 +1451,52 @@ fn commit_rejects_missing_staged_partition_value() {
 }
 
 #[test]
+fn small_appends_merge_without_reassigning_files() {
+    let root = tempfile::tempdir().unwrap();
+    let (table, schema) = v2_table(root.path());
+    for i in 1..31 {
+        let file = stage_scalar(root.path(), &schema, ScalarValue::Int32(i));
+        IcebergTableWriter::commit_parquet_files(
+            &table,
+            &schema,
+            &[],
+            &[file],
+            IcebergCommitMode::Append,
+            2,
+        )
+        .unwrap();
+    }
+    let (_, _, meta) = load_existing_metadata_version(&table).unwrap().unwrap();
+    let snap = meta.resolve_snapshot(None).unwrap().unwrap();
+    assert_eq!(snap.summary["added-data-files"], "1");
+    assert_eq!(snap.summary["total-data-files"], "31");
+    let path = |s| goose_io::iceberg::metadata::resolve_iceberg_path(&table, s);
+    let list = goose_io::iceberg::manifest::read_manifest_list(&path(&snap.manifest_list)).unwrap();
+    assert_eq!(list.len(), 1);
+    let m = &list[0];
+    assert_eq!(
+        (
+            m.added_files_count,
+            m.existing_files_count,
+            m.min_sequence_number
+        ),
+        (1, 30, 1)
+    );
+    let mut entries = read_manifest_file(&path(&m.manifest_path)).unwrap();
+    entries.sort_by_key(|e| e.sequence_number);
+    assert_eq!(entries.len(), 31);
+    for (entry, snapshot) in entries.iter().zip(&meta.snapshots) {
+        assert_eq!(
+            entry.status,
+            i32::from(snapshot.snapshot_id == snap.snapshot_id)
+        );
+        assert_eq!(entry.snapshot_id, Some(snapshot.snapshot_id));
+        assert_eq!(entry.sequence_number, Some(snapshot.sequence_number));
+        assert_eq!(entry.file_sequence_number, entry.sequence_number);
+    }
+}
+
+#[test]
 fn v3_append_assigns_inherited_v2_row_ids() {
     let root = tempfile::tempdir().unwrap();
     let (table, schema) = v2_table(root.path());

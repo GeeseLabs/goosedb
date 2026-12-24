@@ -23,6 +23,8 @@ use std::sync::atomic::Ordering;
 use goose_io::ParquetTableSource;
 use goose_io::RuntimeFilter;
 use goose_io::TableSource;
+use goose_io::adaptive_encoder::AdaptiveEncoderConfig;
+use goose_io::adaptive_encoder::AdaptiveParquetWriter;
 use goose_io::parquet_decoder::CachedFilterCol;
 use goose_io::parquet_decoder::EarlyPredicate;
 use goose_io::parquet_decoder::filter_column_morsel;
@@ -34,10 +36,15 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_parquet::ChunkRangeReader;
+use goose_parquet::FileChunkReader;
 use goose_vector::Vector;
+use parquet::arrow::arrow_reader::ArrowReaderOptions;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::column::writer::ColumnWriter;
+use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::metadata::ParquetMetaDataWriter;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
@@ -474,6 +481,75 @@ fn dictionary_gather_handles_empty_and_single_entry_dictionaries() {
 }
 
 #[test]
+fn written_pages_have_valid_indexes_and_detect_corruption() {
+    let fixture = Fixture::new("crc.parquet");
+    let schema = Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
+        "id",
+        DataType::Int64,
+        false,
+    )]));
+    let values = (0..100_000).map(ScalarValue::Int64).collect::<Vec<_>>();
+    let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
+    let batch = goose_vector::RowVector::new(schema.clone(), vec![column]).unwrap();
+    let mut config = AdaptiveEncoderConfig::default();
+    config
+        .column_encodings
+        .insert("id".into(), "dictionary".into());
+    let mut writer = AdaptiveParquetWriter::new(&fixture.0, &schema, config).unwrap();
+    writer.write_batch(&batch).unwrap();
+    writer.finish().unwrap();
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        File::open(&fixture.0).unwrap(),
+        ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    let meta = reader.metadata();
+    let col = meta.row_group(0).column(0);
+    let index = meta.page_index().unwrap();
+    assert!(index.column_index(0, 0).is_some());
+    let pages = index.offset_index(0, 0).unwrap().page_locations();
+    assert_eq!(pages[0].offset, col.data_page_offset());
+    let mut end = col.data_page_offset();
+    for page in pages {
+        assert_eq!(page.offset, end);
+        end += i64::from(page.compressed_page_size);
+    }
+    assert_eq!(
+        end,
+        col.dictionary_page_offset().unwrap() + col.compressed_size()
+    );
+    let data = pages[0].offset as usize;
+    assert_eq!(
+        reader
+            .build()
+            .unwrap()
+            .map(|b| b.unwrap().num_rows())
+            .sum::<usize>(),
+        values.len()
+    );
+    let scan = || {
+        scan_rows(
+            &ParquetTableSource::open("t", vec![fixture.0.clone()]).unwrap(),
+            &[],
+        )
+    };
+    assert_eq!(scan().unwrap().0.len(), values.len());
+    let original = fs::read(&fixture.0).unwrap();
+    for offset in [3000, data + 100] {
+        let mut bytes = original.clone();
+        for b in &mut bytes[offset..offset + 64] {
+            *b ^= 0xff;
+        }
+        fs::write(&fixture.0, bytes).unwrap();
+        let error = scan().map(|_| ()).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
+        assert!(error.message.contains("CRC"), "{error}");
+        assert!(error.message.contains("crc.parquet"), "{error}");
+    }
+}
+
+#[test]
 fn byte_ranges_own_their_data_and_safe_reads_report_truncation() {
     let fixture = Fixture::new("bytes");
     fs::write(&fixture.0, b"0123456789").unwrap();
@@ -488,7 +564,12 @@ fn byte_ranges_own_their_data_and_safe_reads_report_truncation() {
     }
 
     let writer = File::options().write(true).open(&fixture.0).unwrap();
+    let direct = FileChunkReader::new(File::open(&fixture.0).unwrap()).unwrap();
     writer.set_len(1).unwrap();
+    assert_eq!(
+        direct.read_column_chunk(1, 7).err().unwrap().code,
+        goose_ir::ErrorCode::DataCorruption
+    );
     assert!(reader.get_bytes(1, 7).is_err());
     drop(reader);
     assert_eq!(&bytes[..], b"2345");

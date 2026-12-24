@@ -21,6 +21,7 @@ use std::marker::PhantomData;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use super::SinkCommitSummary;
@@ -100,6 +101,26 @@ pub(crate) fn validate_staging_dir_location(
             "Sink staging path must be a directory",
         )));
     }
+    // Commit validates each outcome under the target lock, even for empty input.
+    if !is_remote_uri(target_location) && !HELD_LOCKS.with_borrow(BTreeMap::is_empty) {
+        let target = crate::absolute_local_path(target_location)?;
+        let current = HELD_LOCKS.with_borrow(|locks| {
+            locks
+                .values()
+                .filter_map(|lock| lock.overwrite.as_ref())
+                .find(|(path, _)| path == &target)
+                .map(|(_, inventory)| inventory.clone())
+        });
+        if let Some(current) = current
+            && let Some(baseline) = BASELINES.lock().get(dir).cloned()
+            && baseline? != current
+        {
+            exn::bail!(IoError::cas_conflict(format!(
+                "Concurrent modification of {} during overwrite",
+                target.display()
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -120,6 +141,7 @@ pub(crate) fn validate_relative_file(path: &Path) -> exn::Result<(), IoError> {
 struct HeldSinkLock {
     file: File,
     depth: usize,
+    overwrite: Option<(PathBuf, Arc<Inventory>)>,
 }
 
 thread_local! {
@@ -177,6 +199,18 @@ fn lock_entry_matches(_file: &File, _path: &Path) -> std::io::Result<bool> {
 pub(super) fn lock_dataset_target(config: &SinkConfig) -> exn::Result<SinkTargetLock, IoError> {
     let guard = lock_sink_target(&config.target_path)?;
     config.validate_dataset_target(&config.target_location())?;
+    if config.write_mode == SinkWriteMode::Overwrite
+        && config.format != SinkFormat::Iceberg
+        && !config.is_single_file_target()
+    {
+        let current = directory_inventory(&config.target_path)?;
+        HELD_LOCKS.with_borrow_mut(|locks| {
+            locks
+                .get_mut(&guard.path)
+                .expect("held sink lock")
+                .overwrite = Some((config.target_path.clone(), current));
+        });
+    }
     Ok(guard)
 }
 
@@ -240,7 +274,14 @@ pub fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoError> {
         match lock_entry_matches(&file, &path) {
             Ok(true) => {
                 HELD_LOCKS.with_borrow_mut(|locks| {
-                    locks.insert(path.clone(), HeldSinkLock { file, depth: 1 });
+                    locks.insert(
+                        path.clone(),
+                        HeldSinkLock {
+                            file,
+                            depth: 1,
+                            overwrite: None,
+                        },
+                    );
                 });
                 let guard = SinkTargetLock {
                     path,
@@ -317,11 +358,65 @@ pub fn staging_dir_for_location(target_location: &str, run_id: &str) -> PathBuf 
 /// Computes a sibling staging directory path on the same filesystem as `target_path`
 /// so atomic renames never cross mount points and never pollute `target_path` on error.
 pub fn staging_dir_for(target_path: &Path, run_id: &str) -> PathBuf {
-    staging_dir_for_location(&target_path.to_string_lossy(), run_id)
+    let location = target_path.to_string_lossy();
+    let stage = staging_dir_for_location(&location, run_id);
+    // The coordinator allocates the stage before starting the input pipeline.
+    // Drivers may open later, after a blocking aggregate has read the entire table.
+    if !is_remote_uri(&location)
+        && let Ok(target) = crate::absolute_local_path(&location)
+    {
+        let version = directory_inventory(&target).map_err(|e| (*e).clone());
+        BASELINES.lock().entry(stage.clone()).or_insert(version);
+    }
+    stage
+}
+
+// Keep the baseline until cleanup, including across driver threads. Stage
+// allocation is infallible, so defer a failed snapshot to overwrite commit.
+type Inventory = BTreeMap<PathBuf, (u64, u64)>;
+type DirectoryVersion = Result<Arc<Inventory>, IoError>;
+static BASELINES: parking_lot::Mutex<BTreeMap<PathBuf, DirectoryVersion>> =
+    parking_lot::Mutex::new(BTreeMap::new());
+
+fn directory_inventory(target: &Path) -> exn::Result<Arc<Inventory>, IoError> {
+    let mut files = Inventory::new();
+    match target.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(Arc::new(files)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arc::new(files)),
+        Err(e) => return Err(crate::local_access_error(target, e).into()),
+    }
+    // Publication replaces the root inode. Also track individual file versions
+    // for in-place changes and appends within existing Hive partitions.
+    let mut dirs = vec![target.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        files.insert(dir.clone(), crate::caching::file_version(&dir)?);
+        for entry in
+            crate::local_io::read_dir(&dir).map_err(|e| crate::local_access_error(&dir, e))?
+        {
+            let entry = entry.map_err(|e| crate::local_access_error(&dir, e))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|e| crate::local_access_error(&path, e))?;
+            if kind.is_file() {
+                files.insert(path.clone(), crate::caching::file_version(&path)?);
+            } else if kind.is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(crate::location::dataset::hive_partition)
+            {
+                dirs.push(path);
+            }
+        }
+    }
+    Ok(Arc::new(files))
 }
 
 /// Best-effort cleanup of a temporary staging directory.
 pub fn cleanup_staging_dir(staging_dir: &Path) {
+    BASELINES.lock().remove(staging_dir);
     if staging_dir.exists() {
         let _ = std::fs::remove_dir_all(staging_dir);
     }

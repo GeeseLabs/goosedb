@@ -30,6 +30,30 @@ fn goose(dir: &Path) -> Command {
 }
 
 #[test]
+fn loopback_rejects_blank_environment_credentials() {
+    let home = CliFixture::new();
+    std::fs::write(home.0.join("blank"), " \n").unwrap();
+    for (key, value) in [
+        ("GOOSE_TOKEN", ""),
+        ("GOOSE_TOKEN", " \t"),
+        ("GOOSE_TOKEN_FILE", ""),
+        ("GOOSE_TOKEN_FILE", "blank"),
+    ] {
+        let result = goose(&home.0)
+            .env(key, value)
+            .args(["serve", "--http", "127.0.0.1:0", "--idle-exit", "1"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            message.contains(key) || message.contains("credential file"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn non_loopback_requires_an_explicit_authentication_choice() {
     let home = CliFixture::new();
     for flags in [
@@ -126,6 +150,19 @@ async fn ephemeral_token_unlocks_sql_and_repl_while_worker_rpc_uses_its_own_file
         String::from_utf8_lossy(&sql.stdout).trim(),
         r#"{"answer":37}"#
     );
+    let failed = goose(&home.0)
+        .args([
+            "sql",
+            "--connect",
+            &base,
+            "--token",
+            &secret,
+            "-c",
+            "SELECT CAST('bad' AS BIGINT) AS password_fixture",
+        ])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
     let mut repl = ServerGuard(
         goose(&home.0)
             .args(["sql", "--no-workspace", "--format", "jsonl"])
@@ -216,4 +253,15 @@ async fn ephemeral_token_unlocks_sql_and_repl_while_worker_rpc_uses_its_own_file
     assert!(!stdout.contains(&secret));
     let log = reader.join().unwrap();
     assert_eq!(log.iter().filter(|l| l.contains(&secret)).count(), 1);
+    let event = log
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["event"] == "job_failed")
+        .expect("failed query log");
+    assert_eq!(event["sql_preview"], "[redacted]");
+    assert!(
+        event["reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 512)
+    );
 }

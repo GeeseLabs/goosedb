@@ -402,6 +402,25 @@ fn drain(file: &GooseFile, stage: bool) -> exn::Result<Vec<String>, IoError> {
     Ok(rows)
 }
 
+#[test]
+fn truncated_footer_names_the_file() {
+    let root = TestDir::new("short");
+    let path = root.file("broken.goose");
+    std::fs::write(&path, b"short").unwrap();
+    assert!(
+        read_local(&path, false)
+            .unwrap_err()
+            .message
+            .contains("broken.goose")
+    );
+    assert!(
+        read_in_memory(b"short")
+            .unwrap_err()
+            .message
+            .contains("memory/corrupt.goose")
+    );
+}
+
 fn read_local(path: &Path, stage: bool) -> exn::Result<Vec<String>, IoError> {
     let file = GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default())?;
     drain(&file, stage)

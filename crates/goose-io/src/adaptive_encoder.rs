@@ -31,7 +31,6 @@ use goose_ir::Schema;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use parquet::arrow::ArrowSchemaConverter;
-use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::basic::Compression;
 use parquet::basic::Encoding;
@@ -54,6 +53,7 @@ use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::stored_type::StoredType;
 use crate::local_io::AdmittedFile;
+use crate::parquet_writer::CrcWriter;
 use crate::parquet_writer::to_arrow_schema_with_field_ids;
 
 mod budget;
@@ -545,9 +545,9 @@ enum AdaptiveTarget {
 }
 
 enum ActiveAdaptiveArrowWriter {
-    Remote(ArrowWriter<crate::parquet_writer::Upload>),
-    File(ArrowWriter<AdmittedFile>),
-    Memory(ArrowWriter<Vec<u8>>),
+    Remote(CrcWriter<crate::parquet_writer::Upload>),
+    File(CrcWriter<AdmittedFile>),
+    Memory(CrcWriter<Vec<u8>>),
 }
 
 impl ActiveAdaptiveArrowWriter {
@@ -1032,7 +1032,7 @@ impl AdaptiveParquetWriter {
         }
         Ok(match &mut self.target {
             AdaptiveTarget::Remote(upload) => ActiveAdaptiveArrowWriter::Remote(
-                ArrowWriter::try_new_with_options(
+                CrcWriter::try_new_with_options(
                     upload.take().expect("initialize once"),
                     self.arrow_schema.clone(),
                     options,
@@ -1052,20 +1052,17 @@ impl AdaptiveParquetWriter {
                 }
                 let file = AdmittedFile::create_with(&*path, *exclusive_create)
                     .map_err(|e| crate::local_access_error(path, e))?;
-                let w = ArrowWriter::try_new_with_options(
-                    file,
-                    Arc::clone(&self.arrow_schema),
-                    options,
-                )
-                .map_err(|e| {
-                    crate::parquet_writer::storage_error(&e).unwrap_or_else(|| {
-                        IoError::internal(format!("ArrowWriter init error: {e}"))
-                    })
-                })?;
+                let w =
+                    CrcWriter::try_new_with_options(file, Arc::clone(&self.arrow_schema), options)
+                        .map_err(|e| {
+                            crate::parquet_writer::storage_error(&e).unwrap_or_else(|| {
+                                IoError::internal(format!("ArrowWriter init error: {e}"))
+                            })
+                        })?;
                 ActiveAdaptiveArrowWriter::File(w)
             }
             AdaptiveTarget::Memory => {
-                let w = ArrowWriter::try_new_with_options(
+                let w = CrcWriter::try_new_with_options(
                     Vec::new(),
                     Arc::clone(&self.arrow_schema),
                     options,
@@ -1141,7 +1138,7 @@ impl AdaptiveParquetWriter {
         let writer = self.writer.take().expect("writer initialized");
         let (path, bytes_written) = match (writer, &self.target) {
             (ActiveAdaptiveArrowWriter::File(w), AdaptiveTarget::File { path, .. }) => {
-                w.close().map_err(|e| {
+                w.into_inner().map_err(|e| {
                     crate::parquet_writer::storage_error(&e).unwrap_or_else(|| {
                         IoError::data_corruption(format!("AdaptiveParquetWriter close error: {e}"))
                     })

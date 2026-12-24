@@ -624,6 +624,7 @@ impl IcebergTableMetadata {
             partition_specs: Option<serde::de::IgnoredAny>,
         }
 
+        let label = crate::redact_uri(label);
         let invalid = |e: serde_json::Error| {
             IoError::data_corruption(format!(
                 "Failed to parse Iceberg TableMetadata {label}: {e}"
@@ -638,20 +639,20 @@ impl IcebergTableMetadata {
         .map_err(invalid)?;
         if !(1..=3).contains(&metadata.format_version) {
             return Err(exn::Exn::new(IoError::data_corruption(format!(
-                "Unsupported Iceberg format version {}",
+                "Unsupported Iceberg format version {} in {label}",
                 metadata.format_version
             ))));
         }
         if metadata.format_version >= 2 {
             if header.default_spec_id.is_none() {
                 return Err(exn::Exn::new(IoError::data_corruption(format!(
-                    "Iceberg v{} TableMetadata is missing required field 'default-spec-id'",
+                    "Iceberg v{} TableMetadata is missing required field 'default-spec-id' in {label}",
                     metadata.format_version
                 ))));
             }
             if header.partition_specs.is_none() {
                 return Err(exn::Exn::new(IoError::data_corruption(format!(
-                    "Iceberg v{} TableMetadata is missing required field 'partition-specs'",
+                    "Iceberg v{} TableMetadata is missing required field 'partition-specs' in {label}",
                     metadata.format_version
                 ))));
             }
@@ -660,9 +661,9 @@ impl IcebergTableMetadata {
         if metadata.next_row_id.is_some_and(|id| id < 0)
             || (metadata.format_version == 3 && metadata.next_row_id.is_none())
         {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Invalid or missing Iceberg next-row-id",
-            )));
+            return Err(exn::Exn::new(IoError::data_corruption(format!(
+                "Invalid or missing Iceberg next-row-id in {label}"
+            ))));
         }
         Ok(metadata)
     }
@@ -1000,15 +1001,16 @@ pub(super) fn physical_metadata_version(name: &str) -> Option<u64> {
 fn select_metadata_file(
     names: impl Iterator<Item = String>,
     hint: Option<&str>,
+    hint_path: &str,
     exists: impl Fn(&str) -> exn::Result<bool, IoError>,
     timestamp: impl Fn(&str) -> exn::Result<i64, IoError>,
 ) -> exn::Result<Option<(u64, String)>, IoError> {
     let mut hinted = Vec::new();
     if let Some(hint) = hint.map(str::trim) {
         if hint.contains(['/', '\\']) {
-            exn::bail!(IoError::data_corruption(
-                "Iceberg metadata hint must be a filename"
-            ));
+            exn::bail!(IoError::data_corruption(format!(
+                "Iceberg metadata hint in {hint_path} must be a filename"
+            )));
         }
         if hint.ends_with(".metadata.json") {
             hinted.push(hint.to_owned());
@@ -1130,7 +1132,8 @@ fn discover_local_metadata_impl(
         Ok(hint) => Some(hint),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => exn::bail!(IoError::data_corruption(format!(
-            "Failed to read Iceberg version hint: {e}"
+            "Failed to read Iceberg version hint {}: {e}",
+            hint_path.display()
         ))),
     };
     let managed = standalone_read
@@ -1146,6 +1149,7 @@ fn discover_local_metadata_impl(
     let selected = select_metadata_file(
         names.into_iter(),
         hint.as_deref(),
+        &hint_path.to_string_lossy(),
         |name| Ok(meta_dir.join(name).is_file()),
         |name| Ok(IcebergTableMetadata::load_from_file(&meta_dir.join(name))?.last_updated_ms),
     )?;
@@ -1192,8 +1196,12 @@ pub fn find_latest_metadata_location_in_store(
         }
     };
     let parse = |bytes: &[u8], uri: &str| {
-        let raw = std::str::from_utf8(bytes)
-            .map_err(|e| IoError::data_corruption(format!("Iceberg metadata is not UTF-8: {e}")))?;
+        let raw = std::str::from_utf8(bytes).map_err(|e| {
+            IoError::data_corruption(format!(
+                "Iceberg metadata {} is not UTF-8: {e}",
+                crate::redact_uri(uri)
+            ))
+        })?;
         IcebergTableMetadata::parse_and_validate(raw, uri)
     };
     if trimmed.ends_with(".json") {
@@ -1221,16 +1229,20 @@ pub fn find_latest_metadata_location_in_store(
         || names
             .iter()
             .any(|name| catalog_metadata_version(name).is_some());
+    let hint_path = format!("{prefix}version-hint.text");
     let hinted = if hint_is_load_bearing {
-        read(&format!("{prefix}version-hint.text"))?
+        read(&hint_path)?
     } else {
         None
     };
+    let hint_path = crate::redact_uri(&hint_path);
     let hint = hinted
         .as_deref()
         .map(std::str::from_utf8)
         .transpose()
-        .map_err(|e| IoError::data_corruption(format!("Invalid Iceberg version hint: {e}")))?;
+        .map_err(|e| {
+            IoError::data_corruption(format!("Invalid Iceberg version hint {hint_path}: {e}"))
+        })?;
     let load = |uri: &str| {
         let store = store.clone();
         let uri_owned = uri.to_owned();
@@ -1240,14 +1252,15 @@ pub fn find_latest_metadata_location_in_store(
     let selected = select_metadata_file(
         names.into_iter(),
         hint,
+        &hint_path,
         |name| Ok(read(&format!("{prefix}{name}"))?.is_some()),
         |name| Ok(load(&format!("{prefix}{name}"))?.last_updated_ms),
     )?;
     let Some((ver, name)) = selected else {
         if hint.is_some() {
-            exn::bail!(IoError::data_corruption(
-                "Iceberg version hint has no matching metadata"
-            ));
+            exn::bail!(IoError::data_corruption(format!(
+                "Iceberg version hint {hint_path} has no matching metadata"
+            )));
         }
         return Ok(None);
     };

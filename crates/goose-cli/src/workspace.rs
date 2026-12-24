@@ -390,6 +390,24 @@ fn change_catalog(text: &str, next: &mut WorkspaceSpec) -> exn::Result<bool, Cli
         if next.views.contains_key(name) {
             exn::bail!(CliError::invalid_arg(format!("View {name} already exists")));
         }
+        if next
+            .defaults
+            .catalog
+            .as_deref()
+            .and_then(|name| name.split('.').next())
+            .and_then(|name| next.catalogs.get(name))
+            .is_some_and(|catalog| {
+                !catalog.is_read_only()
+                    && matches!(
+                        catalog,
+                        workspace::CatalogSpec::Iceberg { .. }
+                            | workspace::CatalogSpec::IcebergRest { .. }
+                            | workspace::CatalogSpec::Remote { .. }
+                    )
+            })
+        {
+            return Ok(false);
+        }
         next.views.insert(
             name.to_owned(),
             workspace::ViewSpec {

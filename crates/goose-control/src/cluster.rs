@@ -1283,6 +1283,10 @@ impl ClusterState {
     }
 
     pub fn prometheus_metrics(&self) -> String {
+        self.prometheus_metrics_with_queue(0)
+    }
+
+    pub(crate) fn prometheus_metrics_with_queue(&self, queued: usize) -> String {
         let m = self.cluster_metrics();
         let mut out = format!(
             "# HELP goose_healthy_workers Currently healthy registered workers.\n\
@@ -1310,8 +1314,8 @@ impl ClusterState {
             &mut out,
             "goose_queued_jobs",
             "gauge",
-            "Jobs waiting for admission.",
-            m.queued_jobs,
+            "Jobs waiting for admission or worker capacity.",
+            m.queued_jobs.max(queued),
         );
         out
     }

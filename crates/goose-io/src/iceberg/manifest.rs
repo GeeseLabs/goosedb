@@ -823,20 +823,17 @@ pub(crate) fn read_snapshot_manifest_at(
             entries
         }
         (Some(size), None) => {
-            let file = crate::local_io::AdmittedFile::open(key)
-                .map_err(|e| IoError::data_corruption(e.to_string()))?;
-            if file
-                .metadata()
-                .map_err(|e| IoError::data_corruption(e.to_string()))?
-                .len()
-                != size as u64
-            {
-                exn::bail!(IoError::data_corruption("Iceberg manifest size mismatch"));
+            let invalid = |e| IoError::data_corruption(format!("Iceberg manifest {key}: {e}"));
+            let file = crate::local_io::AdmittedFile::open(key).map_err(invalid)?;
+            if file.metadata().map_err(invalid)?.len() != size as u64 {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Iceberg manifest size mismatch: {key}"
+                )));
             }
             let mut bytes = Vec::with_capacity(size);
             file.take(size as u64)
                 .read_to_end(&mut bytes)
-                .map_err(|e| IoError::data_corruption(e.to_string()))?;
+                .map_err(invalid)?;
             parse_manifest_file_bytes(&bytes, key)?
         }
         (None, _) => read_manifest_file_at(store, key)?,
@@ -878,6 +875,7 @@ pub(crate) fn parse_manifest_file_bytes(
     bytes: &[u8],
     label: &str,
 ) -> exn::Result<Vec<ManifestEntry>, IoError> {
+    let label = crate::redact_uri(label);
     let (header, raw_entries) = spec_raw::decode_manifest(bytes)
         .map_err(|e| IoError::data_corruption(format!("Failed to parse manifest {label}: {e}")))?;
 
@@ -893,7 +891,7 @@ pub(crate) fn parse_manifest_file_bytes(
             .get("schema")
             .map(|raw| serde_json::from_slice(raw))
             .transpose()
-            .map_err(|e| IoError::data_corruption(e.to_string()))?;
+            .map_err(|e| IoError::data_corruption(format!("Invalid manifest {label}: {e}")))?;
         let fields: Vec<PartitionField> = if header
             .metadata
             .get("format-version")
@@ -903,7 +901,7 @@ pub(crate) fn parse_manifest_file_bytes(
         } else {
             serde_json::from_slice(spec)
         }
-        .map_err(|e| IoError::data_corruption(e.to_string()))?;
+        .map_err(|e| IoError::data_corruption(format!("Invalid manifest {label}: {e}")))?;
         for field in fields {
             let transform = field
                 .single_source_id()

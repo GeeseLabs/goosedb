@@ -380,6 +380,17 @@ pub(super) fn build_snapshot_artifacts(
         .checked_add(total_added_rows)
         .ok_or_else(|| IoError::overflow("Iceberg assigned row count overflow"))?;
     let new_next_row_id = state.next_row_id_after(assigned_rows)?;
+    let added_files = manifest_entries.len();
+    let existing_files = state.existing_entries.len();
+    let mut min_sequence_number = state.next_seq;
+    let mut existing_rows = 0i64;
+    for entry in &state.existing_entries {
+        min_sequence_number = min_sequence_number.min(entry.sequence_number.unwrap_or(0));
+        existing_rows = existing_rows
+            .checked_add(entry.data_file.record_count)
+            .ok_or_else(|| IoError::overflow("Iceberg existing row count overflow"))?;
+    }
+    manifest_entries.append(&mut state.existing_entries);
     if !manifest_entries.is_empty() {
         let manifest_rel = format!(
             "metadata/snap-{}-{commit_id}-manifest.avro",
@@ -409,13 +420,13 @@ pub(super) fn build_snapshot_artifacts(
                 .unwrap_or(0),
             content: 0,
             sequence_number: state.next_seq,
-            min_sequence_number: state.next_seq,
+            min_sequence_number,
             added_snapshot_id: state.next_snapshot_id,
-            added_files_count: manifest_entries.len() as i32,
-            existing_files_count: 0,
+            added_files_count: added_files as i32,
+            existing_files_count: existing_files as i32,
             deleted_files_count: 0,
             added_rows_count: Some(total_added_rows),
-            existing_rows_count: Some(0),
+            existing_rows_count: Some(existing_rows),
             deleted_rows_count: 0,
             partitions: part_summaries,
             first_row_id: state.next_row_id_after(inherited_rows)?,
@@ -437,14 +448,14 @@ pub(super) fn build_snapshot_artifacts(
     write_metadata_blob(&ml_rel, ml_bytes)?;
 
     let totals = SnapshotTotals {
-        files: state.prior_totals.files + manifest_entries.len() as i64,
+        files: state.prior_totals.files + added_files as i64,
         records: state.prior_totals.records + total_added_rows,
         bytes: state.prior_totals.bytes.map(|b| b + total_added_bytes),
         ..state.prior_totals
     };
     let summary = build_commit_summary(
         mode,
-        manifest_entries.len(),
+        added_files,
         total_added_rows,
         total_added_bytes,
         totals,

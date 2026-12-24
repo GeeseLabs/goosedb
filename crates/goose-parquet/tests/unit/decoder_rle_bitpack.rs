@@ -591,10 +591,18 @@ fn fast_page_scanner_checks_header_and_preserves_checksum_fallback() {
     for (value, valid) in [(42, true), (43, false)] {
         // CRC32 of the ordinary four-byte little-endian integer 42.
         let bytes = plain_v1_page(value, Some(0xeecb_9046));
-        assert!(matches!(
-            FastPageScanner::new(&bytes).next_page(),
-            Err(FastPageError::Fallback)
-        ));
+        match FastPageScanner::new(&bytes).next_page() {
+            Ok(Some(page)) => {
+                assert!(valid);
+                assert_eq!(page.compressed, &value.to_le_bytes());
+            }
+            Err(FastPageError::Invalid(msg)) => {
+                assert!(!valid);
+                assert!(msg.contains("CRC"), "{msg}");
+            }
+            Err(FastPageError::Fallback) => panic!("unexpected fallback on CRC-bearing page"),
+            Ok(None) => panic!("expected one page"),
+        }
         let meta = ColumnChunkMetaData::builder(descriptor.column(0))
             .set_num_values(1)
             .set_total_compressed_size(bytes.len() as i64)

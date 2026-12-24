@@ -1671,12 +1671,18 @@ impl CachingObjectStore {
                 return read_origin(opts).await;
             }
         }
+        let outside_file = || {
+            IoError::data_corruption(format!(
+                "Object range outside file {}",
+                crate::redact_uri(obj_key)
+            ))
+        };
         let required_end = ranges
             .iter()
             .try_fold(0_u64, |end, range| {
                 range.end().map(|range_end| end.max(range_end))
             })
-            .ok_or_else(|| IoError::transport("Object range outside file"))?;
+            .ok_or_else(outside_file)?;
         let probe = async {
             let (version, leased) = self
                 .version_after_authorization(obj_key, namespace, true)
@@ -1736,10 +1742,7 @@ impl CachingObjectStore {
             CacheHint::ScanColumn => self.block,
         } as u64;
         for r in ranges {
-            let end = r
-                .end()
-                .filter(|n| *n <= length)
-                .ok_or_else(|| IoError::transport("Object range outside file"))?;
+            let end = r.end().filter(|n| *n <= length).ok_or_else(outside_file)?;
             if r.len == 0 {
                 continue;
             }

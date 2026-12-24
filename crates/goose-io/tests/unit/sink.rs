@@ -222,6 +222,37 @@ fn overwrite_accepts_only_matching_files_and_hive_directories() {
 }
 
 #[test]
+fn overwrite_conflicts_with_append_since_stage_allocation() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("dataset");
+    let schema = Schema::new(vec![goose_ir::Field::new("id", DataType::Int64, false)]);
+    let mut config = SinkConfig::new(&target);
+    commit_sink(&config, &schema, vec![]).unwrap();
+    let stage = staging_dir_for(&target, &new_run_id());
+    config.write_mode = SinkWriteMode::Append;
+    let mut append = DriverSinkWriter::new(
+        config.clone(),
+        schema.clone(),
+        staging_dir_for(&target, &new_run_id()),
+        0,
+        0,
+    )
+    .unwrap();
+    let col =
+        goose_vector::Vector::from_scalars(&DataType::Int64, &[goose_ir::ScalarValue::Int64(-1)])
+            .unwrap();
+    append
+        .write_batch(&goose_vector::RowVector::new(schema.clone().into(), vec![col]).unwrap())
+        .unwrap();
+    let appended = commit_sink(&config, &schema, vec![append.finish().unwrap()]).unwrap();
+    config.write_mode = SinkWriteMode::Overwrite;
+    let writer = DriverSinkWriter::new(config.clone(), schema.clone(), stage, 0, 0).unwrap();
+    let err = commit_sink(&config, &schema, vec![writer.finish().unwrap()]).unwrap_err();
+    assert!(err.message.contains("Concurrent modification"));
+    assert!(appended.output_files[0].is_file());
+}
+
+#[test]
 fn queued_publishers_reacquire_the_current_inode() {
     let root = std::env::temp_dir().join(new_run_id());
     std::fs::create_dir(&root).unwrap();

@@ -177,6 +177,50 @@ read_only = false
 }
 
 #[test]
+fn writable_default_routes_create_view_to_sql() {
+    let posture = WorkspacePosture::TrustedHost;
+    let current = parse_text(
+        "[defaults]\ncatalog = 'lake.default'\n[catalogs.lake]\ntype = 'iceberg'\nuri = './warehouse'\nread_only = false",
+        posture.clone(),
+    ).unwrap();
+    assert!(
+        !edit(
+            "CREATE VIEW v AS SELECT 1 AS i",
+            &current,
+            &current,
+            &mut SessionSettings::default(),
+            posture.clone(),
+            &mut Vec::new(),
+            |_| panic!("catalog view became a session view"),
+        )
+        .unwrap()
+    );
+
+    let directory = parse_text(
+        "[defaults]\ncatalog = 'files.default'\n[catalogs.files]\ntype = 'directory'\nuri = './data'\nread_only = false",
+        posture.clone(),
+    )
+    .unwrap();
+    let mut saved = false;
+    assert!(
+        edit(
+            "CREATE VIEW v AS SELECT 1 AS i",
+            &directory,
+            &directory,
+            &mut SessionSettings::default(),
+            posture,
+            &mut Vec::new(),
+            |spec| {
+                saved = spec.views.contains_key("v");
+                Ok(())
+            },
+        )
+        .unwrap()
+    );
+    assert!(saved);
+}
+
+#[test]
 fn drop_view_if_exists_removes_workspace_view_and_falls_through_when_absent() {
     let posture = WorkspacePosture::TrustedHost;
     let mut current = WorkspaceSpec::default();
