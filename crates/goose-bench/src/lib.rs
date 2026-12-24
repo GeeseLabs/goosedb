@@ -15,6 +15,7 @@
 //! Reproducible fixed-seed 8-workload `cargo x bench` performance regression suite with checksum
 //! verification and JSON baseline gating, alongside Star Schema Benchmark and ETL drivers.
 
+pub mod adaptive;
 pub mod suite;
 
 // Share the binary's partitioning function without linking the dataset generator.

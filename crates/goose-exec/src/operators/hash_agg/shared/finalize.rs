@@ -512,7 +512,15 @@ pub(in super::super) fn finalize_radix(
                 let Vector::Flat(flat) = &key_vec else {
                     unreachable!()
                 };
-                tbl.probe_utf8_batch(flat, &hashes, None, true, headroom(), gids);
+                tbl.probe_utf8_batch(
+                    flat,
+                    &hashes,
+                    None,
+                    true,
+                    headroom(),
+                    radix_partitions,
+                    gids,
+                );
                 piece.part
             },
         ),

@@ -23,14 +23,10 @@ use goose_vector::RowVector;
 use super::DriverAggState;
 use super::HashAggExec;
 use super::HashAggMode;
+pub use super::exec::Aggregation;
 use crate::MemoryPool;
 use crate::MemoryReservation;
 use crate::OperatorMetrics;
-
-pub struct Aggregation {
-    exec: HashAggExec,
-    pool: Option<Arc<MemoryPool>>,
-}
 
 pub struct Driver {
     state: DriverAggState,

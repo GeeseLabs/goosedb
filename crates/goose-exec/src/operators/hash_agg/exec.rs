@@ -330,6 +330,83 @@ pub struct HashAggExec {
     pub(crate) used_perfect_hash: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Prepared aggregation shared by the component and operator benchmarks.
+pub struct Aggregation {
+    pub(super) exec: HashAggExec,
+    pub(super) pool: Option<Arc<crate::MemoryPool>>,
+}
+
+impl HashAggMode {
+    /// Replay a single grouping component without adaptive promotion or parallel scheduling.
+    #[doc(hidden)]
+    pub fn utf8_aggregation(
+        self,
+        schema: &Arc<Schema>,
+        pool: Arc<crate::MemoryPool>,
+        drivers: usize,
+        partitions: usize,
+    ) -> exn::Result<Aggregation, ExecError> {
+        if schema.fields.len() != 1 || schema.fields[0].data_type != DataType::Utf8 {
+            exn::bail!(ExecError::type_mismatch(
+                "expected one UTF-8 grouping column"
+            ));
+        }
+        let mut exec = HashAggExec::new(
+            vec![goose_ir::col(&schema.fields[0].name)],
+            &[],
+            schema,
+            self,
+            schema.clone(),
+            partitions,
+            OperatorMetrics::new_arc(),
+        )?
+        .with_memory_pool(Some(&pool));
+        exec.enable_shared_partitions(schema, drivers, None, false);
+        Ok(Aggregation {
+            exec,
+            pool: Some(pool),
+        })
+    }
+}
+
+impl Aggregation {
+    /// Count copied pages including the live tail just before emission resets each arena.
+    pub fn replay_utf8(
+        &self,
+        batches: &[RowVector],
+    ) -> exn::Result<(Vec<RowVector>, Vec<u32>), ExecError> {
+        let mut state = self.exec.new_driver_state();
+        if self.exec.num_partitions > 1 {
+            state.force_promote(self.exec.num_partitions);
+        }
+        let mut budget = MemoryReservation::new(self.pool.clone(), "benchmark");
+        for batch in batches {
+            self.exec.ingest_batch_impl(
+                &mut state,
+                batch,
+                false,
+                false,
+                false,
+                Some(&mut budget),
+            )?;
+            state.charge_to(&mut budget)?;
+        }
+        state.finish_ingest(&mut budget)?;
+        let DriverAggState::Utf8(utf8) = &state else {
+            exn::bail!(ExecError::type_mismatch("expected a UTF-8 table"));
+        };
+        let pages = super::index_budget::tables(utf8)
+            .iter()
+            .map(|table| {
+                let arena = &table.keys.arena;
+                arena.owned_pages() + u32::from(!arena.tail.is_empty())
+            })
+            .collect();
+        let output = self.exec.finalize_parallel(vec![state], 1, 4096)?;
+        Ok((output, pages))
+    }
+}
+
 /// Admission denial leaves all accumulator values intact; callers may spill and replay this batch.
 pub enum Ingest {
     Applied,
@@ -843,6 +920,10 @@ impl HashAggExec {
         {
             return;
         }
+        // Record driver concurrency before radix eligibility checks so non-radix
+        // multi-driver aggregations (e.g. FILTER / DISTINCT / MEDIAN) also divide
+        // bounded-pool arena and perfect-hash budgets across active drivers.
+        self.radix_drivers = num_drivers;
         let final_stage = self.mode == HashAggMode::Final;
         if !self.fast_paths.enabled(FastPath::AggRadix)
             || self.agg_specs.iter().any(|s| {
@@ -861,7 +942,6 @@ impl HashAggExec {
         );
         self.radix_stage_row_bytes =
             est_radix_stage_row_bytes(&self.key_types, &self.radix_arg_types);
-        self.radix_drivers = num_drivers;
         self.radix_partitions = shared::compute_radix_partitions(
             num_drivers,
             self.radix_stage_row_bytes,
@@ -1227,6 +1307,7 @@ impl HashAggExec {
                     (!active_indices.is_empty()).then_some(active_indices),
                     true,
                     large_slab_headroom,
+                    self.radix_drivers.max(1),
                     gids_buf,
                 );
                 values_in.update_accs(&mut table.accs, gids_buf, active_indices)
@@ -1265,6 +1346,7 @@ impl HashAggExec {
                         Some(rows),
                         p == 0,
                         large_slab_headroom,
+                        self.radix_drivers.max(1).saturating_mul(num_parts),
                         gids,
                     );
                     values_in.update_accs(&mut tbl.accs, gids, rows)?;

@@ -512,6 +512,10 @@ impl Utf8AggTable {
             .find_or_insert_null(&mut self.num_groups, &mut self.hashes, &mut self.accs)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Slab adoption uses global headroom while page growth also needs the fanout"
+    )]
     pub(in crate::operators) fn probe_utf8_batch(
         &mut self,
         flat: &FlatVector,
@@ -519,6 +523,7 @@ impl Utf8AggTable {
         selected: Option<&[usize]>,
         check_nulls: bool,
         headroom: usize,
+        active_partitions: usize,
         out: &mut Vec<u32>,
     ) {
         #[inline(always)]
@@ -570,14 +575,10 @@ impl Utf8AggTable {
         let views = views.as_slice();
         let nulls = nulls.as_ref().filter(|_| check_nulls);
         let base = self.keys.arena.prepare_shared_input(buffers, headroom);
-        // Under a bounded memory pool, cap per-table string arena pages to 64 KiB
-        // (matching `RowTupleStore::VAR_PAGE_BYTES`) so partitioned Utf8 tables do
-        // not pre-reserve dozens of MiB of slack 1 MiB tail pages across drivers.
-        let page_bytes = if headroom == usize::MAX {
-            1024 * 1024
-        } else {
-            64 * 1024
-        };
+        let page_bytes = self
+            .keys
+            .arena
+            .target_page_bytes(headroom, active_partitions);
         match selected {
             None => probe(
                 self,

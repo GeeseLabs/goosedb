@@ -20,6 +20,161 @@ mod large_slab_tests {
     use goose_vector::StringView;
 
     #[test]
+    fn bounded_utf8_probe_scales_with_available_bytes_per_driver() {
+        use goose_exec::HashAggMode;
+        use goose_exec::MemoryPool;
+        use goose_ir::DataType;
+        use goose_ir::Field;
+        use goose_ir::Schema;
+        use goose_vector::RowVector;
+        use goose_vector::StringViewBuilder;
+        use goose_vector::Vector;
+
+        let _host = goose_ir::GlobalContext::isolated().build().enter();
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
+        let input: Vec<_> = (0..64)
+            .map(|batch| {
+                let mut keys = StringViewBuilder::with_capacity_and_bytes(32, 128 * 1024);
+                for i in 0..16 {
+                    let key = format!("{:04096}", 16 * batch + i);
+                    keys.append_str(&key);
+                    keys.append_str(&key);
+                }
+                RowVector::new(schema.clone(), vec![Vector::Flat(keys.finish())]).unwrap()
+            })
+            .collect();
+        let run = |limit, drivers| {
+            let pool = MemoryPool::new(limit);
+            let agg = HashAggMode::Single
+                .utf8_aggregation(&schema, pool.clone(), drivers, 1)
+                .unwrap();
+            let (rows, pages) = agg.replay_utf8(&input).unwrap();
+            assert_eq!(pool.reserved_bytes(), 0);
+            assert_eq!(rows[0].num_rows, 1024);
+            (rows, pages[0])
+        };
+        let (expected, reference) = run(usize::MAX, 512);
+        assert_eq!(reference, 8);
+        for (mib, expected_pages) in [
+            (128, 64),
+            (256, 64),
+            (512, 33),
+            (1024, 18),
+            (2048, 11),
+            (4096, 8),
+            (8192, 8),
+        ] {
+            let (rows, pages) = run(mib << 20, 512);
+            assert_eq!(rows, expected);
+            assert_eq!(pages, expected_pages);
+        }
+        assert_eq!(run(128 << 20, 1).1, reference);
+        // Non-radix multi-driver aggregations (e.g. filtered COUNT) must still share
+        // the bounded-pool arena budget across all active drivers.
+        let filtered_count = goose_ir::Expr::Aggregate {
+            func: goose_ir::AggFunc::Count,
+            args: vec![],
+            distinct: false,
+            filter: Some(Box::new(goose_ir::lit(true))),
+            order_by: vec![],
+            data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
+        };
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let non_radix_pool = MemoryPool::new(128 << 20);
+        let mut non_radix_exec = goose_exec::test_utils::operators::hash_agg::HashAggExec::new(
+            vec![goose_ir::col("k")],
+            &[filtered_count],
+            &schema,
+            HashAggMode::Single,
+            out_schema,
+            1,
+            goose_exec::OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&non_radix_pool));
+        non_radix_exec.enable_shared_partitions(&schema, 512, Some(128 << 20), false);
+        let mut state = non_radix_exec.new_driver_state();
+        let mut budget = goose_exec::MemoryReservation::new(Some(non_radix_pool.clone()), "test");
+        for batch in &input {
+            non_radix_exec
+                .ingest_batch_impl(&mut state, batch, false, false, false, Some(&mut budget))
+                .unwrap();
+            state.charge_to(&mut budget).unwrap();
+        }
+        let goose_exec::test_utils::operators::hash_agg::DriverAggState::Utf8(
+            goose_exec::test_utils::operators::hash_agg::AdaptiveState::Local { table, .. },
+        ) = &state
+        else {
+            panic!("expected local Utf8 table");
+        };
+        assert_eq!(
+            table.keys.arena.owned_pages() + u32::from(!table.keys.arena.tail.is_empty()),
+            64
+        );
+        drop((state, budget));
+        assert_eq!(non_radix_pool.reserved_bytes(), 0);
+
+        let tiny = MemoryPool::new(1024);
+        let agg = HashAggMode::Single
+            .utf8_aggregation(&schema, tiny.clone(), 1, 1)
+            .unwrap();
+        assert_eq!(
+            agg.replay_utf8(&input).unwrap_err().code,
+            goose_ir::ErrorCode::MemoryLimitExceeded
+        );
+        assert_eq!(tiny.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn only_copied_pages_drive_growth_and_finish_trims_slack() {
+        let mut arena = StringArena::default();
+        let input = Arc::new(vec![StringBuffer::Owned(Arc::new(vec![1; 64])); 8]);
+        assert_eq!(arena.prepare_shared_input(&input, usize::MAX), None);
+        assert_eq!(arena.prepare_shared_input(&input, usize::MAX), Some(0));
+        arena.seal();
+        for (sealed, kib) in [64, 128, 256, 512, 1024, 1024].into_iter().enumerate() {
+            let page = kib * 1024;
+            assert_eq!(arena.owned_pages() as usize, sealed);
+            assert_eq!(arena.target_page_bytes(usize::MAX, 512), page);
+            for fanout in [0usize, 1, 512] {
+                for cap in [64, 128, 256, 512, 1024] {
+                    let threshold = cap * 1024 * fanout.max(1);
+                    assert_eq!(
+                        arena.target_page_bytes(threshold, fanout),
+                        page.min(cap * 1024)
+                    );
+                    assert_eq!(
+                        arena.target_page_bytes(threshold - 1, fanout),
+                        page.min((cap / 2).max(64) * 1024)
+                    );
+                }
+            }
+            store_str_bytes_paged(&[2; 64], &mut arena, page);
+            if sealed < 2 {
+                assert!(arena.tail.capacity() < MIN_UTF8_PAGE_BYTES);
+            } else {
+                assert_eq!(arena.tail.capacity(), page);
+            }
+            if sealed < 5 {
+                arena.seal();
+            }
+        }
+        let output = arena.finish();
+        let StringBuffer::Owned(last) = output.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!(last.capacity(), last.len());
+        assert_eq!(last.as_slice(), &[2; 64]);
+        assert_eq!(arena.owned_pages(), 0);
+        assert_eq!(arena.target_page_bytes(0, usize::MAX), MIN_UTF8_PAGE_BYTES);
+    }
+
+    #[test]
     fn substantial_first_batch_reuses_a_large_slab_after_observed_inserts() {
         let size = MAX_ADOPTED_INPUT_SLAB_BYTES * 2;
         let bytes = Arc::new(vec![b'a'; size]);
