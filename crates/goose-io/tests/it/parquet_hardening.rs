@@ -545,6 +545,7 @@ fn written_pages_have_valid_indexes_and_detect_corruption() {
         let error = scan().map(|_| ()).unwrap_err();
         assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
         assert!(error.message.contains("CRC"), "{error}");
+        assert!(error.message.contains("crc.parquet"), "{error}");
     }
 }
 

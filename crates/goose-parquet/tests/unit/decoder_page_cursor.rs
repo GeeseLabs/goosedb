@@ -258,3 +258,76 @@ fn chunk_page_cursor_handles_offset_index_gaps_late_dict_and_empty_pages() {
     assert_eq!((p.page_row_base, p.ov_start, p.ov_end), (50, 50, 52));
     assert!(matches!(cursor.next_step().unwrap(), PageStep::Done));
 }
+
+#[test]
+fn fast_page_scanner_verifies_crc32_without_fallback() {
+    use goose_parquet::decoder::test_utils::thrift_scan::FastPageError;
+    use goose_parquet::decoder::test_utils::thrift_scan::FastPageScanner;
+    use goose_parquet::decoder::test_utils::thrift_scan::crc32_ieee;
+
+    assert_eq!(crc32_ieee(b""), 0);
+    assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    for len in [1usize, 7, 8, 9, 31, 64, 257] {
+        let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+        let mut bitwise = !0u32;
+        for &b in &data {
+            bitwise ^= u32::from(b);
+            for _ in 0..8 {
+                bitwise = if bitwise & 1 != 0 {
+                    (bitwise >> 1) ^ 0xEDB8_8320
+                } else {
+                    bitwise >> 1
+                };
+            }
+        }
+        assert_eq!(crc32_ieee(&data), !bitwise, "len={len}");
+    }
+
+    let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
+    let len = (payload.len() as i32) * 2;
+    let mut with_crc = vec![
+        (1 << 4) | 5,
+        0, // DATA_PAGE
+        (1 << 4) | 5,
+        len as u8, // uncompressed_page_size = 9 (zigzag 18)
+        (1 << 4) | 5,
+        len as u8, // compressed_page_size = 9 (zigzag 18)
+        (2 << 4) | 12,
+        (1 << 4) | 5,
+        6, // num_values = 3 (zigzag 6)
+        (1 << 4) | 5,
+        0, // PLAIN
+        (1 << 4) | 5,
+        6, // RLE def (3 -> zigzag 6)
+        (1 << 4) | 5,
+        6, // RLE rep (3 -> zigzag 6)
+        0, // end DataPageHeader
+        5,
+        8, // field 4 (crc)
+    ];
+    let crc = crc32_ieee(&payload) as i32;
+    let mut zigzag = ((crc << 1) ^ (crc >> 31)) as u32;
+    while zigzag >= 128 {
+        with_crc.push(zigzag as u8 | 128);
+        zigzag >>= 7;
+    }
+    with_crc.extend_from_slice(&[zigzag as u8, 0]);
+    with_crc.extend_from_slice(&payload);
+
+    let mut scanner = FastPageScanner::new(&with_crc);
+    let decoded = scanner
+        .next_page()
+        .expect("valid CRC stays on FastPageScanner")
+        .unwrap();
+    assert_eq!(decoded.compressed, &payload);
+    assert!(scanner.next_page().unwrap().is_none());
+
+    let mut corrupted = with_crc;
+    *corrupted.last_mut().unwrap() ^= 0x01;
+    let mut bad_scanner = FastPageScanner::new(&corrupted);
+    match bad_scanner.next_page() {
+        Err(FastPageError::Invalid(msg)) => assert!(msg.contains("CRC"), "{msg}"),
+        Err(FastPageError::Fallback) => panic!("unexpected FastPageError::Fallback on CRC error"),
+        Ok(_) => panic!("expected FastPageError::Invalid CRC mismatch"),
+    }
+}

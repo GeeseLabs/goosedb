@@ -115,6 +115,7 @@ pub mod test_utils {
         pub use super::super::thrift_scan::FastPageScanner;
         pub use super::super::thrift_scan::RawPage;
         pub use super::super::thrift_scan::RawPageKind;
+        pub use super::super::thrift_scan::crc32_ieee;
         pub use super::super::thrift_scan::decompress_raw_page;
         pub use super::super::thrift_scan::parse_raw_data_page;
         pub use super::super::thrift_scan::read_snappy_len;

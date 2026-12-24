@@ -546,12 +546,17 @@ impl<'a> FastPageScanner<'a> {
                 ));
             }
         }
-        // The Parquet reader verifies the payload checksum when the crc feature is enabled.
-        if crc.is_some() {
-            return Err(FastPageError::Fallback);
-        }
         let end = self.pos + comp;
         let payload = &self.data[self.pos..end];
+        if let Some(expected_crc) = crc {
+            let actual_crc = crc32_ieee(payload);
+            if actual_crc != expected_crc as u32 {
+                return Err(FastPageError::Invalid(format!(
+                    "Page CRC checksum mismatch: expected {:#010x}, got {:#010x}",
+                    expected_crc as u32, actual_crc
+                )));
+            }
+        }
         self.pos = end;
         Ok(Some(RawPage {
             kind,
@@ -559,6 +564,58 @@ impl<'a> FastPageScanner<'a> {
             compressed: payload,
         }))
     }
+}
+
+const CRC32_SLICE8_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut t = 1;
+    while t < 8 {
+        let mut j = 0;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
+#[inline]
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_SLICE8_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_SLICE8_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8_TABLES[0][(hi >> 24) as usize];
+    }
+    for &b in tail {
+        crc = (crc >> 8) ^ CRC32_SLICE8_TABLES[0][((crc as u8) ^ b) as usize];
+    }
+    !crc
 }
 
 pub fn read_snappy_len(src: &[u8]) -> exn::Result<(usize, usize), IoError> {
