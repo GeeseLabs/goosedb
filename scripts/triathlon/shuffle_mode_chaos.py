@@ -671,19 +671,43 @@ def _make_s3_handler(state: _S3State) -> type[BaseHTTPRequestHandler]:
             if delay > 0:
                 time.sleep(delay)
 
-            # ListMultipartUploads
+            # ListMultipartUploads (supports prefix filtering for per-job cleanup)
             if "uploads" in qs and not key:
+                if state.should_inject_503(is_delete=False):
+                    self._send_xml_error(
+                        503,
+                        "SlowDown",
+                        "Injected transient 503 on ListMultipartUploads",
+                        extra_headers={"Retry-After": "0"},
+                    )
+                    return
+                prefix = (qs.get("prefix") or [""])[0]
+                max_uploads = int((qs.get("max-uploads") or ["1000"])[0])
                 with state.lock:
+                    matching = sorted(
+                        (u for u in state.multiparts.values() if u.key.startswith(prefix)),
+                        key=lambda u: (u.key, u.upload_id),
+                    )
+                    truncated = len(matching) > max_uploads
+                    page = matching[:max_uploads]
                     uploads_xml = "".join(
                         f"<Upload><Key>{_xml_escape(u.key)}</Key>"
                         f"<UploadId>{_xml_escape(u.upload_id)}</UploadId></Upload>"
-                        for u in state.multiparts.values()
+                        for u in page
+                    )
+                markers = ""
+                if truncated and page:
+                    markers = (
+                        f"<NextKeyMarker>{_xml_escape(page[-1].key)}</NextKeyMarker>"
+                        f"<NextUploadIdMarker>{_xml_escape(page[-1].upload_id)}</NextUploadIdMarker>"
                     )
                 xml = (
                     '<?xml version="1.0" encoding="UTF-8"?>'
                     '<ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
                     f"<Bucket>{_xml_escape(state.bucket)}</Bucket>"
-                    f"<IsTruncated>false</IsTruncated>{uploads_xml}</ListMultipartUploadsResult>"
+                    f"<Prefix>{_xml_escape(prefix)}</Prefix>"
+                    f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>"
+                    f"{markers}{uploads_xml}</ListMultipartUploadsResult>"
                 ).encode("utf-8")
                 self._send_bytes(200, xml, content_type="application/xml")
                 return

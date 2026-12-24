@@ -145,15 +145,29 @@ class FaultInjectingS3ServerTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(full, b"hello-world")
 
-        # Test AbortMultipartUpload cleans active multipart tracker.
+        # Test ListMultipartUploads prefix filtering + AbortMultipartUpload.
         st, init2, _ = _s3_req("POST", f"{key_url}.aborted?uploads")
         self.assertEqual(st, 200)
         uid2 = next(el.text for el in ET.fromstring(init2).iter() if el.tag.endswith("UploadId"))
-        self.assertEqual(self.s3.snapshot()["active_multipart_uploads"], 1)
+        other_url = f"{self.s3.endpoint}/{S3_BUCKET}/_goose_shuffle/job_99/other.seg"
+        st, init3, _ = _s3_req("POST", f"{other_url}?uploads")
+        self.assertEqual(st, 200)
+        uid3 = next(el.text for el in ET.fromstring(init3).iter() if el.tag.endswith("UploadId"))
+        self.assertEqual(self.s3.snapshot()["active_multipart_uploads"], 2)
+
+        st, list_mp_xml, _ = _s3_req(
+            "GET", f"{self.s3.endpoint}/{S3_BUCKET}?uploads&prefix=_goose_shuffle/job_2/"
+        )
+        self.assertEqual(st, 200)
+        self.assertIn(uid2.encode("utf-8"), list_mp_xml)
+        self.assertNotIn(uid3.encode("utf-8"), list_mp_xml)
+
         st, _, _ = _s3_req("DELETE", f"{key_url}.aborted?uploadId={uid2}")
         self.assertEqual(st, 204)
+        st, _, _ = _s3_req("DELETE", f"{other_url}?uploadId={uid3}")
+        self.assertEqual(st, 204)
         self.assertEqual(self.s3.snapshot()["active_multipart_uploads"], 0)
-        self.assertEqual(self.s3.snapshot()["multipart_abort_requests"], 1)
+        self.assertEqual(self.s3.snapshot()["multipart_abort_requests"], 2)
 
 
 class ChaosHelpersTest(unittest.TestCase):
