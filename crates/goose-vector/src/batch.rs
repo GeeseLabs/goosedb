@@ -145,8 +145,8 @@ impl RowVector {
 
     /// Indices into the original column buffers, in selected row order.
     pub fn active_indices(&self) -> SelectedIter<'_> {
-        self.selection.as_ref().map_or_else(
-            || SelectedIter::Range(0..self.num_rows),
+        self.selection.as_ref().map_or(
+            SelectedIter::Range(0..self.num_rows),
             SelectivityVector::iter_selected,
         )
     }
