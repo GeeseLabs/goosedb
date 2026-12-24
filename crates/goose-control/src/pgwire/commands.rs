@@ -40,6 +40,7 @@ pub(super) enum Command {
         read_only: Option<bool>,
     },
     Set {
+        local: bool,
         name: String,
         value: Option<String>,
     },
@@ -139,6 +140,7 @@ impl Command {
                 modes @ ..,
             ] => match transaction_modes(modes)? {
                 Some(read_only) => Self::Set {
+                    local: false,
                     name: "default_transaction_read_only".into(),
                     value: Some(if read_only { "on" } else { "off" }.into()),
                 },
@@ -147,6 +149,7 @@ impl Command {
             ["SET", ..] => assignment(sql[first.len()..].trim_start())?,
             ["RESET", "ALL"] => Self::ResetAll,
             ["RESET", name] => Self::Set {
+                local: false,
                 name: name.to_ascii_lowercase(),
                 value: None,
             },
@@ -410,8 +413,10 @@ fn assignment(text: &str) -> Option<Command> {
         (text[..word.len()].eq_ignore_ascii_case(word) && rest.starts_with(char::is_whitespace))
             .then(|| rest.trim_start().to_owned())
     };
-    let text = keyword(text, "SESSION")
-        .or_else(|| keyword(text, "LOCAL"))
+    let local = keyword(text, "LOCAL");
+    let is_local = local.is_some();
+    let text = local
+        .or_else(|| keyword(text, "SESSION"))
         .unwrap_or_else(|| text.to_owned());
     let (name, value) = if let Some(zone) = keyword(&text, "TIME").and_then(|t| keyword(&t, "ZONE"))
     {
@@ -442,6 +447,7 @@ fn assignment(text: &str) -> Option<Command> {
         _ => value,
     };
     Some(Command::Set {
+        local: is_local,
         name,
         value: (!value.eq_ignore_ascii_case("DEFAULT")).then_some(value),
     })
@@ -491,7 +497,7 @@ fn definition(name: &str) -> Option<&'static Definition> {
 
 /// Session settings. Only `default_transaction_read_only` and `statement_timeout` affect
 /// execution. Values that would change how results are encoded are refused.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Settings {
     changed: Vec<(&'static str, String)>,
     pub read_only: bool,

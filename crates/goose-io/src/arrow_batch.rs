@@ -50,6 +50,7 @@ use arrow_schema::Field as ArrowField;
 use arrow_schema::Schema as ArrowSchema;
 use arrow_schema::TimeUnit;
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
@@ -386,5 +387,13 @@ pub fn to_record_batch(
         arrays,
         &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows)),
     )
-    .map_err(|e| exn::Exn::new(IoError::internal(format!("RecordBatch build error: {e}"))))
+    .map_err(|e| {
+        let message = format!("RecordBatch build error: {e}");
+        let code = if message.ends_with("declared as non-nullable but contains null values") {
+            ErrorCode::InvalidRequest
+        } else {
+            ErrorCode::Internal
+        };
+        exn::Exn::new(IoError::new(code, message))
+    })
 }

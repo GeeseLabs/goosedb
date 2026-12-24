@@ -19,8 +19,21 @@ use arrow_schema::Field as ArrowField;
 use arrow_schema::Schema as ArrowSchema;
 use goose_io::test_utils::arrow_batch::*;
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::ScalarValue;
 use goose_vector::AlignedBuffer;
 use goose_vector::RowVector;
+use goose_vector::Vector;
+
+#[test]
+fn null_in_required_field_is_invalid_input() {
+    let field = goose_ir::Field::new("id", DataType::Int64, true);
+    let null = Vector::new_constant(ScalarValue::Null(DataType::Int64), 1);
+    let batch = RowVector::new(Arc::new(goose_ir::Schema::new(vec![field])), vec![null]).unwrap();
+    let schema = ArrowSchema::new(vec![ArrowField::new("id", ArrowDataType::Int64, false)]);
+    let err = to_record_batch(&Arc::new(schema), &batch).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidRequest);
+}
 
 #[test]
 fn record_batch_rejects_mismatched_schema_width() {

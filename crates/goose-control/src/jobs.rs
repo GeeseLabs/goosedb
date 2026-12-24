@@ -252,7 +252,7 @@ pub(crate) struct JobEnvelope {
     sql: String,
     #[serde(default)]
     dry_run: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_params")]
     params: BTreeMap<String, Value>,
     idempotency_key: Option<String>,
     workspace: Option<Box<serde_json::value::RawValue>>,
@@ -334,6 +334,100 @@ fn stage_execution_mode<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(deserializer)?
         .map(|s| s.parse().map_err(serde::de::Error::custom))
         .transpose()
+}
+
+fn deserialize_params<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Value>, D::Error> {
+    let raw_map = BTreeMap::<String, Box<serde_json::value::RawValue>>::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    for (key, raw) in raw_map {
+        out.insert(
+            key,
+            decode_raw_param(raw.get()).map_err(serde::de::Error::custom)?,
+        );
+    }
+    Ok(out)
+}
+
+fn is_raw_json_number(text: &str) -> bool {
+    text.as_bytes()
+        .first()
+        .is_some_and(|b| *b == b'-' || b.is_ascii_digit())
+}
+
+fn decode_raw_param(raw: &str) -> Result<Value, serde_json::Error> {
+    let text = raw.trim();
+    if is_raw_json_number(text) {
+        if text.contains(['e', 'E']) {
+            if text.parse::<f64>().is_ok_and(f64::is_finite) {
+                return Ok(serde_json::json!({ "type": "DOUBLE", "value": text }));
+            }
+            return serde_json::from_str(text);
+        }
+        if !text.contains('.')
+            && text != "-0"
+            && (text.parse::<i64>().is_ok() || text.parse::<u64>().is_ok())
+        {
+            return serde_json::from_str(text);
+        }
+        if serde_json::from_str::<Value>(text)
+            .and_then(|parsed| serde_json::to_string(&parsed))
+            .ok()
+            .as_deref()
+            != Some(text)
+            && validate_decimal_literal("", text, DecimalSpec::Auto).is_ok()
+        {
+            return Ok(serde_json::json!({ "type": "DECIMAL", "value": text }));
+        }
+        return serde_json::from_str(text);
+    }
+    if text.starts_with('{')
+        && let Ok(fields) =
+            serde_json::from_str::<BTreeMap<String, Box<serde_json::value::RawValue>>>(text)
+        && fields.len() == 2
+        && let Some(raw_ty) = fields.get("type")
+        && let Ok(ty_str) = serde_json::from_str::<String>(raw_ty.get())
+        && let Some(raw_val) = fields.get("value")
+    {
+        let val_text = raw_val.get().trim();
+        let ty_upper = ty_str.trim().to_ascii_uppercase();
+        let is_numeric_type = ty_upper.starts_with("DECIMAL")
+            || ty_upper.starts_with("NUMERIC")
+            || matches!(
+                ty_upper.as_str(),
+                "INT8"
+                    | "TINYINT"
+                    | "INT16"
+                    | "SMALLINT"
+                    | "INT32"
+                    | "INT"
+                    | "INTEGER"
+                    | "INT64"
+                    | "BIGINT"
+                    | "UINT8"
+                    | "UINT16"
+                    | "UINT32"
+                    | "UINT64"
+                    | "FLOAT"
+                    | "FLOAT4"
+                    | "FLOAT32"
+                    | "REAL"
+                    | "DOUBLE"
+                    | "FLOAT8"
+                    | "FLOAT64"
+            );
+        if is_numeric_type && is_raw_json_number(val_text) {
+            return Ok(serde_json::json!({ "type": ty_str, "value": val_text }));
+        }
+        if matches!(ty_upper.as_str(), "JSON" | "JSONB")
+            && !val_text.starts_with('"')
+            && val_text != "null"
+        {
+            return Ok(serde_json::json!({ "type": ty_str, "value": val_text }));
+        }
+    }
+    serde_json::from_str(text)
 }
 
 impl JobRequest {
@@ -3153,7 +3247,17 @@ fn bind_typed_param(
             Ok(format!("X'{hex}'"))
         }
         "VARIANT" => {
-            let json_text = value.to_string();
+            let json_text = match (ty.as_str(), value) {
+                ("JSON" | "JSONB", Value::String(raw)) => {
+                    serde_json::from_str::<Value>(raw).map_err(|e| {
+                        ControlError::invalid_request(format!(
+                            "Invalid {ty} value for parameter '{name}': {e}"
+                        ))
+                    })?;
+                    raw.clone()
+                }
+                _ => value.to_string(),
+            };
             goose_ir::variant::parse_json(&json_text).map_err(|e| {
                 ControlError::invalid_request(format!(
                     "Invalid VARIANT value for parameter '{name}': {e}"

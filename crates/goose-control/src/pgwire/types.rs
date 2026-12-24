@@ -82,7 +82,7 @@ pub(super) fn columns(schema: &Schema) -> Vec<Column> {
             DataType::Binary => (BYTEA, -1),
             DataType::Variant => (JSON, -1),
             DataType::Date32 => (DATE, 4),
-            DataType::TimestampMicros => (TIMESTAMP, 8),
+            DataType::TimestampMicros => (TIMESTAMPTZ, 8),
             _ => (TEXT, -1),
         };
         let modifier = match field.data_type {
@@ -123,7 +123,8 @@ fn encode_text(out: &mut Vec<u8>, value: &ScalarValue) {
         ScalarValue::Float32(v) => float_text(f64::from(*v), v),
         ScalarValue::Float64(v) => float_text(*v, v),
         ScalarValue::Variant(v) => v.to_json_string(),
-        ScalarValue::Date32(_) | ScalarValue::TimestampMicros(_) => era_text(value.to_string()),
+        ScalarValue::Date32(_) => era_text(value.to_string()),
+        ScalarValue::TimestampMicros(_) => era_text(format!("{value}+00")),
         other => other.to_string(),
     };
     out.extend_from_slice(text.as_bytes());
@@ -278,7 +279,9 @@ fn engine_type(oid: u32) -> Option<&'static str> {
         DATE => "DATE",
         TIMESTAMP => "TIMESTAMP",
         TIMESTAMPTZ => "TIMESTAMPTZ",
-        0 | TEXT | VARCHAR | BPCHAR | NAME | UNKNOWN | JSON | JSONB => "VARCHAR",
+        JSON => "JSON",
+        JSONB => "JSONB",
+        0 | TEXT | VARCHAR | BPCHAR | NAME | UNKNOWN => "VARCHAR",
         _ => return None,
     })
 }
@@ -291,6 +294,25 @@ fn typed(oid: u32, value: Value) -> Result<Value, PgError> {
         )
     })?;
     Ok(json!({"type": ty, "value": value}))
+}
+
+pub(super) fn cast_oid(name: &str) -> Option<u32> {
+    Some(match name.to_ascii_uppercase().as_str() {
+        "BOOL" | "BOOLEAN" => BOOL,
+        "TINYINT" | "SMALLINT" | "INT2" | "INT16" => INT2,
+        "INT" | "INT4" | "INTEGER" | "INT32" => INT4,
+        "BIGINT" | "INT8" | "INT64" => INT8,
+        "REAL" | "FLOAT4" | "FLOAT32" => FLOAT4,
+        "FLOAT" | "DOUBLE" | "FLOAT8" | "FLOAT64" => FLOAT8,
+        "DEC" | "DECIMAL" | "NUMERIC" => NUMERIC,
+        "BYTEA" | "BINARY" | "VARBINARY" | "BLOB" => BYTEA,
+        "DATE" => DATE,
+        "TIMESTAMP" | "TIMESTAMPTZ" => TIMESTAMPTZ,
+        "JSON" => JSON,
+        "JSONB" => JSONB,
+        "VARCHAR" | "STRING" | "TEXT" | "CHAR" | "CHARACTER" => TEXT,
+        _ => return None,
+    })
 }
 
 /// Types tried, in order, for a parameter whose type the client left open.
@@ -363,11 +385,33 @@ fn decode_text(oid: u32, raw: &[u8]) -> Option<Value> {
             "f" | "false" | "0" | "n" | "no" | "off" => json!(false),
             _ => return None,
         },
-        BYTEA => json!(text.strip_prefix("\\x")?),
+        BYTEA => {
+            let hex = text
+                .strip_prefix("\\x")
+                .or_else(|| text.strip_prefix("\\X"))?;
+            if hex
+                .split_ascii_whitespace()
+                .any(|s| !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return None;
+            }
+            json!(hex.split_ascii_whitespace().collect::<String>())
+        }
         DATE => json!(decode_pg_date(text)?),
         TIMESTAMP => match wall_clock(text) {
             date if date.len() == 10 => json!(format!("{date} 00:00:00")),
             time => json!(time),
+        },
+        TIMESTAMPTZ => match text.trim() {
+            date if date.len() == 10 => json!(format!("{date} 00:00:00Z")),
+            time => match time
+                .char_indices()
+                .skip(10)
+                .find(|(_, c)| matches!(c, '+' | '-' | 'Z' | 'z'))
+            {
+                Some((i, _)) => json!(format!("{}{}", time[..i].trim_end(), &time[i..])),
+                None => json!(format!("{time}Z")),
+            },
         },
         _ => json!(text),
     })

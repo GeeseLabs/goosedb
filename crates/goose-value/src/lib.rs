@@ -17,6 +17,7 @@
 
 pub mod decimal;
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::Hash;
@@ -206,6 +207,21 @@ impl ScalarValue {
         }
     }
 
+    /// Binary casts accept hex byte pairs after a \x prefix and otherwise preserve UTF-8.
+    pub fn binary_from_text(text: &str) -> Result<Cow<'_, [u8]>, IrError> {
+        let Some(hex) = text
+            .strip_prefix("\\x")
+            .or_else(|| text.strip_prefix("\\X"))
+        else {
+            return Ok(Cow::Borrowed(text.as_bytes()));
+        };
+        let mut bytes = Vec::new();
+        for group in hex.split_ascii_whitespace() {
+            append_hex(group, &mut bytes)?;
+        }
+        Ok(Cow::Owned(bytes))
+    }
+
     pub fn cast_to(&self, target: &DataType) -> Result<ScalarValue, IrError> {
         if let DataType::Decimal(precision, scale) = target {
             goose_types::decimal::decimal_type((*precision).into(), (*scale).into())?;
@@ -280,7 +296,9 @@ impl ScalarValue {
             (Self::Binary(bytes), DataType::Utf8) => std::str::from_utf8(bytes)
                 .map(|s| Self::Utf8(s.to_owned()))
                 .map_err(|_| IrError::type_mismatch("Binary value is not valid UTF-8")),
-            (Self::Utf8(text), DataType::Binary) => Ok(Self::Binary(text.as_bytes().to_vec())),
+            (Self::Utf8(text), DataType::Binary) => {
+                Ok(Self::Binary(Self::binary_from_text(text)?.into_owned()))
+            }
             (_, DataType::Null) => Ok(Self::Null(DataType::Null)),
             (_, DataType::Utf8) => Ok(Self::Utf8(self.to_string())),
             (Self::Decimal128(v, _, s), dst) if dst.is_integer() => {
@@ -584,6 +602,11 @@ pub fn decode_hex(text: &str) -> Result<Vec<u8>, IrError> {
 }
 
 pub fn decode_hex_into(text: &str, bytes: &mut Vec<u8>) -> Result<(), IrError> {
+    bytes.clear();
+    append_hex(text, bytes)
+}
+
+fn append_hex(text: &str, bytes: &mut Vec<u8>) -> Result<(), IrError> {
     const NIBBLES: [u8; 256] = {
         let mut values = [u8::MAX; 256];
         let mut digit = 0;
@@ -594,7 +617,6 @@ pub fn decode_hex_into(text: &str, bytes: &mut Vec<u8>) -> Result<(), IrError> {
         }
         values
     };
-    bytes.clear();
     if !text.len().is_multiple_of(2) {
         return Err(IrError::invalid_sql(
             "Hex requires an even number of digits",
@@ -730,7 +752,9 @@ pub fn cast_variant_ref(
         DataType::Variant => Ok(ScalarValue::Variant(value.to_owned())),
         DataType::Binary => match value {
             VariantRef::Binary(bytes) => Ok(ScalarValue::Binary(bytes.to_vec())),
-            VariantRef::String(s) => Ok(ScalarValue::Binary(s.as_bytes().to_vec())),
+            VariantRef::String(s) => Ok(ScalarValue::Binary(
+                ScalarValue::binary_from_text(s)?.into_owned(),
+            )),
             ref other => Err(mismatch(other, &"Binary")),
         },
         DataType::Int8
