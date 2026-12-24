@@ -884,12 +884,37 @@ async fn transactions_and_driver_probes_do_not_hide_writes() {
     assert!(desc.windows(3).any(|w| w == b"db\0"));
     assert!(desc.windows(2).any(|w| w == b"s\0"));
     assert!(desc.windows(5).any(|w| w == b"User\0"));
+    let named_probes = client
+        .query("SELECT session_user, user, current_catalog")
+        .await;
+    assert_eq!(kinds(&named_probes), ['T', 'D', 'C', 'Z']);
+    assert_eq!(rows(&named_probes), [["ada", "ada", "ada"]]);
+    let named_desc = &named_probes[0].body;
+    assert_eq!(i16::from_be_bytes([named_desc[0], named_desc[1]]), 3);
+    assert!(named_desc.windows(13).any(|w| w == b"session_user\0"));
+    assert!(named_desc.windows(5).any(|w| w == b"user\0"));
+    assert!(named_desc.windows(16).any(|w| w == b"current_catalog\0"));
     for temp_view_sql in [
         "CREATE TEMP VIEW w AS SELECT 1",
         "DROP TEMP VIEW IF EXISTS w",
     ] {
         let replies = client.query(temp_view_sql).await;
         assert_eq!(sqlstate(&replies), "42601", "{temp_view_sql}");
+        let msg = replies[0].field('M').unwrap();
+        assert!(
+            msg.contains("CREATE VIEW (on a writable catalog mount)"),
+            "{temp_view_sql}: {msg}"
+        );
+    }
+    for view_sql in ["CREATE VIEW w AS SELECT 1", "DROP VIEW w"] {
+        let replies = client.query(view_sql).await;
+        assert_eq!(sqlstate(&replies), "42601", "{view_sql}");
+        let msg = replies[0].field('M').unwrap();
+        assert!(
+            msg.contains("needs a writable catalog mount; mount a catalog"),
+            "{view_sql}: {msg}"
+        );
+        assert!(!msg.contains("CREATE TEMP VIEW"), "{view_sql}: {msg}");
     }
     for (sql, tag) in [
         ("SET extra_float_digits = 3", "SET"),
