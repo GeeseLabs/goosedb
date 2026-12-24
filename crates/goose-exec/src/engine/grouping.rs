@@ -27,7 +27,6 @@ pub(crate) mod dictionary;
 mod execute;
 pub(crate) mod extrema;
 pub(crate) mod partial;
-pub(crate) mod ranges;
 mod semi_filter;
 pub(crate) mod sink;
 pub(crate) mod standard;
@@ -145,7 +144,7 @@ fn execute_grouping_with_dict_sink(
         req,
         ctx,
         vec![],
-        &mut Vec::new(),
+        &[],
         None,
         None,
         keep_dictionaries,

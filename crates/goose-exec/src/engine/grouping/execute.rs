@@ -147,7 +147,7 @@ pub(in crate::engine) fn execute_grouping_filtered<'plan>(
     req: GroupingRequest<'plan, '_>,
     ctx: &ExecutionContext<'_>,
     filters: Vec<goose_vector::RuntimeFilter>,
-    output_steps: &mut Vec<StreamStep>,
+    output_steps: &[StreamStep],
     rank: Option<(usize, &[SortExpr])>,
     semi_filter: Option<UnionSemiFilterSpec>,
 ) -> exn::Result<GroupingOutput<'plan>, ExecError> {
@@ -171,7 +171,7 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     req: GroupingRequest<'plan, '_>,
     ctx: &ExecutionContext<'_>,
     filters: Vec<goose_vector::RuntimeFilter>,
-    output_steps: &mut Vec<StreamStep>,
+    output_steps: &[StreamStep],
     rank: Option<(usize, &[SortExpr])>,
     semi_filter: Option<UnionSemiFilterSpec>,
     keep_dictionaries: Option<&mut Vec<super::dictionary::GroupDictionary>>,
@@ -558,85 +558,10 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     let use_raw_spill = agg_exec_inner.needs_raw_spill()
         && ctx.spill_runtime.is_some()
         && ctx.memory_pool.as_ref().is_some_and(|p| p.is_bounded());
-    // Synthetic default groups, deferred join attributes and raw DISTINCT states
-    // need further processing before an expression can see the final output schema.
-    let final_filter = match output_steps.first() {
-        Some(StreamStep::Filter { op, .. })
-            if !use_raw_spill
-                && deferred_fd.is_none()
-                && dictionaries.is_empty()
-                && req.default_groups.is_empty()
-                && !agg_exec_inner.group_exprs.is_empty()
-                && matches!(
-                    agg_exec_inner.mode,
-                    HashAggMode::Single | HashAggMode::Final
-                )
-                && op.can_filter_final_groups(req.schema)
-                && ctx.config.fast_paths.select(FastPath::AggHavingFusion) =>
-        {
-            Some(op)
-        }
-        _ => None,
-    };
-    if steps.is_empty() && !agg_exec_inner.positional_groups {
-        if let Some(filter) = final_filter {
-            if agg_exec_inner.mode == HashAggMode::Single
-                && let Some((out, node, filter_metrics)) =
-                    ctx.config
-                        .fast_paths
-                        .try_attempt(FastPath::AggDisjointRanges, || {
-                            super::ranges::try_execute(
-                                &source,
-                                &agg_exec_inner,
-                                req.aggr_exprs,
-                                Some(filter),
-                                &req.operator,
-                                ctx,
-                            )
-                        })?
-            {
-                let StreamStep::Filter { mut op, name } = output_steps.remove(0) else {
-                    unreachable!()
-                };
-                op.metrics = filter_metrics.expect("filter metrics");
-                let filter = StreamStep::Filter {
-                    op,
-                    name: format!("{name} [final groups]"),
-                };
-                return Ok(GroupingOutput::Complete(
-                    out,
-                    crate::engine::steps::step_profile_node(&filter, node),
-                ));
-            }
-        } else if agg_exec_inner.mode == HashAggMode::Partial
-            && ctx.worker_shard.is_some()
-            && !use_raw_spill
-            && req.default_groups.is_empty()
-            && keep_dictionaries.is_none()
-            && dictionaries.is_empty()
-            && deferred_fd.is_none()
-            && let Some((out, node, _)) =
-                ctx.config
-                    .fast_paths
-                    .try_attempt(FastPath::AggDisjointRanges, || {
-                        super::ranges::try_execute(
-                            &source,
-                            &agg_exec_inner,
-                            req.aggr_exprs,
-                            None,
-                            &req.operator,
-                            ctx,
-                        )
-                    })?
-        {
-            return Ok(GroupingOutput::Complete(out, node));
-        }
-    }
 
     let mut pushed_partial_passthru = false;
     if steps.is_empty()
         && !use_raw_spill
-        && final_filter.is_none()
         && !agg_exec_inner.positional_groups
         && req.default_groups.is_empty()
         && deferred_fd.is_none()
@@ -716,8 +641,6 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
             Arc::new(agg_exec_inner),
             source,
             steps,
-            final_filter,
-            None,
             nonowner_global,
             ctx,
         )?
@@ -810,20 +733,12 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     if let Some(note) = agg_exec.radix_finalize_note() {
         operator_label.push_str(&format!(" [{note}]"));
     }
-    let node_prof = ExecutionProfileNode {
+    let profile = ExecutionProfileNode {
         kind: agg_kind,
         rf_meta: Default::default(),
         operator: operator_label,
         metrics: metrics.snapshot(),
         children: vec![source_profile],
-    };
-    let profile = if final_filter.is_some() {
-        let mut profile =
-            crate::engine::steps::step_profile_node(&output_steps.remove(0), node_prof);
-        profile.operator.push_str(" [final groups]");
-        profile
-    } else {
-        node_prof
     };
     if let Some(sink_dicts) = keep_dictionaries {
         *sink_dicts = dictionaries;

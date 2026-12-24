@@ -57,7 +57,6 @@ pub(super) use self::join_filters::UnionSemiFilterSpec;
 pub(super) use self::sink::topn_state;
 pub(super) use self::source::ScanTopN;
 pub(super) use self::stage::run_decomposed_pipeline;
-pub(super) use self::stage::run_decomposed_pipeline_in_stage;
 pub(super) use self::union::execute_filtered_union;
 use super::ExecutionContext;
 use super::grouping::partial::PartialSink;

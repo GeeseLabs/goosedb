@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! Single-pipeline integration of the fused execution primitives (`Filter* -> Project* ->
-//! Aggregate`) into `goose-exec`, preserving `MemoryPool`, `SpillArbiter`, `ExecutionProfile`,
-//! and `HAVING` / disjoint-range ownership contracts with seamless fallback to `HashAggExec`.
+//! Aggregate`) into `goose-exec`, preserving `MemoryPool`, `SpillArbiter`, and
+//! `ExecutionProfile` contracts with seamless fallback to `HashAggExec`.
 
 use std::sync::Arc;
 
@@ -25,7 +25,6 @@ use goose_vector::RowVector;
 use parking_lot::Mutex;
 
 use crate::engine::ExecutionContext;
-use crate::engine::grouping::ranges::Ownership;
 use crate::engine::grouping::sink::AggregateSink;
 use crate::engine::grouping::standard::finalize_standard_grouping_states;
 use crate::engine::steps::PipelineSource;
@@ -960,8 +959,7 @@ impl HashAggExec {
             .into_iter()
             .map(FusedAggSink::finish)
             .collect::<Result<_, _>>()?;
-        let merged =
-            finalize_fused_primitives(&plan, spill.as_ref(), outcomes, None, None, false, ctx)?;
+        let merged = finalize_fused_primitives(&plan, spill.as_ref(), outcomes, false, ctx)?;
         std::iter::from_fn(|| merged.next_batch().transpose()).collect()
     }
 }
@@ -1085,8 +1083,6 @@ fn finalize_tables_64_via_fallback(
     plan: &Arc<FusedAggPlan>,
     spill_coord: Option<&Arc<AggSpillCoordinator>>,
     tables: Vec<(OpenAddrTable64, PrimitiveAccTable)>,
-    final_filter: Option<&FilterOp>,
-    ownership: Option<&Ownership<'_>>,
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<BatchStream, ExecError> {
@@ -1117,23 +1113,13 @@ fn finalize_tables_64_via_fallback(
     if let Some(spill) = spill_coord {
         spill.flush_staged()?;
     }
-    finalize_standard_grouping_states(
-        &plan.agg_exec,
-        spill_coord,
-        pairs,
-        final_filter,
-        ownership,
-        nonowner_global,
-        ctx,
-    )
+    finalize_standard_grouping_states(&plan.agg_exec, spill_coord, pairs, nonowner_global, ctx)
 }
 
 fn finalize_tables_128_via_fallback(
     plan: &Arc<FusedAggPlan>,
     spill_coord: Option<&Arc<AggSpillCoordinator>>,
     tables: Vec<(OpenAddrTable128, PrimitiveAccTable)>,
-    final_filter: Option<&FilterOp>,
-    ownership: Option<&Ownership<'_>>,
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<BatchStream, ExecError> {
@@ -1164,15 +1150,7 @@ fn finalize_tables_128_via_fallback(
     if let Some(spill) = spill_coord {
         spill.flush_staged()?;
     }
-    finalize_standard_grouping_states(
-        &plan.agg_exec,
-        spill_coord,
-        pairs,
-        final_filter,
-        ownership,
-        nonowner_global,
-        ctx,
-    )
+    finalize_standard_grouping_states(&plan.agg_exec, spill_coord, pairs, nonowner_global, ctx)
 }
 
 fn merge_bucket_64_batched(
@@ -1259,8 +1237,6 @@ pub(crate) fn finalize_fused_primitives(
     plan: &Arc<FusedAggPlan>,
     spill_coord: Option<&Arc<AggSpillCoordinator>>,
     outcomes: Vec<FusedDriverOutcome>,
-    final_filter: Option<&FilterOp>,
-    ownership: Option<&Ownership<'_>>,
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<BatchStream, ExecError> {
@@ -1296,8 +1272,6 @@ pub(crate) fn finalize_fused_primitives(
             &plan.agg_exec,
             spill_coord,
             pairs,
-            final_filter,
-            ownership,
             nonowner_global,
             ctx,
         );
@@ -1348,8 +1322,6 @@ pub(crate) fn finalize_fused_primitives(
                                 plan,
                                 spill_coord,
                                 bare,
-                                final_filter,
-                                ownership,
                                 nonowner_global,
                                 ctx,
                             );
@@ -1416,14 +1388,7 @@ pub(crate) fn finalize_fused_primitives(
                                     .saturating_add(merged_a.approx_memory_bytes()),
                             )?;
                             emit_grouped_64_batches(
-                                &merged_t,
-                                &merged_a,
-                                layout,
-                                plan,
-                                batch_size,
-                                final_filter,
-                                ownership,
-                                ctx,
+                                &merged_t, &merged_a, layout, plan, batch_size, ctx,
                             )
                         },
                     );
@@ -1443,8 +1408,6 @@ pub(crate) fn finalize_fused_primitives(
                                     plan,
                                     spill_coord,
                                     bare,
-                                    final_filter,
-                                    ownership,
                                     nonowner_global,
                                     ctx,
                                 );
@@ -1493,8 +1456,6 @@ pub(crate) fn finalize_fused_primitives(
                                     plan,
                                     spill_coord,
                                     all,
-                                    final_filter,
-                                    ownership,
                                     nonowner_global,
                                     ctx,
                                 );
@@ -1544,8 +1505,6 @@ pub(crate) fn finalize_fused_primitives(
                                     plan,
                                     spill_coord,
                                     all,
-                                    final_filter,
-                                    ownership,
                                     nonowner_global,
                                     ctx,
                                 );
@@ -1553,16 +1512,8 @@ pub(crate) fn finalize_fused_primitives(
                             return Err(err);
                         }
                     }
-                    out_batches = emit_grouped_64_batches(
-                        &dst_t,
-                        &dst_a,
-                        layout,
-                        plan,
-                        batch_size,
-                        final_filter,
-                        ownership,
-                        ctx,
-                    )?;
+                    out_batches =
+                        emit_grouped_64_batches(&dst_t, &dst_a, layout, plan, batch_size, ctx)?;
                 }
             }
             PackedKeyWidth::W128 => {
@@ -1592,8 +1543,6 @@ pub(crate) fn finalize_fused_primitives(
                                 plan,
                                 spill_coord,
                                 bare,
-                                final_filter,
-                                ownership,
                                 nonowner_global,
                                 ctx,
                             );
@@ -1668,14 +1617,7 @@ pub(crate) fn finalize_fused_primitives(
                                     .saturating_add(merged_a.approx_memory_bytes()),
                             )?;
                             emit_grouped_128_batches(
-                                &merged_t,
-                                &merged_a,
-                                layout,
-                                plan,
-                                batch_size,
-                                final_filter,
-                                ownership,
-                                ctx,
+                                &merged_t, &merged_a, layout, plan, batch_size, ctx,
                             )
                         },
                     );
@@ -1695,8 +1637,6 @@ pub(crate) fn finalize_fused_primitives(
                                     plan,
                                     spill_coord,
                                     bare,
-                                    final_filter,
-                                    ownership,
                                     nonowner_global,
                                     ctx,
                                 );
@@ -1745,8 +1685,6 @@ pub(crate) fn finalize_fused_primitives(
                                     plan,
                                     spill_coord,
                                     all,
-                                    final_filter,
-                                    ownership,
                                     nonowner_global,
                                     ctx,
                                 );
@@ -1796,8 +1734,6 @@ pub(crate) fn finalize_fused_primitives(
                                     plan,
                                     spill_coord,
                                     all,
-                                    final_filter,
-                                    ownership,
                                     nonowner_global,
                                     ctx,
                                 );
@@ -1805,16 +1741,8 @@ pub(crate) fn finalize_fused_primitives(
                             return Err(err);
                         }
                     }
-                    out_batches = emit_grouped_128_batches(
-                        &dst_t,
-                        &dst_a,
-                        layout,
-                        plan,
-                        batch_size,
-                        final_filter,
-                        ownership,
-                        ctx,
-                    )?;
+                    out_batches =
+                        emit_grouped_128_batches(&dst_t, &dst_a, layout, plan, batch_size, ctx)?;
                 }
             }
         }
@@ -1839,14 +1767,7 @@ pub(crate) fn finalize_fused_primitives(
             }
             let batch = RowVector::new_with_rows(Arc::clone(&output_schema), cols, 1)
                 .map_err(ExecError::from_vector)?;
-            push_filtered_output(
-                batch,
-                final_filter,
-                ownership,
-                &plan.agg_exec.metrics,
-                &mut out_batches,
-                ctx,
-            )?;
+            push_output(batch, &plan.agg_exec.metrics, &mut out_batches, ctx)?;
         } else if !nonowner_global {
             let mut empty_accs = PrimitiveAccTable::new(&plan.agg_specs, 1);
             empty_accs.resize_groups(1);
@@ -1856,14 +1777,7 @@ pub(crate) fn finalize_fused_primitives(
             }
             let batch = RowVector::new_with_rows(Arc::clone(&output_schema), cols, 1)
                 .map_err(ExecError::from_vector)?;
-            push_filtered_output(
-                batch,
-                final_filter,
-                ownership,
-                &plan.agg_exec.metrics,
-                &mut out_batches,
-                ctx,
-            )?;
+            push_output(batch, &plan.agg_exec.metrics, &mut out_batches, ctx)?;
         }
     }
 
@@ -1883,10 +1797,8 @@ pub(crate) fn finalize_fused_primitives(
     buffer.finish()
 }
 
-fn push_filtered_output(
+fn push_output(
     batch: RowVector,
-    final_filter: Option<&FilterOp>,
-    ownership: Option<&Ownership<'_>>,
     metrics: &Arc<OperatorMetrics>,
     out_batches: &mut Vec<RowVector>,
     ctx: &ExecutionContext<'_>,
@@ -1897,38 +1809,18 @@ fn push_filtered_output(
     if crate::flow::is_active() {
         metrics.add_output_bytes(batch.decoded_bytes() as u64);
     }
-    if ownership.is_some_and(|range| !range.accepts(&batch)) {
-        return Ok(());
-    }
-    if let Some(filter) = final_filter {
-        if let Some(filtered) = filter.process(batch)? {
-            let compact = if filtered.selection.is_some() {
-                filtered.compact()
-            } else {
-                filtered
-            };
-            if compact.num_rows > 0 {
-                out_batches.push(compact);
-            }
-        }
-    } else if batch.num_rows > 0 {
+    if batch.num_rows > 0 {
         out_batches.push(batch);
     }
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Grouped 64-bit batch emitter threads HAVING filter, ownership guard, and output schema"
-)]
 fn emit_grouped_64_batches(
     table: &OpenAddrTable64,
     accs: &PrimitiveAccTable,
     layout: &KeyPackLayout,
     plan: &FusedAggPlan,
     batch_size: usize,
-    final_filter: Option<&FilterOp>,
-    ownership: Option<&Ownership<'_>>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<Vec<RowVector>, ExecError> {
     let ng = table.num_groups();
@@ -1946,31 +1838,18 @@ fn emit_grouped_64_batches(
         }
         let batch = RowVector::new_with_rows(Arc::clone(&plan.agg_exec.output_schema), cols, len)
             .map_err(ExecError::from_vector)?;
-        push_filtered_output(
-            batch,
-            final_filter,
-            ownership,
-            &plan.agg_exec.metrics,
-            &mut out,
-            ctx,
-        )?;
+        push_output(batch, &plan.agg_exec.metrics, &mut out, ctx)?;
         start += len;
     }
     Ok(out)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Grouped 128-bit batch emitter threads HAVING filter, ownership guard, and output schema"
-)]
 fn emit_grouped_128_batches(
     table: &OpenAddrTable128,
     accs: &PrimitiveAccTable,
     layout: &KeyPackLayout,
     plan: &FusedAggPlan,
     batch_size: usize,
-    final_filter: Option<&FilterOp>,
-    ownership: Option<&Ownership<'_>>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<Vec<RowVector>, ExecError> {
     let ng = table.num_groups();
@@ -1988,14 +1867,7 @@ fn emit_grouped_128_batches(
         }
         let batch = RowVector::new_with_rows(Arc::clone(&plan.agg_exec.output_schema), cols, len)
             .map_err(ExecError::from_vector)?;
-        push_filtered_output(
-            batch,
-            final_filter,
-            ownership,
-            &plan.agg_exec.metrics,
-            &mut out,
-            ctx,
-        )?;
+        push_output(batch, &plan.agg_exec.metrics, &mut out, ctx)?;
         start += len;
     }
     Ok(out)

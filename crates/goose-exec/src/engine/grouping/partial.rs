@@ -708,7 +708,7 @@ pub(in crate::engine) fn try_execute_partial_for_shuffle(
         req,
         ctx,
         vec![],
-        &mut Vec::new(),
+        &[],
         None,
         None,
         None,

@@ -283,7 +283,7 @@ fn scalar_reports_a_second_match_across_chunks() {
 }
 
 #[test]
-fn uncorrelated_single_emits_constant_and_preserves_selection_and_sql_errors() {
+fn uncorrelated_single_preserves_selection_and_sql_errors() {
     let mut left = batch(
         vec![int_field("left")],
         vec![vec![Int64(10), Int64(20), Int64(30)]],
@@ -309,13 +309,22 @@ fn uncorrelated_single_emits_constant_and_preserves_selection_and_sql_errors() {
     )
     .unwrap();
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].num_rows, 3);
     assert_eq!(out[0].active_rows(), 2);
-    assert!(matches!(out[0].column(1), Vector::Constant(_)));
-    assert_eq!(out[0].column(1).get_scalar(0), Int64(99));
-    assert_eq!(out[0].column(1).get_scalar(2), Int64(99));
+    let active_rows: Vec<_> = out[0]
+        .active_indices()
+        .map(|i| {
+            (
+                out[0].column(0).get_scalar(i),
+                out[0].column(1).get_scalar(i),
+            )
+        })
+        .collect();
+    assert_eq!(
+        active_rows,
+        vec![(Int64(10), Int64(99)), (Int64(30), Int64(99))]
+    );
 
-    // Empty right yields NULL constant of the target data type.
+    // Empty right yields NULL of the target data type.
     let right_empty = batch(vec![int_field("right")], vec![vec![]]);
     let out_null = execute(
         vec![left.clone()],
@@ -328,8 +337,22 @@ fn uncorrelated_single_emits_constant_and_preserves_selection_and_sql_errors() {
         1024,
     )
     .unwrap();
-    assert!(matches!(out_null[0].column(1), Vector::Constant(_)));
-    assert_eq!(out_null[0].column(1).get_scalar(0), Null(DataType::Int64));
+    let null_rows: Vec<_> = out_null[0]
+        .active_indices()
+        .map(|i| {
+            (
+                out_null[0].column(0).get_scalar(i),
+                out_null[0].column(1).get_scalar(i),
+            )
+        })
+        .collect();
+    assert_eq!(
+        null_rows,
+        vec![
+            (Int64(10), Null(DataType::Int64)),
+            (Int64(30), Null(DataType::Int64))
+        ]
+    );
 
     // >1 right rows with active left rows errors.
     let right_two = batch(vec![int_field("right")], vec![vec![Int64(1), Int64(2)]]);

@@ -601,7 +601,6 @@ fn having_reads_both_contributions_after_spill_replay() {
     let rows = concat_batches_to_rows(Arc::new(query.schema()), &batches).unwrap();
     assert_eq!(format_rows(rows), [["65536", "196609"]]);
     let tree = profile.format_tree();
-    assert!(tree.contains("[final groups]"), "{tree}");
     assert!(profile.aggregate_spilled_bytes() > 0, "{tree}");
 }
 
