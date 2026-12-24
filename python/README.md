@@ -4,7 +4,7 @@ Run SQL in Python 3.10+ or send it to a GooseDB coordinator. `pygoose` has no th
 
 ## Installation
 
-Install the platform wheel and query the built-in sample. Linux `manylinux_2_28` and macOS 14+ Apple silicon wheels bundle the native library. Pass `--pre` while `v1.0` is in release candidate (or `uv pip install --prerelease=allow pygoose`).
+Install the platform wheel and query the built-in sample. Linux `manylinux_2_28`, macOS 14+ Apple silicon, and Windows x64 (`win_amd64`) wheels bundle the native library. Pass `--pre` while `v1.0` is in release candidate (or `uv pip install --prerelease=allow pygoose`).
 
 If you already have a virtual environment active, skip the first two lines.
 
@@ -69,7 +69,7 @@ with pygoose.Flock("analytics", threads=2, memory_limit="2GiB") as pool:
         print(pool.describe())
 ```
 
-`threads` and `memory_limit` (or an optional recommended `node_size` such as `"dev"` / `"small"`) set physical per-node limits; `workers` (default `0`) sets the static worker count and `idle_secs` sets the idle shutdown timeout. Clients never pass sizing options and can also join a CLI-managed Flock directly via `pygoose.connect(flock="analytics")`. Use `job.to_local(local_db, "summary", max_bytes=...)` to explicitly materialize a bounded remote result into an embedded `Database` for local joins.
+`threads` and `memory_limit` (or an optional recommended `profile` such as `"dev"` / `"small"`) set physical per-node limits; `workers` (default `0`) sets the static worker count and `idle_secs` sets the idle shutdown timeout. Clients never pass sizing options and can also join a CLI-managed Flock directly via `pygoose.connect(flock="analytics")`. Use `job.to_local(local_db, "summary", max_bytes=...)` to explicitly materialize a bounded remote result into an embedded `Database` for local joins.
 
 ## Local Database, `Goosefile` & Sessions
 

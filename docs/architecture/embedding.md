@@ -20,7 +20,7 @@ A `QueryStream` passes deadlines and cancellation down to the query. For a distr
 
 ## C ABI
 
-The C library exports 12 `extern "C"` functions, declared in `goose.h` for C11 callers. Alongside plain-text error messages, `goose_session_last_error_json` returns structured JSON diagnostics for the last session error.
+The C library exports 16 `extern "C"` functions, declared in `goose.h` for C11 callers. Alongside plain-text error messages, `goose_session_last_error_json` returns structured JSON diagnostics for the last session error.
 
 Results and inputs use the Arrow C Stream interface. Parameters are passed as an Arrow struct (format string `"+s"`).
 
@@ -30,7 +30,7 @@ Memory rules for Arrow buffers handed across the boundary are in [Memory and spi
 
 The Python package has no dependencies (`dependencies = []`). It calls the C library through `ctypes`. Arrow results are passed as `PyCapsule`s named `"arrow_array_stream"`.
 
-Wheels are built for `manylinux_2_28_*` and `macosx_14_0_arm64`, plus a clean source distribution.
+Wheels are built for `manylinux_2_28_*`, `macosx_14_0_arm64`, and `win_amd64`, plus a clean source distribution.
 
 On a remote connection, a query can use the `stream_arrow` result mode, which returns a live streaming cursor; see [Coordinator service](coordinator.md#results).
 

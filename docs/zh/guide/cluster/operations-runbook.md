@@ -59,9 +59,10 @@ kubectl create secret generic goose-auth \
   --from-file=token=/secure/path/to/client-token \
   --from-file=cluster-token=/secure/path/to/cluster-token
 
-kubectl apply -f deploy/k8s/coordinator.yaml \
-              -f deploy/k8s/worker.yaml \
-              -f deploy/k8s/networkpolicy.yaml
+export GOOSE_VERSION=v1.0.0-rc1
+envsubst '${GOOSE_VERSION}' < deploy/k8s/coordinator.yaml | kubectl apply -f -
+envsubst '${GOOSE_VERSION}' < deploy/k8s/worker.yaml | kubectl apply -f -
+kubectl apply -f deploy/k8s/networkpolicy.yaml
 
 kubectl rollout status deployment/goose-coordinator
 kubectl rollout status deployment/goose-worker

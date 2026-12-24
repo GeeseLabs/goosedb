@@ -35,7 +35,7 @@ Technical specifications for GooseDB's SQL dialect, built-in functions, `goose` 
 | Page | Covers |
 | --- | --- |
 | [Python API (`pygoose`)](./clients/python.md) | `connect`, `Database`, `Session`, `Cursor`, `QueryResult`, `RemoteSession`, `Job`, and zero-copy Arrow / DataFrame interop |
-| [C11 ABI (`goose.h`)](./clients/c-abi.md) | All 12 `GOOSE_API` functions, `struct_size` ABI compatibility, structured JSON error reports, and Arrow C Stream ownership contracts |
+| [C11 ABI (`goose.h`)](./clients/c-abi.md) | All 16 `GOOSE_API` functions, `struct_size` ABI compatibility, structured JSON error reports, and Arrow C Stream ownership contracts |
 
 ## Storage & File Formats
 

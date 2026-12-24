@@ -46,7 +46,7 @@ Choose the interface that fits the workspace (installing both Python and CLI is 
 
 ### A. Python Engine (`pygoose`) — in-process SQL, PyArrow, Polars, notebooks
 
-Requires Python 3.10+ on Linux `x86_64`/`aarch64` (`glibc >= 2.28`) or macOS 14+ Apple Silicon (`arm64`). Zero third-party Python dependencies; the wheel bundles `libgoose_dataframe`.
+Requires Python 3.10+ on Linux `x86_64`/`aarch64` (`glibc >= 2.28`), macOS 14+ Apple Silicon (`arm64`), or Windows `x86_64` (`win_amd64`). Zero third-party Python dependencies; the wheel bundles `libgoose_dataframe`.
 
 ```sh
 # Use uv if available, otherwise pip inside the active virtualenv (pass --pre for v1.0 release candidates)

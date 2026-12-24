@@ -13,7 +13,7 @@ While `v1.0` is in release candidate (`v1.0.0-rc1`), pass `--pre` to `pip` and `
 
 | Component | Distribution | Supported Platforms & Requirements | Install / Build Command |
 | --- | --- | --- | --- |
-| **Python (`pygoose`)** | PyPI prebuilt wheels | Python `3.10+`, zero Python dependencies; Linux `x86_64` & `aarch64` (`glibc >= 2.28`), macOS `14+` Apple silicon (`arm64`) | `pip install --pre pygoose` |
+| **Python (`pygoose`)** | PyPI prebuilt wheels | Python `3.10+`, zero Python dependencies; Linux `x86_64` & `aarch64` (`glibc >= 2.28`), macOS `14+` Apple silicon (`arm64`), Windows `x86_64` (`win_amd64`) | `pip install --pre pygoose` |
 | **CLI (`goose`)** | GitHub Releases archives or source build (`goose-cli`) | Linux `x86_64`/`aarch64` (`glibc >= 2.28` or static `musl`), macOS `14+` `arm64`, Windows `x86_64` (`msvc`); source requires Rust `1.98.0+` | `curl -fsSL https://goosedb.org/install.sh \| sh -s -- --pre` or download `goose-<tag>-<target>.{tar.gz,zip}` |
 | **Coordinator & Worker Cluster** | GHCR multi-arch image or Docker Compose (`deploy/compose.yaml`) | Linux `amd64`/`arm64` containers; Docker Engine with Compose plugin | `docker pull ghcr.io/geeselabs/goosedb:<tag>` or `docker compose -f deploy/compose.yaml -f deploy/compose.local.yaml up --build` |
 | **Rust & C11 ABI (`goose.h`)** | GitHub Releases C SDK archives or source build (`goose-dataframe`) | Linux `x86_64`/`aarch64` (`glibc >= 2.28`), macOS `14+` `arm64`, Windows `x86_64` (`msvc`); source requires Rust `1.98.0+` or Docker | Download `libgoose_dataframe-<tag>-<target>.{tar.gz,zip}` or `cargo build --locked --release -p goose-dataframe` |

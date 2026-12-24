@@ -9,10 +9,10 @@ Use `pygoose` with Python 3.10+ to query files in your process or connect to a c
 
 ## Installation
 
-Install the prebuilt wheel from PyPI (bundles `libgoose_dataframe` on Linux `x86_64`/`aarch64` with `glibc >= 2.28` and macOS `14+` Apple silicon):
+Install the prebuilt wheel from PyPI (bundles `libgoose_dataframe` on Linux `x86_64`/`aarch64` with `glibc >= 2.28`, macOS `14+` Apple silicon, and Windows `x86_64` `win_amd64`). Pass `--pre` while `v1.0` is in release candidate (or `uv pip install --prerelease=allow pygoose`):
 
 ```sh
-python3 -m pip install pygoose
+python3 -m pip install --pre pygoose
 ```
 
 For source builds, custom `GOOSE_LIB_PATH` overrides, or remote-only environments (`GOOSE_NO_BUNDLE_LIB=1`), see [Installation & Platforms](../installation.md).

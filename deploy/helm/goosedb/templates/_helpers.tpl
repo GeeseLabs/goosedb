@@ -27,7 +27,7 @@ securityContext: {{ .Values.securityContext | toJson }}
 {{- end }}
 
 {{- define "goosedb.container" -}}
-image: "{{ .Values.image.repository }}:{{ required "Set image.tag to a published release tag (for example: --set image.tag=v1.0.0-rc1)" .Values.image.tag }}"
+image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
 imagePullPolicy: {{ .Values.image.pullPolicy }}
 securityContext: {{ .Values.containerSecurityContext | toJson }}
 lifecycle:

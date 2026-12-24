@@ -79,21 +79,23 @@ parse_args() {
                 shift
                 ;;
             --version)
-                [ "$#" -ge 2 ] || err "missing value for --version"
+                [ "$#" -ge 2 ] && [ -n "$2" ] || err "missing value for --version"
                 REQUESTED_VERSION="$2"
                 shift 2
                 ;;
             --version=*)
                 REQUESTED_VERSION="${1#--version=}"
+                [ -n "$REQUESTED_VERSION" ] || err "missing value for --version"
                 shift
                 ;;
             --install-dir)
-                [ "$#" -ge 2 ] || err "missing value for --install-dir"
+                [ "$#" -ge 2 ] && [ -n "$2" ] || err "missing value for --install-dir"
                 INSTALL_DIR="$2"
                 shift 2
                 ;;
             --install-dir=*)
                 INSTALL_DIR="${1#--install-dir=}"
+                [ -n "$INSTALL_DIR" ] || err "missing value for --install-dir"
                 shift
                 ;;
             -h | --help)

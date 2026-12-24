@@ -9,10 +9,10 @@ description: 使用零第三方依赖的 pygoose 在 Python 进程内嵌入 Goos
 
 ## 安装与原生库寻址
 
-从 PyPI 安装预编译平台 Wheel（覆盖 Linux `x86_64`/`aarch64` `glibc >= 2.28` 与 macOS 14+ Apple Silicon）：
+从 PyPI 安装预编译平台 Wheel（覆盖 Linux `x86_64`/`aarch64` `glibc >= 2.28`、macOS 14+ Apple Silicon 与 Windows `x86_64` `win_amd64`）。`v1.0` 候选发布期间请加 `--pre`（或使用 `uv pip install --prerelease=allow pygoose`）：
 
 ```sh
-python3 -m pip install pygoose
+python3 -m pip install --pre pygoose
 ```
 
 本地嵌入模式按以下顺序查找原生动态库：环境变量 `GOOSE_LIB_PATH` → Wheel 内置的 `pygoose/_lib/libgoose_dataframe.{so,dylib,dll}` → 源码构建产物 `target/release/` → `target/debug/`。远程 `http(s)://` 连接完全走 Python 标准库，不加载原生动态库。更多源码构建选项请参阅 [安装与构建](../installation.md)。
