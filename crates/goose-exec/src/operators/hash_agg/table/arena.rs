@@ -12,14 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Zero-copy input slab adoption and 1 MiB tail-page string/variant arena for hash aggregation.
+//! Zero-copy input slab adoption and adaptive tail-page string/variant arena for hash aggregation.
 
 use super::*;
+
+pub const MIN_UTF8_PAGE_BYTES: usize = 64 * 1024;
+pub const MAX_UTF8_PAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub struct StringArena {
     pub buffers: Vec<StringBuffer>,
     pub tail: Vec<u8>,
+    // Only pages sealed from our tail count toward growth. Adopted slabs can
+    // be shared by every partition before any of them has copied a key.
+    owned_pages: u32,
     /// Shared input `Arc<Vec<StringBuffer>>` groups adopted zero-copy from
     /// repeated upstream batches. Holding the `Arc` pins its identity against
     /// allocator ABA reuse while the inner `StringBuffer`s are already retained
@@ -78,8 +84,25 @@ impl StringArena {
         bytes
     }
 
+    pub fn owned_pages(&self) -> u32 {
+        self.owned_pages
+    }
+
+    /// Share the pool's quarter-budget across concurrently growing arenas.
+    #[inline]
+    pub fn target_page_bytes(&self, headroom: usize, active_partitions: usize) -> usize {
+        let growth = (MIN_UTF8_PAGE_BYTES << self.owned_pages().min(4)).min(MAX_UTF8_PAGE_BYTES);
+        if headroom == usize::MAX {
+            return growth;
+        }
+        let cap =
+            (headroom / active_partitions.max(1)).clamp(MIN_UTF8_PAGE_BYTES, MAX_UTF8_PAGE_BYTES);
+        growth.min(1usize << (usize::BITS - 1 - cap.leading_zeros()))
+    }
+
     pub fn seal(&mut self) {
         if !self.tail.is_empty() {
+            self.owned_pages += 1;
             self.buffers
                 .push(StringBuffer::Owned(Arc::new(std::mem::take(
                     &mut self.tail,
@@ -184,6 +207,7 @@ impl StringArena {
             }
         }
         other.buffers.clear();
+        other.owned_pages = 0;
         other.slab_index.clear();
         other.indexed = 0;
         other.retained_input_bytes = 0;
@@ -297,7 +321,11 @@ impl StringArena {
     }
 
     pub fn finish(&mut self) -> Arc<Vec<StringBuffer>> {
+        if self.tail.capacity() - self.tail.len() > MIN_UTF8_PAGE_BYTES {
+            self.tail.shrink_to_fit();
+        }
         self.seal();
+        self.owned_pages = 0;
         self.adopted_inputs.clear();
         self.retained_input_bytes = 0;
         self.adopt_after = None;
@@ -467,7 +495,7 @@ pub fn store_str_bytes_paged(
     if !arena.tail.is_empty() && arena.tail.len().saturating_add(bytes.len()) > page_bytes {
         arena.seal();
     }
-    if arena.tail.is_empty() && arena.buffers.len() >= 2 {
+    if arena.tail.is_empty() && arena.owned_pages >= 2 {
         arena.tail.reserve_exact(page_bytes.max(bytes.len()));
     } else if arena.tail.len().saturating_add(bytes.len()) > arena.tail.capacity()
         && arena.tail.capacity() >= 16 * 1024

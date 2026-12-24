@@ -1536,7 +1536,15 @@ impl CoPartitionedJoinTables {
                         let Vector::Flat(flat) = &key_vec else {
                             unreachable!()
                         };
-                        tbl.probe_utf8_batch(flat, &hashes, None, true, headroom(), gids);
+                        tbl.probe_utf8_batch(
+                            flat,
+                            &hashes,
+                            None,
+                            true,
+                            headroom(),
+                            self.num_partitions,
+                            gids,
+                        );
                         piece.part
                     };
                 let right_tbl = if r_part.is_empty() {
