@@ -3569,6 +3569,111 @@ html.dark .blog-widget {
   border-color: var(--blog-fig-fg);
 }
 
+.blog-btn-accent {
+  color: var(--gl-accent-text, var(--blog-fig-orange));
+  background: var(--gl-accent-soft, rgba(217, 83, 38, 0.12));
+  border-color: var(--gl-accent, var(--blog-fig-orange));
+  font-weight: 600;
+}
+
+@media (hover: hover) {
+  .blog-btn-accent:hover {
+    color: var(--gl-accent-ink, #FFFFFF);
+    background: var(--gl-accent, var(--blog-fig-orange));
+    border-color: var(--gl-accent, var(--blog-fig-orange));
+  }
+}
+
+/* Recessed Hardware Lab OLED Telemetry Strip (GeeseLabs v1.1) */
+.blog-oled {
+  margin-top: 10px;
+  padding: 10px 14px;
+  border-radius: var(--gl-radius-sm, 4px);
+  background: var(--gl-oled-bg, #111316);
+  border: 1px solid var(--gl-oled-rule, #272B33);
+  color: var(--gl-oled-ink, #F2F3F5);
+  font: 500 12px/1.45 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px 16px;
+}
+
+.blog-oled-kpis {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+
+.blog-oled-kpis .k {
+  color: var(--gl-oled-muted, #8E95A2);
+}
+
+.blog-oled-kpis strong {
+  color: var(--gl-oled-ink, #F2F3F5);
+  font-weight: 600;
+}
+
+.blog-oled-kpis strong.ok {
+  color: var(--gl-led-ok, #38B87C);
+}
+
+.blog-oled-kpis strong.warn {
+  color: var(--gl-led-warn, #D99B38);
+}
+
+.blog-oled-kpis strong.hot {
+  color: #FF7849;
+}
+
+.blog-oled-kpis strong.err {
+  color: var(--gl-led-err, #E86475);
+}
+
+.blog-oled-log {
+  color: var(--gl-oled-ink, #F2F3F5);
+  opacity: 0.92;
+  flex: 1 1 240px;
+  text-align: right;
+}
+
+@media (max-width: 680px) {
+  .blog-oled-log {
+    text-align: left;
+  }
+}
+
+.blog-led {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 600 11px/1 var(--font-mono);
+  color: var(--blog-fig-muted);
+}
+
+.blog-led-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: var(--gl-teal, var(--blog-fig-green));
+  flex-shrink: 0;
+}
+
+.blog-led-dot.warn {
+  background: var(--gl-amber, #C28A2D);
+}
+
+.blog-led-dot.hot {
+  background: var(--gl-brand-orange, #FF5C00);
+}
+
+.blog-led-dot.err {
+  background: var(--gl-err, var(--blog-fig-red));
+}
+
 .blog-tag {
   display: inline-block;
   font: 11px/1.5 var(--font-mono);
