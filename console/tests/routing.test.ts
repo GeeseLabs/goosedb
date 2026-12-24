@@ -5,18 +5,21 @@ import { summarizeCacheStats } from "../src/lib/cacheSummary.ts";
 import { readInitialPage, resolvePageId, WORKSPACE_META, WORKSPACE_ORDER } from "../src/lib/routing.ts";
 import type { CacheStats } from "../src/types.ts";
 
-test("navigation exposes exactly 3 workspaces with SQL as default", () => {
-  assert.deepEqual(WORKSPACE_ORDER, ["sql", "jobs", "cluster"]);
+test("navigation exposes 4 workspaces with SQL as default and Profile Player", () => {
+  assert.deepEqual(WORKSPACE_ORDER, ["sql", "jobs", "cluster", "profile"]);
   assert.equal(WORKSPACE_META.sql.label, "SQL");
   assert.equal(WORKSPACE_META.jobs.label, "Jobs");
   assert.equal(WORKSPACE_META.cluster.label, "Cluster");
+  assert.equal(WORKSPACE_META.profile.label, "Profile");
   assert.equal(readInitialPage("", ""), "sql");
 });
 
-test("legacy hash and query routes redirect smoothly to the 3 workspaces", () => {
+test("legacy hash and query routes redirect smoothly to the 4 workspaces", () => {
   assert.equal(resolvePageId("#overview"), "sql");
   assert.equal(resolvePageId("#sources"), "sql");
   assert.equal(resolvePageId("#cache"), "cluster");
+  assert.equal(resolvePageId("#flow"), "profile");
+  assert.equal(resolvePageId("#profile"), "profile");
   assert.equal(resolvePageId("OVERVIEW"), "sql");
   assert.equal(resolvePageId("/sources"), "sql");
   assert.equal(resolvePageId("#/cache?tab=raw"), "cluster");
@@ -28,7 +31,9 @@ test("legacy hash and query routes redirect smoothly to the 3 workspaces", () =>
   assert.equal(readInitialPage("?page=overview", ""), "sql");
   assert.equal(readInitialPage("?page=sources", ""), "sql");
   assert.equal(readInitialPage("?page=cache", ""), "cluster");
+  assert.equal(readInitialPage("?page=profile", ""), "profile");
   assert.equal(readInitialPage("", "#cache"), "cluster");
+  assert.equal(readInitialPage("", "#flow"), "profile");
   assert.equal(readInitialPage("", "#jobs"), "jobs");
   assert.equal(readInitialPage("?page=jobs", "#cache"), "jobs");
 });

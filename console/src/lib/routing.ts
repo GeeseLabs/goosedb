@@ -1,6 +1,6 @@
 import type { PageId } from "../types";
 
-export const WORKSPACE_ORDER: readonly PageId[] = ["sql", "jobs", "cluster"];
+export const WORKSPACE_ORDER: readonly PageId[] = ["sql", "jobs", "cluster", "profile"];
 
 export const WORKSPACE_META: Record<
   PageId,
@@ -24,12 +24,19 @@ export const WORKSPACE_META: Record<
     crumb: "posture, workers & object cache",
     shortcut: "⌘3",
   },
+  profile: {
+    label: "Profile",
+    title: "Profile",
+    crumb: "goose-profile-v1 player, flow replay & diff",
+    shortcut: "⌘4",
+  },
 };
 
 const LEGACY_REDIRECTS: Record<string, PageId> = {
   overview: "sql",
   sources: "sql",
   cache: "cluster",
+  flow: "profile",
 };
 
 /**
@@ -41,7 +48,7 @@ const LEGACY_REDIRECTS: Record<string, PageId> = {
 export function resolvePageId(raw?: string | null): PageId {
   if (!raw) return "sql";
   const cleaned = raw.trim().replace(/^[#/]+/, "").split(/[/?&]/)[0]?.toLowerCase() ?? "";
-  if (cleaned === "sql" || cleaned === "jobs" || cleaned === "cluster") {
+  if (cleaned === "sql" || cleaned === "jobs" || cleaned === "cluster" || cleaned === "profile") {
     return cleaned;
   }
   return LEGACY_REDIRECTS[cleaned] ?? "sql";

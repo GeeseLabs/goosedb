@@ -1,5 +1,5 @@
 import { jobHistory } from "../lib/jobHistory";
-import { Download, Square } from "lucide-react";
+import { Download, Layers, Square } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import {
@@ -12,6 +12,7 @@ import {
 } from "../components/ProfileDag";
 import { downloadBlob, fmtBytes, fmtMs, fmtNum, formatCell, statePillTone } from "../lib/format";
 import { formatErrorGuidance } from "../lib/posture";
+import { fromJobRecord, serializeToProfileV1Ndjson } from "../lib/profile";
 import type { JobRecord, ResultChunkResponse, SandboxPosture } from "../types";
 
 interface JobsPageProps {
@@ -27,6 +28,7 @@ interface JobsPageProps {
   refreshControl: ReactNode;
   onReload: () => void;
   onOpenJobInStudio: (job: JobRecord) => void;
+  onOpenJobInPlayer?: (job: JobRecord) => void;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }
 
@@ -45,6 +47,7 @@ export function JobsPage({
   refreshControl,
   onReload,
   onOpenJobInStudio,
+  onOpenJobInPlayer,
   onToast,
 }: JobsPageProps) {
   const [stateFilter, setStateFilter] = useState<(typeof JOB_STATES)[number]>("ALL");
@@ -494,11 +497,50 @@ export function JobsPage({
               )}
 
               {tab === "profile" && (
-                <div
-                  className="h-[520px] overflow-hidden rounded"
-                  style={{ border: "1px solid var(--border-soft)" }}
-                >
-                  <ProfileDag profile={activeJob.profile} job={activeJob} />
+                <div className="flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center justify-end gap-1.5">
+                    {onOpenJobInPlayer && (
+                      <button
+                        type="button"
+                        className="soft-btn soft-btn-outlined !h-7 !text-[11.5px]"
+                        onClick={() => onOpenJobInPlayer(activeJob)}
+                      >
+                        <Layers size={11} />
+                        Open in Profile Player
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="soft-btn soft-btn-outlined !h-7 !text-[11.5px]"
+                      onClick={() => {
+                        void (async () => {
+                          try {
+                            const ndjson = await api.jobProfile(activeJob.job_id, false);
+                            downloadBlob(
+                              new Blob([ndjson], { type: "application/x-ndjson" }),
+                              `${activeJob.job_id}.gprof.jsonl`,
+                            );
+                          } catch {
+                            const fallback = serializeToProfileV1Ndjson(fromJobRecord(activeJob, false));
+                            downloadBlob(
+                              new Blob([fallback], { type: "application/x-ndjson" }),
+                              `${activeJob.job_id}.gprof.jsonl`,
+                            );
+                          }
+                          onToast(`Downloaded ${activeJob.job_id}.gprof.jsonl`, "ok");
+                        })();
+                      }}
+                    >
+                      <Download size={11} />
+                      Download .gprof.jsonl
+                    </button>
+                  </div>
+                  <div
+                    className="h-[520px] overflow-hidden rounded"
+                    style={{ border: "1px solid var(--border-soft)" }}
+                  >
+                    <ProfileDag profile={activeJob.profile} job={activeJob} />
+                  </div>
                 </div>
               )}
               {tab === "rbo" && <RboTraceView trace={activeJob.rbo_trace} />}
