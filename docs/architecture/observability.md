@@ -1,174 +1,126 @@
-# Observability
+---
+title: "16. Observability, goose-profile-v1 & Execution Profiling"
+description: How GooseDB instruments queries with near-zero idle overhead — EXPLAIN ANALYZE, goose-profile-v1 NDJSON with 4-stage compaction, unified Profile Player, distributed shuffle & critical-path counterfactuals, and /metrics.
+---
 
-GooseDB explains what a query did across four surfaces: `EXPLAIN ANALYZE` joins plan estimates to measured operator costs, `goose perf` captures timelines and CPU samples, `goose-flow-v0` traces sample live edge throughput over time, and `/metrics` exposes service counters. Each surface attributes work to plan nodes, threads, or devices so bottlenecks trace directly to the operator or resource responsible.
+# 16. Observability, `goose-profile-v1` & Execution Profiling
 
-## Analyzed plans
+Performance debugging in analytical engines usually suffers from fragmented, mutually incompatible telemetry: `EXPLAIN ANALYZE` shows static totals without telling you *when* a stall happened, CPU flame graphs have no operator DAG context, distributed captures blow up to hundreds of megabytes on 16-worker queries, and sharing a profile with another engineer risks leaking sensitive customer SQL.
 
-An analyzed plan joins the optimizer's estimates to the operator tree that actually ran. It matches them by operator kind and input relations.
+GooseDB unifies query observability around one canonical, streamable artifact—**`goose-profile-v1` (`.gprof.jsonl`)**—backed by zero-overhead idle instrumentation hooks and one shared **Console Profile Player** that renders live cluster jobs, offline HTML reports, and local captures identically.
 
-A complete filter pushed into a scan that is uniquely identified keeps that scan's output domain, so estimates still match after the pushdown.
+<ArchDiagram id="observability-pipeline" />
 
-The text renderer numbers the executed nodes. Join-search output refers to leaves by these numbers. A repeated scan has no number unless the execution identifies it uniquely.
+## Four Coordinated Surfaces
 
-### Iceberg file pruning
+Every bottleneck traces directly to an operator node, OS thread, worker fragment, or I/O device across four surfaces:
 
-On an Iceberg scan, `planned_pruned_files=2/3` means the pushed filters rule out two of the snapshot's three live data files. Calculating this count reads only snapshot and manifest metadata. `EXPLAIN` omits the count when the metadata is incomplete or the uncached manifests needed for the scan exceed 256 KiB. Planning itself never reads data files; correlated filter selectivity comes only from offline, version-checked samples cached before planning.
+1. **`EXPLAIN ANALYZE`**: joins optimizer row estimates directly to measured physical operator costs and Iceberg file/row-group pruning counts.
+2. **`goose-profile-v1` (`.gprof.jsonl`) & `goose perf`**: captures static operator metrics, live dataflow ticks, OS thread CPU heat, allocator/RSS curves, swimlanes, distributed shuffle edges, and critical-path counterfactuals into one bounded, redactable NDJSON file.
+3. **Unified Console Profile Player (`Profile ⌘4` / offline HTML / `?mode=player`)**: replays dataflow over the plan DAG, plots per-thread CPU heatmaps and timeline swimlanes, and diffs two captures side by side.
+4. **Prometheus `/metrics`**: exposes live fleet counters for tenants (`goose_tenant_*`), `HostIoScheduler` device queues, speculation, and cluster health.
 
-`EXPLAIN ANALYZE` captures the plan before execution. A join scan might show `planned_pruned_files=1/3   executed_pruned_files=2   executed_pruned_row_groups=3`. The two skipped files include the one ruled out at planning time and another excluded by a runtime filter. The scan also skipped three row groups in the remaining file.
+## `goose-profile-v1`: One Format, Bounded Size, Safe Sharing
 
-Each scan reports aggregate counts for files and row groups across workers. The file total combines manifest, partition and file statistics pruning without a breakdown by stage. When workers share a file, only shared filters can count it as pruned. A worker's local filter counts only the row groups it skips in its assigned ranges. A file that passes file pruning can still emit no rows if the scan skips all its row groups.
+Full wire specification: [Profile Format Reference](../reference/profile-format.md).
 
-Execution counts appear even when the planned count is unavailable. If a skipped manifest lacks a reliable count of live data files, the scan reports `executed_pruned_files=unknown` alongside the measured row group count. When repeated scans of the same table have different planned counts, the physical plan in `EXPLAIN ANALYZE VERBOSE` shows each scan separately.
+A `.gprof.jsonl` file is UTF-8 newline-delimited JSON with a single `"t"` discriminator (`header`, `tick`, `mem`, `lanes`, `summary`) and explicit unit suffixes (`_ms`, `_ns`, `_us`, `_bytes`). Three architectural design decisions make it safe in production:
 
-In structured profiles and query history, `file_counts_incomplete=true` means `pruned_files` is a lower bound. The query total carries this flag if any scan reports incomplete counts.
+- **Capability-driven viewer chrome:** line 1 (`header`) declares `capabilities` (`["dag", "flow", "timeline", "memory", "shuffle", "critical_path", "plans"]`), so the Console Profile Player shows only the panels backed by real data—whether the capture came from a lightweight coordinator job (`GET /api/v1/jobs/{id}/profile`) or a full `goose perf` run with OS stack sampling.
+- **Deterministic 4-stage byte-budget compaction:** every export enforces a strict byte cap (default **`16 MiB`**, configurable via `--max-bytes` or `?max_bytes=` up to **`64 MiB`**). When raw telemetry exceeds the budget, the writer compacts deterministically while **always preserving the canonical plan DAG and terminal summary totals**:
+  1. Coarsen adjacent swimlane bars (2× per pass) before dropping lanes.
+  2. Uniformly decimate `tick` and `mem` time series while pinning each worker's first/last tick and peak-RSS sample.
+  3. Trim verbose optional sections (`groups`, `driver_intervals`, `rbo_trace`, `plans`, raw `shuffle.edges` while keeping `critical_path` and `stages`).
+  4. Record exact loss accounting in `summary.compaction` (`budget_bytes`, `original_bytes`, `final_bytes`, dropped counts) so the player displays an honest `Compacted` badge rather than pretending a downsampled capture is lossless.
+- **First-class redaction (`--no-sql` / `?redacted=true`):** strips raw SQL text, query plans, and operator literals before export and sets `header.redacted = true`, letting teams attach profiles to public bug reports without leaking query data.
 
-A global TopN node carries a `topn` object in structured profiles and query history with its ingest and merge time (`ingest_ns`, `merge_ns`), key comparisons, replacements, payload copies and pruned scan splits. Nodes without TopN work omit it, and profiles recorded before it existed read as having none.
+## Analyzed Plans & Iceberg Pruning Accounting
 
-## Measured cost per node
+An analyzed plan joins optimizer estimates to executed physical operators by matching operator kind and input relations. A total filter pushed into a uniquely identified scan preserves that scan's output domain so estimate-vs.-actual ratios remain aligned after pushdown. Text rendering numbers executed nodes so join-search output references leaves unambiguously (repeated scans remain unnumbered unless uniquely identified).
 
-A local capture records exclusive thread CPU time and waits for each physical operator instance. The renderer sums the instances behind each plan node. It divides CPU time by input rows, or by output rows for sources.
+### Iceberg File & Row-Group Pruning
 
-A cost stays unmeasured when the operator has no identity, when it ran remotely, or when no clock was available.
+On an Iceberg scan, `planned_pruned_files=2/3` means pushed filters ruled out 2 of 3 live data files using **only snapshot and manifest metadata** (omitted if metadata is incomplete or uncached manifests exceed `256 KiB`; planning never reads data files, and correlated selectivity uses only offline version-checked cached samples).
 
-## Profiling a local query
+`EXPLAIN ANALYZE` contrasts planning vs. runtime pruning:
 
-`goose perf` runs one SQL statement in a separate process and samples its CPU stacks from outside.
+- `planned_pruned_files=1/3   executed_pruned_files=2   executed_pruned_row_groups=3` indicates 1 file pruned at planning time, 1 additional file pruned dynamically by a runtime filter, and 3 row groups skipped inside the surviving file.
+- Counts aggregate across workers (shared files count as pruned only under shared filters; local worker filters count skipped row groups in assigned ranges). If a skipped manifest lacks a reliable live-file count, `executed_pruned_files=unknown` appears alongside row-group counts and structured profiles set `file_counts_incomplete=true` (signaling a lower bound).
+- Global `TopN` nodes additionally carry a `topn` summary (`ingest_ns`, `merge_ns`, key comparisons, replacements, payload copies, pruned scan splits).
 
-The engine reports operator boundaries and scheduler transitions to an optional observer in `goose-ir::timeline`. Boundaries are synchronous, so they mark exactly when an operator starts and stops.
+## Measured Cost per Node & Local Profiling (`goose perf`)
 
-The recorder attributes nested spans exclusively: time in a child is not also counted in its parent. It keeps time waiting in a runnable driver queue apart from time waiting for a physical thread. It matches CPU samples to spans by OS thread ID and by clock anchors taken at query start.
+<a id="profiling-a-local-query"></a>
 
-File formats and units of the capture are in the [Profiling & Observability guide](../guide/profiling.md).
+A local capture attributes exclusive thread CPU time and waits to each physical operator instance, summing instances per plan node and dividing CPU time by input rows (or output rows for sources). Costs stay explicitly unmeasured when an operator lacks identity, ran remotely, or lacked a usable thread clock.
 
-## Distributed shuffle
+`goose perf` runs a SQL statement in an isolated process and samples CPU stacks externally:
 
-Run a query on a coordinator and save its worker measurements with
-`goose perf --connect http://localhost:8080 --out capture 'SELECT …'`.
-The capture contains the answer in `result.json`, the operator tree in
-`profile.json`, and an offline operator report. The distributed capture uses
-process-local counters and does not require a stack sampler.
+- Synchronous operator boundaries and scheduler transitions report into an optional observer in `goose-ir::timeline`.
+- Nested spans attribute **exclusively** (child time is never double-counted in its parent), separating runnable-queue wait from physical-thread wait, and aligning external OS CPU samples by OS thread ID and startup clock anchors.
+- Captures emit `profile.gprof.jsonl` alongside `profile.html` (embedded Console Profile Player), `profile.json`, and `trace.json`; `goose perf export` converts between capture directories, compacted/redacted `.gprof.jsonl`, and standalone HTML. (See the [Profiling & Observability Guide](../guide/profiling.md).)
 
-The root's `shuffle.edges` array groups additive counters by exchange ID,
-logical sending worker and logical receiving worker. A null endpoint means
-shared work. A broadcast can encode once for several destinations, a packed
-object can contain several destination buckets, and a consumer can wait for
-any producer. Count those shared observations once. `EXPLAIN ANALYZE` shows
-producer measurements at `ShuffleExchange` and consumer measurements at
-`ExchangeSource`. A missing worker marks the collection as incomplete. A root retry which discards an earlier attempt also
-invalidates the CPU percentage. Each worker and coordinator retains at most
-eight detailed peers per exchange and 192 across the query. Excess records
-contribute to `omitted_counters`; include these exactly once in query totals.
-The omitted identity count is exact through 256 distinct hashes; beyond that
-the smallest-256-hash estimate has about 6.3% relative standard error.
-A partially retained edge can also contribute to the overflow totals.
+## Distributed Shuffle & Output Scheduling Telemetry
 
-| Counter | Unit and scope |
+Running `goose perf --connect http://localhost:8080 --out capture 'SELECT …'` collects process-local worker counters without needing an external stack sampler.
+
+`shuffle.edges` groups additive counters by `(exchange_id, logical_sender, logical_receiver)` (`null` marks shared work such as broadcast encoding or packed multi-bucket objects, counted once). `EXPLAIN ANALYZE` surfaces producer counters at `ShuffleExchange` and consumer counters at `ExchangeSource`. Missing workers mark collection incomplete; discarded root retries invalidate CPU percentages. Each worker and coordinator retains up to **8** detailed peers per exchange and **192** across the query—overflow rolls into `omitted_counters` (counted once in totals; exact up to 256 distinct hashes, ~6.3% RSE via smallest-256 hash beyond that).
+
+| Counter | Unit & scope |
 | --- | --- |
-| `encoded_frames`, `raw_bytes`, `encoded_bytes` | Finalized chunks, bytes before compression and bytes after the compression decision. Local batches sent by reference skip encoding. |
-| `sent_frames`, `received_frames` | Complete data messages in each direction. Count either side to obtain transferred frames. |
-| `sent_bytes`, `received_bytes` | Encoded TCP payload. The corresponding `*_wire_bytes` also include the GooseDB message envelope and length prefix. Control messages and TCP/IP headers have separate scope. |
-| `*_cpu_ns` | Thread CPU nanoseconds in encoding, attempted compression, decoding, mux data sends and receives, or retained-frame RPC sends and receives. Socket blocking and descheduled time consume no thread CPU. An unavailable clock increments `unavailable_cpu_samples`. |
-| `credit_wait_ns`, `input_wait_ns` | Time a sender had a queued frame awaiting credit, and time a streaming consumer had unmet demand. Each stream or consumer records its own intervals. Concurrent intervals can overlap. |
-| `pull_read_ns`, `object_read_wait_ns` | Elapsed time spent fetching committed frames through a worker RPC or reading a packed object window, inclusive of transport and local handling. |
-| `inbox_spill_bytes`, `retained_spill_bytes` | Data written to receiver inbox spill or sender retention spill. Operator spill is also available on the individual plan nodes. |
-| `object_get_*`, `object_put_*` | Physical GET/PUT attempts, elapsed nanoseconds after admission, bytes and six exclusive latency buckets bounded at 1, 5, 20, 100 and 500 ms. GET includes range reads and counts consumed bytes. PUT includes multipart parts and counts submitted payload. Incomplete attempts contribute to counts and latency. Multipart initiation and completion use POST. |
+| `encoded_frames`, `raw_bytes`, `encoded_bytes` | Finalized chunks, pre-compression bytes, and post-decision bytes (zero-copy `HotLocal` skips encoding). |
+| `sent_frames`, `received_frames` | Complete data messages in each direction. |
+| `sent_bytes`, `received_bytes` | Encoded TCP payload (`*_wire_bytes` adds envelope + length prefix; excludes control traffic and TCP/IP headers). |
+| `*_cpu_ns` | Thread CPU ns in encode, compression, decode, mux send/recv, or retained-frame RPC (excludes socket blocking/descheduled time; missing clocks increment `unavailable_cpu_samples`). |
+| `credit_wait_ns`, `input_wait_ns` | Sender backpressure waiting on credit vs. streaming consumer unmet demand (concurrent streams may overlap). |
+| `pull_read_ns`, `object_read_wait_ns` | Elapsed time fetching committed worker RPC frames or packed object windows. |
+| `inbox_spill_bytes`, `retained_spill_bytes` | Receiver inbox spill and sender retention spill bytes. |
+| `object_get_*`, `object_put_*` | Physical GET/PUT attempts, post-admission elapsed ns, bytes, and 6 exclusive latency buckets (`1, 5, 20, 100, 500 ms`; multipart init/complete use POST). |
 
-For a dedicated Linux benchmark, wrap the capture with
-`python3 scripts/measure-shuffle-profile.py --pid COORD --pid WORKER1 --pid WORKER2 --capture capture -- goose perf …`.
-It divides measured shuffle CPU by the combined user and system CPU consumed by
-those processes during the command. Run one query at a time and keep the object
-service in its own process. Validate the saved answer on each run. Compare with
-the same coordinator binary started with `GOOSE_SHUFFLE_PROFILE=0` to measure
-collection overhead. A disabled or incomplete capture has no CPU percentage.
-A concurrent production workload needs independent query-level CPU attribution.
+On dedicated Linux benchmarks, `python3 scripts/measure-shuffle-profile.py --pid COORD --pid WORKER1 --pid WORKER2 --capture capture -- goose perf …` computes shuffle CPU as a fraction of total user+sys CPU across those PIDs (comparable against `GOOSE_SHUFFLE_PROFILE=0` for overhead measurement).
 
-### Output scheduling
+<a id="output-scheduling"></a>
 
-A materialized shuffle root reports `metrics.output_schedule` on its producing
-operator. Ordinary streaming pipelines report just the work left after the
-last probe, including pending writer buffers. In that case `finish_only_runs`
-counts the phase and `batches` excludes batches already sent inside the pipeline.
-A missing field means this boundary was not scheduled here. Rust callers can
-inspect each worker's `WorkerStageSample.output_schedule` before tree merging.
+### Output Scheduling
 
-- Compare `requested`, `admitted` and `active`. They count driver slots, admitted
-  drivers and drivers that took at least one batch or standalone finish task.
-  Active drivers can run at different times. Small inputs may have fewer units
-  than requested. The order, exchange and memory counters count constrained runs.
-- `wall_ns` sums elapsed time across worker phases. `finish_wall_ns` sums individual
-  close calls, which may overlap. Neither value can be subtracted from query time.
-- When `cpu_samples == admitted` and `wall_ns > 0`, dividing `cpu_ns` by `wall_ns`
-  estimates mean busy cores per worker weighted by phase duration.
-  `finish_cpu_ns` is included in `cpu_ns`. Missing thread clocks omit both readings
-  for the affected driver. Use task waits to separate backpressure from CPU work.
+Materialized shuffle roots report `metrics.output_schedule` on their producer (streaming pipelines report only post-probe tail work under `finish_only_runs` / remaining `batches`). Compare `requested`, `admitted`, and `active` driver slots alongside order/exchange/memory constraint counters; `wall_ns` and `finish_wall_ns` sum phase durations across workers (and cannot be subtracted from query wall time). When `cpu_samples == admitted` and `wall_ns > 0`, `cpu_ns / wall_ns` estimates duration-weighted mean busy cores per worker (`finish_cpu_ns` included). Worker and coordinator builds must match profile layout at admission.
 
-Worker and coordinator builds must agree on the profile layout at job admission.
+## Fragment Long Tails & Critical-Path Counterfactuals
 
-### Fragment long tails
+The distributed report flags any stage whose **maximum fragment duration exceeds `1.5×` its median**, pairing slowest-fragment input rows against stage medians and `phase_ns` breakdowns (execution CPU, upstream wait, send-credit wait, spill I/O, unobserved time, and tail time from driver 0 finishing to the last driver finishing—plus `driver_skew_ns` and `slowest_driver` for complete parallel scopes).
 
-The offline report shows fragment dispatch attempts by stage. Start and end are offsets from one monotonic coordinator clock. Input rows sum the rows emitted by the fragment's leaf operators. A failed attempt with no reply has unknown input rows. A replay counts as another dispatch. A whole-query restart marks the surviving capture as incomplete.
+- Quantiles are exact nearest-rank up to 32 observations and 8-bin-per-power-of-two histograms beyond that (upper bound within `12.5%` of exact order statistic).
+- `GOOSE_PROFILE_TASK_DETAILS=1` retains the first **24** completed attempts per stage (up to **64** stages, `16 KiB` shared stage/exchange budget, `1 MiB` serialized distributed capture cap, marking truncation cleanly while keeping `result.json` intact).
 
-The report flags a stage when its maximum duration exceeds 1.5 times its median. Compare the slowest fragment's input rows with the stage median and its phase durations with its wall time. A skewed input and slow I/O can occur together. The report gives the observed difference and leaves the cause open when coverage is insufficient.
+### Critical Path & What-If Counterfactuals (`shuffle.critical_path`)
 
-Each fragment follows the worker service thread and driver zero through synchronous parallel scopes. This samples one serial path through the work. The entries of `phase_ns` are execution CPU, upstream wait, send-credit wait, spill I/O, unobserved time and the time between driver zero finishing and the last driver finishing, in nanoseconds. Synchronous waits end when the sampled thread resumes. A parked quantum without a measured wake time stays unattributed. The entries sum to the coordinator's dispatch duration for each attempt. The residual includes dispatch and return, runnable queues, and intervals without a usable clock. For a complete parallel scope, `driver_skew_ns` measures the time from its first driver finishing to its last. Each saved attempt reports the widest observed scope and its `slowest_driver` number. This spread can overlap driver zero’s CPU and waits. Only the time after driver zero finishes enters the phase total. Single-driver and incomplete scopes supply no spread. Missing or inconsistent worker durations leave the entire attempt unobserved. Phase quantiles describe separate populations and need not add up.
-
-Each stage keeps counts, p50, p90, maximum and five slowest attempts. Row and byte distributions cover all logical output buckets, including empty ones, and retain the five largest by bytes. Quantiles use exact nearest ranks for up to 32 observations. Larger populations use eight bins per power of two. The reported upper value is within 12.5% of the corresponding order statistic, so a max/p50 ratio is a conservative estimate. Counts, maxima and means use all measured values.
-
-Set `GOOSE_PROFILE_TASK_DETAILS=1` on the coordinator to retain the first 24 completed attempts per stage as additional detail. Up to 64 stages are recorded. Stage and exchange detail share 16 KiB per stage. The serialized distributed capture has a 1 MiB budget. A truncated capture marks the omitted detail and keeps the SQL result available separately in `result.json`.
-
-### Critical path and counterfactuals
-
-The distributed report traces one chain of dependencies that determined the last reply.
-Its measured window runs from the first fragment dispatch to the last reply on the
-coordinator clock. Planning, opening workers and cleanup fall outside this window.
-Look under `shuffle.critical_path` in `profile.json` for the same analysis.
-
-Each group spans all its fragment calls. A producer and consumer with a successful
-streaming reservation share a group identified by the consumer stage. A failed
-reservation leaves two sequential groups. The coordinator records dependencies
-as the scheduler releases them, including filter decisions and inlined builds.
-The root waits for the scheduler to drain.
-
-The path follows the last predecessor to finish at each barrier. Its group spans
-and gaps sum to `span_ns`. A gap runs from the last prerequisite reply to the
-group's first dispatch. For a group without predecessors it starts at the first
-dispatch of the query. Gaps include coordinator work and scheduling delays.
-
-Every replay recomputes the latest finish across fragments and at every barrier.
-It keeps observed gaps unless the scenario removes them. An unaffected branch
-can become the longest one. The estimates in `savings_ns` are independent and
-cannot be added.
+Between first fragment dispatch and final coordinator reply, GooseDB traces the exact blocking dependency chain (`span_ns` = active group spans + dispatch gaps; streaming producer/consumer pairs with successful reservations collapse into one group) and replays **four independent counterfactuals** (`savings_ns` cannot be added across scenarios):
 
 | Intervention | Replay rule |
 | --- | --- |
-| Halve one group | Shorten only its span by half. The group's `half_span_savings_ns` measures the change at the root. |
-| Balance fragments | Keep launch offsets, give each fragment its stage's mean duration rounded up to a nanosecond, and keep the original finish if earlier. |
-| Remove one sampled wait | Subtract that wait from each fragment before taking the maximum finish. Unmeasured time stays in place. |
-| Remove dispatch gaps | Start every group as soon as its predecessors finish. |
+| **Halve one group** | Halves that group's span alone (`half_span_savings_ns` measures net root speedup). |
+| **Balance fragments** | Preserves launch offsets, sets each fragment to its stage mean duration (capped at original finish). |
+| **Remove one sampled wait** | Subtracts that wait category per fragment before recomputing barrier maxima. |
+| **Remove dispatch gaps** | Launches every group immediately when its last prerequisite completes. |
 
-The replay holds the dependency graph fixed. It does not simulate bandwidth,
-changes in resource contention, new plans or the work needed to redistribute
-rows. Use the estimates to choose an experiment and check it against a fresh run.
+These counterfactuals hold the dependency graph fixed—they tell you *which* experiment to run next rather than pretending to simulate a brand-new plan.
 
-The coordinator accumulates maxima over all attempts before trimming task details.
-This works with detailed sampling off. A missing worker, discarded attempt, fragment
-failure or replay, incomplete graph or inconsistent timing yields `unavailable`
-with a reason. Older captures without a graph retain their fragment statistics.
+## Live Execution Flow Sampling (`goose-flow-v0`)
 
-## Execution flow sampling
+When both `GOOSE_FLOW_SAMPLE_MS > 0` and `GOOSE_FLOW_SAMPLE_OUT` are set in `GlobalContext`, the flow sampler emits periodic snapshots of cumulative operator throughput (`rows_in`, `rows_out`, `bytes_in`, `bytes_out`), worker `MemoryPool` `mem_bytes`, spill `disk_bytes`, `s3_bytes_read`, `prefetch_bytes`, and `cpu_busy` (plus per-thread `threads` heat `{ id, cpu_busy, op }` on 64-bit Linux/macOS local runs) with an FNV-1a `query_hash` (never raw SQL). When disabled, hot operator loops check a single relaxed atomic (`ACTIVE_SAMPLERS`) with zero allocations and zero background threads.
 
-The `goose-flow-v0` trace sampler records periodic JSON Lines snapshots of live operator-edge throughput, memory reservations, and per-thread CPU activity for the [Execution flow replay](../benchmarks/flow.md) (see the [Profiling guide](../guide/profiling.md)). Sampling activates only when both `GOOSE_FLOW_SAMPLE_MS` (`> 0` interval in milliseconds) and `GOOSE_FLOW_SAMPLE_OUT` (output file path) are set in `GlobalContext`; when disabled, hot operator paths check one relaxed atomic counter (`ACTIVE_SAMPLERS`) without allocating or spawning a thread.
+## Fleet Metrics (`/metrics`)
 
-At query start, the sampler writes a header line with the physical plan DAG and an FNV-1a `query_hash` (omitting raw SQL text). Each subsequent frame emits cumulative operator counters (`rows_in`, `rows_out`, `bytes_in`, `bytes_out`) plus worker resource rows (`mem_bytes` reserved in `MemoryPool`, live spill `disk_bytes`, `s3_bytes_read`, `prefetch_bytes`, and `cpu_busy`), augmented on 64-bit Linux and macOS local runs with a per-thread `threads` breakdown (`id`, `cpu_busy`, and active plan node `op`).
+Coordinators and workers expose Prometheus metrics at `/metrics`, including tenant-scoped `goose_tenant_*`, speculative execution counters, and `HostIoScheduler` per-device queues ([Ch. 9: Storage](./storage.md#io-scheduling)).
 
-## Metrics
+## Code Entry Points & Further Reading
 
-Coordinators and workers expose Prometheus metrics at `/metrics`. Tenant metrics use the `goose_tenant_*` prefix. I/O scheduler metrics are listed in [Storage and formats](storage.md#io-scheduling).
-
-## Code entry points
-
-- `crates/goose-ir/src/timeline.rs`: timeline observer.
-- `crates/goose-cli/src/profile/`: `goose perf`.
-- `crates/goose-exec/src/metrics.rs`, `metrics/`: operator metrics.
-- `crates/goose-exec/src/flow.rs`: `goose-flow-v0` execution flow sampler.
-- `crates/goose-control/src/metrics.rs`: Prometheus endpoint.
+- `crates/goose-control/src/profile_v1.rs`: `goose-profile-v1` NDJSON schema, 4-stage compaction, redaction, and `GET /api/v1/jobs/{id}/profile`.
+- `crates/goose-cli/src/profile/`: `goose perf`, `goose perf export`, and offline HTML bundler.
+- `console/src/lib/profile.ts` and `console/src/components/ProfilePlayer.tsx`: unified Console Profile Player (`⌘4`, offline HTML, `?mode=player`).
+- `crates/goose-ir/src/timeline.rs`, `crates/goose-exec/src/metrics.rs`, `crates/goose-exec/src/flow.rs`: timeline observer, operator/shuffle metrics, and `goose-flow-v0` sampler.
+- `crates/goose-control/src/metrics.rs`: Prometheus `/metrics` endpoint.
+- Related engineering deep-dives:
+  - [Giving a query a heart monitor](../blog/2026/query-heart-monitor.md)
+  - [One core out of sixteen: who is running?](../blog/2026/thread-heat.md)
+- **Previous:** [← 15. Security & Multi-Tenancy](./security.md) · **Next:** [17. Verification & Testing →](./testing.md)

@@ -1,195 +1,144 @@
-# Storage and formats
+---
+title: "9. Storage Engine, Two-Tier Cache & I/O Scheduling"
+description: How goose-io unifies Workspace trust postures, explicit credentials, Iceberg CAS commits, Parquet & .goose decoding, two-tier object caching, custom FormatDrivers, and WFQ I/O admission.
+---
 
-Engine file, object-store and catalog access goes through `goose-io`. It implements the storage traits the engine calls (see [Execution engine](execution.md#storage-traits)), and it owns the cache, credentials and I/O scheduling. Keeping this in one crate means one place decides how bytes are read, cached and paid for, and the engine stays free of I/O dependencies.
+# 9. Storage Engine, Two-Tier Cache & I/O Scheduling
 
-## Workspace
+In cloud analytics, CPU rarely bottlenecks a cold query—**uncontrolled I/O does**. Naive prefetching saturates network links with bytes that get discarded by filters; ambient cloud credentials (`IMDS`) leak across multi-tenant queries; uncoordinated scan bursts evict hot metadata out of local NVMe caches; and concurrent object-store retries, spill writes, and shuffle transfers fight blindly over the same disk and NIC.
 
-A [Goosefile](../reference/workspace-dsl.md) declares catalogs, tables, views, credentials, defaults and limits in TOML, YAML or JSON. `goose_io::workspace` loads these declarations into a `WorkspaceSpec`. Its `canonical_digest()` hashes the sorted configuration with BLAKE3.
+GooseDB puts **all** file, object-store, catalog, caching, credential, and I/O admission logic inside one edge crate: **`goose-io`**. Because `goose-io` implements the storage traits consumed by `goose-exec` ([Ch. 7: Execution](./execution.md#storage-traits)), one single layer controls trust boundaries, how bytes are read and cached, and how tenants share bandwidth—while the engine core stays 100% I/O-free.
 
-The caller selects a `TrustPosture`.
+<ArchDiagram id="storage-io-pipeline" />
 
-- `UntrustedProject` confines local paths to the project root.
-- `TrustedHost`: a local user's workspace. It may read host environment variables and files.
-- `RemoteUntrusted`: a workspace submitted to a coordinator. Host environment and files are blocked, and outbound URLs are checked against SSRF; see [Security](security.md).
+<a id="workspace"></a>
 
-## Secrets and credentials
+## Workspaces, Trust Postures & Explicit Credentials
 
-The secret registry (`SecretRegistry`) picks the secret for a path by the longest matching prefix of the secret's `scope`. AWS credentials are resolved by `goose_io::aws_credentials`.
+Every data source in GooseDB enters through a declarative [`Goosefile`](../reference/workspace-dsl.md) (TOML, YAML, or JSON) parsed into a **`WorkspaceSpec`** whose `canonical_digest()` computes a deterministic BLAKE3 hash over the sorted configuration.
 
-OpenDAL's own ambient credential loading is disabled, including the cloud instance metadata service (IMDS). Credentials come only from the workspace.
+Before touching a single path or URL, the caller stamps the workspace with one of three **`TrustPosture`** levels:
 
-Verified JWTs can be exchanged for table grants issued by a catalog:
+| Posture | Used by | What it permits / blocks |
+| --- | --- | --- |
+| `TrustedHost` | Local CLI / embedded user | May read host environment variables and local files directly. |
+| `UntrustedProject` | Local checkout of an untrusted repo | Confines all local file paths strictly inside the project root. |
+| `RemoteUntrusted` | Coordinator executing client SQL | Blocks all host environment variables and local host files; checks every outbound URL against SSRF policy ([Ch. 15: Security](./security.md)). |
 
-- `auth.passthrough` forwards the token with RFC 8693 token exchange;
-- `auth.oidc_sts` delegates it through an STS token exchange.
+### Explicit Secrets & Identity Delegation
 
-## Mounts
+**`SecretRegistry`** matches credentials to storage paths by the **longest matching prefix** of each secret's `scope` (`aws_credentials.rs` resolves AWS signing material). Crucially, **OpenDAL's ambient credential loading is disabled—including cloud instance metadata services (IMDS).** Credentials come strictly from the active workspace or server policy, never silently from the host environment.
 
-A mount makes a catalog or directory visible under a name. Mounts are resolved lazily, on first use. The mount registry (`MountRegistry`) supports these kinds:
+For federated multi-tenant catalogs, verified caller JWTs can be exchanged for short-lived table grants:
 
-- `goose`: a `.goose` database;
-- `Directory`: a directory of files;
-- `Iceberg`: registered Iceberg tables in a warehouse on a local disk or in object storage;
-- `IcebergRest`: an Iceberg REST catalog;
-- `Sample`: generated sample data.
+- **`auth.passthrough`**: forwards the verified identity using RFC 8693 token exchange.
+- **`auth.oidc_sts`**: delegates identity through an STS token exchange.
 
-Sample datasets are generated on the fly by `SampleTableSource`, using the `SplitMix64` generator, which needs O(1) state per row.
+## Mounts & Lazy Catalog Resolution
 
-### Iceberg directory catalogs
+**`MountRegistry`** binds named catalogs and directories lazily on first use across five mount kinds:
 
-A directory catalog lets a query refer to an Iceberg table by its SQL name. The warehouse is the directory or object-store prefix that holds the registered tables. When planning a scan, GooseDB resolves the name to one metadata file, so a later commit can advance the table while the scan keeps its original revision.
+- `goose`: a native `.goose` database.
+- `Directory`: a local or object-store directory of files.
+- `Iceberg`: registered Apache Iceberg tables in a warehouse on local disk or object storage.
+- `IcebergRest`: an Apache Iceberg REST catalog.
+- `Sample`: built-in sample datasets generated on the fly by `SampleTableSource` using `SplitMix64` in **O(1) state per row** (zero disk footprint).
 
-Local and S3 warehouses use the same `type = "iceberg"` mount. Namespace records, table pointers and view definitions live under `_catalog/namespaces`, `_catalog/tables` and `_catalog/views`. A table pointer names an immutable metadata file. Two writers can publish different tables independently. When two writers start from the same revision of one table, only one can publish a different successor.
+### Walkthrough: Optimistic Concurrency in Iceberg Directory Catalogs
 
-An append that loses this race reloads the pointer and rebuilds its manifest list and snapshot on the new parent, with the next sequence number. Its data files are reused. It publishes at most five times, waiting between attempts, and then fails with `CasConflict`. The table must keep its UUID, location and columns, and its sequence number must not move backwards. Overwrites, replacements and appends with an expected snapshot ID fail on the first conflict. Before it repeats or cleans up an attempt, the writer checks whether the current revision already holds the snapshot.
+A directory catalog lets SQL address Iceberg tables by name across either local disk or S3 using the same `type = "iceberg"` mount. Namespace records, per-table pointers, and view definitions live under `_catalog/namespaces`, `_catalog/tables`, and `_catalog/views`. Each table pointer names one immutable metadata file, so planning resolves a SQL table name to **one fixed snapshot**—subsequent commits can advance the table safely while an active scan finishes against its original revision.
 
-Named CREATE and CREATE TABLE AS write a unique metadata file before publishing the name. INSERT uses the column IDs of the metadata selected when the statement was bound. Readers resolve subsequent queries through the per-table pointer. A conflict or a lost publication response can leave unreferenced files under the table directory. The writer preserves those files when it cannot establish which revision readers can see. For an existing table, REGISTER transfers publication to the catalog while preserving the imported metadata and data files.
+What happens when two concurrent writers try to append to the same table?
 
-On local disk a writer locks a companion file for the object, compares its SHA-256 tag and publishes the new file by atomic rename. On S3 it uses a conditional request with the object's ETag. Reads follow the pointer, independent of any standalone version hint. A legacy local table with only `<namespace>/<table>/metadata/v*.metadata.json` is available for reads. Run `REGISTER TABLE` before writing to it.
+1. **Atomic compare-and-swap publication:** on local disk, a writer locks a companion file, verifies its SHA-256 tag, and publishes by atomic `rename`. On S3, it issues a conditional write against the object's `ETag`. Different tables publish independently with zero contention; on the same table, only one writer wins the race.
+2. **Conflict retry for appends:** a losing append reloads the new pointer and rebuilds its manifest list and snapshot atop the new parent with the next sequence number, **reusing its already-written data files**. It retries up to **five times** with backoff before failing with `CasConflict`. Before retrying or cleaning up, the writer checks whether the current revision already contains its snapshot (guarding against lost HTTP responses).
+3. **Strict invariants:** table UUID, location, and column IDs (`INSERT` binds column IDs from the snapshot selected at bind time) must remain consistent and sequence numbers may never move backward. Overwrites, replacements, and appends pinned to an expected snapshot ID fail immediately on the first conflict.
+4. **Safety over eager deletion:** if a conflict or lost response leaves unreferenced files under the table directory and the writer cannot prove which revision readers observe, it preserves those files rather than risking a dangling read.
+5. **Legacy local tables:** a directory containing only `<namespace>/<table>/metadata/v*.metadata.json` is readable immediately; run `REGISTER TABLE` once to transfer publication to `_catalog/tables` before writing. Named `CREATE` / `CREATE TABLE AS` writes a unique metadata file before publishing the pointer.
 
-### Iceberg REST catalogs
+### Iceberg REST Catalogs & AWS SigV4
 
-A writer of a REST table stores data files, manifests and the manifest list under the table location, then sends one table commit. The catalog writes the metadata file. `RestCommit` derives the metadata updates of a commit from the difference between the metadata it loaded and the metadata it publishes. The commit requires the table UUID, the current schema, partition spec and sort order, and every snapshot reference to be those of the loaded revision, or requires that the table does not exist.
+For `IcebergRest`, a writer writes data files, manifests, and the manifest list under the table location, then sends one atomic catalog commit. **`RestCommit`** computes minimal metadata updates from the diff between loaded and new metadata and asserts table UUID, schema, partition spec, sort order, and snapshot refs (or non-existence for creation). On conflict, appends—and data compactions whose inputs remain live with no newer deletes—reload and rebuild reusing their written data files; a changed UUID aborts immediately. Only the coordinator holds the committing session; workers receive scoped storage credentials only.
 
-When the catalog reports a conflict, an append reloads the table and rebuilds its manifest list and snapshot on the new parent. Its data files are reused. Data compaction does the same if all its inputs are still live and no newer deletes apply to them. A changed UUID ends the statement. The client session that may commit stays with the coordinator, and workers only receive storage credentials.
+On AWS, **`SigV4Auth`** signs the final URL, headers, and body hash using the mount's shared storage credentials, renewing once if AWS reports staleness. Error messages preserve AWS error codes while stripping raw response text so echoed request signatures never leak into logs.
 
-A catalog on AWS authenticates each request by its signature. `SigV4Auth` signs the final URL, headers and body hash with the credentials of the mount, which it shares with object storage. It renews them once when AWS reports them as stale. Error messages carry a known AWS error code but no response text, because AWS can quote the signature there.
+## Format Readers: Parquet, Iceberg, `.goose` & Text
 
-## The native `.goose` format
+### Apache Parquet (`goose-parquet` + `goose-io`)
 
-`.goose` is GooseDB's immutable single-table columnar file format (`FILE_VERSION = 1`); files start and end with the magic `GOOSEDB1`. For SQL options and usage, see [Native `.goose` Format](../reference/formats/goose-format.md); for the binary wire layout, see [`.goose` Wire Specification](./goose-format-spec.md).
+Single-file decoding lives synchronously in `goose-parquet::ParquetReader` (taking bytes, a file, or a range reader and rejecting unsupported filters cleanly). Engine scans integrate with the object store and two-tier cache to apply eight key read optimizations:
 
-- Each file consists of a 12-byte `FileHeader`, sequential immutable stripes, an `rkyv` `GooseFileFooter` (optionally LZ4-compressed when larger than 64 KiB), and a 56-byte `FileTrailer`.
-- On object storage, readers fetch the trailer and footer with a single 64 KiB tail range request when the footer fits within the default tail window.
-- Column page encodings:
-  - `Constant`, `Plain`, `ForBitPack`, and `PforFastLanes1024`;
-  - `DeltaBitPack`, `Rle`, and `DictBitPack`;
-  - `AlpFloat`, `ByteStreamSplit`, and `Fsst`;
-  - `SubBlocks` and `Frame`.
-- Data is stored in stripes targeting 64 MiB, each with column zone maps, optional XXH3-64 Bloom filters, and `PGI1` page indexes. A *zone map* stores the minimum and maximum of each column, so a scan can skip stripes that cannot match.
-- A scan byte budget (`ScanByteBudget`) limits how much a statement reads. On retry, the statement restores its position from a scan checkpoint.
-- A sink lock (`SinkTargetLock`) stops two writers from writing the same target.
-- `.goose` tables support `OPTIMIZE`.
+- Shares one **`PageIndexCache`** across concurrent scans.
+- Reuses a fresh local snapshot of an object on a worker (`local_snapshot`) and decodes small already-resident footers in place without a second round-trip.
+- Intersects fixed-width integer bounds before scanning starts.
+- Walks forward through bounded page windows guided by the page index and **coalesces adjacent page runs** into single range reads.
+- Preserves compressed UTF-8 payloads as **`StringView`s** bounded by their live byte footprint.
+- Pushes down nested column paths written as literal object paths and **materializes nested Parquet and Iceberg columns lazily**—only after filters select surviving rows.
 
-## Parquet
+### Apache Iceberg (Read v1–v3, Write v2–v3)
 
-For a single file, use `goose_parquet::ParquetReader` with bytes, an open file or a range reader. Inspect the schema before passing projection ordinals and filters to `read`. It returns batches in file order and rejects unsupported filter expressions.
+GooseDB reads Iceberg format versions 1–3 and writes versions 2–3 (default v3), supporting logical nested field projection before physical leaf resolution, deletion vectors, `goose.write.*` table properties, compaction, and time travel.
 
-Engine scans use the object store and the [cache](#cache). The reader performs the following steps.
+<a id="iceberg-planning-statistics"></a>
 
-- shares one page index cache (`PageIndexCache`) across scans;
-- reuses a fresh local snapshot of an object on a worker (`local_snapshot`);
-- decodes the footer of a small, already-resident object in place, without a second request;
-- intersects fixed-width integer bounds before the scan starts;
-- reads forward through bounded page windows, using the page index;
-- coalesces adjacent page runs into one read;
-- keeps compressed UTF-8 payloads as `StringView`s, bounded by the live bytes they cover;
-- pushes down nested column paths written as literal object paths.
+#### Iceberg Planning Statistics
 
-Nested Parquet and Iceberg columns are materialized late: only after a filter has selected rows.
+After binding, each referenced snapshot prepares column statistics once in memory for `JoinReorder` ([Ch. 5: Optimizer](./optimizer.md)):
 
-## Iceberg
+- **Puffin Theta sketches** supply distinct-count estimates from declared properties or bounded Puffin reads.
+- A single unpartitioned data manifest (`<= 256 KiB`) supplies column min/max bounds directly.
+- Live data-file row sums bound scan row counts so group-key runtime filters can prove aggregate arithmetic cannot overflow before skipping groups.
+- Verbose plans report any optional statistics skipped; cancellation and deadlines interrupt preparation cleanly.
 
-GooseDB reads Iceberg format versions 1, 2, and 3, and writes versions 2 and 3 (default v3). Supported features:
+### Native `.goose` Format (`goose-format` + `goose-io`)
 
-- nested field projection by logical field, before physical leaf columns are resolved;
-- deletion vectors;
-- `goose.write.*` table properties;
-- compaction;
-- time travel.
+`.goose` is GooseDB's immutable single-table columnar format (`FILE_VERSION = 1`, magic `GOOSEDB1` at both ends): a 12-byte `FileHeader`, sequential ~64 MiB immutable stripes with column zone maps, optional XXH3-64 Bloom filters, and `PGI1` page indexes, followed by an `rkyv` `GooseFileFooter` (LZ4-compressed past 64 KiB) and a 56-byte `FileTrailer` (fetched in a single 64 KiB tail range request on object storage).
 
-### Iceberg planning statistics
+Supported column encodings span `Constant`, `Plain`, `ForBitPack`, `PforFastLanes1024`, `DeltaBitPack`, `Rle`, `DictBitPack`, `AlpFloat`, `ByteStreamSplit`, `Fsst`, `SubBlocks`, and `Frame`. Scans honor **`ScanByteBudget`** and restore from scan checkpoints on retry; writers guard target files with **`SinkTargetLock`** and support `OPTIMIZE`. Full normative binary layout: [Ch. 10: `.goose` Wire Specification](./goose-format-spec.md) and [Native `.goose` Format Reference](../reference/formats/goose-format.md).
 
-After binding, each referenced table snapshot prepares its column statistics once. Two sources are used:
+### Text Formats, Arrow IPC & Custom `FormatDriver` SPI
 
-- A Theta sketch blob for the same snapshot can supply a distinct-count estimate. The value comes from its declared property or from bounded reads of the Puffin file.
-- A single unpartitioned data manifest of at most 256 KiB can supply column ranges on its own.
+- **CSV, TSV, JSON Lines** (`.gz` and `.zst` compressed) parse in parallel directly into primitive, binary, and `Variant` columns; JSONL emits sibling `Variant` leaves in a single pass per line.
+- `goose_io::arrow_ipc` streams lossless Arrow IPC; `range()`, `COPY`, and `DiskSpillRuntime` ([Ch. 8: Memory](./memory.md#spilling)) live here too.
+- **Custom format drivers (`format_spi.rs`):** embedders can register Rust formats via `FormatDriver` on `FormatRegistry` (driver name `[a-z0-9_-]`, 1–64 chars), automatically enabling `read_<driver>(...)`, `CREATE TABLE ... USING <driver>`, and `COPY` locally and across workers (`open_table` → `TableSource`, optional `magic_probe_len <= 64B` / `matches_location`, `decode_stage_source` on workers, `create_sink_writer` → `FormatSinkWriter` → `commit_sink`).
 
-Join ordering reads these statistics from memory. Execution can also bound the number of rows a scan returns, by summing the live data-file row counts from the manifest list or the loaded file entries. Group-key runtime filters use this bound to prove aggregate arithmetic cannot overflow before they skip groups.
+<a id="cache"></a>
 
-Verbose plans report optional statistics that were skipped. Cancellation and query deadlines interrupt preparation.
+## Two-Tier Object Cache & Disciplined Prefetch
 
-## Text formats
+`OpenDalObjectStore` fronts OpenDAL with a two-file local cache (`cache2`): **`metadata.cache`** (footers and manifests) and **`blocks.cache`** (data blocks), scoped per database host via `ContainerMemory::fork_database_host()`. Concurrent requests for the same cold block collapse into one origin fetch via **singleflight (`asyncband`)**.
 
-CSV, TSV and JSON Lines files can be compressed with gzip (`.gz`) or zstd (`.zst`). Decompressed data is parsed in parallel.
+Three guardrails stop caches and prefetchers from hurting latency instead of helping:
 
-The parser writes primitive, binary and `Variant` values directly into columns. In JSON Lines, sibling `Variant` leaves are emitted from one parse of the line.
+1. **Owner protection:** oversized one-off scans cannot evict resident blocks owned by the worker, and off-owner replay fragments set `allow_scan_fill = false` so recovery traffic never pollutes another worker's hot working set.
+2. **Post-placement prefetch:** Parquet prefetch (`arm_morsels`) is armed *only after* scan ranges are placed onto workers; asynchronous refills (`ScanRefill`) and concurrent cache reads/fills stay strictly bounded.
+3. **Revalidation on reopen:** stored object suffixes are revalidated when a cache reopens.
 
-## Other sources and sinks
-
-- `goose_io::arrow_ipc` streams Arrow IPC without loss of types.
-- `range()` and `COPY` are implemented here.
-- Spill files are written here too; see [Memory and spilling](memory.md#spilling).
-
-## Custom format drivers
-
-Embedders can extend GooseDB with custom Rust table and file formats by implementing `FormatDriver` and registering it on `FormatRegistry`. A driver name (`[a-z0-9_-]`, 1–64 characters, distinct from built-in formats) works across `read_<driver>(...)`, `CREATE TABLE ... USING <driver>`, and `COPY` in both local and distributed execution.
-
-A driver declares its name, file extensions, and `open_table`, plus optional `magic_probe_len` (up to 64 bytes) and `matches_location` hooks when extensions are ambiguous. Using the validated paths, credentials, and options in `FormatOpenContext`, `open_table` returns a `TableSource` that owns the schema, resolves projections and pushed predicates, and plans scan splits on the coordinator. Distributed scans serialize split descriptors and reconstruct worker readers through `decode_stage_source`, while streaming sources honor the scan window budget and consumer stop signals.
-
-For writes, `create_sink_writer` returns a `FormatSinkWriter` for each part; `write_batch` consumes batches and `finish` reports row counts, byte counts, and part metadata. Local parts write to a staging path, remote parts return encoded bytes for managed upload and rollback tracking, and `commit_sink` publishes the validated parts under the format's conflict rules.
-
-## Cache
-
-Object-store access goes through `OpenDalObjectStore`, which pairs OpenDAL with a two-file cache (`cache2`): `metadata.cache` and `blocks.cache`. The cache is scoped per database host through `ContainerMemory::fork_database_host()`.
-
-Concurrent requests for the same block are merged into one request (singleflight, via `asyncband`).
-
-Cache behavior that protects warm data:
-
-- Oversized scans cannot evict resident blocks that a worker owns.
-- Replays of a fragment on a worker that does not own it do not fill the cache (`allow_scan_fill = false`).
-- Asynchronous refills (`ScanRefill`) come in bounded batches, and concurrent cache reads and fills are bounded too.
-- After the cache is reopened, stored object suffixes are revalidated.
-- Parquet prefetch is armed (`arm_morsels`) only after scan ranges are assigned to workers.
-
-The [caching and spill guide](../guide/caching-and-spill.md) covers configuration.
+Configuration walkthrough: [Memory Budgets, Cache & Spill Guide](../guide/caching-and-spill.md).
 
 <a id="io-scheduling"></a>
 
-## I/O scheduling
+## I/O Scheduling: Byte-Weighted Fair Queues per Device
 
-The host I/O scheduler (`goose_vector::io_scheduler::HostIoScheduler`) admits requests with byte-weighted fair sharing between tenants. It serves both synchronous and asynchronous callers.
+Every physical byte moving into or out of a node is admitted by **`HostIoScheduler`** (`goose_vector::io_scheduler`), applying the same byte-weighted WFQ discipline as `MorselThreadPool` across both synchronous and asynchronous callers—with **independent capacity pools** for five resource classes:
 
-Each of these has its own capacity:
+1. **Object-store requests** (OpenDAL acquires permits per HTTP attempt at the transport layer, releases permits during retry backoff, honors `Retry-After` and query deadlines, validates `Content-Range`, aborts interrupted multipart uploads inside the transport under a dedicated cleanup deadline, and never retries writes whose server-side effect is uncertain).
+2. **Catalog and credential HTTP**.
+3. **Each local block device** (cache tiers, positional reads, file sinks, native commits, and spill share one queue per device).
+4. **Shuffle sends** (release network slots once transferred).
+5. **Shuffle receives** (admitted separately from control traffic so a slow receiver can never stall cancellation or heartbeats; receive memory stays reserved from frame arrival through decode and handoff, and a bounded worker queue keeps bulk replies isolated from control messages).
 
-- object-store requests;
-- catalog and credential HTTP;
-- each local device;
-- shuffle sends;
-- shuffle receives.
+Cached reads acquire admission only on an origin miss or metadata revalidation, footer refills pipeline concurrently as objects finish, and query deadlines propagate through every cache and prefetch wait. Live capacity, queue depth, in-flight transfers, peak concurrency, queue wait, and object-store shuffle/hedging/retry counters are exported at `/metrics`.
 
-**Object-store transfers.** OpenDAL acquires admission per HTTP attempt, at the transport layer.
+## Code Entry Points & Further Reading
 
-- Permits are released during retry backoff.
-- `Retry-After` and query deadlines are honored.
-- An interrupted multipart transfer is cancelled inside the transport, so the cleanup abort still has its upload handle. The abort has its own deadline.
-- `Content-Range` bounds of responses are checked.
-- Requests whose effect is uncertain, such as a write that may or may not have happened, are not retried.
-
-**Cached reads.** A cached read takes admission only on an origin miss or a metadata revalidation.
-
-- Footer reads are refilled concurrently as each object completes.
-- Query deadlines pass through prefetch and cache waits.
-
-**Local devices.** Cache tiers, positional reads, file sinks, native commits and spill share one queue per device.
-
-**Shuffle.** A direct shuffle send releases its network slot once the frame is transferred. Incoming shuffle frames are admitted separately from control traffic, so a slow receiver cannot stall cancellation or heartbeats. A bounded worker queue serves bulk replies apart from control requests. Receive memory stays reserved from the frame's arrival through decoding and handoff.
-
-**Metrics.** For each live resource, the metrics endpoint reports capacity, queued requests, transfers in flight, peak concurrency and total queue wait. It also reports counters for object-store shuffle, hedging and retries.
-
-## Code entry points
-
-- `crates/goose-io/src/workspace/`: Goosefile parsing and validation.
-- `crates/goose-io/src/secrets.rs`, `credentials.rs`, `aws_credentials.rs`, `delegation.rs`: secrets.
-- `crates/goose-io/src/mounts.rs`, `sample/`: mounts and samples.
-- `crates/goose-format/src/`: portable `.goose` (`FILE_VERSION = 1`) metadata (`rkyv`), column encodings, and pruning indexes.
-- `crates/goose-io/src/goose_db.rs` and `goose_db/`: `.goose` storage scan/write integration and atomic file replacement.
-- `crates/goose-parquet/src/` contains the synchronous reader, schema mapping, pruning and decoding.
-- `crates/goose-io/src/parquet_reader.rs` and `parquet_reader/` integrate Parquet scans with engine storage.
-- `crates/goose-io/src/iceberg/`: Iceberg; `reader/statistics.rs` for planning statistics.
-- `crates/goose-io/src/iceberg/directory_catalog.rs` and `directory_catalog/storage.rs` implement named revisions and conditional publication.
-- `crates/goose-io/src/text_source.rs`, `text_stream.rs`: text formats.
-- `crates/goose-io/src/format_spi.rs`: `FormatDriver`, `FormatSinkWriter`, and `FormatRegistry`.
-- `crates/goose-io/src/opendal_store.rs`, `caching.rs`, `cached_reader.rs`: object store and cache.
-- `crates/goose-vector/src/io_scheduler.rs`, `crates/goose-io/src/io_scheduler.rs`: I/O scheduling.
+- `crates/goose-io/src/workspace/`, `secrets.rs`, `credentials.rs`, `aws_credentials.rs`, `delegation.rs`: Goosefile, trust postures, and credentials.
+- `crates/goose-io/src/mounts.rs`, `sample/`: lazy mounts and O(1) `SplitMix64` sample generators.
+- `crates/goose-format/src/` and `crates/goose-io/src/goose_db.rs`: `.goose` codecs and storage integration.
+- `crates/goose-parquet/src/` and `crates/goose-io/src/parquet_reader.rs`: Parquet decoding and cached scan integration.
+- `crates/goose-io/src/iceberg/`: Iceberg reader/writer, `directory_catalog.rs`, REST commits, and `reader/statistics.rs`.
+- `crates/goose-io/src/text_source.rs`, `text_stream.rs`, `format_spi.rs`: text parsers and custom `FormatDriver` SPI.
+- `crates/goose-io/src/opendal_store.rs`, `caching.rs`, `cached_reader.rs`: OpenDAL + `cache2` two-tier cache.
+- `crates/goose-vector/src/io_scheduler.rs` and `crates/goose-io/src/io_scheduler.rs`: `HostIoScheduler`.
+- Related engineering deep-dive: [Why prefetch made our queries slower](../blog/2026/prefetch.md).
+- **Previous:** [← 8. Memory & External Spill](./memory.md) · **Next:** [10. `.goose` Wire Specification →](./goose-format-spec.md)

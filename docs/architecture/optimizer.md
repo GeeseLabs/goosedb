@@ -1,68 +1,86 @@
-# Optimizer
+---
+title: "5. Two-Pass Optimizer & Plan Verification"
+description: Why GooseDB splits logical optimization around cluster admission, how LogicalProperties and CTE sharing work, bounded-frontier join reordering, and debug-build invariant verification.
+---
 
-The optimizer rewrites a logical plan into an equivalent plan that is cheaper to run. It lives in `goose-optimizer` and sees only plans and statistics, never data or files. It runs in two passes, because the best join order depends on how many workers will run the query, and that is known only after admission.
+# 5. Two-Pass Optimizer & Plan Verification
 
-- **Before routing** (`optimize_pre_routing`): rewrites that are always worth doing.
-- **After admission** (`finalize_for_topology`): join ordering for the chosen workers, then cleanup.
+Most query optimizers run as a single monolithic black box before the runtime ever looks at the cluster. That breaks down immediately in an engine that runs both embedded on one laptop and distributed across dozens of stateless workers:
 
-*Admission* is the step where a coordinator decides whether a query may run now and on which workers. See [Distributed execution](distributed.md).
+- Before admission, the coordinator does not yet know whether a query is small enough to stay local or how many workers are available—yet it *must* simplify subqueries, prune dead columns, and deduplicate shared CTEs first so admission prices the real scan volume rather than a bloated raw AST.
+- Conversely, choosing the optimal **join order** before knowing the worker count bakes in the wrong cost model: a bushy or broadcast-friendly join tree that wins over 16 workers with network shuffles can be strictly worse than a left-deep hash pipeline in shared local memory.
 
-## Pass 1: before routing
+`goose-optimizer` resolves this tension by splitting optimization cleanly around admission into **two passes**, seeing only logical plans and `goose-ir::stats`—never touching data files or network sockets.
 
-This pass normalizes the plan and then applies rewrite rules until nothing changes.
+<ArchDiagram id="two-pass-optimizer" />
 
-**Subqueries and single-use CTEs.** Subqueries and CTEs that are used once are normalized into joins and plain plan nodes.
+- **Pass 1 — Before routing (`optimize_pre_routing`)**: every rewrite that is unconditionally profitable regardless of topology.
+- **Pass 2 — After admission (`finalize_for_topology`)**: bounded-frontier join ordering tailored to the chosen local or multi-worker topology, followed by topology-dependent cleanup.
 
-**Scalar aggregates over a shared source.** Some queries compare each row with an aggregate over the same table, either a global one or one correlated by key. The optimizer computes such an aggregate exactly with a partitioned `Window` over the shared source, instead of a second scan. Guards keep the result correct when values are `NULL` or a group is empty. A tag dimension (`tag_dimension`) stops the rewrite from changing how many times a row is counted.
+*Admission* is the step where the coordinator decides whether a query can run now and which workers will run it (see [Ch. 11: Distributed Stages & Shuffle](./distributed.md)).
 
-**Rule-based rewrites.** A fixed-point loop applies constant folding, filter pushdown, equivalence reasoning and projection pruning. *Fixed point* means the loop stops when a full round changes nothing.
+## Pass 1: Topology-Independent Rewrites (`optimize_pre_routing`)
 
-**Logical properties.** The rules read facts about each plan node from one shared structure, `LogicalProperties`, computed in a single pass. It records:
+Pass 1 normalizes the bound plan and drives a fixed-point rewrite loop—repeating until a full round changes zero nodes.
 
-- whether the node can fail at run time (`infallible`);
-- which column sets are unique (`UniqueKeySet`);
-- which columns are constant, without changing their representation;
-- the known row ordering.
+### Subquery Decorrelation & Shared-Source Window Rewrites
 
-Rules that need these facts rewrite through `rewrite_with_properties`.
+Correlated subqueries and single-use CTEs are normalized into relational joins and plain operators so downstream pushdown and join reordering can see the entire graph.
 
-**Shared CTEs.** A CTE that is used more than once becomes a `WithCtes` node with `CteRef` references. Membership checks on the same group are deduplicated. As a result, admission prices a shared scan once per lexical definition, not once per reference.
+A frequent analytical pattern compares each row against an aggregate over the *same* table—for example, `WHERE o.amount > (SELECT AVG(amount) FROM orders o2 WHERE o2.region = o.region)`. Scanning `orders` twice doubles I/O. The optimizer detects both global and key-correlated scalar aggregates over a shared source and rewrites them into a single partitioned **`Window`** over one scan. Explicit guards preserve exact SQL semantics when inputs contain `NULL` or when a group is empty, and a synthetic **`tag_dimension`** prevents the rewrite from changing row multiplicity.
 
-## Common table expressions
+### Rule-Based Fixed Point & `LogicalProperties`
 
-How a CTE runs depends on how it is used:
+A fixed-point loop runs constant folding, filter pushdown, equivalence-class reasoning, and unused-column projection pruning.
 
-- A definition used once is inlined.
-- Repeated scans are also inlined when the path to them has only aliases, total filters and projections. Each reader can then prune columns and receive join filters on its own. A total filter is defined for every row and never raises an error.
-- A definition is kept as one shared producer when a reference uses it through an aggregate, a join, a limit or an expression that can fail.
-- A definition written `MATERIALIZED` is always evaluated once and shared.
+Rather than letting each rule re-walk subtrees to guess whether an expression can error or whether a column is unique, GooseDB computes one shared structure in a single pass—**`LogicalProperties`**—tracking four facts per plan node:
 
-How the binder resolves CTE names is in [SQL front end](sql.md#common-table-expressions-in-the-binder).
+1. **`infallible`**: whether evaluating the node can raise a runtime error (for instance, checked integer overflow or division by zero).
+2. **`UniqueKeySet`**: which column subsets are provably unique at this node.
+3. **Constant columns**: columns proven constant without altering their representation.
+4. **Known row ordering**: existing sort orders that survive through the node.
 
-## Pass 2: join order for the chosen topology
+Rules that depend on these invariants rewrite through `rewrite_with_properties`, eliminating whole classes of unsafe pushdowns across fallible expressions.
 
-Once the coordinator knows which workers will run the query, `finalize_for_topology` runs a single join-reordering pass (`JoinReorder`).
+<a id="common-table-expressions"></a>
 
-The search is bounded: it keeps a limited frontier of candidate plans. It enumerates connected subsets of the join graph once and shares that search across single-worker and multi-worker pools.
+## Common Table Expressions: Inline vs. Share
 
-After join ordering, the pass repeats the rewrites that depend on join order: pushdown, join reductions and projection pruning.
+How a CTE executes is a cost and correctness decision, not a blind textual substitution. After the binder resolves lexical scopes ([Ch. 3: SQL Front End](./sql.md#common-table-expressions-in-the-binder)), Pass 1 applies four clear rules:
 
-## Plan verification
+- **Single use → inline.** A CTE referenced once is always inlined into its consumer.
+- **Pure scan/filter/project repeats → inline.** Even when referenced multiple times, a CTE whose definition contains only aliases, *total* filters (defined for every row without throwing), and projections is inlined—allowing each consumer to push down its own join filters and prune different columns independently.
+- **Stateful or fallible multi-use → share (`WithCtes` + `CteRef`).** When a multi-use CTE includes an aggregate, join, limit, or fallible expression, it stays a single shared producer. Identical membership checks on the same group are deduplicated, and admission prices the shared scan **once per lexical definition** rather than multiplying it by the reference count.
+- **Explicit `MATERIALIZED` → always share.** A CTE written `WITH x AS MATERIALIZED (...)` is always evaluated once and shared.
 
-`LogicalPlan::verify` checks the invariants a plan carries in its own nodes. Every column reference resolves against its input, every stored schema matches the schema its inputs and expressions produce (a stored field may be nullable where the derivation proves it is not, but not the reverse), predicates are Boolean, join keys are comparable, set inputs and `VALUES` rows match their schema, and each CTE reference names a definition that precedes it in an enclosing `WithCtes`. In the `Optimized` phase it also rejects expressions that only the binder may produce, such as subqueries and outer references. `goose_optimizer::verify::verify_plan` adds a type check of every operator, function, aggregate, `CASE` and cast against the function registry, including decimal precision and scale, and lists references that still resolve by name instead of by column ID.
+## Pass 2: Topology-Aware Join Reordering (`finalize_for_topology`)
 
-Debug builds verify the bound input, the plan after every rule application that reports a change, and the output of the complete pipeline in the `Optimized` phase. A failure is an internal error that names the rule and the failing node and shows the plan before and after the rule. A hand-built input that does not verify is optimized without these checks, and a test process can register rule defects it tolerates with `tolerate_known_violations`. Release builds do not run the checks.
+Once admission selects either local execution or a concrete worker pool, `finalize_for_topology` runs **`JoinReorder`**:
 
-## Statistics
+1. **Bounded-frontier search:** enumerates connected subsets of the join graph while capping the candidate frontier so wide multi-way joins stay predictable in compile time.
+2. **Shared enumeration across pools:** connected subsets are enumerated once and evaluated across single-worker and multi-worker cost models without repeating graph exploration.
+3. **Post-join cleanup:** once the join tree is fixed, GooseDB re-runs join-order-dependent rewrites—fresh filter pushdown, join reductions, and final projection pruning—before handing the optimized logical plan to the physical planner.
 
-Row-count estimates come from shared code in `goose-ir::stats`, including cardinality and scan statistics. The optimizer and the [physical planner](physical-plan.md#cardinality-and-size) use the same derivation.
+## Statistics Without File I/O
 
-Iceberg tables can supply extra statistics to join ordering; see [Storage and formats](storage.md#iceberg-planning-statistics).
+Cardinality estimates live in shared code under **`goose-ir::stats`**, ensuring `goose-optimizer` and the [physical planner](./physical-plan.md#cardinality-and-size) never disagree on row counts. For Apache Iceberg tables, pre-prepared snapshot statistics (manifest column ranges and Puffin Theta distinct-count sketches loaded into memory by `goose-io`; see [Ch. 9: Storage](./storage.md#iceberg-planning-statistics)) feed straight into `JoinReorder` without the optimizer ever issuing an I/O call.
 
-## Code entry points
+## Plan Verification: Catching Optimizer Bugs at the Rule That Created Them
 
-- `crates/goose-optimizer/src/lib.rs`: the two passes.
-- `crates/goose-ir/src/verify.rs` and `crates/goose-optimizer/src/verify.rs`: plan verification.
-- `crates/goose-optimizer/src/rules/`: rewrite rules; `join_reorder/` for join ordering; `subquery/` and `cte.rs` for subqueries and CTEs.
-- `crates/goose-ir/src/properties.rs`: logical properties.
-- `crates/goose-ir/src/stats/`: shared statistics.
+Optimizer bugs are notoriously hard to debug if they surface ten stages later as an executor panic or wrong row count. GooseDB enforces structural soundness directly after every rewrite in debug builds:
+
+- **`LogicalPlan::verify`** checks self-contained structural invariants: every column reference resolves against its input; every stored schema matches the schema derived from its inputs and expressions (stored fields may widen to nullable where derivation proves non-null, never the reverse); predicates are `Boolean`; join keys are comparable; set inputs and `VALUES` match their schemas; every `CteRef` points to a preceding definition in an enclosing `WithCtes`. In the `Optimized` phase, it also forbids binder-only remnants like raw subqueries or outer references.
+- **`goose_optimizer::verify::verify_plan`** additionally type-checks every operator, function, aggregate, `CASE`, and cast against `goose-function` (including decimal precision and scale) and flags any column still referenced by name instead of `ColumnId`.
+
+In **debug builds**, GooseDB verifies the bound input, re-verifies after **every single rule application that reports a change**, and verifies the final `Optimized` output. A violation immediately fails with an internal error naming the offending rule, the failing node, and the before/after plans. Hand-built test plans that intentionally start unverified bypass the checks, and tests can opt into tracking known defects with `tolerate_known_violations`. **Release builds** skip these verification passes for zero runtime overhead.
+
+## Code Entry Points & Further Reading
+
+- `crates/goose-optimizer/src/lib.rs`: `optimize_pre_routing` and `finalize_for_topology`.
+- `crates/goose-optimizer/src/rules/`, `join_reorder/`, `subquery/`, `cte.rs`: rewrite passes, join search, decorrelation, and CTE sharing.
+- `crates/goose-ir/src/properties.rs` and `crates/goose-ir/src/stats/`: `LogicalProperties` and shared cardinality derivations.
+- `crates/goose-ir/src/verify.rs` and `crates/goose-optimizer/src/verify.rs`: structural and type plan verification.
+- Related engineering deep-dives:
+  - [Cardinality estimation: the annoying part of join ordering](../blog/2026/cardinality-estimation.md)
+  - [Subtraction is harder than addition: shrinking our query compiler stack](../blog/2026/compiler-subtraction.md)
+- **Previous:** [← 4. Types, Vectors & Functions](./types.md) · **Next:** [6. Physical Planning →](./physical-plan.md)

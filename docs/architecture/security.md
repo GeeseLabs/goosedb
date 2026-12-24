@@ -1,51 +1,63 @@
-# Security
+---
+title: "15. Security, Authentication & Multi-Tenant Isolation"
+description: How GooseDB protects multi-tenant coordinators — aws-lc-rs token/JWT verification, scoped authorization and WFQ quotas, browser/CSWSH HTTP guards, and RemoteUntrusted SSRF confinement.
+---
 
-A coordinator accepts SQL and workspaces from clients it does not fully trust. Security has three parts: knowing who the caller is (authentication), limiting what they can do and use (scopes, tenants, quotas), and stopping a submitted workspace from reaching the host or the internal network. Authentication code lives in `goose_io::auth`; HTTP guards live in `goose-control`. Deployment advice is in [Security and deployment](../guide/cluster/security-and-deployment.md).
+# 15. Security, Authentication & Multi-Tenant Isolation
 
-## Authentication
+An analytical coordinator accepts arbitrary SQL and user-supplied workspace overlays (`Goosefile`) over HTTP. Without hard boundaries, three classic attack paths open immediately: a browser tab on a malicious site hijacks a local developer's `goose ui` or worker WebSocket (CSWSH / DNS rebinding), a crafted `Goosefile` points an Iceberg REST URL at cloud instance metadata (`169.254.169.254`) to steal host IAM credentials (SSRF), or one noisy tenant saturates every worker thread and starves everyone else.
 
-Cryptography and constant-time comparison come from `aws-lc-rs` (`aws_lc_rs::constant_time`). Encoding comes from `base64`. `goose_io::auth` accepts:
+GooseDB layers defense-in-depth across **`goose_io::auth` / `policy.rs`** (authentication, quotas, SSRF confinement) and **`goose-control`** (HTTP transport guards and table authorization). Deployment guide: [Security & Deployment](../guide/cluster/security-and-deployment.md).
 
-- static tokens, stored as SHA-256 hashes in `[[auth.tokens]]`;
-- JWTs signed with `HS256`;
-- JWTs signed with `RS256` or `ES256`, verified against a JWKS key set.
+## Layer 1: Authentication (`goose_io::auth`)
 
-JWKS key sets are cached for 300 s. When a key is not in the cache, a refresh is attempted at most once every 5 s; in between, the unknown key is rejected. The JWKS URL itself is checked against the SSRF policy.
+All cryptographic primitives and constant-time comparisons use **`aws-lc-rs`** (`aws_lc_rs::constant_time`) with standard `base64` decoding. Coordinators verify three caller credential types:
 
-For development, `--dev-token` enables a development token. Workers authenticate to the coordinator with a separate cluster token, read from `--cluster-token-file`.
+- **Static Bearer tokens:** stored exclusively as SHA-256 hashes under `[[auth.tokens]]` (never plaintext on disk).
+- **Symmetric JWTs (`HS256`).**
+- **Asymmetric JWTs (`RS256`, `ES256`)** verified against a remote JWKS endpoint:
+  - JWKS key sets cache for **300 seconds**.
+  - When an unknown key ID arrives, refresh is rate-limited to **at most once every 5 seconds** (rejecting unknown keys in between) to prevent JWKS refresh-storm DoS.
+  - The JWKS URL itself is validated against `HttpUrlPolicy` SSRF rules.
 
-## Scopes, tenants and quotas
+For local development, `--dev-token` provisions a single development token. Worker-to-coordinator traffic authenticates with a **separate** cluster credential from `--cluster-token-file` (supporting ordered multi-key rotation; see [Ch. 13: Coordinator](./coordinator.md)).
 
-A token can carry any subset of these scopes.
+## Layer 2: Scopes, Table Authorization & Multi-Tenant Fairness
 
-- `query:read`
-- `query:write`
-- `workspace:override`
-- `notebook:read`
-- `notebook:write`
-- `cluster:admin`
+Every authenticated principal carries a subset of six explicit scopes:
 
-The tenant label groups scheduling and metrics. Authenticated overrides require `cluster:admin`. Job access follows `owner_subject`. Mount roles and delegated catalogs govern data access.
+- `query:read` / `query:write`
+- `workspace:override` (required for non-empty per-request client workspace overlays)
+- `notebook:read` / `notebook:write`
+- `cluster:admin` (required for cluster management, hot reload, workspace writes, cross-caller job access, and scheduling overrides)
 
-Each principal has a quota (`PrincipalQuota`). A request over quota gets `429`.
+Access control and resource fairness stay strictly orthogonal:
 
-Tenants share resources fairly through the coordinator's pool, using the same WFQ clock as the thread pool (`WfqClock`) and a weighted I/O limiter (`WeightedIoLimiter`). See [Execution engine](execution.md#scheduler).
+- **Data access** is governed by `CatalogPolicyAuthorizer` (`[access]` / `policies.d/*.toml` mount roles) and delegated catalog grants (`auth.passthrough` / `auth.oidc_sts`). Job read/cancel access follows `owner_subject`.
+- **Resource fairness** is governed by `PrincipalQuota` (returning `HTTP 429` on quota overflow) and the `tenant` scheduling label—enforced across coordinator admission, `MorselThreadPool` (`WfqClock`), and `HostIoScheduler` (`WeightedIoLimiter`). Having a `tenant` label never grants access to another tenant's catalogs or jobs.
 
-## HTTP request guards
+## Layer 3: Browser, Loopback & WebSocket Guards (`goose-control`)
 
-- On loopback, the `Host` header must name a loopback host.
-- `Origin` and CORS are checked for browser requests; all `/api/v1/internal/worker/*` routes (including `GET /api/v1/internal/worker/channel`) reject any request carrying an `Origin` header to prevent cross-site browser and WebSocket hijacking.
-- Local workbench sessions (`goose ui`) disable all `/api/v1/internal/worker/*` routes and remote worker registration.
-- Every HTTP response includes `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`.
-- A request with an unexpected content type gets `415`.
+Because developers routinely run `goose ui` or local coordinators on `127.0.0.1`, HTTP request guards defend explicitly against browser-borne cross-site attacks:
 
-## Untrusted workspaces
+1. **Loopback `Host` pinning:** on loopback listeners, the HTTP `Host` header must name a loopback address (blocking DNS rebinding).
+2. **Strict `Origin` / CSWSH rejection:** browser requests undergo `Origin`/CORS verification, and **all `/api/v1/internal/worker/*` routes (including `GET /api/v1/internal/worker/channel`) reject any request carrying an `Origin` header**, shutting down cross-site WebSocket hijacking completely.
+3. **`goose ui` isolation:** local workbench sessions (`goose ui`) disable all `/api/v1/internal/worker/*` routes and remote worker registration entirely.
+4. **Defensive response headers & content-type checks:** every HTTP response sets `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`; unexpected `Content-Type` headers are rejected with `HTTP 415`.
+5. **No plaintext secret echoes:** `GET /api/v1/workspace` redacts all inline credentials before returning `Goosefile.toml` over HTTP, and `PUT /api/v1/workspace` rejects downgraded auth configs or redacted placeholder writes with `400 Bad Request`.
 
-A workspace submitted to a coordinator runs as `RemoteUntrusted`. It cannot read host environment variables or files. Its outbound URLs are confined by the URL policy (`HttpUrlPolicy`), so it cannot reach internal addresses (SSRF).
+## Layer 4: Confinement of `RemoteUntrusted` Workspaces
 
-## Code entry points
+Every client-submitted workspace on a coordinator executes under **`TrustPosture::RemoteUntrusted`** ([Ch. 9: Storage](./storage.md#workspace)):
 
-- `crates/goose-io/src/auth.rs`: authentication and quotas.
-- `crates/goose-io/src/policy.rs`, `http_client.rs`: URL policy.
-- `crates/goose-io/src/credentials.rs`: workspace posture.
-- `crates/goose-control/src/http_server.rs`, `http_protocol.rs`: request guards.
+- Reading host environment variables (`env(...)`) or local host filesystem paths is unconditionally blocked.
+- OpenDAL ambient credentials (including cloud IMDS) are disabled.
+- Every outbound HTTP/S3/catalog URL passes through **`HttpUrlPolicy`** (`crates/goose-io/src/policy.rs`), blocking loopback, link-local, metadata, and disallowed internal IP ranges against SSRF.
+
+## Code Entry Points & Next Steps
+
+- `crates/goose-io/src/auth.rs`: `aws-lc-rs` token/JWT/JWKS verification and `PrincipalQuota`.
+- `crates/goose-io/src/policy.rs` and `http_client.rs`: `HttpUrlPolicy` SSRF confinement.
+- `crates/goose-io/src/credentials.rs`: `TrustPosture` enforcement.
+- `crates/goose-control/src/http_server.rs`, `http_protocol.rs`, `worker_channel.rs`: `Host`/CORS/`Origin`/CSWSH guards and security headers.
+- **Previous:** [← 14. Embedding & C11 ABI](./embedding.md) · **Next:** [16. Observability & Profile Pipeline →](./observability.md)

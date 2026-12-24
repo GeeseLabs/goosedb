@@ -1,46 +1,50 @@
-# Embedding API
+---
+title: "14. Embedding Surfaces: Rust, C11 ABI & Python"
+description: How goose-dataframe bridges the zero-I/O core to goose-io, isolates multiple in-process Databases, exports a 16-symbol Arrow C Stream C11 ABI, and powers dependency-free pygoose.
+---
 
-`goose-dataframe` is the API for running GooseDB inside another program. The Rust API, the C library, the Python package and the `goose` CLI are all built on it. It connects the engine core to `goose-io`, which is why it is the one crate that depends on both. User guides: [C ABI and Rust](../guide/embed/c-abi-and-rust.md), [Python](../guide/embed/python.md), [SDKs](../guide/embed/sdks.md).
+# 14. Embedding Surfaces: Rust, C11 ABI & Python
 
-## Database and Session
+Embedding an analytical database inside Python, C, or another Rust service breaks down when the library relies on process-global singletons (so two callers clobber each other's settings or caches), copies every row across FFI into host language objects, or breaks binary compatibility every minor release.
 
-A `Database` is one engine instance. It is shared as `Arc<Database>` and owns its own global context and cache, so two databases in one process do not share state.
+**`goose-dataframe`** is the single bridge crate that wires GooseDB's zero-I/O core (`goose-sql`, `goose-optimizer`, `goose-exec`) to `goose-io`. Every in-process surface—the Rust crate, the C11 shared library (`goose.h`), the zero-dependency Python package (`pygoose`), and even the `goose` CLI itself—sits on top of this exact API.
 
-A `Session` is one user's view of a database. Sessions are copy-on-write: a new session starts from the current state and copies only what it changes.
+User guides: [Rust & C11 ABI](../guide/embed/c-abi-and-rust.md), [Python (`pygoose`)](../guide/embed/python.md), [HTTP, TypeScript & Go SDKs](../guide/embed/sdks.md).
 
-A session can:
+## `Database` and Copy-on-Write `Session`
 
-- apply a workspace (`apply_workspace*`);
-- import an Arrow stream as a table (`import_arrow_stream`);
-- run one statement with `query`, which returns a result stream (`QueryStream`);
-- run a script of several statements (`execute_sql_script`);
-- report progress and cancel the running query, without taking a lock (`progress`, `cancel`).
+In Rust, embedding starts with two clean ownership types:
 
-A `QueryStream` passes deadlines and cancellation down to the query. For a distributed query, it pulls results with a bounded buffer. Progress is returned as an `ExecutionProgressSnapshot`.
+- **`Database` (`Arc<Database>`):** one completely isolated engine instance owning its own `GlobalContext`, `MemoryPool` root, `HostIoScheduler`, and two-tier object cache. Creating two `Database` instances inside one process shares **zero** mutable state.
+- **`Session`:** a single caller's view of a `Database`. Sessions are **copy-on-write**—cloning or opening a new session inherits the current catalog/settings cheaply and copies only what that session mutates.
 
-## C ABI
+A `Session` exposes a compact, composable lifecycle:
 
-The C library exports 16 `extern "C"` functions, declared in `goose.h` for C11 callers. Alongside plain-text error messages, `goose_session_last_error_json` returns structured JSON diagnostics for the last session error.
+- `apply_workspace*`: loads a `Goosefile` under an explicit `TrustPosture`.
+- `import_arrow_stream`: registers an in-memory Arrow C Stream as a queryable table with zero row copies.
+- `query`: runs one SQL statement and returns a pull-based **`QueryStream`** that propagates deadlines and cancellation down into the engine (and pulls distributed results through a bounded buffer when routed to a Flock).
+- `execute_sql_script`: runs semicolon-separated statements sequentially.
+- `progress` and `cancel`: inspect **`ExecutionProgressSnapshot`** or abort a running query **lock-free** from another thread.
 
-Results and inputs use the Arrow C Stream interface. Parameters are passed as an Arrow struct (format string `"+s"`).
+## The 16-Symbol C11 ABI (`goose.h`)
 
-Memory rules for Arrow buffers handed across the boundary are in [Memory and spilling](memory.md#process-allocator).
+Rather than exposing dozens of fragile Rust types or inventing a proprietary row format, GooseDB's C ABI makes three stability bets:
 
-## Python
+1. **Minimal surface (16 `extern "C"` symbols):** every handle is opaque, every option struct starts with `struct_size` for additive forward/backward ABI evolution, and structured diagnostics are retrievable alongside plain text via **`goose_session_last_error_json`**.
+2. **Zero-copy Arrow C Data / Stream interchange:** query inputs, query outputs, and even typed SQL parameters (passed as an Arrow struct with format string `"+s"`) cross the FFI boundary using the standard Arrow C Data / Arrow C Stream interfaces.
+3. **Allocator-safe buffer ownership:** every exported Arrow buffer carries a release callback tied to the exact Rust allocator (jemalloc on Linux glibc, system allocator elsewhere) that allocated it—so consumers can hold onto results safely even after closing the `Session` or `Database` ([Ch. 8: Memory](./memory.md#process-allocator)).
 
-The Python package has no dependencies (`dependencies = []`). It calls the C library through `ctypes`. Arrow results are passed as `PyCapsule`s named `"arrow_array_stream"`.
+Full symbol contract: [C11 ABI Reference](../reference/clients/c-abi.md).
 
-Wheels are built for `manylinux_2_28_*`, `macosx_14_0_arm64`, and `win_amd64`, plus a clean source distribution.
+## Zero-Dependency Python (`pygoose`) & Remote SDKs
 
-On a remote connection, a query can use the `stream_arrow` result mode, which returns a live streaming cursor; see [Coordinator service](coordinator.md#results).
+- **`pygoose` (`python/`):** declares **`dependencies = []`**—not even `pyarrow` is required to install or query. It loads `libgoose_dataframe` directly through Python's standard-library `ctypes` and exchanges Arrow streams with PyArrow, Polars, DuckDB-compatible consumers, or pandas via standard **`PyCapsule`s named `"arrow_array_stream"`**. Prebuilt wheels cover `manylinux_2_28_*`, `macosx_14_0_arm64`, and `win_amd64`, alongside a clean sdist. On remote connections, `pygoose` also supports `result_mode="stream_arrow"` live cursors ([Ch. 13: Coordinator](./coordinator.md#results)).
+- **TypeScript & Go SDKs (`sdks/`):** talk to any coordinator over plain HTTP (`POST /api/v1/jobs` + `/results`), decoding lossless NDJSON results against the job's declared schema with zero native compilation required.
 
-## Other clients
+## Code Entry Points & Next Steps
 
-TypeScript and Go clients talk to a coordinator over HTTP. They decode NDJSON results using the job's schema.
-
-## Code entry points
-
-- `crates/goose-dataframe/src/database.rs`, `context.rs`, `stream.rs`: Rust API.
-- `crates/goose-dataframe/src/ffi.rs`: C ABI.
-- `python/`: Python package.
-- `sdks/`: TypeScript and Go clients.
+- `crates/goose-dataframe/src/database.rs`, `context.rs`, `stream.rs`: Rust `Database`, copy-on-write `Session`, and `QueryStream`.
+- `crates/goose-dataframe/src/ffi.rs` and `include/goose.h`: 16-symbol C11 ABI and `goose_session_last_error_json`.
+- `python/`: zero-dependency `pygoose` bindings and Arrow `PyCapsule` bridge.
+- `sdks/`: TypeScript and Go HTTP clients.
+- **Previous:** [← 13. Coordinator & CLI](./coordinator.md) · **Next:** [15. Security & Multi-Tenancy →](./security.md)

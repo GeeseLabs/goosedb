@@ -1,92 +1,93 @@
-# SQL front end
+---
+title: "3. SQL Front End: Parsing, Binding & Diagnostics"
+description: How goose-sql turns raw SQL text into a fully typed logical plan with byte-exact diagnostics, zero-allocation fast-path parsing, and lexical CTE scoping.
+---
 
-The SQL front end turns SQL text into a typed logical plan. It lives in `goose-sql` and has two steps: the parser checks syntax and builds a syntax tree, and the binder resolves names and types against the catalog. The front end does no I/O, so the same code validates SQL on a coordinator, in the CLI and in an embedded process.
+# 3. SQL Front End: Parsing, Binding & Diagnostics
 
-## What SQL is accepted
+A SQL front end sits at the most unforgiving edge of a database: users type partial queries, typo column names, mix signed and unsigned integers, or paste multi-statement scripts containing `$param` placeholders. If a parser loses track of original byte offsets during macro expansion, parameter substitution, or binding, users get useless `"type mismatch"` messages with no hint of which expression failed. Worse, if the front end reaches into the filesystem or network during parsing, syntax validation cannot run offline or inside untrusted coordinator preflight checks.
 
-`goose-sql` accepts pure SQL:
+`goose-sql` solves this with two strict invariants: **pure, synchronous compilation** (zero I/O, zero async runtime) and **end-to-end UTF-8 byte spans** that survive from the lexer all the way through parsing, parameter substitution, binding, and remote HTTP error reporting.
 
-- queries and DDL;
-- `OPTIMIZE` and `SHOW`;
-- `CALL` for the sample datasets.
+## What `goose-sql` Owns — and What It Deliberately Leaves Out
 
-Statements may use named parameters written `$name`. A splitter cuts a script into single statements.
+`goose-sql` handles pure SQL statements:
 
-The CLI handles session commands (`USE`, `SET`, `UNSET`). The `goose-io` crate loads [Goosefile declarations](../reference/workspace-dsl.md) separately.
+- Queries (`SELECT`, leading `FROM`, set operations) and DDL (`CREATE TABLE`, typed `CREATE TABLE AS` with `ENCODING` and `COMPRESSION` including per-column dotted overrides, `CREATE TEMP TABLE`, `REGISTER TABLE`, `ALTER TABLE`, `DROP`).
+- Maintenance and introspection (`OPTIMIZE`, `SHOW`, `SUMMARIZE`, `CALL` for built-in sample datasets, `COPY`).
+- Analytical SQL features: CTEs, window functions, `QUALIFY`, `ROLLUP`, `CUBE`, `GROUPING SETS`, `LATERAL`, `ASOF JOIN`, `NATURAL JOIN`, static and dynamic `PIVOT` / `UNPIVOT`, `UNNEST`, filtered aggregates, HyperLogLog aggregates, `VALUES`, table functions (`range()`, `generate_series()`, sample generators, URI reads), and named parameters (`$name`).
+- A statement splitter (`split.rs`) that cuts multi-statement scripts into individual statements while preserving each statement's span.
 
-Query features handled by the front end:
+Two neighboring languages intentionally stay **outside** `goose-sql`:
 
-- Common table expressions, window functions, `QUALIFY`.
-- `ROLLUP` and `CUBE`.
-- `GROUPING SETS`.
-- `LATERAL`.
-- `ASOF JOIN` and `NATURAL JOIN`.
-- `SUMMARIZE`.
-- Static and dynamic `PIVOT`, and `UNPIVOT`.
-- `UNNEST`, filtered aggregates and HyperLogLog aggregates.
-- `CREATE TEMP TABLE`.
-- Typed `CREATE TABLE AS`. It takes `ENCODING` and `COMPRESSION` options, including per-column dotted overrides.
-- `VALUES`.
-- The table functions `range()` and `generate_series()`.
-- Sample table functions and reads from a URI.
-- `COPY`.
+- Interactive session commands (`USE`, `SET`, `UNSET`) are handled by the CLI/session layer.
+- Declarative workspace files ([`Goosefile`](../reference/workspace-dsl.md)) are parsed and validated separately in `goose-io`.
 
-## Source locations
+## Walkthrough: From Raw SQL Text to Typed Logical Plan
 
-Every diagnostic points at the exact text it is about. A source range is a half-open range of UTF-8 byte offsets in the submitted SQL.
+Trace what happens when a user submits:
 
-The lexer records a source range for every token. The range survives parsing, binding and parameter substitution. When binding fails, the error still carries the range in the original SQL.
+```sql
+SELECT o."OrderID", SUM(o.amount)
+FROM orders o
+WHERE o.region = $region
+GROUP BY o."OrderID";
+```
 
-The CLI renders a diagnostic as a source excerpt. It shows the line and column and aligns the primary annotation with any related annotations. A failed job on a coordinator carries the same ranges back to the client that submitted it.
+### Stage 1: Lexing and Span Preservation
 
-## Parser
+Every token produced by the lexer records a **half-open range of UTF-8 byte offsets** (`goose_ir::span`) into the original SQL string. Those spans travel intact through the AST, parameter substitution (`$region`), and binding.
 
-The parser is built from composable token rules over one token stream. The same rules cover statements, relations, storage clauses and query expressions.
+When binding fails—for example, `o.amount` is `Utf8` or a quoted identifier doesn't exist—the error still points at the exact token in the original query. Locally, `crates/goose-cli/src/diagnostic.rs` renders an underlined source excerpt with line/column alignment and secondary annotations; remotely, a coordinator serializes the exact same ranges back to the client and Web Console.
 
-Scalar operators use a Pratt parser, which handles precedence from a table. In set expressions, `INTERSECT` binds more tightly than `UNION`. It also binds more tightly than `EXCEPT`.
+### Stage 2: Predictive Fast-Path Parsing with Replay Diagnostics
 
-The expression parser predicts which production to try from the leading token. A successful parse discards speculative errors without allocating messages. When input is rejected, the parser replays the same rules over the same tokens to collect the expected tokens and clause names for the error.
+Naive parser combinators allocate error strings on every speculative branch that fails, turning syntax parsing into an allocation storm on complex queries. `goose-sql` avoids that cost with a two-mode strategy over a single token stream:
 
-There are three entry points over the same grammar:
+- **Fast path (valid SQL):** composable token rules (`nom` / `nom-rule`) inspect the leading token to predict which production to enter, while scalar operators are parsed by a table-driven **Pratt parser** (in set expressions, `INTERSECT` binds tighter than `UNION` and `EXCEPT`). Speculative branch failures are discarded without allocating error messages.
+- **Diagnostic path (invalid SQL):** only when the whole statement is rejected does the parser replay the same rules over the same token stream with error recording enabled, collecting the exact expected tokens and clause names at the furthest failure offset.
 
-- `syntax::parser::parse` validates syntax and feeds statement binding.
-- `validate_sql_syntax` parses one statement without a catalog.
-- The catalog inspection API, `parse_context_sql`, calls `parser::catalog_command`, which shares its catalog productions with the full grammar.
+Three entry points share this single grammar so syntax rules can never diverge across tools:
 
-`sql_to_statement` parses with the same grammar and then binds the tree against the session.
+| Entry point | Catalog needed? | Used for |
+| --- | --- | --- |
+| `syntax::parser::parse` | No | Full statement syntax validation feeding the binder. |
+| `validate_sql_syntax` | No | Offline single-statement syntax checks. |
+| `parse_context_sql` (`parser::catalog_command`) | No | Catalog inspection API reusing the exact catalog productions. |
+| `sql_to_statement` | Yes (session) | Parse + bind into a typed statement ready for optimization. |
 
-## Binder
+### Stage 3: Two-Phase Binding and Type Resolution
 
-The binder turns the syntax tree into a logical plan where every expression has a type. Binding runs in two phases.
+Binding converts the AST into a logical plan where **every expression has a resolved type and every column reference is a numeric `ColumnId`** (never a bare string left for runtime lookup):
 
-First, the parser produces untyped expressions (`UntypedExpr`). Second, the binder resolves each function overload and inserts casts through the type checker in `goose-function`. The result is a typed expression (`Expr`) whose columns are referred to by a column ID (`ColumnId`).
+1. **Untyped expression tree (`UntypedExpr`):** structural lowering builds expressions while keeping `BindScope` resolution for 1- to 3-part names (`col`, `table.col`, `schema.table.col`). Quoted identifiers preserve their exact case—`encoding."EventID"` resolves as `EventID`, never folded to lowercase.
+2. **Type checking and overload selection (`Expr`):** the binder consults the single shared registry in `goose-function` to pick function overloads and insert explicit casts (for example, promoting mixed `UInt64` + signed integers to `Decimal(20, 0)`).
 
-Names can have one to three parts, for example `table.column` or `schema.table.column`. A binding scope (`BindScope`) resolves them.
+A subtle boundary separates syntax errors from binding errors: **the parser validates grammar, while the binder interprets semantics and options.** For example, `CALL sample_query('tpch', 0)` parses cleanly because its argument list is syntactically valid; the binder then rejects `0` as an invalid query number and anchors the diagnostic directly to the `0` token. Read-only job submission runs this check during preflight before accepting work. Likewise, storage option keys/values are preserved verbatim by the parser and given meaning in the binder.
 
-A quoted column name keeps its spelling. For example, in `encoding."EventID"` the column name stays `EventID` after resolution; it is not folded to lower case.
+<a id="common-table-expressions-in-the-binder"></a>
 
-The binder also interprets storage options and sample arguments. The meaning of a new option belongs in the binder, not in the parser.
+## Lexical Scoping of Common Table Expressions (CTEs)
 
-Some errors are binding errors, not syntax errors. For example, `CALL sample_query('tpch', 0)` has a valid argument list, so it parses. Binding then reports that `0` is not a valid query number, and points at `0`. Read-only job submission also checks sample arguments before it accepts a query.
+CTEs are a classic source of subtle bugs when engines eagerly expand them into the AST (losing lexical scope or evaluating unused definitions). `goose-sql` binds CTEs **lazily on first reference** using the **lexical scope where the CTE was declared**, not the scope where it is referenced:
 
-## Common table expressions in the binder
+- A CTE declared in `WITH dead AS (...) SELECT 1` is never referenced, so it reads zero data and triggers no scan.
+- Once referenced, the binder records its typed logical definition; deciding whether to inline it or compute it once as a shared `WithCtes` producer belongs to [Ch. 5: Two-Pass Optimizer](./optimizer.md#common-table-expressions).
 
-The binder resolves a CTE definition the first time it is referenced. It uses the lexical scope where the CTE was declared, not where it is used. A definition that is never referenced reads no data. What happens to referenced definitions is described in [Optimizer](optimizer.md#common-table-expressions).
+## Extending the SQL Grammar Safely
 
-## Adding syntax
+When adding new syntax to GooseDB:
 
-- New productions go in `crates/goose-sql/src/syntax/parser/`.
-- Compose token rules for statement and clause structure. Use the Pratt precedence table for scalar operators.
-- Keep quoted names, option values and source ranges in the syntax tree.
-- Give the new option its meaning in the binder.
-- For syntax changes, check the tree and the original byte ranges in parser tests.
-- For changes to query results, add a case under `tests/sqllogictest/`, so every execution mode runs the same SQL. See [Testing](testing.md).
+1. Add new grammar productions under `crates/goose-sql/src/syntax/parser/`, composing token rules for statements/clauses and adding scalar operators to the Pratt precedence table.
+2. Preserve quoted names, option values, and original byte spans in the AST—do not interpret storage or sample options in the parser.
+3. Implement semantic validation and option interpretation in `crates/goose-sql/src/binder/`.
+4. Verify both the parsed AST and byte-exact spans in parser unit tests, and add end-to-end cases under `tests/sqllogictest/` so every execution mode executes the new syntax identically (see [Ch. 17: Testing](./testing.md)).
 
-## Code entry points
+## Code Entry Points & Further Reading
 
-- `crates/goose-sql/src/syntax/parser/` and `parser.rs`: grammar.
-- `crates/goose-sql/src/binder/`: binder.
-- `crates/goose-sql/src/split.rs`: statement splitter.
-- `crates/goose-sql/src/parameters.rs`: `$name` parameters.
-- `crates/goose-ir/src/span.rs`: source ranges.
-- `crates/goose-cli/src/diagnostic.rs`: terminal rendering.
+- `crates/goose-sql/src/syntax/parser/` and `parser.rs`: composable token grammar and Pratt expression parser.
+- `crates/goose-sql/src/binder/`: `BindScope`, name resolution, option semantics, and type checking.
+- `crates/goose-sql/src/split.rs` and `parameters.rs`: multi-statement script splitter and `$name` parameter handling.
+- `crates/goose-ir/src/span.rs` and `crates/goose-cli/src/diagnostic.rs`: byte spans and terminal diagnostic rendering.
+- Related engineering deep-dive: [Subtraction is harder than addition: shrinking our query compiler stack](../blog/2026/compiler-subtraction.md).
+- **Previous:** [← 2. Crate Boundaries](./crates.md) · **Next:** [4. Types, Vectors & Functions →](./types.md)

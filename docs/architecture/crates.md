@@ -1,20 +1,38 @@
-# Crate boundaries
+---
+title: "2. Crate Boundaries & Dependency Discipline"
+description: Why GooseDB splits into zero-I/O core crates and edge crates, how cargo x lint enforces exact dependency allowlists, and how GlobalContext isolates host access.
+---
 
-GooseDB is a Cargo workspace of 14 crates plus the `xtask` build helper. The split keeps the engine core free of I/O, so the same engine can run embedded or distributed and stays deterministic in tests. This page lists what each crate may depend on and which rules enforce it. For what each crate owns, see the [Architecture overview](./index.md#crates-and-why-the-boundaries-are-where-they-are) and [ARCHITECTURE.md](https://github.com/GeeseLabs/GooseDB/blob/main/ARCHITECTURE.md#crates-and-why-the-boundaries-are-where-they-are).
+# 2. Crate Boundaries & Dependency Discipline
 
-The minimum supported Rust version is 1.98 (`rust-version` in the workspace `Cargo.toml`).
+Architectural diagrams rot quickly if they live only in documentation. In a large Rust workspace, a single convenient `use tokio::...` or `std::env::var` inside a planner or operator quietly couples execution logic to the host OS, makes deterministic unit tests impossible, and bloats compile times across the whole tree.
+
+GooseDB treats its crate graph as an **executable invariant**. The workspace splits into 14 crates plus the `xtask` build helper, and `cargo x lint` (`xtask/src/policy.rs`) fails CI whenever any crate crosses a forbidden dependency wall, reads the host directly outside the designated boundary, or violates library error-handling rules.
+
+The minimum supported Rust version is **1.98** (`rust-version` in the workspace `Cargo.toml`).
 
 <ArchDiagram id="crate-boundaries" />
 
-## How the rules are enforced
+## The Core Design Bet: One No-I/O Wall
 
-`cargo x lint` checks that all workspace members inherit their dependency versions and sources from the root `Cargo.toml`. The policy in `xtask/src/policy.rs` also checks each crate's normal dependencies against the boundaries below. Test, example and benchmark targets can add development dependencies.
+Look at the red boundary line in the diagram above. Every crate below that line—`goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, and `goose-exec`—is **strictly synchronous and free of I/O**.
 
-For most crates the policy is an exact list: adding or removing a dependency fails the check until the policy is updated. Other crates are checked only against a forbidden list.
+Why pay the boilerplate cost of defining storage traits in `goose-vector` and wiring them at the edge in `goose-dataframe`?
 
-## Dependency table
+1. **Deterministic testing without mocks or sockets.** Because `goose-optimizer` and `goose-exec` cannot import `tokio`, `opendal`, or `std::time::Instant`, tests can feed in-memory table sources, deterministic clocks, and tight synthetic memory pools and reproduce race or spill bugs identically on every machine.
+2. **One engine, many surfaces.** Whether a query starts in `pygoose`, C11 `goose.h`, `goose sql`, or a distributed HTTP coordinator (`goose-control`), it executes the exact same `goose-sql → goose-optimizer → goose-exec` core.
+3. **Compile-time and binary-size containment.** Changes to HTTP routing, Parquet decoding, or OpenDAL transports do not trigger recompilation of the optimizer or execution kernels; `goose-cli` never pulls Arrow or Parquet crates directly.
 
-| Crate | Allowed normal dependencies | Kind of rule |
+## How Policy Enforcement Works
+
+`cargo x lint` checks two invariants across the workspace:
+
+- **Workspace inheritance**: every member crate inherits dependency versions and sources from the root `Cargo.toml` so no two crates silently link competing versions of the same dependency.
+- **Exact allowlists vs. forbidden lists**: for the nine core and library crates, `xtask/src/policy.rs` maintains an **exact allowlist** of normal dependencies—adding or removing even a single crate fails `cargo x lint` until the architectural change is explicitly reviewed and added to the policy table. Edge crates (`goose-parquet`, `goose-io`, `goose-cli`) are guarded by forbidden lists, while test/benchmark crates (`goose-test-utils`, `goose-bench`, `goose-test-s3`) remain unchecked for development convenience.
+
+## Dependency Matrix
+
+| Crate | Allowed normal dependencies | Rule kind |
 | --- | --- | --- |
 | `goose-ir` | `hashcrew`, `stacksafe` | Exact |
 | `goose-vector` | `goose-ir`, `exn`, `macroweave` | Exact |
@@ -32,9 +50,9 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 | `goose-bench` | Workspace crates plus `exn`, `fastant`, `parking_lot`, `serde` and `serde_json` | Not checked |
 | `goose-test-s3` | Dev-dependencies only | Not checked |
 
-## Forbidden dependencies
+## Forbidden Dependencies and Why Each Wall Exists
 
-**I/O-only crates.** The policy reserves these dependencies for `goose-io`. `goose-format` also uses `crc32fast`, `lz4_flex`, and `zstd` for native page codecs, and `goose-parquet` uses `snap` and `zstd` for compressed pages.
+**I/O-only crates (confined to `goose-io`).** Compression codecs, caching, and remote object transports must not leak across the workspace. Only `goose-io` may depend on these 11 crates (with narrow codec exceptions: `goose-format` uses `crc32fast`, `lz4_flex`, and `zstd` for native `.goose` pages; `goose-parquet` uses `snap` and `zstd` for Parquet pages):
 
 - `arrow-ipc`
 - `cache2`, `crc32fast`
@@ -43,52 +61,45 @@ For most crates the policy is an exact list: adding or removing a dependency fai
 - `roaring`, `snap`
 - `zstd`
 
-**Core crates.** The core is the five crates that do no I/O: the first four rows of the table and `goose-exec`. Besides the I/O-only crates, the core may not depend on:
+**Five core crates (`goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-exec`).** In addition to all I/O-only crates, the core may never depend on:
 
 - `goose-io`, `goose-format`, `goose-parquet`
-- `tokio`, `serde`;
-- `arrow-array`, `arrow-buffer`;
-- `arrow-schema`, `parquet`.
+- `tokio`, `serde`
+- `arrow-array`, `arrow-buffer`, `arrow-schema`, `parquet`
 
-**`goose-format`** excludes storage and network clients, async runtimes, Parquet/Arrow, and the higher engine crates listed below.
+**Format crates (`goose-format`, `goose-parquet`).** Both are strictly synchronous single-file codec crates: they exclude storage and network clients, async runtimes, Iceberg, and every crate above `goose-vector`/`goose-function`. `goose-format` additionally excludes Parquet and Arrow.
 
-**`goose-parquet`** excludes storage and network clients, async runtimes, Iceberg and the higher engine crates listed below.
-
-**`goose-io`.** It may use the core data crates, which are the first three rows of the table. It may not depend on the SQL front end, the optimizer, the executor or anything above them:
-
-- `goose-sql`, `goose-optimizer`;
-- `goose-exec`, `goose-dataframe`;
-- `goose-control`, `goose-cli`.
+**Storage edge (`goose-io`).** `goose-io` may depend on the three data-vocabulary crates (`goose-ir`, `goose-vector`, `goose-function`) so it can decode directly into `RowVector`s and evaluate range pruning, but it may **never** depend upward on `goose-sql`, `goose-optimizer`, `goose-exec`, `goose-dataframe`, `goose-control`, or `goose-cli`.
 
 **Upper layers.**
 
-- The embedding crate, `goose-dataframe`, may not depend on the coordinator or the CLI.
-- `goose-control` may not depend on `goose-cli`.
-- `goose-cli` may not depend on Arrow or Parquet crates:
-  - `arrow-array`, `arrow-buffer`;
-  - `arrow-ipc`, `arrow-schema`;
-  - `parquet`, `goose-format`, `goose-parquet`.
+- `goose-dataframe` (the embeddable library) may not depend on `goose-control` or `goose-cli`.
+- `goose-control` (the coordinator service) may not depend on `goose-cli`.
+- `goose-cli` may not depend on Arrow or Parquet crates (`arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, `parquet`, `goose-format`, `goose-parquet`)—all format handling stays behind `goose-dataframe` and `goose-io`.
 
-## Host access
+## Host Access: One `GlobalContext` Doorway
 
-Library code does not read the host directly. Environment variables, the clock, the CPU count and cgroup paths are read through one type, the global context (`goose_ir::GlobalContext`). The global context runs in one of two modes: `System` reads the real host, `Hermetic` returns fixed values for tests.
+Even without external I/O crates, ordinary Rust standard-library calls like `std::env::var`, `SystemTime::now`, `available_parallelism`, or reading `/sys/fs/cgroup` quietly smuggle non-determinism into tests and break multi-database isolation in embedded hosts.
 
-`cargo x lint` rejects direct host calls outside two allowed files: `crates/goose-ir/src/global.rs` and `crates/goose-dataframe/build.rs`.
+GooseDB funnels every host read through a single injected handle: **`goose_ir::GlobalContext`**. It runs in two modes:
 
-## Library code rules
+- **`System`**: reads the real OS environment, clock, CPU count, and cgroup memory limits.
+- **`Hermetic`**: returns fixed, caller-supplied values so unit and behavior tests control wall clocks, CPU counts, and cgroup envelopes deterministically.
 
-The library crates are the nine crates from `goose-ir` to `goose-control` in the table. `cargo x lint` checks their `src/` code for three rules:
+`cargo x lint` enforces this boundary mechanically: direct host calls are rejected everywhere except two audited files: `crates/goose-ir/src/global.rs` and `crates/goose-dataframe/build.rs`.
 
-- No string errors such as `Result<_, String>`; errors use typed error values.
-- No `println!` or `eprintln!`; output goes through return values or structured logging.
-- No `#[tokio::test]` outside a test-only module.
+## Library Code Hygiene
 
-Code under `#[cfg(test)]`, `#[cfg(all(test, ...))]`, or a file declared by such a module is test code and is exempt. Code under `#[cfg(any(test, feature = "..."))]` compiles into a build that enables the feature, so it is checked as library code. Outside the two host-boundary files, `cargo x lint` also rejects suppressions of `clippy::disallowed_methods` and `clippy::disallowed_types`.
+Across all nine library crates (`goose-ir` through `goose-control`), `cargo x lint` scans `src/` for four structural rules:
 
-A fourth rule comes from the workspace Clippy settings, which the crates inherit: `#[allow(...)]` attributes are denied. Use `#[expect(..., reason = "...")]` instead.
+1. **No stringly-typed errors** (`Result<_, String>` is rejected); errors must carry typed error enums/structs with structured codes and spans.
+2. **No `println!` or `eprintln!`**; library code communicates through return values, structured streams, or structured logging.
+3. **No `#[tokio::test]` outside test-only modules** (code under `#[cfg(test)]` or `#[cfg(all(test, ...))]` is exempt; code under `#[cfg(any(test, feature = "..."))]` compiles into feature builds and is checked as library code).
+4. **No silent lint suppressions**: workspace Clippy denies `#[allow(...)]` (requiring `#[expect(..., reason = "...")]`), and `cargo x lint` forbids suppressing `clippy::disallowed_methods` or `clippy::disallowed_types` outside the two host-boundary files.
 
-## Code entry points
+## Code Entry Points & Next Steps
 
-- `xtask/src/policy.rs`: dependency and source policy.
-- `Cargo.toml`: workspace members and lint levels.
-- `crates/goose-ir/src/global.rs`: the global context.
+- `xtask/src/policy.rs`: dependency allowlists, forbidden lists, and source-code policy checks.
+- `Cargo.toml`: workspace members, shared dependency versions, and Clippy lint levels.
+- `crates/goose-ir/src/global.rs`: `GlobalContext` (`System` and `Hermetic` host boundary).
+- **Previous:** [← 1. Life of a Query](./index.md) · **Next:** [3. SQL Front End →](./sql.md)
