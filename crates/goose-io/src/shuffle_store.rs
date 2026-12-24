@@ -187,7 +187,10 @@ async fn abort_segment_writer_with_retry(
     writer: &mut opendal::Writer,
     observer: Option<&goose_vector::source::ShuffleRequestObserver>,
 ) -> bool {
-    const MAX_ABORT_ATTEMPTS: usize = 4;
+    // Each `writer.abort()` call already runs OpenDAL's exponential-backoff RetryLayer; try two
+    // immediate passes before deferring persistent 503s to
+    // `IoGlobalContext::reconcile_aborted_uploads_due`.
+    const MAX_ABORT_ATTEMPTS: usize = 2;
     for _ in 0..MAX_ABORT_ATTEMPTS {
         if abort_segment_writer_once(writer, observer).await {
             return true;
@@ -936,7 +939,6 @@ impl ShuffleStore for OpenDalShuffleStore {
     }
 
     fn cleanup_job(&self, job: u64) -> exn::Result<(), IoError> {
-        let _ = self.io.reconcile_aborted_uploads();
         let prefix = self.job_prefix(job);
         let known = self.attempts.lock().get(&job).cloned().unwrap_or_default();
         let this = self.clone();
@@ -952,9 +954,11 @@ impl ShuffleStore for OpenDalShuffleStore {
                     .collect::<Vec<_>>();
                 this.store.delete_shuffle_objects(&prefix, &keys).await?;
             }
-            // Sweep any remaining objects under `job_<id>/` (such as dynamically overflowed
-            // blocks uploaded by workers that died before returning StageResult).
+            // Sweep any remaining objects and orphaned in-progress multipart uploads under
+            // `job_<id>/` (such as dynamically overflowed blocks or uploads interrupted by
+            // `SIGKILL`, cancel storms, or transient `AbortMultipartUpload` 503s).
             let _ = this.store.delete_prefix(&prefix).await?;
+            let _ = this.store.abort_s3_multipart_uploads(&prefix).await?;
             Ok(())
         });
         if res.is_ok() {

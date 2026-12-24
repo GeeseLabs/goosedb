@@ -76,16 +76,16 @@ impl ShuffleReservoirConfig {
             (false, Some(mem)) => pool_limit_bytes.min(mem),
             (false, None) => pool_limit_bytes,
         };
-        let cpu_local = cores.div_ceil(2).clamp(2, 64);
-        let mem_local = (effective_mem / (64 << 20)).max(2);
+        let cpu_local = cores.div_ceil(2).clamp(1, 64);
+        let mem_local = (effective_mem / (64 << 20)).max(1);
         let local_slots = cpu_local.min(mem_local).max(1);
 
         let io_cap = goose_vector::io_scheduler::HostIoScheduler::current()
             .object_capacity()
             .div_ceil(2)
-            .clamp(2, 128);
-        let cpu_s3 = cores.saturating_mul(2).clamp(2, 128);
-        let mem_s3 = (effective_mem / (64 << 20)).max(2);
+            .clamp(1, 128);
+        let cpu_s3 = cores.saturating_mul(2).clamp(1, 128);
+        let mem_s3 = (effective_mem / (64 << 20)).max(1);
         let s3_slots = cpu_s3.min(mem_s3).min(io_cap).max(1);
 
         Self::with_limits(pool_limit_bytes, u64::MAX, local_slots, s3_slots)
@@ -177,6 +177,41 @@ pub struct ShuffleReservoirMetricsSnapshot {
     pub pending_cleanup_jobs: usize,
     pub reconciled_cleanups_total: u64,
     pub coalesce_retries_total: u64,
+}
+
+impl ShuffleReservoirMetricsSnapshot {
+    /// Accumulates another host/worker snapshot into this cluster aggregate.
+    pub fn merge_add(&mut self, other: &Self) {
+        self.mem_bytes = self.mem_bytes.saturating_add(other.mem_bytes);
+        self.inflight_local_slots = self
+            .inflight_local_slots
+            .saturating_add(other.inflight_local_slots);
+        self.inflight_s3_slots = self
+            .inflight_s3_slots
+            .saturating_add(other.inflight_s3_slots);
+        self.local_spill_bytes_total = self
+            .local_spill_bytes_total
+            .saturating_add(other.local_spill_bytes_total);
+        self.s3_overflow_bytes_total = self
+            .s3_overflow_bytes_total
+            .saturating_add(other.s3_overflow_bytes_total);
+        self.s3_overflow_blocks_total = self
+            .s3_overflow_blocks_total
+            .saturating_add(other.s3_overflow_blocks_total);
+        self.gate_opens_total = self.gate_opens_total.saturating_add(other.gate_opens_total);
+        self.backpressure_waits_total = self
+            .backpressure_waits_total
+            .saturating_add(other.backpressure_waits_total);
+        self.pending_cleanup_jobs = self
+            .pending_cleanup_jobs
+            .saturating_add(other.pending_cleanup_jobs);
+        self.reconciled_cleanups_total = self
+            .reconciled_cleanups_total
+            .saturating_add(other.reconciled_cleanups_total);
+        self.coalesce_retries_total = self
+            .coalesce_retries_total
+            .saturating_add(other.coalesce_retries_total);
+    }
 }
 
 impl ShuffleReservoirMetrics {
@@ -889,10 +924,212 @@ pub fn export_shuffle_trace_jsonl(
     out
 }
 
+/// Cooldown window before probing a previously unhealthy local spill volume again (30 s).
+const LOCAL_DISK_RECOVERY_COOLDOWN_NS: u64 = 30_000_000_000;
+
+/// Outcome passed when releasing a [`DrainSlotGuard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotOutcome {
+    Ok(u64),
+    LocalDiskError,
+    Aborted,
+}
+
+impl ShuffleReservoirCore {
+    /// Production runtime entry point sharing the exact dual-watermark admission rule with
+    /// [`Self::produce`], clamped against the pool's observed reserved bytes.
+    pub(crate) fn admit_hot_runtime(
+        &mut self,
+        chunk_bytes: usize,
+        pool_reserved_bytes: usize,
+    ) -> bool {
+        self.hot_mem_bytes = self.hot_mem_bytes.saturating_add(chunk_bytes);
+        let mem = self.mem_used().max(pool_reserved_bytes);
+        if !self.draining && mem >= self.cfg.high_watermark {
+            self.draining = true;
+            self.gate_peak_mem = mem;
+            self.drained_since_open = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Production runtime entry point sharing the exact low-watermark release rule with
+    /// [`Self::consume_hot`].
+    pub(crate) fn release_hot_runtime(&mut self, chunk_bytes: usize, pool_reserved_bytes: usize) {
+        self.hot_mem_bytes = self.hot_mem_bytes.saturating_sub(chunk_bytes);
+        let mem = self.mem_used().min(pool_reserved_bytes);
+        if self.draining && mem <= self.cfg.low_watermark {
+            self.draining = false;
+        }
+    }
+
+    /// Production runtime slot selection reusing [`Self::local_eligible`] and
+    /// [`Self::s3_eligible`]. When `has_s3` is `false`, `disk_over_80pct` is ignored so local
+    /// spill falls back to the spill governor's true capacity rather than livelocking.
+    pub(crate) fn acquire_drain_slot_runtime(
+        &mut self,
+        block_bytes: usize,
+        has_local_spill: bool,
+        disk_over_80pct: bool,
+        has_s3: bool,
+        from_hot: bool,
+        force_drain: bool,
+    ) -> DrainRoute {
+        if force_drain && !self.draining {
+            self.draining = true;
+            self.gate_peak_mem = self.mem_used();
+            self.drained_since_open = 0;
+        }
+        self.s3_enabled = has_s3;
+        let effective_over_80 = has_s3 && disk_over_80pct;
+        if has_local_spill && self.local_eligible(block_bytes, effective_over_80) {
+            if from_hot {
+                self.hot_mem_bytes = self.hot_mem_bytes.saturating_sub(block_bytes);
+            }
+            self.inflight_local_bytes = self.inflight_local_bytes.saturating_add(block_bytes);
+            self.q_local += 1;
+            DrainRoute::Local
+        } else if self.s3_eligible() {
+            if from_hot {
+                self.hot_mem_bytes = self.hot_mem_bytes.saturating_sub(block_bytes);
+            }
+            self.inflight_s3_bytes = self.inflight_s3_bytes.saturating_add(block_bytes);
+            self.q_s3 += 1;
+            DrainRoute::S3
+        } else {
+            DrainRoute::Backpressure
+        }
+    }
+
+    /// Production runtime completion sharing the exact slot/watermark accounting with
+    /// [`Self::complete_local`] and [`Self::complete_s3`], distinguishing cancellation/abort
+    /// (which never poisons local disk health) from real local disk I/O / `ENOSPC` failures.
+    pub(crate) fn release_drain_slot_runtime(
+        &mut self,
+        route: DrainRoute,
+        block_bytes: usize,
+        outcome: SlotOutcome,
+        pool_reserved_bytes: usize,
+    ) {
+        match route {
+            DrainRoute::Local => {
+                self.q_local = self.q_local.saturating_sub(1);
+                self.inflight_local_bytes = self.inflight_local_bytes.saturating_sub(block_bytes);
+                match outcome {
+                    SlotOutcome::Ok(spilled_bytes) => {
+                        self.local_disk_used = self.local_disk_used.saturating_add(spilled_bytes);
+                        self.local_blocks = self.local_blocks.saturating_add(1);
+                        if self.draining {
+                            self.drained_since_open =
+                                self.drained_since_open.saturating_add(block_bytes);
+                        }
+                    }
+                    SlotOutcome::LocalDiskError => {
+                        self.local_disk_healthy = false;
+                    }
+                    SlotOutcome::Aborted => {}
+                }
+            }
+            DrainRoute::S3 => {
+                self.q_s3 = self.q_s3.saturating_sub(1);
+                self.inflight_s3_bytes = self.inflight_s3_bytes.saturating_sub(block_bytes);
+                if let SlotOutcome::Ok(uploaded_bytes) = outcome {
+                    self.s3_committed_bytes =
+                        self.s3_committed_bytes.saturating_add(uploaded_bytes);
+                    self.remote_blocks = self.remote_blocks.saturating_add(1);
+                    if self.draining {
+                        self.drained_since_open =
+                            self.drained_since_open.saturating_add(block_bytes);
+                    }
+                }
+            }
+            DrainRoute::Backpressure => return,
+        }
+        let mem = self.mem_used().min(pool_reserved_bytes);
+        if self.draining && mem <= self.cfg.low_watermark {
+            self.draining = false;
+        }
+    }
+}
+
+struct ReservoirRuntimeState {
+    core: ShuffleReservoirCore,
+    local_disk_unhealthy_since_ns: Option<u64>,
+}
+
+/// RAII guard for one acquired local-disk or S3 write slot on [`WorkerShuffleReservoir`].
+///
+/// Guarantees that early returns, cancellations, dropped tasks, or unwinds always release
+/// `q_local`/`q_s3` and `inflight_*_bytes` and wake blocked producers without poisoning
+/// `local_disk_healthy`.
+pub struct DrainSlotGuard {
+    reservoir: Arc<WorkerShuffleReservoir>,
+    pool: Arc<crate::MemoryPool>,
+    route: DrainRoute,
+    block_bytes: usize,
+    settled: bool,
+}
+
+impl DrainSlotGuard {
+    pub fn route(&self) -> DrainRoute {
+        self.route
+    }
+
+    pub fn complete_ok(mut self, persisted_bytes: u64) {
+        self.settled = true;
+        self.reservoir.finish_slot(
+            self.route,
+            self.block_bytes,
+            SlotOutcome::Ok(persisted_bytes),
+            self.pool.reserved_bytes(),
+        );
+    }
+
+    /// Releases a local write slot after a real local disk I/O / `ENOSPC` failure, marking the
+    /// local volume unhealthy for the cooldown window so subsequent drains route straight to S3.
+    pub fn complete_local_disk_error(mut self) {
+        self.settled = true;
+        self.reservoir.finish_slot(
+            self.route,
+            self.block_bytes,
+            SlotOutcome::LocalDiskError,
+            self.pool.reserved_bytes(),
+        );
+    }
+
+    /// Releases a slot on cancellation, timeout, or non-disk error without poisoning local disk
+    /// health.
+    pub fn complete_aborted(mut self) {
+        self.settled = true;
+        self.reservoir.finish_slot(
+            self.route,
+            self.block_bytes,
+            SlotOutcome::Aborted,
+            self.pool.reserved_bytes(),
+        );
+    }
+}
+
+impl Drop for DrainSlotGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settled = true;
+            self.reservoir.finish_slot(
+                self.route,
+                self.block_bytes,
+                SlotOutcome::Aborted,
+                self.pool.reserved_bytes(),
+            );
+        }
+    }
+}
+
 /// Shared worker-level synchronization wrapper over [`ShuffleReservoirCore`] tracking global
 /// bounded local/S3 write slots, dual-watermark drain state, and Prometheus gauges/counters.
 pub struct WorkerShuffleReservoir {
-    core: Mutex<ShuffleReservoirCore>,
+    state: Mutex<ReservoirRuntimeState>,
     cv: Condvar,
     metrics: Arc<ShuffleReservoirMetrics>,
 }
@@ -900,41 +1137,51 @@ pub struct WorkerShuffleReservoir {
 impl WorkerShuffleReservoir {
     pub fn new(cfg: ShuffleReservoirConfig, metrics: Arc<ShuffleReservoirMetrics>) -> Self {
         Self {
-            core: Mutex::new(ShuffleReservoirCore::new(cfg, true, true, false)),
+            state: Mutex::new(ReservoirRuntimeState {
+                core: ShuffleReservoirCore::new(cfg, true, true, false),
+                local_disk_unhealthy_since_ns: None,
+            }),
             cv: Condvar::new(),
             metrics,
         }
     }
 
     pub fn config(&self) -> ShuffleReservoirConfig {
-        self.core.lock().cfg
+        self.state.lock().core.cfg
     }
 
     pub fn is_above_low_watermark(&self) -> bool {
-        self.core.lock().is_above_low_watermark()
+        self.state.lock().core.is_above_low_watermark()
     }
 
     pub fn is_draining(&self) -> bool {
-        self.core.lock().draining
+        self.state.lock().core.draining
+    }
+
+    pub fn has_inflight_slots(&self) -> bool {
+        let st = self.state.lock();
+        st.core.q_local > 0 || st.core.q_s3 > 0
+    }
+
+    pub fn inflight_slot_counts(&self) -> (usize, usize) {
+        let st = self.state.lock();
+        (st.core.q_local, st.core.q_s3)
+    }
+
+    pub fn local_disk_healthy(&self) -> bool {
+        self.state.lock().core.local_disk_healthy
     }
 
     /// Updates observed hot bytes when a chunk enters `ShufflePartitionStore` and opens the
     /// dual-watermark gate if `reserved_bytes >= high_watermark`.
     pub fn observe_hot_admit(&self, chunk_bytes: usize, pool_reserved_bytes: usize) -> bool {
-        let mut core = self.core.lock();
-        core.hot_mem_bytes = core.hot_mem_bytes.saturating_add(chunk_bytes);
-        let mem = core.mem_used().max(pool_reserved_bytes);
-        let opened = if !core.draining && mem >= core.cfg.high_watermark {
-            core.draining = true;
-            core.gate_peak_mem = mem;
-            core.drained_since_open = 0;
+        let mut st = self.state.lock();
+        let opened = st.core.admit_hot_runtime(chunk_bytes, pool_reserved_bytes);
+        if opened {
             self.metrics
                 .gate_opens_total
                 .fetch_add(1, Ordering::Relaxed);
-            true
-        } else {
-            false
-        };
+        }
         self.metrics
             .mem_bytes
             .fetch_add(chunk_bytes, Ordering::Relaxed);
@@ -943,137 +1190,133 @@ impl WorkerShuffleReservoir {
 
     /// Releases hot bytes when a chunk is reclaimed or dropped without going through drain.
     pub fn observe_hot_release(&self, chunk_bytes: usize, pool_reserved_bytes: usize) {
-        let mut core = self.core.lock();
-        core.hot_mem_bytes = core.hot_mem_bytes.saturating_sub(chunk_bytes);
-        let mem = core.mem_used().min(pool_reserved_bytes);
-        if core.draining && mem <= core.cfg.low_watermark {
-            core.draining = false;
-        }
+        let mut st = self.state.lock();
+        st.core
+            .release_hot_runtime(chunk_bytes, pool_reserved_bytes);
         sub_saturating_usize(&self.metrics.mem_bytes, chunk_bytes);
         self.cv.notify_all();
     }
 
-    /// Attempts to acquire a bounded local-disk or S3 write slot for draining `block_bytes`.
-    ///
-    /// - Prefers a local slot when `has_local_spill`, `!disk_over_80pct`, local disk is healthy,
-    ///   and `q_local < local_slots`.
-    /// - Immediately overflows to an S3 upload slot when local is ineligible (slot full, disk `>=
-    ///   80%`, `ENOSPC`, or no local spill) and `has_s3 && q_s3 < s3_slots`.
-    /// - Returns [`DrainRoute::Backpressure`] if all eligible slots are busy.
+    /// Attempts to acquire a bounded local-disk or S3 write slot for draining `block_bytes`,
+    /// returning an RAII [`DrainSlotGuard`] on admission or `None` under backpressure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Drain slot admission depends on independent topology, disk, pool, and forcing inputs"
+    )]
     pub fn try_acquire_drain_slot(
-        &self,
+        self: &Arc<Self>,
+        pool: &Arc<crate::MemoryPool>,
         block_bytes: usize,
         has_local_spill: bool,
         disk_over_80pct: bool,
         has_s3: bool,
         from_hot: bool,
-    ) -> DrainRoute {
-        let mut core = self.core.lock();
-        let local_ok = has_local_spill
-            && core.direct_topology
-            && core.local_disk_healthy
-            && !disk_over_80pct
-            && core.q_local < core.cfg.local_slots;
-        if local_ok {
-            if from_hot {
-                core.hot_mem_bytes = core.hot_mem_bytes.saturating_sub(block_bytes);
-            } else {
-                self.metrics
-                    .mem_bytes
-                    .fetch_add(block_bytes, Ordering::Relaxed);
-            }
-            core.inflight_local_bytes = core.inflight_local_bytes.saturating_add(block_bytes);
-            core.q_local += 1;
-            self.metrics
-                .inflight_local_slots
-                .fetch_add(1, Ordering::Relaxed);
-            return DrainRoute::Local;
+        force_drain: bool,
+    ) -> Option<DrainSlotGuard> {
+        let now = GlobalContext::current().monotonic_ns();
+        let mut st = self.state.lock();
+        if !st.core.local_disk_healthy
+            && st
+                .local_disk_unhealthy_since_ns
+                .is_some_and(|since| now.saturating_sub(since) >= LOCAL_DISK_RECOVERY_COOLDOWN_NS)
+        {
+            st.core.local_disk_healthy = true;
+            st.local_disk_unhealthy_since_ns = None;
         }
-        if has_s3 && core.q_s3 < core.cfg.s3_slots {
-            if from_hot {
-                core.hot_mem_bytes = core.hot_mem_bytes.saturating_sub(block_bytes);
-            } else {
+        let route = st.core.acquire_drain_slot_runtime(
+            block_bytes,
+            has_local_spill,
+            disk_over_80pct,
+            has_s3,
+            from_hot,
+            force_drain,
+        );
+        match route {
+            DrainRoute::Local => {
+                if !from_hot {
+                    self.metrics
+                        .mem_bytes
+                        .fetch_add(block_bytes, Ordering::Relaxed);
+                }
                 self.metrics
-                    .mem_bytes
-                    .fetch_add(block_bytes, Ordering::Relaxed);
+                    .inflight_local_slots
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(DrainSlotGuard {
+                    reservoir: Arc::clone(self),
+                    pool: Arc::clone(pool),
+                    route: DrainRoute::Local,
+                    block_bytes,
+                    settled: false,
+                })
             }
-            core.inflight_s3_bytes = core.inflight_s3_bytes.saturating_add(block_bytes);
-            core.q_s3 += 1;
-            self.metrics
-                .inflight_s3_slots
-                .fetch_add(1, Ordering::Relaxed);
-            return DrainRoute::S3;
+            DrainRoute::S3 => {
+                if !from_hot {
+                    self.metrics
+                        .mem_bytes
+                        .fetch_add(block_bytes, Ordering::Relaxed);
+                }
+                self.metrics
+                    .inflight_s3_slots
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(DrainSlotGuard {
+                    reservoir: Arc::clone(self),
+                    pool: Arc::clone(pool),
+                    route: DrainRoute::S3,
+                    block_bytes,
+                    settled: false,
+                })
+            }
+            DrainRoute::Backpressure => None,
         }
-        DrainRoute::Backpressure
     }
 
-    /// Marks local disk unhealthy (e.g. after `ENOSPC`) so subsequent drains route straight to S3.
+    /// Marks local disk unhealthy (e.g. after `ENOSPC`) so subsequent drains route straight to S3
+    /// until the cooldown window elapses.
     pub fn mark_local_disk_failed(&self) {
-        self.core.lock().local_disk_healthy = false;
+        let now = GlobalContext::current().monotonic_ns();
+        let mut st = self.state.lock();
+        st.core.local_disk_healthy = false;
+        st.local_disk_unhealthy_since_ns = Some(now);
         self.cv.notify_all();
     }
 
-    /// Releases a local write slot after its spill write completes (or fails).
-    pub fn release_local_slot(
+    fn finish_slot(
         &self,
+        route: DrainRoute,
         block_bytes: usize,
-        spilled_bytes: u64,
-        ok: bool,
+        outcome: SlotOutcome,
         pool_reserved_bytes: usize,
     ) {
-        let mut core = self.core.lock();
-        core.q_local = core.q_local.saturating_sub(1);
-        core.inflight_local_bytes = core.inflight_local_bytes.saturating_sub(block_bytes);
-        if ok {
-            core.local_disk_used = core.local_disk_used.saturating_add(spilled_bytes);
-            core.local_blocks = core.local_blocks.saturating_add(1);
-            if core.draining {
-                core.drained_since_open = core.drained_since_open.saturating_add(block_bytes);
+        let now = matches!(outcome, SlotOutcome::LocalDiskError)
+            .then(|| GlobalContext::current().monotonic_ns());
+        let mut st = self.state.lock();
+        st.core
+            .release_drain_slot_runtime(route, block_bytes, outcome, pool_reserved_bytes);
+        if let Some(ts) = now {
+            st.local_disk_unhealthy_since_ns = Some(ts);
+        }
+        match route {
+            DrainRoute::Local => {
+                if let SlotOutcome::Ok(spilled_bytes) = outcome {
+                    self.metrics
+                        .local_spill_bytes_total
+                        .fetch_add(spilled_bytes, Ordering::Relaxed);
+                }
+                sub_saturating_usize(&self.metrics.inflight_local_slots, 1);
             }
-            self.metrics
-                .local_spill_bytes_total
-                .fetch_add(spilled_bytes, Ordering::Relaxed);
-        } else {
-            core.local_disk_healthy = false;
-        }
-        let mem = core.mem_used().min(pool_reserved_bytes);
-        if core.draining && mem <= core.cfg.low_watermark {
-            core.draining = false;
-        }
-        sub_saturating_usize(&self.metrics.inflight_local_slots, 1);
-        sub_saturating_usize(&self.metrics.mem_bytes, block_bytes);
-        self.cv.notify_all();
-    }
-
-    /// Releases an S3 upload slot after its upload completes (or fails).
-    pub fn release_s3_slot(
-        &self,
-        block_bytes: usize,
-        uploaded_bytes: u64,
-        ok: bool,
-        pool_reserved_bytes: usize,
-    ) {
-        let mut core = self.core.lock();
-        core.q_s3 = core.q_s3.saturating_sub(1);
-        core.inflight_s3_bytes = core.inflight_s3_bytes.saturating_sub(block_bytes);
-        if ok {
-            core.s3_committed_bytes = core.s3_committed_bytes.saturating_add(uploaded_bytes);
-            core.remote_blocks = core.remote_blocks.saturating_add(1);
-            if core.draining {
-                core.drained_since_open = core.drained_since_open.saturating_add(block_bytes);
+            DrainRoute::S3 => {
+                if let SlotOutcome::Ok(uploaded_bytes) = outcome {
+                    self.metrics
+                        .s3_overflow_bytes_total
+                        .fetch_add(uploaded_bytes, Ordering::Relaxed);
+                    self.metrics
+                        .s3_overflow_blocks_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                sub_saturating_usize(&self.metrics.inflight_s3_slots, 1);
             }
-            self.metrics
-                .s3_overflow_bytes_total
-                .fetch_add(uploaded_bytes, Ordering::Relaxed);
-            self.metrics
-                .s3_overflow_blocks_total
-                .fetch_add(1, Ordering::Relaxed);
+            DrainRoute::Backpressure => {}
         }
-        let mem = core.mem_used().min(pool_reserved_bytes);
-        if core.draining && mem <= core.cfg.low_watermark {
-            core.draining = false;
-        }
-        sub_saturating_usize(&self.metrics.inflight_s3_slots, 1);
         sub_saturating_usize(&self.metrics.mem_bytes, block_bytes);
         self.cv.notify_all();
     }
@@ -1084,13 +1327,13 @@ impl WorkerShuffleReservoir {
         self.metrics
             .backpressure_waits_total
             .fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.core.lock();
+        let mut guard = self.state.lock();
         self.cv.wait_for(&mut guard, wait);
     }
 
     /// Wakes all producers waiting on slot or memory backpressure.
     pub fn notify_all(&self) {
-        let _guard = self.core.lock();
+        let _guard = self.state.lock();
         self.cv.notify_all();
     }
 }

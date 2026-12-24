@@ -659,7 +659,83 @@ fn g2_roster_excludes_tunnel_workers_when_direct_required() {
             .iter()
             .all(|a| !goose_exec::distributed::transport::is_tunnel_addr(a))
     );
+    // Single-worker tunnel cluster without remote shuffle runs locally (`is_single_worker()`) and
+    // must remain admissible.
+    let solo_tunnel = vec!["tunnel://solo-w1#1".to_owned()];
+    let solo_roster = StageRoster::new(&solo_tunnel, None);
+    assert_eq!(
+        solo_roster.workers_for(43, None, false).unwrap(),
+        solo_tunnel
+    );
     w1.stop();
+}
+
+#[test]
+fn r2_raii_slot_guard_cancel_safety_and_anti_livelock() {
+    // 1. P0-1 & P0-2 Trigger A: cancelling an attempt mid-drain must release slots via RAII without
+    //    poisoning `local_disk_healthy`, so subsequent queries on the same worker continue spilling
+    //    to local disk cleanly.
+    let pool = MemoryPool::new(128 * 1024);
+    let cfg = ShuffleReservoirConfig::with_limits(128 * 1024, u64::MAX, 1, 1);
+    let store = ShufflePartitionStore::with_reservoir_config(pool, true, cfg);
+    let local_spill = FaultyLocalSpillRuntime::new(None);
+    let cancelled = Arc::new(AtomicBool::new(true));
+    let cancelled_writer = store
+        .begin_attempt_with_overflow(9101, 101, 0, 2, Some(local_spill.clone()), None, cancelled)
+        .unwrap();
+    let err = cancelled_writer
+        .append_wire_outcome(0, Arc::new(vec![0x11u8; 8 * 1024]))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Cancelled);
+    drop(cancelled_writer);
+
+    // Subsequent healthy attempt on the SAME store without S3 must NOT livelock or see poisoned
+    // local disk health, even when local disk reports >= 80% utilization (P0-2 Trigger B).
+    local_spill.set_disk_usage(Some((90, 100)));
+    let ok_writer = store
+        .begin_attempt_with_overflow(
+            9102,
+            102,
+            0,
+            2,
+            Some(local_spill.clone()),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+    ok_writer
+        .append_wire_outcome(0, Arc::new(vec![0x22u8; 8 * 1024]))
+        .unwrap();
+    let table = ok_writer.seal().unwrap();
+    assert!(table.has_local_chunks);
+    assert!(table.remote_extents.is_empty());
+    store.clear_job(9101);
+    store.clear_job(9102);
+
+    // 2. P0-2 Trigger C: pool 100 KiB with 50 KiB hot (< 65%, gate closed) + incoming 60 KiB chunk
+    //    (> remaining 50 KiB) must force-drain hot chunks instead of livelocking.
+    let tight_pool = MemoryPool::new(100 * 1024);
+    let tight_cfg = ShuffleReservoirConfig::with_limits(100 * 1024, u64::MAX, 1, 1);
+    let tight_store = ShufflePartitionStore::with_reservoir_config(tight_pool, false, tight_cfg);
+    let tight_spill = FaultyLocalSpillRuntime::new(None);
+    let w = tight_store
+        .begin_attempt_with_overflow(
+            9103,
+            103,
+            0,
+            2,
+            Some(tight_spill),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+    w.append_wire_outcome(0, Arc::new(vec![0x33u8; 50 * 1024]))
+        .unwrap();
+    w.append_wire_outcome(1, Arc::new(vec![0x44u8; 60 * 1024]))
+        .unwrap();
+    let t = w.seal().unwrap();
+    assert!(t.has_local_chunks);
+    tight_store.clear_job(9103);
 }
 
 #[test]

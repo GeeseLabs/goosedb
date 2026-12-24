@@ -375,7 +375,8 @@ impl ControlPlane {
         let shuffle = goose_io::IoGlobalContext::current()
             .shuffle_metrics
             .snapshot();
-        let reservoir = goose_exec::ExecGlobalContext::current().shuffle_reservoir_snapshot();
+        let mut reservoir = goose_exec::ExecGlobalContext::current().shuffle_reservoir_snapshot();
+        reservoir.merge_add(&self.cluster.aggregate_worker_shuffle_reservoir());
         let speculation = goose_exec::ExecGlobalContext::current().speculation();
         let result_cache = self.result_cache.stats();
         for (name, help, value) in [

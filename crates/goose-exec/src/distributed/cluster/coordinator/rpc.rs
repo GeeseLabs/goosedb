@@ -398,15 +398,13 @@ pub(super) fn build_stage_outgoing_exchange(
     env: &TcpExecEnv<'_>,
     stream_overlap: bool,
 ) -> OutgoingExchange {
-    let tunnel_involved = (env.worker_addrs.len() > 1
-        && env
-            .worker_addrs
+    let tunnel_involved = env
+        .worker_addrs
+        .iter()
+        .any(|addr| crate::distributed::transport::is_tunnel_addr(addr))
+        || target_addrs
             .iter()
-            .any(|addr| crate::distributed::transport::is_tunnel_addr(addr)))
-        || (target_addrs.len() > 1
-            && target_addrs
-                .iter()
-                .any(|addr| crate::distributed::transport::is_tunnel_addr(addr)));
+            .any(|addr| crate::distributed::transport::is_tunnel_addr(addr));
     let forced_remote = env.shuffle_spec.cloned().or_else(|| {
         tunnel_involved
             .then(|| env.stages.auto_shuffle_spec.clone())

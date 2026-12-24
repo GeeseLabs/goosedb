@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use goose_ir::GlobalContext;
@@ -29,9 +30,18 @@ use crate::pool::MorselThreadPool;
 
 pub(crate) type PullPrefetchTask = Box<dyn FnOnce(bool) + Send>;
 
+const MAX_PENDING_SHUFFLE_CLEANUPS: usize = 4096;
+const MAX_SHUFFLE_CLEANUP_ATTEMPTS: u32 = 32;
+const MAX_SHUFFLE_CLEANUP_TTL_NS: u64 = 3_600_000_000_000;
+const SHUFFLE_CLEANUP_BASE_BACKOFF_NS: u64 = 1_000_000_000;
+const SHUFFLE_CLEANUP_MAX_BACKOFF_NS: u64 = 60_000_000_000;
+
 struct PendingShuffleCleanup {
     store: Arc<dyn goose_vector::ShuffleStore>,
     job_id: u64,
+    attempts: u32,
+    enqueued_ns: u64,
+    next_retry_ns: u64,
 }
 
 /// Execution services attached to a host context. Registries belong to the context;
@@ -51,6 +61,7 @@ pub struct ExecGlobalContext {
     speculation: Mutex<SpeculationCounters>,
     shuffle_reservoir_metrics: Arc<ShuffleReservoirMetrics>,
     pending_shuffle_cleanups: Mutex<VecDeque<PendingShuffleCleanup>>,
+    reconcile_shuffle_in_flight: AtomicBool,
 }
 
 impl ExecGlobalContext {
@@ -111,12 +122,22 @@ impl ExecGlobalContext {
 
     /// Defers remote shuffle job cleanup when immediate deletion fails (for example on S3 `503`).
     pub fn defer_shuffle_cleanup(&self, store: Arc<dyn goose_vector::ShuffleStore>, job_id: u64) {
+        let now = GlobalContext::current().monotonic_ns();
         let mut q = self.pending_shuffle_cleanups.lock();
         if !q
             .iter()
             .any(|item| item.job_id == job_id && Arc::ptr_eq(&item.store, &store))
         {
-            q.push_back(PendingShuffleCleanup { store, job_id });
+            while q.len() >= MAX_PENDING_SHUFFLE_CLEANUPS {
+                q.pop_front();
+            }
+            q.push_back(PendingShuffleCleanup {
+                store,
+                job_id,
+                attempts: 0,
+                enqueued_ns: now,
+                next_retry_ns: now.saturating_add(SHUFFLE_CLEANUP_BASE_BACKOFF_NS),
+            });
         }
         self.shuffle_reservoir_metrics
             .pending_cleanup_jobs
@@ -128,33 +149,86 @@ impl ExecGlobalContext {
         self.pending_shuffle_cleanups.lock().len()
     }
 
-    /// Idempotently retries deferred remote shuffle job cleanups until each succeeds.
-    /// Returns the number of jobs reconciled in this pass.
+    /// Idempotently retries all deferred remote shuffle job cleanups immediately (ignoring
+    /// exponential backoff), used on graceful shutdown and in deterministic tests.
     pub fn reconcile_shuffle_cleanup(&self) -> usize {
-        let items: Vec<PendingShuffleCleanup> = {
-            let mut q = self.pending_shuffle_cleanups.lock();
-            q.drain(..).collect()
-        };
-        if items.is_empty() {
-            self.shuffle_reservoir_metrics
-                .pending_cleanup_jobs
-                .store(0, Ordering::Relaxed);
+        self.reconcile_shuffle_cleanup_inner(false)
+    }
+
+    /// Idempotently retries deferred remote shuffle job cleanups whose exponential backoff has
+    /// elapsed, dropping entries that exceed retry/TTL bounds. Single-flight guarded so
+    /// concurrent ticks never pile up.
+    pub fn reconcile_shuffle_cleanup_due(&self) -> usize {
+        self.reconcile_shuffle_cleanup_inner(true)
+    }
+
+    fn reconcile_shuffle_cleanup_inner(&self, respect_backoff: bool) -> usize {
+        if self
+            .reconcile_shuffle_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return 0;
+        }
+        struct SingleFlightGuard<'a>(&'a AtomicBool);
+        impl Drop for SingleFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _flight = SingleFlightGuard(&self.reconcile_shuffle_in_flight);
+
+        let now = GlobalContext::current().monotonic_ns();
+        let mut due = Vec::new();
+        {
+            let mut q = self.pending_shuffle_cleanups.lock();
+            let count = q.len();
+            for _ in 0..count {
+                let Some(item) = q.pop_front() else {
+                    break;
+                };
+                if !respect_backoff || now >= item.next_retry_ns {
+                    due.push(item);
+                } else {
+                    q.push_back(item);
+                }
+            }
+            if due.is_empty() {
+                self.shuffle_reservoir_metrics
+                    .pending_cleanup_jobs
+                    .store(q.len(), Ordering::Relaxed);
+                return 0;
+            }
         }
         let mut reconciled = 0usize;
         let mut still_pending = Vec::new();
-        for item in items {
+        for mut item in due {
             if item.store.cleanup_job(item.job_id).is_ok() {
                 reconciled += 1;
                 self.shuffle_reservoir_metrics
                     .reconciled_cleanups_total
                     .fetch_add(1, Ordering::Relaxed);
             } else {
-                still_pending.push(item);
+                item.attempts = item.attempts.saturating_add(1);
+                let retry_now = GlobalContext::current().monotonic_ns();
+                let expired = item.attempts >= MAX_SHUFFLE_CLEANUP_ATTEMPTS
+                    || retry_now.saturating_sub(item.enqueued_ns) >= MAX_SHUFFLE_CLEANUP_TTL_NS;
+                if !expired {
+                    let shift = item.attempts.saturating_sub(1).min(6);
+                    let backoff = SHUFFLE_CLEANUP_BASE_BACKOFF_NS
+                        .saturating_mul(1u64 << shift)
+                        .min(SHUFFLE_CLEANUP_MAX_BACKOFF_NS);
+                    item.next_retry_ns = retry_now.saturating_add(backoff);
+                    still_pending.push(item);
+                }
             }
         }
         let mut q = self.pending_shuffle_cleanups.lock();
-        q.extend(still_pending);
+        for item in still_pending {
+            if q.len() < MAX_PENDING_SHUFFLE_CLEANUPS {
+                q.push_back(item);
+            }
+        }
         self.shuffle_reservoir_metrics
             .pending_cleanup_jobs
             .store(q.len(), Ordering::Relaxed);
@@ -175,6 +249,20 @@ impl ExecGlobalContext {
                 }
             })
             .clone()
+    }
+
+    /// Runs a background maintenance closure (such as deferred spill/shuffle cleanup
+    /// reconciliation) off the caller's async runtime threads on the shared shuffle drain pool.
+    pub fn spawn_background_reconcile(&self, work: impl FnOnce() + Send + 'static) {
+        let host = GlobalContext::current();
+        let task: PullPrefetchTask = Box::new(move |execute: bool| {
+            if !execute {
+                return;
+            }
+            let _host = host.enter();
+            work();
+        });
+        let _ = self.shuffle_drain_pool().push(task);
     }
 
     pub(crate) fn morsel_pool(&self) -> Arc<MorselThreadPool> {

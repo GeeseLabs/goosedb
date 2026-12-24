@@ -675,6 +675,8 @@ struct HeartbeatRequest {
     cpu_cores: Option<usize>,
     #[serde(default)]
     memory_budget_bytes: Option<u64>,
+    #[serde(default)]
+    shuffle_reservoir: Option<crate::cluster::WorkerShuffleReservoirStats>,
 }
 
 async fn route_request_with_peer(
@@ -1375,7 +1377,16 @@ async fn route_authorized_request(
                     parsed.cache,
                     parsed.memory_budget_bytes,
                 ) {
-                    Ok(entry) => HttpOut::json(200, &entry),
+                    Ok(entry) => {
+                        if let Some(reservoir) = parsed.shuffle_reservoir {
+                            control.cluster.set_worker_shuffle_reservoir(
+                                &parsed.worker_id,
+                                entry.generation,
+                                reservoir,
+                            );
+                        }
+                        HttpOut::json(200, &entry)
+                    }
                     Err(e) => HttpOut::error(&e),
                 }
             }

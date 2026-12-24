@@ -457,10 +457,10 @@ fn resolve_object_store_shuffle(
     config: &ExecutionConfig,
     worker_addrs: &[String],
 ) -> exn::Result<ResolvedShuffleSpec, DistributedError> {
-    let tunnel_only_multi = worker_addrs.len() > 1
-        && worker_addrs
-            .iter()
-            .any(|addr| crate::distributed::transport::is_tunnel_addr(addr));
+    let any_tunnel = worker_addrs
+        .iter()
+        .any(|addr| crate::distributed::transport::is_tunnel_addr(addr));
+    let tunnel_only_multi = worker_addrs.len() > 1 && any_tunnel;
     let configured_uri = config
         .shuffle_uri
         .as_deref()
@@ -479,20 +479,17 @@ fn resolve_object_store_shuffle(
             }))
         }
         crate::ShuffleMode::Auto => {
-            if tunnel_only_multi {
-                let uri = configured_uri.ok_or_else(|| {
-                    Exn::new(DistributedError::new(
-                        ErrorCode::InvalidSql,
-                        "Multi-worker queries on tunnel-only workers require --shuffle-uri (or a remote warehouse) for object-store shuffle",
-                    ))
-                })?;
+            if any_tunnel && let Some(uri) = configured_uri {
                 Ok(ResolvedShuffleSpec::Always(ObjectStoreShuffleSpec {
                     shuffle_uri: uri.to_owned(),
                     credentials: config.shuffle_credentials.clone(),
                 }))
-            } else if worker_addrs.len() > 1
-                && let Some(uri) = configured_uri
-            {
+            } else if tunnel_only_multi {
+                exn::bail!(DistributedError::new(
+                    ErrorCode::InvalidSql,
+                    "Multi-worker queries on tunnel-only workers require --shuffle-uri (or a remote warehouse) for object-store shuffle",
+                ));
+            } else if let Some(uri) = configured_uri {
                 Ok(ResolvedShuffleSpec::AutoMemoryOffload(
                     ObjectStoreShuffleSpec {
                         shuffle_uri: uri.to_owned(),
@@ -1179,7 +1176,7 @@ impl Coordinator {
             sink_runtime_override,
             membership,
             output,
-            2,
+            4,
         )
     }
 
@@ -1811,7 +1808,7 @@ impl Coordinator {
                 .collect();
         }
         let ((_, mut prof, mut bucket_stats), _, pull_tables) =
-            Self::run_tcp_fragment(input, pipeline, env, Some(out.clone()), None, scan_blooms)?;
+            Self::run_tcp_fragment(input, pipeline, env, Some(&mut out), None, scan_blooms)?;
         let key_ranges = bucket_stats
             .iter_mut()
             .find_map(|s| (!s.key_ranges.is_empty()).then(|| std::mem::take(&mut s.key_ranges)))
@@ -2303,7 +2300,7 @@ impl Coordinator {
         plan: &PhysicalPlan,
         pipeline: Option<super::stage_dag::PipelineEdge>,
         env: &TcpExecEnv<'_>,
-        outgoing: Option<OutgoingExchange>,
+        outgoing: Option<&mut OutgoingExchange>,
         sink: Option<TcpSink<'_>>,
         scan_blooms: &[StageScanBloom],
     ) -> Result<TcpStageResult, DistributedError> {
@@ -2318,7 +2315,7 @@ impl Coordinator {
         plan: &PhysicalPlan,
         pipeline: Option<super::stage_dag::PipelineEdge>,
         env: &TcpExecEnv<'_>,
-        outgoing: Option<OutgoingExchange>,
+        mut outgoing: Option<&mut OutgoingExchange>,
         sink: Option<TcpSink<'_>>,
         scan_blooms: &[StageScanBloom],
         parallel_sort: Option<&super::stage_dag::ParallelGlobalSortSpec>,
@@ -2335,13 +2332,15 @@ impl Coordinator {
             });
             needs_direct
         };
+        let single_worker_cluster = env.roster.is_single_worker();
         let has_remote_fallback =
             env.shuffle_spec.is_some() || env.stages.auto_shuffle_spec.is_some();
         let prod_requires_direct = pipeline
             .as_ref()
             .is_some_and(|p| plan_requires_direct(&p.plan));
         let cons_requires_direct = plan_requires_direct(plan);
-        let require_direct = prod_requires_direct || cons_requires_direct || !has_remote_fallback;
+        let require_direct = !single_worker_cluster
+            && (prod_requires_direct || cons_requires_direct || !has_remote_fallback);
         let mut workers = env
             .roster
             .workers_for(env.job_id, env.credit_job, require_direct)?;
@@ -2351,7 +2350,7 @@ impl Coordinator {
                 return Self::run_with_overlap_producer(
                     producer,
                     plan,
-                    outgoing,
+                    outgoing.as_deref().cloned(),
                     env,
                     sink,
                     scan_blooms,
@@ -2376,7 +2375,8 @@ impl Coordinator {
                 &producer.scan_blooms,
                 &live,
             )?;
-            let next_require_direct = plan_requires_direct(plan) || !has_remote_fallback;
+            let next_require_direct =
+                !single_worker_cluster && (plan_requires_direct(plan) || !has_remote_fallback);
             workers = env
                 .roster
                 .workers_for(env.job_id, env.credit_job, next_require_direct)?;
@@ -2385,12 +2385,12 @@ impl Coordinator {
             worker_addrs: &workers,
             ..*env
         };
-        let mut outgoing = outgoing;
-        // If this stage's discovered roster contains any tunnel-only worker, force its outgoing
-        // exchange onto remote object storage so downstream workers can read it reliably.
-        if workers.len() > 1
-            && workers.iter().any(|addr| is_tunnel_addr(addr))
-            && let Some(out) = outgoing.as_mut()
+        // If this stage's discovered roster contains any tunnel-only worker and a remote shuffle
+        // URI is configured (whether `workers.len() == 1` or `> 1`), force its outgoing exchange
+        // onto remote object storage and propagate the promoted descriptor back to the caller so
+        // downstream workers, Tier-1 coalescing, and `CompletedExchange` metadata stay consistent.
+        if workers.iter().any(|addr| is_tunnel_addr(addr))
+            && let Some(out) = outgoing.as_deref_mut()
             && out.object_store.is_none()
             && let Some(spec) = out
                 .overflow_object_store
@@ -2400,6 +2400,7 @@ impl Coordinator {
             out.object_store = Some(spec);
             out.stream_overlap = false;
             out.local_target_idx = None;
+            out.wire_compression = crate::ShuffleWireCompression::Always;
             env.stages.shuffle_used.store(true, Ordering::Release);
             env.stages.record_object_store_exchange(out.exchange_id);
         }
@@ -2503,7 +2504,7 @@ impl Coordinator {
         Self::dispatch_tcp(
             active_plan,
             &env,
-            outgoing,
+            outgoing.as_deref().cloned(),
             inputs,
             None,
             sink,

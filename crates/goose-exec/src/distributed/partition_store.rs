@@ -1423,6 +1423,11 @@ impl ShuffleAttemptWriter {
                 );
                 match reservation.try_grow(cap) {
                     Ok(()) => {
+                        let mut part = self.attempt.partitions[p_idx].lock();
+                        self.attempt.check_open()?;
+                        self.store
+                            .reservoir
+                            .observe_hot_admit(cap, self.store.pool.reserved_bytes());
                         let hot_guard = Arc::new(HotMemGuard {
                             reservoir: Arc::clone(&self.store.reservoir),
                             pool: Arc::clone(&self.store.pool),
@@ -1434,8 +1439,6 @@ impl ShuffleAttemptWriter {
                             _reservation: reservation,
                             _hot_guard: Arc::clone(&hot_guard),
                         });
-                        let mut part = self.attempt.partitions[p_idx].lock();
-                        self.attempt.check_open()?;
                         let prev_readable = part.readable_bytes;
                         part.push_chunk(
                             wire_len,
@@ -1447,9 +1450,6 @@ impl ShuffleAttemptWriter {
                         );
                         let advanced = part.readable_bytes > prev_readable;
                         drop(part);
-                        self.store
-                            .reservoir
-                            .observe_hot_admit(cap, self.store.pool.reserved_bytes());
                         if advanced {
                             self.attempt.notify_waiters();
                         }
@@ -1457,7 +1457,7 @@ impl ShuffleAttemptWriter {
                             && has_drain_tier
                             && self.store.reservoir.is_draining()
                         {
-                            self.try_dispatch_drains();
+                            self.try_dispatch_drains(0);
                         }
                         return Ok(SpillWriteOutcome::default());
                     }
@@ -1477,15 +1477,10 @@ impl ShuffleAttemptWriter {
                             continue;
                         }
                         if !self.attempt.consume_once && has_drain_tier {
-                            let dispatched = self.try_dispatch_drains();
-                            let has_inflight = *self.attempt.inflight_drains.lock() > 0;
-                            let has_hot = self
-                                .attempt
-                                .partitions
-                                .iter()
-                                .any(|p| p.lock().hot_bytes > 0);
-                            if (dispatched || has_inflight || has_hot)
-                                && cap <= self.store.pool.limit_bytes()
+                            let dispatched = self.try_dispatch_drains(cap);
+                            let has_inflight = *self.attempt.inflight_drains.lock() > 0
+                                || self.store.reservoir.has_inflight_slots();
+                            if (dispatched || has_inflight) && cap <= self.store.pool.limit_bytes()
                             {
                                 self.attempt.check_open()?;
                                 let wait = QueryDeadline::current().cap(Duration::from_millis(5));
@@ -1534,29 +1529,34 @@ impl ShuffleAttemptWriter {
         let block_bytes = bytes.len().max(1);
         let has_local = self.spill.is_some();
         let has_s3 = self.attempt.overflow_store.is_some();
-        let route = loop {
+        let mut slot_guard = loop {
             self.attempt.check_open()?;
             let over_80 = self.is_local_disk_over_80pct();
-            match self.store.reservoir.try_acquire_drain_slot(
+            if let Some(guard) = self.store.reservoir.try_acquire_drain_slot(
+                &self.store.pool,
                 block_bytes,
                 has_local,
                 over_80,
                 has_s3,
                 false,
+                true,
             ) {
-                DrainRoute::Local => break DrainRoute::Local,
-                DrainRoute::S3 => break DrainRoute::S3,
-                DrainRoute::Backpressure => {
-                    let wait = QueryDeadline::current().cap(Duration::from_millis(5));
-                    if wait.is_zero() {
-                        return Err(DistributedError::cancelled("Query deadline expired"));
-                    }
-                    self.store.reservoir.wait_for_slot_or_space(wait);
-                }
+                break guard;
             }
+            if !self.store.reservoir.has_inflight_slots() {
+                return Err(DistributedError::new(
+                    goose_ir::ErrorCode::QuotaExceeded,
+                    "No eligible shuffle spill tier available (local spill disk unavailable and no remote shuffle store)",
+                ));
+            }
+            let wait = QueryDeadline::current().cap(Duration::from_millis(5));
+            if wait.is_zero() {
+                return Err(DistributedError::cancelled("Query deadline expired"));
+            }
+            self.store.reservoir.wait_for_slot_or_space(wait);
         };
 
-        if route == DrainRoute::Local {
+        if slot_guard.route() == DrainRoute::Local {
             let spill = self.spill.as_ref().expect("local spill present");
             let shard_idx = p_idx % self.shards.len();
             let write_res = (|| -> Result<(usize, u64, bool), DistributedError> {
@@ -1581,12 +1581,7 @@ impl ShuffleAttemptWriter {
             })();
             match write_res {
                 Ok((chunk_idx, spilled_bytes, created_file)) => {
-                    self.store.reservoir.release_local_slot(
-                        block_bytes,
-                        spilled_bytes,
-                        true,
-                        self.store.pool.reserved_bytes(),
-                    );
+                    slot_guard.complete_ok(spilled_bytes);
                     let mut part = self.attempt.partitions[p_idx].lock();
                     self.attempt.check_open()?;
                     part.push_chunk(
@@ -1602,42 +1597,43 @@ impl ShuffleAttemptWriter {
                     });
                 }
                 Err(local_err) => {
-                    self.store.reservoir.release_local_slot(
-                        block_bytes,
-                        0,
-                        false,
-                        self.store.pool.reserved_bytes(),
-                    );
+                    if matches!(
+                        local_err.code,
+                        goose_ir::ErrorCode::Cancelled | goose_ir::ErrorCode::Timeout
+                    ) {
+                        slot_guard.complete_aborted();
+                        return Err(local_err);
+                    }
+                    slot_guard.complete_local_disk_error();
                     if !has_s3 {
                         return Err(local_err);
                     }
                     // Local disk hit ENOSPC or I/O failure: seamlessly fall back to S3 slot.
-                    loop {
+                    slot_guard = loop {
                         self.attempt.check_open()?;
-                        match self.store.reservoir.try_acquire_drain_slot(
+                        if let Some(guard) = self.store.reservoir.try_acquire_drain_slot(
+                            &self.store.pool,
                             block_bytes,
                             false,
                             true,
                             true,
                             false,
+                            true,
                         ) {
-                            DrainRoute::S3 => break,
-                            _ => {
-                                let wait = QueryDeadline::current().cap(Duration::from_millis(5));
-                                if wait.is_zero() {
-                                    return Err(DistributedError::cancelled(
-                                        "Query deadline expired",
-                                    ));
-                                }
-                                self.store.reservoir.wait_for_slot_or_space(wait);
-                            }
+                            break guard;
                         }
-                    }
+                        let wait = QueryDeadline::current().cap(Duration::from_millis(5));
+                        if wait.is_zero() {
+                            return Err(DistributedError::cancelled("Query deadline expired"));
+                        }
+                        self.store.reservoir.wait_for_slot_or_space(wait);
+                    };
                 }
             }
         }
 
-        // Write single chunk to S3 overflow object.
+        // Write single chunk to S3 overflow object (`slot_guard` releases the S3 slot on any
+        // early return, cancel, or error).
         let s3_store = self
             .attempt
             .overflow_store
@@ -1648,6 +1644,7 @@ impl ShuffleAttemptWriter {
             self.attempt.check_open()?;
             let idx = part.chunks.len();
             let offset = part.push_chunk(wire_len, ChunkLoc::Draining);
+            part.pending_spill_count += 1;
             (offset, idx)
         };
         let payload = ChunkPayload::from_owner(SharedVec(bytes));
@@ -1660,12 +1657,7 @@ impl ShuffleAttemptWriter {
         );
         match upload_res {
             Ok(ext) => {
-                self.store.reservoir.release_s3_slot(
-                    block_bytes,
-                    u64::from(ext.wire_len),
-                    true,
-                    self.store.pool.reserved_bytes(),
-                );
+                slot_guard.complete_ok(u64::from(ext.wire_len));
                 let mut part = self.attempt.partitions[p_idx].lock();
                 if let Some(c) = part.chunks.get_mut(chunk_idx) {
                     c.loc = ChunkLoc::RemoteOverflow;
@@ -1676,12 +1668,7 @@ impl ShuffleAttemptWriter {
                 Ok(SpillWriteOutcome::default())
             }
             Err(err) => {
-                self.store.reservoir.release_s3_slot(
-                    block_bytes,
-                    0,
-                    false,
-                    self.store.pool.reserved_bytes(),
-                );
+                slot_guard.complete_aborted();
                 Err(err)
             }
         }
@@ -1708,8 +1695,25 @@ impl ShuffleAttemptWriter {
 
     /// Dispatches contiguous hot blocks (up to `drain_block_bytes`) from the largest unconsumed
     /// partition into open local-disk or S3 write slots on the background drain pool.
+    /// When `needed_bytes > 0`, forces draining even below the `65%` watermark until the pool has
+    /// at least `needed_bytes` available.
     /// Returns `true` if at least one block was dispatched.
-    fn try_dispatch_drains(&self) -> bool {
+    fn try_dispatch_drains(&self, needed_bytes: usize) -> bool {
+        struct InflightDrainGuard {
+            attempt: Arc<AttemptPartitions>,
+            reservoir: Arc<WorkerShuffleReservoir>,
+        }
+        impl Drop for InflightDrainGuard {
+            fn drop(&mut self) {
+                let mut n = self.attempt.inflight_drains.lock();
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.attempt.drain_done_cv.notify_all();
+                }
+                self.reservoir.notify_all();
+            }
+        }
+
         let has_local = self.spill.is_some();
         let has_s3 = self.attempt.overflow_store.is_some();
         if !has_local && !has_s3 {
@@ -1719,7 +1723,8 @@ impl ShuffleAttemptWriter {
         let mut dispatched_any = false;
 
         loop {
-            if !self.store.reservoir.is_draining() && self.store.pool.available_bytes() > 0 {
+            let needs_space = needed_bytes > 0 && self.store.pool.available_bytes() < needed_bytes;
+            if !self.store.reservoir.is_draining() && !needs_space {
                 break;
             }
             if self.attempt.check_open().is_err() {
@@ -1769,22 +1774,23 @@ impl ShuffleAttemptWriter {
                 if block_mem == 0 {
                     break;
                 }
-                let route = self.store.reservoir.try_acquire_drain_slot(
+                let Some(slot_guard) = self.store.reservoir.try_acquire_drain_slot(
+                    &self.store.pool,
                     block_mem,
                     has_local,
                     disk_over_80,
                     has_s3,
                     true,
-                );
-                if route == DrainRoute::Backpressure {
+                    needs_space,
+                ) else {
                     break;
-                }
+                };
                 let start_offset = part.chunks[first_hot].byte_offset;
                 let last = &part.chunks[end - 1];
                 let end_offset = last.byte_offset.saturating_add(u64::from(last.byte_len));
                 let mut items: Vec<(usize, u64, ChunkLoc)> = Vec::with_capacity(end - first_hot);
-                for c_idx in first_hot..end {
-                    let prev = std::mem::replace(&mut part.chunks[c_idx].loc, ChunkLoc::Draining);
+                for (c_idx, chunk) in part.chunks.iter_mut().enumerate().take(end).skip(first_hot) {
+                    let prev = std::mem::replace(&mut chunk.loc, ChunkLoc::Draining);
                     match &prev {
                         ChunkLoc::HotWire { hot_guard, .. }
                         | ChunkLoc::HotLocal { hot_guard, .. } => {
@@ -1792,15 +1798,19 @@ impl ShuffleAttemptWriter {
                         }
                         _ => {}
                     }
-                    items.push((c_idx, part.chunks[c_idx].byte_offset, prev));
+                    items.push((c_idx, chunk.byte_offset, prev));
                 }
                 part.hot_bytes = part.hot_bytes.saturating_sub(block_mem);
                 part.pending_spill_count += items.len();
-                (route, block_mem, start_offset, end_offset, items)
+                (slot_guard, block_mem, start_offset, end_offset, items)
             };
 
-            let (route, block_mem, start_offset, end_offset, items) = extracted;
+            let (mut slot_guard, block_mem, start_offset, end_offset, items) = extracted;
             *self.attempt.inflight_drains.lock() += 1;
+            let inflight_guard = InflightDrainGuard {
+                attempt: Arc::clone(&self.attempt),
+                reservoir: Arc::clone(&self.store.reservoir),
+            };
             dispatched_any = true;
 
             let store = Arc::clone(&self.store);
@@ -1810,29 +1820,14 @@ impl ShuffleAttemptWriter {
             let deadline = QueryDeadline::current();
             let tenant = goose_ir::TenantTag::current();
 
+            // Both `inflight_guard` and `slot_guard` are constructed BEFORE pushing onto the
+            // drain pool so dropping an unexecuted task on pool shutdown or panicking inside the
+            // task always releases `inflight_drains`, `q_local`/`q_s3`, and `inflight_*_bytes`.
             let task: crate::global::PullPrefetchTask = Box::new(move |_execute: bool| {
-                struct InflightDrainGuard {
-                    attempt: Arc<AttemptPartitions>,
-                    reservoir: Arc<WorkerShuffleReservoir>,
-                }
-                impl Drop for InflightDrainGuard {
-                    fn drop(&mut self) {
-                        let mut n = self.attempt.inflight_drains.lock();
-                        *n = n.saturating_sub(1);
-                        if *n == 0 {
-                            self.attempt.drain_done_cv.notify_all();
-                        }
-                        self.reservoir.notify_all();
-                    }
-                }
-
+                let _inflight_guard = inflight_guard;
                 let _host = host_ctx.enter();
                 let _tenant = tenant.enter();
                 let _deadline = deadline.enter();
-                let _drain_guard = InflightDrainGuard {
-                    attempt: Arc::clone(&attempt),
-                    reservoir: Arc::clone(&store.reservoir),
-                };
 
                 // Materialize any `HotLocal` row batches into wire payloads before writing.
                 let mut wire_items: Vec<(usize, u64, ChunkPayload)> =
@@ -1850,21 +1845,7 @@ impl ShuffleAttemptWriter {
                                 let mut encoder = RowVectorChunkEncoder::default();
                                 if let Err(err) = encoder.try_push(&batch) {
                                     let dist_err = DistributedError::from_vector_value(&err);
-                                    if route == DrainRoute::Local {
-                                        store.reservoir.release_local_slot(
-                                            block_mem,
-                                            0,
-                                            false,
-                                            store.pool.reserved_bytes(),
-                                        );
-                                    } else {
-                                        store.reservoir.release_s3_slot(
-                                            block_mem,
-                                            0,
-                                            false,
-                                            store.pool.reserved_bytes(),
-                                        );
-                                    }
+                                    slot_guard.complete_aborted();
                                     attempt.record_drain_error(dist_err);
                                     return;
                                 }
@@ -1876,8 +1857,7 @@ impl ShuffleAttemptWriter {
                     }
                 }
 
-                let mut active_route = route;
-                if active_route == DrainRoute::Local {
+                if slot_guard.route() == DrainRoute::Local {
                     let local_res =
                         (|| -> Result<(Arc<dyn SpillFileReader>, u64), DistributedError> {
                             attempt.check_open()?;
@@ -1923,43 +1903,43 @@ impl ShuffleAttemptWriter {
                                 .fetch_add(written, Ordering::Relaxed);
                             attempt.async_spill_files.fetch_add(1, Ordering::Relaxed);
                             drop(wire_items);
-                            store.reservoir.release_local_slot(
-                                block_mem,
-                                written,
-                                true,
-                                store.pool.reserved_bytes(),
-                            );
+                            slot_guard.complete_ok(written);
                             return;
                         }
                         Err(local_err) => {
-                            store.reservoir.release_local_slot(
-                                block_mem,
-                                0,
-                                false,
-                                store.pool.reserved_bytes(),
-                            );
-                            if attempt.overflow_store.is_none()
-                                || local_err.code == goose_ir::ErrorCode::Cancelled
-                            {
+                            if matches!(
+                                local_err.code,
+                                goose_ir::ErrorCode::Cancelled | goose_ir::ErrorCode::Timeout
+                            ) {
+                                drop(wire_items);
+                                slot_guard.complete_aborted();
+                                attempt.record_drain_error(local_err);
+                                return;
+                            }
+                            slot_guard.complete_local_disk_error();
+                            if attempt.overflow_store.is_none() {
                                 drop(wire_items);
                                 attempt.record_drain_error(local_err);
                                 return;
                             }
                             // Failover the exact same block to an S3 upload slot on ENOSPC/disk
                             // error.
-                            loop {
+                            slot_guard = loop {
                                 if let Err(err) = attempt.check_open() {
                                     drop(wire_items);
                                     attempt.record_drain_error(err);
                                     return;
                                 }
-                                if store
-                                    .reservoir
-                                    .try_acquire_drain_slot(block_mem, false, true, true, false)
-                                    == DrainRoute::S3
-                                {
-                                    active_route = DrainRoute::S3;
-                                    break;
+                                if let Some(guard) = store.reservoir.try_acquire_drain_slot(
+                                    &store.pool,
+                                    block_mem,
+                                    false,
+                                    true,
+                                    true,
+                                    false,
+                                    true,
+                                ) {
+                                    break guard;
                                 }
                                 let wait = QueryDeadline::current().cap(Duration::from_millis(5));
                                 if wait.is_zero() {
@@ -1970,12 +1950,12 @@ impl ShuffleAttemptWriter {
                                     return;
                                 }
                                 store.reservoir.wait_for_slot_or_space(wait);
-                            }
+                            };
                         }
                     }
                 }
 
-                if active_route == DrainRoute::S3 {
+                if slot_guard.route() == DrainRoute::S3 {
                     let s3_res = (|| -> Result<RemoteBlockExtent, DistributedError> {
                         attempt.check_open()?;
                         let s3_store = attempt.overflow_store.as_ref().ok_or_else(|| {
@@ -2009,21 +1989,11 @@ impl ShuffleAttemptWriter {
                             }
                             attempt.remote_extents.lock().push(ext);
                             drop(wire_items);
-                            store.reservoir.release_s3_slot(
-                                block_mem,
-                                u64::from(ext.wire_len),
-                                true,
-                                store.pool.reserved_bytes(),
-                            );
+                            slot_guard.complete_ok(u64::from(ext.wire_len));
                         }
                         Err(err) => {
                             drop(wire_items);
-                            store.reservoir.release_s3_slot(
-                                block_mem,
-                                0,
-                                false,
-                                store.pool.reserved_bytes(),
-                            );
+                            slot_guard.complete_aborted();
                             attempt.record_drain_error(err);
                         }
                     }
@@ -2090,14 +2060,17 @@ impl ShuffleAttemptWriter {
         }
         let mem_bytes = row_charge.bytes().max(1);
         let logical_len = u32::try_from(compact.approx_memory_bytes().max(1)).unwrap_or(u32::MAX);
+        let mut part = self.attempt.partitions[p_idx].lock();
+        self.attempt.check_open()?;
+        self.store
+            .reservoir
+            .observe_hot_admit(mem_bytes, self.store.pool.reserved_bytes());
         let hot_guard = Arc::new(HotMemGuard {
             reservoir: Arc::clone(&self.store.reservoir),
             pool: Arc::clone(&self.store.pool),
             bytes: mem_bytes,
             transferred: AtomicBool::new(false),
         });
-        let mut part = self.attempt.partitions[p_idx].lock();
-        self.attempt.check_open()?;
         let prev_readable = part.readable_bytes;
         part.push_chunk(
             logical_len,
@@ -2112,9 +2085,6 @@ impl ShuffleAttemptWriter {
         );
         let advanced = part.readable_bytes > prev_readable;
         drop(part);
-        self.store
-            .reservoir
-            .observe_hot_admit(mem_bytes, self.store.pool.reserved_bytes());
         if advanced {
             self.attempt.notify_waiters();
         }
@@ -2176,6 +2146,11 @@ impl ShuffleAttemptWriter {
         for part_mu in &self.attempt.partitions {
             let mut part = part_mu.lock();
             for chunk in &mut part.chunks {
+                if matches!(chunk.loc, ChunkLoc::Draining) {
+                    return Err(DistributedError::internal(
+                        "Shuffle partition still contains an unsettled draining chunk at seal",
+                    ));
+                }
                 if let ChunkLoc::PendingSpill {
                     shard_idx,
                     chunk_idx,

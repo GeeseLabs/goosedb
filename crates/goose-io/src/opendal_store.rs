@@ -1957,6 +1957,173 @@ impl OpenDalObjectStore {
         Ok(deleted)
     }
 
+    /// Lists and aborts any in-progress S3 multipart uploads under `prefix_uri` (for example left
+    /// behind after worker `SIGKILL`, cancel races during `InitiateMultipartUpload`, or failed
+    /// `AbortMultipartUpload` 503 bursts). Returns the number of multipart uploads aborted.
+    pub(crate) async fn abort_s3_multipart_uploads(
+        &self,
+        prefix_uri: &str,
+    ) -> exn::Result<usize, IoError> {
+        use reqsign_core::SignRequest;
+
+        let parsed = parse_location(prefix_uri)?;
+        let ParsedScheme::S3 { ref bucket } = parsed.scheme else {
+            return Ok(0);
+        };
+        self.credentials
+            .location_policy()
+            .check_write_path(prefix_uri)?;
+        let resolved = self.credentials.lookup_enclosing_async(prefix_uri).await?;
+        let grant = resolved.as_deref().map(|(g, _)| g);
+        let endpoint_policy = grant
+            .map(ScopedGrant::endpoint_policy)
+            .unwrap_or(self.credentials.location_policy().http);
+        let prop = |keys: &[&str]| grant_prop(grant, keys);
+        let region = prop(&["s3.region", "client.region"]).unwrap_or("us-east-1");
+        let endpoint_opt = prop(&["s3.endpoint"]);
+        if let Some(ep) = endpoint_opt {
+            endpoint_policy.validate_http_url(ep)?;
+        }
+        let virtual_host = prop(&["s3.path-style-access"]).map_or_else(
+            || endpoint_opt.is_some_and(is_oss_endpoint),
+            |v| v.eq_ignore_ascii_case("false"),
+        );
+        let base_url = match endpoint_opt {
+            Some(ep) => {
+                let trimmed = ep.trim_end_matches('/');
+                if virtual_host {
+                    if let Some((scheme_part, rest)) = trimmed.split_once("://") {
+                        format!("{scheme_part}://{bucket}.{rest}")
+                    } else {
+                        format!("{trimmed}/{bucket}")
+                    }
+                } else {
+                    format!("{trimmed}/{bucket}")
+                }
+            }
+            None => format!("https://{bucket}.s3.{region}.amazonaws.com"),
+        };
+
+        let static_cred = match (prop(&["s3.access-key-id"]), prop(&["s3.secret-access-key"])) {
+            (Some(id), Some(secret)) => Some(reqsign_aws_v4::Credential {
+                access_key_id: id.to_owned(),
+                secret_access_key: secret.to_owned(),
+                session_token: prop(&["s3.session-token"]).map(str::to_owned),
+                expires_in: None,
+            }),
+            _ => None,
+        };
+        let cred = if let Some(c) = static_cred {
+            Some(c)
+        } else if let Some(resolver) = self.credentials.aws_workload() {
+            resolver.get().await.ok().map(|lease| lease.value)
+        } else {
+            None
+        };
+        let signer = reqsign_aws_v4::RequestSigner::new("s3", region);
+        let sign_ctx = reqsign_core::Context::new();
+        let client = self.http_scan_client();
+        let dir_prefix = format!("{}/", parsed.rel_key.trim_end_matches('/'));
+        let encoded_prefix = uri::percent_encode_uri_path(&dir_prefix);
+
+        let mut aborted = 0usize;
+        let mut key_marker: Option<String> = None;
+        let mut upload_id_marker: Option<String> = None;
+        for _ in 0..16 {
+            let mut list_url = format!("{base_url}/?uploads&prefix={encoded_prefix}");
+            if let Some(ref km) = key_marker {
+                list_url.push_str("&key-marker=");
+                list_url.push_str(&uri::percent_encode_uri_path(km));
+            }
+            if let Some(ref um) = upload_id_marker {
+                list_url.push_str("&upload-id-marker=");
+                list_url.push_str(&uri::percent_encode_uri_path(um));
+            }
+            let req = http::Request::builder()
+                .method(http::Method::GET)
+                .uri(&list_url)
+                .body(reqwest::Body::default())
+                .map_err(|e| IoError::internal(format!("Build ListMultipartUploads: {e}")))?;
+            let (mut parts, body) = req.into_parts();
+            if let Some(ref c) = cred {
+                signer
+                    .sign_request(&sign_ctx, &mut parts, Some(c), None)
+                    .await
+                    .map_err(|e| {
+                        IoError::auth_required(format!("Sign ListMultipartUploads: {e}"))
+                    })?;
+                parts.headers.remove(http::header::HOST);
+            }
+            let mut req = reqwest::Request::try_from(http::Request::from_parts(parts, body))
+                .map_err(|e| IoError::internal(format!("Convert ListMultipartUploads: {e}")))?;
+            *req.timeout_mut() = Some(DEFAULT_OP_TIMEOUT);
+            let resp = client
+                .execute(req)
+                .await
+                .map_err(|e| IoError::transport(format!("ListMultipartUploads failed: {e}")))?;
+            let status = resp.status().as_u16();
+            if matches!(status, 404 | 405 | 501) {
+                return Ok(aborted);
+            }
+            if !resp.status().is_success() {
+                exn::bail!(IoError::transport(format!(
+                    "ListMultipartUploads returned HTTP {status}"
+                )));
+            }
+            let xml = resp.text().await.map_err(|e| {
+                IoError::transport(format!("ListMultipartUploads body failed: {e}"))
+            })?;
+            let uploads = parse_s3_multipart_uploads(&xml);
+            for (key, upload_id) in &uploads {
+                if !key.starts_with(&dir_prefix) {
+                    continue;
+                }
+                let enc_key = uri::percent_encode_uri_path(key.trim_start_matches('/'));
+                let enc_uid = uri::percent_encode_uri_path(upload_id);
+                let abort_url = format!("{base_url}/{enc_key}?uploadId={enc_uid}");
+                let req = http::Request::builder()
+                    .method(http::Method::DELETE)
+                    .uri(&abort_url)
+                    .body(reqwest::Body::default())
+                    .map_err(|e| IoError::internal(format!("Build AbortMultipartUpload: {e}")))?;
+                let (mut parts, body) = req.into_parts();
+                if let Some(ref c) = cred {
+                    signer
+                        .sign_request(&sign_ctx, &mut parts, Some(c), None)
+                        .await
+                        .map_err(|e| {
+                            IoError::auth_required(format!("Sign AbortMultipartUpload: {e}"))
+                        })?;
+                    parts.headers.remove(http::header::HOST);
+                }
+                let mut req = reqwest::Request::try_from(http::Request::from_parts(parts, body))
+                    .map_err(|e| IoError::internal(format!("Convert AbortMultipartUpload: {e}")))?;
+                *req.timeout_mut() = Some(DEFAULT_OP_TIMEOUT);
+                let resp = client
+                    .execute(req)
+                    .await
+                    .map_err(|e| IoError::transport(format!("AbortMultipartUpload failed: {e}")))?;
+                let status = resp.status().as_u16();
+                if matches!(status, 200 | 204 | 404) {
+                    aborted += 1;
+                } else {
+                    exn::bail!(IoError::transport(format!(
+                        "AbortMultipartUpload returned HTTP {status}"
+                    )));
+                }
+            }
+            if !xml.contains("<IsTruncated>true</IsTruncated>") {
+                break;
+            }
+            key_marker = extract_xml_tag(&xml, "NextKeyMarker");
+            upload_id_marker = extract_xml_tag(&xml, "NextUploadIdMarker");
+            if key_marker.is_none() && upload_id_marker.is_none() {
+                break;
+            }
+        }
+        Ok(aborted)
+    }
+
     /// Reads the entire object at `key` in a single request.
     pub async fn read_all(&self, key: &str) -> exn::Result<Bytes, IoError> {
         self.read_whole(key, true).await
@@ -2308,4 +2475,40 @@ impl Drop for RemoteCommitArtifacts {
                 crate::object_store::run_cleanup_io(async move { store.delete_object(&key).await });
         }
     }
+}
+
+fn unescape_xml_text(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(unescape_xml_text(&xml[start..end]))
+}
+
+fn parse_s3_multipart_uploads(xml: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Upload>") {
+        let after_open = &rest[start + "<Upload>".len()..];
+        let Some(end) = after_open.find("</Upload>") else {
+            break;
+        };
+        let block = &after_open[..end];
+        if let (Some(key), Some(upload_id)) = (
+            extract_xml_tag(block, "Key"),
+            extract_xml_tag(block, "UploadId"),
+        ) {
+            out.push((key, upload_id));
+        }
+        rest = &after_open[end + "</Upload>".len()..];
+    }
+    out
 }
