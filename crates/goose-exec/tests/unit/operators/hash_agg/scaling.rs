@@ -641,7 +641,7 @@ fn adaptive_radix_cost_model_and_thresholds_scale_with_width_drivers_and_memory(
     let p2 = shared::compute_radix_partitions(2, 16, None);
     let p16 = shared::compute_radix_partitions(16, 16, None);
     let p64 = shared::compute_radix_partitions(64, 16, None);
-    assert!(p2 < p16 && p16 < p64);
+    assert_eq!((p2, p16, p64), (32, 128, 256));
     let tight = shared::compute_radix_partitions(16, 64, Some(4 * 1024 * 1024));
     assert!(tight < p16 && tight.is_power_of_two());
     assert_eq!(shared::compute_radix_partitions(16, 64, Some(65536)), 4);
@@ -690,7 +690,7 @@ fn buffered_rollup_sizes_partitions_from_rows_and_available_memory() {
     };
     assert_eq!(for_rows(16_384).num_partitions, 1);
     assert_eq!(for_rows(138_626).num_partitions, 16);
-    assert_eq!(for_rows(usize::MAX).num_partitions, 256);
+    assert_eq!(for_rows(usize::MAX).num_partitions, 128);
 
     let mut other = goose_exec::MemoryReservation::new(Some(pool.clone()), "other buffers");
     other.try_grow(pool.available_bytes() - (1 << 20)).unwrap();

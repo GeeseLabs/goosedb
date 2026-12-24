@@ -16,7 +16,6 @@
 use std::collections::HashSet;
 
 use goose_ir::AggFunc;
-use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::JoinType;
@@ -36,7 +35,6 @@ use goose_ir::properties::direct_slot;
 use goose_ir::split_conjunction;
 use goose_ir::transform_plan_down_infallible;
 
-use super::bindings::column_id;
 use crate::OptimizerRule;
 use crate::SUBTREE_JOIN_REDUCTIONS;
 
@@ -402,33 +400,64 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
             }
         }
         JoinType::Single
-            if matches!(input, LogicalPlan::Join { .. }) && on.is_empty() && rs.len() == 1 =>
+            if condition.is_none() && rs.len() == 1 && schema.len() == ls.len() + 1 =>
         {
-            let field = schema.fields.last()?;
-            let field_id = field.column_id();
-            if !field_id.is_bound() {
+            let field = schema.field(ls.len());
+            if !field.column_id().is_bound() {
                 return None;
             }
-            let (i, key) = predicates.iter().enumerate().find_map(|(i, p)| {
+            let output = input.schema();
+            // BETWEEN retains a single evaluation of its subject. Only split
+            // direct column references, for which repeated reads are harmless.
+            for i in (0..predicates.len()).rev() {
+                if let Expr::Between {
+                    expr,
+                    low,
+                    high,
+                    negated: false,
+                } = &predicates[i]
+                    && [expr, low, high]
+                        .iter()
+                        .all(|e| direct_slot(e, &output).is_some())
+                {
+                    let bounds = [
+                        expr.clone().gte(*low.clone()),
+                        expr.clone().lte(*high.clone()),
+                    ];
+                    predicates.splice(i..=i, bounds);
+                }
+            }
+            // Only a strict comparison in a top-level conjunct rejects the NULL
+            // from an empty scalar. Resolve both operands before moving it.
+            let (i, comparison) = predicates.iter().enumerate().find_map(|(i, p)| {
                 let Expr::BinaryExpr {
-                    left,
-                    op: BinaryOp::Eq,
-                    right,
-                    ..
+                    left, op, right, ..
                 } = p
                 else {
                     return None;
                 };
-                for (a, b) in [(left, right), (right, left)] {
-                    if column_id(b) == Some(field_id)
-                        && column_id(a).is_some_and(|k| ls.index_of_id(k).is_some())
-                        && a.data_type(&ls).ok()? == field.data_type
-                    {
-                        return Some((i, (**a).clone()));
-                    }
-                }
-                None
+                let l = slots[direct_slot(left, &output)?];
+                let r = slots[direct_slot(right, &output)?];
+                (op.is_comparison()
+                    && (l == ls.len()) != (r == ls.len())
+                    && schema.field(l).data_type == schema.field(r).data_type)
+                    .then(|| {
+                        (
+                            i,
+                            goose_ir::binary(
+                                col_ref(schema.field(l)),
+                                *op,
+                                col_ref(schema.field(r)),
+                            ),
+                        )
+                    })
             })?;
+            if !predicates[..i]
+                .iter()
+                .all(|p| super::bindings::total(p, &output))
+            {
+                return None;
+            }
             predicates.remove(i);
             // Evaluate the scalar exactly once, retaining Single's too-many-rows check.
             let scalar = LogicalPlan::Join {
@@ -438,12 +467,21 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
                 condition: None,
                 schema: Schema::new(vec![field.clone()]),
             };
-            LogicalPlan::Join {
+            let inner = LogicalPlan::Join {
                 left: left.clone(),
                 right: Box::new(scalar),
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                condition: Some(key.eq(col_ref(field))),
+                condition: Some(comparison),
                 schema: schema.clone(),
+            };
+            if matches!(input, LogicalPlan::Project { .. }) {
+                LogicalPlan::Project {
+                    input: Box::new(inner),
+                    exprs: slots.iter().map(|&i| col_ref(schema.field(i))).collect(),
+                    schema: output,
+                }
+            } else {
+                inner
             }
         }
         _ => return None,

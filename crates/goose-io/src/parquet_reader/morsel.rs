@@ -293,12 +293,26 @@ pub(super) fn select_local_prefetch_ranges(
     stages: &[FilterStage],
     morsel: &ParquetMorsel,
 ) -> exn::Result<Vec<crate::uring::ColumnRangeReq>, IoError> {
-    let cols = super::filter::select_prefetch_columns_with_feedback(
-        proj_indices,
-        stages,
-        morsel.num_rows.max(1),
-        morsel.filter_feedback.as_deref(),
-    );
+    // Local reads can defer sparse payload pages without a remote round trip.
+    let mut cols = Vec::with_capacity(stages.len() + proj_indices.len());
+    let mut combined_sel = 1.0;
+    for stage in stages {
+        combined_sel *= morsel
+            .filter_feedback
+            .as_ref()
+            .and_then(|fb| fb.observed_pass_rate(stage.col_idx))
+            .unwrap_or(stage.est_selectivity);
+        if !cols.contains(&stage.col_idx) {
+            cols.push(stage.col_idx);
+        }
+    }
+    if combined_sel >= 0.05 {
+        for &col in proj_indices {
+            if !cols.contains(&col) {
+                cols.push(col);
+            }
+        }
+    }
     let mut reqs = Vec::with_capacity(cols.len());
     for col_idx in cols {
         let (start, len) = rg_meta.column(col_idx).byte_range();

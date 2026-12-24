@@ -2287,3 +2287,105 @@ fn negative_guard_local_having_skips_binding_domain() {
         result.render_trace(&options)
     );
 }
+
+#[test]
+fn projected_scalar_comparison_requires_null_rejection() {
+    let left = bound_scan("l", &[(1, "k", DataType::Int64, false)]);
+    let right = bound_scan("r", &[(2, "v", DataType::Int64, true)]);
+    let schema = left.schema().merge(&right.schema());
+    let projected = LogicalPlan::Project {
+        exprs: schema.fields.iter().rev().map(col_ref).collect(),
+        schema: Schema::new(schema.fields.iter().rev().cloned().collect()),
+        input: Box::new(LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            kind: goose_ir::JoinKind::Regular(JoinType::Single),
+            condition: None,
+            schema,
+        }),
+    };
+    let trace = |predicate| {
+        let options = TraceOptions::default()
+            .with_facts(true)
+            .with_verify(true)
+            .with_all_passes(true)
+            .with_why_not("JoinReductions");
+        let plan = LogicalPlan::Filter {
+            input: Box::new(projected.clone()),
+            predicate,
+        };
+        let result = Optimizer::with_rules(
+            vec![Box::new(
+                goose_optimizer::test_utils::join_reductions::JoinReductions,
+            )],
+            1,
+        )
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+        assert!(!result.has_verify_errors());
+        result.render_trace(&options)
+    };
+    let v = col_ref(projected.schema().field(0));
+    let comparison = v.clone().lt(col_ref(projected.schema().field(1)));
+    insta::assert_snapshot!(trace(comparison.clone()), @r"
+== Initial Logical Plan == [verify: ok]
+Filter: (v < k)
+│ facts: fallible
+└─ Project: [v, k]
+   │ facts: fallible
+   └─ Join (Single): on=[]
+      │ facts: fallible
+      ├─ TableScan: l projection=[*]
+      └─ TableScan: r projection=[*]
+
+== Optimization Passes ==
+[main iter 0] JoinReductions (APPLIED) [verify: ok]
+Project: [v, k]
+│ facts: fallible
+└─ Join (Inner): on=[], filter=(v < k)
+   │ facts: fallible
+   ├─ TableScan: l projection=[*]
+   └─ Join (Single): on=[]
+      │ facts: rows=1..=1, fallible
+      ├─ Values: 1 rows, schema=[]
+      │    facts: rows=1..=1
+      └─ TableScan: r projection=[*]
+
+== Final Logical Plan == [verify: ok]
+Project: [v, k]
+│ facts: fallible
+└─ Join (Inner): on=[], filter=(v < k)
+   │ facts: fallible
+   ├─ TableScan: l projection=[*]
+   └─ Join (Single): on=[]
+      │ facts: rows=1..=1, fallible
+      ├─ Values: 1 rows, schema=[]
+      │    facts: rows=1..=1
+      └─ TableScan: r projection=[*]
+    ");
+    insta::assert_snapshot!(trace(comparison.or(Expr::IsNull(Box::new(v)))), @r"
+== Initial Logical Plan == [verify: ok]
+Filter: ((v < k) OR (v IS NULL))
+│ facts: fallible
+└─ Project: [v, k]
+   │ facts: fallible
+   └─ Join (Single): on=[]
+      │ facts: fallible
+      ├─ TableScan: l projection=[*]
+      └─ TableScan: r projection=[*]
+
+== Optimization Passes ==
+[main iter 0] JoinReductions (unchanged) -- why-not: 1 join(s) present (outer=0), no unique keys proven to justify join elimination or narrowing
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+Filter: ((v < k) OR (v IS NULL))
+│ facts: fallible
+└─ Project: [v, k]
+   │ facts: fallible
+   └─ Join (Single): on=[]
+      │ facts: fallible
+      ├─ TableScan: l projection=[*]
+      └─ TableScan: r projection=[*]
+    ");
+}

@@ -21,6 +21,7 @@ use goose_ir::BinaryOp;
 
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::pool::MorselThreadPool;
 
 pub struct Extrema {
     pub minimum: AtomicI64,
@@ -127,7 +128,7 @@ impl WitnessSlotValue for [NotEqState; 2] {
     }
 }
 
-pub(super) trait DualWitnessValue: WitnessSlotValue {
+pub(super) trait DualWitnessValue: WitnessSlotValue + Send + Sync {
     fn observe_pair(&self, lo0: i64, hi0: i64, lo1: i64, hi1: i64);
     fn observe_first(&self, value: i64);
     fn observe_second(&self, value: i64);
@@ -207,6 +208,7 @@ pub struct WitnessGroups<V> {
     pub slots: Vec<(i64, V)>,
     zero: Option<V>,
     count: usize,
+    bounds: (i64, i64),
 }
 
 impl<V> Default for WitnessGroups<V> {
@@ -215,6 +217,7 @@ impl<V> Default for WitnessGroups<V> {
             slots: Vec::new(),
             zero: None,
             count: 0,
+            bounds: (i64::MAX, i64::MIN),
         }
     }
 }
@@ -263,14 +266,7 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
                 ExecError::memory_limit_exceeded("Candidate join index exceeds headroom")
             })?;
         charge.try_grow(bytes)?;
-        let mut next = Vec::new();
-        if next.try_reserve_exact(slots).is_err() {
-            charge.shrink(bytes);
-            exn::bail!(ExecError::memory_limit_exceeded(
-                "Candidate join index allocation refused"
-            ));
-        }
-        next.resize_with(slots, || (0, V::empty()));
+        let mut next = Self::allocate(slots).inspect_err(|_| charge.shrink(bytes))?;
         for (key, extrema) in self.slots.drain(..).filter(|(key, _)| *key != 0) {
             let pos = Self::position(&next, key);
             next[pos] = (key, extrema);
@@ -280,28 +276,42 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
         Ok(())
     }
 
+    fn allocate(slots: usize) -> exn::Result<Vec<(i64, V)>, ExecError> {
+        let mut next = Vec::new();
+        if next.try_reserve_exact(slots).is_err() {
+            exn::bail!(ExecError::memory_limit_exceeded(
+                "Candidate join index allocation refused"
+            ));
+        }
+        next.resize_with(slots, || (0, V::empty()));
+        Ok(next)
+    }
+
     pub fn insert(
         &mut self,
         key: i64,
         budget: usize,
         charge: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
+        if key != 0 && self.count >= self.slots.len() / 4 * 3 && self.get(&key).is_none() {
+            self.reserve(self.count + 1, budget, charge)?;
+        }
+        self.insert_reserved(key);
+        Ok(())
+    }
+
+    fn insert_reserved(&mut self, key: i64) {
+        self.bounds.0 = self.bounds.0.min(key);
+        self.bounds.1 = self.bounds.1.max(key);
         if key == 0 {
             self.zero.get_or_insert_with(V::empty);
-            return Ok(());
-        }
-        if self.count >= self.slots.len() / 4 * 3 {
-            if self.get(&key).is_some() {
-                return Ok(());
-            }
-            self.reserve(self.count + 1, budget, charge)?;
+            return;
         }
         let pos = Self::position(&self.slots, key);
         if self.slots[pos].0 == 0 {
             self.slots[pos].0 = key;
             self.count += 1;
         }
-        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -322,10 +332,88 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
     }
 }
 
+pub(super) const SHARDS: usize = 64;
+
+#[inline]
+pub(super) fn shard(key: i64) -> usize {
+    (goose_ir::hash::hash_u64(key as u64) >> (64 - SHARDS.ilog2())) as usize
+}
+
+/// Small or spilled streams keep a single incrementally grown table.
+pub struct Sharded<V>(Vec<WitnessGroups<V>>);
+
+impl<V> Default for Sharded<V> {
+    fn default() -> Self {
+        Self(vec![WitnessGroups::default()])
+    }
+}
+
+impl<V: WitnessSlotValue + Send + Sync> Sharded<V> {
+    pub(super) fn build(
+        buckets: &[[Vec<i64>; SHARDS]],
+        budget: usize,
+        charge: &mut MemoryReservation,
+        check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
+    ) -> exn::Result<Self, ExecError> {
+        let mut sizes = [0; SHARDS];
+        let mut bytes = 0usize;
+        for (i, slots) in sizes.iter_mut().enumerate() {
+            let rows = buckets.iter().map(|b| b[i].len()).sum();
+            if rows != 0 {
+                *slots = WitnessGroups::<V>::slots_for(rows).unwrap_or(usize::MAX);
+                bytes = bytes.saturating_add(slots.saturating_mul(size_of::<(i64, V)>()));
+            }
+        }
+        if bytes > budget {
+            exn::bail!(ExecError::memory_limit_exceeded(
+                "Candidate join index exceeds headroom"
+            ));
+        }
+        charge.try_grow(bytes)?;
+        let pool = MorselThreadPool::global();
+        let shards = pool.map(SHARDS, pool.num_workers(), |i| {
+            check()?;
+            let mut group = WitnessGroups {
+                slots: WitnessGroups::allocate(sizes[i])?,
+                ..Default::default()
+            };
+            for batch in buckets {
+                for &key in &batch[i] {
+                    group.insert_reserved(key);
+                }
+            }
+            Ok(group)
+        });
+        Ok(Self(
+            shards.into_iter().collect::<exn::Result<_, ExecError>>()?,
+        ))
+    }
+
+    #[inline]
+    pub fn get(&self, key: &i64) -> Option<&V> {
+        self.0[shard(*key) & (self.0.len() - 1)].get(key)
+    }
+
+    fn bounds(&self) -> (i64, i64) {
+        self.0.iter().fold((i64::MAX, i64::MIN), |(lo, hi), g| {
+            (lo.min(g.bounds.0), hi.max(g.bounds.1))
+        })
+    }
+
+    fn visit(&self, f: impl Fn(i64) + Sync) {
+        let visit = |i: usize| self.0[i].keys().for_each(&f);
+        if self.0.len() == 1 {
+            visit(0);
+        } else {
+            MorselThreadPool::global().scope(self.0.len(), &visit);
+        }
+    }
+}
+
 pub enum WitnessTable {
-    Single(WitnessGroups<Extrema>),
-    Dual(WitnessGroups<[Extrema; 2]>),
-    DualNotEq(WitnessGroups<[NotEqState; 2]>),
+    Single(Sharded<Extrema>),
+    Dual(Sharded<[Extrema; 2]>),
+    DualNotEq(Sharded<[NotEqState; 2]>),
 }
 
 impl WitnessTable {
@@ -336,31 +424,33 @@ impl WitnessTable {
         charge: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
         match self {
-            Self::Single(g) => g.insert(key, budget, charge),
-            Self::Dual(g) => g.insert(key, budget, charge),
-            Self::DualNotEq(g) => g.insert(key, budget, charge),
+            Self::Single(g) => g.0[0].insert(key, budget, charge),
+            Self::Dual(g) => g.0[0].insert(key, budget, charge),
+            Self::DualNotEq(g) => g.0[0].insert(key, budget, charge),
         }
     }
 
     pub(crate) fn len(&self) -> usize {
         match self {
-            Self::Single(g) => g.len(),
-            Self::Dual(g) => g.len(),
-            Self::DualNotEq(g) => g.len(),
+            Self::Single(g) => g.0.iter().map(WitnessGroups::len).sum(),
+            Self::Dual(g) => g.0.iter().map(WitnessGroups::len).sum(),
+            Self::DualNotEq(g) => g.0.iter().map(WitnessGroups::len).sum(),
         }
     }
 
     pub(super) fn key_bounds(&self) -> (i64, i64) {
         match self {
-            Self::Single(g) => g
-                .keys()
-                .fold((i64::MAX, i64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v))),
-            Self::Dual(g) => g
-                .keys()
-                .fold((i64::MAX, i64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v))),
-            Self::DualNotEq(g) => g
-                .keys()
-                .fold((i64::MAX, i64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v))),
+            Self::Single(g) => g.bounds(),
+            Self::Dual(g) => g.bounds(),
+            Self::DualNotEq(g) => g.bounds(),
+        }
+    }
+
+    pub(super) fn visit(&self, f: impl Fn(i64) + Sync) {
+        match self {
+            Self::Single(g) => g.visit(f),
+            Self::Dual(g) => g.visit(f),
+            Self::DualNotEq(g) => g.visit(f),
         }
     }
 }
