@@ -668,6 +668,34 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
         }
     }
 
+    pub(crate) fn visit_backing_classified(
+        &self,
+        parent_exclusive: bool,
+        visit: &mut impl FnMut(usize, usize, bool),
+    ) {
+        match &self.backing {
+            BufferBacking::Owned(raw) => {
+                let elem_size = std::mem::size_of::<T>();
+                if raw.cap != 0 && elem_size != 0 {
+                    visit(
+                        raw.ptr.as_ptr() as usize,
+                        raw.layout.size(),
+                        parent_exclusive && Arc::strong_count(raw) == 1,
+                    );
+                }
+            }
+            BufferBacking::SharedSlab(slab) => {
+                if slab.cap != 0 {
+                    visit(
+                        slab.ptr.as_ptr() as usize,
+                        slab.layout.size(),
+                        parent_exclusive && Arc::strong_count(slab) == 1,
+                    );
+                }
+            }
+        }
+    }
+
     pub fn as_ptr(&self) -> *const T {
         if self.len == 0 {
             NonNull::<T>::dangling().as_ptr()

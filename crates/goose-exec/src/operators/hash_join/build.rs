@@ -2118,6 +2118,7 @@ impl HashJoinTable {
             .saturating_add(index_bytes);
         let cur = self._reservation.bytes();
         self._reservation.shrink(cur.saturating_sub(next));
+        self._reservation.flush_slack();
     }
 
     /// O(1) structural check returning `(original_right_key_col, key_data_type)` when this table

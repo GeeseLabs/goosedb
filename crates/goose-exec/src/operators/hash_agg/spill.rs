@@ -361,17 +361,17 @@ impl AggSpillCoordinator {
             if let Some(batch) = batch {
                 let precharged = if !spilling.load(Ordering::Relaxed) && batch.active_rows() > 0 {
                     crate::spill_buffer::try_precharge_batch(
-                        &batch,
+                        batch,
                         pool.clone(),
                         "HashAggOutput",
                         true,
                         None,
                     )?
                 } else {
-                    None
+                    crate::spill_buffer::PrechargedBatch::uncharged(batch)
                 };
                 let mut guard = buffer.lock();
-                guard.push_precharged(batch, precharged)?;
+                guard.push_precharged(precharged)?;
                 if guard.is_spilling() {
                     spilling.store(true, Ordering::Relaxed);
                 }

@@ -28,6 +28,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::spill_buffer::BatchStream;
+use crate::spill_buffer::PrechargedBatch;
 use crate::spill_buffer::SpillableBatchBuffer;
 use crate::spill_buffer::try_precharge_batch;
 
@@ -704,19 +705,19 @@ pub fn execute(
                 let row_batch = emit(batch)?;
                 let precharged = if precharge && row_batch.active_rows() > 0 {
                     try_precharge_batch(
-                        &row_batch,
+                        row_batch,
                         out_pool.clone(),
                         out_label,
                         out_allow_spill,
                         wave_budget.as_ref(),
                     )?
                 } else {
-                    None
+                    PrechargedBatch::uncharged(row_batch)
                 };
-                Ok(vec![(row_batch, precharged)])
+                Ok(vec![precharged])
             })?;
-            for (row_batch, precharged) in emitted {
-                output.push_precharged(row_batch, precharged)?;
+            for precharged in emitted {
+                output.push_precharged(precharged)?;
             }
             offset = end;
         }

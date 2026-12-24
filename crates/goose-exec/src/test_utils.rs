@@ -251,6 +251,52 @@ pub mod memory_pool {
         crate::memory_pool::spill_partitions(volume, pool)
     }
 
+    pub fn compute_scan_slot_bytes(
+        target_bytes: usize,
+        limit_bytes: usize,
+        available_bytes: usize,
+        effective_drivers: usize,
+        scan_width: usize,
+        batch_size: usize,
+        deferred: bool,
+    ) -> (usize, usize) {
+        crate::engine::pipeline::compute_scan_slot_bytes(
+            target_bytes,
+            limit_bytes,
+            available_bytes,
+            effective_drivers,
+            scan_width,
+            batch_size,
+            deferred,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Test helper mirrors table_scan::compute_scan_headroom_and_rows"
+    )]
+    pub fn compute_scan_headroom_and_rows(
+        target_bytes: usize,
+        max_bytes: usize,
+        decoder_slot: usize,
+        pool_available_bytes: Option<usize>,
+        charge_bytes: usize,
+        effective_drivers: usize,
+        scan_width: usize,
+        batch_size: usize,
+    ) -> (usize, usize) {
+        crate::engine::pipeline::compute_scan_headroom_and_rows(
+            target_bytes,
+            max_bytes,
+            decoder_slot,
+            pool_available_bytes,
+            charge_bytes,
+            effective_drivers,
+            scan_width,
+            batch_size,
+        )
+    }
+
     pub trait MemoryPoolTestExt {
         fn spill_arbiter_ref(&self) -> &Arc<SpillArbiter>;
         fn for_execution(parent: Option<&Arc<Self>>, limit: Option<usize>) -> Arc<Self>;
@@ -265,6 +311,7 @@ pub mod memory_pool {
             self: &Arc<Self>,
         ) -> Option<goose_vector::eval_memory::EvalMemoryScope>;
         fn live_slab_count(&self) -> usize;
+        fn reservation_max_quantum(&self) -> usize;
     }
 
     impl MemoryPoolTestExt for MemoryPool {
@@ -301,10 +348,16 @@ pub mod memory_pool {
         fn live_slab_count(&self) -> usize {
             self.live_slab_count()
         }
+
+        fn reservation_max_quantum(&self) -> usize {
+            self.reservation_max_quantum()
+        }
     }
 
     pub trait MemoryReservationTestExt {
         fn releasable_charge(&self) -> usize;
+        fn slack_bytes(&self) -> usize;
+        fn exclusive_bytes(&self) -> usize;
         fn pool(&self) -> Option<&Arc<MemoryPool>>;
         fn sync_shared_slabs(&mut self, next: SharedSlabs) -> exn::Result<(), ExecError>;
         fn resize_state(&mut self, private: usize, next: SharedSlabs)
@@ -315,6 +368,17 @@ pub mod memory_pool {
             slabs: SharedSlabs,
             donor: Option<&mut Self>,
         ) -> exn::Result<(), ExecError>;
+        fn charge_batch_with_exclusive(
+            &mut self,
+            private: usize,
+            exclusive: usize,
+            slabs: SharedSlabs,
+            donor: Option<&mut Self>,
+        ) -> exn::Result<(), ExecError>;
+        fn promote_exclusive_slabs(
+            &mut self,
+            batch: &goose_vector::RowVector,
+        ) -> exn::Result<(), ExecError>;
         fn shrink_to(&mut self, private: usize, live_slabs: SharedSlabs);
         fn clear(&mut self);
     }
@@ -322,6 +386,14 @@ pub mod memory_pool {
     impl MemoryReservationTestExt for MemoryReservation {
         fn releasable_charge(&self) -> usize {
             self.releasable_charge()
+        }
+
+        fn slack_bytes(&self) -> usize {
+            self.slack_bytes()
+        }
+
+        fn exclusive_bytes(&self) -> usize {
+            self.exclusive_bytes()
         }
 
         fn pool(&self) -> Option<&Arc<MemoryPool>> {
@@ -347,6 +419,23 @@ pub mod memory_pool {
             donor: Option<&mut Self>,
         ) -> exn::Result<(), ExecError> {
             self.charge_batch(private, slabs, donor)
+        }
+
+        fn charge_batch_with_exclusive(
+            &mut self,
+            private: usize,
+            exclusive: usize,
+            slabs: SharedSlabs,
+            donor: Option<&mut Self>,
+        ) -> exn::Result<(), ExecError> {
+            self.charge_batch_with_exclusive(private, exclusive, slabs, donor)
+        }
+
+        fn promote_exclusive_slabs(
+            &mut self,
+            batch: &goose_vector::RowVector,
+        ) -> exn::Result<(), ExecError> {
+            self.promote_exclusive_slabs(batch)
         }
 
         fn shrink_to(&mut self, private: usize, live_slabs: SharedSlabs) {

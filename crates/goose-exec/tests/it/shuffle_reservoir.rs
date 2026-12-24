@@ -1330,3 +1330,73 @@ fn dump_rust_shuffle_traces_for_lean_verifier() {
     assert!(valid.len() >= 5);
     assert!(invalid.len() >= 3);
 }
+
+#[test]
+fn hot_local_admits_up_to_65pct_high_watermark_and_respects_45pct_drain_hysteresis() {
+    let _host = goose_ir::GlobalContext::isolated().build().enter();
+    let limit = 256 * 1024;
+    let pool = MemoryPool::new(limit);
+    let cfg = ShuffleReservoirConfig::with_limits(limit, u64::MAX, 2, 2);
+    assert_eq!(cfg.high_watermark, limit * 65 / 100);
+    assert_eq!(cfg.low_watermark, limit * 45 / 100);
+    let store = ShufflePartitionStore::with_reservoir_config(pool.clone(), false, cfg);
+    let local_spill = FaultyLocalSpillRuntime::new(None);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let job_id = 9099;
+
+    let writer = store
+        .begin_attempt_with_overflow(job_id, 101, 0, 2, Some(local_spill), None, cancelled)
+        .unwrap();
+
+    // Pin 40% of the pool (strictly above the old 25% cap, safely below the 65% high watermark).
+    let mut pin = goose_exec::MemoryReservation::new(Some(pool.clone()), "pin_40pct");
+    pin.try_grow(limit * 40 / 100).unwrap();
+
+    let batch = i64_batch(&(0..128).collect::<Vec<_>>(), &(0..128).collect::<Vec<_>>());
+    assert!(
+        writer.try_append_local_rows(0, &batch).unwrap(),
+        "HotLocal must admit zero-copy batches in the 25%..65% reservoir band"
+    );
+
+    // Pin right below high watermark so charging `batch` reaches `>= high_watermark`: HotLocal
+    // must reject even at the exact `== high_watermark` boundary (aligned with ShuffleProtocol).
+    let batch_charge = {
+        let before = pool.reserved_bytes();
+        let probe = goose_exec::test_utils::spill_buffer::charge_batch(
+            &batch.compact(),
+            Some(pool.clone()),
+            "probe",
+            None,
+        )
+        .unwrap();
+        let delta = pool.reserved_bytes() - before;
+        drop(probe);
+        delta
+    };
+    let exact_fill = cfg
+        .high_watermark
+        .saturating_sub(pool.reserved_bytes())
+        .saturating_sub(batch_charge);
+    pin.try_grow(exact_fill).unwrap();
+    assert!(
+        !writer.try_append_local_rows(0, &batch).unwrap(),
+        "HotLocal must reject when post-charge reserved_bytes >= 65% high watermark"
+    );
+
+    // Release back below 45% low watermark: HotLocal resumes cleanly.
+    drop(pin);
+    assert!(
+        writer.try_append_local_rows(1, &batch).unwrap(),
+        "HotLocal must resume once pool drops below 45% low watermark"
+    );
+
+    let table = writer.seal().unwrap();
+    assert!(table.has_local_chunks);
+    assert!(table.partition_bytes[0] > 0);
+    assert!(table.partition_bytes[1] > 0);
+    store.clear_job(job_id);
+    assert_eq!(pool.reserved_bytes(), 0);
+    let snap = ExecGlobalContext::current().shuffle_reservoir_snapshot();
+    assert_eq!(snap.inflight_local_slots, 0);
+    assert_eq!(snap.inflight_s3_slots, 0);
+}

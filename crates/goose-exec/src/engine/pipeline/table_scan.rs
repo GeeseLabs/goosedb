@@ -109,6 +109,74 @@ impl Drop for ScanTailDriver<'_> {
     }
 }
 
+/// Minimum vectorized scan batch rows preserved while per-driver pool headroom can safely
+/// accommodate one batch (with 2x margin for variable-width decoding).
+const MIN_VECTORIZED_SCAN_ROWS: usize = 512;
+
+/// Computes `(max_bytes, scan_slot)` for a bounded scan source, preserving a minimum vectorized
+/// decoder slot when remaining pool headroom comfortably supports it across all active drivers.
+pub(crate) fn compute_scan_slot_bytes(
+    target_bytes: usize,
+    limit_bytes: usize,
+    available_bytes: usize,
+    effective_drivers: usize,
+    scan_width: usize,
+    batch_size: usize,
+    deferred: bool,
+) -> (usize, usize) {
+    let drivers = effective_drivers.max(1);
+    let max_bytes = target_bytes.min((limit_bytes / drivers / 4).max(1));
+    let base_slot = max_bytes.min(available_bytes / drivers / 4);
+    let min_vec_rows = batch_size.clamp(1, MIN_VECTORIZED_SCAN_ROWS);
+    let min_decoder_slot = min_vec_rows
+        .saturating_mul(scan_width.max(1))
+        .saturating_mul(2);
+    let min_scan_slot = if deferred {
+        min_decoder_slot.saturating_mul(2)
+    } else {
+        min_decoder_slot
+    };
+    let per_driver_half_avail = available_bytes / drivers / 2;
+    let floored_slot = min_scan_slot.min(per_driver_half_avail).min(target_bytes);
+    let scan_slot = base_slot.max(floored_slot);
+    (max_bytes, scan_slot)
+}
+
+/// Computes `(headroom, read_rows)` for opening a scan morsel, avoiding premature sub-vectorized
+/// batch fragmentation under high driver counts while still contracting smoothly to 1 row under
+/// genuine tight-memory pressure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pure sizing helper takes explicit scan memory inputs for deterministic unit testing"
+)]
+pub(crate) fn compute_scan_headroom_and_rows(
+    target_bytes: usize,
+    max_bytes: usize,
+    decoder_slot: usize,
+    pool_available_bytes: Option<usize>,
+    charge_bytes: usize,
+    effective_drivers: usize,
+    scan_width: usize,
+    batch_size: usize,
+) -> (usize, usize) {
+    let drivers = effective_drivers.max(1);
+    let width = scan_width.max(1);
+    let min_vec_rows = batch_size.clamp(1, MIN_VECTORIZED_SCAN_ROWS);
+    let min_vec_bytes = min_vec_rows.saturating_mul(width).min(target_bytes);
+    let headroom = if decoder_slot > 0 {
+        (decoder_slot / 2).max(1)
+    } else if let Some(available_bytes) = pool_available_bytes {
+        let per_driver_half = (available_bytes / drivers / 2).saturating_add(charge_bytes);
+        let base = max_bytes.min(per_driver_half.max(1));
+        let floored = min_vec_bytes.min(per_driver_half);
+        base.max(floored).max(1)
+    } else {
+        max_bytes
+    };
+    let read_rows = batch_size.min((headroom / width).max(1));
+    (headroom, read_rows)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Table source execution takes decoded schema override, claimer, metrics, steps, and sink specification"
@@ -157,28 +225,6 @@ pub(super) fn run_table_source<'a>(
         || ctx.config.target_morsel_bytes(),
         |p| p.target_morsel_bytes,
     );
-    let max_bytes = ctx.memory_pool.as_ref().map_or(target_bytes, |p| {
-        target_bytes.min((p.limit_bytes() / effective_drivers / 4).max(1))
-    });
-    // Keep room for every concurrent decoder while spillable sinks retain state
-    // between callbacks. A full sink can then spill on its next ingestion.
-    let scan_slot = ctx
-        .memory_pool
-        .as_ref()
-        .filter(|p| p.is_bounded() && (ctx.spill_runtime.is_some() || sink_kind.can_flush_memory()))
-        .map_or(0, |p| {
-            max_bytes.min(p.available_bytes() / effective_drivers / 4)
-        });
-    let mut scan_workspace = MemoryReservation::new(ctx.memory_pool.clone(), "MorselScanExec");
-    scan_workspace.try_resize(scan_slot.saturating_mul(effective_drivers))?;
-
-    let input_slot = if matches!(morsels, ScanMorsels::Deferred(_)) {
-        scan_slot / 2
-    } else {
-        0
-    };
-    let decoder_slot = scan_slot - input_slot;
-    let scan_sequence = std::sync::atomic::AtomicU64::new(0);
     let scan_width = scan_schema_override
         .as_ref()
         .map_or_else(
@@ -186,6 +232,35 @@ pub(super) fn run_table_source<'a>(
             |s| s.nominal_row_bytes(),
         )
         .max(1);
+    let deferred_morsels = matches!(morsels, ScanMorsels::Deferred(_));
+    let (max_bytes, scan_slot) = match ctx.memory_pool.as_ref() {
+        Some(p)
+            if p.is_bounded() && (ctx.spill_runtime.is_some() || sink_kind.can_flush_memory()) =>
+        {
+            compute_scan_slot_bytes(
+                target_bytes,
+                p.limit_bytes(),
+                p.available_bytes(),
+                effective_drivers,
+                scan_width,
+                batch_size,
+                deferred_morsels,
+            )
+        }
+        Some(p) => (
+            target_bytes.min((p.limit_bytes() / effective_drivers / 4).max(1)),
+            0,
+        ),
+        None => (target_bytes, 0),
+    };
+    // Keep room for every concurrent decoder while spillable sinks retain state
+    // between callbacks. A full sink can then spill on its next ingestion.
+    let mut scan_workspace = MemoryReservation::new(ctx.memory_pool.clone(), "MorselScanExec");
+    scan_workspace.try_resize(scan_slot.saturating_mul(effective_drivers))?;
+
+    let input_slot = if deferred_morsels { scan_slot / 2 } else { 0 };
+    let decoder_slot = scan_slot - input_slot;
+    let scan_sequence = std::sync::atomic::AtomicU64::new(0);
     // A LIMIT, early-stopping RightSemi, or completed UNION branch may retire every
     // driver while fixed ranges are still unclaimed. Settle those ranges only after
     // the scan succeeds.
@@ -242,18 +317,16 @@ pub(super) fn run_table_source<'a>(
             goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel { id: sequence });
         let _scan = source_metrics.enter_compute("Scan", || 0);
         let mut timer = ScanReadTimer::new(sequence);
-        let headroom = if decoder_slot > 0 {
-            (decoder_slot / 2).max(1)
-        } else {
-            ctx.memory_pool.as_ref().map_or(max_bytes, |pool| {
-                max_bytes.min(
-                    (pool.available_bytes() / effective_drivers / 2)
-                        .saturating_add(charge.bytes())
-                        .max(1),
-                )
-            })
-        };
-        let read_rows = batch_size.min((headroom / scan_width).max(1));
+        let (headroom, read_rows) = compute_scan_headroom_and_rows(
+            target_bytes,
+            max_bytes,
+            decoder_slot,
+            ctx.memory_pool.as_ref().map(|p| p.available_bytes()),
+            charge.bytes(),
+            effective_drivers,
+            scan_width,
+            batch_size,
+        );
         let planned_bytes = morsel.planned_scan_bytes();
 
         let cursor = if let Some(p) = prefetcher {

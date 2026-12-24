@@ -475,21 +475,22 @@ fn precharged_push_preserves_soft_limit_spill_order_and_zeroes_pool() {
     );
 
     let b1 = batch(10, 1);
-    let p1 = try_precharge_batch(&b1, Some(Arc::clone(&pool)), "Precharged", true, None).unwrap();
-    assert!(p1.is_some());
+    let p1 = try_precharge_batch(b1, Some(Arc::clone(&pool)), "Precharged", true, None).unwrap();
+    assert!(p1.is_precharged());
     let b2 = batch(20, 512);
-    // Large batch either fails hard limit (returns None) or exceeds soft_limit (1 KiB) on push.
-    let p2 = try_precharge_batch(&b2, Some(Arc::clone(&pool)), "Precharged", true, None).unwrap();
+    // Large batch either fails hard limit (returns uncharged) or exceeds soft_limit (1 KiB) on
+    // push.
+    let p2 = try_precharge_batch(b2, Some(Arc::clone(&pool)), "Precharged", true, None).unwrap();
     let b3 = batch(30, 1);
     // Precharged BEFORE buffer transitioned to spilling; push_precharged must drop p3 and
     // spill b3 to preserve exact FIFO order without leaking its reservation.
-    let p3 = try_precharge_batch(&b3, Some(Arc::clone(&pool)), "Precharged", true, None).unwrap();
+    let p3 = try_precharge_batch(b3, Some(Arc::clone(&pool)), "Precharged", true, None).unwrap();
 
-    buffer.push_precharged(b1, p1).unwrap();
+    buffer.push_precharged(p1).unwrap();
     assert!(!buffer.is_spilling());
-    buffer.push_precharged(b2, p2).unwrap();
+    buffer.push_precharged(p2).unwrap();
     assert!(buffer.is_spilling());
-    buffer.push_precharged(b3, p3).unwrap();
+    buffer.push_precharged(p3).unwrap();
 
     let stream = buffer.finish().unwrap();
     assert_eq!(stream.num_rows(), 514);
@@ -532,14 +533,14 @@ fn precharged_wave_budget_respects_soft_limit_and_avoids_premature_spill() {
     for i in 0..16i64 {
         let b = batch(i * 1000, 256);
         let p = try_precharge_batch(
-            &b,
+            b,
             Some(Arc::clone(&pool)),
             "WaveBudget",
             true,
             Some(&wave_budget),
         )
         .unwrap();
-        prepared.push((b, p));
+        prepared.push(p);
     }
     assert!(
         pool.peak_bytes() <= soft_limit,
@@ -548,16 +549,16 @@ fn precharged_wave_budget_respects_soft_limit_and_avoids_premature_spill() {
         soft_limit
     );
     assert!(
-        prepared.iter().any(|(_, p)| p.is_some()),
+        prepared.iter().any(|p| p.is_precharged()),
         "at least one batch must fit within soft_limit"
     );
     assert!(
-        prepared.iter().any(|(_, p)| p.is_none()),
+        prepared.iter().any(|p| !p.is_precharged()),
         "batches beyond soft_limit must skip precharge instead of spiking pool"
     );
 
-    for (b, p) in prepared {
-        buffer.push_precharged(b, p).unwrap();
+    for p in prepared {
+        buffer.push_precharged(p).unwrap();
     }
     assert!(buffer.is_spilling());
     assert!(
