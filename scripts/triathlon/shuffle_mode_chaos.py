@@ -1426,6 +1426,102 @@ class ManagedProc:
     log_fh: Any
     scratch_dir: pathlib.Path
     transport: str = "direct"
+    container_name: str | None = None
+    container_pid: int | None = None
+
+
+def build_docker_worker_cmd(
+    *,
+    container_name: str,
+    image: str,
+    goose_bin: pathlib.Path,
+    dataset_dir: pathlib.Path,
+    cluster_token_file: pathlib.Path,
+    mem_mib: int,
+    spill_quota_mib: int,
+    threads: int,
+    worker_args: list[str],
+    env: dict[str, str] | None = None,
+) -> list[str]:
+    """Build a zero-swap Docker command with a real kernel tmpfs local spill quota."""
+    if mem_mib <= 0:
+        raise ValueError(f"mem_mib must be positive, got {mem_mib}")
+    if spill_quota_mib <= 0:
+        raise ValueError(f"spill_quota_mib must be positive, got {spill_quota_mib}")
+    cmd = [
+        "docker",
+        "run",
+        "--name",
+        container_name,
+        "--network",
+        "host",
+        f"--memory={mem_mib}m",
+        f"--memory-swap={mem_mib}m",
+        f"--cpus={threads}",
+        "--tmpfs",
+        f"/worker-scratch:rw,size={spill_quota_mib}m",
+        "-v",
+        f"{goose_bin.resolve()}:/usr/local/bin/goose:ro",
+        "-v",
+        f"{dataset_dir.resolve()}:{dataset_dir.resolve()}:ro",
+        "-v",
+        f"{cluster_token_file.resolve()}:{cluster_token_file.resolve()}:ro",
+    ]
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+    for k, v in sorted((env or {}).items()):
+        cmd.extend(["-e", f"{k}={v}"])
+    cmd.extend([image, "/usr/local/bin/goose", *worker_args])
+    return cmd
+
+
+def _docker_container_pid(container_name: str) -> int | None:
+    res = subprocess.run(
+        ["docker", "inspect", "--format", "{{.State.Pid}}", container_name],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip().isdigit():
+        pid = int(res.stdout.strip())
+        return pid if pid > 0 else None
+    return None
+
+
+def _docker_oom_killed(container_name: str) -> bool:
+    res = subprocess.run(
+        ["docker", "inspect", "--format", "{{.State.OOMKilled}}", container_name],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0 and res.stdout.strip().lower() == "true"
+
+
+def _docker_spill_usage(container_name: str) -> tuple[int, int]:
+    res = subprocess.run(
+        [
+            "docker",
+            "exec",
+            container_name,
+            "sh",
+            "-c",
+            "if [ -d /worker-scratch/spill ]; then "
+            "c=$(find /worker-scratch/spill -type f 2>/dev/null | wc -l); "
+            "b=$(du -sb /worker-scratch/spill 2>/dev/null | awk '{print $1}'); "
+            "echo \"${c:-0} ${b:-0}\"; else echo '0 0'; fi",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10.0,
+    )
+    if res.returncode != 0:
+        return 0, 0
+    parts = res.stdout.strip().split()
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        return int(parts[0]), int(parts[1])
+    return 0, 0
 
 
 class ResourceMonitor:
@@ -1472,14 +1568,20 @@ class ResourceMonitor:
             spill_total = 0
             for wid, mp in list(self._cluster.workers.items()):
                 if mp.proc.poll() is None:
-                    rss = read_rss_mib(mp.proc.pid)
+                    pid = mp.proc.pid
+                    if mp.container_name:
+                        if mp.container_pid is None:
+                            mp.container_pid = _docker_container_pid(mp.container_name)
+                        pid = mp.container_pid or pid
+                    rss = read_rss_mib(pid)
                     if rss is not None:
                         with self._lock:
                             self.peak_worker_rss_mib[wid] = max(
                                 self.peak_worker_rss_mib.get(wid, 0.0), rss
                             )
-                _, sb = dir_usage(mp.scratch_dir / "spill")
-                spill_total += sb
+                if not mp.container_name:
+                    _, sb = dir_usage(mp.scratch_dir / "spill")
+                    spill_total += sb
             if coord is not None:
                 _, csb = dir_usage(coord.scratch_dir / "spill")
                 spill_total += csb
@@ -1504,6 +1606,10 @@ class ShuffleChaosCluster:
         enable_shuffle_uri: bool = True,
         extra_coord_env: dict[str, str] | None = None,
         extra_worker_env: dict[str, str] | None = None,
+        docker_workers: bool = False,
+        worker_spill_quota_mib: int = 64,
+        docker_image: str = "ubuntu:24.04",
+        dataset_dir: pathlib.Path | None = None,
     ) -> None:
         self.goose_bin = goose_bin
         self.work_dir = work_dir
@@ -1515,6 +1621,10 @@ class ShuffleChaosCluster:
         self.enable_shuffle_uri = enable_shuffle_uri
         self.extra_coord_env = dict(extra_coord_env or {})
         self.extra_worker_env = dict(extra_worker_env or {})
+        self.docker_workers = docker_workers
+        self.worker_spill_quota_mib = worker_spill_quota_mib
+        self.docker_image = docker_image
+        self.dataset_dir = dataset_dir
 
         self.port = pick_free_port()
         self.http_url = f"http://127.0.0.1:{self.port}"
@@ -1628,8 +1738,7 @@ class ShuffleChaosCluster:
         log_path = self.work_dir / f"{worker_id}.stderr.log"
         fh = log_path.open("wb")
         mem = memory_mib if memory_mib is not None else self.worker_memory_mib
-        cmd = [
-            str(self.goose_bin),
+        worker_args = [
             "worker",
             "--no-config",
             "--join",
@@ -1641,7 +1750,7 @@ class ShuffleChaosCluster:
             "--cluster-token-file",
             str(self.cluster_token_file),
             "--scratch-dir",
-            str(scratch),
+            "/worker-scratch" if self.docker_workers else str(scratch),
             "--cache-disk",
             "0",
             "--threads",
@@ -1654,15 +1763,37 @@ class ShuffleChaosCluster:
             "json",
         ]
         if transport == "direct":
-            cmd.extend(["--direct-bind", "127.0.0.1:0"])
+            worker_args.extend(["--direct-bind", "127.0.0.1:0"])
 
-        env = os.environ.copy()
-        env.pop("GOOSE_CONFIG", None)
-        env.pop("GOOSE_SERVER_CONFIG", None)
-        env.update(self.extra_worker_env)
+        merged_extra = dict(self.extra_worker_env)
         if extra_env:
-            env.update(extra_env)
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=fh, env=env)
+            merged_extra.update(extra_env)
+
+        container_name: str | None = None
+        if self.docker_workers:
+            if self.dataset_dir is None:
+                raise ValueError("dataset_dir is required when docker_workers=True")
+            container_name = f"goose-s2-{worker_id}-{uuid.uuid4().hex[:8]}"
+            cmd = build_docker_worker_cmd(
+                container_name=container_name,
+                image=self.docker_image,
+                goose_bin=self.goose_bin,
+                dataset_dir=self.dataset_dir,
+                cluster_token_file=self.cluster_token_file,
+                mem_mib=mem,
+                spill_quota_mib=self.worker_spill_quota_mib,
+                threads=self.threads,
+                worker_args=worker_args,
+                env=merged_extra,
+            )
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=fh)
+        else:
+            cmd = [str(self.goose_bin), *worker_args]
+            env = os.environ.copy()
+            env.pop("GOOSE_CONFIG", None)
+            env.pop("GOOSE_SERVER_CONFIG", None)
+            env.update(merged_extra)
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=fh, env=env)
         mp = ManagedProc(
             name=worker_id,
             proc=proc,
@@ -1670,6 +1801,7 @@ class ShuffleChaosCluster:
             log_fh=fh,
             scratch_dir=scratch,
             transport=transport,
+            container_name=container_name,
         )
         self.workers[worker_id] = mp
         return mp
@@ -1880,6 +2012,19 @@ class ShuffleChaosCluster:
         mp = self.workers.get(worker_id)
         if mp is None:
             return None
+        if mp.container_name:
+            sig_name = "KILL" if sig == signal.SIGKILL else "TERM"
+            subprocess.run(
+                ["docker", "kill", f"--signal={sig_name}", mp.container_name],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            try:
+                return mp.proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                mp.proc.kill()
+                return mp.proc.wait(timeout=5.0)
         if mp.proc.poll() is None:
             mp.proc.send_signal(sig)
             try:
@@ -1904,8 +2049,10 @@ class ShuffleChaosCluster:
             nodes.append(self.coordinator)
         nodes.extend(self.workers.values())
         for mp in nodes:
-            spill_dir = mp.scratch_dir / "spill"
-            fc, fb = dir_usage(spill_dir)
+            if mp.container_name and mp.proc.poll() is None:
+                fc, fb = _docker_spill_usage(mp.container_name)
+            else:
+                fc, fb = dir_usage(mp.scratch_dir / "spill")
             per_node[mp.name] = {"files": fc, "bytes": fb}
             total_files += fc
             total_bytes += fb
@@ -1919,11 +2066,21 @@ class ShuffleChaosCluster:
                 continue
             rc = mp.proc.poll()
             if rc is not None and rc != 0:
-                crashes.append({"worker_id": wid, "returncode": rc})
+                entry: dict[str, Any] = {"worker_id": wid, "returncode": rc}
+                if mp.container_name:
+                    entry["oom_killed"] = _docker_oom_killed(mp.container_name)
+                crashes.append(entry)
         return crashes
 
     def shutdown(self) -> None:
         for mp in list(self.workers.values()):
+            if mp.container_name:
+                subprocess.run(
+                    ["docker", "rm", "-f", mp.container_name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
             if mp.proc.poll() is None:
                 try:
                     mp.proc.kill()
@@ -2075,6 +2232,7 @@ def run_p1_watermark_and_overflow(
     threads: int,
     extra_coord_env: dict[str, str],
     extra_worker_env: dict[str, str],
+    cluster_options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """P1: Watermark sawtooth (65% -> 45%) + slow/saturated spill -> S3 overflow mixed load."""
     s3.purge_all()
@@ -2099,6 +2257,7 @@ def run_p1_watermark_and_overflow(
         threads=threads,
         extra_coord_env=extra_coord_env,
         extra_worker_env=extra_worker_env,
+        **(cluster_options or {}),
     )
     monitor = ResourceMonitor(cluster)
     try:
@@ -2187,6 +2346,7 @@ def run_p2_live_topology_flip(
     threads: int,
     extra_coord_env: dict[str, str],
     extra_worker_env: dict[str, str],
+    cluster_options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """P2: Live topology hot-flip Direct -> Direct+Tunnel -> Drain/SIGKILL Tunnel -> Pure Direct."""
     s3.purge_all()
@@ -2211,6 +2371,7 @@ def run_p2_live_topology_flip(
         threads=threads,
         extra_coord_env=extra_coord_env,
         extra_worker_env=extra_worker_env,
+        **(cluster_options or {}),
     )
     monitor = ResourceMonitor(cluster)
     try:
@@ -2333,6 +2494,7 @@ def run_p3_hybrid_stage_sigkill_replay(
     threads: int,
     extra_coord_env: dict[str, str],
     extra_worker_env: dict[str, str],
+    cluster_options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """P3: Mid-stage SIGKILL partial replay (Local replays only; full-Remote upstream = 0 replays)."""
     # Part A: Auto mode (Local + Remote hybrid convergence) mid-flight SIGKILL.
@@ -2361,6 +2523,7 @@ def run_p3_hybrid_stage_sigkill_replay(
             threads=threads,
             extra_coord_env=extra_coord_env,
             extra_worker_env=extra_worker_env,
+            **(cluster_options or {}),
         )
         monitor = ResourceMonitor(cluster)
         try:
@@ -2465,6 +2628,7 @@ def run_p4_s3_503_coalesce_cancel_zero_leak(
     gc_settle_secs: float,
     extra_coord_env: dict[str, str],
     extra_worker_env: dict[str, str],
+    cluster_options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """P4: Slow S3 + 10% 503 + Coalesce retry + Cancel storm + strict zero-leak assertion."""
     s3.purge_all()
@@ -2492,6 +2656,7 @@ def run_p4_s3_503_coalesce_cancel_zero_leak(
         threads=threads,
         extra_coord_env=extra_coord_env,
         extra_worker_env=extra_worker_env,
+        **(cluster_options or {}),
     )
     monitor = ResourceMonitor(cluster)
     try:
@@ -2602,6 +2767,7 @@ def run_p5_tight_mem_skew_agg_and_order_by(
     threads: int,
     extra_coord_env: dict[str, str],
     extra_worker_env: dict[str, str],
+    cluster_options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """P5: Tight 512 MiB memory skewed AQE HashAgg + parallel Range ORDER BY extreme stress."""
     s3.purge_all()
@@ -2626,6 +2792,7 @@ def run_p5_tight_mem_skew_agg_and_order_by(
         threads=threads,
         extra_coord_env=extra_coord_env,
         extra_worker_env=extra_worker_env,
+        **(cluster_options or {}),
     )
     monitor = ResourceMonitor(cluster)
     try:
@@ -2705,6 +2872,7 @@ def run_p6_three_mode_scorecard(
     threads: int,
     extra_coord_env: dict[str, str],
     extra_worker_env: dict[str, str],
+    cluster_options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """P6: Three-mode comparative scorecard (direct-tcp / object-store / auto fast vs slow)."""
     profiles = [
@@ -2786,6 +2954,7 @@ def run_p6_three_mode_scorecard(
             enable_shuffle_uri=bool(prof["enable_shuffle_uri"]),
             extra_coord_env=extra_coord_env,
             extra_worker_env=merged_worker_env,
+            **(cluster_options or {}),
         )
         monitor = ResourceMonitor(cluster)
         try:
@@ -3021,6 +3190,22 @@ def main(argv: list[str] | None = None) -> int:
         default=512,
         help="Per-worker memory limit in MiB (default: 512)",
     )
+    parser.add_argument(
+        "--docker-workers",
+        action="store_true",
+        help="Run workers inside strict zero-swap Docker cgroup containers with bounded tmpfs spill",
+    )
+    parser.add_argument(
+        "--worker-spill-quota-mib",
+        type=int,
+        default=64,
+        help="Per-worker tmpfs local spill quota in MiB when --docker-workers is set (default: 64)",
+    )
+    parser.add_argument(
+        "--docker-image",
+        default="ubuntu:24.04",
+        help="Base container image for --docker-workers (default: ubuntu:24.04)",
+    )
     parser.add_argument("--threads", type=int, default=2, help="Threads per process (default: 2)")
     parser.add_argument(
         "--gc-settle-secs",
@@ -3072,9 +3257,16 @@ def main(argv: list[str] | None = None) -> int:
     tmp_root = pathlib.Path(tempfile.mkdtemp(prefix="goose-shuffle-chaos-"))
     s3 = FaultInjectingS3Server(tmp_root / "s3-backing")
     try:
+        dataset_dir = tmp_root / "dataset"
         catalog, oracle, dataset_meta = generate_datasets_and_oracle(
-            goose_bin, tmp_root / "dataset", scale=args.scale
+            goose_bin, dataset_dir, scale=args.scale
         )
+        cluster_options = {
+            "docker_workers": bool(args.docker_workers),
+            "worker_spill_quota_mib": int(args.worker_spill_quota_mib),
+            "docker_image": str(args.docker_image),
+            "dataset_dir": dataset_dir,
+        }
         common_kw = {
             "goose_bin": goose_bin,
             "base_dir": tmp_root,
@@ -3086,6 +3278,7 @@ def main(argv: list[str] | None = None) -> int:
             "threads": args.threads,
             "extra_coord_env": extra_coord_env,
             "extra_worker_env": extra_worker_env,
+            "cluster_options": cluster_options,
         }
         experiments_out: dict[str, Any] = {}
         runners = {
@@ -3128,6 +3321,8 @@ def main(argv: list[str] | None = None) -> int:
                 "coordinators": 1,
                 "workers": args.workers,
                 "worker_memory_mib": args.worker_memory_mib,
+                "docker_workers": bool(args.docker_workers),
+                "worker_spill_quota_mib": args.worker_spill_quota_mib if args.docker_workers else None,
                 "threads": args.threads,
             },
             "dataset": dataset_meta,

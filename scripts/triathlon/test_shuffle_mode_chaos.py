@@ -29,6 +29,7 @@ from scripts.triathlon.shuffle_mode_chaos import (
     FaultInjectingS3Server,
     S3FaultConfig,
     analyze_stage_replays,
+    build_docker_worker_cmd,
     build_workload_catalog,
     canonicalize_rows_sha256,
     evaluate_zero_leak_state,
@@ -231,6 +232,27 @@ goose_shuffle_pending_gc_objects 0
             }
         )
         self.assertIn("GooseDB `shuffle_mode` Chaos", md)
+
+    def test_docker_worker_cmd_enforces_zero_swap_and_tmpfs_quota(self) -> None:
+        cmd = build_docker_worker_cmd(
+            container_name="goose-s2-w1",
+            image="ubuntu:24.04",
+            goose_bin=pathlib.Path("/tmp/goose"),
+            dataset_dir=pathlib.Path("/tmp/ds"),
+            cluster_token_file=pathlib.Path("/tmp/cluster.token"),
+            mem_mib=512,
+            spill_quota_mib=64,
+            threads=2,
+            worker_args=["worker", "--id", "worker-1", "--scratch-dir", "/worker-scratch"],
+            env={"GOOSE_TEST": "1"},
+        )
+        self.assertIn("--memory=512m", cmd)
+        self.assertIn("--memory-swap=512m", cmd)
+        self.assertIn("--network", cmd)
+        self.assertIn("host", cmd)
+        self.assertIn("/worker-scratch:rw,size=64m", cmd)
+        self.assertIn("GOOSE_TEST=1", cmd)
+        self.assertEqual(cmd[-1], "/worker-scratch")
 
 
 if __name__ == "__main__":
