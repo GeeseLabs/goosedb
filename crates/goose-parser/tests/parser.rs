@@ -27,6 +27,10 @@ fn json_arrows_suggest_the_matching_extraction_function() {
     for (op, function) in [
         ("->>", "CAST(JSON_EXTRACT(col, '$.key') AS VARCHAR)"),
         ("->", "json_extract("),
+        (
+            "//",
+            "Unsupported operator '//'. Use a DIV b for integer division",
+        ),
     ] {
         let sql = format!("SELECT (col{op}'key')");
         let error = parse(&sql).unwrap_err();
@@ -34,7 +38,7 @@ fn json_arrows_suggest_the_matching_extraction_function() {
         let span = error.span.unwrap();
         assert_eq!(&sql[span.start..span.end], op);
     }
-    parse("SELECT f(x => '->>'), 1 - -2").unwrap();
+    parse("SELECT f(x => '->>'), 1 - -2, 's3://bucket/file.parquet', 10 / 2 /* // */").unwrap();
 }
 
 #[test]
