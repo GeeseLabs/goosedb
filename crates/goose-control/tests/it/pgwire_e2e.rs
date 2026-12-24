@@ -513,7 +513,7 @@ async fn simple_queries_encode_types_and_recover_from_errors() {
             "s:25:-1:0",
             "b:16:-1:0",
             "d:1082:-1:0",
-            "ts:1114:-1:0",
+            "ts:1184:-1:0",
             &format!("n:1700:{modifier}:0"),
             "bin:17:-1:0",
             "missing:23:-1:0",
@@ -530,7 +530,7 @@ async fn simple_queries_encode_types_and_recover_from_errors() {
             "ü",
             "t",
             "2024-02-29",
-            "1999-12-31 23:59:59.25",
+            "1999-12-31 23:59:59.25+00",
             "-12345.6700",
             "\\x00ff",
             "NULL",
@@ -563,6 +563,7 @@ async fn simple_queries_encode_types_and_recover_from_errors() {
     let position = replies[3].field('P').unwrap().parse::<usize>().unwrap();
     let at: String = sql.chars().skip(position - 1).take(4).collect();
     assert_eq!(at, "nope");
+    assert_eq!(sqlstate(&replies), "42703");
     for (sql, code) in [
         ("SELEC 1", "42601"),
         ("SELECT * FROM absent", "42P01"),
@@ -633,7 +634,7 @@ async fn extended_queries_bind_text_and_binary_parameters() {
         (25, "it's $1", b"it's $1"),
         (17, "\\x00ff", &[0, 0xff]),
         (1082, "2024-02-29", &day),
-        (1114, "1999-12-31 23:59:59.25", &time),
+        (1184, "1999-12-31 23:59:59.25+00", &time),
         (1700, "-12345.67", &number),
         (23, "-2147483648", &[0x80, 0, 0, 0]),
     ];
@@ -758,6 +759,195 @@ async fn extended_queries_bind_text_and_binary_parameters() {
     ];
     let replies = client.batch(&messages).await;
     assert_eq!(kinds(&replies), ['1', '2', 'n', 'I', 'Z']);
+}
+
+#[tokio::test]
+async fn binary_casts_and_utc_timestamps() {
+    let server = Server::start(open_plane()).await;
+    let mut client = server.client().await;
+    let sql = r"SELECT '\x00ff41'::bytea, '\X00 ff 41'::bytea, '\x'::bytea, 'abc'::bytea,
+        TIMESTAMPTZ '2024-07-01 14:00:00+02' AS ts,
+        TIMESTAMPTZ '0000-06-15 12:30:00.123456Z' AS bc_ts";
+    let replies = client.query(sql).await;
+    assert_eq!(
+        rows(&replies),
+        [[
+            r"\x00ff41",
+            r"\x00ff41",
+            r"\x",
+            r"\x616263",
+            "2024-07-01 12:00:00+00",
+            "0001-06-15 12:30:00.123456+00 BC",
+        ]],
+        "{replies:?}"
+    );
+    assert_eq!(replies[0].columns()[4], "ts:1184:-1:0");
+    assert_eq!(replies[0].columns()[5], "bc_ts:1184:-1:0");
+    let sql = r"SELECT v::bytea, (v::variant)::bytea FROM (VALUES ('\xFF'), ('z')) t(v) ORDER BY v";
+    assert_eq!(
+        rows(&client.query(sql).await),
+        [[r"\xff", r"\xff"], [r"\x7a", r"\x7a"]]
+    );
+    for bad in [r"\x0", r"\Xgg", r"\x0 1"] {
+        let replies = client.query(&format!("SELECT '{bad}'::bytea")).await;
+        assert!(
+            matches!(sqlstate(&replies).as_str(), "42601" | "42804"),
+            "{replies:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn describe_casts_before_binding() {
+    let server = Server::start(open_plane()).await;
+    let mut client = server.client().await;
+    let sql = "SELECT ($1)::bigint, CAST(($2) AS int4), TRY_CAST($3 AS date), $4::timestamp,
+        $5::timestamptz, $6::float8, $7::numeric(5,2), $8::bool, $9::bytea, $10::json, $11::jsonb,
+        $12, '$12::int' /* $12::date */ -- $12::bigint\n";
+    let oids: [u32; 12] = [20, 23, 1082, 1184, 1184, 701, 1700, 16, 17, 114, 3802, 25];
+    let replies = client
+        .batch(&[parse("casts", sql, &[0]), describe('S', "casts"), sync()])
+        .await;
+    assert_eq!(kinds(&replies), ['1', 't', 'T', 'Z'], "{replies:?}");
+    assert_eq!(replies[1].body[2..], oids.map(u32::to_be_bytes).concat());
+    let values: [&[u8]; 12] = [
+        &42_i64.to_be_bytes(),
+        &7_i32.to_be_bytes(),
+        &0_i32.to_be_bytes(),
+        &0_i64.to_be_bytes(),
+        &0_i64.to_be_bytes(),
+        &1.5_f64.to_be_bytes(),
+        &[0, 1, 0, 0, 0, 0, 0, 2, 0, 5],
+        &[1],
+        &[0, 255],
+        br#"{"a":1}"#,
+        b"\x01{\"b\":2}",
+        b"text",
+    ];
+    let replies = client
+        .batch(&[bind("casts", &values.map(Some), true), execute(0), sync()])
+        .await;
+    assert_eq!(kinds(&replies), ['2', 'D', 'C', 'Z'], "{replies:?}");
+    let mut expected = values.map(|value| Some(value.to_vec()));
+    expected[10] = Some(values[10][1..].to_vec());
+    assert_eq!(replies[1].values()[..12], expected);
+}
+
+#[tokio::test]
+async fn table_parameters_json_and_constraints() {
+    let dir = TestDir::new("pgwire-params");
+    let control = plane(
+        ControlPlaneConfig {
+            allow_local_paths: true,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    control
+        .reload_workspace(Some(dir.path().to_str().unwrap()), None)
+        .unwrap();
+    let server = Server::start(control).await;
+    let mut client = server.client().await;
+    let create = "CREATE TABLE metric_values (id INT NOT NULL, j JSON) USING GOOSE";
+    let replies = client.query(create).await;
+    assert_eq!(kinds(&replies), ['C', 'Z'], "{replies:?}");
+    assert_eq!(sqlstate(&client.query(create).await), "42P07");
+    assert_eq!(
+        sqlstate(
+            &client
+                .query("INSERT INTO metric_values (id, nope) VALUES (1, NULL)")
+                .await
+        ),
+        "42703"
+    );
+    let insert = "INSERT INTO metric_values (j, id) VALUES ($1, $2)";
+    let replies = client
+        .batch(&[parse("add", insert, &[]), describe('S', "add"), sync()])
+        .await;
+    assert_eq!(kinds(&replies), ['1', 't', 'n', 'Z'], "{replies:?}");
+    assert_eq!(replies[1].body[2..], [0, 0, 0, 114, 0, 0, 0, 23]);
+    for (oid, binary, value) in [
+        (
+            114,
+            false,
+            &br#"{"a":1,"author":"O'Reilly'; DROP TABLE metric_values; --"}"#[..],
+        ),
+        (3802, true, &b"\x01{\"a\":1,\"author\":\"O'Reilly\"}"[..]),
+    ] {
+        let id = 1_i32.to_be_bytes();
+        let replies = client
+            .batch(&[
+                parse("", insert, &[oid, 23]),
+                bind(
+                    "",
+                    &[Some(value), Some(if binary { &id } else { b"1" })],
+                    binary,
+                ),
+                execute(0),
+                sync(),
+            ])
+            .await;
+        assert_eq!(kinds(&replies), ['1', '2', 'C', 'Z'], "{replies:?}");
+    }
+    let sql = "SELECT variant_typeof(j), j['a'], CAST(j['author'] AS VARCHAR) FROM metric_values WHERE id = $1 ORDER BY CAST(j['author'] AS VARCHAR)";
+    let replies = client
+        .batch(&[
+            parse("", sql, &[]),
+            describe('S', ""),
+            bind("", &[Some(b"1")], false),
+            execute(0),
+            sync(),
+        ])
+        .await;
+    assert_eq!(replies[1].body, [0, 1, 0, 0, 0, 23], "{replies:?}");
+    assert_eq!(
+        rows(&replies),
+        [
+            ["object", "1", "O'Reilly"],
+            ["object", "1", "O'Reilly'; DROP TABLE metric_values; --"],
+        ]
+    );
+    let replies = client
+        .batch(&[
+            parse("", "SELECT $1", &[3802]),
+            bind("", &[Some(b"{bad}")], false),
+            sync(),
+        ])
+        .await;
+    assert_eq!(sqlstate(&replies), "22P02");
+    let replies = client
+        .query("INSERT INTO metric_values VALUES (NULL, NULL)")
+        .await;
+    assert_eq!(sqlstate(&replies), "23502", "{replies:?}");
+}
+
+#[tokio::test]
+async fn set_local_restores_session_settings() {
+    let server = Server::start(open_plane()).await;
+    let mut client = server.client().await;
+    client
+        .query("SET application_name = 'base'; SET LOCAL application_name = 'ignored'")
+        .await;
+    assert_eq!(
+        rows(&client.query("SHOW application_name").await),
+        [["base"]]
+    );
+    for end in ["COMMIT", "ROLLBACK"] {
+        let sql = "BEGIN; SET LOCAL application_name = 'first'; SAVEPOINT s;
+            SET LOCAL application_name = 'second'; ROLLBACK TO s; SHOW application_name;
+            SET LOCAL statement_timeout = '10s'; SHOW statement_timeout";
+        assert_eq!(rows(&client.query(sql).await), [["first"], ["10s"]]);
+        let replies = client.query(end).await;
+        assert_eq!(replies[0].text(), "application_name=base");
+        assert_eq!(
+            rows(
+                &client
+                    .query("SHOW application_name; SHOW statement_timeout")
+                    .await
+            ),
+            [["base"], ["0"]]
+        );
+    }
 }
 
 #[tokio::test]

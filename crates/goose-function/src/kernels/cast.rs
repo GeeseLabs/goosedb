@@ -614,7 +614,9 @@ pub fn cast_vector_with_active(
                 let written = on_cast_lane(value, try_mode, |value| {
                     match value {
                         CastValue::Utf8(value) | CastValue::Variant(VariantRef::String(value)) => {
-                            output.try_append(value.as_bytes())?
+                            let bytes =
+                                ScalarValue::binary_from_text(value).map_err(VectorError::from)?;
+                            output.try_append(&bytes)?
                         }
                         CastValue::Variant(VariantRef::Binary(value)) => {
                             output.try_append(value)?

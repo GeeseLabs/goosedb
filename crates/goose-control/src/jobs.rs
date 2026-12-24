@@ -3153,7 +3153,17 @@ fn bind_typed_param(
             Ok(format!("X'{hex}'"))
         }
         "VARIANT" => {
-            let json_text = value.to_string();
+            let json_text = match (ty.as_str(), value) {
+                ("JSON" | "JSONB", Value::String(raw)) => {
+                    serde_json::from_str::<Value>(raw).map_err(|e| {
+                        ControlError::invalid_request(format!(
+                            "Invalid {ty} value for parameter '{name}': {e}"
+                        ))
+                    })?;
+                    raw.clone()
+                }
+                _ => value.to_string(),
+            };
             goose_ir::variant::parse_json(&json_text).map_err(|e| {
                 ControlError::invalid_request(format!(
                     "Invalid VARIANT value for parameter '{name}': {e}"

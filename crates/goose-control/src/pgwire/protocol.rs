@@ -85,7 +85,32 @@ impl PgError {
 
 impl From<&ControlError> for PgError {
     fn from(err: &ControlError) -> Self {
+        let message = err.message.to_ascii_lowercase();
+        let missing = message.contains("not found") || message.contains("does not exist");
+        let relation = ["table '", "view '", "relation '", "iceberg table "]
+            .iter()
+            .any(|kind| message.contains(kind));
         let code = match err.code {
+            ErrorCode::InvalidRequest | ErrorCode::InvalidSql | ErrorCode::TypeMismatch
+                if message.contains("non-nullable")
+                    || message.contains("not null constraint")
+                    || message.contains("null in goose column") =>
+            {
+                "23502"
+            }
+            ErrorCode::InvalidSql
+                if message.contains("unknown column")
+                    || (message.contains("unknown ") && message.contains("column '"))
+                    || (missing && message.contains("column '")) =>
+            {
+                "42703"
+            }
+            ErrorCode::InvalidSql | ErrorCode::Conflict
+                if relation && message.contains("already exists") =>
+            {
+                "42P07"
+            }
+            ErrorCode::InvalidSql if relation && missing => "42P01",
             ErrorCode::InvalidSql => "42601",
             ErrorCode::TableNotFound => "42P01",
             ErrorCode::AmbiguousColumn => "42702",

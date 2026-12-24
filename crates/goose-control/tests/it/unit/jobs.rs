@@ -332,7 +332,9 @@ fn typed_params_preserve_float32_variant_binary_aliases_and_decimal38_38() {
     for (ty, val, expected_typeof) in [
         ("VARIANT", json!({"a": 1, "k": "it's ok"}), "object"),
         ("JSON", json!([1, true, null]), "array"),
-        ("JSONB", json!("hello"), "varchar"),
+        ("JSONB", json!(r#""hello""#), "varchar"),
+        ("JSON", json!(r#"{"a":1}"#), "object"),
+        ("VARIANT", json!(r#"{"a":1}"#), "varchar"),
         ("VARIANT", json!(42), "integer"),
         ("VARIANT", Value::Null, "null"),
     ] {

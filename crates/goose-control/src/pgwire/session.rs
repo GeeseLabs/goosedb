@@ -293,8 +293,9 @@ struct Session<'a> {
     registration: Registration,
     transaction: Transaction,
     read_only_transaction: bool,
-    /// Open savepoints. Transactions only read, so rolling back to one restores nothing.
-    savepoints: Vec<String>,
+    /// Session settings without the active SET LOCAL overrides.
+    persistent: Option<Settings>,
+    savepoints: Vec<(String, Settings, Option<Settings>)>,
     /// Authorization for the current request, dropped when the session becomes ready.
     plane: Option<ControlPlane>,
     statements: HashMap<String, Prepared>,
@@ -312,6 +313,7 @@ impl<'a> Session<'a> {
             registration: shared.register(),
             transaction: Transaction::Idle,
             read_only_transaction: false,
+            persistent: None,
             savepoints: Vec::new(),
             plane: None,
             statements: HashMap::new(),
@@ -469,6 +471,9 @@ impl<'a> Session<'a> {
     }
 
     fn end_transaction(&mut self) {
+        if let Some(settings) = self.persistent.take() {
+            self.restore_settings(settings);
+        }
         self.transaction = Transaction::Idle;
         self.read_only_transaction = false;
         self.savepoints.clear();
@@ -478,11 +483,35 @@ impl<'a> Session<'a> {
     fn savepoint(&self, name: &str) -> Result<usize, PgError> {
         self.savepoints
             .iter()
-            .rposition(|s| s == name)
+            .rposition(|(s, ..)| s == name)
             .ok_or_else(|| PgError::new("3B001", "The savepoint does not exist"))
     }
 
-    fn change_setting(&mut self, name: &str, value: Option<&str>) -> Result<(), PgError> {
+    fn restore_settings(&mut self, settings: Settings) {
+        for (name, value) in settings.reported() {
+            if self.client.settings.get(name) != value {
+                self.wire.parameter_status(name, value);
+            }
+        }
+        self.client.settings = settings;
+    }
+
+    fn change_setting(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+        local: bool,
+    ) -> Result<(), PgError> {
+        if local {
+            if self.transaction == Transaction::Idle {
+                self.client.settings.clone().set(name, value)?;
+                return Ok(());
+            }
+            self.persistent
+                .get_or_insert_with(|| self.client.settings.clone());
+        } else if let Some(settings) = &mut self.persistent {
+            settings.set(name, value)?;
+        }
         if let Some(name) = self.client.settings.set(name, value)? {
             let value = self.client.settings.get(name).to_owned();
             self.wire.parameter_status(name, &value);
@@ -515,11 +544,18 @@ impl<'a> Session<'a> {
                 if self.savepoints.len() >= MAX_PREPARED {
                     return Err(PgError::new("53400", "Too many savepoints").into());
                 }
-                self.savepoints.push(name.clone());
+                self.savepoints.push((
+                    name.clone(),
+                    self.client.settings.clone(),
+                    self.persistent.clone(),
+                ));
             }
             Command::Release(name) => self.savepoints.truncate(self.savepoint(name)?),
             Command::RollbackTo(name) => {
-                self.savepoints.truncate(self.savepoint(name)? + 1);
+                let index = self.savepoint(name)?;
+                self.savepoints.truncate(index + 1);
+                self.persistent = self.savepoints[index].2.clone();
+                self.restore_settings(self.savepoints[index].1.clone());
                 self.transaction = Transaction::Open;
             }
             Command::SetTransaction { read_only } => {
@@ -527,7 +563,9 @@ impl<'a> Session<'a> {
                     self.read_only_transaction = read_only.unwrap_or(self.read_only_transaction);
                 }
             }
-            Command::Set { name, value } => self.change_setting(name, value.as_deref())?,
+            Command::Set { name, value, local } => {
+                self.change_setting(name, value.as_deref(), *local)?
+            }
             Command::ResetAll => self.reset_settings()?,
             Command::DiscardAll => {
                 if self.transaction != Transaction::Idle {
@@ -565,7 +603,7 @@ impl<'a> Session<'a> {
 
     fn reset_settings(&mut self) -> Result<(), PgError> {
         for name in Settings::names() {
-            self.change_setting(name, None)?;
+            self.change_setting(name, None, false)?;
         }
         Ok(())
     }
@@ -854,6 +892,10 @@ impl<'a> Session<'a> {
         self.check_transaction(None)?;
         let active = self.registration.begin();
         let row_counts = row_count_parameters(&prepared.sql);
+        if prepared.parameters.contains(&0) {
+            self.infer_parameters(&active, &prepared.sql, &mut prepared.parameters)
+                .await?;
+        }
         // Bare NULLs bind anywhere, so each open type is found independently of the others.
         let mut values = BTreeMap::new();
         for (i, oid) in prepared.parameters.iter_mut().enumerate() {
@@ -902,6 +944,73 @@ impl<'a> Session<'a> {
             }
         }
         prepared.described = Some(Arc::new(columns));
+        Ok(())
+    }
+
+    /// Prefer explicit casts and unambiguous column types over trial binding. A typed
+    /// text NULL can be cast to almost anything, even when a binary value cannot.
+    async fn infer_parameters(
+        &mut self,
+        active: &ActiveCommand,
+        sql: &str,
+        parameters: &mut [u32],
+    ) -> Result<(), Fault> {
+        // NUL cannot occur in a wire SQL string. Mark only lexer-recognized parameters
+        // so quoted text and comments cannot supply spurious type hints.
+        let marked =
+            goose_sql::bind_positional_literals(sql, |index| Ok(format!("\0{}\0", index - 1)))
+                .map_err(ControlError::from_sql)?;
+        let parts: Vec<_> = marked.split('\0').collect();
+        let uses = || {
+            parts.windows(3).step_by(2).map(|p| {
+                let i = p[1].parse::<usize>().expect("marked parameter index");
+                (i, p[0], p[2])
+            })
+        };
+        for (i, before, after) in uses() {
+            if parameters[i] == 0
+                && let Some(oid) = cast_hint(before, after)
+            {
+                parameters[i] = oid;
+            }
+        }
+        if !parameters.contains(&0) {
+            return Ok(());
+        }
+        let Ok(sources) = goose_sql::statement_sources(sql) else {
+            return Ok(());
+        };
+        let [goose_sql::StatementSource::Table(path)] = sources.sources.as_slice() else {
+            return Ok(());
+        };
+        let table = path
+            .iter()
+            .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(".");
+        let schema = format!("SELECT * FROM {table}");
+        let columns = match self.preview(active, &schema, BTreeMap::new()).await {
+            Ok(columns) => columns,
+            // A write-only principal may still be able to prepare the original statement.
+            Err(Fault::Error(_)) => return Ok(()),
+            Err(fault) => return Err(fault),
+        };
+        if goose_sql::strip_leading_sql_comments(sql)
+            .split_whitespace()
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("insert"))
+        {
+            insert_hints(&marked, &columns, parameters);
+        } else {
+            for (i, before, after) in uses() {
+                if parameters[i] == 0
+                    && let Some(name) = comparison_column(before, after)
+                    && let Some(oid) = column_oid(&columns, name)
+                {
+                    parameters[i] = oid;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1137,6 +1246,229 @@ fn write_tag(sql: &str, job: &JobRecord) -> String {
         }
         _ => verb,
     }
+}
+
+fn column_oid(columns: &[Column], name: &str) -> Option<u32> {
+    let name = name.trim().trim_matches('"');
+    columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(name))
+        .map(|c| c.oid)
+}
+
+fn comparison_column<'a>(before: &'a str, after: &'a str) -> Option<&'a str> {
+    let op = ['=', '<', '>', '!'];
+    let boundary = |c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | ';');
+    let before = before.trim_end();
+    let after = after.trim_start();
+    let column = if before.ends_with(op) {
+        before
+            .trim_end_matches(op)
+            .trim_end()
+            .rsplit(boundary)
+            .next()?
+    } else if after.starts_with(op) {
+        after
+            .trim_start_matches(op)
+            .trim_start()
+            .split(boundary)
+            .next()?
+    } else {
+        return None;
+    };
+    column.rsplit('.').next()
+}
+
+/// Match direct VALUES fields by position while respecting quotes, comments and nested parens.
+fn insert_hints(marked: &str, columns: &[Column], parameters: &mut [u32]) {
+    let Some((head, rows)) = split_top_level_values(marked) else {
+        return;
+    };
+    let head_lists = parenthesized_lists(head);
+    let targets: Vec<_> = match head_lists.as_slice() {
+        [names, ..] => names.iter().map(|name| column_oid(columns, name)).collect(),
+        [] => columns.iter().map(|c| Some(c.oid)).collect(),
+    };
+    for fields in parenthesized_lists(rows) {
+        if fields.len() != targets.len() {
+            continue;
+        }
+        for (field, target) in fields.into_iter().zip(&targets) {
+            if let Some(index) = field
+                .trim()
+                .strip_prefix('\0')
+                .and_then(|s| s.strip_suffix('\0'))
+                && let Ok(i) = index.parse::<usize>()
+                && parameters[i] == 0
+                && let Some(oid) = target
+            {
+                parameters[i] = *oid;
+            }
+        }
+    }
+}
+
+fn skip_quoted_or_comment(bytes: &[u8], mut i: usize) -> Option<usize> {
+    match bytes.get(i)? {
+        q @ (b'\'' | b'"' | b'`') => {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == *q {
+                    i += 1;
+                    if bytes.get(i) == Some(q) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Some(i)
+        }
+        b'-' if bytes.get(i + 1) == Some(&b'-') => {
+            i += 2;
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                i += 1;
+            }
+            Some(i)
+        }
+        b'/' if bytes.get(i + 1) == Some(&b'*') => {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                match &bytes[i..i + 2] {
+                    b"/*" => {
+                        depth += 1;
+                        i += 2;
+                    }
+                    b"*/" => {
+                        depth -= 1;
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            Some(i)
+        }
+        _ => None,
+    }
+}
+
+fn split_top_level_values(sql: &str) -> Option<(&str, &str)> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_quoted_or_comment(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$'))
+                {
+                    i += 1;
+                }
+                if sql[start..i].eq_ignore_ascii_case("VALUES") {
+                    return Some((&sql[..start], &sql[i..]));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn parenthesized_lists(sql: &str) -> Vec<Vec<&str>> {
+    let bytes = sql.as_bytes();
+    let mut lists = Vec::new();
+    let mut current = Vec::new();
+    let mut item_start = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(next) = skip_quoted_or_comment(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                if depth == 1 {
+                    current.clear();
+                    item_start = i + 1;
+                }
+                i += 1;
+            }
+            b',' if depth == 1 => {
+                current.push(&sql[item_start..i]);
+                item_start = i + 1;
+                i += 1;
+            }
+            b')' if depth > 0 => {
+                if depth == 1 {
+                    current.push(&sql[item_start..i]);
+                    lists.push(std::mem::take(&mut current));
+                }
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    lists
+}
+
+fn cast_hint(mut before: &str, mut after: &str) -> Option<u32> {
+    loop {
+        let next_after = goose_sql::strip_leading_sql_comments(after);
+        if let Some(rest_after) = next_after.strip_prefix(')')
+            && let Some(rest_before) = before.trim_end().strip_suffix('(')
+        {
+            before = rest_before;
+            after = rest_after;
+        } else {
+            after = next_after;
+            break;
+        }
+    }
+    let ty = if let Some(name) = after.strip_prefix("::") {
+        name
+    } else {
+        let function = before.trim_end().strip_suffix('(')?.trim_end();
+        let function = function
+            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+            .next()?;
+        if !matches!(function.to_ascii_uppercase().as_str(), "CAST" | "TRY_CAST") {
+            return None;
+        }
+        let rest = after.get(2..)?;
+        if !after[..2].eq_ignore_ascii_case("as")
+            || rest
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+        rest
+    };
+    types::cast_oid(
+        goose_sql::strip_leading_sql_comments(ty)
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()?,
+    )
 }
 
 /// One-based indexes of the parameters written directly after `LIMIT` or `OFFSET`.

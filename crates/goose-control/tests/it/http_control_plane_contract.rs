@@ -307,6 +307,35 @@ async fn unified_error_envelope_matches_across_query_jobs_and_job_record_without
 }
 
 #[tokio::test]
+async fn decimal_parameters_preserve_json_digits() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let body = br#"{"sql":"SELECT $plain, $fixed, $auto","params":{
+        "plain":12345678901234567890.1234,
+        "fixed":{"type":"DECIMAL(24,4)","value":12345678901234567890.1234},
+        "auto":{"type":"DECIMAL","value":-12345678901234567890.123400}
+    }}"#;
+    let reply = http_request(
+        "POST",
+        &format!("{}/api/v1/query", server.url()),
+        Some(body),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
+    let response: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(reply.status, 200, "{response}");
+    assert_eq!(
+        response["rows"][0],
+        json!([
+            "12345678901234567890.1234",
+            "12345678901234567890.1234",
+            "-12345678901234567890.123400"
+        ])
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn typed_http_parameters_matrix_valid_and_negative() {
     let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
     let base = server.url();
