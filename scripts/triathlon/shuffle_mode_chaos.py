@@ -2135,6 +2135,22 @@ def analyze_stage_replays(coord_events: list[dict[str, Any]], job_ids: set[str])
     }
 
 
+def snapshot_shuffle_reservoir_metrics(
+    metrics: dict[str, list[tuple[dict[str, str], float]]],
+) -> dict[str, float]:
+    """Extract three-tier shuffle reservoir and cleanup observability counters from `/metrics`."""
+    counter_names = (
+        "goose_shuffle_reservoir_gate_opens_total",
+        "goose_shuffle_reservoir_local_drains_total",
+        "goose_shuffle_reservoir_s3_overflow_drains_total",
+        "goose_shuffle_reservoir_s3_overflow_bytes_total",
+        "goose_shuffle_reservoir_backpressure_waits_total",
+        "goose_shuffle_reconciled_cleanups_total",
+        "goose_shuffle_coalesce_retries_total",
+    )
+    return {name: metric_sum(metrics, name) for name in counter_names}
+
+
 def evaluate_zero_leak_state(
     *,
     spill_snapshot: dict[str, Any],
@@ -2151,12 +2167,17 @@ def evaluate_zero_leak_state(
         "goose_spill_governor_cleanup_pending_bytes",
         "goose_spill_workspace_used_bytes",
         "goose_spill_workspace_waiters",
+        "goose_shuffle_reservoir_hot_bytes",
+        "goose_shuffle_reservoir_local_inflight",
+        "goose_shuffle_reservoir_s3_inflight",
+        "goose_shuffle_pending_cleanup_jobs",
     )
     dynamic_zero_gauges = [
         name
         for name in metrics
         if name.startswith("goose_shuffle_")
-        and any(tok in name for tok in ("inflight", "pending_gc", "pending_cleanup", "active_bytes", "buffered_bytes"))
+        and name not in fixed_zero_gauges
+        and any(tok in name for tok in ("inflight", "pending_gc", "pending_cleanup", "active_bytes", "buffered_bytes", "hot_bytes"))
         and not name.endswith("_total")
     ]
     checked_gauges: dict[str, float] = {}
@@ -2327,6 +2348,7 @@ def run_p1_watermark_and_overflow(
             "resources": res_stats,
             "coordinator_spill_bytes_total": metric_sum(metrics, "goose_spill_bytes_total"),
             "object_shuffle_read_bytes_total": metric_sum(metrics, "goose_object_shuffle_read_bytes_total"),
+            "reservoir_metrics": snapshot_shuffle_reservoir_metrics(metrics),
             "failures": failures,
         }
     finally:
@@ -2580,6 +2602,7 @@ def run_p3_hybrid_stage_sigkill_replay(
             events = parse_json_events(cluster.coordinator.log_path) if cluster.coordinator else []
             replay_summary = analyze_stage_replays(events, job_ids)
             s3_snap = s3.snapshot(prefix="_goose_shuffle")
+            metrics = cluster.fetch_metrics()
             crashes = cluster.check_worker_crashes(ignore_ids={"worker-2"})
             failures = [r for r in results if not r["ok"]]
             remote_ok = True if shuffle_mode != "object-store" else s3_snap["bytes_uploaded"] > 0
@@ -2600,6 +2623,7 @@ def run_p3_hybrid_stage_sigkill_replay(
                 "s3_bytes_uploaded": s3_snap["bytes_uploaded"],
                 "s3_bytes_downloaded": s3_snap["bytes_downloaded"],
                 "s3_auth_failures": s3_snap["auth_failure_count"],
+                "reservoir_metrics": snapshot_shuffle_reservoir_metrics(metrics),
                 "worker_crashes": crashes,
                 "resources": res_stats,
                 "failures": failures,
@@ -2746,6 +2770,7 @@ def run_p4_s3_503_coalesce_cancel_zero_leak(
             "metrics_503_total": metric_sum(metrics, "goose_object_shuffle_503_total"),
             "metrics_read_retries_total": metric_sum(metrics, "goose_object_shuffle_read_retries_total"),
             "metrics_aborts_total": metric_sum(metrics, "goose_object_shuffle_aborts_total"),
+            "reservoir_metrics": snapshot_shuffle_reservoir_metrics(metrics),
             "zero_leak": zero_leak,
             "worker_crashes": crashes,
             "resources": res_stats,
@@ -2852,6 +2877,7 @@ def run_p5_tight_mem_skew_agg_and_order_by(
             "s3_bytes_uploaded": s3_snap["bytes_uploaded"],
             "s3_bytes_downloaded": s3_snap["bytes_downloaded"],
             "coordinator_spill_bytes_total": metric_sum(metrics, "goose_spill_bytes_total"),
+            "reservoir_metrics": snapshot_shuffle_reservoir_metrics(metrics),
             "resources": res_stats,
             "failures": failures,
         }
@@ -3017,6 +3043,7 @@ def run_p6_three_mode_scorecard(
                 "local_share_pct": local_share_pct,
                 "s3_share_pct": s3_share_pct,
                 "s3_auth_failures": s3_snap["auth_failure_count"],
+                "reservoir_metrics": snapshot_shuffle_reservoir_metrics(metrics),
                 "worker_crashes": crashes,
                 "failures": failures,
             }
@@ -3037,37 +3064,63 @@ def run_p6_three_mode_scorecard(
 
 
 def verify_lean_traces(trace_dir: pathlib.Path, formal_dir: pathlib.Path) -> dict[str, Any]:
-    """Run `lake exe trace-verifier` over any exported shuffle trace JSONL files."""
+    """Run `lake exe trace-verifier` over exported shuffle trace JSONL files.
+
+    Supports both flat `<trace_dir>/*.jsonl` (all expected valid) and structured
+    `<trace_dir>/valid/*.jsonl` (expected exit 0) + `<trace_dir>/invalid/*.jsonl`
+    (expected non-zero rejection).
+    """
     if not trace_dir.is_dir():
         return {"ran": False, "reason": f"trace_dir does not exist: {trace_dir}"}
-    jsonl_files = sorted(trace_dir.glob("*.jsonl"))
-    if not jsonl_files:
-        return {"ran": False, "reason": f"no .jsonl trace files found in {trace_dir}"}
     if not (formal_dir / "lakefile.toml").is_file():
         return {"ran": False, "reason": f"formal dir missing lakefile.toml: {formal_dir}"}
 
+    cases: list[tuple[pathlib.Path, bool, str]] = []
+    valid_dir = trace_dir / "valid"
+    invalid_dir = trace_dir / "invalid"
+    if valid_dir.is_dir() or invalid_dir.is_dir():
+        for p in sorted(valid_dir.glob("*.jsonl")) if valid_dir.is_dir() else []:
+            cases.append((p, True, f"valid/{p.name}"))
+        for p in sorted(invalid_dir.glob("*.jsonl")) if invalid_dir.is_dir() else []:
+            cases.append((p, False, f"invalid/{p.name}"))
+    else:
+        for p in sorted(trace_dir.glob("*.jsonl")):
+            cases.append((p, True, p.name))
+
+    if not cases:
+        return {"ran": False, "reason": f"no .jsonl trace files found in {trace_dir}"}
+
     verified: list[dict[str, Any]] = []
     all_ok = True
-    for trace_file in jsonl_files:
+    for trace_file, expect_valid, label in cases:
         proc = subprocess.run(
-            ["lake", "exe", "trace-verifier", str(trace_file)],
+            ["lake", "exe", "trace-verifier", str(trace_file.resolve())],
             cwd=str(formal_dir),
             text=True,
             capture_output=True,
             timeout=120,
         )
-        ok = proc.returncode == 0
+        ok = (proc.returncode == 0) if expect_valid else (proc.returncode != 0)
         all_ok = all_ok and ok
         verified.append(
             {
-                "file": trace_file.name,
+                "file": label,
+                "expect_valid": expect_valid,
                 "passed": ok,
                 "returncode": proc.returncode,
-                "stdout_tail": proc.stdout[-400:],
-                "stderr_tail": proc.stderr[-400:],
+                "stdout_tail": proc.stdout.strip()[-400:],
+                "stderr_tail": proc.stderr.strip()[-400:],
             }
         )
-    return {"ran": True, "passed": all_ok, "files": verified}
+    return {
+        "ran": True,
+        "passed": all_ok,
+        "valid_passed": sum(1 for v in verified if v["expect_valid"] and v["passed"]),
+        "valid_total": sum(1 for v in verified if v["expect_valid"]),
+        "invalid_rejected": sum(1 for v in verified if not v["expect_valid"] and v["passed"]),
+        "invalid_total": sum(1 for v in verified if not v["expect_valid"]),
+        "files": verified,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3233,6 +3286,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional directory for exported shuffle JSONL traces (for Lean trace-verifier)",
     )
     parser.add_argument(
+        "--formal-dir",
+        default=None,
+        help="Path to formal/memory-protocol directory for --verify-lean-trace",
+    )
+    parser.add_argument(
         "--verify-lean-trace",
         action="store_true",
         help="Run `lake exe trace-verifier` over JSONL traces in --trace-dir after experiments",
@@ -3305,9 +3363,12 @@ def main(argv: list[str] | None = None) -> int:
 
         lean_trace_out: dict[str, Any] | None = None
         if args.verify_lean_trace and args.trace_dir:
-            lean_trace_out = verify_lean_traces(
-                pathlib.Path(args.trace_dir), REPO_ROOT / "formal" / "memory-protocol"
+            formal_dir = (
+                pathlib.Path(args.formal_dir).expanduser().resolve()
+                if args.formal_dir
+                else REPO_ROOT / "formal" / "memory-protocol"
             )
+            lean_trace_out = verify_lean_traces(pathlib.Path(args.trace_dir), formal_dir)
 
         all_passed = all(v.get("passed", False) for v in experiments_out.values())
         if lean_trace_out is not None and lean_trace_out.get("ran"):

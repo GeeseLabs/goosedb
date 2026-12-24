@@ -37,6 +37,7 @@ from scripts.triathlon.shuffle_mode_chaos import (
     percentile,
     render_markdown_report,
     render_workload_sql,
+    snapshot_shuffle_reservoir_metrics,
 )
 
 
@@ -179,6 +180,13 @@ goose_spill_governor_reserved_bytes{device="1"} 0
 goose_spill_governor_cleanup_pending_bytes{device="1"} 0
 goose_spill_workspace_used_bytes 0
 goose_spill_workspace_waiters 0
+goose_shuffle_reservoir_hot_bytes 0
+goose_shuffle_reservoir_local_inflight 0
+goose_shuffle_reservoir_s3_inflight 0
+goose_shuffle_pending_cleanup_jobs 0
+goose_shuffle_reservoir_gate_opens_total 4
+goose_shuffle_reservoir_s3_overflow_drains_total 2
+goose_shuffle_reconciled_cleanups_total 1
 goose_shuffle_pending_gc_objects 0
 """
         parsed_clean = parse_prometheus_metrics(prom_clean)
@@ -188,8 +196,12 @@ goose_shuffle_pending_gc_objects 0
             metrics=parsed_clean,
         )
         self.assertTrue(ev_clean["zero_leak_passed"])
+        reservoir = snapshot_shuffle_reservoir_metrics(parsed_clean)
+        self.assertEqual(reservoir["goose_shuffle_reservoir_gate_opens_total"], 4.0)
+        self.assertEqual(reservoir["goose_shuffle_reservoir_s3_overflow_drains_total"], 2.0)
+        self.assertEqual(reservoir["goose_shuffle_reconciled_cleanups_total"], 1.0)
 
-        prom_dirty = prom_clean + "\ngoose_shuffle_pending_gc_objects 3\n"
+        prom_dirty = prom_clean.replace("goose_shuffle_reservoir_s3_inflight 0", "goose_shuffle_reservoir_s3_inflight 2")
         ev_dirty = evaluate_zero_leak_state(
             spill_snapshot={"total_files": 0, "total_bytes": 0},
             s3_snapshot={"active_object_count": 1, "active_object_bytes": 4096, "active_multipart_uploads": 0},
@@ -198,7 +210,7 @@ goose_shuffle_pending_gc_objects 0
         self.assertFalse(ev_dirty["zero_leak_passed"])
         self.assertFalse(ev_dirty["s3_clean"])
         self.assertFalse(ev_dirty["metrics_clean"])
-        self.assertIn("goose_shuffle_pending_gc_objects", ev_dirty["nonzero_gauges"])
+        self.assertIn("goose_shuffle_reservoir_s3_inflight", ev_dirty["nonzero_gauges"])
 
     def test_replay_analyzer_and_workloads(self) -> None:
         events = [
