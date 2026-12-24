@@ -215,11 +215,8 @@ impl WorkerTunnelDispatcher {
                     }
                 };
                 if msg.lane() == RpcLane::Data {
-                    if self.data.push((call_id, msg)).is_err() {
-                        let reply = WireMessage::error(
-                            ErrorCode::QuotaExceeded,
-                            "Worker data queue is saturated",
-                        );
+                    if let Err(err) = self.data.push((call_id, msg)) {
+                        let (_, reply) = err.into_item_and_wire_error("Worker data queue");
                         let out = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
                         let _ = (self.send_tx)(out);
                     }
@@ -241,20 +238,14 @@ impl WorkerTunnelDispatcher {
                     } else {
                         None
                     };
-                    if self.stages.push((call_id, msg, stream_rx)).is_err() {
+                    if let Err(err) = self.stages.push((call_id, msg, stream_rx)) {
                         self.active_streams.lock().remove(&call_id);
-                        let reply = WireMessage::error(
-                            ErrorCode::QuotaExceeded,
-                            "Worker request queue is saturated",
-                        );
+                        let (_, reply) = err.into_item_and_wire_error("Worker request queue");
                         let out = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
                         let _ = (self.send_tx)(out);
                     }
-                } else if self.control.push((call_id, msg)).is_err() {
-                    let reply = WireMessage::error(
-                        ErrorCode::QuotaExceeded,
-                        "Worker control queue is saturated",
-                    );
+                } else if let Err(err) = self.control.push((call_id, msg)) {
+                    let (_, reply) = err.into_item_and_wire_error("Worker control queue");
                     let out = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
                     let _ = (self.send_tx)(out);
                 }

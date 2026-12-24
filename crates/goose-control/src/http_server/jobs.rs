@@ -26,6 +26,7 @@ use crate::ControlError;
 use crate::ControlPlane;
 use crate::JobRecord;
 use crate::JobState;
+use crate::http_protocol::spawn_control_checked;
 use crate::jobs::PageError;
 use crate::jobs::format::Encoder;
 use crate::jobs::format::Format;
@@ -536,9 +537,13 @@ pub(super) async fn route(
             return error(409, "Job belongs to another coordinator");
         }
         let store = control.jobs.store.clone();
-        let record = if durable {
+        let record = if matches!(op, Operation::Cancel)
+            && let Some(hot_job) = control.jobs.hot_record(id)
+        {
+            Some(hot_job)
+        } else if durable {
             let id = id.to_owned();
-            match crate::spawn_blocking(move || store.get(&id)).await {
+            match crate::spawn_control_io_blocking(move || store.get(&id)).await {
                 Ok(job) => job,
                 Err(e) => return error(500, e),
             }
@@ -578,7 +583,7 @@ pub(super) async fn route(
             }
             Operation::Cancel => {
                 let ctrl = control.clone();
-                match spawn_checked("Cancel task failed", move || {
+                match spawn_control_checked("Cancel task failed", move || {
                     ctrl.jobs.cancel_job(&j.job_id)
                 })
                 .await

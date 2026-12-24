@@ -40,6 +40,30 @@ const OPCODE_CLOSE: u8 = 0x8;
 const OPCODE_PING: u8 = 0x9;
 const OPCODE_PONG: u8 = 0xA;
 
+async fn ws_timeout<T>(
+    timeout: Duration,
+    label: &'static str,
+    future: impl std::future::Future<Output = exn::Result<T, IoError>>,
+) -> exn::Result<T, IoError> {
+    let ms = if timeout.is_zero() {
+        0
+    } else {
+        u64::try_from(timeout.as_millis().max(1)).unwrap_or(u64::MAX)
+    };
+    let deadline = goose_vector::QueryDeadline::after_ms(Some(ms));
+    crate::object_store::before_deadline(deadline, future)
+        .await
+        .map_err(|err| {
+            if err.code == goose_ir::ErrorCode::Cancelled
+                && err.message == "Storage deadline expired"
+            {
+                exn::Exn::new(IoError::new(goose_ir::ErrorCode::Timeout, label))
+            } else {
+                err
+            }
+        })
+}
+
 /// Endpoint role determining RFC 6455 masking requirements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsRole {
@@ -105,6 +129,7 @@ pub async fn connect_websocket(
         reqwest::Client::builder()
             .http1_only()
             .redirect(reqwest::redirect::Policy::none())
+            .tcp_keepalive(Some(Duration::from_secs(15)))
             .connect_timeout(connect_timeout)
             .timeout(connect_timeout)
     })
@@ -185,8 +210,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         self.reader.read_message(max_bytes).await
     }
 
+    pub async fn read_message_timeout(
+        &mut self,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> exn::Result<WsMessage, IoError> {
+        self.reader.read_message_timeout(max_bytes, timeout).await
+    }
+
     pub async fn write_binary(&mut self, payload: &[u8]) -> exn::Result<(), IoError> {
         self.writer.write_binary(payload).await
+    }
+
+    pub async fn write_binary_timeout(
+        &mut self,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> exn::Result<(), IoError> {
+        self.writer.write_binary_timeout(payload, timeout).await
     }
 
     pub async fn write_ping(&mut self, payload: &[u8]) -> exn::Result<(), IoError> {
@@ -251,6 +292,23 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
             filled += n;
         }
         Ok(true)
+    }
+
+    /// Reads the next complete binary message or control frame within `timeout`.
+    ///
+    /// On timeout the underlying stream may have been partially read; callers must tear down the
+    /// WebSocket connection rather than reusing the reader.
+    pub async fn read_message_timeout(
+        &mut self,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> exn::Result<WsMessage, IoError> {
+        ws_timeout(
+            timeout,
+            "WebSocket read timed out",
+            self.read_message(max_bytes),
+        )
+        .await
     }
 
     /// Reads the next complete binary message or control frame, bounded by `max_bytes`.
@@ -394,9 +452,35 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
         self.write_frame(OPCODE_BINARY, payload).await
     }
 
+    pub async fn write_binary_timeout(
+        &mut self,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> exn::Result<(), IoError> {
+        ws_timeout(
+            timeout,
+            "WebSocket write timed out",
+            self.write_binary(payload),
+        )
+        .await
+    }
+
     pub async fn write_ping(&mut self, payload: &[u8]) -> exn::Result<(), IoError> {
         let len = payload.len().min(MAX_CONTROL_PAYLOAD);
         self.write_frame(OPCODE_PING, &payload[..len]).await
+    }
+
+    pub async fn write_ping_timeout(
+        &mut self,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> exn::Result<(), IoError> {
+        ws_timeout(
+            timeout,
+            "WebSocket ping write timed out",
+            self.write_ping(payload),
+        )
+        .await
     }
 
     pub async fn write_pong(&mut self, payload: &[u8]) -> exn::Result<(), IoError> {
@@ -404,8 +488,30 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
         self.write_frame(OPCODE_PONG, &payload[..len]).await
     }
 
+    pub async fn write_pong_timeout(
+        &mut self,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> exn::Result<(), IoError> {
+        ws_timeout(
+            timeout,
+            "WebSocket pong write timed out",
+            self.write_pong(payload),
+        )
+        .await
+    }
+
     pub async fn write_close(&mut self) -> exn::Result<(), IoError> {
         self.write_frame(OPCODE_CLOSE, &[]).await
+    }
+
+    pub async fn write_close_timeout(&mut self, timeout: Duration) -> exn::Result<(), IoError> {
+        ws_timeout(
+            timeout,
+            "WebSocket close write timed out",
+            self.write_close(),
+        )
+        .await
     }
 
     async fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> exn::Result<(), IoError> {

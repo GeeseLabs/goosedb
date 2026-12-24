@@ -111,16 +111,11 @@ impl DataFetchServer {
             socket,
             shutdown,
         };
-        if let Err(mut rejected) = self.sessions.push(conn) {
+        if let Err(err) = self.sessions.push(conn) {
             self.active_sockets.lock().remove(&id);
+            let (mut rejected, reply) = err.into_item_and_wire_error("Worker data fetch pool");
             let mut tc = TimeoutCache::default();
-            let _ = tc.write_frame(
-                &mut rejected.socket,
-                &WireMessage::error(
-                    ErrorCode::QuotaExceeded,
-                    "Worker data fetch pool is saturated",
-                ),
-            );
+            let _ = tc.write_frame(&mut rejected.socket, &reply);
             let _ = rejected.socket.shutdown(Shutdown::Both);
         }
     }

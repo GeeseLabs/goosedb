@@ -932,9 +932,58 @@ pub struct JobOptions {
     /// How often an idle object-store coordinator checks that it still holds
     /// the state-root lease.
     pub lease_check_interval: Duration,
+    /// Maximum number of queries executing concurrently on this coordinator.
+    /// `None` auto-scales bidirectionally from detected CPU parallelism and cgroup/host memory
+    /// capacity (`min(cpus * 2, mem_bytes / 512 MiB).max(1)` with no artificial upper cap).
+    pub max_concurrent_jobs: Option<usize>,
+    /// Maximum number of admitted jobs waiting for an execution slot before new
+    /// submissions are rejected with HTTP 429 (`QuotaExceeded`).
+    /// `None` auto-scales proportionally from `max_concurrent_jobs` (`(max_concurrent *
+    /// 4).max(4)`).
+    pub max_queued_jobs: Option<usize>,
+}
+
+const DEFAULT_MEMORY_PER_CONCURRENT_JOB_BYTES: usize = 512 << 20;
+
+/// Computes the hardware-adaptive default concurrent job limit from detected CPU parallelism and
+/// cgroup/host memory capacity, scaling down to `1` on small containers and linearly upward on
+/// large hosts with no artificial upper ceiling.
+pub fn default_max_concurrent_jobs(cpus: usize, memory_capacity_bytes: Option<usize>) -> usize {
+    let cpu_cap = cpus.max(1).saturating_mul(2);
+    match memory_capacity_bytes.filter(|&bytes| bytes > 0) {
+        Some(bytes) => {
+            let mem_cap = (bytes / DEFAULT_MEMORY_PER_CONCURRENT_JOB_BYTES).max(1);
+            cpu_cap.min(mem_cap).max(1)
+        }
+        None => cpu_cap.max(1),
+    }
+}
+
+/// Computes the default queue depth proportionally from `max_concurrent_jobs` with no artificial
+/// upper ceiling.
+pub fn default_max_queued_jobs(max_concurrent_jobs: usize) -> usize {
+    max_concurrent_jobs.max(1).saturating_mul(4).max(4)
 }
 
 impl JobOptions {
+    pub fn effective_max_concurrent_jobs(&self) -> usize {
+        self.max_concurrent_jobs.map_or_else(
+            || {
+                let ctx = goose_ir::GlobalContext::current();
+                default_max_concurrent_jobs(
+                    ctx.available_parallelism(),
+                    ctx.memory_capacity_bytes(),
+                )
+            },
+            |n| n.max(1),
+        )
+    }
+
+    pub fn effective_max_queued_jobs(&self) -> usize {
+        self.max_queued_jobs
+            .unwrap_or_else(|| default_max_queued_jobs(self.effective_max_concurrent_jobs()))
+    }
+
     pub(super) fn take_auth(&mut self) -> AuthState {
         AuthState {
             auth: self.auth.take(),
@@ -1057,11 +1106,297 @@ impl Default for JobOptions {
             insecure_no_auth: false,
             read_only: false,
             lease_check_interval: Duration::from_secs(5),
+            max_concurrent_jobs: None,
+            max_queued_jobs: None,
         }
     }
 }
+
+struct QueuedPoolTask {
+    seq: u64,
+    job_id: Option<String>,
+    run: Box<dyn FnOnce() + Send + 'static>,
+}
+
+struct QueryPoolQueue {
+    next_seq: u64,
+    tasks: std::collections::VecDeque<QueuedPoolTask>,
+    live_workers: usize,
+    running_jobs: usize,
+    sync_waiters: usize,
+    closed: bool,
+}
+
+struct QueryPoolState {
+    thread_name: &'static str,
+    max_workers: usize,
+    queue: Mutex<QueryPoolQueue>,
+    wake: parking_lot::Condvar,
+}
+
+struct QueryExecutionPool {
+    state: Arc<QueryPoolState>,
+}
+
+struct SyncExecSlotGuard {
+    state: Arc<QueryPoolState>,
+}
+
+impl Drop for SyncExecSlotGuard {
+    fn drop(&mut self) {
+        let mut q = self.state.queue.lock();
+        q.running_jobs = q.running_jobs.saturating_sub(1);
+        self.state.wake.notify_all();
+    }
+}
+
+impl QueryExecutionPool {
+    fn new(max_workers: usize) -> Self {
+        Self::named(max_workers, "goose-query-exec")
+    }
+
+    fn named(max_workers: usize, thread_name: &'static str) -> Self {
+        Self {
+            state: Arc::new(QueryPoolState {
+                thread_name,
+                max_workers: max_workers.max(1),
+                queue: Mutex::new(QueryPoolQueue {
+                    next_seq: 0,
+                    tasks: std::collections::VecDeque::new(),
+                    live_workers: 0,
+                    running_jobs: 0,
+                    sync_waiters: 0,
+                    closed: false,
+                }),
+                wake: parking_lot::Condvar::new(),
+            }),
+        }
+    }
+
+    fn submit(
+        &self,
+        job_id: Option<String>,
+        task: impl FnOnce() + Send + 'static,
+    ) -> Result<(), std::io::Error> {
+        let mut q = self.state.queue.lock();
+        q.next_seq = q.next_seq.wrapping_add(1);
+        let seq = q.next_seq;
+        q.tasks.push_back(QueuedPoolTask {
+            seq,
+            job_id,
+            run: Box::new(task),
+        });
+        let demand = q.tasks.len().saturating_add(q.running_jobs);
+        let should_spawn = q.live_workers < self.state.max_workers && demand > q.live_workers;
+        if should_spawn {
+            q.live_workers += 1;
+            let state = Arc::clone(&self.state);
+            let name = state.thread_name;
+            drop(q);
+            if let Err(err) = std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || Self::worker_loop(state))
+            {
+                let rolled_back = {
+                    let mut q = self.state.queue.lock();
+                    q.live_workers = q.live_workers.saturating_sub(1);
+                    if q.live_workers == 0 {
+                        let removed = q
+                            .tasks
+                            .iter()
+                            .rposition(|entry| entry.seq == seq)
+                            .and_then(|pos| q.tasks.remove(pos));
+                        self.state.wake.notify_all();
+                        Some(removed)
+                    } else {
+                        self.state.wake.notify_all();
+                        None
+                    }
+                };
+                if let Some(removed) = rolled_back {
+                    // Drop the task (and any JobReservation it owns) outside the pool lock.
+                    drop(removed);
+                    return Err(err);
+                }
+            }
+        } else {
+            self.state.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Removes a queued (not yet started) job task so cancellation releases its admission slot
+    /// and pinned resources immediately while running slots are occupied.
+    fn cancel_queued(&self, job_id: &str) -> Option<Box<dyn FnOnce() + Send + 'static>> {
+        let mut q = self.state.queue.lock();
+        let pos = q
+            .tasks
+            .iter()
+            .position(|entry| entry.job_id.as_deref() == Some(job_id))?;
+        let removed = q.tasks.remove(pos)?;
+        self.state.wake.notify_all();
+        Some(removed.run)
+    }
+
+    fn wake_all(&self) {
+        self.state.wake.notify_all();
+    }
+
+    fn acquire_sync_slot(
+        &self,
+        flag: Option<&AtomicBool>,
+        deadline: goose_vector::QueryDeadline,
+    ) -> exn::Result<SyncExecSlotGuard, ControlError> {
+        let mut q = self.state.queue.lock();
+        q.sync_waiters = q.sync_waiters.saturating_add(1);
+        let result = loop {
+            if flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                break Err(ControlError::cancelled(CANCELLED).into());
+            }
+            if deadline.remaining_ms() == Some(0) {
+                break Err(StopReason::Timeout.error().into());
+            }
+            if q.running_jobs < self.state.max_workers {
+                q.running_jobs += 1;
+                break Ok(SyncExecSlotGuard {
+                    state: Arc::clone(&self.state),
+                });
+            }
+            let wait = deadline
+                .remaining_ms()
+                .map_or(Duration::from_millis(25), |ms| {
+                    Duration::from_millis(ms.min(25))
+                });
+            self.state.wake.wait_for(&mut q, wait);
+        };
+        q.sync_waiters = q.sync_waiters.saturating_sub(1);
+        result
+    }
+
+    fn worker_loop(state: Arc<QueryPoolState>) {
+        loop {
+            let task = {
+                let mut q = state.queue.lock();
+                loop {
+                    if q.running_jobs < state.max_workers
+                        && let Some(task) = q.tasks.pop_front()
+                    {
+                        q.running_jobs += 1;
+                        break Some(task.run);
+                    }
+                    if q.closed && q.tasks.is_empty() {
+                        q.live_workers = q.live_workers.saturating_sub(1);
+                        break None;
+                    }
+                    let waited = state.wake.wait_for(&mut q, Duration::from_secs(30));
+                    if waited.timed_out() && q.tasks.is_empty() {
+                        q.live_workers = q.live_workers.saturating_sub(1);
+                        break None;
+                    }
+                }
+            };
+            let Some(task) = task else {
+                return;
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+            let mut q = state.queue.lock();
+            q.running_jobs = q.running_jobs.saturating_sub(1);
+            state.wake.notify_all();
+        }
+    }
+
+    fn running_jobs(&self) -> usize {
+        self.state.queue.lock().running_jobs
+    }
+
+    fn queued_jobs(&self) -> usize {
+        let q = self.state.queue.lock();
+        q.tasks.len().saturating_add(q.sync_waiters)
+    }
+}
+
+impl Drop for QueryExecutionPool {
+    fn drop(&mut self) {
+        let mut q = self.state.queue.lock();
+        q.closed = true;
+        self.state.wake.notify_all();
+    }
+}
+
+fn control_cancel_pool() -> &'static QueryExecutionPool {
+    static POOL: std::sync::OnceLock<QueryExecutionPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| QueryExecutionPool::named(4, "goose-control-cancel"))
+}
+
+fn control_io_pool() -> &'static QueryExecutionPool {
+    static POOL: std::sync::OnceLock<QueryExecutionPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| QueryExecutionPool::named(8, "goose-control-io"))
+}
+
+async fn run_on_pool<F, T>(pool: &'static QueryExecutionPool, run: F) -> Result<T, &'static str>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let global = goose_ir::GlobalContext::current();
+    let tenant = goose_ir::TenantTag::current();
+    let (tx, mut rx) = asyncband::mpsc::bounded::<Result<T, &'static str>>(1);
+    if pool
+        .submit(None, move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _tenant = tenant.enter();
+                let _context = global.enter();
+                run()
+            }))
+            .map_err(|_| "control task panicked");
+            let _ = tx.try_send(outcome);
+        })
+        .is_err()
+    {
+        return Err("control worker spawn failed");
+    }
+    rx.recv()
+        .await
+        .map_err(|_| "control task cancelled")
+        .and_then(|res| res)
+}
+
+pub(crate) async fn spawn_control_cancel<F, T>(run: F) -> Result<T, &'static str>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    run_on_pool(control_cancel_pool(), run).await
+}
+
+pub(crate) async fn spawn_control_io_blocking<F, T>(run: F) -> Result<T, &'static str>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    run_on_pool(control_io_pool(), run).await
+}
+
+pub(crate) fn submit_control_cancel(run: impl FnOnce() + Send + 'static) {
+    let global = goose_ir::GlobalContext::current();
+    let tenant = goose_ir::TenantTag::current();
+    if let Err(err) = control_cancel_pool().submit(None, move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _tenant = tenant.enter();
+            let _context = global.enter();
+            run();
+        }));
+    }) {
+        log::warn!("Failed to schedule background control cancellation: {err}");
+    }
+}
+
 pub struct JobManager {
     pub(crate) submitted_jobs: AtomicU64,
+    pub(crate) rejected_jobs: AtomicU64,
+    max_concurrent_jobs: usize,
+    max_queued_jobs: usize,
+    exec_pool: QueryExecutionPool,
     pub(crate) coordinator_id: String,
     pub store: Arc<dyn JobStore>,
     pub options: JobOptions,
@@ -1269,6 +1604,8 @@ impl JobManager {
             }),
             _ => hot.clone(),
         };
+        let max_concurrent_jobs = options.effective_max_concurrent_jobs();
+        let max_queued_jobs = options.effective_max_queued_jobs();
         Self {
             store,
             hot,
@@ -1277,10 +1614,34 @@ impl JobManager {
             lease,
             uploads,
             submitted_jobs: AtomicU64::new(0),
+            rejected_jobs: AtomicU64::new(0),
+            max_concurrent_jobs,
+            max_queued_jobs,
+            exec_pool: QueryExecutionPool::new(max_concurrent_jobs),
             coordinator_id,
             active: Mutex::default(),
             preflight_finished: parking_lot::Condvar::new(),
         }
+    }
+
+    pub fn max_concurrent_jobs(&self) -> usize {
+        self.max_concurrent_jobs
+    }
+
+    pub fn max_queued_jobs(&self) -> usize {
+        self.max_queued_jobs
+    }
+
+    pub fn running_job_count(&self) -> usize {
+        self.exec_pool.running_jobs()
+    }
+
+    pub fn queued_job_count(&self) -> usize {
+        self.exec_pool.queued_jobs()
+    }
+
+    pub fn rejected_job_count(&self) -> u64 {
+        self.rejected_jobs.load(Ordering::Relaxed)
     }
     fn publication(&self, id: &str) -> Option<Arc<Mutex<()>>> {
         self.active.lock().get(id).map(|a| a.publication.clone())
@@ -1480,6 +1841,20 @@ impl JobManager {
         let deadline_scope = deadline.enter();
         let deadline = goose_vector::QueryDeadline::current();
         let mut active = self.active.lock();
+        let max_total = self
+            .max_concurrent_jobs
+            .saturating_add(self.max_queued_jobs);
+        let global_admitted = active.values().filter(|entry| entry.admitted).count();
+        if global_admitted >= max_total {
+            self.rejected_jobs.fetch_add(1, Ordering::Relaxed);
+            return Err(ControlError::new(
+                goose_ir::ErrorCode::QuotaExceeded,
+                format!(
+                    "Server concurrency limit reached ({global_admitted}/{max_total} active and queued jobs); retry later"
+                ),
+            )
+            .into());
+        }
         if control.principal.quota.max_concurrency.is_some_and(|max| {
             active
                 .values()
@@ -1555,7 +1930,8 @@ impl JobManager {
                     tokio::time::sleep(delay).await;
                     if let Some(manager) = manager.upgrade() {
                         let timed_out = id.clone();
-                        match crate::spawn_blocking(move || manager.stop(&timed_out, reason)).await
+                        match crate::spawn_control_cancel(move || manager.stop(&timed_out, reason))
+                            .await
                         {
                             Ok(Ok(_)) => {}
                             Ok(Err(err)) => {
@@ -1618,15 +1994,24 @@ impl JobManager {
             job.finish_error(&reason.error());
         }
         drop(active);
+        self.exec_pool.wake_all();
         if let Some(c) = cluster {
             c.wake_pool();
         }
         if queued {
-            // The worker retains its concurrency slot and waits to set `done`
-            // until it unwinds its pool admission and drops the reservation.
             self.store.update(&job)?;
+            // Release `_publishing` before dropping a removed queued task so its `JobReservation`
+            // drop can acquire `publication` and immediately free the admission slot without
+            // waiting for occupied execution threads.
+            drop(_publishing);
+            if let Some(task) = self.exec_pool.cancel_queued(id) {
+                drop(task);
+            }
         }
         Ok(job)
+    }
+    pub(crate) fn hot_record(&self, id: &str) -> Option<JobRecord> {
+        self.hot.get(id)
     }
     pub(crate) fn live_record(&self, mut job: JobRecord) -> JobRecord {
         if !job.state.terminal() {
@@ -2222,12 +2607,17 @@ impl JobManager {
         if let Some((guard, (control, pins))) = reservation {
             let id = r.job_id.clone();
             let m = self.clone();
-            runtime().spawn_blocking(move || {
+            if let Err(err) = self.exec_pool.submit(Some(id.clone()), move || {
                 let _reservation = (guard, pins);
                 if let Err(e) = m.run(&control, &id, req, None, capture_final_read) {
                     log::debug!("Job {id}: {e}");
                 }
-            });
+            }) {
+                return Err(ControlError::transport(format!(
+                    "Failed to spawn query execution worker: {err}"
+                ))
+                .into());
+            }
         }
         Ok(r)
     }
@@ -2252,6 +2642,15 @@ impl JobManager {
             );
             Ok(())
         })?;
+        let (flag, deadline) = self
+            .active
+            .lock()
+            .get(&record.job_id)
+            .map(|a| (Some(a.flag.clone()), a.deadline))
+            .unwrap_or((None, goose_vector::QueryDeadline::current()));
+        let _slot = self
+            .exec_pool
+            .acquire_sync_slot(flag.as_deref(), deadline)?;
         self.run(control, &record.job_id, req, max_rows, false)
     }
     fn update_active(

@@ -58,7 +58,7 @@ pub struct Members {
     cleanup_only: HashSet<String>,
     pub instances: HashMap<String, u64>,
     affinity: HashMap<String, u64>,
-    lost: HashSet<String>,
+    pub lost: HashSet<String>,
 }
 
 impl Members {
@@ -363,6 +363,22 @@ impl<'a> StageRoster<'a> {
     pub fn opened(&self) -> Vec<String> {
         let m = self.members.lock();
         m.opened.iter().chain(&m.cleanup_only).cloned().collect()
+    }
+
+    /// Partitions all opened workers into `(live, lost)` so `ClearJob` broadcasts skip workers
+    /// already known to be dead/unreachable while recording them for deferred cleanup.
+    pub fn opened_partitioned(&self) -> (Vec<String>, Vec<String>) {
+        let m = self.members.lock();
+        let mut live = Vec::new();
+        let mut lost = Vec::new();
+        for addr in m.opened.iter().chain(&m.cleanup_only) {
+            if m.lost.contains(addr) {
+                lost.push(addr.clone());
+            } else {
+                live.push(addr.clone());
+            }
+        }
+        (live, lost)
     }
 
     pub fn workers(

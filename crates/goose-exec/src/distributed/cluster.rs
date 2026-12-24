@@ -52,6 +52,9 @@ use goose_vector::STAGE_SOURCE_KIND_MEMORY;
 use goose_vector::TableSource;
 use goose_vector::WorkerStorageProvider;
 pub use stage_layout::verify_plan_layouts;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use stage_recovery::StageRoster;
 pub use worker::FragmentObserver;
 pub use worker::WorkerNode;
 pub use worker::WorkerTunnelDispatcher;

@@ -30,7 +30,7 @@ struct Sessions<T> {
     handles: Vec<JoinHandle<()>>,
 }
 
-pub(crate) struct StageSessions<T> {
+pub struct StageSessions<T> {
     limit: usize,
     warm: usize,
     state: Mutex<Sessions<T>>,
@@ -38,12 +38,62 @@ pub(crate) struct StageSessions<T> {
     run: Box<dyn Fn(T) + Send + Sync>,
 }
 
+/// Reason a bounded worker queue or stage session pool refused an incoming request.
+#[derive(Debug)]
+pub enum QueuePushError<T> {
+    /// The worker or tunnel is shutting down; callers should surface a retryable transport error
+    /// so the coordinator replays the fragment on a healthy peer instead of failing with quota.
+    Closed(T),
+    /// The queue or concurrency limit is genuinely saturated.
+    Full(T),
+    /// Spawning a worker stage thread failed at the OS boundary (for example `EAGAIN`).
+    SpawnFailed { item: T, source: std::io::Error },
+}
+
+impl<T> QueuePushError<T> {
+    pub(crate) fn into_item(self) -> T {
+        match self {
+            Self::Closed(item) | Self::Full(item) | Self::SpawnFailed { item, .. } => item,
+        }
+    }
+
+    /// Extracts the rejected item alongside the wire error matching the true refusal reason.
+    pub fn into_item_and_wire_error(
+        self,
+        queue_label: &str,
+    ) -> (T, crate::distributed::protocol::WireMessage) {
+        use goose_ir::ErrorCode;
+
+        use crate::distributed::protocol::WireMessage;
+
+        match self {
+            Self::Closed(item) => (
+                item,
+                WireMessage::error(
+                    ErrorCode::Transport,
+                    format!("{queue_label} is shutting down"),
+                ),
+            ),
+            Self::Full(item) => (
+                item,
+                WireMessage::error(
+                    ErrorCode::QuotaExceeded,
+                    format!("{queue_label} is saturated"),
+                ),
+            ),
+            Self::SpawnFailed { item, source } => (
+                item,
+                WireMessage::error(
+                    ErrorCode::Transport,
+                    format!("Failed to spawn worker stage thread: {source}"),
+                ),
+            ),
+        }
+    }
+}
+
 impl<T: Send + 'static> StageSessions<T> {
-    pub(crate) fn new(
-        limit: usize,
-        warm: usize,
-        run: impl Fn(T) + Send + Sync + 'static,
-    ) -> Arc<Self> {
+    pub fn new(limit: usize, warm: usize, run: impl Fn(T) + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             limit,
             warm,
@@ -59,22 +109,23 @@ impl<T: Send + 'static> StageSessions<T> {
         })
     }
 
-    pub(crate) fn push(self: &Arc<Self>, item: T) -> Result<(), T> {
+    pub fn push(self: &Arc<Self>, item: T) -> Result<(), QueuePushError<T>> {
         let mut state = self.state.lock();
         if state.stopped {
-            return Err(item);
+            return Err(QueuePushError::Closed(item));
         }
         if state.queued.len() >= state.idle {
             if state.live >= self.limit {
-                return Err(item);
+                return Err(QueuePushError::Full(item));
             }
             let sessions = self.clone();
             let context = goose_ir::GlobalContext::current();
-            let Ok(handle) = Builder::new().name("goose-stage".into()).spawn(move || {
+            let handle = match Builder::new().name("goose-stage".into()).spawn(move || {
                 let _context = context.enter();
                 sessions.serve();
-            }) else {
-                return Err(item);
+            }) {
+                Ok(handle) => handle,
+                Err(source) => return Err(QueuePushError::SpawnFailed { item, source }),
             };
             state.live += 1;
             state.handles.retain(|h| !h.is_finished());
@@ -108,7 +159,7 @@ impl<T: Send + 'static> StageSessions<T> {
         state.live -= 1;
     }
 
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         let handles = {
             let mut state = self.state.lock();
             state.stopped = true;

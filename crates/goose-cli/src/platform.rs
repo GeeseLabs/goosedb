@@ -337,16 +337,22 @@ pub(crate) async fn open_cache(
         .await;
         let store = match opened {
             Ok(store) => store,
-            // Nobody asked for this directory, so it must not keep the node from starting.
-            Err(error) if c.cache_dir_detected => {
+            // Local object cache is an optional performance tier and must never prevent a node
+            // from starting on a full, read-only, or degraded volume; queries transparently fall
+            // back to the backing store.
+            Err(error) => {
+                log::warn!(
+                    "Object cache at {} disabled during startup (bypassing to origin): {}",
+                    dir.display(),
+                    error.message
+                );
                 eprintln!(
-                    "warning: object cache on instance storage {} skipped: {}",
+                    "warning: object cache at {} skipped: {}",
                     dir.display(),
                     error.message
                 );
                 return Ok(());
             }
-            Err(error) => return Err(CliError::from_io(error)),
         };
         if c.cache_dir_detected {
             eprintln!(

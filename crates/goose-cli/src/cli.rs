@@ -1221,6 +1221,22 @@ pub struct ServeArgs {
     /// --scratch-dir for local node spill and cache)
     #[arg(help_heading = "Execution & Output", long, value_name = "URI")]
     pub shuffle_uri: Option<String>,
+    /// Remote object-store operator spill root URI (e.g. `s3://bucket/_goose_spill`; env:
+    /// GOOSE_REMOTE_SPILL_URI; enables tiered or diskless remote spill)
+    #[arg(help_heading = "Execution & Output", long, value_name = "URI")]
+    pub remote_spill_uri: Option<String>,
+    /// Log a structured slow-query warning and increment `goose_slow_queries_total` for queries
+    /// whose wall time meets or exceeds this threshold in milliseconds (env: GOOSE_SLOW_QUERY_MS)
+    #[arg(help_heading = "Execution & Output", long, value_name = "MS")]
+    pub slow_query_ms: Option<u64>,
+    /// Maximum concurrent queries executing on this coordinator (defaults to hardware-adaptive
+    /// `min(cpus * 2, mem_bytes / 512 MiB).max(1)`; env: GOOSE_MAX_CONCURRENT_JOBS)
+    #[arg(help_heading = "Execution & Output", long, value_name = "N")]
+    pub max_concurrent_jobs: Option<usize>,
+    /// Maximum queued jobs waiting for an execution slot before returning HTTP 429 (defaults to
+    /// `max(4, max_concurrent_jobs * 4)`; env: GOOSE_MAX_QUEUED_JOBS)
+    #[arg(help_heading = "Execution & Output", long, value_name = "N")]
+    pub max_queued_jobs: Option<usize>,
     /// Remote coordinator state root (GOOSE_STATE_URI).
     #[arg(long, value_name = "REMOTE_URI")]
     pub state_uri: Option<String>,
@@ -1347,6 +1363,10 @@ pub struct WorkerArgs {
     /// untouched for `readOnlyRootFilesystem: true`)
     #[arg(help_heading = "Execution & Output", long, value_name = "DIR")]
     pub scratch_dir: Option<PathBuf>,
+    /// Remote object-store operator spill root URI (e.g. `s3://bucket/_goose_spill`; env:
+    /// GOOSE_REMOTE_SPILL_URI; enables tiered or diskless remote spill)
+    #[arg(help_heading = "Execution & Output", long, value_name = "URI")]
+    pub remote_spill_uri: Option<String>,
     #[command(flatten)]
     pub cache: ObjectCacheArgs,
     /// Coordinator HTTP(S) URL for worker registration (env: GOOSE_COORDINATOR_URL)

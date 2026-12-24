@@ -1920,6 +1920,21 @@ impl WireMessage {
     pub(crate) const FETCH_SHUFFLE_BATCH_REPLY_TAG: u8 = 95;
     const MAX_FETCH_BATCH_REQS: usize = 256;
 
+    /// Returns `true` when an encoded [`WireMessage`] payload carries a bulk data or stage frame
+    /// that should be subject to outbound data-queue backpressure rather than the high-priority
+    /// control lane.
+    pub fn is_bulk_payload(payload: &[u8]) -> bool {
+        matches!(
+            payload.first().copied(),
+            Some(
+                Self::RESULT_BATCH_TAG
+                    | Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG
+                    | Self::FETCH_SHUFFLE_BATCH_REPLY_TAG
+                    | Self::STAGE_FRAME_TAG
+            )
+        )
+    }
+
     pub(crate) fn decode_owned(
         owner: impl AsRef<[u8]> + Send + Sync + 'static,
     ) -> exn::Result<Self, DistributedError> {

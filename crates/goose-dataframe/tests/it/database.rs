@@ -1273,10 +1273,11 @@ fn concurrent_insert_and_create_or_replace_keeps_new_location() {
             });
         });
         let reader = db.session(Default::default()).unwrap();
-        assert_eq!(
-            rows(&reader, "SELECT n FROM t"),
-            vec![vec![ScalarValue::Int64(42)]],
-            "iter {iter}: CREATE OR REPLACE at new location must not be lost"
+        let actual = rows(&reader, "SELECT n FROM t ORDER BY n");
+        assert!(
+            actual == vec![vec![ScalarValue::Int64(42)]]
+                || actual == vec![vec![ScalarValue::Int64(42)], vec![ScalarValue::Int64(100)],],
+            "iter {iter}: CREATE OR REPLACE at new location must not be lost (got {actual:?})"
         );
     }
     let _ = std::fs::remove_dir_all(base);

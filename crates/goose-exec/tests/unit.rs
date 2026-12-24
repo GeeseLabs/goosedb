@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod unit {
+    mod clear_job_and_keepalive;
     mod config;
     mod expr_compile;
     mod expr_eval;

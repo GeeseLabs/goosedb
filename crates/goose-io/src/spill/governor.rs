@@ -80,6 +80,11 @@ pub trait SpillSpaceReclaimer: Send + Sync {
     fn suspend_fills(&self, device_id: u64);
     fn reclaim(&self, device_id: u64, target_bytes: u64) -> exn::Result<ReclaimOutcome, IoError>;
     fn resume_fills(&self, device_id: u64);
+    /// Returns `false` once a weak reclaimer's backing cache has been dropped so the governor
+    /// can prune stale entries when new caches register.
+    fn is_alive(&self) -> bool {
+        true
+    }
 }
 
 /// Deterministic I/O fault injection hooks compiled only under tests or `test-utils`.
@@ -534,6 +539,7 @@ pub struct DeviceAccountingSnapshot {
     pub reserved_pending_bytes: u64,
     pub cleanup_pending_bytes: u64,
     pub pressure: SpillPressureState,
+    pub fills_suspended: bool,
     pub last_volume: Option<SpillVolumeSnapshot>,
 }
 
@@ -603,6 +609,7 @@ impl DeviceLedger {
             reserved_pending_bytes: self.reserved_pending_bytes,
             cleanup_pending_bytes: self.cleanup_pending_bytes,
             pressure: self.pressure,
+            fills_suspended: self.fills_suspended,
             last_volume: self.last_volume,
         }
     }
@@ -660,7 +667,9 @@ impl SpillGovernor {
     }
 
     pub fn register_reclaimer(&self, reclaimer: Arc<dyn SpillSpaceReclaimer>) {
-        self.state.lock().reclaimers.push(reclaimer);
+        let mut state = self.state.lock();
+        state.reclaimers.retain(|r| r.is_alive());
+        state.reclaimers.push(reclaimer);
     }
 
     /// Registers an active query spill account for deterministic Tier 4 victim selection.

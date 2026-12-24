@@ -452,6 +452,14 @@ pub struct CacheStats {
     pub startup_mode: String,
     pub inner_get_requests: u64,
     pub inner_bytes_transferred: u64,
+    /// Non-transient disk/cache errors observed across open, get, put, and drain.
+    pub disk_errors: u64,
+    /// Number of times the disk-error circuit breaker tripped open.
+    pub circuit_breaker_trips: u64,
+    /// Whether the disk-error circuit breaker is currently open (bypassing cache to origin).
+    pub circuit_breaker_open: bool,
+    /// Whether cache fills are currently suspended by spill pressure governance.
+    pub fills_suspended: bool,
 }
 
 #[derive(Default)]
@@ -982,10 +990,160 @@ pub(crate) mod replay_internal {
 }
 pub(crate) use replay_internal::REPLAY_SOURCE;
 
+const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
+const DEFAULT_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
+
+struct CircuitBreakerState {
+    consecutive_failures: u32,
+    open_until_ns: u64,
+    next_probe_epoch: u64,
+    active_probe_epoch: Option<u64>,
+}
+
+pub(crate) struct CacheCircuitBreaker {
+    threshold: u32,
+    cooldown: Duration,
+    state: Mutex<CircuitBreakerState>,
+    probing: AtomicBool,
+    disk_errors: AtomicU64,
+    trips: AtomicU64,
+}
+
+pub(crate) struct CircuitBreakerPermit<'a> {
+    breaker: Option<&'a CacheCircuitBreaker>,
+    epoch: u64,
+}
+
+impl Drop for CircuitBreakerPermit<'_> {
+    fn drop(&mut self) {
+        if let Some(breaker) = self.breaker {
+            let mut state = breaker.state.lock();
+            if state.active_probe_epoch == Some(self.epoch) {
+                state.active_probe_epoch = None;
+                breaker.probing.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl CacheCircuitBreaker {
+    pub(crate) fn new(threshold: u32, cooldown: Duration) -> Self {
+        Self {
+            threshold: threshold.max(1),
+            cooldown,
+            state: Mutex::new(CircuitBreakerState {
+                consecutive_failures: 0,
+                open_until_ns: 0,
+                next_probe_epoch: 0,
+                active_probe_epoch: None,
+            }),
+            probing: AtomicBool::new(false),
+            disk_errors: AtomicU64::new(0),
+            trips: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        let open_until_ns = self.state.lock().open_until_ns;
+        if open_until_ns == 0 {
+            return false;
+        }
+        goose_ir::GlobalContext::current().monotonic_ns() < open_until_ns
+    }
+
+    /// Attempts to enter the local cache tier.
+    ///
+    /// - When closed: returns a zero-cost permit immediately.
+    /// - When open within cooldown: returns `None` (bypass to origin).
+    /// - When cooldown has elapsed (half-open): allows exactly one probe at a time via `probing:
+    ///   AtomicBool`, bypassing all concurrent callers until that probe succeeds or re-opens the
+    ///   breaker.
+    pub(crate) fn try_enter(&self) -> Option<CircuitBreakerPermit<'_>> {
+        let mut state = self.state.lock();
+        if state.open_until_ns == 0 {
+            return Some(CircuitBreakerPermit {
+                breaker: None,
+                epoch: 0,
+            });
+        }
+        if goose_ir::GlobalContext::current().monotonic_ns() < state.open_until_ns {
+            return None;
+        }
+        if self
+            .probing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            state.next_probe_epoch = state.next_probe_epoch.wrapping_add(1);
+            let epoch = state.next_probe_epoch;
+            state.active_probe_epoch = Some(epoch);
+            Some(CircuitBreakerPermit {
+                breaker: Some(self),
+                epoch,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn record_failure(&self, op: &str, detail: &str) {
+        self.disk_errors.fetch_add(1, Ordering::Relaxed);
+        let now_ns = goose_ir::GlobalContext::current().monotonic_ns();
+        let cooldown_ns = u64::try_from(self.cooldown.as_nanos()).unwrap_or(u64::MAX);
+        let mut state = self.state.lock();
+        let was_half_open_probe = state.active_probe_epoch.take().is_some();
+        if was_half_open_probe {
+            self.probing.store(false, Ordering::Release);
+        }
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        if was_half_open_probe || state.consecutive_failures >= self.threshold {
+            state.consecutive_failures = 0;
+            state.open_until_ns = now_ns.saturating_add(cooldown_ns);
+            let trip_count = self.trips.fetch_add(1, Ordering::Relaxed) + 1;
+            log::warn!(
+                "Object cache circuit breaker opened (trip #{trip_count}, cooldown={:?}, half_open_probe={was_half_open_probe}) after disk error ({op}): {detail}",
+                self.cooldown,
+            );
+        }
+    }
+
+    pub(crate) fn record_success(&self) {
+        let mut state = self.state.lock();
+        let was_probing = state.active_probe_epoch.take().is_some();
+        if was_probing {
+            self.probing.store(false, Ordering::Release);
+        }
+        if was_probing || state.consecutive_failures != 0 || state.open_until_ns != 0 {
+            state.consecutive_failures = 0;
+            state.open_until_ns = 0;
+        }
+    }
+
+    pub(crate) fn disk_errors(&self) -> u64 {
+        self.disk_errors.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn trips(&self) -> u64 {
+        self.trips.load(Ordering::Relaxed)
+    }
+}
+
+fn probe_device_id(dir: &Path) -> u64 {
+    for candidate in dir.ancestors() {
+        let target = if candidate.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            candidate
+        };
+        if let Ok(Some(snap)) = OsVolumeProbe.snapshot(target) {
+            return snap.device_id;
+        }
+    }
+    0
+}
+
 pub struct CachingObjectStore {
     allow_scan_fill: bool,
-    /// Reads around a tier that cannot open, for a directory that nobody asked for.
-    bypass_failed_open: bool,
     inner: Arc<dyn ObjectStore>,
     origins: Arc<origins::CacheOrigins>,
     pub(crate) hot: Arc<LazyTier>,
@@ -995,6 +1153,9 @@ pub struct CachingObjectStore {
     leases: Arc<Mutex<VersionLeases>>,
     pub(crate) refill: Arc<ScanRefill>,
     pub(crate) bypasses: Arc<AtomicU64>,
+    pub(crate) circuit_breaker: Arc<CacheCircuitBreaker>,
+    pub(crate) fills_suspended: Arc<AtomicBool>,
+    cache_device_id: Arc<AtomicU64>,
 }
 impl Drop for CachingObjectStore {
     fn drop(&mut self) {
@@ -1053,10 +1214,10 @@ impl CachingObjectStore {
             .max(settings.cache_block_bytes);
         let origins = Arc::new(origins::CacheOrigins::default());
         origins.attach(&inner);
+        let device_id = probe_device_id(dir);
         Ok(Self {
             origins,
             allow_scan_fill: true,
-            bypass_failed_open: settings.cache_dir_detected,
             inner,
             hot: Arc::new(LazyTier::new(dir.join("metadata.cache"), meta_config)),
             scan: Arc::new(LazyTier::new(dir.join("blocks.cache"), data_config)),
@@ -1065,7 +1226,38 @@ impl CachingObjectStore {
             leases: Arc::new(Mutex::default()),
             refill: Arc::new(ScanRefill::new(refill_bytes)),
             bypasses: Arc::new(0.into()),
+            circuit_breaker: Arc::new(CacheCircuitBreaker::new(
+                DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+                DEFAULT_CIRCUIT_BREAKER_COOLDOWN,
+            )),
+            fills_suspended: Arc::new(AtomicBool::new(false)),
+            cache_device_id: Arc::new(AtomicU64::new(device_id)),
         })
+    }
+
+    /// Configures custom disk-error circuit breaker policy for deterministic testing.
+    pub fn with_circuit_breaker(mut self, threshold: u32, cooldown: Duration) -> Self {
+        self.circuit_breaker = Arc::new(CacheCircuitBreaker::new(threshold, cooldown));
+        self
+    }
+
+    /// Overrides the cache device identifier used by [`crate::SpillSpaceReclaimer`] matching.
+    pub fn with_device_id(self, device_id: u64) -> Self {
+        self.cache_device_id.store(device_id, Ordering::Release);
+        self
+    }
+
+    pub fn is_circuit_breaker_open(&self) -> bool {
+        self.circuit_breaker.is_open()
+    }
+
+    pub fn fills_suspended(&self) -> bool {
+        self.fills_suspended.load(Ordering::Acquire)
+    }
+
+    fn matches_device(&self, device_id: u64) -> bool {
+        let local = self.cache_device_id.load(Ordering::Acquire);
+        device_id == 0 || local == 0 || local == device_id
     }
 
     /// Returns a view sharing the cache tiers and version leases over another backing store.
@@ -1078,7 +1270,6 @@ impl CachingObjectStore {
         Arc::new(Self {
             origins: self.origins.clone(),
             allow_scan_fill,
-            bypass_failed_open: self.bypass_failed_open,
             inner,
             hot: Arc::clone(&self.hot),
             scan: Arc::clone(&self.scan),
@@ -1087,6 +1278,9 @@ impl CachingObjectStore {
             leases: Arc::clone(&self.leases),
             refill: Arc::clone(&self.refill),
             bypasses: Arc::clone(&self.bypasses),
+            circuit_breaker: Arc::clone(&self.circuit_breaker),
+            fills_suspended: Arc::clone(&self.fills_suspended),
+            cache_device_id: Arc::clone(&self.cache_device_id),
         })
     }
 
@@ -1111,6 +1305,10 @@ impl CachingObjectStore {
             startup_mode: "Unopened".into(),
             inner_get_requests,
             inner_bytes_transferred,
+            disk_errors: self.circuit_breaker.disk_errors(),
+            circuit_breaker_trips: self.circuit_breaker.trips(),
+            circuit_breaker_open: self.circuit_breaker.is_open(),
+            fills_suspended: self.fills_suspended.load(Ordering::Acquire),
             ..Default::default()
         };
         let mut mode = None;
@@ -1350,17 +1548,40 @@ impl CachingObjectStore {
     }
 
     fn record_cache_error(&self, op: &str, err: &CacheError) {
-        Self::count_cache_error(&self.bypasses, op, err);
+        Self::count_cache_error(&self.bypasses, &self.circuit_breaker, op, err);
     }
 
-    fn count_cache_error(bypasses: &AtomicU64, op: &str, err: &CacheError) {
+    pub(crate) fn count_cache_error(
+        bypasses: &AtomicU64,
+        circuit_breaker: &CacheCircuitBreaker,
+        op: &str,
+        err: &CacheError,
+    ) {
         bypasses.fetch_add(1, Ordering::Relaxed);
         if !is_transient_cache_error(err.kind()) {
             log::warn!(
                 "cache2 {op} failed with non-transient error ({:?}): {err}",
                 err.kind()
             );
+            circuit_breaker.record_failure(op, &err.to_string());
         }
+    }
+
+    pub(crate) fn record_open_failure(&self, tier: &LazyTier, error: &IoError) {
+        self.bypasses.fetch_add(1, Ordering::Relaxed);
+        if matches!(
+            error.code,
+            ErrorCode::MemoryLimitExceeded | ErrorCode::Cancelled | ErrorCode::Timeout
+        ) || error.message.contains("Object cache tier is closed")
+        {
+            return;
+        }
+        log::warn!(
+            "Optional object cache open failed at '{}' (bypassing to origin): {}",
+            tier.path.display(),
+            error.message
+        );
+        self.circuit_breaker.record_failure("open", &error.message);
     }
     pub(crate) fn block_keys(
         &self,
@@ -1420,7 +1641,9 @@ impl CachingObjectStore {
         pinned: Option<ObjectReadMetadata>,
         refill: RefillMode,
     ) -> exn::Result<Vec<Bytes>, IoError> {
-        let refill = if !self.allow_scan_fill && hint == CacheHint::ScanColumn {
+        let refill = if (!self.allow_scan_fill && hint == CacheHint::ScanColumn)
+            || self.fills_suspended.load(Ordering::Acquire)
+        {
             RefillMode::Bypass
         } else {
             refill
@@ -1539,20 +1762,29 @@ impl CachingObjectStore {
         if blocks.is_empty() {
             return Ok(vec![Bytes::new(); ranges.len()]);
         }
+        let Some(_cb_permit) = self.circuit_breaker.try_enter() else {
+            self.bypasses.fetch_add(1, Ordering::Relaxed);
+            return read_origin(opts).await;
+        };
         let tier = if hint == CacheHint::HotMetadata {
             &self.hot
         } else {
             &self.scan
         };
         let cache = match tier.open().await {
-            Ok(cache) => cache,
-            Err(error)
-                if self.bypass_failed_open || error.code == ErrorCode::MemoryLimitExceeded =>
-            {
-                self.bypasses.fetch_add(1, Ordering::Relaxed);
+            Ok(cache) => {
+                if self.cache_device_id.load(Ordering::Relaxed) == 0 {
+                    let dev = probe_device_id(&tier.path);
+                    if dev != 0 {
+                        self.cache_device_id.store(dev, Ordering::Release);
+                    }
+                }
+                cache
+            }
+            Err(error) => {
+                self.record_open_failure(tier, &error);
                 return read_origin(opts).await;
             }
-            Err(error) => return Err(error),
         };
         let mut leaders = Vec::new();
         let mut waiting = BTreeMap::new();
@@ -1622,10 +1854,13 @@ impl CachingObjectStore {
                 let expected_len = (length - start).min(size) as usize;
                 match hit {
                     Ok(Some(value)) => {
+                        self.circuit_breaker.record_success();
                         leader.finish(Ok(value));
                         continue;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        self.circuit_breaker.record_success();
+                    }
                     Err(err) => {
                         admission_rejected |= err.kind() == CacheErrorKind::Overloaded;
                         self.record_cache_error("get", &err);
@@ -1717,8 +1952,15 @@ impl CachingObjectStore {
                     .acquire_async(bytes)
                     .await?;
                 for (leader, bytes) in fills {
-                    if let Err(err) = cache.put(&leader.key, &bytes) {
-                        self.record_cache_error("put", &err);
+                    if self.fills_suspended.load(Ordering::Acquire)
+                        || self.circuit_breaker.is_open()
+                    {
+                        self.bypasses.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        match cache.put(&leader.key, &bytes) {
+                            Ok(_) => self.circuit_breaker.record_success(),
+                            Err(err) => self.record_cache_error("put", &err),
+                        }
                     }
                     leader.finish(Ok(bytes));
                 }
@@ -2034,6 +2276,75 @@ pub fn wrap_with_process_cache(inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectSto
         None => inner,
     }
 }
+impl crate::spill::governor::SpillSpaceReclaimer for CachingObjectStore {
+    fn suspend_fills(&self, device_id: u64) {
+        if !self.matches_device(device_id) {
+            return;
+        }
+        if !self.fills_suspended.swap(true, Ordering::AcqRel) {
+            log::warn!("Spill pressure on device {device_id}: suspending object cache fills");
+        }
+    }
+
+    fn reclaim(
+        &self,
+        device_id: u64,
+        _target_bytes: u64,
+    ) -> exn::Result<crate::spill::governor::ReclaimOutcome, IoError> {
+        if !self.matches_device(device_id) {
+            return Ok(crate::spill::governor::ReclaimOutcome::default());
+        }
+        self.suspend_fills(device_id);
+        let pinned = self.stats().map_or(0, |s| s.peak_disk_bytes);
+        Ok(crate::spill::governor::ReclaimOutcome {
+            reclaimed_bytes: 0,
+            still_pinned_bytes: pinned,
+        })
+    }
+
+    fn resume_fills(&self, device_id: u64) {
+        if !self.matches_device(device_id) {
+            return;
+        }
+        if self.fills_suspended.swap(false, Ordering::AcqRel) {
+            log::info!(
+                "Spill pressure subsided on device {device_id}: resuming object cache fills"
+            );
+        }
+    }
+}
+
+struct WeakCacheReclaimer(std::sync::Weak<CachingObjectStore>);
+
+impl crate::spill::governor::SpillSpaceReclaimer for WeakCacheReclaimer {
+    fn suspend_fills(&self, device_id: u64) {
+        if let Some(cache) = self.0.upgrade() {
+            cache.suspend_fills(device_id);
+        }
+    }
+
+    fn reclaim(
+        &self,
+        device_id: u64,
+        target_bytes: u64,
+    ) -> exn::Result<crate::spill::governor::ReclaimOutcome, IoError> {
+        match self.0.upgrade() {
+            Some(cache) => cache.reclaim(device_id, target_bytes),
+            None => Ok(crate::spill::governor::ReclaimOutcome::default()),
+        }
+    }
+
+    fn resume_fills(&self, device_id: u64) {
+        if let Some(cache) = self.0.upgrade() {
+            cache.resume_fills(device_id);
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
 pub fn install_process_cache(cache: Arc<CachingObjectStore>) -> exn::Result<(), IoError> {
     let context = crate::IoGlobalContext::current();
     let mut slot = context.object_cache.write();
@@ -2043,6 +2354,9 @@ pub fn install_process_cache(cache: Arc<CachingObjectStore>) -> exn::Result<(), 
         )));
     }
     context.parquet_snapshots.invalidate(None);
+    context
+        .spill_governor()
+        .register_reclaimer(Arc::new(WeakCacheReclaimer(Arc::downgrade(&cache))));
     *slot = Some(cache);
     Ok(())
 }

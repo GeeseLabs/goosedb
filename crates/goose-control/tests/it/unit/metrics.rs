@@ -21,6 +21,7 @@ fn prometheus_families_have_one_header_and_contiguous_samples() {
     fn check(text: &str) {
         let mut seen = BTreeSet::new();
         let mut family = None;
+        let mut family_kind = None;
         let mut typed = false;
         for line in text.lines() {
             if let Some(def) = line.strip_prefix("# HELP ") {
@@ -29,20 +30,27 @@ fn prometheus_families_have_one_header_and_contiguous_samples() {
                 assert!(!help.is_empty());
                 assert!(seen.insert(name), "duplicate HELP for {name}");
                 family = Some(name);
+                family_kind = None;
                 typed = false;
             } else if let Some(def) = line.strip_prefix("# TYPE ") {
                 let (name, kind) = def.split_once(' ').unwrap();
                 assert_eq!(Some(name), family);
                 assert!(!typed, "duplicate TYPE for {name}");
-                assert!(matches!(kind, "gauge" | "counter"));
+                assert!(matches!(kind, "gauge" | "counter" | "histogram"));
+                family_kind = Some(kind);
                 typed = true;
             } else {
                 let name = line.split(['{', ' ']).next().unwrap();
-                assert_eq!(
-                    Some(name),
-                    family,
-                    "interleaved or undocumented sample {line}"
-                );
+                let current_family = family.expect("sample before HELP");
+                let valid_sample = if family_kind == Some("histogram") {
+                    matches!(
+                        name.strip_prefix(current_family),
+                        Some("_bucket" | "_sum" | "_count")
+                    )
+                } else {
+                    name == current_family
+                };
+                assert!(valid_sample, "interleaved or undocumented sample {line}");
                 assert!(typed, "sample before TYPE for {name}");
             }
         }
@@ -86,12 +94,12 @@ fn prometheus_families_have_one_header_and_contiguous_samples() {
             "goose_object_cache_{tier}_read_admission_fallbacks{{role=\"coordinator\""
         )));
     }
-    assert_eq!(metrics.matches("role=\"coordinator\"").count(), 16);
-    assert_eq!(metrics.matches("role=\"worker\"").count(), 32);
+    assert_eq!(metrics.matches("role=\"coordinator\"").count(), 20);
+    assert_eq!(metrics.matches("role=\"worker\"").count(), 40);
     assert_eq!(
         metrics
             .matches(r#"worker="worker\\name\"with\nnewline""#)
             .count(),
-        16
+        20
     );
 }

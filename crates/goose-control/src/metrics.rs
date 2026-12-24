@@ -18,9 +18,158 @@ use std::fmt::Write;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::ControlPlane;
+use crate::QueryStatus;
+
+const QUERY_DURATION_BUCKETS: [f64; 14] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
+];
+
+/// Coordinator-level query completion, error-code, slow-query, and latency histogram metrics.
+pub(crate) struct QueryMetrics {
+    buckets: [AtomicU64; QUERY_DURATION_BUCKETS.len() + 1],
+    duration_count: AtomicU64,
+    duration_sum_us: AtomicU64,
+    succeeded: AtomicU64,
+    failed: AtomicU64,
+    cancelled: AtomicU64,
+    slow_queries: AtomicU64,
+    errors_by_code: Mutex<BTreeMap<&'static str, u64>>,
+}
+
+impl Default for QueryMetrics {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            duration_count: AtomicU64::new(0),
+            duration_sum_us: AtomicU64::new(0),
+            succeeded: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
+            slow_queries: AtomicU64::new(0),
+            errors_by_code: Mutex::default(),
+        }
+    }
+}
+
+impl QueryMetrics {
+    pub(crate) fn record(
+        &self,
+        duration_secs: f64,
+        status: QueryStatus,
+        error_code: Option<goose_ir::ErrorCode>,
+        slow: bool,
+    ) {
+        let secs = if duration_secs.is_finite() && duration_secs >= 0.0 {
+            duration_secs
+        } else {
+            0.0
+        };
+        let us = (secs * 1_000_000.0) as u64;
+        self.duration_count.fetch_add(1, Ordering::Relaxed);
+        self.duration_sum_us.fetch_add(us, Ordering::Relaxed);
+        for (idx, bound) in QUERY_DURATION_BUCKETS.iter().enumerate() {
+            if secs <= *bound {
+                self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.buckets[QUERY_DURATION_BUCKETS.len()].fetch_add(1, Ordering::Relaxed);
+        match status {
+            QueryStatus::Succeeded => {
+                self.succeeded.fetch_add(1, Ordering::Relaxed);
+            }
+            QueryStatus::Failed => {
+                self.failed.fetch_add(1, Ordering::Relaxed);
+            }
+            QueryStatus::Cancelled => {
+                self.cancelled.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if slow {
+            self.slow_queries.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(code) = error_code {
+            let mut errors = self.errors_by_code.lock();
+            *errors.entry(code.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    fn write_prometheus(&self, out: &mut String) {
+        metric_header(
+            out,
+            "goose_query_duration_seconds",
+            "histogram",
+            "End-to-end SQL query wall duration in seconds.",
+        );
+        for (idx, bound) in QUERY_DURATION_BUCKETS.iter().enumerate() {
+            let count = self.buckets[idx].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "goose_query_duration_seconds_bucket{{le=\"{bound}\"}} {count}"
+            );
+        }
+        let inf = self.buckets[QUERY_DURATION_BUCKETS.len()].load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "goose_query_duration_seconds_bucket{{le=\"+Inf\"}} {inf}"
+        );
+        let sum_secs = self.duration_sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let _ = writeln!(out, "goose_query_duration_seconds_sum {sum_secs}");
+        let _ = writeln!(
+            out,
+            "goose_query_duration_seconds_count {}",
+            self.duration_count.load(Ordering::Relaxed)
+        );
+
+        metric_header(
+            out,
+            "goose_queries_completed_total",
+            "counter",
+            "Completed SQL queries partitioned by terminal status.",
+        );
+        let _ = writeln!(
+            out,
+            "goose_queries_completed_total{{status=\"succeeded\"}} {}",
+            self.succeeded.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "goose_queries_completed_total{{status=\"failed\"}} {}",
+            self.failed.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "goose_queries_completed_total{{status=\"cancelled\"}} {}",
+            self.cancelled.load(Ordering::Relaxed)
+        );
+
+        metric(
+            out,
+            "goose_slow_queries_total",
+            "counter",
+            "Queries exceeding the configured slow-query threshold.",
+            self.slow_queries.load(Ordering::Relaxed),
+        );
+
+        let errors = self.errors_by_code.lock().clone();
+        metric_header(
+            out,
+            "goose_query_errors_total",
+            "counter",
+            "Failed or cancelled SQL queries partitioned by typed error code.",
+        );
+        for (code, count) in errors {
+            let _ = writeln!(
+                out,
+                "goose_query_errors_total{{code=\"{}\"}} {count}",
+                escape_prometheus_label(code)
+            );
+        }
+    }
+}
 
 pub(crate) fn escape_prometheus_label(value: &str) -> String {
     value
@@ -57,7 +206,7 @@ pub fn write_object_cache_metrics(
         &'static str,
         fn(&CacheStats) -> u64,
     );
-    let families: [Family; 15] = [
+    let families: [Family; 19] = [
         (
             "goose_object_cache_l1_hits",
             "counter",
@@ -117,6 +266,30 @@ pub fn write_object_cache_metrics(
             "counter",
             "Object reads that bypassed the cache.",
             |s| s.bypasses,
+        ),
+        (
+            "goose_object_cache_disk_errors",
+            "counter",
+            "Non-transient disk/cache errors observed during open, read, write, or drain.",
+            |s| s.disk_errors,
+        ),
+        (
+            "goose_object_cache_circuit_breaker_trips",
+            "counter",
+            "Number of times the object cache disk-error circuit breaker tripped open.",
+            |s| s.circuit_breaker_trips,
+        ),
+        (
+            "goose_object_cache_circuit_breaker_open",
+            "gauge",
+            "Whether the object cache disk-error circuit breaker is currently open (1=open, 0=closed).",
+            |s| u64::from(s.circuit_breaker_open),
+        ),
+        (
+            "goose_object_cache_fills_suspended",
+            "gauge",
+            "Whether object cache fills are currently suspended due to spill pressure (1=suspended, 0=active).",
+            |s| u64::from(s.fills_suspended),
         ),
         (
             "goose_object_cache_managed_memory_bytes",
@@ -288,6 +461,11 @@ impl ControlPlane {
                     .load(std::sync::atomic::Ordering::Relaxed),
             ),
             (
+                "goose_jobs_rejected_total",
+                "Query job submissions rejected due to global concurrency or queue limits.",
+                self.jobs.rejected_job_count(),
+            ),
+            (
                 "goose_spill_bytes_total",
                 "Physical spill bytes across successful, failed and cancelled executions.",
                 self.spilled_bytes
@@ -296,6 +474,155 @@ impl ControlPlane {
         ] {
             metric_header(&mut out, name, "counter", help);
             let _ = writeln!(out, "{name} {value}");
+        }
+        self.query_metrics.write_prometheus(&mut out);
+        for (name, help, value) in [
+            (
+                "goose_jobs_active",
+                "Currently active (running + queued) admitted jobs on this coordinator.",
+                self.jobs.active_job_count(),
+            ),
+            (
+                "goose_jobs_running",
+                "Jobs currently executing in the isolated coordinator query pool.",
+                self.jobs.running_job_count(),
+            ),
+            (
+                "goose_jobs_queued",
+                "Admitted jobs currently queued waiting for a query execution slot.",
+                self.jobs.queued_job_count(),
+            ),
+            (
+                "goose_jobs_max_concurrent",
+                "Configured or auto-scaled concurrent query execution limit.",
+                self.jobs.max_concurrent_jobs(),
+            ),
+            (
+                "goose_jobs_max_queued",
+                "Configured or auto-scaled maximum queued jobs before 429 rejection.",
+                self.jobs.max_queued_jobs(),
+            ),
+        ] {
+            metric(&mut out, name, "gauge", help, value);
+        }
+        if let Some(rss) = goose_ir::GlobalContext::current().process_rss_bytes() {
+            metric(
+                &mut out,
+                "goose_process_rss_bytes",
+                "gauge",
+                "Anonymous resident set size of this process in bytes.",
+                rss,
+            );
+        }
+        if let Some(mem) = goose_vector::ContainerMemory::current() {
+            let ws = mem.spill_workspace();
+            let ws_used = ws.writer_bytes().saturating_add(ws.active_scratch_bytes());
+            for (name, help, value) in [
+                (
+                    "goose_memory_pool_used_bytes",
+                    "Current operator and managed cache bytes charged to the shared memory pool.",
+                    mem.data_active(),
+                ),
+                (
+                    "goose_memory_pool_limit_bytes",
+                    "Shared operator and managed cache memory pool limit in bytes.",
+                    mem.data_limit(),
+                ),
+                (
+                    "goose_spill_workspace_used_bytes",
+                    "Bytes currently occupied in the dedicated FIFO spill workspace.",
+                    ws_used,
+                ),
+                (
+                    "goose_spill_workspace_limit_bytes",
+                    "Capacity of the dedicated FIFO spill workspace in bytes.",
+                    mem.spill_limit(),
+                ),
+                (
+                    "goose_spill_workspace_waiters",
+                    "Current waiters queued for spill workspace permits.",
+                    ws.waiter_count(),
+                ),
+            ] {
+                metric(&mut out, name, "gauge", help, value);
+            }
+        }
+        let spill_devices = goose_io::IoGlobalContext::current()
+            .spill_governor()
+            .all_device_snapshots();
+        let spill_pressure_code = |state: goose_io::SpillPressureState| match state {
+            goose_io::SpillPressureState::Normal => 0u64,
+            goose_io::SpillPressureState::Guarded => 1,
+            goose_io::SpillPressureState::Reclaim => 2,
+            goose_io::SpillPressureState::Overflow => 3,
+            goose_io::SpillPressureState::Critical => 4,
+        };
+        metric_header(
+            &mut out,
+            "goose_spill_governor_live_bytes",
+            "gauge",
+            "Committed live spill bytes accounted per device by the spill governor.",
+        );
+        for d in &spill_devices {
+            let _ = writeln!(
+                out,
+                "goose_spill_governor_live_bytes{{device=\"{}\"}} {}",
+                d.device_id, d.committed_live_bytes
+            );
+        }
+        metric_header(
+            &mut out,
+            "goose_spill_governor_reserved_bytes",
+            "gauge",
+            "Pending reserved spill bytes accounted per device by the spill governor.",
+        );
+        for d in &spill_devices {
+            let _ = writeln!(
+                out,
+                "goose_spill_governor_reserved_bytes{{device=\"{}\"}} {}",
+                d.device_id, d.reserved_pending_bytes
+            );
+        }
+        metric_header(
+            &mut out,
+            "goose_spill_governor_cleanup_pending_bytes",
+            "gauge",
+            "Deferred spill unlink bytes awaiting reconciliation per device.",
+        );
+        for d in &spill_devices {
+            let _ = writeln!(
+                out,
+                "goose_spill_governor_cleanup_pending_bytes{{device=\"{}\"}} {}",
+                d.device_id, d.cleanup_pending_bytes
+            );
+        }
+        metric_header(
+            &mut out,
+            "goose_spill_governor_pressure_state",
+            "gauge",
+            "Spill governor pressure level per device (0=normal, 1=guarded, 2=reclaim, 3=overflow, 4=critical).",
+        );
+        for d in &spill_devices {
+            let _ = writeln!(
+                out,
+                "goose_spill_governor_pressure_state{{device=\"{}\"}} {}",
+                d.device_id,
+                spill_pressure_code(d.pressure)
+            );
+        }
+        metric_header(
+            &mut out,
+            "goose_spill_governor_fills_suspended",
+            "gauge",
+            "Whether spill pressure has suspended local cache fills on this device (1=suspended, 0=active).",
+        );
+        for d in &spill_devices {
+            let _ = writeln!(
+                out,
+                "goose_spill_governor_fills_suspended{{device=\"{}\"}} {}",
+                d.device_id,
+                u64::from(d.fills_suspended)
+            );
         }
         let phases = PlanningTotals::current();
         for phase in PlanningPhase::ALL {
