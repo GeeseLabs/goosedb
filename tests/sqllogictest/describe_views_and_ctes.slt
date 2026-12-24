@@ -80,7 +80,7 @@ DESCRIBE "Describe_Folded"
 statement error TableNotFound
 DESCRIBE describe_missing
 
-# A table created from a query records the query's output types and nullability.
+# A schema-less CTAS records the query's output types and defaults columns to nullable.
 
 statement ok
 CREATE TEMP TABLE describe_derived AS SELECT id, id + 1 AS next_id, CAST(NULL AS DATE) AS no_day, CAST(tiny AS INT) AS widened, utiny + usmall AS unsigned_sum, label || '!' AS shout FROM describe_types
@@ -88,8 +88,8 @@ CREATE TEMP TABLE describe_derived AS SELECT id, id + 1 AS next_id, CAST(NULL AS
 query TTTT
 DESCRIBE describe_derived
 ----
-id BIGINT false false
-next_id BIGINT false false
+id BIGINT true false
+next_id BIGINT true false
 no_day DATE true false
 widened INTEGER true false
 unsigned_sum UINT16 true false
