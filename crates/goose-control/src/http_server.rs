@@ -839,6 +839,7 @@ const ROUTES: &[(&str, &str, Route)] = &[
     ("GET", "/api/v1/jobs", Route::Jobs),
     ("GET", "/api/v1/jobs/{}", Route::Jobs),
     ("DELETE", "/api/v1/jobs/{}", Route::Jobs),
+    ("GET", "/api/v1/jobs/{}/profile", Route::Jobs),
     ("GET", "/api/v1/jobs/{}/results", Route::Jobs),
     ("POST", "/api/v1/jobs/{}/results", Route::Jobs),
     ("POST", "/api/v1/jobs/{}/column-stats", Route::Jobs),

@@ -85,16 +85,20 @@ pub struct Args {
 
 #[derive(clap::Subcommand, Debug)]
 enum ProfileCommand {
-    /// Open an existing capture and export an offline HTML report or static SVG.
+    /// Open an existing capture directory or .gprof.jsonl profile and export HTML, .gprof.jsonl, or
+    /// SVG.
     Export {
-        /// Directory containing a saved query profile.
+        /// Directory containing a saved query capture, or a .gprof.jsonl profile file.
         capture: PathBuf,
-        /// Destination file (.html or .svg).
+        /// Destination file (.html, .gprof.jsonl, or .svg).
         #[arg(long)]
         out: PathBuf,
         /// Omit SQL text and SQL details in operator labels.
         #[arg(long)]
         no_sql: bool,
+        /// Maximum output size for .gprof.jsonl export (e.g. 2MiB, 16MiB; default 16MiB).
+        #[arg(long, value_name = "SIZE")]
+        max_bytes: Option<crate::config::ByteSize>,
     },
 }
 
@@ -109,9 +113,17 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         capture,
         out,
         no_sql,
+        max_bytes,
     }) = &args.command
     {
-        return export::from_capture(capture, out, *no_sql);
+        return export::from_capture_with_budget(
+            capture,
+            out,
+            *no_sql,
+            max_bytes
+                .map(|b| b.as_u64() as usize)
+                .unwrap_or(goose_control::profile_v1::DEFAULT_MAX_BYTES),
+        );
     }
     let out = args
         .out
@@ -192,6 +204,14 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
             } else if let Some(file) = &args.file {
                 fs::copy(file, out.join("query.sql"))?;
             }
+        }
+        if let Err(error) =
+            export::from_capture(&out, &out.join("profile.gprof.jsonl"), args.no_sql)
+        {
+            writeln!(
+                io::stderr(),
+                "warning: could not export goose-profile-v1: {error}"
+            )?;
         }
         if let Err(error) = export::from_capture(&out, &out.join("profile.html"), args.no_sql) {
             writeln!(
@@ -385,6 +405,7 @@ pub fn finish_reports(out: &Path, no_sql: bool, svg: bool, mut log: impl Write) 
         writeln!(log, "Peak heap dump: {}", heap_path.display())?;
     }
     for (name, label) in [
+        ("profile.gprof.jsonl", "Profile (v1)"),
         ("profile.html", "HTML report"),
         ("profile.svg", "SVG report"),
     ] {

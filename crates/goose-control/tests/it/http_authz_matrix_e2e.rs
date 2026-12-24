@@ -71,6 +71,7 @@ async fn route_scope_allowlist() {
             ("POST", "/api/v1/jobs", &write, 200, drop_table),
             ("GET", "/api/v1/jobs", jobs, 200, ""),
             ("GET", "/api/v1/jobs/{}", jobs, 200, ""),
+            ("GET", "/api/v1/jobs/{}/profile", jobs, 200, ""),
             ("GET", "/api/v1/jobs/{}/results", jobs, 200, ""),
             ("POST", "/api/v1/jobs/{}/results", jobs, 200, "{}"),
             ("POST", "/api/v1/jobs/{}/column-stats", jobs, 200, "{}"),

@@ -26,6 +26,7 @@ use std::path::Path;
 
 use charts::Chart;
 use goose_control::ProfileNodeDto;
+use goose_control::profile_v1;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -111,11 +112,17 @@ fn prepare_tree(node: &mut ProfileNodeDto, no_sql: bool, local_ids: bool) {
     }
 }
 
+pub(crate) fn is_ndjson_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+}
+
 pub(crate) fn validate_html_path(path: &Path) -> Result<(), &'static str> {
-    if path.extension().and_then(|e| e.to_str()) == Some("html") {
+    if path.extension().and_then(|e| e.to_str()) == Some("html") || is_ndjson_path(path) {
         Ok(())
     } else {
-        Err("live operator reports require a .html destination")
+        Err("live operator reports require a .html or .gprof.jsonl destination")
     }
 }
 
@@ -136,19 +143,41 @@ pub(crate) fn operator_report(
         sql: (!no_sql).then(|| sql.to_owned()),
         ..Report::default()
     };
+    if is_ndjson_path(path) {
+        let routing_mode = match result.routing_mode {
+            goose_control::RoutingMode::LocalScaleUp => "local",
+            goose_control::RoutingMode::DistributedCluster => "distributed",
+        };
+        let doc = report_to_profile_v1(&report, no_sql, Some(routing_mode), Some(sql))?;
+        return write_ndjson(path, &doc, profile_v1::DEFAULT_MAX_BYTES);
+    }
     write_report(path, report, false)
 }
 
 pub fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<()> {
+    from_capture_with_budget(dir, path, no_sql, profile_v1::DEFAULT_MAX_BYTES)
+}
+
+pub fn from_capture_with_budget(
+    dir: &Path,
+    path: &Path,
+    no_sql: bool,
+    max_bytes: usize,
+) -> io::Result<()> {
+    let want_ndjson = is_ndjson_path(path);
     let svg = match path.extension().and_then(|e| e.to_str()) {
         Some("html") => false,
         Some("svg") => true,
+        Some("jsonl") => false,
         _ => {
             return Err(io::Error::other(
-                "choose a .html report or .svg preview destination",
+                "choose a .html report, .gprof.jsonl profile, or .svg preview destination",
             ));
         }
     };
+    if dir.is_file() {
+        return from_ndjson_file(dir, path, no_sql, want_ndjson, svg, max_bytes);
+    }
     // Local captures can predate the kind field. Keep their validation path intact.
     if !dir.join("trace.json").exists() {
         #[derive(Deserialize)]
@@ -163,23 +192,28 @@ pub fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<()> {
             && remote.kind == "distributed"
         {
             if svg {
-                return Err(io::Error::other("distributed captures support HTML export"));
+                return Err(io::Error::other(
+                    "distributed captures support .html and .gprof.jsonl export",
+                ));
             }
             if let Some(root) = &mut remote.operators {
                 root.shuffle = remote.shuffle;
                 prepare_tree(root, no_sql, false);
             }
-            return write_report(
-                path,
-                Report {
-                    query_id: remote.query_id,
-                    wall_ms: remote.wall_ms,
-                    sql: capture_sql(dir, no_sql)?,
-                    profile: remote.operators,
-                    ..Default::default()
-                },
-                false,
-            );
+            let report = Report {
+                query_id: remote.query_id,
+                wall_ms: remote.wall_ms,
+                sql: capture_sql(dir, no_sql)?,
+                profile: remote.operators,
+                ..Default::default()
+            };
+            if want_ndjson {
+                let raw_sql = capture_sql(dir, false)?;
+                let doc =
+                    report_to_profile_v1(&report, no_sql, Some("distributed"), raw_sql.as_deref())?;
+                return write_ndjson(path, &doc, max_bytes);
+            }
+            return write_report(path, report, false);
         }
     }
     let summary: Summary = read(&dir.join("profile.json"))?;
@@ -237,22 +271,286 @@ pub fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<()> {
         }
     }
     let sql = capture_sql(dir, no_sql || svg)?;
-    write_report(
-        path,
-        Report {
-            query_id: summary.query_id,
-            sql,
-            wall_ms: summary.query_wall_ns as f64 / 1e6,
-            profile,
-            charts,
-            memory,
-            groups: summary.groups,
-            driver_intervals: summary.driver_intervals,
-            dropped_intervals,
-            window_us,
+    let report = Report {
+        query_id: summary.query_id,
+        sql,
+        wall_ms: summary.query_wall_ns as f64 / 1e6,
+        profile,
+        charts,
+        memory,
+        groups: summary.groups,
+        driver_intervals: summary.driver_intervals,
+        dropped_intervals,
+        window_us,
+    };
+    if want_ndjson {
+        let raw_sql = capture_sql(dir, false)?;
+        let doc = report_to_profile_v1(&report, no_sql, Some("local"), raw_sql.as_deref())?;
+        return write_ndjson(path, &doc, max_bytes);
+    }
+    write_report(path, report, svg)
+}
+
+fn from_ndjson_file(
+    source: &Path,
+    dest: &Path,
+    no_sql: bool,
+    want_ndjson: bool,
+    svg: bool,
+    max_bytes: usize,
+) -> io::Result<()> {
+    if svg {
+        return Err(io::Error::other(
+            "goose-profile-v1 files support .html and .gprof.jsonl export",
+        ));
+    }
+    let raw = std::fs::read_to_string(source)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", source.display())))?;
+    let mut doc = profile_v1::ProfileDocument::from_ndjson(&raw).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {e}", source.display()),
+        )
+    })?;
+    if no_sql && !doc.header.redacted {
+        doc.header.redacted = true;
+        doc.header.query.sql = None;
+        doc.header.plans = None;
+        for node in &mut doc.header.nodes {
+            node.label = node.kind.clone();
+        }
+        doc.refresh_capabilities();
+    }
+    if want_ndjson {
+        return write_ndjson(dest, &doc, max_bytes);
+    }
+    write_html_from_profile_v1(dest, &doc)
+}
+
+fn report_to_profile_v1(
+    report: &Report,
+    redacted: bool,
+    routing_mode: Option<&str>,
+    hash_source_sql: Option<&str>,
+) -> io::Result<profile_v1::ProfileDocument> {
+    let (nodes, operators, query_timing_ns, stage_memory, omitted_stage_memory_count, shuffle) =
+        if let Some(root) = &report.profile {
+            let (nodes, operators) = profile_v1::flatten_profile_tree(root, redacted);
+            (
+                nodes,
+                operators,
+                root.query_timing_ns,
+                root.stage_memory.clone(),
+                root.omitted_stage_memory_count,
+                root.shuffle.clone(),
+            )
+        } else {
+            (
+                Vec::new(),
+                std::collections::BTreeMap::new(),
+                None,
+                Vec::new(),
+                0,
+                None,
+            )
+        };
+
+    let mut mem_samples = Vec::new();
+    let mut memory_summary = None;
+    if let Some(mem) = &report.memory {
+        for sample in &mem.samples {
+            mem_samples.push(profile_v1::ProfileMemSample {
+                t_ms: sample.t_us / 1000.0,
+                worker: Some("local".to_owned()),
+                rss_bytes: sample.rss_bytes,
+                allocated_bytes: sample.allocated_bytes,
+                active_bytes: sample.active_bytes,
+                resident_bytes: sample.resident_bytes,
+                retained_bytes: sample.retained_bytes,
+                mapped_bytes: sample.mapped_bytes,
+                top_ops: sample.top_ops.clone(),
+            });
+        }
+        let mut summary_val =
+            serde_json::to_value(mem).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if let Some(obj) = summary_val.as_object_mut() {
+            obj.remove("samples");
+        }
+        memory_summary = Some(summary_val);
+    }
+
+    let mut lanes = Vec::with_capacity(report.charts.len());
+    for chart in &report.charts {
+        let chart_lanes = serde_json::to_value(&chart.lanes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let lane_vec = chart_lanes.as_array().cloned().unwrap_or_default();
+        lanes.push(profile_v1::ProfileLanes {
+            title: chart.title.to_owned(),
+            unit: chart.unit.to_owned(),
+            extent: chart.extent,
+            window_us: (chart.unit == "us" && report.window_us > 0.0).then_some(report.window_us),
+            lanes: lane_vec,
+        });
+    }
+
+    let groups = serde_json::to_value(&report.groups)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let driver_intervals = serde_json::to_value(&report.driver_intervals)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+
+    let hash_input = hash_source_sql
+        .or(report.sql.as_deref())
+        .unwrap_or(&report.query_id);
+
+    let mut doc = profile_v1::ProfileDocument {
+        header: profile_v1::ProfileHeader {
+            format: profile_v1::FORMAT.to_owned(),
+            schema_version: profile_v1::SCHEMA_VERSION,
+            capabilities: Vec::new(),
+            redacted,
+            synthetic: false,
+            query: profile_v1::ProfileQueryMeta {
+                id: report.query_id.clone(),
+                hash: profile_v1::hash_query_text(hash_input),
+                sql: (!redacted).then(|| report.sql.clone()).flatten(),
+                routing_mode: routing_mode.map(ToOwned::to_owned),
+                started_at_ms: None,
+                engine_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                build_commit: option_env!("GOOSE_BUILD_COMMIT").map(ToOwned::to_owned),
+                sample_ms: None,
+                workers: if routing_mode == Some("local") {
+                    vec!["local".to_owned()]
+                } else {
+                    Vec::new()
+                },
+            },
+            nodes,
+            plans: None,
         },
-        svg,
-    )
+        ticks: Vec::new(),
+        mem_samples,
+        lanes,
+        summary: Some(profile_v1::ProfileSummary {
+            status: "succeeded".to_owned(),
+            wall_ms: report.wall_ms,
+            error: None,
+            query_timing_ns,
+            operators,
+            shuffle,
+            stage_memory,
+            omitted_stage_memory_count,
+            memory_summary,
+            groups,
+            driver_intervals,
+            dropped_intervals: report.dropped_intervals,
+            window_us: (report.window_us > 0.0).then_some(report.window_us),
+            compaction: None,
+        }),
+    };
+    doc.refresh_capabilities();
+    Ok(doc)
+}
+
+fn write_ndjson(
+    path: &Path,
+    doc: &profile_v1::ProfileDocument,
+    max_bytes: usize,
+) -> io::Result<()> {
+    let ndjson = doc
+        .to_ndjson_bounded(max_bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(ndjson.as_bytes())?;
+    if let Some(existing) = optional(std::fs::metadata(path))? {
+        tmp.as_file().set_permissions(existing.permissions())?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+fn write_html_from_profile_v1(path: &Path, doc: &profile_v1::ProfileDocument) -> io::Result<()> {
+    let profile = doc.to_profile_node_dto();
+    let summary = doc.summary.as_ref();
+    let memory = summary.and_then(|s| s.memory_summary.clone()).map(|mut v| {
+        if let Some(obj) = v.as_object_mut() {
+            let samples: Vec<serde_json::Value> = doc
+                .mem_samples
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "t_us": m.t_ms * 1000.0,
+                        "rss_bytes": m.rss_bytes,
+                        "allocated_bytes": m.allocated_bytes,
+                        "active_bytes": m.active_bytes,
+                        "resident_bytes": m.resident_bytes,
+                        "retained_bytes": m.retained_bytes,
+                        "mapped_bytes": m.mapped_bytes,
+                        "top_ops": m.top_ops,
+                    })
+                })
+                .collect();
+            obj.insert("samples".to_owned(), serde_json::Value::Array(samples));
+        }
+        v
+    });
+    let charts: Vec<serde_json::Value> = doc
+        .lanes
+        .iter()
+        .map(|l| {
+            serde_json::json!({
+                "title": l.title,
+                "unit": l.unit,
+                "extent": l.extent,
+                "lanes": l.lanes,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "query_id": doc.header.query.id,
+        "sql": doc.header.query.sql,
+        "wall_ms": summary.map_or(0.0, |s| s.wall_ms),
+        "profile": profile,
+        "charts": charts,
+        "memory": memory,
+        "groups": summary.map(|s| s.groups.clone()).unwrap_or_default(),
+        "driver_intervals": summary.map(|s| s.driver_intervals.clone()).unwrap_or_default(),
+        "dropped_intervals": summary.map_or(0, |s| s.dropped_intervals),
+        "window_us": summary.and_then(|s| s.window_us).unwrap_or(0.0),
+    });
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let (head, body) = goose_control::http_server::CONSOLE_HTML
+        .rsplit_once("</head>")
+        .ok_or_else(|| io::Error::other("missing Console HTML head"))?;
+    let mut bytes = Limited { data: Vec::new() };
+    write!(
+        bytes,
+        "{head}<script id=\"goose-profile\" type=\"application/json\">"
+    )?;
+    payload.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut bytes, ScriptJson,
+    ))?;
+    write!(bytes, "</script></head>{body}")?;
+    tmp.write_all(&bytes.data)?;
+    if let Some(existing) = optional(std::fs::metadata(path))? {
+        tmp.as_file().set_permissions(existing.permissions())?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 fn capture_sql(dir: &Path, omit: bool) -> io::Result<Option<String>> {

@@ -520,6 +520,7 @@ pub(super) async fn route(
         enum Operation {
             Status,
             Cancel,
+            Profile,
             Results,
             QueryResults,
             ColumnStats,
@@ -527,13 +528,20 @@ pub(super) async fn route(
         let op = match (req.method.as_str(), segments.next(), segments.next()) {
             ("GET", None, None) => Operation::Status,
             ("DELETE", None, None) => Operation::Cancel,
+            ("GET", Some("profile"), None) => Operation::Profile,
             ("GET", Some("results"), None) => Operation::Results,
             ("POST", Some("results"), None) => Operation::QueryResults,
             ("POST", Some("column-stats"), None) => Operation::ColumnStats,
             _ => return error(404, "Unknown job route"),
         };
         let durable = control.jobs.options.job_store_tier == crate::JobStoreTier::ObjectStore;
-        if wrong_coordinator && !(durable && matches!(op, Operation::Status | Operation::Results)) {
+        if wrong_coordinator
+            && !(durable
+                && matches!(
+                    op,
+                    Operation::Status | Operation::Profile | Operation::Results
+                ))
+        {
             return error(409, "Job belongs to another coordinator");
         }
         let store = control.jobs.store.clone();
@@ -590,6 +598,29 @@ pub(super) async fn route(
                 {
                     Ok(j) => HttpOut::json(200, &control.jobs.live_record(j)),
                     Err(e) => HttpOut::error(&e),
+                }
+            }
+            Operation::Profile => {
+                let redacted = req
+                    .query
+                    .get("redacted")
+                    .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+                let max_bytes = match number(req, "max_bytes", crate::profile_v1::DEFAULT_MAX_BYTES)
+                {
+                    Ok(n) => n.clamp(
+                        crate::profile_v1::MIN_MAX_BYTES,
+                        crate::profile_v1::HARD_MAX_BYTES,
+                    ),
+                    Err(e) => return error(400, e),
+                };
+                let live = control.jobs.live_record(j);
+                let doc = crate::profile_v1::from_job_record(&live, redacted);
+                match doc.to_ndjson_bounded(max_bytes) {
+                    Ok(body) => HttpOut::ndjson(200, body).with_header(
+                        "Content-Disposition",
+                        format!("attachment; filename=\"{}.gprof.jsonl\"", live.job_id),
+                    ),
+                    Err(e) => error(500, e),
                 }
             }
             Operation::Results => results(req, control, j).await,

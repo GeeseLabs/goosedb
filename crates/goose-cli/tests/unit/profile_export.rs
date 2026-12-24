@@ -256,3 +256,88 @@ fn exports_memory_timeline_with_vm_hwm_warning_to_html_and_svg() {
     assert!(svg.contains("Peak may have occurred between samples"));
     assert!(svg.contains("HashAgg / radix_finalize (1t)"));
 }
+
+#[test]
+fn export_capture_to_goose_profile_v1_and_back_to_html() {
+    let dir_guard = tempfile::tempdir().unwrap();
+    let dir = dir_guard.path();
+    let put = |name: &str, data| {
+        std::fs::write(dir.join(name), serde_json::to_vec(&data).unwrap()).unwrap()
+    };
+    std::fs::write(dir.join("query.sql"), "SELECT 'secret_token_99'").unwrap();
+    put(
+        "result.json",
+        json!({
+            "query_id": "job_v1_roundtrip",
+            "capture_id": "7-v1",
+            "wall_ms": 4.2,
+            "profile": {
+                "operator": "Projection ('secret_token_99')",
+                "local_operator_ids": ["11"],
+                "metrics": {
+                    "wall_time_ms": 4.2,
+                    "rows_in": 1,
+                    "rows_out": 1,
+                    "batches_in": 1,
+                    "batches_out": 1,
+                    "morsels_processed": 1,
+                    "bytes_scanned": 0,
+                    "pruned_row_groups": 0,
+                    "pruned_files": 0
+                },
+                "children": []
+            }
+        }),
+    );
+    put(
+        "trace.json",
+        json!({"traceEvents":[
+            {"ph":"X","pid":7,"tid":2,"ts":0,"dur":100,"name":"Projection","cat":"compute","args":{}},
+            {"ph":"M","pid":7,"tid":2,"name":"thread_name","args":{"name":"worker 2"}}
+        ],"dropped":0}),
+    );
+    put(
+        "profile.json",
+        json!({"pid":7,"query_id":"7-v1","query_wall_ns":4200000,"groups":[]}),
+    );
+
+    let full_v1 = dir.join("out.gprof.jsonl");
+    let redacted_v1 = dir.join("out-redacted.gprof.jsonl");
+    let rebuilt_html = dir.join("from-v1.html");
+
+    from_capture(dir, &full_v1, false).unwrap();
+    from_capture(dir, &redacted_v1, true).unwrap();
+    from_capture(&full_v1, &rebuilt_html, false).unwrap();
+
+    let raw_full = std::fs::read_to_string(&full_v1).unwrap();
+    let doc = goose_control::profile_v1::ProfileDocument::from_ndjson(&raw_full).unwrap();
+    assert_eq!(doc.header.format, "goose-profile-v1");
+    assert_eq!(doc.header.schema_version, 1);
+    assert!(!doc.header.redacted);
+    assert_eq!(
+        doc.header.query.sql.as_deref(),
+        Some("SELECT 'secret_token_99'")
+    );
+    assert_eq!(doc.header.nodes.len(), 1);
+    assert_eq!(doc.lanes.len(), 1);
+
+    let raw_redacted = std::fs::read_to_string(&redacted_v1).unwrap();
+    assert!(!raw_redacted.contains("secret_token_99"));
+    let doc_redacted =
+        goose_control::profile_v1::ProfileDocument::from_ndjson(&raw_redacted).unwrap();
+    assert!(doc_redacted.header.redacted);
+    assert_eq!(doc_redacted.header.nodes[0].label, "Projection");
+
+    let html = std::fs::read_to_string(&rebuilt_html).unwrap();
+    let (_, content) = html
+        .split_once("<script id=\"goose-profile\" type=\"application/json\">")
+        .unwrap();
+    let (data, _) = content.split_once("</script>").unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(parsed["query_id"], "7-v1");
+    assert_eq!(
+        parsed["profile"]["operator"],
+        "Projection ('secret_token_99')"
+    );
+    assert_eq!(parsed["charts"][0]["lanes"][0]["name"], "worker 2 (2)");
+}

@@ -93,6 +93,7 @@ mod planning;
 pub mod pool;
 #[cfg(not(feature = "test-utils"))]
 mod pool;
+pub mod profile_v1;
 pub mod result_cache;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
