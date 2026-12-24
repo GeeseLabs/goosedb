@@ -25,7 +25,15 @@ on:
       - "crates/goose-io/src/spill.rs"
       - "crates/goose-io/src/spill/**"
       - "crates/goose-io/src/memory.rs"
+      - "crates/goose-io/src/shuffle_store.rs"
       - "crates/goose-exec/src/memory_pool.rs"
+      - "crates/goose-exec/src/distributed/shuffle_reservoir.rs"
+      - "crates/goose-exec/src/distributed/partition_store.rs"
+      - "crates/goose-exec/src/distributed/pull_stream.rs"
+      - "crates/goose-exec/src/distributed/cluster/stage_recovery.rs"
+      - "crates/goose-exec/src/distributed/cluster/coordinator.rs"
+      - "crates/goose-exec/tests/it/shuffle_reservoir.rs"
+      - "crates/goose-control/src/lib.rs"
       - ".github/workflows/formal.yml"
   push:
     branches: [main]
@@ -38,7 +46,15 @@ on:
       - "crates/goose-io/src/spill.rs"
       - "crates/goose-io/src/spill/**"
       - "crates/goose-io/src/memory.rs"
+      - "crates/goose-io/src/shuffle_store.rs"
       - "crates/goose-exec/src/memory_pool.rs"
+      - "crates/goose-exec/src/distributed/shuffle_reservoir.rs"
+      - "crates/goose-exec/src/distributed/partition_store.rs"
+      - "crates/goose-exec/src/distributed/pull_stream.rs"
+      - "crates/goose-exec/src/distributed/cluster/stage_recovery.rs"
+      - "crates/goose-exec/src/distributed/cluster/coordinator.rs"
+      - "crates/goose-exec/tests/it/shuffle_reservoir.rs"
+      - "crates/goose-control/src/lib.rs"
       - ".github/workflows/formal.yml"
   workflow_dispatch:
 
@@ -120,3 +136,29 @@ jobs:
           printf '%s (exit %d) -> %s\n' "$(basename "$neg")" "$status" "$neg_output"
           test "$status" -ne 0
           [[ "$neg_output" == *"fifo_no_bypass"* ]]
+
+      - name: Export real Rust ShuffleReservoir traces and verify against Lean 4 trace-verifier
+        run: |
+          set -euo pipefail
+          TRACE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TRACE_DIR"' EXIT
+          GOOSE_LEAN_SHUFFLE_TRACE_DIR="$TRACE_DIR" \
+            cargo test --locked -p goose-exec --features test-utils --test it \
+              shuffle_reservoir::dump_rust_shuffle_traces_for_lean_verifier -- --ignored --nocapture
+
+          VERIFIER="formal/memory-protocol/.lake/build/bin/trace-verifier"
+          valid_count=0
+          for trace in "$TRACE_DIR"/valid/*.jsonl; do
+            output="$("$VERIFIER" "$trace")"
+            printf '%s -> %s\n' "$(basename "$trace")" "$output"
+            [[ "$output" == OK:*zero\ leak ]]
+            valid_count=$((valid_count + 1))
+          done
+          test "$valid_count" -ge 5
+
+          for neg in "$TRACE_DIR"/invalid/*.jsonl; do
+            status=0
+            neg_output="$("$VERIFIER" "$neg" 2>&1)" || status=$?
+            printf '%s (exit %d) -> %s\n' "$(basename "$neg")" "$status" "$neg_output"
+            test "$status" -ne 0
+          done

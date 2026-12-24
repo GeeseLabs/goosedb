@@ -352,6 +352,13 @@ impl<'a> StageRoster<'a> {
                 .is_none_or(|membership| membership.capacity == 1)
     }
 
+    pub(super) fn is_single_worker(&self) -> bool {
+        self.members.lock().opened.len() <= 1
+            && self
+                .membership
+                .is_none_or(|membership| membership.capacity == 1)
+    }
+
     pub(super) fn matches_instance(&self, addr: &str, instance: u64) -> bool {
         let members = self.members.lock();
         !members.lost.contains(addr) && members.instances.get(addr).is_none_or(|id| *id == instance)
@@ -386,12 +393,27 @@ impl<'a> StageRoster<'a> {
         job: u64,
         credit_job: Option<&super::scan_credit::CreditJob>,
     ) -> Result<Vec<String>, DistributedError> {
+        self.workers_for(job, credit_job, false)
+    }
+
+    /// Discovers eligible workers for a stage. When `require_direct` is `true` (because an
+    /// upstream exchange holds `Local` partitions or the stage has no remote shuffle fallback),
+    /// tunnel-only workers (`--transport tunnel`) are strictly excluded from admission.
+    pub fn workers_for(
+        &self,
+        job: u64,
+        credit_job: Option<&super::scan_credit::CreditJob>,
+        require_direct: bool,
+    ) -> Result<Vec<String>, DistributedError> {
         let mut m = self.members.lock();
         let Some(membership) = self.membership else {
             let live: Vec<_> = m
                 .opened
                 .iter()
-                .filter(|addr| !m.lost.contains(*addr))
+                .filter(|addr| {
+                    !m.lost.contains(*addr)
+                        && (!require_direct || !crate::distributed::transport::is_tunnel_addr(addr))
+                })
                 .cloned()
                 .collect();
             return if live.is_empty() {
@@ -408,6 +430,9 @@ impl<'a> StageRoster<'a> {
         for (addr, instance, identity) in candidates {
             if available.len() == capacity {
                 break;
+            }
+            if require_direct && crate::distributed::transport::is_tunnel_addr(&addr) {
+                continue;
             }
             let replacement = m.instances.get(&addr).is_some_and(|old| *old != instance);
             if !replacement && m.lost.contains(&addr) {
@@ -517,9 +542,16 @@ impl<'a> StageRoster<'a> {
         &self,
         env: &TcpExecEnv<'_>,
         specs: &mut [IncomingExchangeSpec],
-    ) -> Result<(), DistributedError> {
+    ) -> Result<bool, DistributedError> {
+        let mut any_remote_overflow = false;
         for spec in specs {
-            if env.stages.is_object_store_exchange(spec.exchange_id) || spec.pipelined {
+            if env.stages.exchange_has_remote_overflow(spec.exchange_id) {
+                any_remote_overflow = true;
+            }
+            if env.stages.is_object_store_exchange(spec.exchange_id)
+                || !env.stages.exchange_has_local_chunks(spec.exchange_id)
+                || spec.pipelined
+            {
                 continue;
             }
             let mut attempts = std::collections::BTreeMap::<_, BTreeSet<_>>::new();
@@ -563,13 +595,21 @@ impl<'a> StageRoster<'a> {
                         .partition_table
                         .as_ref()
                         .is_some_and(|t| t.attempt_id != attempt);
-                if env.shuffle_spec.is_none() && skew_striped && (lost || attempt_replaced) {
+                let producer_all_remote = source
+                    .partition_table
+                    .as_ref()
+                    .is_some_and(|t| !t.has_local_chunks);
+                if env.shuffle_spec.is_none()
+                    && !producer_all_remote
+                    && skew_striped
+                    && (lost || attempt_replaced)
+                {
                     self.restart_required.store(true, Ordering::Release);
                     return Err(DistributedError::transport(
                         "Lost a committed fragment that requires a fresh execution",
                     ));
                 }
-                if env.shuffle_spec.is_none() && lost {
+                if env.shuffle_spec.is_none() && !producer_all_remote && lost {
                     if !source.permits_local_replay() {
                         self.restart_required.store(true, Ordering::Release);
                         return Err(DistributedError::transport(
@@ -635,12 +675,30 @@ impl<'a> StageRoster<'a> {
                         self.fragments.lock().insert(new_attempt, entry.clone());
                     }
                     source.output = bucket_stats;
+                    if let Some(ref table) = partition_table
+                        && !table.remote_extents.is_empty()
+                    {
+                        if let Some(store) = env.shuffle_store {
+                            for ext in &table.remote_extents {
+                                store.register_attempt(goose_vector::ShuffleSegmentId {
+                                    job: env.job_id,
+                                    attempt: ext.segment_attempt,
+                                    fragment: ext.segment_fragment,
+                                });
+                            }
+                        }
+                        env.stages.shuffle_used.store(true, Ordering::Release);
+                        any_remote_overflow = true;
+                    }
                     source.partition_table = partition_table;
                     source.holder = holder;
                     source.instance = instance;
                     source.replayed = true;
                 }
                 if let Some(table) = source.partition_table.clone() {
+                    if !table.remote_extents.is_empty() {
+                        any_remote_overflow = true;
+                    }
                     updated_tables.push((source.holder.clone(), table));
                 }
                 for run in source.output.iter().filter_map(|s| s.output) {
@@ -675,13 +733,27 @@ impl<'a> StageRoster<'a> {
                     }
                 }
                 if changed {
-                    spec.pull_directory = Some(dir.freeze().wire_arc());
+                    let has_overflow = dir.has_remote_extents();
+                    let frozen = dir.freeze();
+                    if has_overflow {
+                        any_remote_overflow = true;
+                        if let Some(ce) = env
+                            .stages
+                            .completed_exchanges
+                            .lock()
+                            .get_mut(&spec.exchange_id)
+                        {
+                            ce.has_remote_overflow = true;
+                            ce.pull_directory = Some(frozen.clone());
+                        }
+                    }
+                    spec.pull_directory = Some(frozen.wire_arc());
                 }
             }
             selected.sort_by_key(|r| (r.bucket, r.fragment));
             spec.committed = selected;
         }
-        Ok(())
+        Ok(any_remote_overflow)
     }
 
     /// Sends one attempt of a fragment to `addr` under a new attempt identity.
@@ -733,7 +805,15 @@ impl<'a> StageRoster<'a> {
         *message_attempt = Some(attempt);
         let object_write = outgoing
             .as_ref()
-            .is_some_and(|out| out.object_store.is_some());
+            .is_some_and(|out| out.object_store.is_some() || out.overflow_object_store.is_some());
+        let overflow_write = outgoing
+            .as_ref()
+            .is_some_and(|out| out.overflow_object_store.is_some());
+        if overflow_write {
+            env.stages
+                .overflow_dispatched
+                .store(true, Ordering::Release);
+        }
         if let Some(out) = outgoing {
             if let Some(store) = env.shuffle_store {
                 store.register_attempt(goose_vector::ShuffleSegmentId {
@@ -774,6 +854,9 @@ impl<'a> StageRoster<'a> {
                 response = Err(superseded());
             }
             if entrant.stopped() {
+                if overflow_write {
+                    env.stages.shuffle_used.store(true, Ordering::Release);
+                }
                 cancel_attempt(env, addr, attempt);
             }
         }
@@ -794,6 +877,9 @@ impl<'a> StageRoster<'a> {
             _ => (false, 0, 0),
         };
         let failed_at_ms = response.as_mut().err().map(|error| {
+            if overflow_write {
+                env.stages.shuffle_used.store(true, Ordering::Release);
+            }
             let time = GlobalContext::current().now_unix_millis().max(0) as u64;
             if object_write {
                 error.message = format!(
@@ -845,7 +931,7 @@ impl<'a> StageRoster<'a> {
             ));
         }
         let object_write = matches!(template, WireMessage::RunStage { outgoing: Some(out), .. }
-            if out.object_store.is_some());
+            if out.object_store.is_some() || out.overflow_object_store.is_some());
         let mut tried = HashSet::new();
         let mut failures = FragmentFailures::default();
         let _query = env.config.query_deadline.enter();
@@ -865,16 +951,40 @@ impl<'a> StageRoster<'a> {
             }
             // A prepared stage can only use the generation that owns its live inbox.
             // Rediscovery could reopen the job on a replacement at the same address.
+            // Never admit a tunnel-only worker in a multi-worker cluster if this fragment
+            // consumes local upstream partitions, is replaying a local fragment, or emits into a
+            // direct/hybrid pull-directory exchange (mixing packed object-store fragments with
+            // pull-directory fragments in one exchange is invalid; tunnel stages select packed
+            // `object_store` uniformly at stage start). A single-worker cluster without remote
+            // shuffle runs locally on its sole worker via `fetch_local`.
+            let require_direct = !self.is_single_worker()
+                && (replay
+                    || match template {
+                        WireMessage::RunStage {
+                            incoming_exchanges,
+                            outgoing,
+                            ..
+                        } => {
+                            incoming_exchanges
+                                .iter()
+                                .any(|s| env.stages.exchange_has_local_chunks(s.exchange_id))
+                                || outgoing
+                                    .as_ref()
+                                    .is_some_and(|out| out.object_store.is_none())
+                        }
+                        _ => false,
+                    });
             let mut workers = if pinned.is_some() {
                 vec![preferred.to_owned()]
             } else {
-                self.workers(env.job_id, env.credit_job)
+                self.workers_for(env.job_id, env.credit_job, require_direct)
                     .map_err(|e| failures.take().unwrap_or(e))?
             };
             workers.sort_by_key(|w| w != preferred);
             let mut message = template.clone();
             let WireMessage::RunStage {
                 incoming_exchanges,
+                incoming_shuffle,
                 deadline,
                 ..
             } = &mut message
@@ -884,8 +994,15 @@ impl<'a> StageRoster<'a> {
                 ));
             };
             if pinned.is_none() {
-                self.refresh_inputs(env, incoming_exchanges)
+                let needs_overflow_store = self
+                    .refresh_inputs(env, incoming_exchanges)
                     .map_err(|e| failures.write.take().unwrap_or(e))?;
+                if needs_overflow_store && incoming_shuffle.is_none() {
+                    *incoming_shuffle = env
+                        .shuffle_spec
+                        .cloned()
+                        .or_else(|| env.stages.auto_shuffle_spec.clone());
+                }
             }
             if let Some((start, _)) = &recovery {
                 if expired(*start) {
@@ -1064,8 +1181,19 @@ impl<'a> StageRoster<'a> {
                 .check_aborted()
                 .and_then(|()| match &mut message {
                     WireMessage::RunStage {
-                        incoming_exchanges, ..
-                    } => self.refresh_inputs(env, incoming_exchanges),
+                        incoming_exchanges,
+                        incoming_shuffle,
+                        ..
+                    } => {
+                        let needs_overflow = self.refresh_inputs(env, incoming_exchanges)?;
+                        if needs_overflow && incoming_shuffle.is_none() {
+                            *incoming_shuffle = env
+                                .shuffle_spec
+                                .cloned()
+                                .or_else(|| env.stages.auto_shuffle_spec.clone());
+                        }
+                        Ok(())
+                    }
                     _ => Ok(()),
                 });
             let result = refreshed.and_then(|()| {

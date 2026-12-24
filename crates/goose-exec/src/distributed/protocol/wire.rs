@@ -634,6 +634,9 @@ pub struct OutgoingExchange {
     pub wire_compression: crate::ShuffleWireCompression,
     pub stream_overlap: bool,
     pub object_store: Option<ObjectStoreShuffleSpec>,
+    /// Optional remote object store used for three-tier reservoir overflow (`Memory -> Local Disk
+    /// -> S3 Overflow`) in `ShuffleMode::Auto` on direct-TCP clusters.
+    pub overflow_object_store: Option<ObjectStoreShuffleSpec>,
 }
 
 impl OutgoingExchange {
@@ -687,6 +690,7 @@ impl OutgoingExchange {
             wire_compression,
             stream_overlap: false,
             object_store,
+            overflow_object_store: None,
         }
     }
 }

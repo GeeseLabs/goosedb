@@ -172,6 +172,10 @@ impl SpillRuntime for TieredSpillRuntime {
         let remote = self.remote.as_ref().map_or(0, SpillRuntime::live_bytes);
         local.saturating_add(remote)
     }
+
+    fn local_disk_usage(&self) -> Option<(u64, u64)> {
+        self.local.as_ref().and_then(SpillRuntime::local_disk_usage)
+    }
 }
 
 enum TieredSegment {

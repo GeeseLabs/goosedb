@@ -180,6 +180,52 @@ pub(crate) struct TunnelWorkerRegistration {
     pub(crate) build: WorkerBuildInfo,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct WorkerShuffleReservoirStats {
+    #[serde(default)]
+    pub mem_bytes: usize,
+    #[serde(default)]
+    pub inflight_local_slots: usize,
+    #[serde(default)]
+    pub inflight_s3_slots: usize,
+    #[serde(default)]
+    pub local_spill_bytes_total: u64,
+    #[serde(default)]
+    pub s3_overflow_bytes_total: u64,
+    #[serde(default)]
+    pub s3_overflow_blocks_total: u64,
+    #[serde(default)]
+    pub gate_opens_total: u64,
+    #[serde(default)]
+    pub backpressure_waits_total: u64,
+    #[serde(default)]
+    pub pending_cleanup_jobs: usize,
+    #[serde(default)]
+    pub reconciled_cleanups_total: u64,
+    #[serde(default)]
+    pub coalesce_retries_total: u64,
+}
+
+impl WorkerShuffleReservoirStats {
+    pub fn into_snapshot(
+        self,
+    ) -> goose_exec::distributed::shuffle_reservoir::ShuffleReservoirMetricsSnapshot {
+        goose_exec::distributed::shuffle_reservoir::ShuffleReservoirMetricsSnapshot {
+            mem_bytes: self.mem_bytes,
+            inflight_local_slots: self.inflight_local_slots,
+            inflight_s3_slots: self.inflight_s3_slots,
+            local_spill_bytes_total: self.local_spill_bytes_total,
+            s3_overflow_bytes_total: self.s3_overflow_bytes_total,
+            s3_overflow_blocks_total: self.s3_overflow_blocks_total,
+            gate_opens_total: self.gate_opens_total,
+            backpressure_waits_total: self.backpressure_waits_total,
+            pending_cleanup_jobs: self.pending_cleanup_jobs,
+            reconciled_cleanups_total: self.reconciled_cleanups_total,
+            coalesce_retries_total: self.coalesce_retries_total,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerEntry {
     #[serde(default)]
@@ -188,6 +234,8 @@ pub struct WorkerEntry {
     pub memory_budget_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<goose_io::caching::CacheStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shuffle_reservoir: Option<WorkerShuffleReservoirStats>,
     pub worker_id: String,
     pub rpc_addr: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -598,6 +646,7 @@ impl ClusterState {
             slot_capacity,
             memory_budget_bytes: None,
             cache: None,
+            shuffle_reservoir: None,
             instance_id,
             worker_id: worker_id.clone(),
             rpc_addr: tunnel_addr,
@@ -704,6 +753,7 @@ impl ClusterState {
             slot_capacity,
             memory_budget_bytes: None,
             cache: None,
+            shuffle_reservoir: None,
             instance_id,
             worker_id: worker_id.clone(),
             direct_tcp_addr: Some(rpc_addr.clone()),
@@ -895,6 +945,36 @@ impl ClusterState {
             }
         }
         Ok(entry)
+    }
+
+    pub(crate) fn set_worker_shuffle_reservoir(
+        &self,
+        worker_id: &str,
+        generation: u64,
+        snapshot: WorkerShuffleReservoirStats,
+    ) {
+        let mut guard = self.workers.write();
+        if let Some(live) = guard.get_mut(worker_id)
+            && live.generation == generation
+        {
+            live.shuffle_reservoir = Some(snapshot);
+        }
+    }
+
+    /// Aggregates three-tier shuffle reservoir metrics across all registered non-offline workers.
+    pub fn aggregate_worker_shuffle_reservoir(
+        &self,
+    ) -> goose_exec::distributed::shuffle_reservoir::ShuffleReservoirMetricsSnapshot {
+        let mut total =
+            goose_exec::distributed::shuffle_reservoir::ShuffleReservoirMetricsSnapshot::default();
+        for w in self.workers.read().values() {
+            if w.state != WorkerLifecycleState::Offline
+                && let Some(snap) = w.shuffle_reservoir
+            {
+                total.merge_add(&snap.into_snapshot());
+            }
+        }
+        total
     }
 
     pub(crate) fn heartbeat_with_cache(

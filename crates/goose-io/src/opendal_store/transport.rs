@@ -345,15 +345,15 @@ impl HttpTransport for ScheduledTransport {
                 (estimated > 0).then_some(estimated),
             )
         });
-        // Only a stable multipart part number or a query-owned staging key
-        // can replay its bytes. Never retry initiation, completion or publication.
+        // A multipart part PUT (`uploadId` + `partNumber`) is idempotent on the S3 protocol and
+        // safe to retry on transient 503/429 throttling (still bounded by cancellation and query
+        // deadline). Never HTTP-retry initiation, completion, or publication.
         let query = req.uri().query().unwrap_or_default();
         let multipart = query.split('&').any(|p| p.starts_with("uploadId="))
             && query.split('&').any(|p| p.starts_with("partNumber="));
-        let upload_part = self.upload.is_none()
-            && req.method() == http::Method::PUT
+        let upload_part = req.method() == http::Method::PUT
             && !req.headers().contains_key("x-amz-copy-source")
-            && (multipart || self.staged_upload);
+            && (multipart || (self.upload.is_none() && self.staged_upload));
         let retry_safe = is_head || is_get || upload_part;
         let timeout = if is_get {
             super::DEFAULT_IO_TIMEOUT

@@ -17,7 +17,9 @@ use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use asyncband::semaphore::Semaphore;
@@ -105,6 +107,20 @@ impl UncertainPublishes {
     }
 }
 
+const MAX_DEFERRED_SEGMENT_ABORTS: usize = 1024;
+const MAX_SEGMENT_ABORT_ATTEMPTS: u32 = 32;
+const MAX_SEGMENT_ABORT_TTL_NS: u64 = 3_600_000_000_000;
+const SEGMENT_ABORT_BASE_BACKOFF_NS: u64 = 1_000_000_000;
+const SEGMENT_ABORT_MAX_BACKOFF_NS: u64 = 60_000_000_000;
+
+pub struct DeferredSegmentAbort {
+    pub(crate) writer: opendal::Writer,
+    pub(crate) observer: Option<goose_vector::source::ShuffleRequestObserver>,
+    attempts: u32,
+    enqueued_ns: u64,
+    next_retry_ns: u64,
+}
+
 /// I/O services attached to a host context. Custom contexts share the default
 /// executor and own their cache, HTTP connection pools, and prefetch budget.
 pub struct IoGlobalContext {
@@ -126,6 +142,8 @@ pub struct IoGlobalContext {
     pub(crate) shared_provider: Arc<IoStorageProvider>,
     run_counter: AtomicU64,
     pub(crate) uncertain_publishes: Mutex<UncertainPublishes>,
+    deferred_segment_aborts: Mutex<VecDeque<DeferredSegmentAbort>>,
+    reconcile_aborts_in_flight: AtomicBool,
     spill_governor: Arc<crate::spill::governor::SpillGovernor>,
     spill_io_pool: OnceLock<Arc<crate::spill::async_writer::SpillIoPool>>,
     spill_upload_slots: Arc<crate::spill::object::WorkerUploadSlots>,
@@ -169,6 +187,8 @@ impl IoGlobalContext {
             shared_provider: Arc::new(IoStorageProvider::default()),
             run_counter: AtomicU64::new(1),
             uncertain_publishes: Mutex::default(),
+            deferred_segment_aborts: Mutex::default(),
+            reconcile_aborts_in_flight: AtomicBool::new(false),
             spill_governor: Arc::new(crate::spill::governor::SpillGovernor::default()),
             spill_io_pool: OnceLock::new(),
             spill_upload_slots: Arc::new(crate::spill::object::WorkerUploadSlots::new(
@@ -384,6 +404,120 @@ impl IoGlobalContext {
                 Arc::new(IoRuntime::new(runtime))
             })
             .clone()
+    }
+
+    pub(crate) fn defer_segment_abort(
+        &self,
+        writer: opendal::Writer,
+        observer: Option<goose_vector::source::ShuffleRequestObserver>,
+    ) {
+        let now = GlobalContext::current().monotonic_ns();
+        let mut q = self.deferred_segment_aborts.lock();
+        while q.len() >= MAX_DEFERRED_SEGMENT_ABORTS {
+            q.pop_front();
+        }
+        q.push_back(DeferredSegmentAbort {
+            writer,
+            observer,
+            attempts: 0,
+            enqueued_ns: now,
+            next_retry_ns: now.saturating_add(SEGMENT_ABORT_BASE_BACKOFF_NS),
+        });
+    }
+
+    /// Number of unfinished multipart shuffle uploads awaiting background abort reconciliation.
+    pub fn pending_segment_aborts(&self) -> usize {
+        self.deferred_segment_aborts.lock().len()
+    }
+
+    /// Retries aborting all unfinished multipart shuffle uploads immediately (ignoring backoff),
+    /// used on graceful shutdown and in deterministic tests.
+    pub fn reconcile_aborted_uploads(&self) -> usize {
+        self.reconcile_aborted_uploads_inner(false)
+    }
+
+    /// Retries aborting deferred multipart shuffle uploads whose exponential backoff has elapsed,
+    /// dropping entries that exceed retry/TTL bounds. Single-flight guarded so concurrent ticks
+    /// never pile up.
+    pub fn reconcile_aborted_uploads_due(&self) -> usize {
+        self.reconcile_aborted_uploads_inner(true)
+    }
+
+    fn reconcile_aborted_uploads_inner(&self, respect_backoff: bool) -> usize {
+        if self
+            .reconcile_aborts_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return 0;
+        }
+        struct SingleFlightGuard<'a>(&'a AtomicBool);
+        impl Drop for SingleFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _flight = SingleFlightGuard(&self.reconcile_aborts_in_flight);
+
+        let now = GlobalContext::current().monotonic_ns();
+        let mut due = Vec::new();
+        {
+            let mut q = self.deferred_segment_aborts.lock();
+            let count = q.len();
+            for _ in 0..count {
+                let Some(item) = q.pop_front() else {
+                    break;
+                };
+                if !respect_backoff || now >= item.next_retry_ns {
+                    due.push(item);
+                } else {
+                    q.push_back(item);
+                }
+            }
+            if due.is_empty() {
+                return 0;
+            }
+        }
+        let mut aborted = 0usize;
+        let mut still_pending = Vec::new();
+        for mut item in due {
+            let (ok, mut item) = crate::object_store::run_cleanup_io(async move {
+                let ok = crate::shuffle_store::abort_segment_writer_once(
+                    &mut item.writer,
+                    item.observer.as_ref(),
+                )
+                .await;
+                (ok, item)
+            });
+            if ok {
+                self.shuffle_metrics
+                    .aborted_uploads
+                    .fetch_add(1, Ordering::Relaxed);
+                aborted += 1;
+            } else {
+                item.attempts = item.attempts.saturating_add(1);
+                let retry_now = GlobalContext::current().monotonic_ns();
+                let expired = item.attempts >= MAX_SEGMENT_ABORT_ATTEMPTS
+                    || retry_now.saturating_sub(item.enqueued_ns) >= MAX_SEGMENT_ABORT_TTL_NS;
+                if !expired {
+                    let shift = item.attempts.saturating_sub(1).min(6);
+                    let backoff = SEGMENT_ABORT_BASE_BACKOFF_NS
+                        .saturating_mul(1u64 << shift)
+                        .min(SEGMENT_ABORT_MAX_BACKOFF_NS);
+                    item.next_retry_ns = retry_now.saturating_add(backoff);
+                    still_pending.push(item);
+                }
+            }
+        }
+        if !still_pending.is_empty() {
+            let mut q = self.deferred_segment_aborts.lock();
+            for item in still_pending {
+                if q.len() < MAX_DEFERRED_SEGMENT_ABORTS {
+                    q.push_back(item);
+                }
+            }
+        }
+        aborted
     }
 
     pub(crate) fn http_client(&self, policy: HttpUrlPolicy, follow_redirects: bool) -> Client {

@@ -426,6 +426,12 @@ impl SpillRuntime for DiskSpillRuntime {
     fn live_bytes(&self) -> u64 {
         self.inner.live_bytes.load(Ordering::Relaxed)
     }
+
+    fn local_disk_usage(&self) -> Option<(u64, u64)> {
+        self.inner
+            .governor
+            .local_disk_usage_for_path(&self.inner.dir)
+    }
 }
 
 // Keep the compressed pages charged for exactly the lifetime of the file. A

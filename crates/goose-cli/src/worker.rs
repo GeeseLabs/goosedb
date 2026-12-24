@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use goose_control::http_post_json;
@@ -413,18 +414,48 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
             }));
         }
         _ = async {
+            let bg_reconcile_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
             loop {
                 interval.tick().await;
                 spill_reconcile_ticks = spill_reconcile_ticks.wrapping_add(1);
-                if spill_reconcile_ticks.is_multiple_of(10) {
-                    let reconciled = goose_io::IoGlobalContext::current()
-                        .spill_governor()
-                        .reconcile_cleanup();
-                    if reconciled > 0 {
-                        log::info!(
-                            "Worker '{wid}' spill governor reconciled {reconciled} deferred spill file(s)"
-                        );
-                    }
+                let spill_due = spill_reconcile_ticks.is_multiple_of(10);
+                let shuffle_due =
+                    goose_io::IoGlobalContext::current().pending_segment_aborts() > 0
+                        || goose_exec::ExecGlobalContext::current().pending_shuffle_cleanups() > 0;
+                if (spill_due || shuffle_due)
+                    && bg_reconcile_inflight
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    let inflight = Arc::clone(&bg_reconcile_inflight);
+                    let wid_bg = wid.clone();
+                    goose_exec::ExecGlobalContext::current().spawn_background_reconcile(move || {
+                        struct ResetGuard(Arc<std::sync::atomic::AtomicBool>);
+                        impl Drop for ResetGuard {
+                            fn drop(&mut self) {
+                                self.0.store(false, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        let _reset = ResetGuard(inflight);
+                        if spill_due {
+                            let reconciled = goose_io::IoGlobalContext::current()
+                                .spill_governor()
+                                .reconcile_cleanup();
+                            if reconciled > 0 {
+                                log::info!(
+                                    "Worker '{wid_bg}' spill governor reconciled {reconciled} deferred spill file(s)"
+                                );
+                            }
+                        }
+                        let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads_due();
+                        let _ = goose_exec::ExecGlobalContext::current()
+                            .reconcile_shuffle_cleanup_due();
+                    });
                 }
                 let active = worker.active_tasks();
                 if active > 0 {
@@ -435,13 +466,27 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
                         eprintln!("Worker '{wid}' idle for {}s; exiting cleanly.", ttl.as_secs());
                         break;
                     }
+                let reservoir = goose_exec::ExecGlobalContext::current().shuffle_reservoir_snapshot();
                 let heartbeat = json!({
                     "worker_id": wid,
                     "generation": generation.to_string(),
                     "active_tasks": active,
                     "cache": goose_io::caching::process_stats(),
                     "cpu_cores": cpu_cores,
-                    "memory_budget_bytes": worker_pool_budget
+                    "memory_budget_bytes": worker_pool_budget,
+                    "shuffle_reservoir": {
+                        "mem_bytes": reservoir.mem_bytes,
+                        "inflight_local_slots": reservoir.inflight_local_slots,
+                        "inflight_s3_slots": reservoir.inflight_s3_slots,
+                        "local_spill_bytes_total": reservoir.local_spill_bytes_total,
+                        "s3_overflow_bytes_total": reservoir.s3_overflow_bytes_total,
+                        "s3_overflow_blocks_total": reservoir.s3_overflow_blocks_total,
+                        "gate_opens_total": reservoir.gate_opens_total,
+                        "backpressure_waits_total": reservoir.backpressure_waits_total,
+                        "pending_cleanup_jobs": reservoir.pending_cleanup_jobs,
+                        "reconciled_cleanups_total": reservoir.reconciled_cleanups_total,
+                        "coalesce_retries_total": reservoir.coalesce_retries_total,
+                    }
                 });
                 let hb_url = format!("{}/api/v1/internal/worker/heartbeat", coord_url.trim_end_matches('/'));
                 let needs_reattach = match worker_post(&hb_url, &heartbeat, coord_token.as_deref()).await {
@@ -499,12 +544,18 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
         resolved.drain_timeout,
     )
     .await;
-    tokio::task::spawn_blocking(move || worker.stop())
-        .await
-        .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
-    let _ = goose_io::IoGlobalContext::current()
-        .spill_governor()
-        .reconcile_cleanup();
+    let shutdown_host = goose_ir::GlobalContext::current();
+    tokio::task::spawn_blocking(move || {
+        let _host = shutdown_host.enter();
+        worker.stop();
+        let _ = goose_io::IoGlobalContext::current()
+            .spill_governor()
+            .reconcile_cleanup();
+        let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
+        let _ = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
+    })
+    .await
+    .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
     close_cache().await?;
     log::info!("Worker '{wid}' stopped cleanly.");
     goose_io::execution_log::event("worker_stopped", || json!({"worker_id": wid}));
@@ -625,18 +676,48 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
             }));
         }
         _ = async {
+            let bg_reconcile_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
             loop {
                 interval.tick().await;
                 spill_reconcile_ticks = spill_reconcile_ticks.wrapping_add(1);
-                if spill_reconcile_ticks.is_multiple_of(10) {
-                    let reconciled = goose_io::IoGlobalContext::current()
-                        .spill_governor()
-                        .reconcile_cleanup();
-                    if reconciled > 0 {
-                        log::info!(
-                            "Tunnel worker '{wid}' spill governor reconciled {reconciled} deferred spill file(s)"
-                        );
-                    }
+                let spill_due = spill_reconcile_ticks.is_multiple_of(10);
+                let shuffle_due =
+                    goose_io::IoGlobalContext::current().pending_segment_aborts() > 0
+                        || goose_exec::ExecGlobalContext::current().pending_shuffle_cleanups() > 0;
+                if (spill_due || shuffle_due)
+                    && bg_reconcile_inflight
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    let inflight = Arc::clone(&bg_reconcile_inflight);
+                    let wid_bg = wid.clone();
+                    goose_exec::ExecGlobalContext::current().spawn_background_reconcile(move || {
+                        struct ResetGuard(Arc<std::sync::atomic::AtomicBool>);
+                        impl Drop for ResetGuard {
+                            fn drop(&mut self) {
+                                self.0.store(false, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        let _reset = ResetGuard(inflight);
+                        if spill_due {
+                            let reconciled = goose_io::IoGlobalContext::current()
+                                .spill_governor()
+                                .reconcile_cleanup();
+                            if reconciled > 0 {
+                                log::info!(
+                                    "Tunnel worker '{wid_bg}' spill governor reconciled {reconciled} deferred spill file(s)"
+                                );
+                            }
+                        }
+                        let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads_due();
+                        let _ = goose_exec::ExecGlobalContext::current()
+                            .reconcile_shuffle_cleanup_due();
+                    });
                 }
                 let active = worker.active_tasks();
                 if active > 0 {
@@ -712,12 +793,18 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     )
     .await;
     channel.close().await;
-    tokio::task::spawn_blocking(move || worker.stop())
-        .await
-        .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
-    let _ = goose_io::IoGlobalContext::current()
-        .spill_governor()
-        .reconcile_cleanup();
+    let shutdown_host = goose_ir::GlobalContext::current();
+    tokio::task::spawn_blocking(move || {
+        let _host = shutdown_host.enter();
+        worker.stop();
+        let _ = goose_io::IoGlobalContext::current()
+            .spill_governor()
+            .reconcile_cleanup();
+        let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
+        let _ = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
+    })
+    .await
+    .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
     close_cache().await?;
     log::info!("Worker '{wid}' stopped cleanly.");
     goose_io::execution_log::event(

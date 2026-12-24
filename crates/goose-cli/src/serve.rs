@@ -543,15 +543,19 @@ pub(crate) fn spawn_reloader_task(
         let mut last_poll = clock.monotonic_ns();
         let mut last_spill_reconcile = clock.monotonic_ns();
         let spill_reconcile_interval = Duration::from_secs(SPILL_RECONCILE_INTERVAL_SECS);
+        let bg_reconcile_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
         loop {
             #[cfg(unix)]
             let signal = hup.recv();
             #[cfg(not(unix))]
             let signal = std::future::pending::<Option<()>>();
-            let poll_delay = if watch_active {
+            let has_pending_shuffle =
+                goose_exec::ExecGlobalContext::current().pending_shuffle_cleanups() > 0
+                    || goose_io::IoGlobalContext::current().pending_segment_aborts() > 0;
+            let poll_delay = if watch_active || has_pending_shuffle {
                 WATCH_POLL_INTERVAL
             } else {
-                spill_reconcile_interval
+                Duration::from_secs(2)
             };
             let reason = tokio::select! {
                 biased;
@@ -566,16 +570,52 @@ pub(crate) fn spawn_reloader_task(
                 }
             };
             let now = clock.monotonic_ns();
-            if Duration::from_nanos(now.saturating_sub(last_spill_reconcile))
-                >= spill_reconcile_interval
-            {
+            let spill_due = Duration::from_nanos(now.saturating_sub(last_spill_reconcile))
+                >= spill_reconcile_interval;
+            if spill_due {
                 last_spill_reconcile = now;
-                let reconciled = goose_io::IoGlobalContext::current()
-                    .spill_governor()
-                    .reconcile_cleanup();
-                if reconciled > 0 {
-                    log::info!("Spill governor reconciled {reconciled} deferred spill file(s)");
-                }
+            }
+            let shuffle_due = goose_exec::ExecGlobalContext::current().pending_shuffle_cleanups()
+                > 0
+                || goose_io::IoGlobalContext::current().pending_segment_aborts() > 0;
+            if (spill_due || shuffle_due)
+                && bg_reconcile_inflight
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                let inflight = Arc::clone(&bg_reconcile_inflight);
+                goose_exec::ExecGlobalContext::current().spawn_background_reconcile(move || {
+                    struct ResetGuard(Arc<std::sync::atomic::AtomicBool>);
+                    impl Drop for ResetGuard {
+                        fn drop(&mut self) {
+                            self.0.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    let _reset = ResetGuard(inflight);
+                    if spill_due {
+                        let reconciled = goose_io::IoGlobalContext::current()
+                            .spill_governor()
+                            .reconcile_cleanup();
+                        if reconciled > 0 {
+                            log::info!(
+                                "Spill governor reconciled {reconciled} deferred spill file(s)"
+                            );
+                        }
+                    }
+                    let shuffle_reconciled =
+                        goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup_due();
+                    if shuffle_reconciled > 0 {
+                        log::info!(
+                            "Shuffle cleanup reconciled {shuffle_reconciled} deferred remote shuffle job(s)"
+                        );
+                    }
+                    let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads_due();
+                });
             }
             if reason == "spill_reconcile" {
                 continue;
@@ -1583,6 +1623,8 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     let _ = goose_io::IoGlobalContext::current()
         .spill_governor()
         .reconcile_cleanup();
+    let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
+    let _ = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
     close_cache().await?;
     http_result
         .map_err(|e| CliError::internal(format!("HTTP server task failed: {e}")))?

@@ -80,46 +80,31 @@ Workers on the same host that read local Parquet files share the operating syste
 
 ## Shuffle
 
-A shuffle partitions rows by hash into 64 buckets by default (the `virtual_shuffle_buckets` setting). There are two shuffle transports: direct TCP between workers, and the object store.
+A shuffle partitions rows by hash into 64 buckets by default (the `virtual_shuffle_buckets` setting) and runs over a unified pull-based architecture (`ShufflePartitionStore` + compact `ExchangeDirectory` + object-store segments) governed by a three-tier reservoir controller (`ShuffleMode::Auto`, `DirectTcp`, or `ObjectStore`).
 
-### Direct TCP shuffle
+### Three-tier reservoir and pull shuffle
 
-Each pair of workers keeps one persistent TCP connection. Many streams are multiplexed over it with credit-based flow control. *Credit* is permission to send a number of bytes; the receiver grants it when it has room. The message types are:
+Under `ShuffleMode::Auto` on direct-TCP clusters (and `DirectTcp` without object storage), producers emit framed chunks into a per-worker `ShufflePartitionStore` with zero static cardinality guessing:
 
-- `MuxOpenStream` and `MuxChunk`: open a stream and send data;
-- `MuxGrantCredit`: grant credit;
-- `MuxPing` and `MuxPong`: keep the connection alive.
-
-Receiving side:
-
-- A frame is read directly into an aligned slab (`AlignedSlab`) as one frame.
-- Queued frames that cannot spill are paid for exactly from the memory pool.
-- Pending credit grants are handed out round-robin.
-- While frames are still live but unfunded (`has_live_frames`), the wait is bounded.
-- One driver consumes each exchange in order.
-- Cancellation and heartbeats use their own lane, so a slow data stream cannot block them.
-
-Sending side:
-
-- Rows are scattered into dense batches within the pool limit (`RowVector::into_compact`).
-- Each destination has its own queue (`Outbox`).
-- On loopback connections (`loopback_endpoints`), frames are sent uncompressed.
-
-**Local batches.** A batch whose destination is the same worker stays in memory as an immutable batch (`HotLocal`). It is admitted without copying when its encoded size bound fits (`GooseFrame::encoded_size_bound`). It can be replayed from memory only, many small shards are coalesced, and wire chunks spill directly when memory runs out.
+- **Dual-watermark memory hysteresis (`65%` high / `45%` low).** Hot chunks stay in worker memory while usage stays below `65%` of the shuffle pool (`HotWire` for remote peers and zero-copy `HotLocal` for same-worker consumers). Crossing `65%` opens the drain gate and drains blocks (up to `5 MiB`, scaled down on tight pools) from the largest unconsumed partitions until memory drops to `45%`, preventing threshold oscillation.
+- **Work-conserving bounded write slots (`C_local` and `C_s3`).** Local disk write slots and object-store upload slots scale bidirectionally with host/cgroup CPU cores, memory capacity, and object I/O concurrency. Drained blocks prefer local spill disk while topology is direct, local disk is healthy and below `80%` capacity, and a local slot is free (`q_local < C_local`). Whenever local disk reaches `80%`, hits `ENOSPC`/I/O error, or all local write slots are saturated, overflow blocks immediately take an open object-store upload slot (`q_s3 < C_s3`). If both slot queues are full and memory reaches its ceiling, producers wait cooperatively until an in-flight write completes.
+- **Hybrid `Local + Remote` per-stage manifest.** A single stage may keep some partitions or byte ranges locally (memory or local disk) while overflowing heavy blocks to object storage (`RemoteBlockExtent`). Each producer reports one compact `CompactPartitionTable` (`P x 8B` plus any remote block extents); the coordinator freezes it into a shared `ExchangeDirectory`. Consumers pull local slices via `FetchShuffleChunk` / `FetchShuffleBatch` (or zero-copy `fetch_local`) and read overflow blocks directly from object storage, preserving exact byte-range skew slicing with zero duplicates and zero drops.
+- **Reachability and overlap gating.** `StageRoster` refuses to admit `--transport tunnel` workers into any consumer stage whose upstream exchange holds `Local` partitions; any multi-worker stage containing a tunnel worker writes `Remote` object-store segments. Pipelined overlap opens only on direct-TCP topologies while worker memory is below the `45%` low watermark, and falls back once to materialized execution if both sides hit memory limits before output starts.
+- **Local-only replay.** When a worker is lost, only its missing `Local` deterministic fragments are replayed under a fresh monotonic attempt ID; upstream stages whose partitions are all `Remote` incur zero replays.
 
 ### Object-store shuffle
 
-Each attempt writes one immutable data segment, with a hash prefix in its name. It then publishes one manifest that holds both the index and the completion marker. An attempt with no output publishes only the manifest.
+When `ShuffleMode::ObjectStore` is configured or a multi-worker stage includes tunnel-only workers, each attempt writes one immutable packed data segment (with a hash prefix in its name) and publishes one manifest containing the bucket index and completion record.
 
-- An interrupted multipart upload is aborted by cancelling the transport. The cleanup has its own deadline.
-- Readers fetch coalesced byte ranges. A read is admitted by the I/O scheduler before it advances.
-- A slow read is hedged: after the 95th-percentile latency, a second request is sent. Hedges are capped at 5% of reads, use a single host permit, and pause after a `429` or `503` reply.
-- Segments of all attempts are deleted in bulk (`delete_iter`).
+- An interrupted multipart upload is aborted by cancelling the transport. Cleanup runs under its own deadline.
+- Large fan-out exchanges coalesce `N` producer segments into `ceil(sqrt(N))` groups (`CoalesceShuffleSegments`) with bounded per-group retries under transient worker or backend errors.
+- Readers fetch coalesced byte ranges admitted by the I/O scheduler, with hedged reads capped at 5% after p95 latency and cooldown after `429`/`503`.
+- Job completion, restart, or cancellation deletes the job's remote prefix (`delete_iter` + prefix sweep). If immediate deletion fails (for example on HTTP `503`), the job prefix moves to a background `reconcile_cleanup` queue that retries idempotently until remote objects reach zero.
 
 ### Common to both transports
 
 - Under tight memory limits, encoding and decoding share a workspace guarded by a lock (`codec_workspace`).
-- Decoding has bounded headroom.
+- Decoding has bounded headroom, and `formal/memory-protocol/LeanMemoryProtocol/ShuffleProtocol.lean` mechanically proves pool bounds, dual-watermark non-oscillation, work-conserving S3 overflow, reachability/hybrid cut safety, and eventual zero-leak cleanup.
 
 ## Cross-stage filters
 

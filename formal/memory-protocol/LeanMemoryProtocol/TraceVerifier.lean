@@ -14,13 +14,15 @@
 
 import LeanMemoryProtocol.SpillWorkspace
 import LeanMemoryProtocol.ClusterProtocol
+import LeanMemoryProtocol.ShuffleProtocol
 
-open Lean SpillWorkspace ClusterProtocol
+open Lean SpillWorkspace ClusterProtocol ShuffleProtocol
 namespace TraceVerifier
 
 inductive Replay where
   | spill (state : SpillState)
   | cluster (state : Cluster)
+  | shuffle (state : ShuffleState)
 
 def decode (α : Type) [FromJson α] [ToJson α] (j : Json) (key : String) : Except String α := do
   let raw ← j.getObjVal? key
@@ -54,6 +56,26 @@ def checkCluster (s : Cluster) : Except String Unit := do
     if allocated s w > dataLimit s w then
       throw s!"cluster_safety: worker {w} holds {allocated s w} > limit {dataLimit s w}"
 
+def checkShuffle (s : ShuffleState) : Except String Unit := do
+  if shuffleInv s then return ()
+  if ¬cfgValid s.cfg then
+    throw "shuffle_inv: invalid watermark or slot configuration"
+  if memUsed s > s.cfg.memLimit then
+    throw s!"bounded_pools_never_overflow: memUsed = {memUsed s} > memLimit = {s.cfg.memLimit}"
+  if diskFootprint s > s.cfg.diskCap then
+    throw s!"bounded_pools_never_overflow: diskFootprint = {diskFootprint s} > diskCap = {s.cfg.diskCap}"
+  if s.qLocal > s.cfg.localSlots then
+    throw s!"bounded_pools_never_overflow: qLocal = {s.qLocal} > localSlots = {s.cfg.localSlots}"
+  if s.qS3 > s.cfg.s3Slots then
+    throw s!"bounded_pools_never_overflow: qS3 = {s.qS3} > s3Slots = {s.cfg.s3Slots}"
+  if ¬gateInv s then
+    throw "dual_watermark_no_oscillation: drain gate invariant violated"
+  if s.localBlocks > 0 ∧ s.consumerHasTunnel then
+    throw "roster_reachability_and_hybrid_cut: tunnel consumer admitted for local blocks"
+  if s.stageHasTunnel ∧ (s.directTopology ∨ s.localBlocks > 0) then
+    throw "roster_reachability_and_hybrid_cut: tunnel stage emitted local blocks"
+  throw "roster_reachability_and_hybrid_cut: roster invariant violated"
+
 def start (j : Json) : Except String Replay := do
   match ← j.getObjValAs? String "protocol" with
   | "spill" =>
@@ -64,7 +86,11 @@ def start (j : Json) : Except String Replay := do
     let s ← decode Cluster j "initial"
     checkCluster s
     return .cluster s
-  | _ => throw "expected spill or cluster protocol"
+  | "shuffle" =>
+    let s ← decode ShuffleState j "initial"
+    checkShuffle s
+    return .shuffle s
+  | _ => throw "expected spill, cluster or shuffle protocol"
 
 def refinement_ok (s : SpillState) (e : SpillEvent) (post : SpillState) (a : SpillAction) :=
   SpillWorkspace.step s e = (post, a)
@@ -76,6 +102,20 @@ theorem refined_spill_inv {s post : SpillState} {e : SpillEvent} {a : SpillActio
     (h : spill_inv s) (ok : refinement_ok s e post a) : spill_inv post := by
   have inv := spill_inv_preserved s e h
   rw [show SpillWorkspace.step s e = _ from ok] at inv
+  exact inv
+
+def refinement_shuffle_ok (s : ShuffleState) (e : ShuffleEvent)
+    (post : ShuffleState) (a : ShuffleAction) :=
+  ShuffleProtocol.step s e = (post, a)
+
+instance (s : ShuffleState) (e : ShuffleEvent) (post : ShuffleState) (a : ShuffleAction) :
+    Decidable (refinement_shuffle_ok s e post a) := by
+  unfold refinement_shuffle_ok; infer_instance
+
+theorem refined_shuffle_inv {s post : ShuffleState} {e : ShuffleEvent} {a : ShuffleAction}
+    (h : shuffleInv s) (ok : refinement_shuffle_ok s e post a) : shuffleInv post := by
+  have inv := shuffle_inv_preserved s e h
+  rw [show ShuffleProtocol.step s e = _ from ok] at inv
   exact inv
 
 def replay (state : Replay) (j : Json) : Except String Replay := do
@@ -108,6 +148,24 @@ def replay (state : Replay) (j : Json) : Except String Replay := do
       | throw s!"disabled cluster event {(toJson e).compress}"
     if expected ≠ post then throw s!"refinement_ok: expected {(toJson expected).compress}"
     return .cluster post
+  | .shuffle s =>
+    let e ← decode ShuffleEvent j "event"
+    let a ← decode ShuffleAction j "action"
+    let post ← decode ShuffleState j "post"
+    checkShuffle post
+    if ¬refinement_shuffle_ok s e post a then
+      let expected := ShuffleProtocol.step s e
+      if a = .gateClosed ∧ memUsed post > s.cfg.lowWatermark then
+        throw s!"dual_watermark_no_oscillation: gate closed at memUsed = {memUsed post} > lowWatermark = {s.cfg.lowWatermark}"
+      if a = .backpressure then
+        match e with
+        | .dispatchDrain blockBytes =>
+          if s.draining ∧ 0 < blockBytes ∧ blockBytes ≤ s.hotMemBytes ∧
+              (localEligible s blockBytes ∨ s3Eligible s) then
+            throw "work_conserving_s3_overflow: stalled while a legal local or S3 slot was open"
+        | _ => pure ()
+      throw s!"refinement_shuffle_ok: expected {(toJson expected.2).compress} {(toJson expected.1).compress}"
+    return .shuffle post
 
 def finish : Replay → Except String Unit
   | .spill s => do
@@ -116,6 +174,11 @@ def finish : Replay → Except String Unit
   | .cluster s => do
     unless s.ops.all (fun d => d.stageState == .done && held d == 0) do
       throw "zero_leak: unfinished driver or outstanding bytes"
+  | .shuffle s => do
+    unless memUsed s == 0 && s.qLocal == 0 && s.qS3 == 0 &&
+        s.localDiskUsed == 0 && s.s3CommittedBytes == 0 &&
+        s.pendingLocalGc == 0 && s.pendingS3Gc == 0 do
+      throw "pending_gc_eventual_zero_leak: outstanding shuffle memory, slots, disk, S3 or pending GC"
 
 def verify (stream : IO.FS.Stream) : IO UInt32 := do
   let mut state := none

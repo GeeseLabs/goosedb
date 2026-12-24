@@ -937,8 +937,10 @@ fn auto_shuffle_mode_offloads_heavy_tight_memory_stages_and_keeps_light_queries_
             &[make_batch(&schema, vec![ks, vs, v2s, v3s, pads])],
         );
     };
-    // 80k rows * ~48B nominal ~= 3.84 MiB total (~960 KiB/worker): fits inside M=2 MiB individually
-    // while S1+S2 (~1.92 MiB) > 0.75 * M (1.5 MiB), cleanly exercising auto object-store offload.
+    // 80k rows * ~48B nominal ~= 3.84 MiB total (~960 KiB/worker): comfortably fits in a 64 MiB
+    // pool (Tier-1 memory), drains to local spill disk under a 2 MiB worker cap when healthy local
+    // spill is configured (Tier-2), and dynamically overflows to object storage under a 2 MiB cap
+    // when local spill is unavailable (Tier-3).
     write_tbl(&big_l_path, 80_000, 1);
     write_tbl(&big_r_path, 80_000, 2);
     write_tbl(&tiny_path, 32, 3);
@@ -954,7 +956,10 @@ fn auto_shuffle_mode_offloads_heavy_tight_memory_stages_and_keeps_light_queries_
     let mut workers: Vec<_> = (0..4)
         .map(|i| {
             start_worker(
-                worker_cfg.clone(),
+                ExecutionConfig {
+                    memory_limit_bytes: Some(2 << 20),
+                    ..worker_cfg.clone()
+                },
                 io_storage_provider_with_spill_dir(Some(dir.path().join(format!("w{i}_spill")))),
             )
         })
@@ -975,8 +980,7 @@ fn auto_shuffle_mode_offloads_heavy_tight_memory_stages_and_keeps_light_queries_
         .register_parquet("tiny", vec![tiny_path.clone()])
         .unwrap();
 
-    // 1. Light query with generous worker memory: ShuffleMode::Auto stays on DirectTcp with zero
-    //    object-store offloads and zero object-store writes.
+    // 1. Tier-1 (memory direct): light query stays in memory with zero object-store offloads.
     let mut light_ctx = SessionContext::with_config(ExecutionConfig {
         execution_mode: ExecutionMode::DistributedTcp {
             worker_addrs: addrs.clone(),
@@ -1012,18 +1016,84 @@ fn auto_shuffle_mode_offloads_heavy_tight_memory_stages_and_keeps_light_queries_
     );
     assert_dir_empty_or_missing(&shuffle_dir);
 
-    // 2. Heavy tight-memory queries under ShuffleMode::Auto (with shuffle_uri): per-worker exchange
-    //    output exceeds memory window threshold -> automatically offloads heavy exchanges to object
-    //    storage, releases producer memory before downstream join, and finishes with exact parity
-    //    and clean shuffle dir sweep (both mixed DirectTcp+ObjectStore and all-ObjectStore stages).
+    // 2. Tier-2 (local spill): heavy tight-memory query under ShuffleMode::Auto without remote
+    //    `shuffle_uri` drains cleanly to healthy local spill disks with exact parity and zero
+    //    object-store writes.
+    let mut local_spill_ctx = SessionContext::with_config(ExecutionConfig {
+        execution_mode: ExecutionMode::DistributedTcp {
+            worker_addrs: addrs.clone(),
+        },
+        shuffle_mode: ShuffleMode::Auto,
+        shuffle_uri: None,
+        memory_limit_bytes: Some(2 << 20),
+        remote_stage_memory_limit_bytes: Some(2 << 20),
+        stage_execution_mode: StageExecutionMode::Auto,
+        ..worker_cfg.clone()
+    });
+    local_spill_ctx
+        .register_parquet("big_l", vec![big_l_path.clone()])
+        .unwrap();
+    local_spill_ctx
+        .register_parquet("tiny", vec![tiny_path.clone()])
+        .unwrap();
+
+    // Mixed stage: heavy big_l joined with tiny (LEFT JOIN prevents runtime-filter shrinkage and
+    // MIN(l.pad) keeps the wide string column across the exchange).
+    let mixed_sql = "SELECT l.k % 128 AS g, COUNT(*), SUM(l.v + l.v2 + l.v3), SUM(r.v), MIN(l.pad) \
+                     FROM big_l l LEFT JOIN tiny r ON l.k = r.k \
+                     GROUP BY l.k % 128";
+    let (oracle_mixed, _) = run_sql_with_profile(&oracle, mixed_sql).unwrap();
+    let (dist_local_mixed, local_mixed_prof) =
+        run_sql_with_profile(&local_spill_ctx, mixed_sql).unwrap();
+    assert_eq!(
+        sorted_canonical_rows(&dist_local_mixed),
+        sorted_canonical_rows(&oracle_mixed)
+    );
+    assert!(
+        local_mixed_prof
+            .exchange_profiles
+            .values()
+            .all(|p| !p.operator.contains("[auto object-store offload]")),
+        "local-only Auto without shuffle_uri must stay on local spill: {:?}",
+        local_mixed_prof
+            .exchange_profiles
+            .values()
+            .map(|p| p.operator.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_dir_empty_or_missing(&shuffle_dir);
+
+    for mut w in workers.drain(..) {
+        w.stop();
+    }
+
+    // 3. Tier-3 (deterministic dynamic object-store overflow): dedicated workers with a 512 KiB
+    //    shuffle pool (`worker_inbox_limit_bytes`, `332 KiB` high watermark), a 16 MiB operator
+    //    pool so in-memory HashJoin/HashAgg run cleanly without a local scratch dir, and NO local
+    //    spill disk (`spill_dir = None`) MUST overflow heavy exchanges to object storage regardless
+    //    of disk speed or scheduling order, emit `[auto object-store offload]`, match the oracle,
+    //    and leave zero objects after cleanup.
+    let mut overflow_workers: Vec<_> = (0..4)
+        .map(|_| {
+            start_worker(
+                ExecutionConfig {
+                    memory_limit_bytes: Some(16 << 20),
+                    worker_inbox_limit_bytes: 512 << 10,
+                    ..worker_cfg.clone()
+                },
+                io_storage_provider_with_spill_dir(None),
+            )
+        })
+        .collect();
+    let overflow_addrs: Vec<String> = overflow_workers.iter().map(|w| w.addr()).collect();
     let mut offload_ctx = SessionContext::with_config(ExecutionConfig {
         execution_mode: ExecutionMode::DistributedTcp {
-            worker_addrs: addrs,
+            worker_addrs: overflow_addrs,
         },
         shuffle_mode: ShuffleMode::Auto,
         shuffle_uri: Some(shuffle_uri),
-        memory_limit_bytes: Some(2 << 20),
-        remote_stage_memory_limit_bytes: Some(2 << 20),
+        memory_limit_bytes: Some(16 << 20),
+        remote_stage_memory_limit_bytes: Some(16 << 20),
         stage_execution_mode: StageExecutionMode::Auto,
         ..worker_cfg
     });
@@ -1037,12 +1107,6 @@ fn auto_shuffle_mode_offloads_heavy_tight_memory_stages_and_keeps_light_queries_
         .register_parquet("tiny", vec![tiny_path])
         .unwrap();
 
-    // Mixed stage: heavy big_l (offloaded; LEFT JOIN prevents runtime-filter shrinkage and
-    // MIN(l.pad) keeps the wide string column across the exchange) joined with tiny (direct TCP).
-    let mixed_sql = "SELECT l.k % 128 AS g, COUNT(*), SUM(l.v + l.v2 + l.v3), SUM(r.v), MIN(l.pad) \
-                     FROM big_l l LEFT JOIN tiny r ON l.k = r.k \
-                     GROUP BY l.k % 128";
-    let (oracle_mixed, _) = run_sql_with_profile(&oracle, mixed_sql).unwrap();
     let (dist_mixed, mixed_prof) = run_sql_with_profile(&offload_ctx, mixed_sql).unwrap();
     assert_eq!(
         sorted_canonical_rows(&dist_mixed),
@@ -1062,7 +1126,7 @@ fn auto_shuffle_mode_offloads_heavy_tight_memory_stages_and_keeps_light_queries_
     );
     assert_dir_empty_or_missing(&shuffle_dir);
 
-    // Dual-heavy stage: both big_l and big_r offload cleanly and join with exact parity.
+    // Dual-heavy stage: both big_l and big_r overflow to object storage and join with exact parity.
     let dual_sql = "SELECT l.k % 128 AS g, COUNT(*), SUM(l.v + l.v2 + l.v3 + r.v + r.v2 + r.v3), \
                     MIN(l.pad), MAX(r.pad) \
                     FROM big_l l INNER JOIN big_r r ON l.k = r.k \
@@ -1089,7 +1153,7 @@ fn auto_shuffle_mode_offloads_heavy_tight_memory_stages_and_keeps_light_queries_
     );
     assert_dir_empty_or_missing(&shuffle_dir);
 
-    for mut w in workers.drain(..) {
+    for mut w in overflow_workers.drain(..) {
         w.stop();
     }
 }

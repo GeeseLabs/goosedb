@@ -172,3 +172,89 @@ internal=true"#,
     let explicit_props = isolated_cfg.shuffle_credentials[0].properties();
     assert!(explicit_props.contains(&("s3.region".into(), "explicit-region".into())));
 }
+
+#[test]
+fn auto_shuffle_mode_on_direct_tcp_validates_uri_and_resolves_credentials() {
+    let root = "s3://flock/auto-shuffle";
+    let spec = WorkspaceSpec::parse(
+        r#"[auth.shuffle_r2]
+type="s3"
+scope="s3://flock/auto-shuffle/"
+region="us-east-1"
+endpoint="https://objects.invalid"
+access_key_id.literal="sample-id"
+secret_access_key.literal="sample-secret"
+internal=true"#,
+    )
+    .unwrap();
+    let control = ControlPlane::new(ControlPlaneConfig {
+        shuffle_uri: Some(root.into()),
+        shuffle_mode: goose_exec::ShuffleMode::Auto,
+        ..Default::default()
+    });
+    control.reload_workspace(None, Some(&spec)).unwrap();
+    let session = control.session_overlay();
+
+    // Pure direct-TCP workers under ShuffleMode::Auto must still resolve shuffle credentials
+    // so three-tier dynamic overflow to S3 authenticates cleanly.
+    let mut cfg = session
+        .catalog
+        .read_session()
+        .config()
+        .clone()
+        .with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
+            worker_addrs: vec!["127.0.0.1:9001".into(), "127.0.0.1:9002".into()],
+        });
+    session.configure_shuffle_for_test(&mut cfg).unwrap();
+    assert_eq!(cfg.shuffle_mode, goose_exec::ShuffleMode::Auto);
+    assert_eq!(cfg.shuffle_credentials.len(), 1);
+    let entry = &cfg.shuffle_credentials[0];
+    assert_eq!(entry.prefix(), root);
+    assert!(
+        entry
+            .properties()
+            .contains(&("s3.endpoint".into(), "https://objects.invalid".into()))
+    );
+
+    // Local filesystem shuffle_uri must be rejected even under ShuffleMode::Auto on direct TCP.
+    let local_control = ControlPlane::new(ControlPlaneConfig {
+        shuffle_uri: Some("/tmp/local-not-allowed".into()),
+        shuffle_mode: goose_exec::ShuffleMode::Auto,
+        ..Default::default()
+    });
+    let local_session = local_control.session_overlay();
+    let mut local_cfg = local_session
+        .catalog
+        .read_session()
+        .config()
+        .clone()
+        .with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
+            worker_addrs: vec!["127.0.0.1:9001".into(), "127.0.0.1:9002".into()],
+        });
+    assert!(
+        local_session
+            .configure_shuffle_for_test(&mut local_cfg)
+            .is_err()
+    );
+
+    // Prometheus metrics expose shuffle reservoir and deferred cleanup gauges/counters.
+    let metrics = control.prometheus_metrics();
+    for metric in [
+        "goose_shuffle_reservoir_mem_bytes",
+        "goose_shuffle_reservoir_inflight_local_slots",
+        "goose_shuffle_reservoir_inflight_s3_slots",
+        "goose_shuffle_reservoir_local_spill_bytes_total",
+        "goose_shuffle_reservoir_s3_overflow_bytes_total",
+        "goose_shuffle_reservoir_s3_overflow_blocks_total",
+        "goose_shuffle_reservoir_gate_opens_total",
+        "goose_shuffle_reservoir_backpressure_waits_total",
+        "goose_shuffle_pending_cleanup_jobs",
+        "goose_shuffle_reconciled_cleanups_total",
+        "goose_shuffle_coalesce_retries_total",
+    ] {
+        assert!(
+            metrics.contains(metric),
+            "expected Prometheus metric {metric} in /metrics output"
+        );
+    }
+}
