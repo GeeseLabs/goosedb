@@ -193,7 +193,7 @@ pub struct CompactionGroupTask {
     pub table_location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_metadata_location: Option<String>,
-    #[serde(default)]
+    #[serde(default, with = "crate::credentials::serde_wire_grants")]
     pub storage_credentials: Vec<goose_vector::WireGrantEntry>,
     pub base_snapshot_id: i64,
     pub group_id: usize,

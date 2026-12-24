@@ -198,6 +198,7 @@ pub use source::WireChunkSpan;
 pub use source::WireGrantEntry;
 pub use source::WorkerStorageProvider;
 pub use source::install_wire_chunk_compression;
+pub use source::redact_wire_uri;
 pub use source::wire_chunk_compression;
 pub use vector::BinaryView;
 pub use vector::BinaryViewBuilder;

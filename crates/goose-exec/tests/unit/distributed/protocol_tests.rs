@@ -2630,3 +2630,198 @@ fn saturated_typed_bloom_falls_back_to_complete_bounds_on_wire() {
     w.buf.pop();
     assert!(decode_bounded_key_range(&mut BufReader::new(&w.buf), 512, None).is_err());
 }
+
+#[test]
+fn wire_messages_and_credentials_redact_secrets_in_debug() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::distributed::protocol::EncodedStageScan;
+    use goose_exec::distributed::protocol::ObjectStoreShuffleSpec;
+    use goose_exec::distributed::transport::RpcAuthToken;
+    use goose_vector::WireGrantEntry;
+
+    let access_id = "AKIA_TEST_ACCESS_KEY_ID_001";
+    let secret_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCY_SECRET_KEY";
+    let session_tok = "IQoJb3JpZ2luX2VjEP___SECRET_SESSION_TOKEN";
+    let rpc_secret = "cluster-rpc-shared-secret-token-xyz";
+    let uri_secret = "shuffle-userinfo-pass-secret";
+    let compact_secret = "compaction-inline-storage-secret";
+
+    let scan_grant = WireGrantEntry::new(
+        "s3://lake-bucket/sales/orders",
+        vec![
+            ("s3.access-key-id".into(), access_id.into()),
+            ("s3.secret-access-key".into(), secret_key.into()),
+            ("s3.session-token".into(), session_tok.into()),
+        ],
+        Some(1_950_000_000_000),
+    );
+    let shuffle_spec = ObjectStoreShuffleSpec {
+        shuffle_uri: format!("https://svc:{uri_secret}@s3.example.com/shuffle?token={session_tok}"),
+        credentials: vec![WireGrantEntry::new(
+            "s3://shuffle-bucket/run-1",
+            vec![("s3.secret-access-key".into(), secret_key.into())],
+            None,
+        )],
+    };
+    let encoded_scan = EncodedStageScan {
+        table_name: "orders".into(),
+        schema: goose_ir::Schema::empty(),
+        kind_tag: goose_vector::STAGE_SOURCE_KIND_IO,
+        payload: Arc::from(&b"raw-stage-descriptor"[..]),
+        credentials: vec![scan_grant.clone()],
+    };
+    let plan = Arc::new(PhysicalPlan::EmptyRelation {
+        produce_one_row: false,
+        schema: goose_ir::Schema::empty(),
+    });
+    let run_stage = WireMessage::RunStage {
+        stream_results: false,
+        job_id: 7,
+        stage_id: 1,
+        worker_id: 0,
+        num_workers: 2,
+        plan: Arc::clone(&plan),
+        stage_scans: vec![encoded_scan.clone()],
+        outgoing: Some(Box::new(OutgoingExchange::for_targets(
+            1,
+            goose_ir::Partitioning::Single,
+            vec!["127.0.0.1:9001".into()],
+            1,
+            Some(shuffle_spec.clone()),
+            goose_exec::ShuffleWireCompression::Auto,
+        ))),
+        incoming_shuffle: Some(shuffle_spec.clone()),
+        incoming_object_store_exchanges: vec![],
+        incoming_exchanges: vec![],
+        split_policy: None,
+        memory_limit_bytes: None,
+        deadline: Default::default(),
+        query_deadline: Default::default(),
+        max_scan_bytes: None,
+        tenant: Default::default(),
+        attempt: Some(1),
+    };
+    let run_sink = WireMessage::RunSinkStage {
+        job_id: 8,
+        stage_id: 2,
+        worker_id: 0,
+        num_workers: 1,
+        run_id: "sink-run-1".into(),
+        plan,
+        stage_scans: vec![encoded_scan.clone()],
+        sink_credentials: vec![WireGrantEntry::new(
+            "s3://sink-bucket/out",
+            vec![
+                ("s3.secret-access-key".into(), secret_key.into()),
+                ("s3.session-token".into(), session_tok.into()),
+            ],
+            None,
+        )],
+        incoming_shuffle: Some(shuffle_spec.clone()),
+        incoming_object_store_exchanges: vec![],
+        incoming_exchanges: vec![],
+        split_policy: None,
+        memory_limit_bytes: None,
+        deadline: Default::default(),
+        max_scan_bytes: None,
+        tenant: Default::default(),
+    };
+    let run_compaction = WireMessage::RunCompactionTask {
+        job_id: 9,
+        task_json: format!(r#"{{"storage_credentials":[["s3://lake",[["s3.secret-access-key","{compact_secret}"]],null]]}}"#).into_bytes(),
+    };
+    let coalesce = WireMessage::CoalesceShuffleSegments {
+        job_id: 10,
+        exchange_id: 3,
+        output_attempt: 1,
+        output_fragment: 0,
+        num_buckets: 1,
+        bucket_owners: vec![0],
+        input_runs: vec![],
+        object_store: shuffle_spec.clone(),
+        memory_limit_bytes: None,
+        deadline: Default::default(),
+    };
+    let auth = WireMessage::Authenticate {
+        token: RpcAuthToken::new(rpc_secret),
+    };
+    let exec_cfg = ExecutionConfig {
+        shuffle_uri: Some(format!(
+            "https://svc:{uri_secret}@s3.example.com/cfg-shuffle?token={session_tok}"
+        )),
+        shuffle_credentials: vec![scan_grant.clone()],
+        ..Default::default()
+    };
+
+    let forbidden = [
+        access_id,
+        secret_key,
+        session_tok,
+        rpc_secret,
+        uri_secret,
+        compact_secret,
+        "s3.secret-access-key",
+        "s3.session-token",
+    ];
+    let formatted_cases = [
+        ("WireGrantEntry", format!("{scan_grant:?}")),
+        ("WireGrantEntry#pretty", format!("{scan_grant:#?}")),
+        ("ObjectStoreShuffleSpec", format!("{shuffle_spec:?}")),
+        ("EncodedStageScan", format!("{encoded_scan:?}")),
+        ("RunStage", format!("{run_stage:?}")),
+        ("RunStage#pretty", format!("{run_stage:#?}")),
+        ("RunSinkStage", format!("{run_sink:?}")),
+        ("RunCompactionTask", format!("{run_compaction:?}")),
+        ("CoalesceShuffleSegments", format!("{coalesce:?}")),
+        ("Authenticate", format!("{auth:?}")),
+        ("ExecutionConfig", format!("{exec_cfg:?}")),
+        (
+            "UnexpectedOtherError",
+            format!("Unexpected message on worker: {run_sink:?}"),
+        ),
+    ];
+
+    for (label, rendered) in &formatted_cases {
+        for secret in forbidden {
+            assert!(
+                !rendered.contains(secret),
+                "{label} Debug leaked secret {secret:?}: {rendered}"
+            );
+        }
+    }
+    // Verify diagnostic visibility of grant counts and safe location prefixes is preserved.
+    assert!(
+        formatted_cases[2]
+            .1
+            .contains("https://s3.example.com/shuffle")
+    );
+    assert!(formatted_cases[2].1.contains("s3://shuffle-bucket/run-1"));
+    assert!(formatted_cases[2].1.contains("count: 1"));
+    assert!(
+        formatted_cases[3]
+            .1
+            .contains("s3://lake-bucket/sales/orders")
+    );
+    assert!(formatted_cases[6].1.contains("s3://sink-bucket/out"));
+    assert!(
+        formatted_cases[10]
+            .1
+            .contains("https://s3.example.com/cfg-shuffle")
+    );
+
+    // Verify wire rkyv encode/decode still round-trips exact credentials intact.
+    let WireMessage::RunSinkStage {
+        stage_scans,
+        sink_credentials,
+        incoming_shuffle,
+        ..
+    } = WireMessage::decode(&run_sink.encode()).unwrap()
+    else {
+        panic!("expected RunSinkStage");
+    };
+    assert_eq!(stage_scans[0].credentials, vec![scan_grant]);
+    assert_eq!(sink_credentials.len(), 1);
+    assert_eq!(sink_credentials[0].prefix(), "s3://sink-bucket/out");
+    assert_eq!(sink_credentials[0].properties().len(), 2);
+    assert_eq!(incoming_shuffle.unwrap().credentials.len(), 1);
+}

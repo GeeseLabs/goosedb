@@ -841,6 +841,8 @@ pub async fn write_http_response(
         "HTTP/1.1 {} {}\r\n\
          Content-Type: {}\r\n\
          {length}\
+         X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
          Connection: {}\r\n",
         resp.status,
         reason_phrase(resp.status),

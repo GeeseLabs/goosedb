@@ -259,6 +259,35 @@ pub(crate) fn current_epoch_ms() -> i64 {
 /// Serde-free wire representation of a single scoped grant for coordinator-to-worker RPCs.
 pub use goose_vector::WireGrantEntry;
 
+pub(crate) mod serde_wire_grants {
+    use goose_vector::WireGrantEntry;
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serialize;
+    use serde::Serializer;
+
+    type RawWireGrantRef<'a> = (&'a str, &'a [(String, String)], Option<i64>);
+    type RawWireGrant = (String, Vec<(String, String)>, Option<i64>);
+
+    pub(crate) fn serialize<S: Serializer>(
+        entries: &[WireGrantEntry],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let raw: Vec<RawWireGrantRef<'_>> = entries
+            .iter()
+            .map(|e| (e.0.as_str(), e.1.as_slice(), e.2))
+            .collect();
+        raw.serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<WireGrantEntry>, D::Error> {
+        let raw = Vec::<RawWireGrant>::deserialize(deserializer)?;
+        Ok(raw.into_iter().map(WireGrantEntry::from).collect())
+    }
+}
+
 /// Remove host resolution capability when switching to an untrusted workspace.
 pub fn local_session_credentials_from(
     mut credentials: StorageCredentials,
@@ -428,8 +457,8 @@ impl StorageCredentials {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         pairs.sort();
-        Ok(vec![(
-            root.trim_end_matches('/').to_owned(),
+        Ok(vec![WireGrantEntry::new(
+            root.trim_end_matches('/'),
             pairs,
             *expires,
         )])
@@ -452,7 +481,7 @@ impl StorageCredentials {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 pairs.sort();
-                (grant.prefix.clone(), pairs, *exp)
+                WireGrantEntry::new(grant.prefix.clone(), pairs, *exp)
             })
             .collect()
     }
@@ -461,7 +490,8 @@ impl StorageCredentials {
     /// and scope validation invariants.
     pub fn from_wire_entries(entries: Vec<WireGrantEntry>) -> exn::Result<Self, IoError> {
         let mut parsed = Vec::with_capacity(entries.len());
-        for (prefix, pairs, exp) in entries {
+        for entry in entries {
+            let (prefix, pairs, exp) = entry.into_parts();
             if prefix.is_empty() {
                 return Err(exn::Exn::new(IoError::auth_required(
                     "Missing storage credential scope",

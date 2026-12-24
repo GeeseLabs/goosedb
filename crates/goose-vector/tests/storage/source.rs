@@ -62,3 +62,41 @@ fn memory_bounds_ignore_nulls_and_cover_all_batches() {
         );
     }
 }
+
+#[test]
+fn wire_grant_entry_debug_redacts_secrets_and_uri_userinfo() {
+    let secret_key = "SUPER_SECRET_AWS_KEY_VALUE_12345";
+    let session_tok = "FwoGZXIvYXdzE_SECRET_SESSION_TOKEN_98765";
+    let uri_pass = "inline-uri-password-secret";
+    let uri_sig = "inline-query-sig-secret";
+    let entry = WireGrantEntry::new(
+        format!("https://svc:{uri_pass}@storage.example.com/warehouse/orders?sig={uri_sig}#frag"),
+        vec![
+            ("s3.access-key-id".into(), "AKIA_FAKE_KEY_ID".into()),
+            ("s3.secret-access-key".into(), secret_key.into()),
+            ("s3.session-token".into(), session_tok.into()),
+        ],
+        Some(1_900_000_000_000),
+    );
+    let compact = format!("{entry:?}");
+    let pretty = format!("{entry:#?}");
+    for rendered in [&compact, &pretty] {
+        assert!(rendered.contains("https://storage.example.com/warehouse/orders"));
+        assert!(rendered.contains("property_count"));
+        assert!(rendered.contains("3"));
+        for forbidden in [
+            secret_key,
+            session_tok,
+            uri_pass,
+            uri_sig,
+            "AKIA_FAKE_KEY_ID",
+            "s3.secret-access-key",
+            "s3.session-token",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "WireGrantEntry Debug leaked {forbidden:?}: {rendered}"
+            );
+        }
+    }
+}

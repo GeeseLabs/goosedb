@@ -446,6 +446,22 @@ async fn handle_http_connection(
                 if req.method == "GET" && req.path == WORKER_CHANNEL {
                     let authority = req.headers.get("host").and_then(|v| Authority::parse(v));
                     let auth = control.auth_state();
+                    let header = req.headers.get("authorization").map(String::as_str);
+                    if !control.allows_remote_workers() {
+                        audit_auth_failure(
+                            403,
+                            &req.method,
+                            &req.path,
+                            Some(peer),
+                            "remote_workers_disabled",
+                            header,
+                        );
+                        let resp = HttpOut::error(&ControlError::access_denied(
+                            "Remote worker registration is disabled in ui mode",
+                        ));
+                        write_http_response(&mut stream, resp, false, true).await?;
+                        return Ok(());
+                    }
                     if !auth.requires_cluster_auth()
                         && !options.insecure_no_auth
                         && !authority.is_some_and(|host| host.matches_socket(local))
@@ -456,7 +472,7 @@ async fn handle_http_connection(
                             &req.path,
                             Some(peer),
                             "host_mismatch",
-                            req.headers.get("authorization").map(String::as_str),
+                            header,
                         );
                         let resp = HttpOut::error(&ControlError::access_denied(
                             "Host does not match the local HTTP endpoint",
@@ -464,7 +480,21 @@ async fn handle_http_connection(
                         write_http_response(&mut stream, resp, false, true).await?;
                         return Ok(());
                     }
-                    let header = req.headers.get("authorization").map(String::as_str);
+                    if req.headers.contains_key("origin") {
+                        audit_auth_failure(
+                            403,
+                            &req.method,
+                            &req.path,
+                            Some(peer),
+                            "origin_not_allowed",
+                            header,
+                        );
+                        let resp = HttpOut::error(&ControlError::access_denied(
+                            "Origin header is not allowed on worker control channel",
+                        ));
+                        write_http_response(&mut stream, resp, false, true).await?;
+                        return Ok(());
+                    }
                     let authorized = auth.may_authenticate(true, header);
                     if !authorized {
                         audit_auth_failure(
@@ -699,6 +729,19 @@ async fn route_with_cors(
             "Host does not match the local HTTP endpoint",
         ));
     }
+    if internal && req.headers.contains_key("origin") {
+        audit_auth_failure(
+            403,
+            &req.method,
+            &req.path,
+            peer,
+            "origin_not_allowed",
+            auth_header,
+        );
+        return req.api_error(&ControlError::access_denied(
+            "Origin header is not allowed on internal worker routes",
+        ));
+    }
     let origin = req
         .headers
         .get("origin")
@@ -887,6 +930,19 @@ async fn route_authorized_request(
     let options = &control.jobs.options;
     let header = req.headers.get("authorization").map(String::as_str);
     let internal = req.path.starts_with(WORKER_PREFIX);
+    if internal && !control.allows_remote_workers() {
+        audit_auth_failure(
+            403,
+            &req.method,
+            &req.path,
+            peer,
+            "remote_workers_disabled",
+            header,
+        );
+        return req.api_error(&ControlError::access_denied(
+            "Remote worker registration is disabled in ui mode",
+        ));
+    }
     let auth = control.auth_state();
     let route = Route::lookup(&req);
     if route.is_some_and(|r| (r == Route::Worker) != internal) {

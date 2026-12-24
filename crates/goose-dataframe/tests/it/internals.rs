@@ -39,7 +39,7 @@ fn explicit_parquet_readers_preserve_worker_configuration_with_and_without_hive(
     };
     goose_io::write_parquet_file(&partition.join("data.parquet"), &schema, &batches, 1).unwrap();
     let locations = [dir.path().display().to_string()];
-    let grants = vec![(
+    let grants = vec![goose_io::WireGrantEntry::new(
         locations[0].clone(),
         vec![("client.region".into(), "test".into())],
         None,

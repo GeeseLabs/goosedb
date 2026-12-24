@@ -94,10 +94,38 @@ impl std::fmt::Debug for ChunkPayload {
     }
 }
 
-#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct RedactedGrants<'a>(&'a [goose_vector::WireGrantEntry]);
+
+impl std::fmt::Debug for RedactedGrants<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let prefixes: Vec<std::borrow::Cow<'_, str>> = self
+            .0
+            .iter()
+            .map(goose_vector::WireGrantEntry::redacted_prefix)
+            .collect();
+        f.debug_struct("Grants")
+            .field("count", &self.0.len())
+            .field("prefixes", &prefixes)
+            .finish()
+    }
+}
+
+#[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ObjectStoreShuffleSpec {
     pub shuffle_uri: String,
     pub credentials: Vec<goose_vector::WireGrantEntry>,
+}
+
+impl std::fmt::Debug for ObjectStoreShuffleSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectStoreShuffleSpec")
+            .field(
+                "shuffle_uri",
+                &goose_vector::redact_wire_uri(&self.shuffle_uri),
+            )
+            .field("credentials", &RedactedGrants(&self.credentials))
+            .finish()
+    }
 }
 
 /// Per-bucket shuffle volume reported by a producer worker in `StageResult`.
@@ -669,7 +697,7 @@ pub struct ScanCreditEndpoint {
     pub instance: u64,
 }
 
-#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct EncodedStageScan {
     pub table_name: String,
     pub schema: Schema,
@@ -679,6 +707,18 @@ pub struct EncodedStageScan {
     #[rkyv(with = AfterControlMessage)]
     pub payload: Arc<[u8]>,
     pub credentials: Vec<goose_vector::WireGrantEntry>,
+}
+
+impl std::fmt::Debug for EncodedStageScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedStageScan")
+            .field("table_name", &self.table_name)
+            .field("schema", &self.schema)
+            .field("kind_tag", &self.kind_tag)
+            .field("payload_len", &self.payload.len())
+            .field("credentials", &RedactedGrants(&self.credentials))
+            .finish()
+    }
 }
 
 /// Leaves a payload out of the `rkyv` control message of a stage frame, whose sender appends
@@ -766,7 +806,7 @@ where
     }
 }
 
-#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum WireMessage {
     Authenticate {
         token: crate::distributed::transport::RpcAuthToken,
@@ -1007,6 +1047,327 @@ pub enum WireMessage {
         job_id: u64,
         attempt: u64,
     },
+}
+
+impl std::fmt::Debug for WireMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Authenticate { token } => f
+                .debug_struct("Authenticate")
+                .field("token", token)
+                .finish(),
+            Self::ChargeScanBytes {
+                job_id,
+                worker,
+                bytes,
+                desired_bytes,
+                refund_bytes,
+            } => f
+                .debug_struct("ChargeScanBytes")
+                .field("job_id", job_id)
+                .field("worker", worker)
+                .field("bytes", bytes)
+                .field("desired_bytes", desired_bytes)
+                .field("refund_bytes", refund_bytes)
+                .finish(),
+            Self::ScanCreditGranted { granted_bytes } => f
+                .debug_struct("ScanCreditGranted")
+                .field("granted_bytes", granted_bytes)
+                .finish(),
+            Self::ShuffleProfile {
+                instance_id,
+                active_tasks,
+                edges,
+            } => f
+                .debug_struct("ShuffleProfile")
+                .field("instance_id", instance_id)
+                .field("active_tasks", active_tasks)
+                .field("edges", edges)
+                .finish(),
+            Self::OpenJob {
+                profile_shuffle,
+                job_id,
+                scan_credit,
+                read_limits,
+            } => f
+                .debug_struct("OpenJob")
+                .field("profile_shuffle", profile_shuffle)
+                .field("job_id", job_id)
+                .field("scan_credit", scan_credit)
+                .field("read_limits", read_limits)
+                .finish(),
+            Self::CancelJob { job_id } => {
+                f.debug_struct("CancelJob").field("job_id", job_id).finish()
+            }
+            Self::StageResultBatch { bytes } => f
+                .debug_struct("StageResultBatch")
+                .field("bytes", bytes)
+                .finish(),
+            Self::ResultCredit => f.write_str("ResultCredit"),
+            Self::StopResultStream => f.write_str("StopResultStream"),
+            Self::RunStage {
+                stream_results,
+                job_id,
+                stage_id,
+                worker_id,
+                num_workers,
+                plan: _,
+                stage_scans,
+                outgoing,
+                incoming_shuffle,
+                incoming_object_store_exchanges,
+                incoming_exchanges,
+                split_policy,
+                memory_limit_bytes,
+                deadline,
+                query_deadline,
+                max_scan_bytes,
+                tenant,
+                attempt,
+            } => f
+                .debug_struct("RunStage")
+                .field("stream_results", stream_results)
+                .field("job_id", job_id)
+                .field("stage_id", stage_id)
+                .field("worker_id", worker_id)
+                .field("num_workers", num_workers)
+                .field("stage_scans", stage_scans)
+                .field("outgoing", outgoing)
+                .field("incoming_shuffle", incoming_shuffle)
+                .field(
+                    "incoming_object_store_exchanges",
+                    incoming_object_store_exchanges,
+                )
+                .field("incoming_exchanges", incoming_exchanges)
+                .field("split_policy", split_policy)
+                .field("memory_limit_bytes", memory_limit_bytes)
+                .field("deadline", deadline)
+                .field("query_deadline", query_deadline)
+                .field("max_scan_bytes", max_scan_bytes)
+                .field("tenant", tenant)
+                .field("attempt", attempt)
+                .finish_non_exhaustive(),
+            Self::StageResult {
+                task_path,
+                progress,
+                batches_bytes,
+                profile: _,
+                peak_memory_bytes,
+                effective_memory_limit_bytes,
+                bucket_stats,
+                partition_table,
+            } => f
+                .debug_struct("StageResult")
+                .field("task_path", task_path)
+                .field("progress", progress)
+                .field("batches_bytes_len", &batches_bytes.len())
+                .field("peak_memory_bytes", peak_memory_bytes)
+                .field("effective_memory_limit_bytes", effective_memory_limit_bytes)
+                .field("bucket_stats_len", &bucket_stats.len())
+                .field("has_partition_table", &partition_table.is_some())
+                .finish_non_exhaustive(),
+            Self::ReadStaticProgress { job_id } => f
+                .debug_struct("ReadStaticProgress")
+                .field("job_id", job_id)
+                .finish(),
+            Self::StaticProgress { sample } => f
+                .debug_struct("StaticProgress")
+                .field("sample", sample)
+                .finish(),
+            Self::ClearJob { job_id } => {
+                f.debug_struct("ClearJob").field("job_id", job_id).finish()
+            }
+            Self::Ack => f.write_str("Ack"),
+            Self::Error {
+                code,
+                message,
+                report,
+            } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .field("message", message)
+                .field("has_report", &report.is_some())
+                .finish(),
+            Self::Shutdown => f.write_str("Shutdown"),
+            Self::Ping { version } => f.debug_struct("Ping").field("version", version).finish(),
+            Self::PreparePipelineStage {
+                job_id,
+                stage_id,
+                reserve,
+                tenant,
+                deadline,
+            } => f
+                .debug_struct("PreparePipelineStage")
+                .field("job_id", job_id)
+                .field("stage_id", stage_id)
+                .field("reserve", reserve)
+                .field("tenant", tenant)
+                .field("deadline", deadline)
+                .finish(),
+            Self::PipelineBusy => f.write_str("PipelineBusy"),
+            Self::ReadWorkerSlots { after } => f
+                .debug_struct("ReadWorkerSlots")
+                .field("after", after)
+                .finish(),
+            Self::WorkerSlots {
+                instance_id,
+                snapshot,
+            } => f
+                .debug_struct("WorkerSlots")
+                .field("instance_id", instance_id)
+                .field("snapshot", snapshot)
+                .finish(),
+            Self::Pong {
+                instance_id,
+                cpu_cores,
+                slot_capacity,
+                active_tasks,
+            } => f
+                .debug_struct("Pong")
+                .field("instance_id", instance_id)
+                .field("cpu_cores", cpu_cores)
+                .field("slot_capacity", slot_capacity)
+                .field("active_tasks", active_tasks)
+                .finish(),
+            Self::RunSinkStage {
+                job_id,
+                stage_id,
+                worker_id,
+                num_workers,
+                run_id,
+                plan: _,
+                stage_scans,
+                sink_credentials,
+                incoming_shuffle,
+                incoming_object_store_exchanges,
+                incoming_exchanges,
+                split_policy,
+                memory_limit_bytes,
+                deadline,
+                max_scan_bytes,
+                tenant,
+            } => f
+                .debug_struct("RunSinkStage")
+                .field("job_id", job_id)
+                .field("stage_id", stage_id)
+                .field("worker_id", worker_id)
+                .field("num_workers", num_workers)
+                .field("run_id", run_id)
+                .field("stage_scans", stage_scans)
+                .field("sink_credentials", &RedactedGrants(sink_credentials))
+                .field("incoming_shuffle", incoming_shuffle)
+                .field(
+                    "incoming_object_store_exchanges",
+                    incoming_object_store_exchanges,
+                )
+                .field("incoming_exchanges", incoming_exchanges)
+                .field("split_policy", split_policy)
+                .field("memory_limit_bytes", memory_limit_bytes)
+                .field("deadline", deadline)
+                .field("max_scan_bytes", max_scan_bytes)
+                .field("tenant", tenant)
+                .finish_non_exhaustive(),
+            Self::SinkStageResult {
+                task_path,
+                progress,
+                outcomes_json,
+                profile: _,
+                peak_memory_bytes,
+                effective_memory_limit_bytes,
+            } => f
+                .debug_struct("SinkStageResult")
+                .field("task_path", task_path)
+                .field("progress", progress)
+                .field("outcomes_json_len", &outcomes_json.len())
+                .field("peak_memory_bytes", peak_memory_bytes)
+                .field("effective_memory_limit_bytes", effective_memory_limit_bytes)
+                .finish_non_exhaustive(),
+            Self::RunCompactionTask { job_id, task_json } => f
+                .debug_struct("RunCompactionTask")
+                .field("job_id", job_id)
+                .field("task_json_len", &task_json.len())
+                .finish(),
+            Self::CompactionTaskResult { outcome_json } => f
+                .debug_struct("CompactionTaskResult")
+                .field("outcome_json_len", &outcome_json.len())
+                .finish(),
+            Self::CoalesceShuffleSegments {
+                job_id,
+                exchange_id,
+                output_attempt,
+                output_fragment,
+                num_buckets,
+                bucket_owners,
+                input_runs,
+                object_store,
+                memory_limit_bytes,
+                deadline,
+            } => f
+                .debug_struct("CoalesceShuffleSegments")
+                .field("job_id", job_id)
+                .field("exchange_id", exchange_id)
+                .field("output_attempt", output_attempt)
+                .field("output_fragment", output_fragment)
+                .field("num_buckets", num_buckets)
+                .field("bucket_owners_len", &bucket_owners.len())
+                .field("input_runs_len", &input_runs.len())
+                .field("object_store", object_store)
+                .field("memory_limit_bytes", memory_limit_bytes)
+                .field("deadline", deadline)
+                .finish(),
+            Self::CoalescedShuffleResult { runs } => f
+                .debug_struct("CoalescedShuffleResult")
+                .field("runs_len", &runs.len())
+                .finish(),
+            Self::OpenDataChannel => f.write_str("OpenDataChannel"),
+            Self::OpenDataChannelAck => f.write_str("OpenDataChannelAck"),
+            Self::FetchShuffleChunk { req } => f
+                .debug_struct("FetchShuffleChunk")
+                .field("req", req)
+                .finish(),
+            Self::FetchShuffleChunkReply { resp } => f
+                .debug_struct("FetchShuffleChunkReply")
+                .field("resp", resp)
+                .finish(),
+            Self::FetchShuffleBatch {
+                max_total_bytes,
+                stop_on_incomplete,
+                reqs,
+            } => f
+                .debug_struct("FetchShuffleBatch")
+                .field("max_total_bytes", max_total_bytes)
+                .field("stop_on_incomplete", stop_on_incomplete)
+                .field("reqs_len", &reqs.len())
+                .finish(),
+            Self::FetchShuffleBatchReply { resps } => f
+                .debug_struct("FetchShuffleBatchReply")
+                .field("resps_len", &resps.len())
+                .finish(),
+            Self::LeaseWork {
+                job_id,
+                stage_id,
+                worker_id,
+            } => f
+                .debug_struct("LeaseWork")
+                .field("job_id", job_id)
+                .field("stage_id", stage_id)
+                .field("worker_id", worker_id)
+                .finish(),
+            Self::WorkLeaseReply {
+                unit_ids,
+                exhausted,
+            } => f
+                .debug_struct("WorkLeaseReply")
+                .field("unit_ids_len", &unit_ids.len())
+                .field("exhausted", exhausted)
+                .finish(),
+            Self::CancelAttempt { job_id, attempt } => f
+                .debug_struct("CancelAttempt")
+                .field("job_id", job_id)
+                .field("attempt", attempt)
+                .finish(),
+        }
+    }
 }
 
 /// Current worker RPC envelope version.

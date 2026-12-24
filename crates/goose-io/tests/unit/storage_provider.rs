@@ -35,8 +35,12 @@ use goose_vector::encode_row_vector_chunk_compressed;
 fn named_iceberg_workers_receive_only_the_table_prefix() {
     let warehouse = "s3://fixture/lake";
     let table = "s3://fixture/lake/sales/events";
-    let credentials =
-        StorageCredentials::from_wire_entries(vec![(warehouse.into(), Vec::new(), None)]).unwrap();
+    let credentials = StorageCredentials::from_wire_entries(vec![goose_io::WireGrantEntry::new(
+        warehouse,
+        Vec::new(),
+        None,
+    )])
+    .unwrap();
     let provider = IoStorageProvider::with_credentials(credentials);
     let mut spec = SinkSpec::new(
         table,
@@ -52,7 +56,7 @@ fn named_iceberg_workers_receive_only_the_table_prefix() {
     }));
     assert_eq!(
         provider.try_sink_credentials_wire(&spec).unwrap(),
-        vec![(table.into(), Vec::new(), None)]
+        vec![goose_io::WireGrantEntry::new(table, Vec::new(), None)]
     );
 }
 
@@ -62,7 +66,11 @@ fn wire_credentials_keep_worker_policy_for_shuffle_and_sink() {
     let provider = IoStorageProvider::with_credentials(
         StorageCredentials::default().with_location_policy(policy),
     );
-    let grants = vec![("s3://fixture-bucket".into(), Vec::new(), None)];
+    let grants = vec![goose_io::WireGrantEntry::new(
+        "s3://fixture-bucket",
+        Vec::new(),
+        None,
+    )];
     let target = std::env::temp_dir().join(goose_io::new_run_id());
     let location = target.to_str().unwrap();
     assert_eq!(
@@ -143,4 +151,80 @@ fn lz4_wire_chunk_compression_roundtrip_and_corruption_bounds() {
         decode_row_vector_chunk(&zip_bomb).unwrap_err().code,
         ErrorCode::DataCorruption
     );
+}
+
+#[test]
+fn worker_storage_provider_blocks_loopback_http_and_keeps_scratch_spill() {
+    let dir = tempfile::tempdir().unwrap();
+    let spill_dir = dir.path().join("spill");
+    let provider = io_storage_provider_with_spill_dir(Some(spill_dir.clone()));
+
+    // 1. Local scratch spill works cleanly under the tightened worker HTTP policy.
+    let sink_rt = provider
+        .sink_runtime_with_credentials(Vec::new())
+        .unwrap()
+        .unwrap();
+    let spill_rt = sink_rt.open_spill_runtime().unwrap().unwrap();
+    let writer = spill_rt.create_spill_file("worker_policy_test").unwrap();
+    writer.finish().unwrap();
+
+    // 2. Ungranted loopback/private HTTP destinations are denied on worker shuffle and sink paths.
+    for blocked in [
+        "http://127.0.0.1:18080/shuffle",
+        "http://localhost:18080/shuffle",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/internal",
+    ] {
+        assert_eq!(
+            sink_rt
+                .open_shuffle_store(blocked, Vec::new())
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::AccessDenied,
+            "expected AccessDenied for worker shuffle URI {blocked}"
+        );
+    }
+}
+
+#[test]
+fn compaction_task_debug_redacts_credentials_and_json_roundtrips() {
+    use goose_io::iceberg::compact::CompactionGroupTask;
+    use goose_io::iceberg::compact::decode_compaction_task_json;
+    use goose_io::iceberg::compact::encode_compaction_task_json;
+
+    let secret = "COMPACTION_AWS_SECRET_KEY_VALUE_999";
+    let token = "COMPACTION_SESSION_TOKEN_VALUE_888";
+    let task = CompactionGroupTask {
+        table_dir: std::path::PathBuf::from("/tmp/lake/t"),
+        table_location: Some("s3://lake/t".into()),
+        base_metadata_location: None,
+        storage_credentials: vec![goose_io::WireGrantEntry::new(
+            "s3://lake/t",
+            vec![
+                ("s3.secret-access-key".into(), secret.into()),
+                ("s3.session-token".into(), token.into()),
+            ],
+            Some(1_900_000_000_000),
+        )],
+        base_snapshot_id: 1,
+        group_id: 0,
+        partition_spec_id: 0,
+        input_file_paths: vec![],
+        target_file_size_bytes: 1024 * 1024,
+        sort_by: vec![],
+        encoder: Default::default(),
+        staging_dir: std::path::PathBuf::from("/tmp/stage"),
+        run_id: "run-1".into(),
+        worker_id: 0,
+    };
+
+    let rendered = format!("{task:?}");
+    assert!(rendered.contains("s3://lake/t"));
+    assert!(!rendered.contains(secret), "leaked secret: {rendered}");
+    assert!(!rendered.contains(token), "leaked token: {rendered}");
+
+    let encoded = encode_compaction_task_json(&task).unwrap();
+    let decoded = decode_compaction_task_json(&encoded).unwrap();
+    assert_eq!(decoded.storage_credentials, task.storage_credentials);
 }

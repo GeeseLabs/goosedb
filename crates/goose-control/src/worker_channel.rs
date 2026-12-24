@@ -118,6 +118,11 @@ fn encode_control_frame<T: Serialize>(msg: &T) -> exn::Result<Vec<u8>, ControlEr
 
 /// Validates WebSocket upgrade headers and returns the `Sec-WebSocket-Accept` value.
 pub(crate) fn validate_ws_upgrade(req: &ParsedHttpRequest) -> exn::Result<String, ControlError> {
+    if req.headers.contains_key("origin") {
+        exn::bail!(ControlError::access_denied(
+            "Origin header is not allowed on worker control channel"
+        ));
+    }
     let upgrade = req
         .headers
         .get("upgrade")

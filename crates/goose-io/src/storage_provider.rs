@@ -466,24 +466,38 @@ fn shared_provider() -> Arc<IoStorageProvider> {
     crate::IoGlobalContext::current().shared_provider.clone()
 }
 
-/// Returns a process-wide [`WorkerStorageProvider`] backed by `goose-io` (zero-disk spill
+/// Returns the process-wide [`WorkerStorageProvider`] backed by `goose-io` (zero-disk spill
 /// disabled).
+///
+/// Uses [`crate::LocationPolicy::default`] (`HttpUrlPolicy::BlockMetadataAndLinkLocal`), shared
+/// with [`io_sink_runtime`] for embedded/local callers; standalone workers should use
+/// [`io_storage_provider_with_spill_dir`], which tightens `http` to
+/// [`crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback`].
 pub fn io_storage_provider() -> Arc<dyn WorkerStorageProvider> {
     shared_provider()
 }
 
 /// Returns a [`WorkerStorageProvider`] backed by `goose-io`, optionally enabling local-disk
 /// operator spill under `spill_dir` (e.g., `<scratch_dir>/spill`).
+///
+/// Unlike [`io_storage_provider`] (which shares [`crate::LocationPolicy::default`] with
+/// [`io_sink_runtime`]), standalone worker providers default to
+/// [`crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback`] so ungranted HTTP scans, shuffle
+/// stores, sinks, and compaction tasks cannot reach loopback or private-network endpoints, while
+/// preserving coordinator-authorized local paths, `--scratch-dir`, `--cache-dir`, and explicitly
+/// vended storage grants.
 pub fn io_storage_provider_with_spill_dir(
     spill_dir: Option<PathBuf>,
 ) -> Arc<dyn WorkerStorageProvider> {
-    match spill_dir {
-        None => shared_provider(),
-        Some(dir) => Arc::new(IoStorageProvider::default().with_spill_dir(Some(dir))),
-    }
+    let policy = crate::LocationPolicy::default()
+        .with_http(crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback);
+    let credentials = StorageCredentials::default().with_location_policy(policy);
+    Arc::new(IoStorageProvider::with_credentials(credentials).with_spill_dir(spill_dir))
 }
 
-/// Returns a process-wide [`SinkRuntime`] backed by `goose-io`.
+/// Returns the process-wide [`SinkRuntime`] backed by `goose-io`, using
+/// [`crate::LocationPolicy::default`] (`HttpUrlPolicy::BlockMetadataAndLinkLocal`) for local and
+/// embedded callers.
 pub fn io_sink_runtime() -> Arc<dyn SinkRuntime> {
     shared_provider()
 }
