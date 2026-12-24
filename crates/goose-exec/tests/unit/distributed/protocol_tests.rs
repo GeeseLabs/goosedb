@@ -2745,8 +2745,10 @@ fn wire_messages_and_credentials_redact_secrets_in_debug() {
     let auth = WireMessage::Authenticate {
         token: RpcAuthToken::new(rpc_secret),
     };
-    let mut exec_cfg = ExecutionConfig::default();
-    exec_cfg.shuffle_credentials = vec![scan_grant.clone()];
+    let exec_cfg = ExecutionConfig {
+        shuffle_credentials: vec![scan_grant.clone()],
+        ..Default::default()
+    };
 
     let forbidden = [
         access_id,
