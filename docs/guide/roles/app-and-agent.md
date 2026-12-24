@@ -1,0 +1,83 @@
+---
+title: Daily Playbook · Application & AI Agent Developer
+description: Embedding GooseDB in Rust, C11, and Python services, calling the stateless HTTP Jobs API from TypeScript, Go, or AI agents, and confining untrusted workspaces safely.
+---
+
+# Daily Playbook · Application & AI Agent Developer
+
+Applications and AI agents need predictable latency, machine-readable diagnostics, zero hidden global state, and hard security boundaries around untrusted user or model-generated SQL. GooseDB is built for both **in-process embedding** and **stateless HTTP job automation**.
+
+## 1. Pick the Right Integration Surface
+
+| Your runtime | Recommended surface | Key advantage |
+| --- | --- | --- |
+| **Rust service** | `goosedb` (`goose-dataframe`) | Multiple isolated `Arc<Database>` instances per process, copy-on-write `Session`, lock-free `progress()`/`cancel()`. |
+| **C / C++ / Zig / Go (cgo) / FFI** | 16-symbol C11 ABI (`goose.h`) | Stable `struct_size` structs, zero-copy Arrow C Stream, structured JSON errors via `goose_session_last_error_json`. |
+| **Python service or agent tool** | `pygoose` | Zero mandatory dependencies (`ctypes` + `PyCapsule`), works identically locally or against a remote coordinator. |
+| **TypeScript / Go / shell / AI agent** | HTTP Jobs API (`/api/v1/jobs`) or `goose --agent` | Stateless requests, strict JSON envelopes, scoped Bearer tokens, no native binary needed in the caller. |
+
+## 2. Agent-Ready CLI Automation (`--agent` & `goose workspace`)
+
+When driving GooseDB from scripts or AI coding/data agents, always use machine-readable JSON outputs and explicit workspace validation so parsing never breaks on terminal formatting:
+
+```sh
+# Validate a generated Goosefile under RemoteUntrusted posture before submitting
+goose workspace check ./Goosefile.toml --posture remote --format json
+
+# Run a bounded query and emit a structured JSON envelope (rows + columns + wall_ms)
+goose sql --format json "SELECT region, COUNT(*) AS n FROM sales GROUP BY 1 LIMIT 20"
+
+# Inspect schema metadata programmatically before writing SQL
+goose inspect ./dataset/ --format json --sample 5
+
+# Expose GooseDB directly to MCP-compatible AI agents over stdio (local or remote coordinator)
+goose mcp -w ./Goosefile.toml
+goose mcp --url "$GOOSE_URL" --token-file /run/secrets/agent-token
+```
+
+Always enforce tight limits (`LIMIT`, `max_scan_bytes`, or query timeouts) on model-generated SQL so an exploratory agent query never scans an unbounded bucket.
+
+## 3. Stateless HTTP Jobs API Pattern (3-Request Loop)
+
+Every remote job carries its own scoped token and optional validated workspace overlay—no session affinity required:
+
+```sh
+export GOOSE_URL="http://127.0.0.1:8080"
+export GOOSE_TOKEN="goose-dev-token"
+
+# 1. Submit a parameterized read-only job with an explicit timeout
+JOB_ID=$(curl -fsS -X POST "$GOOSE_URL/api/v1/jobs" \
+  -H "Authorization: Bearer $GOOSE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sql": "SELECT r_regionkey, r_name FROM sample.tpch.region WHERE r_regionkey < $max_key ORDER BY 1",
+    "params": { "max_key": 3 },
+    "limits": { "timeout_ms": 15000 }
+  }' | python3 -c 'import sys, json; print(json.load(sys.stdin)["job_id"])')
+
+# 2. Long-poll until terminal state (SUCCEEDED / FAILED / CANCELLED)
+curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
+  "$GOOSE_URL/api/v1/jobs/$JOB_ID?wait_ms=5000"
+
+# 3. Fetch lossless NDJSON (or request application/vnd.apache.arrow.stream for Arrow IPC)
+curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" \
+  -H "Accept: application/x-ndjson" \
+  "$GOOSE_URL/api/v1/jobs/$JOB_ID/results"
+```
+
+Need low-latency streaming for large result sets without coordinator materialization? Set `"result_mode": "stream_arrow"` and attach once to `/api/v1/jobs/{id}/results`—GooseDB withholds the Arrow EOS marker until the job's terminal state commits so your client never mistakes a mid-stream failure for a clean end-of-stream.
+
+## 4. Isolate Multi-Tenant & Untrusted Callers Properly
+
+When your app or AI agent executes SQL on behalf of end users:
+
+- **Least-privilege Bearer scopes:** grant read-only tenants strictly `query:read` (omit `query:write`, `workspace:override`, and `cluster:admin`).
+- **Per-tenant fair scheduling:** tag each caller with a `tenant` label and `PrincipalQuota` so one heavy customer hits `429` or yields WFQ quanta instead of degrading other users.
+- **Trust posture confinement:** on a coordinator, client workspaces always run as `RemoteUntrusted`—host environment variables, local host files, and internal/metadata IPs (SSRF) are unconditionally blocked. In embedded Rust/Python apps opening untrusted project repos, select `UntrustedProject` to confine file reads inside the repo root.
+- **Structured error handling:** parse byte-exact `span` ranges from HTTP error responses or `goose_session_last_error_json` to underline the exact offending SQL token in your UI or feed targeted self-correction back to an AI agent.
+
+## Related Guides & Reference
+
+- [Rust & C11 ABI Guide](../embed/c-abi-and-rust.md) · [Python (`pygoose`)](../embed/python.md) · [HTTP, TypeScript & Go SDKs](../embed/sdks.md)
+- [HTTP Jobs API, Metrics & Console Reference](../../reference/api/protocols-and-console.md)
+- [C11 ABI Reference](../../reference/clients/c-abi.md) · [Security Architecture](../../architecture/security.md)

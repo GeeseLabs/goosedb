@@ -51,15 +51,33 @@ export const sidebarEn: DefaultTheme.Sidebar = {
     {
       text: 'Start',
       items: [
-        { text: 'Overview (6 workflows)', link: '/guide/' },
+        { text: 'Overview & role selector', link: '/guide/' },
         { text: 'Query in 60 seconds', link: '/guide/quickstart' },
         { text: 'Installation & platforms', link: '/guide/installation' },
-        { text: 'CLI & interactive REPL', link: '/guide/cli-and-repl' },
         { text: 'Sample datasets', link: '/guide/sample-datasets' },
       ],
     },
     {
-      text: 'Embed',
+      text: 'Daily playbooks by role',
+      items: [
+        { text: 'Data Analyst & BI', link: '/guide/roles/analyst' },
+        { text: 'Data Scientist & ML', link: '/guide/roles/data-scientist' },
+        { text: 'Data Engineer & Lakehouse', link: '/guide/roles/data-engineer' },
+        { text: 'App & AI Agent Developer', link: '/guide/roles/app-and-agent' },
+        { text: 'Platform & Cluster Operator', link: '/guide/roles/operator' },
+      ],
+    },
+    {
+      text: 'Query & data',
+      items: [
+        { text: 'CLI & interactive REPL', link: '/guide/cli-and-repl' },
+        { text: 'Parquet, Iceberg & S3', link: '/guide/data-sources' },
+        { text: 'From local to cluster', link: '/guide/local-to-cluster' },
+        { text: 'Share data across Flocks', link: '/guide/share-across-flocks' },
+      ],
+    },
+    {
+      text: 'Embed & SDKs',
       items: [
         { text: 'Python (pygoose)', link: '/guide/embed/python' },
         { text: 'Rust & C11 ABI', link: '/guide/embed/c-abi-and-rust' },
@@ -67,23 +85,10 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       ],
     },
     {
-      text: 'Run',
+      text: 'Cluster & operations',
       items: [
-        { text: 'Parquet, Iceberg & S3', link: '/guide/data-sources' },
-        { text: 'From local to cluster', link: '/guide/local-to-cluster' },
         { text: 'Coordinator & workers', link: '/guide/cluster/coordinator-and-workers' },
-        { text: 'Share data across Flocks', link: '/guide/share-across-flocks' },
-      ],
-    },
-    {
-      text: 'Deploy',
-      items: [
         { text: 'Compose, Kubernetes & ECS', link: '/guide/cluster/security-and-deployment' },
-      ],
-    },
-    {
-      text: 'Operate',
-      items: [
         { text: 'Operations runbook', link: '/guide/cluster/operations-runbook' },
         { text: 'Memory budgets, cache & spill', link: '/guide/caching-and-spill' },
         { text: 'Profiling & observability', link: '/guide/profiling' },
