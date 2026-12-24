@@ -62,14 +62,10 @@ fast_paths! {
     AggUniqueKeyPassthrough => "agg-unique-key-passthrough",
     /// Distributed partial aggregate over near-unique keys forwards rows unaggregated.
     AggPartialPassthrough => "agg-partial-passthrough",
-    /// Integer keys with disjoint per-split ranges aggregate each split independently.
-    AggDisjointRanges => "agg-disjoint-ranges",
     /// Ungrouped aggregates computed by the scan.
     AggScanPushdown => "agg-scan-pushdown",
     /// Narrow decimal columns delivered to an aggregate as 64-bit integers.
     AggNarrowDecimalScan => "agg-narrow-decimal-scan",
-    /// HAVING applied while finalizing groups instead of as a separate filter.
-    AggHavingFusion => "agg-having-fusion",
     /// Distributed partial aggregate flushes repeated keys into the shuffle.
     AggStreamingPartial => "agg-streaming-partial",
     /// ROLLUP reuses an already grouped input for its finest level.
@@ -108,8 +104,6 @@ fast_paths! {
     JoinWitnessStacked => "join-witness-stacked",
     /// `NOT IN` evaluated as a probe-side filter instead of a mark join.
     JoinNotInFused => "join-not-in-fused",
-    /// Uncorrelated scalar subquery appended as a constant column.
-    JoinScalarConstant => "join-scalar-constant",
     /// `IN` mark join keeps a second lookup over full keys and NULL rows.
     JoinInMembershipIndex => "join-in-membership-index",
     /// Distinct aggregate over a null-safe semi/anti join deduplicated inside the probe.

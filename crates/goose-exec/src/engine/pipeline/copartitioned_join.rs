@@ -540,8 +540,6 @@ pub(super) fn build_copartitioned_agg_join<'plan>(
             &right_exec,
             right_spill.as_ref(),
             right_parts,
-            None,
-            None,
             false,
             ctx,
         )?;
@@ -549,8 +547,6 @@ pub(super) fn build_copartitioned_agg_join<'plan>(
             &left_exec,
             left_spill.as_ref(),
             left_parts,
-            None,
-            None,
             false,
             ctx,
         )?;

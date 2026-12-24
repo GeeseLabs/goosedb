@@ -199,7 +199,6 @@ pub struct MembershipFacts {
 pub struct SubqueryJoin<'a> {
     right: &'a RowVector,
     kind: JoinType,
-    on: &'a [(Expr, Expr)],
     probe_keys: CompiledKeys,
     schema: Arc<Schema>,
     drivers: usize,
@@ -210,7 +209,6 @@ pub struct SubqueryJoin<'a> {
     pub membership: Option<Membership>,
     global_facts: Option<MembershipFacts>,
     residual: Option<ResidualProjection<'a>>,
-    fast_paths: FastPathSwitches,
     _charges: Vec<MemoryReservation>,
 }
 
@@ -270,52 +268,6 @@ fn lookup_for(
         charge.try_resize(index.approx_memory_bytes().saturating_sub(key_bytes))?;
     }
     Ok((index, charge))
-}
-
-pub(crate) fn is_fixed_width_scalar_type(dt: &goose_ir::DataType) -> bool {
-    matches!(
-        dt,
-        goose_ir::DataType::Null
-            | goose_ir::DataType::Boolean
-            | goose_ir::DataType::Int8
-            | goose_ir::DataType::Int16
-            | goose_ir::DataType::Int32
-            | goose_ir::DataType::Int64
-            | goose_ir::DataType::UInt8
-            | goose_ir::DataType::UInt16
-            | goose_ir::DataType::UInt32
-            | goose_ir::DataType::UInt64
-            | goose_ir::DataType::Float32
-            | goose_ir::DataType::Float64
-            | goose_ir::DataType::Decimal(..)
-            | goose_ir::DataType::Date32
-            | goose_ir::DataType::TimestampMicros
-    )
-}
-
-pub(crate) fn single_scalar_value(
-    right: &RowVector,
-    schema: &Schema,
-) -> exn::Result<goose_ir::ScalarValue, ExecError> {
-    let dt = &schema
-        .fields
-        .last()
-        .ok_or_else(|| ExecError::internal("Missing subquery output"))?
-        .data_type;
-    let column = right
-        .columns
-        .first()
-        .ok_or_else(|| ExecError::internal("Missing scalar payload"))?;
-    let row = if right.active_rows() == 1 {
-        if right.selection.is_some() {
-            let compact = right.compact();
-            return Ok(take_with_null_sentinel(&compact.columns[0], &[0], dt).get_scalar(0));
-        }
-        0u32
-    } else {
-        u32::MAX
-    };
-    Ok(take_with_null_sentinel(column, &[row], dt).get_scalar(0))
 }
 
 impl<'a> SubqueryJoin<'a> {
@@ -473,7 +425,6 @@ impl<'a> SubqueryJoin<'a> {
         Ok(Self {
             right,
             kind,
-            on,
             probe_keys,
             schema,
             drivers,
@@ -484,46 +435,11 @@ impl<'a> SubqueryJoin<'a> {
             membership,
             global_facts,
             residual,
-            fast_paths: fast_paths.clone(),
             _charges: charges,
         })
     }
 
     pub fn probe(&self, left: &[RowVector]) -> exn::Result<Vec<RowVector>, ExecError> {
-        if self.kind == JoinType::Single
-            && self.on.is_empty()
-            && self.residual.is_none()
-            && self
-                .schema
-                .fields
-                .last()
-                .is_some_and(|f| is_fixed_width_scalar_type(&f.data_type))
-            && self.fast_paths.select(FastPath::JoinScalarConstant)
-        {
-            let right_rows = self.right.active_rows();
-            let has_left_rows = left.iter().any(|b| b.active_rows() > 0);
-            if right_rows > 1 && has_left_rows {
-                exn::bail!(ExecError::invalid_sql(
-                    "Scalar subquery returned more than one row"
-                ));
-            }
-            let scalar = single_scalar_value(self.right, &self.schema)?;
-            let mut out = Vec::with_capacity(left.len());
-            for b in left {
-                if b.num_rows == 0 {
-                    continue;
-                }
-                let mut columns = b.columns.clone();
-                columns.push(Vector::new_constant(scalar.clone(), b.num_rows));
-                out.push(RowVector {
-                    schema: self.schema.clone(),
-                    columns,
-                    num_rows: b.num_rows,
-                    selection: b.selection.clone(),
-                });
-            }
-            return Ok(out);
-        }
         if self.kind == JoinType::LeftMarkIn && self.global_facts.is_some_and(|f| f.right_is_empty)
         {
             let mut out = Vec::with_capacity(left.len());

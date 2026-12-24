@@ -1377,44 +1377,6 @@ fn execute_subquery_join(
             );
         }
     };
-    if *join_type == JoinType::Single
-        && on.is_empty()
-        && filter.is_none()
-        && !probe.has_pull_segments()
-        && schema
-            .fields
-            .last()
-            .is_some_and(|f| subquery_join::is_fixed_width_scalar_type(&f.data_type))
-        && ctx.config.fast_paths.select(FastPath::JoinScalarConstant)
-    {
-        let build_rows = build.active_rows();
-        if build_rows > 1 && probe.num_rows() > 0 {
-            exn::bail!(ExecError::invalid_sql(
-                "Scalar subquery returned more than one row"
-            ));
-        }
-        let scalar = subquery_join::single_scalar_value(&build, schema)?;
-        let result =
-            probe.with_appended_constant(Arc::new(schema.clone()), scalar, Some(build_charge));
-        metrics.add_batches_in(result.num_batches() as u64);
-        metrics.add_rows_in(result.num_rows() as u64);
-        metrics.add_batches_out(result.num_batches() as u64);
-        metrics.add_rows_out(result.num_rows() as u64);
-        metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
-        return Ok((
-            result,
-            ExecutionProfileNode {
-                kind: Kind::HashJoin,
-                rf_meta: RfMeta {
-                    join_id: metrics.join_id,
-                    ..Default::default()
-                },
-                operator: join_type.to_string(),
-                metrics: metrics.snapshot(),
-                children: vec![lp, rp],
-            },
-        ));
-    }
     let join = match subquery_join::SubqueryJoin::build(
         &left_schema,
         &build,

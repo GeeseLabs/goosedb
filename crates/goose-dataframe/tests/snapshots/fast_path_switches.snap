@@ -235,7 +235,7 @@ WHERE s_suppkey = supplier_no
     AND total_revenue = (SELECT MAX(total_revenue) FROM revenue0)
 ORDER BY s_suppkey
 ---- fast paths, 1 driver
-join-direct-lookup,join-direct-probe,join-scalar-constant
+join-direct-lookup,join-direct-probe
 == Q16
 SELECT p_brand, p_type, p_size, COUNT(DISTINCT ps_suppkey) AS supplier_cnt
 FROM partsupp, part
@@ -275,7 +275,7 @@ GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
 ORDER BY o_totalprice DESC, o_orderdate
 LIMIT 100
 ---- fast paths, 1 driver
-agg-deferred-keys,agg-having-fusion,join-direct-lookup,join-direct-probe
+agg-deferred-keys,join-direct-lookup,join-direct-probe
 == Q19
 SELECT SUM(l_extendedprice * (1 - l_discount)) AS revenue
 FROM lineitem, part
@@ -352,4 +352,4 @@ FROM (
 GROUP BY cntrycode
 ORDER BY cntrycode
 ---- fast paths, 1 driver
-join-existence-bitset,join-reversed-membership,join-scalar-constant
+join-existence-bitset,join-reversed-membership

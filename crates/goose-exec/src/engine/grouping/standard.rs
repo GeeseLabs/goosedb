@@ -17,7 +17,6 @@
 
 use std::sync::Arc;
 
-use fastant::Instant;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
@@ -36,7 +35,6 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::distinct::SetResources;
-use crate::operators::filter::FilterOp;
 use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
@@ -427,23 +425,13 @@ pub(super) fn execute_standard_grouping(
     agg_exec: Arc<HashAggExec>,
     source: PipelineSource,
     steps: Vec<StreamStep>,
-    final_filter: Option<&FilterOp>,
-    ownership: Option<&super::ranges::Ownership<'_>>,
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(ExecutionProfileNode, BatchStream, Arc<HashAggExec>), ExecError> {
     let spill_coord = aggregate_spill_coordinator(&agg_exec, ctx);
 
-    let run = if ownership.is_some() {
-        crate::engine::pipeline::run_decomposed_pipeline_in_stage
-    } else {
-        run_decomposed_pipeline
-    };
-
     // Attempt single-pipeline fused primitive execution (`Filter* -> Project* -> Aggregate`).
     // Skip when:
-    // - `ownership.is_some()` (disjoint integer-range partitioning where baseline `I64KeyStore` has
-    //   no cross-operator fusion work and a smaller memory footprint),
     // - `tail_steps` is empty and the group key is a single bare integer column, or
     // - `tail_steps` is empty and baseline `HashAggExec` has a compiled grouped fused-decimal fast
     //   path (until native CPU JIT lowers `LaneProgram`).
@@ -469,8 +457,7 @@ pub(super) fn execute_standard_grouping(
                     | goose_ir::DataType::TimestampMicros
             )
         );
-    let skip_primitives = ownership.is_some()
-        || (tail_empty && single_bare_int_key)
+    let skip_primitives = (tail_empty && single_bare_int_key)
         || (tail_empty && agg_exec.allows_perfect_hash())
         || (tail_empty && agg_exec.has_grouped_fused_decimal_fast_path());
     let fused_plan = if skip_primitives {
@@ -492,7 +479,7 @@ pub(super) fn execute_standard_grouping(
     if let Some(plan) = fused_plan {
         let mut prefix_steps = steps;
         let tail_steps = prefix_steps.split_off(tail_start);
-        let pipe_res = run(
+        let pipe_res = run_decomposed_pipeline(
             source,
             prefix_steps,
             false,
@@ -506,8 +493,6 @@ pub(super) fn execute_standard_grouping(
             &plan,
             spill_coord.as_ref(),
             outcomes,
-            final_filter,
-            ownership,
             nonowner_global,
             ctx,
         )?;
@@ -518,7 +503,7 @@ pub(super) fn execute_standard_grouping(
         return Ok((profile, out_batches, agg_exec));
     }
 
-    let pipe_res = run(
+    let pipe_res = run_decomposed_pipeline(
         source,
         steps,
         false,
@@ -532,8 +517,6 @@ pub(super) fn execute_standard_grouping(
         &agg_exec,
         spill_coord.as_ref(),
         state_pairs,
-        final_filter,
-        ownership,
         nonowner_global,
         ctx,
     )?;
@@ -544,40 +527,14 @@ pub(crate) fn finalize_standard_grouping_states(
     agg_exec: &Arc<HashAggExec>,
     spill_coord: Option<&Arc<AggSpillCoordinator>>,
     state_pairs: Vec<(DriverAggState, MemoryReservation)>,
-    final_filter: Option<&FilterOp>,
-    ownership: Option<&super::ranges::Ownership<'_>>,
     nonowner_global: bool,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<BatchStream, ExecError> {
     let coordinated = spill_coord.filter(|c| c.handles_finalization(&state_pairs));
-    let filter_batch = final_filter.map(|filter| {
-        let metrics = &agg_exec.metrics;
-        let in_memory = coordinated.is_none();
-        move |batch: RowVector| {
-            ctx.check_cancelled()?;
-            if in_memory {
-                metrics.add_rows_out(batch.num_rows as u64);
-                metrics.add_batches_out(1);
-            }
-            if ownership.is_some_and(|range| !range.accepts(&batch)) {
-                return Ok(None);
-            }
-            Ok(filter.process(batch)?.map(|batch| {
-                if batch.selection.is_some() {
-                    batch.compact()
-                } else {
-                    batch
-                }
-            }))
-        }
-    });
-    let consume = filter_batch
-        .as_ref()
-        .map(|f| f as crate::operators::hash_agg::FinalGroupSink<'_>);
     let out_batches = if let Some(coord) = coordinated {
         coord.finalize(
             state_pairs,
-            consume,
+            None,
             ctx.memory_pool.clone(),
             ctx.effective_cancelled(),
             ctx.parent_cancelled,
@@ -596,18 +553,6 @@ pub(crate) fn finalize_standard_grouping_states(
                 )
             }) {
             Vec::new()
-        } else if consume.is_some() {
-            let start = Instant::now();
-            let out = agg_exec.finalize_with_sink(
-                states,
-                ctx.config.num_drivers,
-                ctx.config.batch_size,
-                consume,
-            )?;
-            agg_exec
-                .metrics
-                .add_wall_ns(start.elapsed().as_nanos() as u64);
-            out
         } else {
             agg_exec.finalize_parallel(states, ctx.config.num_drivers, ctx.config.batch_size)?
         };

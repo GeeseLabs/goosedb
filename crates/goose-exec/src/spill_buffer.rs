@@ -19,7 +19,6 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use goose_ir::ErrorCode;
-use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::hash::TableSet;
 use goose_vector::RowVector;
@@ -104,29 +103,16 @@ impl BatchCursor {
 #[derive(Clone, Default)]
 struct BatchTransform {
     schema: Option<Arc<Schema>>,
-    appended_constants: Vec<ScalarValue>,
-    _reservations: Vec<Arc<MemoryReservation>>,
 }
 
 impl BatchTransform {
     fn then(&self, after: &Self) -> Self {
-        let mut appended_constants = self.appended_constants.clone();
-        appended_constants.extend(after.appended_constants.iter().cloned());
-        let mut reservations = self._reservations.clone();
-        reservations.extend(after._reservations.iter().cloned());
         Self {
             schema: after.schema.clone().or_else(|| self.schema.clone()),
-            appended_constants,
-            _reservations: reservations,
         }
     }
 
     fn apply(&self, batch: &mut RowVector) {
-        for value in &self.appended_constants {
-            batch
-                .columns
-                .push(Vector::new_constant(value.clone(), batch.num_rows));
-        }
         if let Some(schema) = &self.schema {
             batch.schema = Arc::clone(schema);
         }
@@ -159,8 +145,6 @@ impl ReplayableBatches {
             rows: self.rows,
             transform: BatchTransform {
                 schema: Some(schema),
-                appended_constants: Vec::new(),
-                _reservations: Vec::new(),
             },
         }
     }
@@ -245,13 +229,13 @@ impl BatchStream {
     ) -> exn::Result<ReplayableBatches, ExecError> {
         check()?;
         let replay_pool = buffer.pool.clone();
-        let needs_materialize = !self.transform.appended_constants.is_empty()
-            || self.segments.read().iter().any(|(s, t)| {
-                matches!(s, Segment::Pull(_) | Segment::SharedPull(_))
-                    || !t.appended_constants.is_empty()
-            });
+        let needs_materialize = self
+            .segments
+            .read()
+            .iter()
+            .any(|(s, _)| matches!(s, Segment::Pull(_) | Segment::SharedPull(_)));
         // Blocking operators already expose charged resident slots and immutable spill
-        // files. Pull sources and lazy column appends materialize into a spillable buffer.
+        // files. Pull sources materialize into a spillable buffer.
         let stream = if needs_materialize {
             self.into_buffer(buffer, check)?
         } else {
@@ -363,13 +347,6 @@ impl BatchStream {
         self.rows
     }
 
-    pub(crate) fn has_pull_segments(&self) -> bool {
-        self.segments
-            .read()
-            .iter()
-            .any(|(segment, _)| matches!(segment, Segment::Pull(_) | Segment::SharedPull(_)))
-    }
-
     pub fn has_disk_segments(&self) -> bool {
         self.segments.read().iter().any(|(segment, _)| {
             matches!(
@@ -384,22 +361,6 @@ impl BatchStream {
 
     pub(crate) fn with_schema(mut self, schema: Arc<Schema>) -> Self {
         self.transform.schema = Some(schema);
-        self
-    }
-
-    /// Lazily appends a constant scalar column to every yielded batch without
-    /// compacting, copying, or buffering the stream.
-    pub fn with_appended_constant(
-        mut self,
-        schema: Arc<Schema>,
-        value: ScalarValue,
-        reservation: Option<MemoryReservation>,
-    ) -> Self {
-        self.transform.appended_constants.push(value);
-        self.transform.schema = Some(schema);
-        if let Some(res) = reservation {
-            self.transform._reservations.push(Arc::new(res));
-        }
         self
     }
 

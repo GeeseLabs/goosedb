@@ -1085,7 +1085,6 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ),
     ("crates/goose-exec/src/engine/grouping/execute.rs", 1, 0, 0),
     ("crates/goose-exec/src/engine/grouping/partial.rs", 1, 0, 0),
-    ("crates/goose-exec/src/engine/grouping/standard.rs", 1, 0, 0),
     (
         "crates/goose-exec/src/engine/grouping/unique_bypass.rs",
         1,

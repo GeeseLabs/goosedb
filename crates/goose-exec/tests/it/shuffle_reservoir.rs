@@ -468,6 +468,7 @@ fn reservoir_core_dual_watermark_work_conserving_and_adaptive_scaling() {
 
 #[test]
 fn hybrid_partition_store_enospc_s3_overflow_and_skew_slice_exact_parity() {
+    let _host = goose_ir::GlobalContext::isolated().build().enter();
     let pool = MemoryPool::new(128 * 1024);
     let cfg = ShuffleReservoirConfig::with_limits(128 * 1024, u64::MAX, 1, 2);
     let store = ShufflePartitionStore::with_reservoir_config(pool.clone(), false, cfg);

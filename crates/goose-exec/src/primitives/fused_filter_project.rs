@@ -14,12 +14,12 @@
 
 //! Late-fused `Filter+ -> Project` single-pass 64-lane register-tile operator.
 //!
-//! Installed in [`crate::engine::pipeline::stage`] after `variant_projection` and
-//! `enable_right_semi_early_stop` so upstream planning passes (`grouping/*`, `FusedAggPlan`,
-//! `variant_projection`, right-semi early stop) continue observing unmodified `Filter`/`Project`
-//! steps. Evaluates consecutive `Filter+ -> Project` steps inside one [`LaneProgram`], computing
-//! projected expressions only on surviving lanes and compacting them directly into dense output
-//! vectors while restoring the exact `FilterExec -> ... -> ProjectExec` profile tree.
+//! Installed in [`crate::engine::pipeline::stage`] after `variant_projection` so upstream
+//! planning passes (`grouping/*`, `FusedAggPlan`, `variant_projection`) continue observing
+//! unmodified `Filter`/`Project` steps. Evaluates consecutive `Filter+ -> Project` steps inside one
+//! [`LaneProgram`], computing projected expressions only on surviving lanes and compacting them
+//! directly into dense output vectors while restoring the exact `FilterExec -> ... -> ProjectExec`
+//! profile tree.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -1186,8 +1186,8 @@ fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Schema> {
 /// Fuses maximal consecutive `Filter+ -> Project` runs inside `steps` into
 /// [`StreamStep::FusedFilterProject`] using the pipeline's tracked input schemas.
 ///
-/// Must be called late (in [`crate::engine::pipeline::stage`] after `variant_projection` and
-/// `enable_right_semi_early_stop`) so earlier passes inspect original `Filter`/`Project` steps.
+/// Must be called late (in [`crate::engine::pipeline::stage`] after `variant_projection`) so
+/// earlier passes inspect original `Filter`/`Project` steps.
 pub(crate) fn fuse_filter_project_steps(source: &PipelineSource<'_>, steps: &mut Vec<StreamStep>) {
     if !primitives_enabled() || steps.len() < 2 {
         return;
