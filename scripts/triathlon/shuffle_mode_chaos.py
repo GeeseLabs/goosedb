@@ -1467,17 +1467,18 @@ def build_docker_worker_cmd(
     goose_bin: pathlib.Path,
     dataset_dir: pathlib.Path,
     cluster_token_file: pathlib.Path,
+    scratch_dir: pathlib.Path,
     mem_mib: int,
     spill_quota_mib: int,
     threads: int,
     worker_args: list[str],
     env: dict[str, str] | None = None,
 ) -> list[str]:
-    """Build a zero-swap Docker command with a real kernel tmpfs local spill quota."""
+    """Build a zero-swap Docker command with disk-backed scratch or optional tmpfs quota."""
     if mem_mib <= 0:
         raise ValueError(f"mem_mib must be positive, got {mem_mib}")
-    if spill_quota_mib <= 0:
-        raise ValueError(f"spill_quota_mib must be positive, got {spill_quota_mib}")
+    if spill_quota_mib < 0:
+        raise ValueError(f"spill_quota_mib must be >= 0, got {spill_quota_mib}")
     cmd = [
         "docker",
         "run",
@@ -1488,8 +1489,6 @@ def build_docker_worker_cmd(
         f"--memory={mem_mib}m",
         f"--memory-swap={mem_mib}m",
         f"--cpus={threads}",
-        "--tmpfs",
-        f"/worker-scratch:rw,size={spill_quota_mib}m",
         "-v",
         f"{goose_bin.resolve()}:/usr/local/bin/goose:ro",
         "-v",
@@ -1497,6 +1496,10 @@ def build_docker_worker_cmd(
         "-v",
         f"{cluster_token_file.resolve()}:{cluster_token_file.resolve()}:ro",
     ]
+    if spill_quota_mib > 0:
+        cmd.extend(["--tmpfs", f"/worker-scratch:rw,size={spill_quota_mib}m"])
+    else:
+        cmd.extend(["-v", f"{scratch_dir.resolve()}:/worker-scratch:rw"])
     if hasattr(os, "getuid") and hasattr(os, "getgid"):
         cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
     for k, v in sorted((env or {}).items()):
@@ -1637,7 +1640,7 @@ class ShuffleChaosCluster:
         extra_coord_env: dict[str, str] | None = None,
         extra_worker_env: dict[str, str] | None = None,
         docker_workers: bool = False,
-        worker_spill_quota_mib: int = 64,
+        worker_spill_quota_mib: int = 0,
         docker_image: str = "ubuntu:24.04",
         dataset_dir: pathlib.Path | None = None,
     ) -> None:
@@ -1785,13 +1788,15 @@ class ShuffleChaosCluster:
             "0",
             "--threads",
             str(self.threads),
-            "--memory-limit",
-            f"{mem}MiB",
             "--drain-timeout",
             drain_timeout,
             "--log-format",
             "json",
         ]
+        # In Docker mode, let GooseDB auto-size from `/sys/fs/cgroup/memory.max` so cgroup
+        # headroom accounts for tmpfs and allocator overhead instead of pinning limit == cgroup.
+        if not self.docker_workers:
+            worker_args.extend(["--memory-limit", f"{mem}MiB"])
         if transport == "direct":
             worker_args.extend(["--direct-bind", "127.0.0.1:0"])
 
@@ -1810,6 +1815,7 @@ class ShuffleChaosCluster:
                 goose_bin=self.goose_bin,
                 dataset_dir=self.dataset_dir,
                 cluster_token_file=self.cluster_token_file,
+                scratch_dir=scratch,
                 mem_mib=mem,
                 spill_quota_mib=self.worker_spill_quota_mib,
                 threads=self.threads,
@@ -2973,7 +2979,11 @@ def run_p6_three_mode_scorecard(
             "s3_latency_ms": 2.0,
             "s3_bw_bps": 0,
             "concurrency": 4,
-            "worker_mem_mib": max(128, worker_memory_mib // 2),
+            "worker_mem_mib": (
+                worker_memory_mib
+                if (cluster_options or {}).get("docker_workers")
+                else max(128, worker_memory_mib // 2)
+            ),
             "worker_env": {"GOOSE_SHUFFLE_FORCE_SPILL": "1"},
         },
     ]
@@ -3285,8 +3295,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--worker-spill-quota-mib",
         type=int,
-        default=64,
-        help="Per-worker tmpfs local spill quota in MiB when --docker-workers is set (default: 64)",
+        default=0,
+        help="Optional tmpfs spill quota in MiB when --docker-workers is set (0 = disk-backed bind mount)",
     )
     parser.add_argument(
         "--docker-image",
@@ -3329,6 +3339,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run `lake exe trace-verifier` over JSONL traces in --trace-dir after experiments",
     )
+    parser.add_argument(
+        "--work-dir",
+        default=None,
+        help="Optional base directory for temporary cluster scratch/datasets (use a disk-backed path when /tmp is tmpfs)",
+    )
     parser.add_argument("--keep-artifacts", action="store_true", help="Keep temporary workdir")
     args = parser.parse_args(argv)
 
@@ -3346,7 +3361,12 @@ def main(argv: list[str] | None = None) -> int:
     extra_coord_env = _parse_kv_env(args.extra_coord_env)
     extra_worker_env = _parse_kv_env(args.extra_worker_env)
 
-    tmp_root = pathlib.Path(tempfile.mkdtemp(prefix="goose-shuffle-chaos-"))
+    if args.work_dir:
+        base_parent = pathlib.Path(args.work_dir).expanduser().resolve()
+        base_parent.mkdir(parents=True, exist_ok=True)
+        tmp_root = pathlib.Path(tempfile.mkdtemp(prefix="goose-shuffle-chaos-", dir=str(base_parent)))
+    else:
+        tmp_root = pathlib.Path(tempfile.mkdtemp(prefix="goose-shuffle-chaos-"))
     s3 = FaultInjectingS3Server(tmp_root / "s3-backing")
     try:
         dataset_dir = tmp_root / "dataset"

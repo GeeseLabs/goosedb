@@ -266,6 +266,7 @@ goose_shuffle_pending_gc_objects 0
             goose_bin=pathlib.Path("/tmp/goose"),
             dataset_dir=pathlib.Path("/tmp/ds"),
             cluster_token_file=pathlib.Path("/tmp/cluster.token"),
+            scratch_dir=pathlib.Path("/tmp/scratch"),
             mem_mib=512,
             spill_quota_mib=64,
             threads=2,
@@ -279,6 +280,21 @@ goose_shuffle_pending_gc_objects 0
         self.assertIn("/worker-scratch:rw,size=64m", cmd)
         self.assertIn("GOOSE_TEST=1", cmd)
         self.assertEqual(cmd[-1], "/worker-scratch")
+
+        disk_cmd = build_docker_worker_cmd(
+            container_name="goose-s2-w2",
+            image="ubuntu:24.04",
+            goose_bin=pathlib.Path("/tmp/goose"),
+            dataset_dir=pathlib.Path("/tmp/ds"),
+            cluster_token_file=pathlib.Path("/tmp/cluster.token"),
+            scratch_dir=pathlib.Path("/tmp/scratch"),
+            mem_mib=512,
+            spill_quota_mib=0,
+            threads=2,
+            worker_args=["worker", "--id", "worker-2", "--scratch-dir", "/worker-scratch"],
+        )
+        self.assertNotIn("--tmpfs", disk_cmd)
+        self.assertTrue(any(arg.endswith(":/worker-scratch:rw") for arg in disk_cmd))
 
 
 if __name__ == "__main__":
