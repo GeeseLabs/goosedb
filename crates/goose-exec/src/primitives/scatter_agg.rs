@@ -13,8 +13,7 @@
 // limitations under the License.
 
 //! Pure SoA fixed-width POD accumulators and side-effect-free relational reduction
-//! primitives: [`global_reduce`], [`scatter_agg`], [`segmented_reduce_64`], and
-//! [`eval_fused_filter_project_hash`].
+//! primitives: [`global_reduce`], [`scatter_agg`], and [`segmented_reduce_64`].
 //!
 //! All inner reduction kernels operate strictly on pre-allocated bounded buffers with
 //! zero `MemoryPool` calls and zero intermediate `Vector` materialization.
@@ -34,19 +33,14 @@ use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::ordering::sql_cmp_f64;
-use crate::primitives::compact::compact_tile_mask;
 use crate::primitives::hash::DEFAULT_HASH_SEED;
 use crate::primitives::hash::hash_mix64;
-use crate::primitives::lane_ir::KernelErrorKind;
-use crate::primitives::lane_ir::LaneProgram;
 use crate::primitives::lane_ir::LaneType;
 use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileRegisterFile;
-use crate::primitives::lane_ir::eval_tile;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
-use crate::primitives::span::ColumnSpan;
 use crate::primitives::span::Wide128;
 use crate::primitives::span::Wide192;
 
@@ -2315,126 +2309,6 @@ pub fn scatter_segmented_runs(
                 "scatter_segmented_runs only called when all specs support segmented reduce"
             ),
         }
-    }
-}
-
-/// Result of one single-pass [`eval_fused_filter_project_hash`] invocation.
-#[derive(Clone, Copy, Debug)]
-pub struct FusedBatchSummary {
-    pub surviving_rows: usize,
-    pub error_kind: KernelErrorKind,
-}
-
-/// Single-pass fused `Filter -> Project -> KeyPack -> Hash` primitive writing surviving
-/// compacted row indices, packed keys (`u64`), and hashes into caller-owned pre-allocated
-/// buffers (zero intermediate `Vector` materialization).
-///
-/// # Safety
-/// All `ColumnSpan` pointers in `cols` must remain valid for `num_rows` (or `sel`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Single-pass fused filter/project/hash primitive takes pre-allocated output and error slices directly"
-)]
-pub unsafe fn eval_fused_filter_project_hash(
-    program: &LaneProgram,
-    cols: &[ColumnSpan],
-    sel: Option<&[u32]>,
-    num_rows: usize,
-    key_reg: Option<Reg>,
-    hash_reg: Option<Reg>,
-    regs: &mut TileRegisterFile,
-    out_indices: &mut [u32],
-    out_keys: &mut [u64],
-    out_hashes: &mut [u64],
-    err_bits: &mut [u64],
-) -> FusedBatchSummary {
-    regs.ensure_regs(program.num_regs());
-    let total = sel.map_or(num_rows, |s| s.len());
-    let mut out_pos = 0usize;
-    let mut first_err = KernelErrorKind::None;
-    let mut base = 0usize;
-    let mut word_idx = 0usize;
-    let mut empty_outs: [crate::primitives::span::MutColumnSpan; 0] = [];
-
-    while base < total {
-        let tile_len = (total - base).min(TILE_LANES);
-        // SAFETY: Caller guarantees `cols` covers `base..base+tile_len`.
-        let outcome =
-            unsafe { eval_tile(program, cols, &mut empty_outs, sel, base, tile_len, regs) };
-        if outcome.error_mask != 0 {
-            if word_idx < err_bits.len() {
-                err_bits[word_idx] |= outcome.error_mask;
-            }
-            if first_err == KernelErrorKind::None {
-                first_err = outcome.error_kind;
-            }
-            return FusedBatchSummary {
-                surviving_rows: out_pos,
-                error_kind: first_err,
-            };
-        }
-        let active = outcome.active_mask;
-        if active != 0 {
-            let written = if let Some(indices) = sel {
-                let mut m = active;
-                let mut k = 0usize;
-                while m != 0 {
-                    let lane = m.trailing_zeros() as usize;
-                    out_indices[out_pos + k] = indices[base + lane];
-                    if let Some(kr) = key_reg {
-                        out_keys[out_pos + k] = regs.lo[kr.0 as usize][lane];
-                    }
-                    if let Some(hr) = hash_reg {
-                        out_hashes[out_pos + k] = regs.lo[hr.0 as usize][lane];
-                    }
-                    k += 1;
-                    m &= m - 1;
-                }
-                k
-            } else {
-                let written =
-                    compact_tile_mask(active, base as u32, tile_len, out_indices, out_pos);
-                if let Some(kr) = key_reg {
-                    let ksrc = &regs.lo[kr.0 as usize];
-                    if active == u64::MAX && tile_len == TILE_LANES {
-                        out_keys[out_pos..out_pos + TILE_LANES].copy_from_slice(ksrc);
-                    } else {
-                        let mut m = active;
-                        let mut k = 0usize;
-                        while m != 0 {
-                            let lane = m.trailing_zeros() as usize;
-                            out_keys[out_pos + k] = ksrc[lane];
-                            k += 1;
-                            m &= m - 1;
-                        }
-                    }
-                }
-                if let Some(hr) = hash_reg {
-                    let hsrc = &regs.lo[hr.0 as usize];
-                    if active == u64::MAX && tile_len == TILE_LANES {
-                        out_hashes[out_pos..out_pos + TILE_LANES].copy_from_slice(hsrc);
-                    } else {
-                        let mut m = active;
-                        let mut k = 0usize;
-                        while m != 0 {
-                            let lane = m.trailing_zeros() as usize;
-                            out_hashes[out_pos + k] = hsrc[lane];
-                            k += 1;
-                            m &= m - 1;
-                        }
-                    }
-                }
-                written
-            };
-            out_pos += written;
-        }
-        base += tile_len;
-        word_idx += 1;
-    }
-
-    FusedBatchSummary {
-        surviving_rows: out_pos,
-        error_kind: first_err,
     }
 }
 
