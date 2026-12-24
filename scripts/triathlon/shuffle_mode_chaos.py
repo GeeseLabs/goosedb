@@ -1569,14 +1569,18 @@ class ResourceMonitor:
         self.peak_worker_rss_mib: dict[str, float] = {}
         self.peak_local_spill_bytes: int = 0
         self.samples: int = 0
+        self._started: bool = False
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
-        self._thread.start()
+        if not self._started:
+            self._started = True
+            self._thread.start()
 
     def stop(self) -> dict[str, Any]:
         self._stop.set()
-        self._thread.join(timeout=3.0)
+        if self._started:
+            self._thread.join(timeout=3.0)
         with self._lock:
             max_worker = max(self.peak_worker_rss_mib.values(), default=0.0)
             return {
@@ -2388,8 +2392,10 @@ def run_p1_watermark_and_overflow(
             "failures": failures,
         }
     finally:
-        monitor.stop()
-        cluster.shutdown()
+        try:
+            monitor.stop()
+        finally:
+            cluster.shutdown()
 
 
 def run_p2_live_topology_flip(
@@ -2466,39 +2472,41 @@ def run_p2_live_topology_flip(
         phase_tag = ["direct_initial"]
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             bg_futs = [pool.submit(bg_worker, phase_tag) for _ in range(2)]
-            # Let initial pure-Direct queries start flowing.
-            time.sleep(1.0)
+            try:
+                # Let initial pure-Direct queries start flowing.
+                time.sleep(1.0)
 
-            # Phase 2a: Hot-join tunnel worker-5 (Direct -> Mixed Direct+Tunnel).
-            phase_tag[0] = "direct_plus_tunnel_join"
-            cluster.start_worker("worker-tunnel-5", transport="tunnel")
-            cluster.wait_healthy_workers(workers + 1, required_ids={"worker-tunnel-5"})
+                # Phase 2a: Hot-join tunnel worker-5 (Direct -> Mixed Direct+Tunnel).
+                phase_tag[0] = "direct_plus_tunnel_join"
+                cluster.start_worker("worker-tunnel-5", transport="tunnel")
+                cluster.wait_healthy_workers(workers + 1, required_ids={"worker-tunnel-5"})
 
-            # Submit explicit multi-worker query during mixed Direct+Tunnel state.
-            mixed_q = cluster.run_verified_query(
-                catalog["medium_spill_join"],
-                oracle["medium_spill_join"],
-                salt=next_salt(),
-                stage_execution_mode="batch",
-            )
-            mixed_q["phase"] = "mixed_tunnel_explicit"
-            all_results.append(mixed_q)
-            s3_after_tunnel = s3.snapshot(prefix="_goose_shuffle")
+                # Submit explicit multi-worker query during mixed Direct+Tunnel state.
+                mixed_q = cluster.run_verified_query(
+                    catalog["medium_spill_join"],
+                    oracle["medium_spill_join"],
+                    salt=next_salt(),
+                    stage_execution_mode="batch",
+                )
+                mixed_q["phase"] = "mixed_tunnel_explicit"
+                all_results.append(mixed_q)
+                s3_after_tunnel = s3.snapshot(prefix="_goose_shuffle")
 
-            # Also hot-join a second tunnel worker and abruptly SIGKILL it to verify fault tolerance.
-            phase_tag[0] = "tunnel_sigkill_and_drain"
-            cluster.start_worker("worker-tunnel-6", transport="tunnel")
-            cluster.wait_healthy_workers(workers + 2, required_ids={"worker-tunnel-6"})
-            time.sleep(0.5)
-            cluster.kill_worker("worker-tunnel-6", signal.SIGKILL)
+                # Also hot-join a second tunnel worker and abruptly SIGKILL it to verify fault tolerance.
+                phase_tag[0] = "tunnel_sigkill_and_drain"
+                cluster.start_worker("worker-tunnel-6", transport="tunnel")
+                cluster.wait_healthy_workers(workers + 2, required_ids={"worker-tunnel-6"})
+                time.sleep(0.5)
+                cluster.kill_worker("worker-tunnel-6", signal.SIGKILL)
 
-            # Gracefully drain worker-tunnel-5 and stop it to return to pure Direct.
-            drain_res = cluster.drain_worker("worker-tunnel-5", timeout="25s")
-            cluster.kill_worker("worker-tunnel-5", signal.SIGTERM)
+                # Gracefully drain worker-tunnel-5 and stop it to return to pure Direct.
+                drain_res = cluster.drain_worker("worker-tunnel-5", timeout="25s")
+                cluster.kill_worker("worker-tunnel-5", signal.SIGTERM)
 
-            phase_tag[0] = "back_to_pure_direct"
-            time.sleep(1.0)
-            stop_bg.set()
+                phase_tag[0] = "back_to_pure_direct"
+                time.sleep(1.0)
+            finally:
+                stop_bg.set()
             for fut in bg_futs:
                 all_results.extend(fut.result())
 
@@ -2539,8 +2547,10 @@ def run_p2_live_topology_flip(
             "failures": failures,
         }
     finally:
-        monitor.stop()
-        cluster.shutdown()
+        try:
+            monitor.stop()
+        finally:
+            cluster.shutdown()
 
 
 def run_p3_hybrid_stage_sigkill_replay(
@@ -2669,8 +2679,10 @@ def run_p3_hybrid_stage_sigkill_replay(
                 "failures": failures,
             }
         finally:
-            monitor.stop()
-            cluster.shutdown()
+            try:
+                monitor.stop()
+            finally:
+                cluster.shutdown()
 
     return {
         "experiment": "P3_hybrid_stage_sigkill_partial_replay",
@@ -2816,8 +2828,10 @@ def run_p4_s3_503_coalesce_cancel_zero_leak(
             "resources": res_stats,
         }
     finally:
-        monitor.stop()
-        cluster.shutdown()
+        try:
+            monitor.stop()
+        finally:
+            cluster.shutdown()
 
 
 def run_p5_tight_mem_skew_agg_and_order_by(
@@ -2922,8 +2936,10 @@ def run_p5_tight_mem_skew_agg_and_order_by(
             "failures": failures,
         }
     finally:
-        monitor.stop()
-        cluster.shutdown()
+        try:
+            monitor.stop()
+        finally:
+            cluster.shutdown()
 
 
 def run_p6_three_mode_scorecard(
@@ -3092,8 +3108,10 @@ def run_p6_three_mode_scorecard(
                 "failures": failures,
             }
         finally:
-            monitor.stop()
-            cluster.shutdown()
+            try:
+                monitor.stop()
+            finally:
+                cluster.shutdown()
 
     return {
         "experiment": "P6_three_mode_comparative_scorecard",

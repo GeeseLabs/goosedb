@@ -27,6 +27,7 @@ from scripts.triathlon.shuffle_mode_chaos import (
     S3_ACCESS_KEY,
     S3_BUCKET,
     FaultInjectingS3Server,
+    ResourceMonitor,
     S3FaultConfig,
     analyze_stage_replays,
     build_docker_worker_cmd,
@@ -295,6 +296,19 @@ goose_shuffle_pending_gc_objects 0
         )
         self.assertNotIn("--tmpfs", disk_cmd)
         self.assertTrue(any(arg.endswith(":/worker-scratch:rw") for arg in disk_cmd))
+
+    def test_resource_monitor_stop_before_start_does_not_raise(self) -> None:
+        class _DummyCluster:
+            coordinator = None
+            workers: dict[str, object] = {}
+
+        monitor = ResourceMonitor(_DummyCluster())  # type: ignore[arg-type]
+        stats = monitor.stop()
+        self.assertEqual(stats["samples"], 0)
+        self.assertEqual(stats["peak_worker_rss_mib"], 0.0)
+        # Idempotent second stop also succeeds cleanly.
+        stats2 = monitor.stop()
+        self.assertEqual(stats2["samples"], 0)
 
 
 if __name__ == "__main__":
