@@ -44,6 +44,18 @@ fn scalar_subquery_headers_use_the_inner_field_unless_aliased() {
           SELECT SUM(n) FROM r)",
     );
     assert_eq!(output_names(&plan), ["a", "c", "SUM(n)"]);
+
+    let rollup = bind(
+        "SELECT a, (SELECT a), GROUPING(a) FROM (VALUES (1), (2)) t(a) \
+         GROUP BY ROLLUP(a) ORDER BY GROUPING(a), a NULLS FIRST",
+    );
+    assert_eq!(output_names(&rollup), ["a", "a", "GROUPING(a)"]);
+
+    let outer_order = bind("SELECT (SELECT 1 AS a) FROM (VALUES (2), (1)) t(a) ORDER BY a");
+    assert_eq!(output_names(&outer_order), ["a"]);
+
+    let dup_alias = bind_error("SELECT a, (SELECT 1) AS a FROM (VALUES (1)) t(a) ORDER BY a");
+    assert_eq!(dup_alias.code, ErrorCode::AmbiguousColumn);
 }
 
 #[test]
