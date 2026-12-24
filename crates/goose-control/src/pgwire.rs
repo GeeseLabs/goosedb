@@ -214,7 +214,7 @@ impl Shared {
 }
 
 async fn cancel_job(jobs: Arc<JobManager>, id: String) {
-    let cancelled = crate::http_protocol::spawn_checked("Cancellation failed", move || {
+    let cancelled = crate::http_protocol::spawn_control_checked("Cancellation failed", move || {
         jobs.cancel_job(&id).map(drop)
     });
     if let Err(e) = cancelled.await {
@@ -282,11 +282,9 @@ impl Drop for ActiveCommand {
         let job = self
             .shared
             .update(self.key, |running| std::mem::take(running).job);
-        if let Some(id) = job.flatten()
-            && tokio::runtime::Handle::try_current().is_ok()
-        {
+        if let Some(id) = job.flatten() {
             let jobs = self.shared.control.jobs.clone();
-            crate::spawn_blocking(move || {
+            crate::submit_control_cancel(move || {
                 if let Err(e) = jobs.cancel_job(&id) {
                     log::warn!("Cancelling abandoned PostgreSQL query {id}: {e}");
                 }

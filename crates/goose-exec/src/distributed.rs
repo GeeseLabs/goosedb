@@ -37,6 +37,10 @@ pub mod runtime_filter_codec;
 pub(crate) mod slots;
 pub use slots::SlotAction;
 pub use slots::worker_capacity;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod stage_sessions;
+#[cfg(not(feature = "test-utils"))]
 pub(crate) mod stage_sessions;
 pub mod transport;
 pub mod work_lease;

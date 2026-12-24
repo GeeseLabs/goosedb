@@ -42,6 +42,7 @@ mod unit {
     mod repl_history;
     mod repl_progress;
     mod serve;
+    mod serve_worker_ops_flags;
     mod sql;
     mod tui;
     mod worker;

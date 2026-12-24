@@ -22,6 +22,7 @@ mod unit {
     mod auth;
     mod avro_source;
     mod aws_credentials;
+    mod cache_degradation;
     mod cached_reader;
     mod caching;
     mod credentials;

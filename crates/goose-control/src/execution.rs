@@ -248,8 +248,6 @@ impl ControlPlane {
         let _scan_scope = scan_budget.enter();
         let started_at_ms = now_epoch_ms();
         let t0 = Instant::now();
-        let _trace_span = Span::root("control_plane.execute_sql", SpanContext::random())
-            .with_property(|| ("query_id", query_id.to_string()));
         let _active_guard = self.cluster.begin_query();
         let phases = PlanningPhases::default();
 
@@ -637,21 +635,62 @@ impl ControlPlane {
         }
         let response = res.as_ref().ok();
         let tenant = goose_ir::TenantTag::current();
+        let status = match &res {
+            Ok(_) => QueryStatus::Succeeded,
+            Err(e) if e.code == ErrorCode::Cancelled => QueryStatus::Cancelled,
+            Err(_) => QueryStatus::Failed,
+        };
+        let wall_ms = response.map_or_else(|| t0.elapsed().as_secs_f64() * 1000.0, |r| r.wall_ms);
+        let routing_mode = response.map_or(chosen_route, |r| r.routing_mode);
+        let bytes_scanned = response.map_or(0, |r| r.bytes_scanned);
+        let spilled_bytes = response.map_or(0, |r| r.spilled_bytes);
+        let redacted_sql = goose_io::redact_uri_in_text(sql);
+        let slow = self
+            .slow_query_threshold_ms
+            .is_some_and(|threshold| wall_ms >= threshold as f64);
+        self.query_metrics.record(
+            wall_ms / 1000.0,
+            status,
+            res.as_ref().err().map(|e| e.code),
+            slow,
+        );
+        if slow {
+            let mut sql_preview = redacted_sql.as_str();
+            if sql_preview.len() > 512 {
+                let mut cut = 512;
+                while !sql_preview.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                sql_preview = &sql_preview[..cut];
+            }
+            let threshold_ms = self.slow_query_threshold_ms.unwrap_or(0);
+            log::warn!(
+                "slow_query query_id={query_id} tenant={} status={status:?} routing={routing_mode:?} wall_ms={wall_ms:.1} threshold_ms={threshold_ms} bytes_scanned={bytes_scanned} spilled_bytes={spilled_bytes} sql={sql_preview:?}",
+                tenant.id(),
+            );
+            goose_io::execution_log::warning("slow_query", || {
+                serde_json::json!({
+                    "query_id": query_id,
+                    "tenant": tenant.id(),
+                    "status": format!("{status:?}").to_ascii_lowercase(),
+                    "wall_ms": wall_ms,
+                    "threshold_ms": threshold_ms,
+                    "bytes_scanned": bytes_scanned,
+                    "spilled_bytes": spilled_bytes,
+                })
+            });
+        }
         self.history.record(QueryRecord {
             tenant_id: tenant.id().into(),
             tenant_weight: tenant.weight(),
             query_id: query_id.into(),
-            sql: goose_io::redact_uri_in_text(sql),
-            status: match &res {
-                Ok(_) => QueryStatus::Succeeded,
-                Err(e) if e.code == ErrorCode::Cancelled => QueryStatus::Cancelled,
-                Err(_) => QueryStatus::Failed,
-            },
-            routing_mode: response.map_or(chosen_route, |r| r.routing_mode),
+            sql: redacted_sql,
+            status,
+            routing_mode,
             started_at_ms,
-            wall_ms: response.map_or_else(|| t0.elapsed().as_secs_f64() * 1000.0, |r| r.wall_ms),
+            wall_ms,
             rows_out: response.map_or(0, |r| r.total_rows as u64),
-            bytes_scanned: response.map_or(0, |r| r.bytes_scanned),
+            bytes_scanned,
             pruned_row_groups: response.map_or(0, |r| r.pruned_row_groups),
             pruned_files: response.map_or(0, |r| r.pruned_files),
             file_counts_incomplete: response.is_some_and(|r| r.file_counts_incomplete),
@@ -1420,6 +1459,7 @@ impl ControlPlane {
                 let runtime =
                     goose_io::IoStorageProvider::with_credentials(effective_creds.clone())
                         .with_spill_dir(self.spill_dir.clone())
+                        .with_remote_spill_uri(self.remote_spill_uri.clone())
                         .with_format_registry(Arc::clone(guard.format_registry()));
                 let runtime = guard.configure_sink_runtime(runtime, spec);
                 let table_name = guard.sink_registration_name(spec);

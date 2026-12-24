@@ -712,9 +712,44 @@ fn strip_rust_source_paths(text: &str) -> String {
     }
 }
 
+fn sanitize_local_access_message(message: &str) -> Option<&'static str> {
+    if !message.contains("Cannot access '") {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("no space left on device")
+        || lower.contains("enospc")
+        || lower.contains("os error 28")
+        || lower.contains("os error 112")
+        || lower.contains("not enough space on the disk")
+        || lower.contains("disk quota exceeded")
+        || lower.contains("edquot")
+    {
+        return Some("Server filesystem out of space (ENOSPC)");
+    }
+    if lower.contains("read-only file system")
+        || lower.contains("read-only filesystem")
+        || lower.contains("erofs")
+        || lower.contains("os error 30")
+        || lower.contains("os error 19")
+        || lower.contains("write protected")
+    {
+        return Some("Server filesystem is read-only (EROFS)");
+    }
+    Some("Server filesystem permission denied")
+}
+
 pub(crate) fn sanitize_http_error_message(code: goose_ir::ErrorCode, message: &str) -> String {
-    if code == goose_ir::ErrorCode::Internal && message.contains("Cannot access '") {
-        return "Server filesystem permission denied".to_owned();
+    if matches!(
+        code,
+        goose_ir::ErrorCode::Internal
+            | goose_ir::ErrorCode::QuotaExceeded
+            | goose_ir::ErrorCode::Transport
+    ) && let Some(sanitized) = sanitize_local_access_message(message)
+        && (code == goose_ir::ErrorCode::Internal
+            || sanitized != "Server filesystem permission denied")
+    {
+        return sanitized.to_owned();
     }
     let redacted = goose_io::redact_uri_in_text(message);
     let stripped = strip_rust_source_paths(&redacted);
@@ -729,10 +764,15 @@ pub(crate) fn sanitize_http_error_detail(
     mut detail: crate::error::ErrorDetailDto,
 ) -> crate::error::ErrorDetailDto {
     for frame in &mut detail.causes {
-        if frame.code == goose_ir::ErrorCode::Internal.as_str()
-            && frame.message.contains("Cannot access '")
+        let is_internal = frame.code == goose_ir::ErrorCode::Internal.as_str();
+        let is_storage_code = is_internal
+            || frame.code == goose_ir::ErrorCode::QuotaExceeded.as_str()
+            || frame.code == goose_ir::ErrorCode::Transport.as_str();
+        if is_storage_code
+            && let Some(sanitized) = sanitize_local_access_message(&frame.message)
+            && (is_internal || sanitized != "Server filesystem permission denied")
         {
-            frame.message = "Server filesystem permission denied".to_owned();
+            frame.message = sanitized.to_owned();
         } else {
             let stripped = strip_rust_source_paths(&frame.message);
             frame.message = if stripped.is_empty() {
@@ -768,6 +808,16 @@ pub(crate) async fn spawn_checked<T: Send + 'static>(
     f: impl FnOnce() -> exn::Result<T, ControlError> + Send + 'static,
 ) -> exn::Result<T, ControlError> {
     crate::spawn_blocking(f)
+        .await
+        .map_err(|e| exn::Exn::new(ControlError::internal(format!("{panic_ctx}: {e}"))))
+        .and_then(|r| r)
+}
+
+pub(crate) async fn spawn_control_checked<T: Send + 'static>(
+    panic_ctx: &'static str,
+    f: impl FnOnce() -> exn::Result<T, ControlError> + Send + 'static,
+) -> exn::Result<T, ControlError> {
+    crate::spawn_control_cancel(f)
         .await
         .map_err(|e| exn::Exn::new(ControlError::internal(format!("{panic_ctx}: {e}"))))
         .and_then(|r| r)

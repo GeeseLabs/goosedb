@@ -55,6 +55,7 @@ use crate::platform::wait_for_shutdown_signal;
 use crate::workspace;
 
 const AUTO_COMPACT_INTERVAL_SECS: u64 = 60;
+const SPILL_RECONCILE_INTERVAL_SECS: u64 = 30;
 
 pub struct ResolvedServeConfig {
     allow_local_paths: bool,
@@ -68,6 +69,10 @@ pub struct ResolvedServeConfig {
     shuffle_mode: ShuffleModeArg,
     shuffle_compression: ShuffleCompressionArg,
     shuffle_uri: Option<String>,
+    pub remote_spill_uri: Option<String>,
+    pub slow_query_ms: Option<u64>,
+    pub max_concurrent_jobs: Option<usize>,
+    pub max_queued_jobs: Option<usize>,
     pub state_uri: Option<String>,
     pub job_store_tier: goose_control::JobStoreTier,
     default_timeout_ms: Option<u64>,
@@ -238,6 +243,42 @@ pub fn resolve_serve_config(
             "--shuffle-uri must be a remote object-store URI (for example s3://bucket/_goose_shuffle); use --scratch-dir for local node spill and cache"
         ));
     }
+    let remote_spill_uri = args
+        .remote_spill_uri
+        .clone()
+        .or_else(|| config::non_empty_env("GOOSE_REMOTE_SPILL_URI"))
+        .or_else(|| file.server.remote_spill_uri.clone());
+    if let Some(uri) = remote_spill_uri.as_deref()
+        && !goose_io::is_remote_uri(uri)
+    {
+        exn::bail!(CliError::invalid_arg(
+            "--remote-spill-uri must be a remote object-store URI (for example s3://bucket/_goose_spill); use --scratch-dir for local node spill"
+        ));
+    }
+    let slow_query_ms = resolve_usize(
+        args.slow_query_ms
+            .map(|ms| usize::try_from(ms).unwrap_or(usize::MAX)),
+        "GOOSE_SLOW_QUERY_MS",
+        file.server
+            .slow_query_ms
+            .map(|ms| usize::try_from(ms).unwrap_or(usize::MAX)),
+    )?
+    .map(|ms| ms as u64);
+    let max_concurrent_jobs = resolve_usize(
+        args.max_concurrent_jobs,
+        "GOOSE_MAX_CONCURRENT_JOBS",
+        file.server.max_concurrent_jobs,
+    )?;
+    if max_concurrent_jobs == Some(0) {
+        exn::bail!(CliError::invalid_arg(
+            "max-concurrent-jobs must be greater than zero"
+        ));
+    }
+    let max_queued_jobs = resolve_usize(
+        args.max_queued_jobs,
+        "GOOSE_MAX_QUEUED_JOBS",
+        file.server.max_queued_jobs,
+    )?;
 
     let default_timeout_ms =
         resolve_default_timeout(args.default_timeout, file.server.default_timeout)?
@@ -318,6 +359,10 @@ pub fn resolve_serve_config(
         shuffle_mode,
         shuffle_compression,
         shuffle_uri,
+        remote_spill_uri,
+        slow_query_ms,
+        max_concurrent_jobs,
+        max_queued_jobs,
         state_uri,
         job_store_tier,
         default_timeout_ms,
@@ -496,24 +541,51 @@ pub(crate) fn spawn_reloader_task(
         };
         let clock = goose_ir::GlobalContext::current();
         let mut last_poll = clock.monotonic_ns();
+        let mut last_spill_reconcile = clock.monotonic_ns();
+        let spill_reconcile_interval = Duration::from_secs(SPILL_RECONCILE_INTERVAL_SECS);
         loop {
             #[cfg(unix)]
             let signal = hup.recv();
             #[cfg(not(unix))]
             let signal = std::future::pending::<Option<()>>();
+            let poll_delay = if watch_active {
+                WATCH_POLL_INTERVAL
+            } else {
+                spill_reconcile_interval
+            };
             let reason = tokio::select! {
                 biased;
                 _ = shutdown.shutdown_requested() => break,
                 Some(()) = signal => "sighup",
-                _ = serve_sleep(WATCH_POLL_INTERVAL), if watch_active => "watch",
+                _ = serve_sleep(poll_delay) => {
+                    if watch_active {
+                        "watch"
+                    } else {
+                        "spill_reconcile"
+                    }
+                }
             };
+            let now = clock.monotonic_ns();
+            if Duration::from_nanos(now.saturating_sub(last_spill_reconcile))
+                >= spill_reconcile_interval
+            {
+                last_spill_reconcile = now;
+                let reconciled = goose_io::IoGlobalContext::current()
+                    .spill_governor()
+                    .reconcile_cleanup();
+                if reconciled > 0 {
+                    log::info!("Spill governor reconciled {reconciled} deferred spill file(s)");
+                }
+            }
+            if reason == "spill_reconcile" {
+                continue;
+            }
             let mut poll = reason == "watch";
             if poll && !watch_spec.extra_paths.is_empty() {
                 let next = extra_files_fingerprint(&watch_spec.extra_paths);
                 poll = next == last_extra;
                 last_extra = next;
             }
-            let now = clock.monotonic_ns();
             let elapsed = Duration::from_nanos(now.saturating_sub(last_poll));
             if poll && (source.is_none() || (remote && elapsed < REMOTE_POLL_INTERVAL)) {
                 continue;
@@ -577,6 +649,10 @@ struct StartupServeSnapshot {
     shuffle_mode: ShuffleModeArg,
     shuffle_compression: ShuffleCompressionArg,
     shuffle_uri: Option<String>,
+    remote_spill_uri: Option<String>,
+    slow_query_ms: Option<u64>,
+    max_concurrent_jobs: Option<usize>,
+    max_queued_jobs: Option<usize>,
     state_uri: Option<String>,
     job_store_tier: goose_control::JobStoreTier,
     default_timeout_ms: Option<u64>,
@@ -610,6 +686,10 @@ impl StartupServeSnapshot {
             shuffle_mode: resolved.shuffle_mode,
             shuffle_compression: resolved.shuffle_compression,
             shuffle_uri: resolved.shuffle_uri.clone(),
+            remote_spill_uri: resolved.remote_spill_uri.clone(),
+            slow_query_ms: resolved.slow_query_ms,
+            max_concurrent_jobs: resolved.max_concurrent_jobs,
+            max_queued_jobs: resolved.max_queued_jobs,
             state_uri: resolved.state_uri.clone(),
             job_store_tier: resolved.job_store_tier,
             default_timeout_ms: resolved.default_timeout_ms,
@@ -670,6 +750,18 @@ impl StartupServeSnapshot {
         }
         if self.shuffle_uri != next.shuffle_uri {
             changed.push("server.shuffle_uri".into());
+        }
+        if self.remote_spill_uri != next.remote_spill_uri {
+            changed.push("server.remote_spill_uri".into());
+        }
+        if self.slow_query_ms != next.slow_query_ms {
+            changed.push("server.slow_query_ms".into());
+        }
+        if self.max_concurrent_jobs != next.max_concurrent_jobs {
+            changed.push("server.max_concurrent_jobs".into());
+        }
+        if self.max_queued_jobs != next.max_queued_jobs {
+            changed.push("server.max_queued_jobs".into());
         }
         if self.state_uri != next.state_uri {
             changed.push("server.state_uri".into());
@@ -1248,6 +1340,8 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         shuffle_wire_compression: resolved.shuffle_compression.into(),
         shuffle_uri: resolved.shuffle_uri.clone(),
         spill_dir: resolved.scratch_dir.as_ref().map(|d| d.join("spill")),
+        remote_spill_uri: resolved.remote_spill_uri.clone(),
+        slow_query_threshold_ms: resolved.slow_query_ms,
         pg_port: resolved.pg_port,
         ..Default::default()
     };
@@ -1302,6 +1396,8 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         scratch_dir: resolved.scratch_dir.clone(),
         state_uri: resolved.state_uri.clone(),
         job_store_tier: resolved.job_store_tier,
+        max_concurrent_jobs: resolved.max_concurrent_jobs,
+        max_queued_jobs: resolved.max_queued_jobs,
         ..Default::default()
     };
     if let Some(token) = resolved.bearer.clone() {
@@ -1484,6 +1580,9 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     if let Some(handle) = h_compact {
         let _ = handle.await;
     }
+    let _ = goose_io::IoGlobalContext::current()
+        .spill_governor()
+        .reconcile_cleanup();
     close_cache().await?;
     http_result
         .map_err(|e| CliError::internal(format!("HTTP server task failed: {e}")))?

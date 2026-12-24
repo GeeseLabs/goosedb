@@ -50,6 +50,7 @@ use crate::platform::resolve_threads;
 
 pub struct ResolvedWorkerConfig {
     scratch_dir: Option<PathBuf>,
+    pub remote_spill_uri: Option<String>,
     cache: goose_io::caching::CacheSettings,
     pub threads: usize,
     pub memory_limit_bytes: Option<usize>,
@@ -134,6 +135,18 @@ pub fn resolve_worker_config(
         args.scratch_dir.as_deref(),
         file.server.scratch_dir.as_deref(),
     );
+    let remote_spill_uri = args
+        .remote_spill_uri
+        .clone()
+        .or_else(|| config::non_empty_env("GOOSE_REMOTE_SPILL_URI"))
+        .or_else(|| file.server.remote_spill_uri.clone());
+    if let Some(uri) = remote_spill_uri.as_deref()
+        && !goose_io::is_remote_uri(uri)
+    {
+        exn::bail!(CliError::invalid_arg(
+            "--remote-spill-uri must be a remote object-store URI (for example s3://bucket/_goose_spill); use --scratch-dir for local node spill"
+        ));
+    }
     let cache = resolve_node_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
     let threads = resolve_threads(args.threads, file.execution.threads)?;
     // Keep per-stage memory_limit_bytes explicit-only so worker_capacity() stays at full
@@ -169,6 +182,7 @@ pub fn resolve_worker_config(
 
     Ok(ResolvedWorkerConfig {
         scratch_dir,
+        remote_spill_uri,
         cache,
         threads,
         memory_limit_bytes,
@@ -287,7 +301,7 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
     let mut worker = WorkerNode::start_with_optional_observer(
         &bind.to_string(),
         exec_cfg,
-        goose_io::io_storage_provider_with_spill_dir(worker_spill),
+        goose_io::io_storage_provider_with_spill(worker_spill, resolved.remote_spill_uri.clone()),
         rpc_auth,
         observer,
     )
@@ -384,6 +398,7 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_active = tokio::time::Instant::now();
     let mut last_observed_state: Option<String> = None;
+    let mut spill_reconcile_ticks: u64 = 0;
     tokio::select! {
         _ = shutdown_signal.wait() => {
             log::info!(
@@ -400,6 +415,17 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
         _ = async {
             loop {
                 interval.tick().await;
+                spill_reconcile_ticks = spill_reconcile_ticks.wrapping_add(1);
+                if spill_reconcile_ticks.is_multiple_of(10) {
+                    let reconciled = goose_io::IoGlobalContext::current()
+                        .spill_governor()
+                        .reconcile_cleanup();
+                    if reconciled > 0 {
+                        log::info!(
+                            "Worker '{wid}' spill governor reconciled {reconciled} deferred spill file(s)"
+                        );
+                    }
+                }
                 let active = worker.active_tasks();
                 if active > 0 {
                     last_active = tokio::time::Instant::now();
@@ -476,6 +502,9 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
     tokio::task::spawn_blocking(move || worker.stop())
         .await
         .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
+    let _ = goose_io::IoGlobalContext::current()
+        .spill_governor()
+        .reconcile_cleanup();
     close_cache().await?;
     log::info!("Worker '{wid}' stopped cleanly.");
     goose_io::execution_log::event("worker_stopped", || json!({"worker_id": wid}));
@@ -511,7 +540,7 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     };
     let mut worker = WorkerNode::start_tunnel_only(
         exec_cfg,
-        goose_io::io_storage_provider_with_spill_dir(worker_spill),
+        goose_io::io_storage_provider_with_spill(worker_spill, resolved.remote_spill_uri.clone()),
         rpc_auth,
         observer,
     )
@@ -576,9 +605,11 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
         crate::output::memory_limit(banner_memory)
     ))?;
 
+    const TUNNEL_HEARTBEAT_ACK_TIMEOUT: Duration = Duration::from_secs(9);
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_active = tokio::time::Instant::now();
+    let mut spill_reconcile_ticks: u64 = 0;
     tokio::select! {
         _ = shutdown_signal.wait() => {
             log::info!(
@@ -596,6 +627,17 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
         _ = async {
             loop {
                 interval.tick().await;
+                spill_reconcile_ticks = spill_reconcile_ticks.wrapping_add(1);
+                if spill_reconcile_ticks.is_multiple_of(10) {
+                    let reconciled = goose_io::IoGlobalContext::current()
+                        .spill_governor()
+                        .reconcile_cleanup();
+                    if reconciled > 0 {
+                        log::info!(
+                            "Tunnel worker '{wid}' spill governor reconciled {reconciled} deferred spill file(s)"
+                        );
+                    }
+                }
                 let active = worker.active_tasks();
                 if active > 0 {
                     last_active = tokio::time::Instant::now();
@@ -606,11 +648,30 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
                     eprintln!("Worker '{wid}' idle for {}s; exiting cleanly.", ttl.as_secs());
                     break;
                 }
-                let hb_ok = !channel.is_closed()
-                    && channel
-                        .send_heartbeat(active, cpu_cores, goose_io::caching::process_stats())
-                        .is_ok();
-                if !hb_ok {
+                let hb_res = if channel.is_closed() {
+                    Err(exn::Exn::new(goose_control::ControlError::transport(
+                        "Worker control channel is closed",
+                    )))
+                } else {
+                    channel
+                        .heartbeat(
+                            active,
+                            cpu_cores,
+                            goose_io::caching::process_stats(),
+                            TUNNEL_HEARTBEAT_ACK_TIMEOUT,
+                        )
+                        .await
+                };
+                if let Err(err) = hb_res {
+                    log::warn!(
+                        "Tunnel worker '{wid}' heartbeat failed ({err}); reconnecting control channel"
+                    );
+                    goose_io::execution_log::warning("heartbeat_failed", || json!({
+                        "worker_id": wid,
+                        "transport": "tunnel",
+                        "reason": err.code.as_str(),
+                        "recovery": "reconnect_tunnel",
+                    }));
                     match connect_tunnel_seeds(
                         &worker,
                         &wid,
@@ -628,7 +689,12 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
                                 json!({"worker_id": wid, "generation": new_generation, "transport": "tunnel"})
                             });
                         }
-                        Err(_) => continue,
+                        Err(reconnect_err) => {
+                            log::warn!(
+                                "Tunnel worker '{wid}' reconnect attempt failed: {reconnect_err}"
+                            );
+                            continue;
+                        }
                     }
                 }
             }
@@ -649,6 +715,9 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     tokio::task::spawn_blocking(move || worker.stop())
         .await
         .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
+    let _ = goose_io::IoGlobalContext::current()
+        .spill_governor()
+        .reconcile_cleanup();
     close_cache().await?;
     log::info!("Worker '{wid}' stopped cleanly.");
     goose_io::execution_log::event(

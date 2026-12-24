@@ -60,9 +60,16 @@ impl CachingObjectStore {
         {
             return Ok(None);
         }
-        let Ok(cache) = self.hot.open().await else {
+        let Some(_cb_permit) = self.circuit_breaker.try_enter() else {
             self.bypasses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
+        };
+        let cache = match self.hot.open().await {
+            Ok(cache) => cache,
+            Err(error) => {
+                self.record_open_failure(&self.hot, &error);
+                return Ok(None);
+            }
         };
         let record = {
             let _disk = self
@@ -73,8 +80,14 @@ impl CachingObjectStore {
                 .acquire_async(max_bytes.min(self.block.min(128 << 10)) as u64)
                 .await?;
             match cache.get(cache_key).await {
-                Ok(Some(record)) => record,
-                Ok(None) => return Ok(None),
+                Ok(Some(record)) => {
+                    self.circuit_breaker.record_success();
+                    record
+                }
+                Ok(None) => {
+                    self.circuit_breaker.record_success();
+                    return Ok(None);
+                }
                 Err(error) => {
                     *admission_rejected = error.kind() == cache2::ErrorKind::Overloaded;
                     self.record_cache_error("get suffix", &error);
@@ -153,6 +166,8 @@ impl CachingObjectStore {
         if let Some(version) = meta
             .version
             .filter(|_| !bytes.is_empty() && bytes.len() <= self.block.min(128 << 10))
+            && !self.fills_suspended.load(Ordering::Acquire)
+            && let Some(_cb_permit) = self.circuit_breaker.try_enter()
         {
             match self.hot.open().await {
                 Ok(cache) => {
@@ -167,12 +182,13 @@ impl CachingObjectStore {
                     record.put_u64_le(meta.length);
                     record.put_u64_le(version);
                     record.put_slice(&bytes);
-                    if let Err(err) = cache.put(cache_key, &record) {
-                        self.record_cache_error("put suffix", &err);
+                    match cache.put(cache_key, &record) {
+                        Ok(_) => self.circuit_breaker.record_success(),
+                        Err(err) => self.record_cache_error("put suffix", &err),
                     }
                 }
-                Err(_) => {
-                    self.bypasses.fetch_add(1, Ordering::Relaxed);
+                Err(error) => {
+                    self.record_open_failure(&self.hot, &error);
                 }
             }
         }

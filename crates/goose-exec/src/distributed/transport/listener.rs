@@ -69,10 +69,13 @@ impl<T> BoundedQueue<T> {
         }
     }
 
-    pub(in super::super) fn push(&self, item: T) -> Result<(), T> {
+    pub(in super::super) fn push(&self, item: T) -> Result<(), stage_sessions::QueuePushError<T>> {
         let mut q = self.pending.lock();
-        if q.len() >= self.max_len || self.closed.load(Ordering::Acquire) {
-            return Err(item);
+        if self.closed.load(Ordering::Acquire) {
+            return Err(stage_sessions::QueuePushError::Closed(item));
+        }
+        if q.len() >= self.max_len {
+            return Err(stage_sessions::QueuePushError::Full(item));
         }
         q.push_back(item);
         self.available.notify_one();
@@ -279,7 +282,10 @@ fn serve_connection(
                         scope: None,
                     },
                 ))
-                .map_err(|(s, tc, _)| (s, tc))
+                .map_err(|err| {
+                    let ((s, tc, _), reply) = err.into_item_and_wire_error("Worker request queue");
+                    (s, tc, reply)
+                })
         } else if msg.transfers_shuffle() {
             // A committed chunk may be read back from spill. One transfer deadline from the
             // request's arrival bounds queueing, reading and the reply.
@@ -309,21 +315,18 @@ fn serve_connection(
                         scope,
                     },
                 ))
-                .map_err(|(s, tc, _)| (s, tc))
+                .map_err(|err| {
+                    let ((s, tc, _), reply) = err.into_item_and_wire_error("Worker request queue");
+                    (s, tc, reply)
+                })
         } else {
-            queues
-                .stages
-                .push((stream, timeouts, msg))
-                .map_err(|(s, tc, _)| (s, tc))
+            queues.stages.push((stream, timeouts, msg)).map_err(|err| {
+                let ((s, tc, _), reply) = err.into_item_and_wire_error("Worker request queue");
+                (s, tc, reply)
+            })
         };
-        if let Err((mut s, mut tc)) = accepted {
-            let _ = tc.write_frame(
-                &mut s,
-                &WireMessage::error(
-                    goose_ir::ErrorCode::QuotaExceeded,
-                    "Worker request queue is saturated",
-                ),
-            );
+        if let Err((mut s, mut tc, reply)) = accepted {
+            let _ = tc.write_frame(&mut s, &reply);
         }
         return;
     }

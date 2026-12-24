@@ -912,16 +912,24 @@ impl Coordinator {
         };
         struct SyncOpenedOnDrop<'a, 'b> {
             workers: &'a mut Vec<String>,
+            uncleared: &'a UnclearedJobs,
+            job_id: u64,
             roster: &'a super::stage_recovery::StageRoster<'b>,
         }
         impl Drop for SyncOpenedOnDrop<'_, '_> {
             fn drop(&mut self) {
-                *self.workers = self.roster.opened();
+                let (live, lost) = self.roster.opened_partitioned();
+                for addr in lost {
+                    self.uncleared.record(&addr, self.job_id);
+                }
+                *self.workers = live;
             }
         }
         let run_res = {
             let _sync_opened = SyncOpenedOnDrop {
                 workers: &mut guard.workers,
+                uncleared: &guard.uncleared,
+                job_id,
                 roster: &roster,
             };
             let output_started = AtomicBool::new(false);
@@ -1453,29 +1461,39 @@ impl Coordinator {
                 let totals =
                     parking_lot::Mutex::new(crate::metrics::shuffle::ShuffleProfile::default());
                 let missing = parking_lot::Mutex::new(Vec::new());
-                // Clear every opened worker, even after a CancelJob broadcast: a worker
+                // Clear every live opened worker, even after a CancelJob broadcast: a worker
                 // recruited while the cancellation was in flight never received it, and
-                // the ClearJob reply refreshes each worker's activity. Clearing is
-                // idempotent on workers that already dropped the job.
+                // the ClearJob reply refreshes each worker's activity. Skip workers already
+                // marked lost so query teardown never stalls waiting for dead peers; record
+                // them in `uncleared` so cleanup runs automatically if they rejoin later.
                 let clear_job_t0 = Instant::now();
-                super::broadcast_job_control_observed(
-                    &roster.opened(),
-                    &WireMessage::ClearJob { job_id },
-                    self.worker_activity.as_deref(),
-                    |addr, cleared, edges| {
-                        if !cleared {
-                            self.uncleared.record(addr, job_id);
-                        }
-                        if collect_shuffle {
-                            match edges {
-                                Some(edges) => {
-                                    crate::metrics::shuffle::merge(&mut totals.lock(), edges)
-                                }
-                                None => missing.lock().push(addr.to_owned()),
+                let (live_opened, lost_opened) = roster.opened_partitioned();
+                for addr in lost_opened {
+                    self.uncleared.record(&addr, job_id);
+                    if collect_shuffle {
+                        missing.lock().push(addr);
+                    }
+                }
+                if !live_opened.is_empty() {
+                    super::broadcast_job_control_observed(
+                        &live_opened,
+                        &WireMessage::ClearJob { job_id },
+                        self.worker_activity.as_deref(),
+                        |addr, cleared, edges| {
+                            if !cleared {
+                                self.uncleared.record(addr, job_id);
                             }
-                        }
-                    },
-                );
+                            if collect_shuffle {
+                                match edges {
+                                    Some(edges) => {
+                                        crate::metrics::shuffle::merge(&mut totals.lock(), edges)
+                                    }
+                                    None => missing.lock().push(addr.to_owned()),
+                                }
+                            }
+                        },
+                    );
+                }
                 let clear_job_ns = clear_job_t0.elapsed().as_nanos() as u64;
                 // ClearJob returns unused leases before acknowledging cleanup.
                 drop(credit_server);

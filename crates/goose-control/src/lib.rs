@@ -132,7 +132,6 @@ pub use cluster::WorkerLifecycleState;
 pub use cluster::estimate_logical_scan_bytes;
 pub use cluster::estimate_physical_scan_bytes;
 use fastant::Instant;
-use fastrace::prelude::*;
 use goose_dataframe::SessionContext;
 pub use goose_dataframe::context::OptimizeOptions;
 use goose_exec::Coordinator;
@@ -237,6 +236,13 @@ pub struct ControlPlaneConfig {
     /// Optional explicit local spill directory (`<scratch_dir>/spill`) enabling external operator
     /// spill (`Sort`, `HashAgg`, `HashJoin`). `None` by default (100% zero-disk).
     pub spill_dir: Option<PathBuf>,
+    /// Optional remote object-store spill root URI (e.g. `s3://bucket/_goose_spill`) enabling
+    /// tiered or diskless remote operator spill.
+    pub remote_spill_uri: Option<String>,
+    /// Optional slow-query logging threshold in milliseconds. Completed queries whose wall time
+    /// meets or exceeds this threshold emit a structured warning and increment
+    /// `goose_slow_queries_total`.
+    pub slow_query_threshold_ms: Option<u64>,
     /// Optional local directory exposed to the workbench file browser (`GET /api/v1/local-files`).
     pub local_files_root: Option<PathBuf>,
     /// Bounded memory result cache for deterministic read-only queries.
@@ -263,6 +269,11 @@ impl std::fmt::Debug for ControlPlaneConfig {
                 "shuffle_uri",
                 &self.shuffle_uri.as_deref().map(goose_io::redact_uri),
             )
+            .field(
+                "remote_spill_uri",
+                &self.remote_spill_uri.as_deref().map(goose_io::redact_uri),
+            )
+            .field("slow_query_threshold_ms", &self.slow_query_threshold_ms)
             .finish_non_exhaustive()
     }
 }
@@ -289,6 +300,8 @@ impl Default for ControlPlaneConfig {
             shuffle_credentials: None,
             state_credentials: None,
             spill_dir: None,
+            remote_spill_uri: None,
+            slow_query_threshold_ms: None,
             local_files_root: None,
             result_cache: ResultCacheConfig::default(),
             pg_port: None,
@@ -436,11 +449,14 @@ pub struct ControlPlane {
     pub job_requests: Arc<http_server::JobRequests>,
     coordinator_http_url: Arc<parking_lot::RwLock<Option<String>>>,
     spilled_bytes: Arc<std::sync::atomic::AtomicU64>,
+    query_metrics: Arc<metrics::QueryMetrics>,
     pub(crate) cors_allow_origins: Arc<[String]>,
     pub mode: String,
     pub warehouse_dir: Option<PathBuf>,
     pub warehouse_location: Option<String>,
     pub spill_dir: Option<PathBuf>,
+    pub remote_spill_uri: Option<String>,
+    pub slow_query_threshold_ms: Option<u64>,
     pub local_files_root: Option<PathBuf>,
     pg_port: Option<u16>,
     pub default_storage_credentials: goose_io::credentials::StorageCredentials,
@@ -497,6 +513,32 @@ where
     })
 }
 
+/// Runs a local control-plane cancellation or timeout stop on a dedicated thread pool isolated
+/// from both query execution and remote object-store I/O.
+pub(crate) async fn spawn_control_cancel<F, T>(run: F) -> Result<T, &'static str>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    crate::jobs::spawn_control_cancel(run).await
+}
+
+/// Runs a durable control-plane store lookup on a dedicated I/O pool isolated from both query
+/// execution and local in-memory job cancellation.
+pub(crate) async fn spawn_control_io_blocking<F, T>(run: F) -> Result<T, &'static str>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    crate::jobs::spawn_control_io_blocking(run).await
+}
+
+/// Schedules a fire-and-forget cancellation (e.g., on PGWire disconnect) on the dedicated cancel
+/// pool so saturated query threads cannot delay cancellation.
+pub(crate) fn submit_control_cancel(run: impl FnOnce() + Send + 'static) {
+    crate::jobs::submit_control_cancel(run);
+}
+
 impl ControlPlane {
     pub fn new(cfg: ControlPlaneConfig) -> Self {
         let effective_shuffle_uri = cfg.shuffle_uri.clone().or_else(|| {
@@ -533,7 +575,8 @@ impl ControlPlane {
         }
         let sink_runtime: Arc<dyn goose_vector::SinkRuntime> = Arc::new(
             goose_io::IoStorageProvider::with_credentials(cfg.default_storage_credentials.clone())
-                .with_spill_dir(cfg.spill_dir.clone()),
+                .with_spill_dir(cfg.spill_dir.clone())
+                .with_remote_spill_uri(cfg.remote_spill_uri.clone()),
         );
         let cluster = Arc::new(ClusterState::new(cfg.scale_out_threshold_bytes));
         cluster.set_shuffle_uri(effective_shuffle_uri);
@@ -567,11 +610,14 @@ impl ControlPlane {
             job_requests: Arc::default(),
             coordinator_http_url: Arc::default(),
             spilled_bytes: Default::default(),
+            query_metrics: Arc::default(),
             cors_allow_origins: cfg.cors_allow_origins.into(),
             mode: cfg.mode,
             warehouse_dir: cfg.warehouse_dir,
             warehouse_location: cfg.warehouse_location,
             spill_dir: cfg.spill_dir,
+            remote_spill_uri: cfg.remote_spill_uri,
+            slow_query_threshold_ms: cfg.slow_query_threshold_ms,
             local_files_root: cfg.local_files_root,
             pg_port: cfg.pg_port,
             default_storage_credentials: cfg.default_storage_credentials,

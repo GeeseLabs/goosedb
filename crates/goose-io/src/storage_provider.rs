@@ -489,10 +489,27 @@ pub fn io_storage_provider() -> Arc<dyn WorkerStorageProvider> {
 pub fn io_storage_provider_with_spill_dir(
     spill_dir: Option<PathBuf>,
 ) -> Arc<dyn WorkerStorageProvider> {
+    io_storage_provider_with_spill(spill_dir, None)
+}
+
+/// Returns a [`WorkerStorageProvider`] backed by `goose-io`, optionally enabling local-disk
+/// spill under `spill_dir` and/or remote object-store spill under `remote_spill_uri`.
+///
+/// Unconditionally enforces [`crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback`] so
+/// standalone workers cannot reach loopback or private-network HTTP endpoints without explicit
+/// coordinator-vended grants.
+pub fn io_storage_provider_with_spill(
+    spill_dir: Option<PathBuf>,
+    remote_spill_uri: Option<String>,
+) -> Arc<dyn WorkerStorageProvider> {
     let policy = crate::LocationPolicy::default()
         .with_http(crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback);
     let credentials = StorageCredentials::default().with_location_policy(policy);
-    Arc::new(IoStorageProvider::with_credentials(credentials).with_spill_dir(spill_dir))
+    Arc::new(
+        IoStorageProvider::with_credentials(credentials)
+            .with_spill_dir(spill_dir)
+            .with_remote_spill_uri(remote_spill_uri),
+    )
 }
 
 /// Returns the process-wide [`SinkRuntime`] backed by `goose-io`, using

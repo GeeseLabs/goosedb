@@ -59,6 +59,9 @@ pub(super) use client::send_scan_charge;
 pub use client::spawn_rpc;
 pub(super) use framing::InterruptScope;
 pub(super) use framing::TimeoutCache;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use framing::connect;
 pub(super) use framing::host_cpus;
 pub(super) use framing::pool_sizes;
 pub use framing::read_frame;

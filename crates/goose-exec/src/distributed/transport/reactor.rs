@@ -403,6 +403,9 @@ pub mod unix {
                                 continue;
                             }
                             let _ = stream.set_nodelay(true);
+                            crate::distributed::transport::framing::configure_tcp_keepalive(
+                                &stream,
+                            );
                             if watched.len() >= max_connections {
                                 if let Some(pos) = watched.iter().position(|c| c.served_any) {
                                     watched.remove(pos);
@@ -533,6 +536,7 @@ mod fallback {
                     Ok((stream, _)) => {
                         progressed = true;
                         let _ = stream.set_nodelay(true);
+                        crate::distributed::transport::framing::configure_tcp_keepalive(&stream);
                         if watched.len() >= max_connections {
                             if let Some(pos) = watched.iter().position(|c| c.served_any) {
                                 watched.remove(pos);

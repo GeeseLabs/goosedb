@@ -951,6 +951,95 @@ impl AsRef<[u8]> for ReceivedFrame {
     }
 }
 
+/// Enables OS TCP keepalive probes on direct coordinator/worker sockets so half-open
+/// connections behind NAT, proxies, or abruptly crashed hosts fail promptly instead of
+/// stalling until the full stage timeout.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(in crate::distributed::transport) fn configure_tcp_keepalive(stream: &TcpStream) {
+    use std::ffi::c_int;
+    use std::ffi::c_void;
+    use std::os::fd::AsRawFd;
+    use std::os::fd::RawFd;
+
+    #[cfg(target_os = "linux")]
+    const SOL_SOCKET: c_int = 1;
+    #[cfg(target_os = "linux")]
+    const SO_KEEPALIVE: c_int = 9;
+    #[cfg(target_os = "linux")]
+    const IPPROTO_TCP: c_int = 6;
+    #[cfg(target_os = "linux")]
+    const TCP_KEEPIDLE: c_int = 4;
+    #[cfg(target_os = "linux")]
+    const TCP_KEEPINTVL: c_int = 5;
+    #[cfg(target_os = "linux")]
+    const TCP_KEEPCNT: c_int = 6;
+
+    #[cfg(target_os = "macos")]
+    const SOL_SOCKET: c_int = 0xffff;
+    #[cfg(target_os = "macos")]
+    const SO_KEEPALIVE: c_int = 0x0008;
+    #[cfg(target_os = "macos")]
+    const IPPROTO_TCP: c_int = 6;
+    #[cfg(target_os = "macos")]
+    const TCP_KEEPIDLE: c_int = 0x10;
+    #[cfg(target_os = "macos")]
+    const TCP_KEEPINTVL: c_int = 0x101;
+    #[cfg(target_os = "macos")]
+    const TCP_KEEPCNT: c_int = 0x102;
+
+    unsafe extern "C" {
+        fn setsockopt(
+            socket: RawFd,
+            level: c_int,
+            name: c_int,
+            value: *const c_void,
+            option_len: u32,
+        ) -> c_int;
+    }
+
+    let fd = stream.as_raw_fd();
+    let enable: c_int = 1;
+    let idle_secs: c_int = 15;
+    let interval_secs: c_int = 5;
+    let probe_count: c_int = 3;
+    let len = std::mem::size_of::<c_int>() as u32;
+    // SAFETY: `fd` is a live socket owned by `stream`, and each pointer references an
+    // initialized `c_int` whose byte length is passed as `option_len`.
+    unsafe {
+        let _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_KEEPALIVE,
+            (&enable as *const c_int).cast::<c_void>(),
+            len,
+        );
+        let _ = setsockopt(
+            fd,
+            IPPROTO_TCP,
+            TCP_KEEPIDLE,
+            (&idle_secs as *const c_int).cast::<c_void>(),
+            len,
+        );
+        let _ = setsockopt(
+            fd,
+            IPPROTO_TCP,
+            TCP_KEEPINTVL,
+            (&interval_secs as *const c_int).cast::<c_void>(),
+            len,
+        );
+        let _ = setsockopt(
+            fd,
+            IPPROTO_TCP,
+            TCP_KEEPCNT,
+            (&probe_count as *const c_int).cast::<c_void>(),
+            len,
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(in crate::distributed::transport) fn configure_tcp_keepalive(_stream: &TcpStream) {}
+
 pub fn connect(addr: &str) -> io::Result<TcpStream> {
     connect_before(addr, Instant::now() + CONNECT_TIMEOUT)
 }
@@ -983,6 +1072,7 @@ pub(in super::super) fn connect_before(addr: &str, deadline: Instant) -> io::Res
         match connected {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
+                configure_tcp_keepalive(&stream);
                 return Ok(stream);
             }
             // The deadline or an interrupt ends every remaining attempt too.

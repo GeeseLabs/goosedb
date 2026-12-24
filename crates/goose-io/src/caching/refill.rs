@@ -72,6 +72,13 @@ impl CachingObjectStore {
         fills: impl ExactSizeIterator<Item = (Leader, Bytes)>,
         mode: RefillMode,
     ) {
+        if self.fills_suspended.load(Ordering::Acquire) || self.circuit_breaker.is_open() {
+            self.bypasses.fetch_add(1, Ordering::Relaxed);
+            for (leader, bytes) in fills {
+                leader.finish(Ok(bytes));
+            }
+            return;
+        }
         let mut fills = fills.peekable();
         // Remote working sets that fit on disk can briefly wait for a bounded
         // publication slot. Local and oversized scans stay opportunistic.
@@ -93,7 +100,10 @@ impl CachingObjectStore {
         let idle = Duration::from_secs(2);
         let limit = tokio::time::Instant::now() + Duration::from_secs(8);
         while let Some((_, first)) = fills.peek() {
-            if self.refill.closed.load(Ordering::Acquire) {
+            if self.refill.closed.load(Ordering::Acquire)
+                || self.fills_suspended.load(Ordering::Acquire)
+                || self.circuit_breaker.is_open()
+            {
                 break;
             }
             // Reserve a whole group before copying it. Competing readers otherwise
@@ -163,6 +173,8 @@ impl CachingObjectStore {
         let tier = self.scan.clone();
         let refill = self.refill.clone();
         let bypasses = self.bypasses.clone();
+        let circuit_breaker = self.circuit_breaker.clone();
+        let fills_suspended = self.fills_suspended.clone();
         drop(crate::object_store::spawn_io(async move {
             let _slot = slot;
             let _charge = charge;
@@ -170,6 +182,14 @@ impl CachingObjectStore {
             // Release the completed flights and their backing allocations before
             // returning the slot that warm close uses as its completion barrier.
             let entries = staged;
+            if fills_suspended.load(Ordering::Acquire) {
+                bypasses.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let Some(_cb_permit) = circuit_breaker.try_enter() else {
+                bypasses.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
             // cache2 rejects mutations during drain. Keep the group visible to
             // overlapping readers until it reaches L2 or publication is abandoned.
             let _publish = refill.publish.lock().await;
@@ -186,6 +206,10 @@ impl CachingObjectStore {
             let cache = &tier.opened.get().expect("open scan tier").0;
             let mut accepted = false;
             for (leader, bytes) in &entries {
+                if fills_suspended.load(Ordering::Acquire) || circuit_breaker.is_open() {
+                    bypasses.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
                 let mut result = cache.put_l2(&leader.key, bytes);
                 for _ in 0..3 {
                     if !result.as_ref().is_err_and(|e| {
@@ -205,12 +229,18 @@ impl CachingObjectStore {
                     result = cache.put_l2(&leader.key, bytes);
                 }
                 match result {
-                    Ok(_) => accepted = true,
-                    Err(err) => Self::count_cache_error(&bypasses, "put", &err),
+                    Ok(_) => {
+                        circuit_breaker.record_success();
+                        accepted = true;
+                    }
+                    Err(err) => Self::count_cache_error(&bypasses, &circuit_breaker, "put", &err),
                 }
             }
-            if accepted && let Err(err) = cache.drain().await {
-                Self::count_cache_error(&bypasses, "drain", &err);
+            if accepted {
+                match cache.drain().await {
+                    Ok(()) => circuit_breaker.record_success(),
+                    Err(err) => Self::count_cache_error(&bypasses, &circuit_breaker, "drain", &err),
+                }
             }
         }));
     }

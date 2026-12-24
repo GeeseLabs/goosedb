@@ -189,10 +189,14 @@ Administrators can edit a writable workspace through `/api/v1/workspace`. Send t
 | `--cors-allow-origin <ORIGIN>` | `GOOSE_CORS_ALLOW_ORIGIN` | `[server].cors_allow_origins` | `[]` | Allowed cross-origin browser origins (repeatable). |
 | `--shuffle-mode <MODE>` | `GOOSE_SHUFFLE_MODE` | `[server].shuffle_mode` | `auto` | Distributed shuffle transport: `auto` (`direct-tcp` when all workers expose direct TCP, `object-store` automatically for multi-worker tunnel pools), `direct-tcp`/`direct_tcp`, or `object-store`/`object_store`. |
 | `--shuffle-uri <URI>` | `GOOSE_SHUFFLE_URI` | `[server].shuffle_uri` | `<warehouse>/_goose_shuffle` (remote warehouse) | Remote object-store URI for `object-store` shuffle mode (local paths are rejected; use `--scratch-dir` for local spill and cache). |
+| `--remote-spill-uri <REMOTE_URI>` | `GOOSE_REMOTE_SPILL_URI` | `[server].remote_spill_uri` | none | Remote object-store URI for operator spill overflow when local scratch is full or unavailable (local paths are rejected). |
 | `--state-uri <REMOTE_URI>` | `GOOSE_STATE_URI` | `[server].state_uri` | none | Remote object-store URI for coordinator state leases and durable job metadata (`strategy: type: Recreate` required in Kubernetes). |
 | `--job-store-tier <TIER>` | `GOOSE_JOB_STORE_TIER` | `[server].job_store_tier` | `auto` | Job history and retained result storage tier: `auto`, `memory`, `scratch`, or `object-store`. |
 | `--default-timeout <DURATION>` | `--default-timeout-secs` / `GOOSE_DEFAULT_TIMEOUT` | `[server].default_timeout` | none | Default per-job execution deadline (e.g. `30s`, `5m`, or integer seconds). |
 | `--default-max-scan <SIZE>` | `GOOSE_DEFAULT_MAX_SCAN` | `[server].default_max_scan` | none | Default per-job scan byte budget. |
+| `--max-concurrent-jobs <N>` | `GOOSE_MAX_CONCURRENT_JOBS` | `[server].max_concurrent_jobs` | Auto-scaled from CPUs & cgroup/host RAM | Maximum concurrently executing jobs on the coordinator before additional submissions queue. |
+| `--max-queued-jobs <N>` | `GOOSE_MAX_QUEUED_JOBS` | `[server].max_queued_jobs` | `max(4, max_concurrent_jobs * 4)` | Maximum queued jobs waiting for an execution slot before returning HTTP `429` (`QuotaExceeded`). |
+| `--slow-query-ms <MS>` | `GOOSE_SLOW_QUERY_MS` | `[server].slow_query_ms` | off | Slow query warning log and `goose_slow_queries_total` metric threshold in milliseconds. |
 | `--result-cache-bytes <SIZE>` | `GOOSE_RESULT_CACHE_BYTES` | `[server].result_cache_bytes` | `64MiB`, at most `1/16` of the memory limit | Coordinator memory for repeated query results. `0` disables the cache. |
 | `--auto-compact` | — | `[server].auto_compact` | `false` | Enable background maintenance checks on writable mounts. |
 | `--drain-timeout <DURATION>` | `--drain-timeout-secs` / `GOOSE_DRAIN_TIMEOUT` | `[server].drain_timeout` | `25s` | Grace window for in-flight jobs on `SIGTERM`. |
@@ -220,6 +224,7 @@ Run `goose worker --join <URL>` to start a worker process, or use the operationa
 | `--threads <N>` | `GOOSE_THREADS` | Host CPUs | Morsel driver threads per worker. |
 | `--memory-limit <SIZE>` | `GOOSE_MEMORY_LIMIT` | `80%` of host/cgroup RAM `M` shared (`20%` per slot at 4 slots) | Execution memory pool cap. |
 | `--scratch-dir <DIR>` / `--cache-*` | `GOOSE_SCRATCH_DIR` / `GOOSE_CACHE_*` | none | Local spill directory and two-tier object cache limits. |
+| `--remote-spill-uri <REMOTE_URI>` | `GOOSE_REMOTE_SPILL_URI` | none | Remote object-store URI for operator spill overflow (local paths are rejected). |
 | `--drain-timeout <DURATION>` | `GOOSE_DRAIN_TIMEOUT` (`--drain-timeout-secs` alias) | `25s` | Maximum grace period to drain active stages on `SIGTERM`. |
 | `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT` (`GOOSE_IDLE_EXIT_SECS` alias) | none | Self-exit after being idle with zero active stages for this duration. |
 
@@ -325,7 +330,7 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | `[cache]` | `cache_dir`, `cache_disk`, `cache_memory` |
 | `[output]` | `timing` |
 | `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `completion` (`"list"` \| `"circular"`), `history_file`, `history_size`, `color`, `expanded` (`"off"` \| `"on"` \| `"auto"`), `show_types`, `max_col_width`, `float_digits` |
-| `[server]` | `http`, `pg_port`, `workspace`, `catalog`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `default_timeout`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input`, `result_cache_bytes`, `notebooks_dir`, `drain_timeout`, `idle_exit` |
+| `[server]` | `http`, `pg_port`, `workspace`, `catalog`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `remote_spill_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `default_timeout`, `default_max_scan`, `max_concurrent_jobs`, `max_queued_jobs`, `slow_query_ms`, `max_cell_input_rows`, `max_cell_input`, `result_cache_bytes`, `notebooks_dir`, `drain_timeout`, `idle_exit` |
 | `[auth]` | `token_file`, `cluster_token_file`, `tokens` (`scopes` incl. `metrics:read`, `quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
 | `[access]` | Catalog-level role access rules: `default_deny`, `policies_dir`, and `[access.catalogs.<name>]` (`allow_roles`, `write_roles`) |
 | `[pool]` | `scale_out_threshold`, `max_local_scan` |

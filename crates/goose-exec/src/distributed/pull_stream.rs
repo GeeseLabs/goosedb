@@ -801,7 +801,7 @@ impl PullInner {
                 }
             });
             if let Err(rejected) = pool.push(task) {
-                rejected(false);
+                (rejected.into_item())(false);
                 break;
             }
         }
