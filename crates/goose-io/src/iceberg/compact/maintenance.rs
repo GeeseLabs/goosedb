@@ -27,6 +27,7 @@ use super::CatalogTableTarget;
 use super::CompactBackend;
 use super::ExpireSnapshotsReport;
 use super::OrphanFilesReport;
+use super::maintain_guard::validate_snapshot_gc_transition;
 use super::retry_overtaken;
 use super::validate_maintenance_layout;
 use super::validate_maintenance_version;
@@ -222,6 +223,7 @@ fn expire_snapshots_once(
         }));
     }
 
+    let before_meta = metadata.clone();
     let Some(prep) = prepare_snapshot_expiration(metadata, retain_count, older_than_ms)? else {
         return Ok(Attempt::Done(ExpireSnapshotsReport {
             snapshots_before,
@@ -256,6 +258,7 @@ fn expire_snapshots_once(
             )?;
 
             apply_expiration_to_metadata(metadata, prep.kept_snapshots, &prep.keep_ids);
+            validate_snapshot_gc_transition(&before_meta, metadata, &kept_files, &expired_files)?;
             write_metadata_and_hint(
                 &table_dir.join("metadata"),
                 next_ver,
@@ -328,6 +331,7 @@ fn expire_snapshots_once(
             )?;
 
             apply_expiration_to_metadata(metadata, prep.kept_snapshots, &prep.keep_ids);
+            validate_snapshot_gc_transition(&before_meta, metadata, &kept_keys, &expired_keys)?;
             if let Some(base) = &loaded_table.catalog_base {
                 let prior = Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri));
                 match base.publish(metadata, prior, origin) {

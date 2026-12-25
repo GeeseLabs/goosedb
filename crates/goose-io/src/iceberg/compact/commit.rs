@@ -38,6 +38,8 @@ use super::SnapshotManifestWriteCtx;
 use super::SnapshotVersionIds;
 use super::TrackedManifestEntry;
 use super::assign_compaction_manifest_row_ids;
+use super::maintain_guard::validate_maintain_commit_operation;
+use super::maintain_guard::verify_compaction_rowset_equivalence;
 use super::partition_lookup_schema;
 use super::partition_specs_map;
 use super::retry_overtaken;
@@ -534,7 +536,9 @@ fn commit_data_compaction_once(
     )?;
 
     let mut summary = HashMap::new();
-    summary.insert("operation".to_string(), "replace".to_string());
+    let operation = "replace";
+    validate_maintain_commit_operation(operation)?;
+    summary.insert("operation".to_string(), operation.to_string());
     summary.insert("added-data-files".to_string(), files_created.to_string());
     summary.insert(
         "deleted-data-files".to_string(),
@@ -572,6 +576,22 @@ fn commit_data_compaction_once(
         first_row_id: snapshot_first_row_id,
         added_rows: allocated_rows,
     });
+
+    if plan.verify_rowset_equivalence {
+        let output_keys: HashSet<FileRefKey> = all_data
+            .iter()
+            .filter(|d| d.entry.status == 1)
+            .map(|d| backend.file_key(&base_uri, &d.entry.data_file.file_path))
+            .collect();
+        verify_compaction_rowset_equivalence(
+            backend,
+            metadata,
+            prev_snap.snapshot_id,
+            ids.next_snap,
+            &compacted_keys,
+            &output_keys,
+        )?;
+    }
 
     let published = guard
         .commit_metadata(
