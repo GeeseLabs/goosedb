@@ -618,70 +618,10 @@ fn reaches_volatile_sql(sql: &str, views: &BTreeMap<String, ViewSpec>) -> bool {
     false
 }
 
-fn expr_is_deterministic(expr: &Expr) -> bool {
-    let props = expr.intrinsic_properties();
-    if !props.can_cache_result() {
-        return false;
-    }
-    if !props.effects.contains(goose_ir::ExprEffects::SUBQUERY) {
-        return true;
-    }
-    !expr.any_expr(&mut |node| match node {
-        Expr::ScalarSubquery(sub)
-        | Expr::Exists { subquery: sub, .. }
-        | Expr::InSubquery { subquery: sub, .. } => !plan_is_deterministic(sub),
-        _ => false,
-    })
-}
-
-/// Returns `true` when every expression in `plan` (including nested subqueries and CTEs) is
-/// deterministic.
+/// Returns `true` when every expression in `plan` (including nested subqueries, window
+/// expressions, join keys, and CTEs) has `Volatility::Immutable`.
 pub fn plan_is_deterministic(plan: &LogicalPlan) -> bool {
-    let mut deterministic = true;
-    let _ = plan.try_visit(&mut |node| -> Result<(), ()> {
-        let ok = match node {
-            LogicalPlan::TableScan(scan) => scan.filters.iter().all(expr_is_deterministic),
-            LogicalPlan::Filter { predicate, .. } => expr_is_deterministic(predicate),
-            LogicalPlan::Project { exprs, .. } => exprs.iter().all(expr_is_deterministic),
-            LogicalPlan::Aggregate {
-                group_exprs,
-                aggr_exprs,
-                ..
-            } => {
-                group_exprs.iter().all(expr_is_deterministic)
-                    && aggr_exprs.iter().all(expr_is_deterministic)
-            }
-            LogicalPlan::Join { condition, .. } => {
-                condition.as_ref().is_none_or(expr_is_deterministic)
-            }
-            LogicalPlan::Sort { exprs, .. } => exprs.iter().all(|s| expr_is_deterministic(&s.expr)),
-            LogicalPlan::Window { window_exprs, .. } => window_exprs.iter().all(|w| {
-                w.args.iter().all(expr_is_deterministic)
-                    && w.partition_by.iter().all(expr_is_deterministic)
-                    && w.order_by.iter().all(|s| expr_is_deterministic(&s.expr))
-                    && w.filter.as_deref().is_none_or(expr_is_deterministic)
-            }),
-            LogicalPlan::Unnest {
-                outer_on, exprs, ..
-            } => {
-                outer_on.as_ref().is_none_or(expr_is_deterministic)
-                    && exprs.iter().all(expr_is_deterministic)
-            }
-            LogicalPlan::WithCtes { ctes, .. } => {
-                ctes.iter().all(|cte| plan_is_deterministic(&cte.plan))
-            }
-            LogicalPlan::CteRef { .. }
-            | LogicalPlan::Limit { .. }
-            | LogicalPlan::Union { .. }
-            | LogicalPlan::Values { .. } => true,
-        };
-        if !ok {
-            deterministic = false;
-            return Err(());
-        }
-        Ok(())
-    });
-    deterministic
+    matches!(plan.volatility(), goose_ir::Volatility::Immutable)
 }
 
 fn source_credentials(

@@ -233,3 +233,111 @@ fn scalar_func_classification_and_capability_predicates() {
         assert_eq!(func.is_deterministic(), expect_det, "{func:?}");
     }
 }
+
+#[test]
+fn subquery_volatility_propagates_through_scalar_exists_in_and_try() {
+    use goose_ir::LogicalPlan;
+
+    let empty_values = LogicalPlan::Values {
+        rows: vec![],
+        schema: Schema::new(vec![]),
+    };
+    let rand_expr = Expr::ScalarFunction {
+        func: ScalarFunc::Random,
+        args: vec![],
+        data_type: DataType::Float64,
+    };
+    let volatile_plan = LogicalPlan::Project {
+        input: Box::new(empty_values.clone()),
+        exprs: vec![rand_expr.clone()],
+        schema: Schema::new(vec![Field::new("r", DataType::Float64, false)]),
+    };
+    let pure_plan = LogicalPlan::Project {
+        input: Box::new(empty_values),
+        exprs: vec![lit_i64(1)],
+        schema: Schema::new(vec![Field::new("c", DataType::Int64, false)]),
+    };
+
+    assert_eq!(volatile_plan.volatility(), Volatility::Volatile);
+    assert_eq!(pure_plan.volatility(), Volatility::Immutable);
+
+    // `(SELECT RANDOM())` must propagate `Volatility::Volatile`, blocking CSE and result caching.
+    let scalar_sub = Expr::ScalarSubquery(Box::new(volatile_plan.clone()));
+    let s_props = scalar_sub.intrinsic_properties();
+    assert_eq!(s_props.volatility, Volatility::Volatile);
+    assert!(s_props.effects.contains(ExprEffects::SUBQUERY));
+    assert!(!s_props.is_deterministic());
+    assert!(!s_props.can_cse());
+    assert!(!s_props.can_cache_result());
+
+    // `TRY((SELECT RANDOM()))` must retain both `Volatility::Volatile` and `Fallibility::Fallible`.
+    let try_sub = Expr::Try(Box::new(scalar_sub));
+    let try_props = try_sub.properties_with(None, false, &|_| true, None);
+    assert_eq!(try_props.volatility, Volatility::Volatile);
+    assert_eq!(try_props.fallibility, Fallibility::Fallible);
+    assert!(try_props.effects.contains(ExprEffects::SUBQUERY));
+    assert!(try_props.effects.contains(ExprEffects::TRY));
+    assert!(!try_props.can_cse());
+    assert!(!try_props.can_cache_result());
+
+    // `EXISTS (SELECT RANDOM())` and `x IN (SELECT RANDOM())` propagate `Volatility::Volatile`.
+    let exists_sub = Expr::Exists {
+        subquery: Box::new(volatile_plan.clone()),
+        negated: false,
+    };
+    assert_eq!(
+        exists_sub.intrinsic_properties().volatility,
+        Volatility::Volatile
+    );
+    assert!(!exists_sub.intrinsic_properties().can_cse());
+
+    let in_sub = Expr::InSubquery {
+        comparison: BinaryOp::Eq,
+        expr: Box::new(lit_i64(1)),
+        subquery: Box::new(volatile_plan),
+        negated: false,
+    };
+    assert_eq!(
+        in_sub.intrinsic_properties().volatility,
+        Volatility::Volatile
+    );
+    assert!(!in_sub.intrinsic_properties().can_cse());
+
+    // Pure `(SELECT 1)` remains `Volatility::Immutable` and cacheable, while `SUBQUERY` blocks
+    // CSE and speculation through `can_cse()` / `can_speculate()`.
+    let pure_sub = Expr::ScalarSubquery(Box::new(pure_plan.clone()));
+    let p_props = pure_sub.intrinsic_properties();
+    assert_eq!(p_props.volatility, Volatility::Immutable);
+    assert!(p_props.effects.contains(ExprEffects::SUBQUERY));
+    assert!(p_props.can_cache_result());
+    assert!(!p_props.can_cse());
+    assert!(!p_props.can_speculate());
+
+    // Volatile expressions inside `JoinKind::Asof` / `JoinKind::MarkIn` must propagate through
+    // `LogicalPlan::volatility()` (preventing stale result-cache hits).
+    let asof_plan = LogicalPlan::Join {
+        left: Box::new(pure_plan.clone()),
+        right: Box::new(pure_plan.clone()),
+        kind: goose_ir::JoinKind::Asof(Box::new(goose_ir::AsofJoinSpec {
+            join_type: goose_ir::AsofJoinType::Inner,
+            left_time: rand_expr.clone(),
+            right_time: lit_i64(1),
+            match_op: goose_ir::AsofMatchOp::GtEq,
+        })),
+        condition: None,
+        schema: Schema::new(vec![]),
+    };
+    assert_eq!(asof_plan.volatility(), Volatility::Volatile);
+
+    let mark_in_plan = LogicalPlan::Join {
+        left: Box::new(pure_plan.clone()),
+        right: Box::new(pure_plan),
+        kind: goose_ir::JoinKind::MarkIn(Box::new(goose_ir::MarkInSpec {
+            left_expr: rand_expr,
+            right_expr: lit_i64(1),
+        })),
+        condition: None,
+        schema: Schema::new(vec![]),
+    };
+    assert_eq!(mark_in_plan.volatility(), Volatility::Volatile);
+}

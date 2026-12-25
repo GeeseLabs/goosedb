@@ -1383,7 +1383,7 @@ fn canonicalize_between(
 /// Whether `expr` can safely be reordered or deduplicated within an associative/
 /// commutative chain without changing short-circuit error, volatility, or subquery semantics.
 pub(crate) fn is_reorder_safe(expr: &Expr, schema: &Schema) -> bool {
-    total(expr, schema) && expr.intrinsic_properties().is_deterministic_scalar()
+    goose_function::expr_properties(expr, Some(schema)).can_reorder()
 }
 
 fn cmp_scalar_exact(a: &ScalarValue, b: &ScalarValue) -> Ordering {

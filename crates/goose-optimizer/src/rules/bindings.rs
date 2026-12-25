@@ -171,9 +171,7 @@ impl ExprKey {
     /// Preserve original names, qualifiers, cached types and literal encodings.
     /// Non-deterministic expressions never share an equivalence key.
     pub(super) fn unbound(e: &Expr) -> Option<Self> {
-        let props = e.intrinsic_properties();
-        (!props.effects.contains(goose_ir::ExprEffects::SUBQUERY) && props.can_cse())
-            .then(|| Self(e.clone()))
+        e.intrinsic_properties().can_cse().then(|| Self(e.clone()))
     }
 
     pub fn new(e: &Expr, schema: &Schema) -> Option<Self> {
@@ -197,8 +195,8 @@ impl ExprKey {
 
 impl<'a> ExprKey<Cow<'a, Expr>> {
     pub(super) fn borrowed(e: &'a Expr) -> Option<Self> {
-        let props = e.intrinsic_properties();
-        (!props.effects.contains(goose_ir::ExprEffects::SUBQUERY) && props.can_cse())
+        e.intrinsic_properties()
+            .can_cse()
             .then_some(Self(Cow::Borrowed(e)))
     }
 
