@@ -629,3 +629,68 @@ fn wide_varlen_keys_pre_admit_without_false_rejection_on_duplicates() {
     }
     assert_eq!(pool.reserved_bytes(), 0);
 }
+
+#[test]
+fn perfect_probe_denial_preserves_state_for_retry() {
+    use goose_exec::test_utils::operators::hash_agg::DriverAggState;
+    use goose_exec::test_utils::operators::hash_agg::Ingest;
+    use goose_exec::test_utils::operators::hash_agg::perfect::PerfectAggState;
+    use goose_exec::test_utils::operators::hash_agg::perfect::PerfectDomainSpec;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Boolean, false),
+        Field::new("b", DataType::Boolean, false),
+    ]));
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![Vector::new_constant(ScalarValue::Boolean(true), 4096); 2],
+    )
+    .unwrap();
+    // Each u32 probe array fits separately. The pair needs 32 KiB.
+    let pool = MemoryPool::new(24 * 1024);
+    let exec = HashAggExec::new(
+        vec![col("a"), col("b")],
+        &[],
+        &schema,
+        HashAggMode::Single,
+        schema.clone(),
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+    let domain = PerfectDomainSpec::from_static_bounds(&exec.key_types, &[None, None]).unwrap();
+    let mut state = DriverAggState::Perfect(Box::new(PerfectAggState::new(
+        domain,
+        vec![None, None],
+        exec.agg_specs.clone(),
+    )));
+    let mut charge = MemoryReservation::new(Some(pool.clone()), "PerfectProbe");
+    state.charge_to(&mut charge).unwrap();
+    let before = state.approx_memory_bytes();
+    let selected = (0..4096).step_by(2).collect::<Vec<_>>();
+    let sparse =
+        batch
+            .clone()
+            .with_selection(goose_vector::SelectivityVector::from_sorted_u32_indices(
+                4096, &selected,
+            ));
+    for (input, fits) in [
+        (&batch, false),
+        (&sparse, false),
+        (&sparse.slice(0, 2048), true),
+    ] {
+        let result = exec
+            .try_ingest_batch(&mut state, input, false, false, false, Some(&mut charge))
+            .unwrap();
+        assert_eq!(matches!(result, Ingest::Applied), fits);
+        assert_eq!(state.has_groups(), fits);
+        if !fits {
+            assert_eq!(state.approx_memory_bytes(), before);
+            assert_eq!(charge.bytes(), before);
+        }
+    }
+    drop(state);
+    drop(charge);
+    assert_eq!(pool.reserved_bytes(), 0);
+}

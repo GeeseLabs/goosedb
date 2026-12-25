@@ -809,6 +809,46 @@ fn ie_join_tight_memory_pool_piecewise_and_spill_matches_exact() {
         drop(spill);
         assert_eq!(pool.reserved_bytes(), 0);
     }
+
+    // Tighter pool (< total 2-side payload) proves PreparedSide + replay reservations force
+    // piecewise spill while keeping peak <= limit and releasing 100% of reserved bytes.
+    let dir = tempfile::tempdir().unwrap();
+    let spill: Arc<dyn SpillRuntime> = Arc::new(DiskSpillRuntime::new(dir.path().to_path_buf()));
+    let pool = MemoryPool::new(192 * 1024);
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(64);
+    let ctx = ExecutionContext::local(&cfg, &catalog)
+        .with_memory_pool(Arc::clone(&pool))
+        .with_spill_runtime(Arc::clone(&spill));
+    let plan = PhysicalPlan::HashJoin {
+        build_side: BuildSide::Right,
+        left: Box::new(scan_plan("l_big", &left_schema)),
+        right: Box::new(scan_plan("r_big", &right_schema)),
+        join_type: JoinType::Inner,
+        on: vec![],
+        null_equals_null: vec![],
+        filter: Some(filter),
+        schema: joined_schema,
+        output_projection: None,
+    };
+    let (actual_rows, prof) = execute_streaming_rows(&plan, &ctx);
+    assert!(profile_has_operator(&prof.root, "IEJoinExec"));
+    let expected = ref_join(
+        &left_rows,
+        &right_rows,
+        &right_types,
+        JoinType::Inner,
+        |l, r| l[1] >= r[1] && l[1] <= r[2],
+    );
+    assert_multiset_exact(&actual_rows, &expected, "Tight 192KiB Spill IEJoin Inner");
+    assert!(
+        spill.bytes_spilled() > 0,
+        "expected tight 192 KiB pool to trigger IEJoin spill"
+    );
+    assert!(pool.peak_bytes() <= pool.limit_bytes());
+    drop(spill);
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 
 // =============================================================================
@@ -1104,6 +1144,50 @@ fn sort_merge_join_declines_incompatible_order_cleanly() {
 // =============================================================================
 // 3. Streaming O(1)-Memory OrderedAgg Verification
 // =============================================================================
+
+#[test]
+fn ordered_agg_accounts_for_wide_state_and_releases_on_denial() {
+    let key = Field::new("k", DataType::Int64, false);
+    let schema = Schema::new(vec![key.clone()]).with_global_ids();
+    let group = col_ref(schema.field(0));
+    let width = 128;
+    let plan = PhysicalPlan::HashAgg {
+        input: Box::new(PhysicalPlan::Sort {
+            input: Box::new(PhysicalPlan::Values {
+                schema,
+                rows: vec![vec![ScalarValue::Int64(1)]; 2],
+            }),
+            exprs: vec![SortExpr::new(group.clone(), true, false)],
+        }),
+        group_exprs: vec![group],
+        aggr_exprs: vec![count_star(); width],
+        mode: HashAggMode::Single,
+        schema: Schema::new(
+            std::iter::once(key)
+                .chain((0..width).map(|i| Field::new(format!("n{i}"), DataType::Int64, false)))
+                .collect(),
+        ),
+        default_groups: vec![],
+        default_key_positions: vec![],
+    };
+    let catalog = HashMap::new();
+    let cfg = ExecutionConfig::default().with_batch_size(128);
+    for limit in [96 * 1024, 1 << 20] {
+        let pool = MemoryPool::new(limit);
+        let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(pool.clone());
+        let result = execute_physical_plan(&plan, &ctx);
+        assert_eq!(pool.reserved_bytes(), 0);
+        if limit == 96 * 1024 {
+            let error = result.expect_err("aggregate state must exceed the pool");
+            assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+            assert!(error.to_string().contains("OrderedAggState"), "{error}");
+        } else {
+            let (rows, profile) = result.unwrap();
+            assert!(profile_has_operator(&profile.root, "OrderedAggExec"));
+            assert_eq!(collect_rows(&rows)[0][width], ScalarValue::Int64(2));
+        }
+    }
+}
 
 #[test]
 fn ordered_agg_streaming_o1_memory_permutation_nulls_and_floats() {

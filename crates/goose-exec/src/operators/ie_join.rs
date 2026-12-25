@@ -663,6 +663,7 @@ struct PreparedSide {
     equi_keys: Vec<FlatVector>,
     ineq_keys: Vec<FlatVector>,
     bytes: usize,
+    _charge: MemoryReservation,
 }
 
 impl PreparedSide {
@@ -670,12 +671,18 @@ impl PreparedSide {
         batch: RowVector,
         equi_exprs: &[Expr],
         ineq_exprs: &[&Expr],
+        pool: Option<Arc<MemoryPool>>,
+        label: &'static str,
     ) -> exn::Result<Self, ExecError> {
+        let mut charge = MemoryReservation::new(pool, label);
         let dense = if batch.selection.is_some() {
             batch.compact()
         } else {
             batch
         };
+        let key_est = (equi_exprs.len() + ineq_exprs.len()).saturating_mul(dense.num_rows * 8);
+        let est_bytes = dense.approx_memory_bytes().saturating_add(key_est);
+        charge.try_grow(est_bytes)?;
         let mut equi_keys = Vec::with_capacity(equi_exprs.len());
         for e in equi_exprs {
             equi_keys.push(eval_expr(e, &dense)?.to_flat());
@@ -688,15 +695,23 @@ impl PreparedSide {
             .approx_memory_bytes()
             .saturating_add(equi_keys.len().saturating_mul(dense.num_rows * 8))
             .saturating_add(ineq_keys.len().saturating_mul(dense.num_rows * 8));
+        charge.try_resize(bytes)?;
         Ok(Self {
             batch: dense,
             equi_keys,
             ineq_keys,
             bytes,
+            _charge: charge,
         })
     }
 
-    fn slice(&self, start: usize, len: usize) -> Self {
+    fn slice(
+        &self,
+        start: usize,
+        len: usize,
+        pool: Option<Arc<MemoryPool>>,
+        label: &'static str,
+    ) -> exn::Result<Self, ExecError> {
         let batch = self.batch.slice(start, len);
         let equi_keys: Vec<FlatVector> =
             self.equi_keys.iter().map(|v| v.slice(start, len)).collect();
@@ -706,17 +721,22 @@ impl PreparedSide {
             .approx_memory_bytes()
             .saturating_add(equi_keys.len().saturating_mul(len * 8))
             .saturating_add(ineq_keys.len().saturating_mul(len * 8));
-        Self {
+        let mut charge = MemoryReservation::new(pool, label);
+        charge.try_grow(bytes)?;
+        Ok(Self {
             batch,
             equi_keys,
             ineq_keys,
             bytes,
-        }
+            _charge: charge,
+        })
     }
 
     fn concat(
         schema: &Arc<Schema>,
         pieces: Vec<PreparedSide>,
+        pool: Option<Arc<MemoryPool>>,
+        label: &'static str,
     ) -> exn::Result<Option<Self>, ExecError> {
         if pieces.is_empty() {
             return Ok(None);
@@ -726,6 +746,9 @@ impl PreparedSide {
         }
         let eq_n = pieces[0].equi_keys.len();
         let iq_n = pieces[0].ineq_keys.len();
+        let est_bytes: usize = pieces.iter().map(|p| p.bytes).sum();
+        let mut charge = MemoryReservation::new(pool, label);
+        charge.try_grow(est_bytes)?;
         let batches: Vec<RowVector> = pieces.iter().map(|p| p.batch.clone()).collect();
         let batch = RowVector::concat(Arc::clone(schema), &batches)
             .map_err(ExecError::from_vector)?
@@ -762,11 +785,14 @@ impl PreparedSide {
             .approx_memory_bytes()
             .saturating_add(eq_n.saturating_mul(batch.num_rows * 8))
             .saturating_add(iq_n.saturating_mul(batch.num_rows * 8));
+        drop(pieces);
+        charge.try_resize(bytes)?;
         Ok(Some(Self {
             batch,
             equi_keys,
             ineq_keys,
             bytes,
+            _charge: charge,
         }))
     }
 }
@@ -776,17 +802,27 @@ struct SortedSideCursor {
     stream: BatchStream,
     equi_exprs: Vec<Expr>,
     ineq_exprs: Vec<Expr>,
+    pool: Option<Arc<MemoryPool>>,
+    label: &'static str,
     current: Option<PreparedSide>,
     offset: usize,
     exhausted: bool,
 }
 
 impl SortedSideCursor {
-    fn new(stream: BatchStream, equi_exprs: Vec<Expr>, ineq_exprs: Vec<Expr>) -> Self {
+    fn new(
+        stream: BatchStream,
+        equi_exprs: Vec<Expr>,
+        ineq_exprs: Vec<Expr>,
+        pool: Option<Arc<MemoryPool>>,
+        label: &'static str,
+    ) -> Self {
         Self {
             stream,
             equi_exprs,
             ineq_exprs,
+            pool,
+            label,
             current: None,
             offset: 0,
             exhausted: false,
@@ -803,15 +839,21 @@ impl SortedSideCursor {
             {
                 return Ok(true);
             }
+            self.current = None;
             if self.exhausted {
-                self.current = None;
                 return Ok(false);
             }
             check()?;
             match self.stream.next_batch()? {
                 Some(b) if b.active_rows() > 0 => {
                     let ineq_refs: Vec<&Expr> = self.ineq_exprs.iter().collect();
-                    let prep = PreparedSide::from_batch(b, &self.equi_exprs, &ineq_refs)?;
+                    let prep = PreparedSide::from_batch(
+                        b,
+                        &self.equi_exprs,
+                        &ineq_refs,
+                        self.pool.clone(),
+                        self.label,
+                    )?;
                     if prep.batch.num_rows > 0 {
                         self.current = Some(prep);
                         self.offset = 0;
@@ -894,10 +936,23 @@ impl SortedSideCursor {
                 break;
             }
             let take_len = slice_len.min(max_rows_fit);
-            let piece = cur.slice(start, take_len);
+            let piece = match cur.slice(start, take_len, self.pool.clone(), self.label) {
+                Ok(piece) => piece,
+                Err(err)
+                    if !pieces.is_empty()
+                        && err.code == goose_ir::ErrorCode::MemoryLimitExceeded =>
+                {
+                    more_in_group = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
             acc_bytes = acc_bytes.saturating_add(piece.bytes);
             pieces.push(piece);
             self.offset = start + take_len;
+            if self.offset >= n {
+                self.current = None;
+            }
             if take_len < slice_len {
                 more_in_group = true;
                 break;
@@ -930,7 +985,8 @@ impl SortedSideCursor {
                 break;
             }
         }
-        let Some(merged) = PreparedSide::concat(schema, pieces)? else {
+        let Some(merged) = PreparedSide::concat(schema, pieces, self.pool.clone(), self.label)?
+        else {
             return Ok(None);
         };
         Ok(Some((merged, first_is_null, more_in_group)))
@@ -1406,7 +1462,11 @@ pub(crate) fn execute_ie_join(
         .pool
         .as_ref()
         .filter(|p| p.is_bounded())
-        .map_or(usize::MAX / 4, |p| (p.available_bytes() / 3).max(256 << 10));
+        .map_or(usize::MAX / 4, |p| {
+            (p.limit_bytes() / 6)
+                .min(p.available_bytes() / 3)
+                .max(8 << 10)
+        });
 
     let left_ineq_exprs: Vec<Expr> = spec
         .plan
@@ -1424,11 +1484,15 @@ pub(crate) fn execute_ie_join(
         spec.sorted_left,
         spec.plan.equi_left.clone(),
         left_ineq_exprs,
+        spec.pool.clone(),
+        "IEJoinLeft",
     );
     let mut r_cur = SortedSideCursor::new(
         spec.sorted_right,
         spec.plan.equi_right.clone(),
         right_ineq_exprs,
+        spec.pool.clone(),
+        "IEJoinRight",
     );
     let has_equi = !spec.plan.equi_left.is_empty();
     let need_matched_bitmap = matches!(
@@ -1585,14 +1649,18 @@ pub(crate) fn execute_ie_join(
                 "IEJoinLeftReplay",
             );
             let mut left_piece_lens = vec![l_first.batch.num_rows];
-            left_spill.push(l_first.batch)?;
+            let l_first_batch = l_first.batch;
+            drop(l_first._charge);
+            left_spill.push(l_first_batch)?;
             let mut more_l = l_more;
             while more_l {
                 if let Some((lp, _, m)) =
                     l_cur.next_group_piece(&spec.left_schema, piece_budget, check)?
                 {
                     left_piece_lens.push(lp.batch.num_rows);
-                    left_spill.push(lp.batch)?;
+                    let lp_batch = lp.batch;
+                    drop(lp._charge);
+                    left_spill.push(lp_batch)?;
                     more_l = m;
                 } else {
                     break;
@@ -1623,8 +1691,13 @@ pub(crate) fn execute_ie_join(
                 let reader = left_replay.reader(Arc::clone(&spec.left_schema));
                 let mut bi = 0usize;
                 while let Some(batch) = reader.next_batch()? {
-                    let lp =
-                        PreparedSide::from_batch(batch, &spec.plan.equi_left, &left_ineq_refs)?;
+                    let lp = PreparedSide::from_batch(
+                        batch,
+                        &spec.plan.equi_left,
+                        &left_ineq_refs,
+                        spec.pool.clone(),
+                        "IEJoinLeftReplay",
+                    )?;
                     sweep_piece(
                         &lp,
                         &r_piece,

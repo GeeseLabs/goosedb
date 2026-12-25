@@ -203,6 +203,14 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
             HashAggMode::Single | HashAggMode::Partial | HashAggMode::Final
         )
         && req.input.ordered_for_group_by(&req.group_exprs)
+        // Group count alone cannot bound variable payloads or growing aggregate
+        // states. Under a budget use the spillable grouping path for those.
+        && (ctx.memory_pool.as_ref().is_none_or(|p| !p.is_bounded())
+            || (!req.schema.has_variable_width_fields()
+                && req.aggr_exprs.iter().all(|e| {
+                    matches!(e, goose_ir::Expr::Aggregate { func, distinct: false, .. }
+                        if !func.is_extended())
+                })))
     {
         return execute_ordered_agg_branch(req, agg_kind, metrics, ctx);
     }

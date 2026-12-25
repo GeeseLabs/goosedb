@@ -29,10 +29,13 @@ use goose_vector::Vector;
 
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
+use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::ColumnarAccs;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::filtered::Argument;
+use crate::operators::hash_agg::slot::TypedAccCol;
 use crate::operators::ie_join::cmp_flat_nonnull;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
@@ -74,7 +77,7 @@ pub(crate) fn execute_ordered_agg(
     metrics: Arc<OperatorMetrics>,
     check: &dyn Fn() -> exn::Result<(), ExecError>,
 ) -> exn::Result<BatchStream, ExecError> {
-    let flush_groups = batch_size.max(1);
+    let mut flush_groups = batch_size.max(1);
     let final_stage = exec.mode == HashAggMode::Final;
     let num_keys = exec.group_exprs.len();
     debug_assert!(
@@ -82,6 +85,19 @@ pub(crate) fn execute_ordered_agg(
         "OrderedAgg requires at least one GROUP BY key"
     );
 
+    let mut state = MemoryReservation::new(exec.memory_pool.clone(), "OrderedAggState");
+    let mut indices = MemoryReservation::new(exec.memory_pool.clone(), "OrderedAggIndices");
+    if exec.memory_pool.is_some() {
+        // Bound the chunk by the initial builder capacity. Include vector growth
+        // and validity storage as well as the per-column objects.
+        flush_groups = flush_groups.min(1024);
+        let capacity = flush_groups.max(8).next_power_of_two();
+        let keys = num_keys
+            * (size_of::<ColumnBuilder>() + 2 * size_of::<FlatVector>() + size_of::<Vector>());
+        let aggregates = exec.agg_specs.len() * (size_of::<TypedAccCol>() + size_of::<Argument>());
+        let entry = exec.est_entry_bytes.saturating_add(num_keys);
+        state.try_grow((keys + aggregates).saturating_add(capacity.saturating_mul(entry)))?;
+    }
     let mut out = SpillableBatchBuffer::new(pool, spill, Arc::clone(&metrics), "OrderedAggOutput");
     let mut key_builders: Vec<ColumnBuilder> = exec
         .key_types
@@ -105,7 +121,17 @@ pub(crate) fn execute_ordered_agg(
         if count == 0 {
             return Ok(());
         }
-        let mut cols: Vec<Vector> = Vec::with_capacity(num_keys + exec.agg_specs.len());
+        // The finished columns coexist with the replacement builders. Transfer
+        // this credit to the output buffer, or release it after a spill.
+        let mut output = MemoryReservation::new(exec.memory_pool.clone(), "OrderedAggEmit");
+        if exec.memory_pool.is_some() {
+            let schema = &exec.output_schema;
+            let width = schema.nominal_row_bytes().saturating_add(schema.len());
+            // emit_columns also builds a temporary vector of partial columns.
+            let columns = (schema.len() + 2 * exec.agg_specs.len()) * size_of::<Vector>();
+            output.try_grow(columns.saturating_add(flush_groups.saturating_mul(width)))?;
+        }
+        let mut cols: Vec<Vector> = Vec::with_capacity(exec.output_schema.len());
         for (i, dt) in exec.key_types.iter().enumerate() {
             let old = std::mem::replace(
                 &mut key_builders[i],
@@ -121,34 +147,45 @@ pub(crate) fn execute_ordered_agg(
             .map_err(ExecError::from_vector)?;
         metrics.add_rows_out(count as u64);
         metrics.add_batches_out(1);
-        out.push(batch)
+        out.push_with_charge(batch, Some(&mut output))
     };
 
-    while let Some(batch) = input.next_batch()? {
-        check()?;
+    while let Some((batch, _input_charge)) =
+        input.next_charged_batch_checking(exec.memory_pool.clone(), "OrderedAggInput", check)?
+    {
         let active_n = batch.active_rows();
         metrics.add_batches_in(1);
         metrics.add_rows_in(active_n as u64);
         if active_n == 0 {
             continue;
         }
+        let bytes = active_n
+            .saturating_mul(size_of::<u32>() + size_of::<usize>())
+            .saturating_add(active_n.min(flush_groups) * size_of::<usize>());
+        indices.try_resize(indices.bytes().max(bytes))?;
+        let mut decoded = MemoryReservation::new(exec.memory_pool.clone(), "OrderedAggDecode");
+        if exec.memory_pool.is_some() {
+            // Flattening uses physical positions, including inactive rows.
+            let width = batch
+                .columns
+                .iter()
+                .filter(|v| !matches!(v, Vector::Flat(_)))
+                .map(|v| v.data_type().nominal_byte_width() + 1)
+                .sum::<usize>();
+            decoded.try_grow(batch.num_rows.saturating_mul(width))?;
+        }
         let (key_vecs, values_in) = exec.prepare_ingest_values(&batch, final_stage)?;
         let flat_keys: Vec<FlatVector> = key_vecs.iter().map(Vector::to_flat).collect();
-
-        let sparse = batch.selection.as_ref().filter(|s| !s.is_all_selected());
-        let active_rows: Vec<usize> = match sparse {
-            Some(sel) => sel.iter_selected().collect(),
-            None => (0..batch.num_rows).collect(),
-        };
 
         gids.clear();
         rows_buf.clear();
         key_rows.clear();
-        gids.reserve(active_rows.len());
-        rows_buf.reserve(active_rows.len());
+        gids.reserve_exact(active_n);
+        rows_buf.reserve_exact(active_n);
+        key_rows.reserve_exact(active_n.min(flush_groups));
 
         let mut prev_in_batch: Option<usize> = None;
-        for &r in &active_rows {
+        for r in batch.active_indices() {
             let same_as_prev = match prev_in_batch {
                 Some(pr) => eq_tuple(&flat_keys, pr, &flat_keys, r),
                 None => match &last_key {

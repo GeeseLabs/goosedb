@@ -29,7 +29,6 @@ use fastant::Instant;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
@@ -1483,35 +1482,5 @@ pub fn write_adaptive_parquet_file(
 }
 
 fn estimate_batch_bytes(batch: &RowVector) -> usize {
-    let mut total = 0usize;
-    for col in &batch.columns {
-        let flat = col.to_flat();
-        total += match flat {
-            FlatVector::Boolean { len, .. } => len,
-            FlatVector::Int8 { values, .. } => values.len(),
-            FlatVector::Int16 { values, .. } => values.len() * 2,
-            FlatVector::UInt8 { values, .. } => values.len(),
-            FlatVector::UInt16 { values, .. } => values.len() * 2,
-            FlatVector::UInt32 { values, .. } => values.len() * 4,
-            FlatVector::UInt64 { values, .. } => values.len() * 8,
-            FlatVector::Binary { views, .. } => views.iter().map(|v| v.0.len as usize + 4).sum(),
-            FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                values.len() * 4
-            }
-            FlatVector::Float32 { values, .. } => values.len() * 4,
-            FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-                values.len() * 8
-            }
-            FlatVector::Decimal128 { values, .. } => values.len() * 16,
-            FlatVector::Float64 { values, .. } => values.len() * 8,
-            FlatVector::Utf8 { views, .. } => {
-                let str_bytes: usize = views.as_slice().iter().map(|v| v.len as usize + 4).sum();
-                str_bytes
-            }
-            FlatVector::Variant { slices, .. } => {
-                slices.as_slice().iter().map(|s| s.len as usize + 8).sum()
-            }
-        };
-    }
-    total
+    batch.decoded_bytes()
 }
