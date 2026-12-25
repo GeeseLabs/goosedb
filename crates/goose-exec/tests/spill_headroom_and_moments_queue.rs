@@ -324,3 +324,109 @@ fn set_op_and_distinct_agg_spill_transitions_survive_tight_pool() {
     drop(spill2);
     assert_eq!(pool2.reserved_bytes(), 0);
 }
+
+#[test]
+fn wide_unbounded_following_moment_frame_degrades_within_memory_pool() {
+    let schema = Schema::new(vec![
+        Field::new("ord", DataType::Int64, false),
+        Field::new("val", DataType::Float64, false),
+        Field::new("pad", DataType::Utf8, false),
+    ])
+    .with_global_ids();
+
+    // 2,500 rows with 256-byte padding forces spilling under a 128 KiB pool, while a single
+    // `CURRENT ROW AND UNBOUNDED FOLLOWING` frame (2,500 * 2 * size_of::<Moments>() > 256 KiB)
+    // exceeds the pool and must degrade incrementally inside `ensure_push_capacity` without OOM.
+    let n = 2_500usize;
+    let mut batches = Vec::new();
+    for chunk in 0..(n / 100) {
+        let mut ords = Vec::with_capacity(100);
+        let mut vals = Vec::with_capacity(100);
+        let mut pads = Vec::with_capacity(100);
+        for i in 0..100 {
+            let row = chunk * 100 + i;
+            ords.push(ScalarValue::Int64(row as i64));
+            let x = ((row * 13) % 11) as f64;
+            vals.push(ScalarValue::Float64(x * x * x + 1.0));
+            pads.push(ScalarValue::Utf8(format!("w_{row:04}_{}", "p".repeat(256))));
+        }
+        batches.push(
+            RowVector::new(
+                Arc::new(schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Int64, &ords).unwrap(),
+                    Vector::from_scalars(&DataType::Float64, &vals).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &pads).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+        "t".to_owned(),
+        Arc::new(MemoryTableSource::new("t", schema.clone(), batches)) as Arc<dyn TableSource>,
+    )]);
+    let mut out_fields = schema.fields.clone();
+    out_fields.push(Field::new("sd", DataType::Float64, true));
+    let win_schema = Schema::new(out_fields).with_global_ids();
+    let proj_schema = Schema::new(vec![
+        win_schema.field(0).clone(),
+        win_schema.field(3).clone(),
+    ]);
+    let plan = PhysicalPlan::Project {
+        input: Box::new(PhysicalPlan::Window {
+            input: Box::new(scan("t", &schema)),
+            window_exprs: vec![WindowExpr {
+                func: WindowFunc::StddevSamp,
+                args: vec![col_ref(schema.field(1))],
+                partition_by: vec![],
+                order_by: vec![SortExpr::new(col_ref(schema.field(0)), true, false)],
+                frame: Some(WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: WindowFrameBound::CurrentRow,
+                    end: WindowFrameBound::UnboundedFollowing,
+                }),
+                ignore_nulls: false,
+                filter: None,
+                data_type: DataType::Float64,
+            }],
+            partition_limit: None,
+            partial: false,
+            schema: win_schema.clone(),
+        }),
+        exprs: vec![col_ref(win_schema.field(0)), col_ref(win_schema.field(3))],
+        schema: proj_schema,
+    };
+
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(64);
+    let ref_ctx = ExecutionContext::local(&cfg, &catalog);
+    let (ref_batches, _) = execute_physical_plan(&plan, &ref_ctx).unwrap();
+    let expected = collect_rows(&ref_batches);
+
+    let dir = tempfile::tempdir().unwrap();
+    let spill: Arc<dyn SpillRuntime> = Arc::new(DiskSpillRuntime::new(dir.path().to_path_buf()));
+    let pool = MemoryPool::new(128 * 1024);
+    let spill_ctx = ExecutionContext::local(&cfg, &catalog)
+        .with_memory_pool(Arc::clone(&pool))
+        .with_spill_runtime(Arc::clone(&spill));
+    let mut actual_batches = Vec::new();
+    for batch in execute_physical_plan_stream(&plan, &spill_ctx).unwrap() {
+        actual_batches.push(batch.unwrap());
+    }
+    assert!(spill.bytes_spilled() > 0);
+    let actual = collect_rows(&actual_batches);
+    let policy = ResultPolicy::ordered().with_column(
+        1,
+        Comparison::Relative {
+            max: 1e-12,
+            justification: "spilled fallback rescan order vs in-memory Pebay accumulation",
+        },
+    );
+    compare_rows(&expected, &actual, &policy)
+        .expect("unbounded following spilled window must match oracle");
+    assert!(pool.peak_bytes() <= pool.limit_bytes());
+    drop(spill);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
