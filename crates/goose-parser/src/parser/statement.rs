@@ -32,6 +32,7 @@ use super::name;
 use super::name_token;
 use super::query::query;
 use super::query_start;
+use super::relation;
 use super::storage;
 use super::word;
 use crate::ExplainFormat;
@@ -41,6 +42,7 @@ use crate::ast::Ident;
 use crate::ast::ObjectName;
 use crate::ast::ParsedCreateView;
 use crate::ast::Statement;
+use crate::ast::UpdateAssignment;
 use crate::lexer::Kind;
 
 const ROW_WRITE: &str = "Row-level DELETE, UPDATE and MERGE are not supported; rewrite partitions or tables with INSERT OVERWRITE or CREATE OR REPLACE TABLE";
@@ -110,7 +112,7 @@ fn statement_body(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let (create, copy, call) = (storage::create, storage::copy, storage::call);
     let (create_schema, drop_schema, alter) =
         (alter::create_schema, alter::drop_schema, alter::alter_table);
-    rule! { #exploratory | #select | #catalog | #create_view | #drop_view | #create_schema | #drop_schema | #alter | #create | #copy | #call | #insert | #drop_table | #describe | #show | #delete | #unsupported }.parse(i)
+    rule! { #exploratory | #select | #catalog | #create_view | #drop_view | #create_schema | #drop_schema | #alter | #create | #copy | #call | #insert | #drop_table | #describe | #show | #delete | #update | #unsupported }.parse(i)
 }
 
 fn create_view(i: Grammar<'_>) -> Parsed<'_, Statement> {
@@ -191,22 +193,26 @@ fn insert(i: Grammar<'_>) -> Parsed<'_, Statement> {
     ))
 }
 
-fn delete(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    fn opt_alias_ident(i: Grammar<'_>) -> Parsed<'_, Option<Ident>> {
+fn opt_dml_alias(stop: &'static str) -> impl Fn(Grammar<'_>) -> Parsed<'_, Option<Ident>> {
+    move |i| {
         if i.at("AS") {
             let (rest, (_, id)) = rule! { "AS" ~ ^#ident }.parse(i)?;
             return Ok((rest, Some(id)));
         }
         let implicit = name_token(NameRole::ImplicitAlias);
-        if !i.at("WHERE")
+        if !i.at(stop)
             && let Ok((rest, (_, id))) = rule! { &#implicit ~ #ident }.parse(i)
         {
             return Ok((rest, Some(id)));
         }
         Ok((i, None))
     }
+}
+
+fn delete(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let alias = opt_dml_alias("WHERE");
     let (rest, (_, _, table, alias, selection)) = rule! {
-        "DELETE" ~ "FROM"? ~ ^#name ~ #opt_alias_ident ~ ("WHERE" ~ ^#expr)? : "DELETE"
+        "DELETE" ~ "FROM"? ~ ^#name ~ #alias ~ ("WHERE" ~ ^#expr)? : "DELETE"
     }
     .parse(i)?;
     Ok((
@@ -214,6 +220,29 @@ fn delete(i: Grammar<'_>) -> Parsed<'_, Statement> {
         Statement::Delete {
             table,
             alias,
+            selection: selection.map(|(_, e)| e),
+        },
+    ))
+}
+
+fn update(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let alias = opt_dml_alias("SET");
+    let assignment = || {
+        rule! { #name ~ ^"=" ~ ^#expr }.map(|(column, _, value)| UpdateAssignment { column, value })
+    };
+    let assignments = comma1(assignment(), false);
+    let from_tables = comma1(relation::joined, false);
+    let (rest, (_, table, alias, _, assignments, from, selection)) = rule! {
+        "UPDATE" ~ ^#name ~ #alias ~ ^"SET" ~ ^#assignments ~ ("FROM" ~ ^#from_tables)? ~ ("WHERE" ~ ^#expr)? : "UPDATE"
+    }
+    .parse(i)?;
+    Ok((
+        rest,
+        Statement::Update {
+            table,
+            alias,
+            assignments,
+            from: from.map(|(_, tables)| tables).unwrap_or_default(),
             selection: selection.map(|(_, e)| e),
         },
     ))
@@ -277,12 +306,6 @@ fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
             Ok((i, ()))
         }
     }
-    let assignment = || rule! {#name ~ ^"=" ~ ^#expr};
-    let assignments = || comma1(assignment(), true);
-    let update = rule! {
-        "UPDATE" ~ ^#name ~ #opt_alias("SET") ~ ^"SET" ~ ^#assignments() ~ ("WHERE" ~ ^#expr)?
-    }
-    .map(|_| ROW_WRITE);
     fn unsupported_merge(i: Grammar<'_>) -> Parsed<'_, &'static str> {
         let (mut rest, _) =
             rule! { "MERGE" ~ ^"INTO" ~ ^#name ~ #opt_alias("USING") ~ ^"USING" }.parse(i)?;
@@ -302,7 +325,7 @@ fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let start = rule! { "START" ~ ^"TRANSACTION" }.map(|_| TRANSACTION);
     let savepoint = rule! { "SAVEPOINT" ~ ^#ident }.map(|_| TRANSACTION);
     let release = rule! { "RELEASE" ~ "SAVEPOINT"? ~ ^#ident }.map(|_| TRANSACTION);
-    rule! { #update | #merge | #truncate | #simple | #start | #savepoint | #release }
+    rule! { #merge | #truncate | #simple | #start | #savepoint | #release }
         .map(Statement::Unsupported)
         .parse(i)
 }

@@ -14,6 +14,8 @@
 
 mod ddl;
 mod dml;
+pub use dml::DmlKind;
+pub use dml::DmlOutcome;
 pub mod filter_sample;
 mod information_schema;
 mod metadata;
@@ -1815,6 +1817,7 @@ impl SessionContext {
             | SqlStatement::AlterTable { .. }
             | SqlStatement::RenameTable { .. }
             | SqlStatement::Delete { .. }
+            | SqlStatement::Update { .. }
             | SqlStatement::NoOp { .. } => exn::bail!(DataFrameError::invalid_sql(
                 "DDL/DML requires statement execution"
             )),
@@ -1931,6 +1934,13 @@ impl SessionContext {
                 plan,
                 explain,
             } => self.execute_delete(table, file_col, pos_col, plan, explain),
+            SqlStatement::Update {
+                table,
+                file_col,
+                pos_col,
+                plan,
+                explain,
+            } => self.execute_update(table, file_col, pos_col, plan, explain),
             SqlStatement::Explain {
                 plan,
                 sink,

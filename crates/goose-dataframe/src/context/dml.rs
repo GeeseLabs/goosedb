@@ -12,19 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Row-level SQL DML execution (`DELETE FROM`) over Apache Iceberg tables.
+//! Row-level SQL DML execution (`DELETE FROM`, `UPDATE`) over Apache Iceberg tables.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use goose_io::IcebergTableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::CatalogTableTarget;
+use goose_io::iceberg::DmlStagingMetadata;
 use goose_io::iceberg::IcebergDmlRequest;
 use goose_io::iceberg::commit_iceberg_dml_catalog;
 use goose_io::iceberg::commit_iceberg_dml_location;
 use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
+use goose_io::iceberg::stage_dml_batches_to_parquet;
 use goose_io::mounts::MountKind;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
@@ -37,6 +41,7 @@ use goose_ir::transform_plan_up_infallible;
 use goose_sql::ExplainOptions;
 use goose_vector::DecodedRow;
 use goose_vector::FlatVector;
+use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use super::PlannedQuery;
@@ -66,11 +71,34 @@ impl DmlTarget {
     }
 }
 
-/// Outcome returned by [`SessionContext::execute_delete_outcome`].
-pub struct DeleteOutcome {
+/// Row-level Iceberg DML statement kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmlKind {
+    Delete,
+    Update,
+}
+
+impl DmlKind {
+    fn op_upper(self) -> &'static str {
+        match self {
+            Self::Delete => "DELETE",
+            Self::Update => "UPDATE",
+        }
+    }
+
+    fn past_tense(self) -> &'static str {
+        match self {
+            Self::Delete => "Deleted",
+            Self::Update => "Updated",
+        }
+    }
+}
+
+/// Outcome returned by [`SessionContext::execute_dml_outcome`].
+pub struct DmlOutcome {
     pub output: SqlOutput,
     pub target: DmlTarget,
-    pub deleted_rows: u64,
+    pub affected_rows: u64,
     pub committed: bool,
 }
 
@@ -276,13 +304,22 @@ impl SessionContext {
         name: &str,
         require_write: bool,
     ) -> exn::Result<Option<DmlTarget>, DataFrameError> {
+        self.resolve_iceberg_dml_target_for(name, require_write, "DML")
+    }
+
+    fn resolve_iceberg_dml_target_for(
+        &self,
+        name: &str,
+        require_write: bool,
+        op: &str,
+    ) -> exn::Result<Option<DmlTarget>, DataFrameError> {
         let _context = self.enter_context();
         let io = DataFrameError::from_io;
         if let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) {
             if require_write && mount.read_only {
-                exn::bail!(DataFrameError::invalid_sql(
-                    "Cannot DELETE from a read-only mount"
-                ));
+                exn::bail!(DataFrameError::invalid_sql(format!(
+                    "Cannot {op} on a read-only mount"
+                )));
             }
             if mount.kind == MountKind::Iceberg {
                 let credentials = self.mount_credentials(mount, &mount.source).map_err(io)?;
@@ -373,9 +410,9 @@ impl SessionContext {
             .registered_target(name)
             .is_some_and(|t| t.format != SinkFormat::Iceberg)
         {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Row-level DELETE is currently supported only on Iceberg tables"
-            ));
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "Row-level {op} is currently supported only on Iceberg tables"
+            )));
         }
         let dir_mount = self
             .runtime_mount_for_table(name)
@@ -400,14 +437,14 @@ impl SessionContext {
             return Ok(None);
         };
         let Some(iceberg) = source.as_any().downcast_ref::<IcebergTableSource>() else {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Row-level DELETE is currently supported only on Iceberg tables"
-            ));
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "Row-level {op} is currently supported only on Iceberg tables"
+            )));
         };
         if require_write && registered.is_some() && self.registered_target(name).is_none() {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Row-level DELETE requires a writable Iceberg table"
-            ));
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "Row-level {op} requires a writable Iceberg table"
+            )));
         }
         let location = iceberg.table_location().to_owned();
         let credentials = if let Some(mount) = dir_mount {
@@ -446,7 +483,30 @@ impl SessionContext {
         plan: LogicalPlan,
         explain: Option<ExplainOptions>,
     ) -> exn::Result<SqlOutput, DataFrameError> {
-        let outcome = self.execute_delete_outcome(table, file_col, pos_col, plan, explain)?;
+        self.execute_dml(DmlKind::Delete, table, file_col, pos_col, plan, explain)
+    }
+
+    pub(super) fn execute_update(
+        &mut self,
+        table: String,
+        file_col: String,
+        pos_col: String,
+        plan: LogicalPlan,
+        explain: Option<ExplainOptions>,
+    ) -> exn::Result<SqlOutput, DataFrameError> {
+        self.execute_dml(DmlKind::Update, table, file_col, pos_col, plan, explain)
+    }
+
+    fn execute_dml(
+        &mut self,
+        kind: DmlKind,
+        table: String,
+        file_col: String,
+        pos_col: String,
+        plan: LogicalPlan,
+        explain: Option<ExplainOptions>,
+    ) -> exn::Result<SqlOutput, DataFrameError> {
+        let outcome = self.execute_dml_outcome(kind, table, file_col, pos_col, plan, explain)?;
         if outcome.committed {
             self.refresh_optimized_target(&outcome.target.as_optimize_location())?;
             self.clear_adhoc_sources();
@@ -454,18 +514,21 @@ impl SessionContext {
         Ok(outcome.output)
     }
 
-    /// Executes a bound `DELETE` (or `EXPLAIN DELETE`) honoring `self.cancel_flag` without mutating
-    /// existing catalog registrations; callers commit-refresh their own catalog when `deleted_rows
-    /// > 0`.
-    pub fn execute_delete_outcome(
+    /// Executes a bound `DELETE` or `UPDATE` (or its `EXPLAIN`) honoring `self.cancel_flag`
+    /// without mutating existing catalog registrations; callers commit-refresh their own catalog
+    /// when `outcome.committed` is true.
+    pub fn execute_dml_outcome(
         &mut self,
+        kind: DmlKind,
         table: String,
         file_col: String,
         pos_col: String,
         plan: LogicalPlan,
         explain: Option<ExplainOptions>,
-    ) -> exn::Result<DeleteOutcome, DataFrameError> {
+    ) -> exn::Result<DmlOutcome, DataFrameError> {
         let _context = self.enter_context();
+        let op = kind.op_upper();
+        let past = kind.past_tense();
         let is_explain = explain.is_some();
         if !is_explain && self.is_read_only() {
             exn::bail!(DataFrameError::access_denied(
@@ -476,7 +539,7 @@ impl SessionContext {
         self.validate_write_mount(Some(&table))?;
 
         let target = self
-            .resolve_iceberg_dml_target(&table, !is_explain)?
+            .resolve_iceberg_dml_target_for(&table, !is_explain, op)?
             .ok_or_else(|| DataFrameError::table_not_found(format!("Table '{table}' not found")))?;
 
         let open_path = target
@@ -494,13 +557,42 @@ impl SessionContext {
         let resolved_meta = live_src.metadata_location().map(str::to_owned);
 
         if !is_explain && base_snapshot_id.is_none() {
-            return Ok(DeleteOutcome {
-                output: ddl_status_output("Deleted 0 rows")?,
+            return Ok(DmlOutcome {
+                output: ddl_status_output(&format!("{past} 0 rows"))?,
                 target,
-                deleted_rows: 0,
+                affected_rows: 0,
                 committed: false,
             });
         }
+
+        let staging_meta = if !is_explain && kind == DmlKind::Update {
+            let meta = match target.catalog.clone() {
+                Some(catalog_target) => DmlStagingMetadata::load_catalog(
+                    &target.location,
+                    catalog_target,
+                    &target.credentials,
+                    &self.write_origin,
+                )
+                .map_err(DataFrameError::from_io)?,
+                None => DmlStagingMetadata::load_location(
+                    &target.location,
+                    &target.credentials,
+                    &self.write_origin,
+                )
+                .map_err(DataFrameError::from_io)?,
+            };
+            if meta.current_snapshot_id() != base_snapshot_id {
+                exn::bail!(DataFrameError::new(
+                    goose_ir::ErrorCode::CasConflict,
+                    format!(
+                        "Target table '{table}' changed concurrently before {op}; retry statement"
+                    )
+                ));
+            }
+            Some(meta)
+        } else {
+            None
+        };
 
         let target_alias = self.next_temp_alias("__goose_dml_target", None);
         let subquery_alias = self.next_temp_alias("__goose_dml_self", Some(&target_alias));
@@ -589,10 +681,10 @@ impl SessionContext {
             }
             .explain(opts.verbose, opts.format)?;
             drop(guard);
-            return Ok(DeleteOutcome {
+            return Ok(DmlOutcome {
                 output: SqlOutput::Explain(plan_text),
                 target,
-                deleted_rows: 0,
+                affected_rows: 0,
                 committed: false,
             });
         }
@@ -612,63 +704,122 @@ impl SessionContext {
         {
             exn::bail!(DataFrameError::new(
                 goose_ir::ErrorCode::Cancelled,
-                "DELETE cancelled"
+                format!("{op} cancelled")
             ));
         }
         if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
             exn::bail!(DataFrameError::new(
                 goose_ir::ErrorCode::Timeout,
-                "DELETE timed out before commit"
+                format!("{op} timed out before commit")
             ));
         }
 
+        let update_schema_arc = staging_meta.as_ref().map(|m| Arc::new(m.schema().clone()));
+        let expected_cols = 2 + staging_meta.as_ref().map_or(0, |m| m.schema().len());
         let mut deleted_positions: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        for batch in &batches {
-            if batch.columns.len() != 2 {
-                exn::bail!(DataFrameError::internal(
-                    "DELETE locator query must return exactly 2 columns"
-                ));
+        let mut seen_update_positions: HashMap<String, HashSet<u64>> = HashMap::new();
+        let mut update_batches: Vec<RowVector> = Vec::new();
+        for raw_batch in batches {
+            let batch = if raw_batch.selection.is_some() {
+                raw_batch.compact()
+            } else {
+                raw_batch
+            };
+            if batch.num_rows == 0 {
+                continue;
+            }
+            if batch.columns.len() != expected_cols {
+                exn::bail!(DataFrameError::internal(format!(
+                    "{op} locator query returned {} columns, expected {expected_cols}",
+                    batch.columns.len()
+                )));
             }
             for r in 0..batch.num_rows {
-                if batch.selection.as_ref().is_some_and(|s| !s.is_selected(r)) {
-                    continue;
-                }
                 let path = borrow_utf8_row(&batch.columns[0], r).ok_or_else(|| {
-                    DataFrameError::internal("DELETE locator file column returned non-string value")
+                    DataFrameError::internal(format!(
+                        "{op} locator file column returned non-string value"
+                    ))
                 })?;
                 let pos = read_i64_row(&batch.columns[1], r).ok_or_else(|| {
-                    DataFrameError::internal("DELETE locator pos column returned non-integer value")
+                    DataFrameError::internal(format!(
+                        "{op} locator pos column returned non-integer value"
+                    ))
                 })?;
                 let pos = u64::try_from(pos).map_err(|_| {
-                    DataFrameError::internal("DELETE locator returned negative row position")
+                    DataFrameError::internal(format!("{op} locator returned negative row position"))
                 })?;
+                if kind == DmlKind::Update {
+                    let is_new = if let Some(set) = seen_update_positions.get_mut(path) {
+                        set.insert(pos)
+                    } else {
+                        let mut set = HashSet::new();
+                        set.insert(pos);
+                        seen_update_positions.insert(path.to_owned(), set);
+                        true
+                    };
+                    if !is_new {
+                        exn::bail!(DataFrameError::invalid_sql(
+                            "UPDATE matched multiple source rows for the same target row"
+                        ));
+                    }
+                }
                 if let Some(vec) = deleted_positions.get_mut(path) {
                     vec.push(pos);
                 } else {
                     deleted_positions.insert(path.to_owned(), vec![pos]);
                 }
             }
+            if let Some(schema_arc) = &update_schema_arc {
+                let data_cols = &batch.columns[2..];
+                for (field, col) in schema_arc.fields.iter().zip(data_cols.iter()) {
+                    if !field.nullable && (0..batch.num_rows).any(|r| col.is_null(r)) {
+                        exn::bail!(DataFrameError::invalid_sql(format!(
+                            "Cannot assign NULL to NOT NULL column '{}'",
+                            field.name
+                        )));
+                    }
+                }
+                let data_batch = RowVector::new(Arc::clone(schema_arc), data_cols.to_vec())
+                    .map_err(|e| DataFrameError::internal(e.to_string()))?;
+                update_batches.push(data_batch);
+            }
         }
 
         let Some(base_snapshot_id) = base_snapshot_id else {
-            return Ok(DeleteOutcome {
-                output: ddl_status_output("Deleted 0 rows")?,
+            return Ok(DmlOutcome {
+                output: ddl_status_output(&format!("{past} 0 rows"))?,
                 target,
-                deleted_rows: 0,
+                affected_rows: 0,
                 committed: false,
             });
         };
         if deleted_positions.is_empty() {
-            return Ok(DeleteOutcome {
-                output: ddl_status_output("Deleted 0 rows")?,
+            return Ok(DmlOutcome {
+                output: ddl_status_output(&format!("{past} 0 rows"))?,
                 target,
-                deleted_rows: 0,
+                affected_rows: 0,
                 committed: false,
             });
         }
         let mut req = IcebergDmlRequest::new(base_snapshot_id);
+        req.base_spec_id = staging_meta.as_ref().map(DmlStagingMetadata::spec_id);
         req.deleted_positions = deleted_positions;
         req.write_origin = self.write_origin.clone();
+
+        let _stage_guard = if let Some(meta) = &staging_meta {
+            let staged = stage_dml_batches_to_parquet(
+                meta,
+                &update_batches,
+                &target.location,
+                &target.credentials,
+            )
+            .map_err(DataFrameError::from_io)?;
+            let (files, guard) = staged.into_files_with_guard();
+            req.added_files = files;
+            Some(guard)
+        } else {
+            None
+        };
 
         let report = match target.catalog.clone() {
             Some(catalog_target) => commit_iceberg_dml_catalog(
@@ -682,10 +833,14 @@ impl SessionContext {
                 .map_err(DataFrameError::from_io)?,
         };
 
-        Ok(DeleteOutcome {
-            output: ddl_status_output(&format!("Deleted {} rows", report.deleted_rows))?,
+        let affected_rows = match kind {
+            DmlKind::Delete => report.deleted_rows,
+            DmlKind::Update => report.inserted_rows,
+        };
+        Ok(DmlOutcome {
+            output: ddl_status_output(&format!("{past} {affected_rows} rows"))?,
             target,
-            deleted_rows: report.deleted_rows,
+            affected_rows,
             committed: report.committed,
         })
     }

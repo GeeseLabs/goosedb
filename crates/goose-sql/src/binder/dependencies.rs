@@ -389,6 +389,24 @@ impl SourceCollector<'_> {
                             self.expr(pred);
                         }
                     }
+                    Statement::Update {
+                        table,
+                        assignments,
+                        from,
+                        selection,
+                        ..
+                    } => {
+                        self.table(table);
+                        for twj in from {
+                            self.join(twj);
+                        }
+                        for assign in assignments {
+                            self.expr(&assign.value);
+                        }
+                        if let Some(pred) = selection {
+                            self.expr(pred);
+                        }
+                    }
                     Statement::Drop {
                         names,
                         temporary: false,

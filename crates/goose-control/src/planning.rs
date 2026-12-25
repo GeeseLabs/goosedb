@@ -512,7 +512,13 @@ impl QueryPreview {
             SqlStatement::DropSchema { .. } => "DropSchema",
             SqlStatement::AlterTable { .. } => "AlterTable",
             SqlStatement::RenameTable { .. } => "RenameTable",
-            SqlStatement::Delete { table, explain, .. } => {
+            SqlStatement::Delete { table, explain, .. }
+            | SqlStatement::Update { table, explain, .. } => {
+                let write_label = if matches!(statement, SqlStatement::Update { .. }) {
+                    "Update"
+                } else {
+                    "Delete"
+                };
                 self.bytes = None;
                 if explain.is_none()
                     && let Some(location) = session
@@ -525,7 +531,7 @@ impl QueryPreview {
                 if explain.is_some() {
                     "Explain"
                 } else {
-                    "Delete"
+                    write_label
                 }
             }
             SqlStatement::NoOp { .. } => "NoOp",
@@ -594,7 +600,8 @@ impl ControlPlane {
             Ok(
                 SqlStatement::Query(plan)
                 | SqlStatement::Sink { input: plan, .. }
-                | SqlStatement::Delete { plan, .. },
+                | SqlStatement::Delete { plan, .. }
+                | SqlStatement::Update { plan, .. },
             ) => plan.referenced_tables(),
             _ => Vec::new(),
         }
@@ -896,7 +903,7 @@ impl ControlPlane {
             | SqlStatement::AlterTable { name, .. } => {
                 self.check_table_location(state, name, TableAccess::Write)?
             }
-            SqlStatement::Delete { table, plan, .. } => {
+            SqlStatement::Delete { table, plan, .. } | SqlStatement::Update { table, plan, .. } => {
                 self.check_table_location(state, table, TableAccess::Write)?;
                 for source in plan.referenced_tables() {
                     self.check_table_location(state, &source, TableAccess::Select)?;
@@ -986,7 +993,8 @@ impl ControlPlane {
             && let SqlStatement::Query(plan)
             | SqlStatement::Sink { input: plan, .. }
             | SqlStatement::Explain { plan, .. }
-            | SqlStatement::Delete { plan, .. } = stmt
+            | SqlStatement::Delete { plan, .. }
+            | SqlStatement::Update { plan, .. } = stmt
             && !plan.referenced_tables().is_empty()
         {
             return Err(
@@ -1265,6 +1273,7 @@ impl ControlPlane {
             | SqlStatement::AlterTable { .. }
             | SqlStatement::RenameTable { .. }
             | SqlStatement::Delete { .. }
+            | SqlStatement::Update { .. }
             | SqlStatement::NoOp { .. }) => return Ok(Some(PreparedStatement::Direct(direct))),
         };
         self.prepare_logical_plan(logical, sink, explain, capture, session)

@@ -68,6 +68,7 @@ impl SessionContext {
                     | SqlStatement::AlterTable { .. }
                     | SqlStatement::RenameTable { .. }
                     | SqlStatement::Delete { explain: None, .. }
+                    | SqlStatement::Update { explain: None, .. }
             )
         {
             exn::bail!(DataFrameError::access_denied(
@@ -227,6 +228,13 @@ impl SessionContext {
                 plan,
                 explain,
             } => self.execute_delete(table, file_col, pos_col, plan, explain),
+            SqlStatement::Update {
+                table,
+                file_col,
+                pos_col,
+                plan,
+                explain,
+            } => self.execute_update(table, file_col, pos_col, plan, explain),
             SqlStatement::NoOp { message } => ddl_status_output(&message),
             _ => exn::bail!(DataFrameError::invalid_sql(
                 "Expected a metadata or DDL statement"
@@ -452,7 +460,9 @@ impl SessionContext {
             | SqlStatement::CreateTable { name, .. }
             | SqlStatement::AlterTable { name, .. }
             | SqlStatement::RenameTable { name, .. } => Some(name.as_str()),
-            SqlStatement::Delete { table, .. } => Some(table.as_str()),
+            SqlStatement::Delete { table, .. } | SqlStatement::Update { table, .. } => {
+                Some(table.as_str())
+            }
             SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
                 sink: Some(spec), ..
@@ -470,7 +480,9 @@ impl SessionContext {
             }
             | SqlStatement::AlterTable { name, .. }
             | SqlStatement::RenameTable { name, .. } => Some(name.as_str()),
-            SqlStatement::Delete { table, .. } => Some(table.as_str()),
+            SqlStatement::Delete { table, .. } | SqlStatement::Update { table, .. } => {
+                Some(table.as_str())
+            }
             SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
                 sink: Some(spec), ..
