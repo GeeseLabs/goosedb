@@ -512,6 +512,22 @@ impl QueryPreview {
             SqlStatement::DropSchema { .. } => "DropSchema",
             SqlStatement::AlterTable { .. } => "AlterTable",
             SqlStatement::RenameTable { .. } => "RenameTable",
+            SqlStatement::Delete { table, explain, .. } => {
+                self.bytes = None;
+                if explain.is_none()
+                    && let Some(location) = session
+                        .dml_output_location(table)
+                        .map_err(ControlError::from_dataframe)?
+                {
+                    control.check_output(session, Some(table), &location)?;
+                    control.validate_durable_output(&location)?;
+                }
+                if explain.is_some() {
+                    "Explain"
+                } else {
+                    "Delete"
+                }
+            }
             SqlStatement::NoOp { .. } => "NoOp",
             SqlStatement::DynamicPivot(_) => exn::bail!(ControlError::invalid_sql(
                 "Dynamic PIVOT requires execution"
@@ -575,9 +591,11 @@ impl ControlPlane {
             return Vec::new();
         }
         match sql_to_plan(sql, &self.schema_provider(&state, PivotDiscovery::Reject)) {
-            Ok(SqlStatement::Query(plan) | SqlStatement::Sink { input: plan, .. }) => {
-                plan.referenced_tables()
-            }
+            Ok(
+                SqlStatement::Query(plan)
+                | SqlStatement::Sink { input: plan, .. }
+                | SqlStatement::Delete { plan, .. },
+            ) => plan.referenced_tables(),
             _ => Vec::new(),
         }
     }
@@ -889,6 +907,12 @@ impl ControlPlane {
             | SqlStatement::AlterTable { name, .. } => {
                 self.check_table_location(state, name, TableAccess::Write)?
             }
+            SqlStatement::Delete { table, plan, .. } => {
+                self.check_table_location(state, table, TableAccess::Write)?;
+                for source in plan.referenced_tables() {
+                    self.check_table_location(state, &source, TableAccess::Select)?;
+                }
+            }
             SqlStatement::RenameTable { name, new_name } => {
                 self.check_table_location(state, name, TableAccess::Write)?;
                 let renamed = state.session.renamed_table(name, new_name);
@@ -972,7 +996,8 @@ impl ControlPlane {
         if !self.principal.scopes.contains("query:read")
             && let SqlStatement::Query(plan)
             | SqlStatement::Sink { input: plan, .. }
-            | SqlStatement::Explain { plan, .. } = stmt
+            | SqlStatement::Explain { plan, .. }
+            | SqlStatement::Delete { plan, .. } = stmt
             && !plan.referenced_tables().is_empty()
         {
             return Err(
@@ -1254,6 +1279,7 @@ impl ControlPlane {
             | SqlStatement::DropSchema { .. }
             | SqlStatement::AlterTable { .. }
             | SqlStatement::RenameTable { .. }
+            | SqlStatement::Delete { .. }
             | SqlStatement::NoOp { .. }) => return Ok(Some(PreparedStatement::Direct(direct))),
         };
         self.prepare_logical_plan(logical, sink, explain, capture, session)

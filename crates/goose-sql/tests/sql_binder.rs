@@ -450,7 +450,6 @@ fn long_additive_chains_bind_ordinary_and_interval_operands() {
 fn unsupported_statements_report_the_operation_without_echoing_values() {
     let catalog = test_catalog();
     for (sql, hint) in [
-        ("DELETE FROM t WHERE secret = 'private'", "Row-level"),
         ("UPDATE t SET secret = 'private'", "Row-level"),
         (
             "MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET secret='private'",
@@ -467,6 +466,9 @@ fn unsupported_statements_report_the_operation_without_echoing_values() {
         assert!(err.message.starts_with(hint), "{sql}: {err}");
         assert!(!err.message.contains("private"), "{err}");
     }
+    let del_err = sql_to_plan("DELETE FROM t WHERE secret = 'private'", &catalog).unwrap_err();
+    assert_eq!(del_err.code, ErrorCode::TableNotFound);
+    assert!(!del_err.message.contains("private"), "{del_err}");
 }
 
 struct TestCatalog {

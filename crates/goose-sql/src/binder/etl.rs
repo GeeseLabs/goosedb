@@ -270,6 +270,125 @@ impl SqlBinder<'_> {
         Ok(path)
     }
 
+    pub(super) fn bind_delete(
+        &mut self,
+        name: &ObjectName,
+        alias: Option<&crate::syntax::ast::Ident>,
+        selection: Option<&crate::syntax::ast::Expr>,
+    ) -> exn::Result<SqlStatement, SqlError> {
+        self.provider.validate_source_read()?;
+        let table_name = self.resolve_table_reference(name)?;
+        let target = self.resolve_insert_target(&table_name)?;
+        if target.format != SinkFormat::Iceberg {
+            exn::bail!(SqlError::invalid_sql(
+                "Row-level DELETE is currently supported only on Iceberg tables"
+            ));
+        }
+        let base_schema = self
+            .provider
+            .table_schema_checked(&table_name)?
+            .ok_or_else(|| {
+                SqlError::table_not_found(self.provider.missing_table_message(&table_name))
+            })?;
+        let visible_len = base_schema.len();
+        let mut suffix = 0usize;
+        let (file_col, pos_col) = loop {
+            let f = if suffix == 0 {
+                "__goose_dml_file".to_owned()
+            } else {
+                format!("__goose_dml_file_{suffix}")
+            };
+            let p = if suffix == 0 {
+                "__goose_dml_pos".to_owned()
+            } else {
+                format!("__goose_dml_pos_{suffix}")
+            };
+            let collides = |c: &str| {
+                base_schema
+                    .fields
+                    .iter()
+                    .any(|fld| fld.name.eq_ignore_ascii_case(c))
+            };
+            if !collides(&f) && !collides(&p) {
+                break (f, p);
+            }
+            suffix += 1;
+        };
+
+        let mut scan_fields = base_schema.fields.clone();
+        scan_fields.push(Field::new(&file_col, DataType::Utf8, false));
+        scan_fields.push(Field::new(&pos_col, DataType::Int64, false));
+        let scan_schema = Schema::new(scan_fields).with_global_ids();
+        let file_field = scan_schema.field(visible_len).clone();
+        let pos_field = scan_schema.field(visible_len + 1).clone();
+
+        let qualifier = alias
+            .map(declared_name)
+            .unwrap_or_else(|| table_name.clone());
+        let scan = LogicalPlan::TableScan(TableScanSpec::new(table_name.clone(), scan_schema));
+        let mut scope =
+            super::scope::BindScope::from_scan_schema(Some(qualifier), &scan.schema(), visible_len);
+        scope.cols.truncate(visible_len);
+        if alias.is_none() && name.0.len() > 1 {
+            let folded = table_name != super::expr::object_name_str(name);
+            let qualifiers = name
+                .0
+                .iter()
+                .map(|part| {
+                    if folded && part.quote_style.is_none() {
+                        part.value.to_ascii_lowercase()
+                    } else {
+                        part.value.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            for col in &mut scope.cols {
+                col.qualifier_parts.clone_from(&qualifiers);
+                col.qualifier_suffixes = true;
+            }
+        }
+        let filtered = if let Some(pred) = selection {
+            self.bind_where_filter(scan, pred, &scope, &Default::default())
+                .map_err(|err| SqlError::at_span(err, pred.span))?
+        } else {
+            scan
+        };
+
+        let file_id = file_field
+            .id
+            .ok_or_else(|| SqlError::invalid_sql("Missing locator file column ID"))?;
+        let pos_id = pos_field
+            .id
+            .ok_or_else(|| SqlError::invalid_sql("Missing locator pos column ID"))?;
+        let proj_exprs = vec![
+            Expr::Column {
+                id: file_id,
+                qualifier: None,
+                name: file_field.name.clone(),
+                data_type: DataType::Utf8,
+            },
+            Expr::Column {
+                id: pos_id,
+                qualifier: None,
+                name: pos_field.name.clone(),
+                data_type: DataType::Int64,
+            },
+        ];
+        let proj_schema = Schema::new(vec![file_field, pos_field]);
+        let plan = LogicalPlan::Project {
+            input: Box::new(filtered),
+            exprs: proj_exprs,
+            schema: proj_schema,
+        };
+        Ok(SqlStatement::Delete {
+            table: table_name,
+            file_col,
+            pos_col,
+            plan,
+            explain: None,
+        })
+    }
+
     pub(super) fn bind_insert(
         &mut self,
         name: &ObjectName,

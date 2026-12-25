@@ -54,6 +54,11 @@ pub enum Statement {
         source: Box<Query>,
         overwrite: bool,
     },
+    Delete {
+        table: ObjectName,
+        alias: Option<Ident>,
+        selection: Option<Expr>,
+    },
     Drop {
         names: Vec<ObjectName>,
         temporary: bool,

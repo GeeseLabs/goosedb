@@ -37,11 +37,15 @@ impl SessionContext {
             SqlStatement::Query(plan) => plan.schema(),
             SqlStatement::Sink { .. } => goose_ir::SinkSpec::output_schema(),
             SqlStatement::LoadSample(_) => goose_sql::load_sample_result_schema(),
-            SqlStatement::Explain { .. } => Schema::new(vec![goose_ir::Field::new(
+            SqlStatement::Explain { .. }
+            | SqlStatement::Delete {
+                explain: Some(_), ..
+            } => Schema::new(vec![goose_ir::Field::new(
                 "plan",
                 goose_ir::DataType::Utf8,
                 false,
             )]),
+            SqlStatement::Delete { explain: None, .. } => ddl_status_schema(),
             SqlStatement::DynamicPivot(_) => exn::bail!(DataFrameError::invalid_sql(
                 "The output columns of a dynamic PIVOT require execution"
             )),
