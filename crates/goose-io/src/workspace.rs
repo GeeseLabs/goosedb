@@ -155,6 +155,9 @@ pub struct WorkspaceLimits {
     #[schemars(schema_with = "tooling::byte_size_schema")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_cell_input_bytes: Option<usize>,
+    #[schemars(range(min = 1))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_recursion_depth: Option<u64>,
 }
 
 pub type SourceLimits = WorkspaceLimits;

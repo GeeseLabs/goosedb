@@ -345,6 +345,7 @@ impl<'a> Session<'a> {
             }
             let (kind, message) = self.wire.message(MAX_FRAME_BYTES).await?;
             if kind == b'X' {
+                self.wire.flush().await?;
                 return Ok(());
             }
             if self.skip_to_sync && kind != b'S' {
@@ -638,7 +639,18 @@ impl<'a> Session<'a> {
 
     async fn plane(&mut self) -> Result<ControlPlane, Fault> {
         if let Some(plane) = &self.plane {
-            return Ok(plane.clone());
+            if plane.is_draining() {
+                self.plane = None;
+                return Err(Fault::Fatal(PgError::new(
+                    "57P01",
+                    "The server is shutting down",
+                )));
+            }
+            let caller_expired = plane.caller.as_ref().is_some_and(|c| c.is_expired());
+            if !caller_expired && self.shared.control.is_generation_current(plane) {
+                return Ok(plane.clone());
+            }
+            self.plane = None;
         }
         // A token revoked by a reload, or a JWT that expired, ends the session.
         let plane = authorize(&self.shared.control, self.client.bearer.as_deref())
@@ -704,7 +716,7 @@ impl<'a> Session<'a> {
         let control = plane.clone();
         let submitted = spawn_checked("Query submission failed", move || {
             let access = Access::classify(&request)?;
-            if request.read_only && access == Access::Write {
+            if request.read_only && access.is_write() {
                 return Ok(None);
             }
             let job = control.jobs.submit(control.clone(), request)?;
@@ -741,7 +753,12 @@ impl<'a> Session<'a> {
                     .map_err(|e| exn::Exn::new(ControlError::from(e)))?;
                 Some(types::columns(&schema))
             }
-            Access::Write => None,
+            Access::WriteReturningRows if !job.columns.is_empty() => {
+                let schema = crate::jobs::logical_schema(&job.columns)
+                    .map_err(|e| exn::Exn::new(ControlError::from(e)))?;
+                Some(types::columns(&schema))
+            }
+            Access::Write | Access::WriteReturningRows => None,
         };
         Ok(Results {
             tag: write_tag(sql, &job),
@@ -892,7 +909,7 @@ impl<'a> Session<'a> {
         }
         self.check_transaction(None)?;
         let active = self.registration.begin();
-        let row_counts = row_count_parameters(&prepared.sql);
+        let row_counts = goose_sql::row_count_parameters(&prepared.sql);
         if prepared.parameters.contains(&0) {
             self.infer_parameters(&active, &prepared.sql, &mut prepared.parameters)
                 .await?;
@@ -900,10 +917,12 @@ impl<'a> Session<'a> {
         // Bare NULLs bind anywhere, so each open type is found independently of the others.
         let mut values = BTreeMap::new();
         for (i, oid) in prepared.parameters.iter_mut().enumerate() {
-            let value = if row_counts.contains(&(i + 1)) {
-                if *oid == 0 {
-                    *oid = types::INT8;
-                }
+            let value = if row_counts.contains(&(i + 1)) && *oid == 0 {
+                *oid = types::INT8;
+                json!(1)
+            } else if row_counts.contains(&(i + 1))
+                && matches!(*oid, types::INT2 | types::INT4 | types::INT8)
+            {
                 json!(1)
             } else if *oid == 0 {
                 Value::Null
@@ -1027,16 +1046,24 @@ impl<'a> Session<'a> {
         let request = self.request(refusal.as_ref(), sql, params);
         let planned = spawn_checked("Query planning failed", move || {
             let access = Access::classify(&request)?;
-            if request.read_only && access == Access::Write {
+            if request.read_only && access.is_write() {
                 return Ok(None);
             }
             let preview = plane.jobs.dry_run(&plane, request)?;
             Ok(Some(match access {
                 Access::Read => types::columns(&preview.schema),
-                Access::Write => Vec::new(),
+                Access::WriteReturningRows if !preview.schema.fields.is_empty() => {
+                    types::columns(&preview.schema)
+                }
+                Access::Write | Access::WriteReturningRows => Vec::new(),
             }))
         });
-        let planned = planned.await?;
+        let planned = tokio::select! {
+            res = planned => res?,
+            () = self.wire.disconnected() => {
+                return Err(Fault::Io(ErrorKind::ConnectionAborted.into()));
+            }
+        };
         if active.cancelled() {
             return Err(PgError::cancelled().into());
         }
@@ -1044,6 +1071,7 @@ impl<'a> Session<'a> {
     }
 
     async fn bind(&mut self, mut message: Message) -> Result<(), Fault> {
+        let _ = self.plane().await?;
         let (portal, name) = (message.text()?, message.text()?);
         let mut prepared = self
             .statements
@@ -1068,7 +1096,7 @@ impl<'a> Session<'a> {
             self.resolve(&mut prepared).await?;
             self.statements.insert(name, prepared.clone());
         }
-        let row_counts = row_count_parameters(&prepared.sql);
+        let row_counts = goose_sql::row_count_parameters(&prepared.sql);
         let mut values = BTreeMap::new();
         let mut value_bytes = 0;
         for i in 0..count {
@@ -1085,7 +1113,10 @@ impl<'a> Session<'a> {
             }
             value_bytes += raw.as_ref().map_or(0, |raw| raw.len());
             let mut value = types::decode_parameter(oid, binary, raw.as_deref())?;
-            if row_counts.contains(&(i + 1)) {
+            if row_counts.contains(&(i + 1))
+                && (prepared.declared[i] == 0
+                    || matches!(oid, types::INT2 | types::INT4 | types::INT8))
+            {
                 value = types::row_count(value);
             }
             values.insert((i + 1).to_string(), value);
@@ -1198,15 +1229,26 @@ impl<'a> Session<'a> {
 enum Access {
     Read,
     Write,
+    WriteReturningRows,
 }
 
 impl Access {
+    fn is_write(self) -> bool {
+        !matches!(self, Self::Read)
+    }
+
     /// Invalid SQL counts as a read, and the job then reports the error.
     fn classify(request: &JobRequest) -> exn::Result<Self, ControlError> {
         let sql = crate::jobs::bind_params(&request.sql, &request.params)?;
         let write = goose_sql::validate_read_only_sql(&sql).is_err()
             && goose_sql::validate_sql_syntax(&sql).is_ok();
-        Ok(if write { Self::Write } else { Self::Read })
+        Ok(if !write {
+            Self::Read
+        } else if goose_sql::sql_write_returns_rows(&sql) {
+            Self::WriteReturningRows
+        } else {
+            Self::Write
+        })
     }
 }
 
@@ -1470,24 +1512,4 @@ fn cast_hint(mut before: &str, mut after: &str) -> Option<u32> {
             .split(|c: char| !c.is_ascii_alphanumeric())
             .next()?,
     )
-}
-
-/// One-based indexes of the parameters written directly after `LIMIT` or `OFFSET`.
-fn row_count_parameters(sql: &str) -> Vec<usize> {
-    let words: Vec<&str> = sql.split_whitespace().collect();
-    words
-        .windows(2)
-        .filter(|pair| {
-            ["LIMIT", "OFFSET"]
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case(pair[0]))
-        })
-        .filter_map(|pair| {
-            let digits = pair[1].strip_prefix('$')?;
-            let end = digits
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(digits.len());
-            digits[..end].parse().ok()
-        })
-        .collect()
 }

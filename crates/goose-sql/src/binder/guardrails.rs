@@ -91,3 +91,40 @@ fn is_read_only_set_expr(expr: &SetExpr) -> bool {
         }
     }
 }
+
+/// Returns true when a write-classified SQL statement produces tabular output rows (such as
+/// `EXPLAIN ANALYZE <DML>` or `OPTIMIZE TABLE`) that protocol adapters like PGWire should stream
+/// as a `RowDescription` + `DataRow` result set rather than discarding.
+pub fn sql_write_returns_rows(sql: &str) -> bool {
+    let Ok(stmt) = crate::syntax::parser::parse(sql) else {
+        return false;
+    };
+    matches!(stmt, Statement::Explain { .. })
+        || matches!(
+            stmt,
+            Statement::Catalog(c) if matches!(c.as_ref(), goose_parser::catalog::CatalogCommand::Optimize { .. })
+        )
+}
+
+/// One-based indexes of positional `$N` parameters appearing directly after `LIMIT` or `OFFSET`,
+/// derived from the SQL lexer so comments and string literals are never misclassified.
+pub fn row_count_parameters(sql: &str) -> Vec<usize> {
+    let Ok(tokens) = goose_parser::lex(sql) else {
+        return Vec::new();
+    };
+    let significant: Vec<_> = tokens
+        .into_iter()
+        .filter(|tok| tok.kind != goose_parser::Kind::Trivia)
+        .collect();
+    significant
+        .windows(2)
+        .filter(|pair| {
+            pair[0].kind == goose_parser::Kind::Word
+                && ["LIMIT", "OFFSET"]
+                    .iter()
+                    .any(|kw| pair[0].text.eq_ignore_ascii_case(kw))
+                && pair[1].kind == goose_parser::Kind::Parameter
+        })
+        .filter_map(|pair| pair[1].text.strip_prefix('$')?.parse::<usize>().ok())
+        .collect()
+}

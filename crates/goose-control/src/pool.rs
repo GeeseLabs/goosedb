@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -185,6 +186,9 @@ struct ActiveLease {
 pub struct State {
     pub clock: goose_ir::WfqClock,
     pub pending: BTreeMap<String, Waiting>,
+    tenant_queues: BTreeMap<String, BTreeSet<(u64, String)>>,
+    since_order: BTreeSet<(Instant, String)>,
+    waiters: BTreeMap<String, Arc<Condvar>>,
     active_leases: BTreeMap<String, ActiveLease>,
     leased_slots: BTreeMap<String, usize>,
     leased_memory: BTreeMap<String, u64>,
@@ -197,6 +201,9 @@ impl Default for State {
         Self {
             clock: goose_ir::WfqClock::new(1000),
             pending: Default::default(),
+            tenant_queues: Default::default(),
+            since_order: Default::default(),
+            waiters: Default::default(),
             active_leases: Default::default(),
             leased_slots: Default::default(),
             leased_memory: Default::default(),
@@ -207,11 +214,63 @@ impl Default for State {
 }
 
 impl State {
+    fn enqueue_waiter(&mut self, id: String, waiting: Waiting, wake: Arc<Condvar>) {
+        self.tenant_queues
+            .entry(waiting.tenant.id().to_owned())
+            .or_default()
+            .insert((waiting.bytes, id.clone()));
+        self.since_order.insert((waiting.since, id.clone()));
+        self.waiters.insert(id.clone(), wake);
+        self.pending.insert(id, waiting);
+    }
+
+    fn dequeue_waiter(&mut self, id: &str) {
+        self.waiters.remove(id);
+        if let Some(waiting) = self.pending.remove(id) {
+            let tenant_id = waiting.tenant.id();
+            if let Some(queue) = self.tenant_queues.get_mut(tenant_id) {
+                queue.remove(&(waiting.bytes, id.to_owned()));
+                if queue.is_empty() {
+                    self.tenant_queues.remove(tenant_id);
+                }
+            }
+            self.since_order.remove(&(waiting.since, id.to_owned()));
+        }
+    }
+
     fn head(&self) -> Option<&str> {
         self.head_at(Instant::now())
     }
 
     pub fn head_at(&self, now: Instant) -> Option<&str> {
+        if self.waiters.len() == self.pending.len() {
+            let mut aged_head: Option<&str> = None;
+            for (since, id) in &self.since_order {
+                if now.saturating_duration_since(*since) < Duration::from_secs(30) {
+                    break;
+                }
+                if aged_head.is_none_or(|cur| id.as_str() < cur) {
+                    aged_head = Some(id.as_str());
+                }
+            }
+            if aged_head.is_some() {
+                return aged_head;
+            }
+            return self
+                .tenant_queues
+                .iter()
+                .filter_map(|(tenant_id, queue)| {
+                    let (bytes, id) = queue.first()?;
+                    Some((
+                        self.clock.vruntime(tenant_id),
+                        tenant_id.as_str(),
+                        *bytes,
+                        id.as_str(),
+                    ))
+                })
+                .min()
+                .map(|(_, _, _, id)| id);
+        }
         self.pending
             .iter()
             .min_by_key(|(id, waiting)| {
@@ -299,7 +358,7 @@ impl Drop for Registration<'_> {
             return;
         }
         let mut s = self.pool.state.lock();
-        s.pending.remove(&self.job_id);
+        s.dequeue_waiter(&self.job_id);
         s.clock.deactivate(self.tenant);
         self.pool.notify(&mut s);
     }
@@ -400,7 +459,18 @@ impl Pool {
 
     fn notify(&self, state: &mut State) {
         state.epoch = state.epoch.wrapping_add(1);
-        self.changed.notify_all();
+        if state.stopped || state.waiters.len() != state.pending.len() {
+            for wake in state.waiters.values() {
+                wake.notify_all();
+            }
+            self.changed.notify_all();
+            return;
+        }
+        if let Some(head_id) = state.head()
+            && let Some(wake) = state.waiters.get(head_id)
+        {
+            wake.notify_one();
+        }
     }
 
     pub fn wake(&self) {
@@ -808,16 +878,18 @@ impl Pool {
             job_id: id.into(),
             armed: false,
         };
+        let my_wake = Arc::new(Condvar::new());
         let mut state = self.state.lock();
         state.clock.activate(&tenant);
         registration.armed = true;
-        state.pending.insert(
+        state.enqueue_waiter(
             id.into(),
             Waiting {
                 tenant: tenant.clone(),
                 bytes,
                 since: Instant::now(),
             },
+            Arc::clone(&my_wake),
         );
         self.notify(&mut state);
         let mut previous_status = None;
@@ -896,13 +968,12 @@ impl Pool {
                 }
                 previous_status = Some(JobState::Queued);
             }
-            self.changed
-                .wait_for(&mut state, Duration::from_millis(100));
+            my_wake.wait_for(&mut state, Duration::from_millis(100));
         };
         if !matches!(result, Ok(AcquireOutcome::Leased(_))) {
             state.clock.deactivate(&tenant);
         }
-        state.pending.remove(id);
+        state.dequeue_waiter(id);
         self.notify(&mut state);
         registration.armed = false;
         result

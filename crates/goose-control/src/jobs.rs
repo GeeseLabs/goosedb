@@ -1016,6 +1016,7 @@ pub struct JobOptions {
     pub history_dir: Option<PathBuf>,
     pub default_timeout_ms: Option<u64>,
     pub default_max_scan_bytes: Option<u64>,
+    pub default_max_recursion_depth: Option<u64>,
     pub max_inline_result_bytes: usize,
     pub max_upload_bytes: Option<u64>,
     pub max_cached_result_bytes: usize,
@@ -1189,6 +1190,7 @@ impl Default for JobOptions {
             history_dir: None,
             default_timeout_ms: None,
             default_max_scan_bytes: None,
+            default_max_recursion_depth: None,
             max_inline_result_bytes: 16 << 20,
             max_upload_bytes: None,
             max_cached_result_bytes: 64 << 20,
@@ -1502,6 +1504,8 @@ pub struct JobManager {
     hot: Arc<dyn JobStore>,
     active: Mutex<HashMap<String, Active>>,
     preflight_finished: parking_lot::Condvar,
+    prune_in_flight: AtomicBool,
+    last_prune_ms: AtomicU64,
 }
 struct DurableAttempt {
     writer: results::ResultWriter,
@@ -1716,7 +1720,34 @@ impl JobManager {
             coordinator_id,
             active: Mutex::default(),
             preflight_finished: parking_lot::Condvar::new(),
+            prune_in_flight: AtomicBool::new(false),
+            last_prune_ms: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn prune_expired_results(&self) {
+        self.results.prune_expired_files(&*self.store);
+    }
+
+    fn maybe_run_throttled_prune(&self, control: &ControlPlane) {
+        const PRUNE_INTERVAL_MS: u64 = 5_000;
+        let _context = control.global.enter();
+        let now_ms = control.global.monotonic_ns() / 1_000_000;
+        let prev = self.last_prune_ms.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < PRUNE_INTERVAL_MS {
+            return;
+        }
+        if self
+            .prune_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let _reset = PruneReset(&self.prune_in_flight);
+        self.last_prune_ms.store(now_ms.max(1), Ordering::Relaxed);
+        self.results.prune_expired_files(&*self.store);
+        self.uploads.prune();
     }
 
     pub fn max_concurrent_jobs(&self) -> usize {
@@ -2010,8 +2041,6 @@ impl JobManager {
             job.tenant_id,
         );
         reservation.published = true;
-        self.results.prune_expired_files(&*self.store);
-        self.uploads.prune();
         let timeout = deadline.remaining_ms();
         let Some(prepared) = prepared.filter(|_| timeout != Some(0)) else {
             job.finish_error(&StopReason::Timeout.error());
@@ -2591,6 +2620,13 @@ impl JobManager {
         if control.tenant.is_some() || req.tenant.is_default() {
             req.tenant = control.tenant();
         }
+        let mut workspace_recursion_ceiling = control
+            .catalog
+            .read_session()
+            .runtime_context()
+            .workspace_limits()
+            .max_recursion_depth
+            .filter(|&v| v > 0);
         if let Some(spec) = &req.workspace {
             let limits = goose_dataframe::context::workspace_limits(spec);
             req.limits.timeout_ms = ceiling(req.limits.timeout_ms, limits.timeout_ms);
@@ -2605,12 +2641,48 @@ impl JobManager {
                         .and_then(std::num::NonZeroU32::new),
                 )
                 .min();
+            workspace_recursion_ceiling = workspace_recursion_ceiling
+                .into_iter()
+                .chain(limits.max_recursion_depth.filter(|&v| v > 0))
+                .min();
         }
         let quota = &control.principal.quota;
         req.limits.timeout_ms = ceiling(req.limits.timeout_ms, quota.max_timeout_ms);
         req.limits.max_scan_bytes = ceiling(req.limits.max_scan_bytes, quota.max_scan_bytes);
         req.limits.memory_limit = ceiling(req.limits.memory_limit, quota.max_memory_bytes);
-        control.session_overlay_with_tenant(req.tenant.clone())
+        let recursion_ceiling = quota
+            .max_recursion_depth
+            .filter(|&v| v > 0)
+            .into_iter()
+            .chain(
+                control
+                    .jobs
+                    .options
+                    .default_max_recursion_depth
+                    .filter(|&v| v > 0),
+            )
+            .chain(workspace_recursion_ceiling)
+            .min();
+        let restricted = req.read_only
+            || control.jobs.options.read_only
+            || control.auth_state().requires_auth()
+            || !control.principal.scopes.contains("query:write");
+        req.limits.max_recursion_depth = clamp_recursion_depth(
+            req.limits.max_recursion_depth,
+            recursion_ceiling,
+            restricted,
+        );
+        let overlay = control.session_overlay_with_tenant(req.tenant.clone());
+        let effective_ceiling = recursion_ceiling
+            .or_else(|| restricted.then_some(DEFAULT_RESTRICTED_MAX_RECURSION_DEPTH));
+        if let Some(cap) = effective_ceiling {
+            overlay
+                .catalog
+                .write_state()
+                .session
+                .clamp_max_recursion_depth(cap);
+        }
+        overlay
     }
 
     fn configure_session(
@@ -2714,6 +2786,8 @@ impl JobManager {
                 if let Err(e) = m.run(&control, &id, req, None, capture_final_read) {
                     log::debug!("Job {id}: {e}");
                 }
+                drop(_reservation);
+                m.maybe_run_throttled_prune(&control);
             }) {
                 return Err(ControlError::transport(format!(
                     "Failed to spawn query execution worker: {err}"
@@ -2753,7 +2827,11 @@ impl JobManager {
         let _slot = self
             .exec_pool
             .acquire_sync_slot(flag.as_deref(), deadline)?;
-        self.run(control, &record.job_id, req, max_rows, false)
+        let res = self.run(control, &record.job_id, req, max_rows, false);
+        drop(_slot);
+        drop(_reservation);
+        self.results.prune_expired_files(&*self.store);
+        res
     }
     fn update_active(
         &self,
@@ -3080,6 +3158,36 @@ fn ceiling(request: Option<u64>, configured: Option<u64>) -> Option<u64> {
     match (request, configured) {
         (Some(a), Some(b)) => Some(a.min(b)),
         _ => request.or(configured),
+    }
+}
+
+const DEFAULT_RESTRICTED_MAX_RECURSION_DEPTH: u64 = 10_000;
+
+/// Monotonically clamps a requested `max_recursion_depth` against server/principal ceilings.
+/// `0` (unlimited) is never permitted when a positive ceiling exists or in restricted sessions.
+fn clamp_recursion_depth(
+    requested: Option<u64>,
+    ceiling: Option<u64>,
+    restricted: bool,
+) -> Option<u64> {
+    let cap = ceiling
+        .filter(|&v| v > 0)
+        .or_else(|| restricted.then_some(DEFAULT_RESTRICTED_MAX_RECURSION_DEPTH));
+    match (requested, cap) {
+        (Some(0), Some(cap)) => Some(cap),
+        (Some(0), None) => Some(0),
+        (Some(req), Some(cap)) => Some(req.min(cap)),
+        (Some(req), None) => Some(req),
+        (None, Some(cap)) => Some(cap),
+        (None, None) => None,
+    }
+}
+
+struct PruneReset<'a>(&'a AtomicBool);
+
+impl Drop for PruneReset<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 pub fn bind_params(

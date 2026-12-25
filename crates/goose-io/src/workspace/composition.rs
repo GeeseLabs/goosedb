@@ -271,6 +271,7 @@ impl WorkspaceLimits {
         self.max_cell_input_rows = other.max_cell_input_rows.or(self.max_cell_input_rows);
         self.max_cell_input_bytes = other.max_cell_input_bytes.or(self.max_cell_input_bytes);
         self.max_inflight_reads = other.max_inflight_reads.or(self.max_inflight_reads);
+        self.max_recursion_depth = other.max_recursion_depth.or(self.max_recursion_depth);
     }
 }
 

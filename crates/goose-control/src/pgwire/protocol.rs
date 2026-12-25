@@ -37,6 +37,7 @@ pub(super) const MAX_FRAME_BYTES: usize = 16 << 20;
 const MAX_STARTUP_BYTES: usize = 10_000;
 const FLUSH_BYTES: usize = 64 << 10;
 const READ_BYTES: usize = 8 << 10;
+const MAX_LOOKAHEAD_BYTES: usize = 64 << 10;
 /// A client may pause while it works through a large result, but not indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Unread input discarded before closing, so that the final error is not lost to a reset.
@@ -303,12 +304,22 @@ impl Wire {
         Ok(Message(frame))
     }
 
-    /// Completes when the client closes its side. Pending input is the next request rather
-    /// than a disconnect, so this never completes while any is waiting.
-    pub async fn disconnected(&self) {
-        let mut probe = [0_u8; 1];
-        if matches!(self.stream.peek(&mut probe).await, Ok(n) if n > 0) {
-            std::future::pending::<()>().await;
+    /// Completes when the client closes its write half (TCP EOF) or errors.
+    /// Consumes up to `MAX_LOOKAHEAD_BYTES` into `self.input` (so a trailing `Terminate ('X')`
+    /// before socket close does not mask EOF), while preserving pipelined requests (such as
+    /// `[Query, Terminate]` sent before closing) intact in `self.input`.
+    pub async fn disconnected(&mut self) {
+        let mut buf = [0_u8; READ_BYTES];
+        loop {
+            let room = MAX_LOOKAHEAD_BYTES.saturating_sub(self.input.len());
+            if room == 0 {
+                std::future::pending::<()>().await;
+            }
+            let take = room.min(buf.len());
+            match self.stream.read(&mut buf[..take]).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => self.input.extend_from_slice(&buf[..n]),
+            }
         }
     }
 

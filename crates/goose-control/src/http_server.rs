@@ -153,6 +153,13 @@ impl ControlPlane {
                 .chain(limits.max_scan_bytes)
                 .min();
         }
+        if options.default_max_recursion_depth.is_none() {
+            quota.max_recursion_depth = quota
+                .max_recursion_depth
+                .into_iter()
+                .chain(limits.max_recursion_depth.filter(|&d| d > 0))
+                .min();
+        }
     }
 }
 
@@ -241,6 +248,7 @@ impl HttpControlServer {
                 }
                 _ = &mut sweep => {
                     self.control.jobs.uploads.prune();
+                    self.control.jobs.prune_expired_results();
                     sweep.set(http_delay(Duration::from_secs(60)));
                 }
                 _ = handlers.join_next(), if !handlers.is_empty() => {}

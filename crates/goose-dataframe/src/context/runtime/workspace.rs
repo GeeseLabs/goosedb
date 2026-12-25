@@ -96,6 +96,11 @@ pub fn workspace_limits(spec: &WorkspaceSpec) -> WorkspaceLimits {
             .into_iter()
             .chain(limit.max_inflight_reads)
             .min();
+        limits.max_recursion_depth = limits
+            .max_recursion_depth
+            .into_iter()
+            .chain(limit.max_recursion_depth)
+            .min();
     }
     limits
 }
