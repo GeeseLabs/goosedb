@@ -52,7 +52,9 @@ fn read_all_rows(table_dir: &std::path::Path) -> Vec<Vec<ScalarValue>> {
         StorageCredentials::default(),
     )
     .unwrap();
-    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     let mut rows = Vec::new();
     for m in morsels {
         for batch in src.read_morsel(&m, 1024).unwrap() {
@@ -114,7 +116,9 @@ fn stage_and_commit_unpartitioned_update_with_raii_cleanup() {
         .unwrap()
         .with_row_locator_columns("__file", "__pos")
         .unwrap();
-    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     let mut target_file = None;
     let mut target_pos = None;
     for m in morsels {
