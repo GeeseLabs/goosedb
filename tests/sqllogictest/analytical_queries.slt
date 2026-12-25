@@ -350,7 +350,7 @@ FROM a ORDER BY a.k
 8 false
 
 query TT nosort
-SELECT ROUND(VAR_POP(x),5)=0.25,ROUND(VAR_SAMP(x),5)=0.25012
+SELECT ROUND(VAR_POP(x),5)=0.25,ROUND(VAR_SAMP(x),5)=0.25012e0
 FROM (SELECT 1000000000e0+(i%2) AS x FROM range(2002) t(i)) z
 ----
 true true
