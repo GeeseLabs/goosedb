@@ -1101,6 +1101,60 @@ impl IcebergTableSource {
         self.next_row_id
     }
 
+    /// Appends two synthetic row-locator columns (`file_col: Utf8`, `pos_col: Int64`) exposing
+    /// each live row's manifest `file_path` and 0-based file row position across both Parquet and
+    /// `.goose` data files after all active delete vectors and equality deletes are applied.
+    pub fn with_row_locator_columns(
+        mut self,
+        file_col: &str,
+        pos_col: &str,
+    ) -> exn::Result<Self, IoError> {
+        use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
+        use crate::iceberg::writer::POS_DELETE_POS_FIELD_ID;
+
+        if file_col.is_empty() || pos_col.is_empty() || file_col.eq_ignore_ascii_case(pos_col) {
+            exn::bail!(IoError::invalid_sql(
+                "Iceberg row locator column names must be non-empty and distinct"
+            ));
+        }
+        for (id, name, dt, ice_ty) in [
+            (
+                POS_DELETE_FILE_PATH_FIELD_ID,
+                file_col,
+                DataType::Utf8,
+                "string",
+            ),
+            (POS_DELETE_POS_FIELD_ID, pos_col, DataType::Int64, "long"),
+        ] {
+            if self
+                .schema
+                .fields
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(name))
+                || self.id_to_col_idx.contains_key(&id)
+            {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Iceberg row locator column conflicts with existing schema field: {name}"
+                )));
+            }
+            let idx = self.schema.fields.len();
+            self.schema
+                .fields
+                .push(goose_ir::Field::new(name, dt, false));
+            self.ice_fields.push(IcebergField {
+                id,
+                name: name.into(),
+                required: true,
+                field_type: serde_json::json!(ice_ty),
+                doc: None,
+                initial_default: None,
+                write_default: None,
+            });
+            self.id_to_col_idx.insert(id, idx);
+        }
+        Ok(self)
+    }
+
     #[cfg(feature = "test-utils")]
     pub(crate) fn loaded_manifest_count(&self) -> usize {
         self.manifests_loaded.load(Ordering::Relaxed)
@@ -1675,6 +1729,13 @@ impl IcebergTableSource {
         let mut out = vec![None; self.schema.len()];
 
         for (&field_id, &col_idx) in &self.id_to_col_idx {
+            if matches!(
+                field_id,
+                crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID
+                    | crate::iceberg::writer::POS_DELETE_POS_FIELD_ID
+            ) {
+                continue;
+            }
             let dt = &self.schema.field(col_idx).data_type;
             let decode = |bounds: &HashMap<i32, Vec<u8>>| {
                 self.ice_fields[col_idx].decode_bound(bounds.get(&field_id)?, dt)
@@ -1893,6 +1954,13 @@ impl IcebergTableSource {
             return None;
         }
         let field = self.ice_fields.get(index)?;
+        if matches!(
+            field.id,
+            crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID
+                | crate::iceberg::writer::POS_DELETE_POS_FIELD_ID
+        ) {
+            return None;
+        }
         let ty = &self.schema.field(index).data_type;
         let decode = |bytes: &Vec<u8>| {
             if let Some(bits) = ty.integer_bits()

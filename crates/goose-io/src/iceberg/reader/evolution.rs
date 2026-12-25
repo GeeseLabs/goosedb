@@ -33,6 +33,8 @@ use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::stored_type::StoredType;
 use crate::iceberg::stored_type::check_parquet_column;
+use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
+use crate::iceberg::writer::POS_DELETE_POS_FIELD_ID;
 use crate::parquet_reader::extract_rg_col_stats_with_order;
 use crate::parquet_reader::map_parquet_type;
 use crate::stats::ColumnStats;
@@ -150,6 +152,20 @@ pub(crate) fn validate_iceberg_type_compat(
     }
 }
 
+fn row_locator_source(ice_field: &IcebergField, df: &DataFileEntry) -> Option<FileColumnSource> {
+    match ice_field.id {
+        POS_DELETE_FILE_PATH_FIELD_ID => Some(FileColumnSource::Constant(ScalarValue::Utf8(
+            df.file_path.clone(),
+        ))),
+        POS_DELETE_POS_FIELD_ID => Some(FileColumnSource::Lineage {
+            file_col_idx: None,
+            fallback: Some(0),
+            add_position: true,
+        }),
+        _ => None,
+    }
+}
+
 pub(super) fn build_file_column_mapping(
     meta: &ParquetMetaData,
     table_schema: &Schema,
@@ -177,6 +193,11 @@ pub(super) fn build_file_column_mapping(
         .zip(ice_fields.iter())
         .enumerate()
     {
+        if let Some(locator) = row_locator_source(ice_field, df) {
+            mapping.push(locator);
+            is_identity = false;
+            continue;
+        }
         if matches!(ice_field.id, ROW_ID | LAST_UPDATED_SEQUENCE) {
             let file_col_idx = pq_cols.iter().position(|col| {
                 let info = col.self_type().get_basic_info();
@@ -268,6 +289,11 @@ pub(super) fn build_goose_column_mapping(
         .zip(ice_fields.iter())
         .enumerate()
     {
+        if let Some(locator) = row_locator_source(ice_field, df) {
+            mapping.push(locator);
+            is_identity = false;
+            continue;
+        }
         if matches!(ice_field.id, ROW_ID | LAST_UPDATED_SEQUENCE) {
             let file_col_idx = by_id(ice_field.id);
             if file_col_idx.is_some_and(|ci| file_schema.field(ci).data_type != DataType::Int64) {
