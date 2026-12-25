@@ -108,10 +108,16 @@ pub async fn run(opts: Options) -> exn::Result<(), CliError> {
         let path = workspace::location(opts.workspace, None, true)?;
         let posture = crate::sql::local_workspace_posture(path.is_some(), explicit)?;
         let spec =
-            workspace::load_with_profile(path.as_deref(), opts.profile.as_deref(), posture).await?;
+            workspace::load_with_profile(path.as_deref(), opts.profile.as_deref(), posture.clone())
+                .await?;
         scan = scan.into_iter().chain(spec.limits.max_scan_bytes).min();
-        let db = Database::open(":memory:", DatabaseOptions::new().with_workspace(spec))
-            .map_err(CliError::from_dataframe)?;
+        let db = Database::open(
+            ":memory:",
+            DatabaseOptions::new()
+                .with_workspace(spec)
+                .with_trust_posture(posture),
+        )
+        .map_err(CliError::from_dataframe)?;
         let session = db
             .session(SessionOptions::new().with_read_only(read_only))
             .map_err(CliError::from_dataframe)?;

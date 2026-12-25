@@ -228,16 +228,27 @@ impl Resolve for HttpUrlPolicy {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DeniedLocations {
+    local_roots: Vec<PathBuf>,
+    remote_prefixes: Vec<String>,
+}
+
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocationPolicy {
     pub local: LocalPathPolicy,
     pub http: HttpUrlPolicy,
+    denied: Option<Box<DeniedLocations>>,
 }
 
 impl LocationPolicy {
     pub fn new(local: LocalPathPolicy, http: HttpUrlPolicy) -> Self {
-        Self { local, http }
+        Self {
+            local,
+            http,
+            denied: None,
+        }
     }
 
     pub fn with_local(mut self, local: LocalPathPolicy) -> Self {
@@ -250,16 +261,91 @@ impl LocationPolicy {
         self
     }
 
+    #[doc(hidden)]
+    pub fn with_denied_local_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        if !roots.is_empty() {
+            self.denied.get_or_insert_with(Default::default).local_roots = roots;
+        }
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_denied_remote_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        if !prefixes.is_empty() {
+            self.denied
+                .get_or_insert_with(Default::default)
+                .remote_prefixes = prefixes;
+        }
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn extend_denied_locations(&mut self, local_roots: &[PathBuf], remote_prefixes: &[String]) {
+        if local_roots.is_empty() && remote_prefixes.is_empty() {
+            return;
+        }
+        let denied = self.denied.get_or_insert_with(Default::default);
+        denied.local_roots.extend_from_slice(local_roots);
+        denied.remote_prefixes.extend_from_slice(remote_prefixes);
+    }
+
+    #[doc(hidden)]
+    pub fn denied_local_roots(&self) -> &[PathBuf] {
+        self.denied
+            .as_deref()
+            .map_or(&[], |d| d.local_roots.as_slice())
+    }
+
+    #[doc(hidden)]
+    pub fn denied_remote_prefixes(&self) -> &[String] {
+        self.denied
+            .as_deref()
+            .map_or(&[], |d| d.remote_prefixes.as_slice())
+    }
+
     pub fn confined(roots: Vec<PathBuf>) -> Self {
         Self {
             local: LocalPathPolicy::Confined { roots },
             http: HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback,
+            denied: None,
         }
+    }
+
+    fn check_denied_local_path(&self, path: &Path) -> exn::Result<(), IoError> {
+        let denied = self.denied_local_roots();
+        if denied.is_empty() {
+            return Ok(());
+        }
+        let resolved = LocalPathPolicy::resolve_path(path)?;
+        if denied.iter().any(|root| resolved.starts_with(root)) {
+            exn::bail!(IoError::access_denied(
+                "Access to coordinator internal storage is denied"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_denied_remote_uri(&self, location: &str) -> exn::Result<(), IoError> {
+        let denied = self.denied_remote_prefixes();
+        if denied.is_empty() {
+            return Ok(());
+        }
+        let loc = normalize_remote_prefix(location);
+        for prefix in denied {
+            let root = normalize_remote_prefix(prefix);
+            if remote_uri_within(&root, &loc) {
+                exn::bail!(IoError::access_denied(
+                    "Access to coordinator internal storage is denied"
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn check_read_path(&self, location: &str) -> exn::Result<(), IoError> {
         self.check_stdin_and_http(location)?;
         if crate::is_remote_uri(location) {
+            self.check_denied_remote_uri(location)?;
             return Ok(());
         }
         if crate::contains_glob(location) {
@@ -272,15 +358,19 @@ impl LocationPolicy {
             {
                 exn::bail!(IoError::access_denied("Parent traversal in local glob"));
             }
+            self.check_denied_local_path(Path::new(&root))?;
             return self.local.check_path(Path::new(&root));
         }
-        self.local
-            .check_path(&crate::local_path_from_location(location)?)
+        let path = crate::local_path_from_location(location)?;
+        self.check_denied_local_path(&path)?;
+        self.local.check_path(&path)
     }
 
     pub fn check_write_path(&self, location: &str) -> exn::Result<(), IoError> {
         self.check_stdin_and_http(location)?;
-        if !crate::is_remote_uri(location) {
+        if crate::is_remote_uri(location) {
+            self.check_denied_remote_uri(location)?;
+        } else {
             self.check_local_write_path(
                 &crate::local_path_from_location(location)?,
                 crate::goose_db::is_goose_location(location),
@@ -307,6 +397,7 @@ impl LocationPolicy {
                 "Local write target cannot be a symlink"
             ));
         }
+        self.check_denied_local_path(&absolute)?;
         let LocalPathPolicy::Confined { roots } = &self.local else {
             return Ok(());
         };
@@ -347,4 +438,39 @@ pub(crate) fn absolute_write_path(path: &Path) -> exn::Result<PathBuf, IoError> 
     std::path::absolute(path)
         .map(|absolute| absolute.components().collect())
         .map_err(|_| IoError::access_denied("Cannot resolve local write path safely").into())
+}
+
+fn normalize_remote_prefix(uri: &str) -> String {
+    let trimmed = uri.trim().split(['?', '#']).next().unwrap_or("").trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.trim_end_matches('/').to_owned();
+    };
+    let mut parts = rest.split('/');
+    let authority = parts.next().unwrap_or("").to_ascii_lowercase();
+    let mut normalized = Vec::new();
+    for seg in parts {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    let scheme_lc = scheme.to_ascii_lowercase();
+    if normalized.is_empty() {
+        format!("{scheme_lc}://{authority}")
+    } else {
+        format!("{scheme_lc}://{authority}/{}", normalized.join("/"))
+    }
+}
+
+fn remote_uri_within(root: &str, candidate: &str) -> bool {
+    if root.is_empty() || candidate.is_empty() {
+        return false;
+    }
+    candidate == root
+        || candidate
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }

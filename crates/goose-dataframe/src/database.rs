@@ -63,6 +63,8 @@ pub struct DatabaseOptions {
     pub allow_local_paths: bool,
     pub allowed_local_roots: Vec<PathBuf>,
     pub location_policy: Option<LocationPolicy>,
+    #[doc(hidden)]
+    pub trust_posture: Option<TrustPosture>,
 }
 
 impl DatabaseOptions {
@@ -116,6 +118,12 @@ impl DatabaseOptions {
         self.location_policy = Some(policy);
         self
     }
+
+    #[doc(hidden)]
+    pub fn with_trust_posture(mut self, posture: TrustPosture) -> Self {
+        self.trust_posture = Some(posture);
+        self
+    }
 }
 
 impl Default for DatabaseOptions {
@@ -130,6 +138,7 @@ impl Default for DatabaseOptions {
             allow_local_paths: true,
             allowed_local_roots: Vec::new(),
             location_policy: None,
+            trust_posture: None,
         }
     }
 }
@@ -242,14 +251,41 @@ impl Database {
                 .collect::<exn::Result<Vec<_>, DataFrameError>>()?;
             policy.local = goose_io::LocalPathPolicy::Confined { roots };
         }
-        let restricted = policy != LocationPolicy::default();
-        let posture = if restricted {
-            TrustPosture::RemoteUntrusted
-        } else {
-            TrustPosture::TrustedHost
+        let (mut restricted, posture) = match opts.trust_posture {
+            Some(TrustPosture::UntrustedProject { root }) => {
+                let canonical = goose_io::LocalPathPolicy::resolve_path(&root)
+                    .map_err(DataFrameError::from_io)?;
+                policy
+                    .local
+                    .check_path(&canonical)
+                    .map_err(DataFrameError::from_io)?;
+                policy.local = goose_io::LocalPathPolicy::Confined {
+                    roots: vec![canonical.clone()],
+                };
+                policy.http = goose_io::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback;
+                (true, TrustPosture::UntrustedProject { root: canonical })
+            }
+            Some(TrustPosture::RemoteUntrusted) => {
+                policy.local = goose_io::LocalPathPolicy::Confined { roots: Vec::new() };
+                policy.http = goose_io::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback;
+                (true, TrustPosture::RemoteUntrusted)
+            }
+            None | Some(TrustPosture::TrustedHost) => {
+                let restricted = policy != LocationPolicy::default();
+                let posture = if restricted {
+                    TrustPosture::RemoteUntrusted
+                } else {
+                    TrustPosture::TrustedHost
+                };
+                (restricted, posture)
+            }
         };
+        restricted |= policy != LocationPolicy::default();
         let mut ctx = SessionContext::with_config(config).with_location_policy(policy);
         let mut workspace = opts.workspace.unwrap_or_default();
+        if matches!(posture, TrustPosture::UntrustedProject { .. }) {
+            workspace.downgrade_untrusted_writes();
+        }
         if let Some(dsl) = opts.workspace_dsl {
             workspace =
                 WorkspaceSpec::parse_embedded(&dsl, &posture).map_err(DataFrameError::from_io)?;
@@ -377,6 +413,12 @@ impl Database {
             );
         }
         let state = Arc::new(QueryState::default());
+        let posture = match ctx.runtime_context().workspace_posture().cloned() {
+            Some(p @ TrustPosture::UntrustedProject { .. }) => p,
+            Some(TrustPosture::RemoteUntrusted) => TrustPosture::RemoteUntrusted,
+            _ if restricted => TrustPosture::RemoteUntrusted,
+            _ => TrustPosture::TrustedHost,
+        };
         Ok(Session {
             db: self.clone(),
             table_budget: TableBudget::new(&ctx),
@@ -386,11 +428,7 @@ impl Database {
                 .timeout
                 .map(|d| u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)),
             cancel_epoch: AtomicU64::new(0),
-            posture: if restricted {
-                TrustPosture::RemoteUntrusted
-            } else {
-                TrustPosture::TrustedHost
-            },
+            posture,
         })
     }
 }

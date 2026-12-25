@@ -421,3 +421,101 @@ async fn http_responses_always_include_security_headers() {
 
     server.stop().await;
 }
+
+#[test]
+fn session_overlay_filters_local_roots_by_rbac_and_denies_internal_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let public_dir = dir.path().join("public_mount");
+    let secret_dir = dir.path().join("secret_mount");
+    let internal_state = public_dir.join("_goose_state");
+    std::fs::create_dir_all(&internal_state).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+
+    let ws_toml = format!(
+        r#"
+[catalogs.pub_cat]
+type = "directory"
+uri = "{}"
+
+[catalogs.sec_cat]
+type = "directory"
+uri = "{}"
+"#,
+        public_dir.display(),
+        secret_dir.display()
+    );
+    let spec = goose_io::workspace::WorkspaceSpec::parse(&ws_toml).unwrap();
+
+    let mut rules = std::collections::BTreeMap::new();
+    rules.insert(
+        "pub_cat".to_owned(),
+        goose_control::CatalogAccessRule {
+            public: false,
+            allow_roles: vec!["analyst".to_owned()],
+            write_roles: vec![],
+        },
+    );
+    rules.insert(
+        "sec_cat".to_owned(),
+        goose_control::CatalogAccessRule {
+            public: false,
+            allow_roles: vec!["finance".to_owned()],
+            write_roles: vec![],
+        },
+    );
+    let access_policy = goose_control::CatalogAccessPolicy::deny_by_default(rules);
+
+    let control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        num_threads: 1,
+        allow_local_paths: false,
+        ..Default::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(16)),
+        JobOptions {
+            state_uri: Some("s3://bucket/_goose_state".into()),
+            scratch_dir: Some(internal_state.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    control.reload_workspace(None, Some(&spec)).unwrap();
+    control.set_access_policy(Some(access_policy));
+
+    let mut analyst_ctrl = control.clone();
+    let mut principal = (*analyst_ctrl.principal_mut_for_test()).as_ref().clone();
+    principal.roles = vec!["analyst".into()];
+    principal.scopes.clear();
+    principal.scopes.insert("query:read".into());
+    *analyst_ctrl.principal_mut_for_test() = Arc::new(principal);
+    let overlay = analyst_ctrl.session_overlay();
+    let loc_policy = overlay.catalog.location_policy();
+
+    // Permitted mount root is readable; unauthorized mount root is excluded from local_roots.
+    assert!(
+        loc_policy
+            .check_read_path(&public_dir.join("ok.parquet").to_string_lossy())
+            .is_ok()
+    );
+    assert!(
+        loc_policy
+            .check_read_path(&secret_dir.join("secret.parquet").to_string_lossy())
+            .is_err(),
+        "unauthorized mount local root must not be granted to session_overlay"
+    );
+    // Coordinator internal local scratch_dir nested under an authorized mount AND remote state_uri
+    // are both denied at the LocationPolicy boundary.
+    assert!(
+        loc_policy
+            .check_read_path(&internal_state.join("results/job.parquet").to_string_lossy())
+            .is_err(),
+        "coordinator internal scratch_dir must be denied even inside an authorized mount"
+    );
+    assert!(
+        loc_policy
+            .check_read_path("s3://bucket/_goose_state/results/job.parquet")
+            .is_err(),
+        "coordinator internal remote state_uri must be denied"
+    );
+}

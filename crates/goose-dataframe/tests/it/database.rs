@@ -1329,3 +1329,59 @@ fn concurrent_insert_and_drop_does_not_resurrect_table() {
     }
     let _ = std::fs::remove_dir_all(base);
 }
+
+#[test]
+fn untrusted_project_posture_confines_local_reads_and_blocks_writes_in_database_open() {
+    let outer = tempfile::tempdir().unwrap();
+    let project = outer.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let inside_csv = project.join("inside.csv");
+    let outside_csv = outer.path().join("outside_secret.csv");
+    std::fs::write(&inside_csv, "id\n7\n").unwrap();
+    std::fs::write(&outside_csv, "secret\n99\n").unwrap();
+
+    // Workspace omits `defaults.read_only` (`None`); `UntrustedProject` must confine reads
+    // to `project` and reject both outside reads and any write/COPY.
+    let spec = goose_io::workspace::WorkspaceSpec::parse(
+        r#"
+[tables.inside]
+uri = "./inside.csv"
+"#,
+    )
+    .unwrap();
+    let db = Database::open(
+        ":memory:",
+        DatabaseOptions::new()
+            .with_workspace(spec)
+            .with_trust_posture(goose_io::workspace::TrustPosture::UntrustedProject {
+                root: project.clone(),
+            }),
+    )
+    .unwrap();
+    let session = db.session(SessionOptions::default()).unwrap();
+
+    // Reading inside project root works.
+    let inside_sql = format!("SELECT id FROM '{}'", inside_csv.display());
+    assert_eq!(
+        rows(&session, &inside_sql),
+        vec![vec![ScalarValue::Int64(7)]]
+    );
+
+    // Reading outside project root via ad-hoc SQL is denied.
+    let outside_sql = format!("SELECT secret FROM '{}'", outside_csv.display());
+    let err = session
+        .query(&outside_sql, &[])
+        .err()
+        .expect("UntrustedProject must deny reading files outside project root");
+    assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
+
+    // Writes (COPY TO inside project) are denied because `defaults.read_only` was downgraded.
+    let out_file = project.join("escape.parquet");
+    let copy_sql = format!("COPY (SELECT 1 AS a) TO '{}'", out_file.display());
+    let err = session
+        .query(&copy_sql, &[])
+        .err()
+        .expect("UntrustedProject must deny writes even when defaults.read_only was omitted");
+    assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
+    assert!(!out_file.exists());
+}

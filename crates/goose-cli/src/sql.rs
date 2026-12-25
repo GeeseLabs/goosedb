@@ -378,8 +378,13 @@ async fn run_sql(
                 posture.clone(),
             )
             .await?;
-            let db = Database::open(":memory:", DatabaseOptions::new().with_workspace(spec))
-                .map_err(CliError::from_dataframe)?;
+            let db = Database::open(
+                ":memory:",
+                DatabaseOptions::new()
+                    .with_workspace(spec)
+                    .with_trust_posture(posture.clone()),
+            )
+            .map_err(CliError::from_dataframe)?;
             let local = LocalSql::new_with_posture(&db, posture)?;
             local.remote_async(&sql[range.clone()]).await?.ok_or_else(|| {
                 CliError::invalid_arg(
@@ -769,6 +774,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
         let global = goose_ir::GlobalContext::current();
         let mut db_opts = DatabaseOptions::new()
             .with_workspace(cfg.spec)
+            .with_trust_posture(cfg.posture.clone())
             .with_cache_settings(cache)
             .with_num_threads(num_threads);
         db_opts.scratch_dir = scratch_dir;

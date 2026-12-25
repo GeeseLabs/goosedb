@@ -585,10 +585,9 @@ impl WorkspaceSpec {
             || !self.dormant_auth.contains(name)
     }
 
-    pub(crate) fn downgrade_untrusted_writes(&mut self) {
-        if self.defaults.read_only == Some(false) {
-            self.defaults.read_only = Some(true);
-        }
+    #[doc(hidden)]
+    pub fn downgrade_untrusted_writes(&mut self) {
+        self.defaults.read_only = Some(true);
         for catalog in self.catalogs.values_mut() {
             match catalog {
                 CatalogSpec::Iceberg { read_only, .. }

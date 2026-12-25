@@ -504,6 +504,17 @@ pub fn io_storage_provider_with_spill(
 ) -> Arc<dyn WorkerStorageProvider> {
     let policy = crate::LocationPolicy::default()
         .with_http(crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback);
+    io_storage_provider_with_policy(spill_dir, remote_spill_uri, policy)
+}
+
+/// Returns a [`WorkerStorageProvider`] backed by `goose-io` enforcing an explicit
+/// [`crate::LocationPolicy`] (such as `LocationPolicy::confined(Vec::new())` for standalone
+/// workers that deny host local paths by default).
+pub fn io_storage_provider_with_policy(
+    spill_dir: Option<PathBuf>,
+    remote_spill_uri: Option<String>,
+    policy: crate::LocationPolicy,
+) -> Arc<dyn WorkerStorageProvider> {
     let credentials = StorageCredentials::default().with_location_policy(policy);
     Arc::new(
         IoStorageProvider::with_credentials(credentials)

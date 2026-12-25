@@ -704,6 +704,8 @@ impl ControlCatalog {
         &self,
         baseline: Arc<goose_dataframe::internal::RuntimeContext>,
         local_roots: &[PathBuf],
+        denied_local_roots: &[PathBuf],
+        denied_remote_prefixes: &[String],
         bootstrap: Option<&SessionContext>,
         server_session: bool,
     ) -> Self {
@@ -715,6 +717,7 @@ impl ControlCatalog {
         } else {
             false
         };
+        policy.extend_denied_locations(denied_local_roots, denied_remote_prefixes);
         let mut session = state
             .session
             .fork()

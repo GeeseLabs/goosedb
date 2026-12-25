@@ -234,3 +234,53 @@ fn log_config_precedence_and_json_layout() {
     assert_eq!(parsed["target"], "goose_control::http");
     assert_eq!(parsed["message"], "auth denied");
 }
+
+#[test]
+fn standalone_worker_defaults_to_confined_empty_local_roots() {
+    let parsed =
+        api::cli::parse_cli_from(["goose", "worker", "--join", "http://127.0.0.1:8080"]).unwrap();
+    let api::cli::Command::Worker(args) = parsed.command else {
+        panic!("expected Worker command");
+    };
+    let resolved = api::worker::resolve_worker_config(&args, &Default::default()).unwrap();
+    assert!(
+        !resolved.allow_local_paths,
+        "standalone worker must deny host local paths by default"
+    );
+
+    // Confined worker storage provider rejects decoding a local Parquet stage scan.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host_secret.parquet");
+    let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
+        "id",
+        goose_ir::DataType::Int64,
+        false,
+    )]);
+    let batch = goose_vector::RowVector::new(
+        std::sync::Arc::new(schema.clone()),
+        vec![
+            goose_vector::Vector::from_scalars(
+                &goose_ir::DataType::Int64,
+                &[goose_ir::ScalarValue::Int64(1)],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    goose_io::write_parquet_file(&path, &schema, &[batch], 1024).unwrap();
+    let src = goose_io::ParquetTableSource::open("secret", vec![path]).unwrap();
+    let payload = goose_vector::TableSource::encode_stage_source(&src, &[])
+        .unwrap()
+        .unwrap();
+
+    let provider = goose_io::io_storage_provider_with_policy(
+        None,
+        None,
+        goose_io::LocationPolicy::confined(Vec::new()),
+    );
+    let err = match provider.decode_stage_source("secret", &schema, &payload, Vec::new()) {
+        Ok(_) => panic!("confined worker storage provider must reject host local file stage scan"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code, goose_ir::ErrorCode::AccessDenied, "{err}");
+}

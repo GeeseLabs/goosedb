@@ -59,6 +59,7 @@ pub struct ResolvedWorkerConfig {
     pub(crate) shuffle_force_spill: bool,
     pub idle_exit: Option<Duration>,
     drain_timeout: Duration,
+    pub allow_local_paths: bool,
 }
 
 fn sanitize_worker_host(raw: &str) -> Option<String> {
@@ -180,6 +181,8 @@ pub fn resolve_worker_config(
     });
     let idle_exit = resolve_idle_exit(args.idle_exit, file.server.idle_exit)?;
     let drain_timeout = resolve_drain_timeout(args.drain_timeout, file.server.drain_timeout)?;
+    let allow_local_paths =
+        config::resolve_allow_local_paths(false, file.server.allow_local_paths.unwrap_or(false))?;
 
     Ok(ResolvedWorkerConfig {
         scratch_dir,
@@ -191,6 +194,7 @@ pub fn resolve_worker_config(
         shuffle_force_spill,
         idle_exit,
         drain_timeout,
+        allow_local_paths,
     })
 }
 
@@ -299,10 +303,20 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
     } else {
         None
     };
+    let worker_policy = if resolved.allow_local_paths {
+        goose_io::LocationPolicy::default()
+            .with_http(goose_io::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback)
+    } else {
+        goose_io::LocationPolicy::confined(Vec::new())
+    };
     let mut worker = WorkerNode::start_with_optional_observer(
         &bind.to_string(),
         exec_cfg,
-        goose_io::io_storage_provider_with_spill(worker_spill, resolved.remote_spill_uri.clone()),
+        goose_io::io_storage_provider_with_policy(
+            worker_spill,
+            resolved.remote_spill_uri.clone(),
+            worker_policy,
+        ),
         rpc_auth,
         observer,
     )
@@ -589,9 +603,19 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     } else {
         None
     };
+    let worker_policy = if resolved.allow_local_paths {
+        goose_io::LocationPolicy::default()
+            .with_http(goose_io::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback)
+    } else {
+        goose_io::LocationPolicy::confined(Vec::new())
+    };
     let mut worker = WorkerNode::start_tunnel_only(
         exec_cfg,
-        goose_io::io_storage_provider_with_spill(worker_spill, resolved.remote_spill_uri.clone()),
+        goose_io::io_storage_provider_with_policy(
+            worker_spill,
+            resolved.remote_spill_uri.clone(),
+            worker_policy,
+        ),
         rpc_auth,
         observer,
     )
