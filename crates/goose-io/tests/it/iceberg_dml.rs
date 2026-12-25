@@ -20,6 +20,7 @@ use goose_io::IcebergTableSource;
 use goose_io::IcebergTableWriter;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
+use goose_io::iceberg::DmlConflictPolicy;
 use goose_io::iceberg::IcebergCommitMode;
 use goose_io::iceberg::IcebergDmlPolicy;
 use goose_io::iceberg::IcebergDmlRequest;
@@ -760,6 +761,17 @@ fn dml_puffin_dv_retains_unchanged_data_manifests_in_o1_and_scales_flat() {
                 .collect();
             assert_eq!(retained_data, before_data_paths[1..]);
             assert!(after4_ml.iter().any(|m| m.manifest_path == dv1_manifest));
+
+            // Verify exact live row set after mixed Puffin DV + CoW + untouched manifest retention.
+            let expected_ids: Vec<i64> = (0..160)
+                .filter(|id| !matches!(id, 0 | 1 | 3 | 12))
+                .collect();
+            let mut actual_ids: Vec<i64> = scan_ids_and_locators(&table_dir)
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect();
+            actual_ids.sort_unstable();
+            assert_eq!(actual_ids, expected_ids);
         }
     }
 
@@ -813,8 +825,25 @@ fn dml_rebases_over_disjoint_concurrent_appends_and_rejects_non_append_conflicts
     }
     let s3 = s_head;
 
-    // A Puffin DV delete anchored to stale base_snapshot_id = S1 rebases cleanly onto S3!
+    // 1. Default `DmlConflictPolicy::Serializable` MUST fail closed on concurrent append to prevent
+    //    predicate phantoms and write skew (e.g. `DELETE WHERE ...` missing a concurrent `INSERT`).
+    let mut serializable_del = IcebergDmlRequest::new(s1);
+    serializable_del.policy.cow_rewrite_ratio = 1.0;
+    serializable_del
+        .deleted_positions
+        .insert(file_a.clone(), vec![1]);
+    assert_eq!(
+        commit_iceberg_dml_location(&loc, serializable_del, &creds)
+            .unwrap_err()
+            .code,
+        ErrorCode::CasConflict
+    );
+
+    // 2. Explicit `DmlConflictPolicy::Snapshot` rebases a Puffin DV delete cleanly from S1 onto S3
+    //    over disjoint pure appends.
     let mut del_req = IcebergDmlRequest::new(s1);
+    del_req.conflict_policy = DmlConflictPolicy::Snapshot;
+    del_req.base_spec_id = Some(0);
     del_req.policy.cow_rewrite_ratio = 1.0;
     del_req.deleted_positions.insert(file_a.clone(), vec![1]);
     let del_rep = commit_iceberg_dml_location(&loc, del_req, &creds).unwrap();
@@ -837,8 +866,9 @@ fn dml_rebases_over_disjoint_concurrent_appends_and_rejects_non_append_conflicts
         .collect();
     assert_eq!(live_ids, vec![1, 3, 4, 5, 101, 102, 201, 202]);
 
-    // Fail-closed 1: intervening DELETE snapshot (S4) blocks rebase from S3.
+    // Fail-closed 1: intervening DELETE snapshot (S4) blocks Snapshot rebase from S3.
     let mut stale_over_del = IcebergDmlRequest::new(s3);
+    stale_over_del.conflict_policy = DmlConflictPolicy::Snapshot;
     stale_over_del
         .deleted_positions
         .insert(file_a.clone(), vec![2]);
@@ -849,8 +879,23 @@ fn dml_rebases_over_disjoint_concurrent_appends_and_rejects_non_append_conflicts
         ErrorCode::CasConflict
     );
 
-    // Fail-closed 2: intervening schema evolution (ALTER TABLE ADD COLUMN) + append blocks rebase
-    // from S4.
+    // Fail-closed 2: default partition spec evolution (`base_spec_id` mismatch) fails closed with
+    // `CasConflict` even without concurrent data mutations.
+    let mut spec_mismatch = IcebergDmlRequest::new(s4);
+    spec_mismatch.conflict_policy = DmlConflictPolicy::Snapshot;
+    spec_mismatch.base_spec_id = Some(99);
+    spec_mismatch
+        .deleted_positions
+        .insert(file_a.clone(), vec![2]);
+    assert_eq!(
+        commit_iceberg_dml_location(&loc, spec_mismatch, &creds)
+            .unwrap_err()
+            .code,
+        ErrorCode::CasConflict
+    );
+
+    // Fail-closed 3: intervening schema evolution (ALTER TABLE ADD COLUMN) + append blocks
+    // Snapshot rebase from S4.
     goose_io::iceberg::writer::alter_table(
         &loc,
         &goose_ir::TableChange::AddColumn {
@@ -870,6 +915,7 @@ fn dml_rebases_over_disjoint_concurrent_appends_and_rejects_non_append_conflicts
     )
     .unwrap();
     let mut stale_over_schema = IcebergDmlRequest::new(s4);
+    stale_over_schema.conflict_policy = DmlConflictPolicy::Snapshot;
     stale_over_schema
         .deleted_positions
         .insert(file_a.clone(), vec![3]);
@@ -915,4 +961,110 @@ fn dml_rebases_over_disjoint_concurrent_appends_and_rejects_non_append_conflicts
             .code,
         ErrorCode::CasConflict
     );
+
+    // Fail-closed 4: concurrent snapshot whose summary reports `added-dvs = 1` (even if
+    // operation = "append" and `added-delete-files` is omitted) MUST fail Snapshot rebase.
+    {
+        let meta_path = table_dir.join("metadata/v6.metadata.json");
+        let meta_cur = goose_io::IcebergTableMetadata::load_from_table_dir(&table_dir).unwrap();
+        let cur_ver = std::fs::read_to_string(table_dir.join("metadata/version-hint.text"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap();
+        let cur_path = table_dir.join(format!("metadata/v{cur_ver}.metadata.json"));
+        let mut raw_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cur_path).unwrap()).unwrap();
+        let head_id = meta_cur.current_snapshot_id.unwrap();
+        let s_evolved = raw_json["snapshots"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["snapshot-id"].as_i64() == Some(head_id))
+            .unwrap();
+        let s4_schema = meta4.current_schema_id;
+        s_evolved["summary"]["added-dvs"] = serde_json::json!("1");
+        // Align schema-id so only `added-dvs` differs from a pure append.
+        s_evolved["schema-id"] = serde_json::json!(s4_schema);
+        raw_json["current-schema-id"] = serde_json::json!(s4_schema);
+        std::fs::write(&cur_path, serde_json::to_vec_pretty(&raw_json).unwrap()).unwrap();
+        let _ = meta_path;
+
+        let mut over_dv = IcebergDmlRequest::new(s4);
+        over_dv.conflict_policy = DmlConflictPolicy::Snapshot;
+        over_dv.deleted_positions.insert(file_a.clone(), vec![4]);
+        assert_eq!(
+            commit_iceberg_dml_location(&loc, over_dv, &creds)
+                .unwrap_err()
+                .code,
+            ErrorCode::CasConflict
+        );
+    }
+}
+
+#[test]
+fn dml_cow_preserves_sibling_files_in_multi_file_manifest() {
+    let dir = TestDir::new("dml_multi_file_manifest_siblings");
+    let table_dir = dir.path().join("tbl");
+    let staging = dir.path().join("stage");
+    std::fs::create_dir_all(&staging).unwrap();
+    let loc = table_dir.to_string_lossy().into_owned();
+    let creds = StorageCredentials::default();
+    let schema = locator_schema();
+
+    // Write initial snapshot, then commit 2 staged files in ONE snapshot so both files share
+    // a single multi-file manifest (`shared_manifest`).
+    let b0 = make_batch(&schema, &[0], &[0]);
+    IcebergTableWriter::write_table_v3(&table_dir, &schema, &[b0], None, 64, &[]).unwrap();
+    let (s0, ml0) = snapshot_manifest_list(&table_dir);
+    let untouched_manifest = ml0[0].manifest_path.clone();
+
+    let f1 = stage_file(&staging, "sib1.parquet", &schema, &[1, 2, 3], &[10, 20, 30]);
+    let f2 = stage_file(&staging, "sib2.parquet", &schema, &[4, 5, 6], &[40, 50, 60]);
+    let mut app = IcebergDmlRequest::new(s0);
+    app.added_files.push(f1);
+    app.added_files.push(f2);
+    let s1 = commit_iceberg_dml_location(&loc, app, &creds)
+        .unwrap()
+        .new_snapshot_id
+        .unwrap();
+    let (_, ml1) = snapshot_manifest_list(&table_dir);
+    let shared_manifest = ml1
+        .iter()
+        .find(|m| m.added_snapshot_id == s1)
+        .unwrap()
+        .manifest_path
+        .clone();
+    let m1_entries = goose_io::iceberg::manifest::read_manifest_file(&resolve_dml_uri(
+        &table_dir,
+        &shared_manifest,
+    ))
+    .unwrap();
+    assert_eq!(m1_entries.len(), 2, "expected 2-file shared manifest");
+    let target_file = m1_entries[0].data_file.file_path.clone();
+
+    // CoW-rewrite only the first file in `shared_manifest`: sibling file MUST survive in the
+    // rewritten manifest AND `untouched_manifest` MUST be retained verbatim.
+    let mut cow = IcebergDmlRequest::new(s1);
+    cow.policy.cow_rewrite_ratio = 0.0;
+    cow.deleted_positions.insert(target_file, vec![1]);
+    let rep = commit_iceberg_dml_location(&loc, cow, &creds).unwrap();
+    assert!(rep.committed && rep.deleted_rows == 1 && rep.cow_files_rewritten == 1);
+    verify_dml_table_with_spec(&table_dir);
+
+    let (_, ml2) = snapshot_manifest_list(&table_dir);
+    assert!(
+        ml2.iter().any(|m| m.manifest_path == untouched_manifest),
+        "untouched manifest must remain verbatim"
+    );
+    assert!(
+        !ml2.iter().any(|m| m.manifest_path == shared_manifest),
+        "dirty shared manifest must be replaced"
+    );
+    let mut live_ids: Vec<i64> = scan_ids_and_locators(&table_dir)
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    live_ids.sort_unstable();
+    assert_eq!(live_ids, vec![0, 1, 3, 4, 5, 6]);
 }

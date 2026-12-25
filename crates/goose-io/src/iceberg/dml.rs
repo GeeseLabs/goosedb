@@ -90,15 +90,34 @@ impl Default for IcebergDmlPolicy {
     }
 }
 
+/// Isolation level governing concurrent snapshot rebasing during Iceberg DML commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DmlConflictPolicy {
+    /// Default Iceberg `SERIALIZABLE` isolation: fail closed with `CasConflict` whenever
+    /// any concurrent snapshot committed past `base_snapshot_id` (preventing predicate
+    /// phantoms and write skew on `DELETE`/`UPDATE`/`MERGE`).
+    #[default]
+    Serializable,
+    /// Explicit Iceberg `SNAPSHOT` isolation: allow rebasing over intervening pure `append`
+    /// snapshots that preserve schema, partition spec, and target data files without adding
+    /// or removing any delete files.
+    Snapshot,
+}
+
 /// Atomic row-level Iceberg DML commit request anchored to `base_snapshot_id`.
 #[derive(Debug, Clone)]
 pub struct IcebergDmlRequest {
     pub base_snapshot_id: i64,
+    /// Optional partition spec ID observed when planning the DML (e.g. when staging
+    /// `added_files`). If set, any change to `metadata.default_spec_id` fails closed with
+    /// `CasConflict`.
+    pub base_spec_id: Option<i32>,
     /// Map of manifest `file_path` -> 0-based row positions to delete in that file.
     pub deleted_positions: BTreeMap<String, Vec<u64>>,
     /// Optional newly staged data files (from `UPDATE` or `MERGE`) committed in the same snapshot.
     pub added_files: Vec<IcebergStagedFile>,
     pub policy: IcebergDmlPolicy,
+    pub conflict_policy: DmlConflictPolicy,
     pub write_origin: WriteOriginWire,
 }
 
@@ -106,9 +125,11 @@ impl IcebergDmlRequest {
     pub fn new(base_snapshot_id: i64) -> Self {
         Self {
             base_snapshot_id,
+            base_spec_id: None,
             deleted_positions: BTreeMap::new(),
             added_files: Vec::new(),
             policy: IcebergDmlPolicy::default(),
+            conflict_policy: DmlConflictPolicy::Serializable,
             write_origin: WriteOriginWire::Adhoc,
         }
     }
@@ -164,13 +185,28 @@ fn is_puffin_dv(entry: &ManifestEntry) -> bool {
 }
 
 /// Verifies that every snapshot strictly between `base_snapshot_id` and `current_snapshot_id`
-/// is a disjoint pure `append` on the unchanged schema, returning the intervening snapshot IDs.
-/// Fails closed with `CasConflict` on any non-append operation, schema change, missing ancestor,
-/// or cycle.
+/// is a disjoint pure `append` on the unchanged schema, returning `(base_sequence_number,
+/// intervening_snapshot_ids)`. Fails closed with `CasConflict` on any non-append operation,
+/// delete-file mutation, schema change, missing ancestor, or cycle.
 fn validate_dml_rebase_over_appends(
     metadata: &IcebergTableMetadata,
     base_snapshot_id: i64,
-) -> exn::Result<HashSet<i64>, IoError> {
+) -> exn::Result<(i64, HashSet<i64>), IoError> {
+    const FORBIDDEN_NONZERO_SUMMARY_KEYS: &[&str] = &[
+        "deleted-data-files",
+        "added-delete-files",
+        "removed-delete-files",
+        "added-position-delete-files",
+        "removed-position-delete-files",
+        "added-equality-delete-files",
+        "removed-equality-delete-files",
+        "added-dvs",
+        "removed-dvs",
+        "added-position-deletes",
+        "removed-position-deletes",
+        "added-equality-deletes",
+        "removed-equality-deletes",
+    ];
     let Some(current_id) = metadata.current_snapshot_id else {
         exn::bail!(IoError::cas_conflict(format!(
             "Iceberg DML conflict: expected snapshot {base_snapshot_id}, found None"
@@ -199,7 +235,7 @@ fn validate_dml_rebase_over_appends(
     let mut cursor = Some(current_id);
     while let Some(snap_id) = cursor {
         if snap_id == base_snapshot_id {
-            return Ok(intervening);
+            return Ok((base_snap.sequence_number, intervening));
         }
         if !intervening.insert(snap_id) {
             exn::bail!(IoError::cas_conflict(
@@ -212,9 +248,9 @@ fn validate_dml_rebase_over_appends(
             )));
         };
         let is_pure_append = snap.summary.get("operation").map(String::as_str) == Some("append")
-            && summary_zero(snap, "deleted-data-files")
-            && summary_zero(snap, "added-delete-files")
-            && summary_zero(snap, "removed-delete-files")
+            && FORBIDDEN_NONZERO_SUMMARY_KEYS
+                .iter()
+                .all(|key| summary_zero(snap, key))
             && snap.schema_id == base_snap.schema_id;
         if !is_pure_append {
             exn::bail!(IoError::cas_conflict(format!(
@@ -237,8 +273,8 @@ fn manifest_eligible_for_retention(m: &ManifestListEntry, is_v3: bool) -> bool {
         && m.existing_rows_count.is_some_and(|n| n >= 0)
         && m.deleted_rows_count >= 0
         && (m.added_files_count > 0 || m.existing_files_count > 0);
-    let v3_row_id_ready = !is_v3 || m.content != 0 || m.first_row_id.is_some();
-    m.content <= 1 && m.manifest_length > 0 && counts_valid && v3_row_id_ready
+    let v3_row_id_ready = !is_v3 || (m.first_row_id.is_some() == (m.content == 0));
+    matches!(m.content, 0 | 1) && m.manifest_length > 0 && counts_valid && v3_row_id_ready
 }
 
 fn commit_with_backend(
@@ -280,12 +316,41 @@ fn commit_once(
 ) -> exn::Result<Attempt<IcebergDmlReport>, IoError> {
     let mut loaded_table =
         backend.load_for_write("No Iceberg table found", &request.write_origin)?;
-    let intervening_snaps =
-        if loaded_table.metadata.current_snapshot_id != Some(request.base_snapshot_id) {
-            validate_dml_rebase_over_appends(&loaded_table.metadata, request.base_snapshot_id)?
-        } else {
-            HashSet::new()
-        };
+    if let Some(expected_spec_id) = request.base_spec_id
+        && loaded_table.metadata.default_spec_id != expected_spec_id
+    {
+        exn::bail!(IoError::cas_conflict(format!(
+            "Iceberg DML conflict: default partition spec evolved from {expected_spec_id} to {}",
+            loaded_table.metadata.default_spec_id
+        )));
+    }
+    let rebase_ctx = if loaded_table.metadata.current_snapshot_id != Some(request.base_snapshot_id)
+    {
+        match request.conflict_policy {
+            DmlConflictPolicy::Serializable => {
+                exn::bail!(IoError::cas_conflict(format!(
+                    "Iceberg DML conflict: expected snapshot {}, found {:?} (Serializable isolation)",
+                    request.base_snapshot_id, loaded_table.metadata.current_snapshot_id
+                )));
+            }
+            DmlConflictPolicy::Snapshot => {
+                if !request.added_files.is_empty()
+                    && request.base_spec_id.is_none()
+                    && loaded_table.metadata.partition_specs.len() > 1
+                {
+                    exn::bail!(IoError::cas_conflict(
+                        "Iceberg DML conflict: cannot rebase staged added_files across evolved partition specs without base_spec_id"
+                    ));
+                }
+                Some(validate_dml_rebase_over_appends(
+                    &loaded_table.metadata,
+                    request.base_snapshot_id,
+                )?)
+            }
+        }
+    } else {
+        None
+    };
     let metadata = &mut loaded_table.metadata;
     let prev_snap = metadata
         .resolve_snapshot(None)?
@@ -295,15 +360,22 @@ fn commit_once(
     let (ir_schema, _) = iceberg_schema_to_ir(&active_schema)?;
     let partition_specs = partition_specs_map(metadata);
     let loaded = backend.load_snapshot_entries(metadata, &prev_snap)?;
-    if !intervening_snaps.is_empty()
-        && loaded.manifests.iter().any(|m| {
+    if let Some((base_seq, ref intervening_snaps)) = rebase_ctx {
+        let bad_manifest = loaded.manifests.iter().any(|m| {
             intervening_snaps.contains(&m.added_snapshot_id)
                 && (m.content != 0 || m.deleted_files_count != 0 || m.deleted_rows_count != 0)
-        })
-    {
-        exn::bail!(IoError::cas_conflict(
-            "Iceberg DML conflict: concurrent snapshot modified delete manifests or removed files"
-        ));
+        });
+        let new_delete_entries = loaded.deletes.iter().any(|d| {
+            d.effective_seq > base_seq
+                || d.entry
+                    .snapshot_id
+                    .is_some_and(|sid| intervening_snaps.contains(&sid))
+        });
+        if bad_manifest || new_delete_entries {
+            exn::bail!(IoError::cas_conflict(
+                "Iceberg DML conflict: concurrent snapshot modified delete manifests, legacy mixed manifests, or removed files"
+            ));
+        }
     }
     let ids = SnapshotVersionIds::allocate(metadata, loaded_table.prev_ver)?;
     backend.normalize_local_location(metadata)?;
@@ -343,13 +415,14 @@ fn commit_once(
             "Iceberg DML target data file is not live in base snapshot"
         ));
     }
-    if !intervening_snaps.is_empty()
+    if let Some((base_seq, ref intervening_snaps)) = rebase_ctx
         && loaded.data.iter().any(|d| {
             let key = backend.file_key(&base_uri, &d.entry.data_file.file_path);
             requested_by_key.contains_key(&key)
-                && d.entry
-                    .snapshot_id
-                    .is_some_and(|sid| intervening_snaps.contains(&sid))
+                && (d.effective_seq > base_seq
+                    || d.entry
+                        .snapshot_id
+                        .is_some_and(|sid| intervening_snaps.contains(&sid)))
         })
     {
         exn::bail!(IoError::cas_conflict(
