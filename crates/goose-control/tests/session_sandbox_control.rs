@@ -286,6 +286,53 @@ async fn pgwire_persists_connection_sandbox_and_blocks_quoted_reset_and_discard(
         "sandbox_read_only did not survive RESET ALL / DISCARD ALL: {rows:?}"
     );
 
+    // 5. Fresh connection: SET standard GUCs then SET sandbox_lock = true MUST freeze those
+    //    existing GUCs so RESET ALL / DISCARD ALL cannot relax them.
+    let mut stream2 = TcpStream::connect(addr).await.unwrap();
+    pg_send_startup(&mut stream2).await;
+    let (had_err, rows, err_msg) = pg_query(
+        &mut stream2,
+        "SET default_transaction_read_only = on; SET statement_timeout = '50ms'; SET max_recursion_depth = 5; SET sandbox_lock = true",
+    )
+    .await;
+    assert!(!had_err, "locking existing GUCs failed: {err_msg}");
+    assert!(
+        rows.iter()
+            .any(|r| r.len() == 3 && r[0] == "sandbox_read_only" && r[1] == "true" && r[2] == "t"),
+        "expected locked sandbox_read_only=true, got: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.len() == 3 && r[0] == "sandbox_timeout_ms" && r[1] == "50" && r[2] == "t"),
+        "expected locked sandbox_timeout_ms=50, got: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.len() == 3
+            && r[0] == "sandbox_max_recursion_depth"
+            && r[1] == "5"
+            && r[2] == "t"),
+        "expected locked sandbox_max_recursion_depth=5, got: {rows:?}"
+    );
+    for sql in ["RESET ALL", "DISCARD ALL"] {
+        let (had_err, _, msg) = pg_query(&mut stream2, sql).await;
+        assert!(!had_err, "{sql} failed unexpectedly: {msg}");
+    }
+    let (had_err, _, _) = pg_query(&mut stream2, "CREATE TABLE pwned3 (x INT)").await;
+    assert!(
+        had_err,
+        "CREATE TABLE succeeded after locking default_transaction_read_only + RESET ALL"
+    );
+    let (had_err, _, _) = pg_query(
+        &mut stream2,
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 50) SELECT MAX(n) FROM t",
+    )
+    .await;
+    assert!(
+        had_err,
+        "depth-50 recursion succeeded after locking max_recursion_depth=5 + RESET ALL"
+    );
+
+    drop(stream2);
     drop(stream);
     shutdown.request_shutdown();
     let _ = task.await;

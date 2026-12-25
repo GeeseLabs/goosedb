@@ -1259,6 +1259,28 @@ impl SessionContext {
         Ok(())
     }
 
+    pub(super) fn check_view_sources_policy(
+        &self,
+        name: &str,
+    ) -> exn::Result<(), goose_io::IoError> {
+        let policy = self.location_policy();
+        if !self.sandbox.deny_local && !policy.is_local_denied() {
+            return Ok(());
+        }
+        for dep in self.relation_sources(name) {
+            if let Some(src) = self.registered_source(&dep) {
+                self.check_registered_source_policy(&dep, src.as_ref())?;
+            } else if !is_information_schema_table(&dep)
+                && !goose_io::is_remote_uri(&dep)
+                && !dep.starts_with("goose_scan://")
+                && self.runtime_mount_for_table(&dep).is_none()
+            {
+                policy.check_read_path(&dep)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn sandbox_rows(&self) -> Vec<Vec<ScalarValue>> {
         self.sandbox.rows(self.sandbox_effective())
     }
@@ -1288,6 +1310,12 @@ impl SessionContext {
             self.clamp_max_recursion_depth(depth);
         }
         if self.sandbox.locked && self.config.max_recursion_iterations > 0 {
+            self.sandbox.max_recursion_depth = self
+                .sandbox
+                .max_recursion_depth
+                .into_iter()
+                .chain(Some(self.config.max_recursion_iterations))
+                .min();
             self.clamp_max_recursion_depth(self.config.max_recursion_iterations);
         }
     }

@@ -274,9 +274,44 @@ fn sandbox_deny_local_blocks_preregistered_local_tables_views_and_iceberg_metada
         "SELECT * FROM secret_view",
         "SELECT * FROM secret_ice",
         "SELECT * FROM secret_ice.snapshots",
+        "DESCRIBE secret_csv",
+        "DESCRIBE secret_view",
+        "DESCRIBE secret_ice",
+        "DESCRIBE secret_ice.snapshots",
     ] {
         let err = ctx.execute_etl_sql(sql).unwrap_err();
         assert_eq!(err.code, ErrorCode::AccessDenied, "{sql}: {err}");
+    }
+
+    // information_schema.columns and SHOW TABLES must not leak denied local tables or views.
+    let SqlOutput::Rows { batches, .. } = ctx
+        .execute_etl_sql("SELECT table_name FROM information_schema.columns")
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    for batch in batches {
+        for row in batch.active_indices() {
+            if let ScalarValue::Utf8(name) = batch.column(0).get_scalar(row) {
+                assert!(
+                    !matches!(name.as_str(), "secret_csv" | "secret_ice" | "secret_view"),
+                    "information_schema.columns leaked denied local table '{name}'"
+                );
+            }
+        }
+    }
+    let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql("SHOW TABLES").unwrap() else {
+        panic!("expected rows");
+    };
+    for batch in batches {
+        for row in batch.active_indices() {
+            if let ScalarValue::Utf8(name) = batch.column(0).get_scalar(row) {
+                assert!(
+                    !matches!(name.as_str(), "secret_csv" | "secret_ice"),
+                    "SHOW TABLES leaked denied local table '{name}'"
+                );
+            }
+        }
     }
 
     std::fs::remove_dir_all(dir).unwrap();

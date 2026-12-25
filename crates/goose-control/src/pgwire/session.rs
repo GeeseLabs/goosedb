@@ -715,6 +715,23 @@ impl<'a> Session<'a> {
         }
     }
 
+    fn freeze_persistent_settings_into(
+        &self,
+        sandbox: &mut goose_dataframe::context::SessionSandbox,
+    ) {
+        sandbox.read_only |= self.client.settings.read_only;
+        sandbox.timeout_ms = sandbox
+            .timeout_ms
+            .into_iter()
+            .chain(self.client.settings.timeout_ms)
+            .min();
+        sandbox.max_recursion_depth = sandbox
+            .max_recursion_depth
+            .into_iter()
+            .chain(self.client.settings.max_recursion_depth.filter(|&v| v > 0))
+            .min();
+    }
+
     fn request(
         &self,
         refusal: Option<&PgError>,
@@ -725,6 +742,14 @@ impl<'a> Session<'a> {
         request.params = params;
         request.read_only = refusal.is_some() || self.sandbox.read_only;
         request.sandbox = self.sandbox;
+        if matches!(
+            goose_sql::parse_context_sql(sql),
+            Ok(Some(goose_sql::ContextStatement::SetSandbox(
+                goose_sql::SandboxUpdate::Lock(true)
+            )))
+        ) {
+            self.freeze_persistent_settings_into(&mut request.sandbox);
+        }
         request.limits.timeout_ms = self
             .client
             .settings
@@ -746,6 +771,11 @@ impl<'a> Session<'a> {
 
     fn absorb_sandbox(&mut self, updated: goose_dataframe::context::SessionSandbox) {
         self.sandbox.merge(updated);
+        if self.sandbox.locked {
+            let mut frozen = self.sandbox;
+            self.freeze_persistent_settings_into(&mut frozen);
+            self.sandbox = frozen;
+        }
         self.client.settings.clamp_to_sandbox(&self.sandbox);
         if let Some(persistent) = &mut self.persistent {
             persistent.clamp_to_sandbox(&self.sandbox);
