@@ -59,9 +59,10 @@ use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
+use crate::iceberg::manifest::map_manifest_files;
 use crate::iceberg::manifest::normalize_partition_value;
 use crate::iceberg::manifest::read_manifest_list_at;
-use crate::iceberg::manifest::read_snapshot_manifest_at;
+use crate::iceberg::manifest::resolve_file_row_ids;
 use crate::iceberg::manifest::write_manifest_file_to_bytes_with_partition_schema;
 use crate::iceberg::manifest::write_manifest_file_with_partition_schema;
 use crate::iceberg::manifest::write_manifest_list_to_bytes;
@@ -600,7 +601,7 @@ pub(super) enum CatalogBase {
     S3Cas {
         target: S3CasTableTarget,
         credentials: StorageCredentials,
-        etag: String,
+        loaded: Box<goose_iceberg_catalog::s3_cas::LoadedTable>,
     },
     Rest(Box<RestCommit>),
 }
@@ -779,15 +780,15 @@ impl CompactBackend {
                             redact_uri(base_uri)
                         ))
                     })?;
-                let meta = catalog.load_goose_metadata(&loaded.pointer.metadata_location)?;
+                let meta = super::s3_cas_catalog::goose_metadata(&loaded)?;
                 (
                     loaded.pointer.metadata_version,
-                    loaded.pointer.metadata_location,
+                    loaded.pointer.metadata_location.clone(),
                     meta,
                     Some(CatalogBase::S3Cas {
                         target: target.clone(),
                         credentials: creds.clone(),
-                        etag: loaded.etag,
+                        loaded: Box::new(loaded),
                     }),
                 )
             }
@@ -856,7 +857,7 @@ impl CompactBackend {
     pub(super) fn publish_s3_cas_metadata(
         target: &S3CasTableTarget,
         credentials: &StorageCredentials,
-        expected_etag: &str,
+        loaded: &goose_iceberg_catalog::s3_cas::LoadedTable,
         metadata: &IcebergTableMetadata,
         prior_log: Option<(i64, String)>,
         origin: &WriteOriginWire,
@@ -866,10 +867,10 @@ impl CompactBackend {
             IoError::data_corruption(format!("Invalid Iceberg metadata for S3-CAS commit: {e}"))
         })?;
         let catalog = S3CasCatalogAdapter::open(&target.warehouse, credentials.clone())?;
-        catalog.commit_table_with_origin(
+        catalog.commit_table_from_loaded_with_origin(
             &target.namespace,
             &target.name,
-            expected_etag,
+            loaded,
             &parsed,
             origin,
         )?;
@@ -944,7 +945,12 @@ impl CompactBackend {
         let mlist = read_manifest_list_at(store, &ml_key)?;
         let mut data = Vec::new();
         let mut deletes = Vec::new();
-        for manifest in &mlist {
+        let keys = mlist
+            .iter()
+            .map(|m| self.resolve_key(table_location, &m.manifest_path))
+            .collect::<exn::Result<_, IoError>>()?;
+        for (manifest, mut entries) in mlist.iter().zip(map_manifest_files(store, keys, Ok)?) {
+            resolve_file_row_ids(&mut entries, manifest.content, manifest.first_row_id)?;
             // Group old and new files by the same typed tuple, including delete files.
             let spec = partition_spec(metadata, manifest.partition_spec_id)?;
             let lookup_schema = partition_lookup_schema(schema, &metadata.schemas, spec);
@@ -956,8 +962,7 @@ impl CompactBackend {
                     Some((&field.name, ty))
                 })
                 .collect();
-            let m_key = self.resolve_key(table_location, &manifest.manifest_path)?;
-            for mut entry in read_snapshot_manifest_at(store, &m_key, manifest, None)? {
+            for mut entry in entries {
                 if entry.status == 2 {
                     continue;
                 }
@@ -1392,11 +1397,11 @@ impl CatalogBase {
             Self::S3Cas {
                 target,
                 credentials,
-                etag,
+                loaded,
             } => CompactBackend::publish_s3_cas_metadata(
                 target,
                 credentials,
-                etag,
+                loaded,
                 metadata,
                 prior_log,
                 origin,

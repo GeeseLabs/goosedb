@@ -27,6 +27,8 @@ WHERE event_date = DATE '2026-12-24';
 
 需要回刷分区时使用 `INSERT OVERWRITE` 或 `COPY ... TO ... (OVERWRITE TRUE)`。若仓库中已有仅含 `v*.metadata.json` 的存量 Iceberg 目录，先执行一次 `REGISTER TABLE` 纳入目录指针管理再进行写入。
 
+使用 `COPY ... TO` 导出 Parquet 时，GooseDB 默认将每个 `Variant` 列写成一个带有 `LogicalType::Json` 标注的扁平 `BYTE_ARRAY` 列。数组和对象在该列中保留为 JSON 值。
+
 ## 2. 攒批写入、合并小文件与维护快照窗口
 
 Iceberg 每次写入语句都会生成独立快照与清单文件，因此**高频写入务必在客户端攒批**（例如每批 1,000+ 行仅需 ~0.13s，切勿逐行 `INSERT`）。

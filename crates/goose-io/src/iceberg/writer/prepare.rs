@@ -35,6 +35,7 @@ use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
+use crate::iceberg::manifest::map_manifest_files;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at;
 use crate::iceberg::metadata::IcebergSchema;
@@ -287,28 +288,29 @@ fn read_prior_append_state(
     let mut mlist = read_manifest_list_at(store, &ml_key)?;
     // A v1 manifest list may omit file and row counts (omitted file counts decode as -1).
     // Reconstruct every missing counter before carrying that manifest into a v2/v3 list.
-    for manifest in &mut mlist {
-        let needs_counts = manifest.added_files_count < 0
-            || manifest.existing_files_count < 0
-            || manifest.deleted_files_count < 0
-            || manifest.added_rows_count.is_none_or(|n| n < 0)
-            || manifest.existing_rows_count.is_none_or(|n| n < 0)
-            || manifest.deleted_rows_count < 0;
-        if !needs_counts {
-            continue;
-        }
-        let key = resolve_iceberg_location(
-            table_dir,
-            Some(&prev_meta.location),
-            &manifest.manifest_path,
-        );
+    let missing: Vec<_> = mlist
+        .iter_mut()
+        .filter(|manifest| {
+            manifest.added_files_count < 0
+                || manifest.existing_files_count < 0
+                || manifest.deleted_files_count < 0
+                || manifest.added_rows_count.is_none_or(|n| n < 0)
+                || manifest.existing_rows_count.is_none_or(|n| n < 0)
+                || manifest.deleted_rows_count < 0
+        })
+        .collect();
+    let keys = missing
+        .iter()
+        .map(|m| resolve_iceberg_location(table_dir, Some(&prev_meta.location), &m.manifest_path))
+        .collect();
+    let counts = map_manifest_files(store, keys, |entries| {
         let mut added_files = 0_i32;
         let mut existing_files = 0_i32;
         let mut deleted_files = 0_i32;
         let mut added_rows = 0_i64;
         let mut existing_rows = 0_i64;
         let mut deleted_rows = 0_i64;
-        for entry in crate::iceberg::manifest::read_manifest_file_at(store, &key)? {
+        for entry in entries {
             let rows = entry.data_file.record_count;
             if rows < 0 {
                 return Err(IoError::data_corruption("Negative data file record count").into());
@@ -331,6 +333,18 @@ fn read_prior_append_state(
                 .checked_add(rows)
                 .ok_or_else(|| IoError::overflow("Iceberg manifest row count overflow"))?;
         }
+        Ok([
+            (existing_files, existing_rows),
+            (added_files, added_rows),
+            (deleted_files, deleted_rows),
+        ])
+    })?;
+    for (manifest, totals) in missing.into_iter().zip(counts) {
+        let [
+            (existing_files, existing_rows),
+            (added_files, added_rows),
+            (deleted_files, deleted_rows),
+        ] = totals;
         if manifest.added_files_count < 0 {
             manifest.added_files_count = added_files;
         }

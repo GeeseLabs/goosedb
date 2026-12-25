@@ -72,6 +72,8 @@ FROM (VALUES (0), (5)) AS t(d);
 
 `Variant` stores JSON objects, arrays, and typed scalars in a binary container with sorted unique keys. For the complete table of JSON, array, and map built-ins, see [Functions Reference — Array, Map & Variant](./functions.md#array-map-variant).
 
+Parquet exports store `Variant` values as UTF-8 JSON in a flat `BYTE_ARRAY` column with `LogicalType::Json` by default. Tools such as PyArrow can expose the values as UTF-8 strings. Readers that honor the annotation retain JSON semantics.
+
 | Syntax | Result Type | Semantics |
 | --- | --- | --- |
 | `v['key']` | `Variant` | Case-sensitive field lookup (cast with `::VARCHAR` or numeric types as needed) |

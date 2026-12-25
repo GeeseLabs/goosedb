@@ -1628,6 +1628,30 @@ impl OpenDalObjectStore {
         .await
     }
 
+    /// Returns whether `key` exists using a metadata `HEAD` / `stat` request without reading body
+    /// bytes.
+    pub async fn object_exists(&self, key: &str) -> exn::Result<bool, IoError> {
+        let (op, parsed, anonymous_s3) = self
+            .open_dal_target_async(key, false, || {
+                "Goose object existence checks require an object store URL".to_owned()
+            })
+            .await?;
+        before_deadline(io_deadline(), async {
+            let _transfer = self.admit_file(key, 0).await?;
+            match op.stat(&parsed.rel_key).await {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == opendal::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(map_opendal_error_with_context(
+                    error,
+                    "stat",
+                    key,
+                    anonymous_s3,
+                )),
+            }
+        })
+        .await
+    }
+
     /// Returns the ETag required to publish a new generation without losing another write,
     /// or `Ok(None)` when the object is absent.
     pub async fn write_etag(&self, key: &str) -> exn::Result<Option<String>, IoError> {

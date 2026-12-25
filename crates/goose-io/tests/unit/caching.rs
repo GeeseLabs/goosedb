@@ -773,6 +773,7 @@ async fn versioned_simulator_merges_concurrent_misses_and_replaces_cached_ranges
     std::fs::remove_dir_all(dir).unwrap();
 }
 struct ProbeStore {
+    payload: Option<Bytes>,
     replace_after_first_get: bool,
     read_gate: Option<(ManualResetEvent, ManualResetEvent)>,
     read_bytes: AtomicU64,
@@ -791,6 +792,7 @@ struct ProbeStore {
 impl ProbeStore {
     fn new(versioned: bool) -> Self {
         Self {
+            payload: None,
             replace_after_first_get: false,
             read_gate: None,
             read_bytes: 0.into(),
@@ -884,6 +886,9 @@ impl ObjectStore for ProbeStore {
                         .collect::<Vec<_>>(),
                 ));
             }
+            if let Some(payload) = &self.payload {
+                return Ok(payload.slice(start as usize..start as usize + len));
+            }
             let version = self.version.load(Ordering::Relaxed);
             if self.replace_after_first_get && get == 0 {
                 self.version.store(version + 1, Ordering::Relaxed);
@@ -900,6 +905,59 @@ fn test_cache_settings() -> CacheSettings {
         cache_memory_bytes: 96 << 20,
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn iceberg_puffin_reads_once_and_reuses_cached_bytes_across_vectors() {
+    use goose_io::iceberg::deletion_vector::read_puffin_deletion_vector_from_store;
+    use goose_io::iceberg::deletion_vector::write_puffin_deletion_vectors;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vectors.puffin");
+    let vectors =
+        write_puffin_deletion_vectors(&path, 1, 1, &[("a".into(), vec![3]), ("b".into(), vec![9])])
+            .unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    let origin = Arc::new(ProbeStore {
+        length: (bytes.len() as u64).into(),
+        payload: Some(bytes.into()),
+        ..ProbeStore::new(true)
+    });
+    let requests = || {
+        (
+            origin.heads.load(Ordering::Relaxed),
+            origin.gets.load(Ordering::Relaxed),
+        )
+    };
+    let read = |store: Arc<dyn ObjectStore>, i: usize| {
+        let v = &vectors[i];
+        read_puffin_deletion_vector_from_store(
+            &store,
+            "s3://fixture/vectors.puffin",
+            v.content_offset,
+            v.content_size_in_bytes,
+        )
+        .map(|bitmap| bitmap.iter().collect::<Vec<_>>())
+    };
+    assert_eq!(read(origin.clone(), 0).unwrap(), [3]);
+    assert_eq!(requests(), (1, 1));
+
+    let cache = Arc::new(
+        CachingObjectStore::open(dir.path(), &test_cache_settings(), origin.clone())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(read(cache.clone(), 0).unwrap(), [3]);
+    let cold = requests();
+    assert_eq!(read(cache.clone(), 1).unwrap(), [9]);
+    assert_eq!(read(cache.clone(), 0).unwrap(), [3]);
+    assert_eq!(requests(), cold);
+    origin.denied.store(true, Ordering::Relaxed);
+    assert_eq!(
+        read(cache.clone(), 0).unwrap_err().code,
+        ErrorCode::AuthRequired
+    );
+    cache.close_warm().await.unwrap();
 }
 
 #[tokio::test]

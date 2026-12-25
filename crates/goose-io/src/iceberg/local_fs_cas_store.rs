@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::fs::{self};
 use std::io::ErrorKind;
@@ -25,6 +26,7 @@ use aws_lc_rs::digest::digest;
 use goose_iceberg_catalog::CasObjectStore;
 use goose_iceberg_catalog::ConditionalWrite;
 use goose_iceberg_catalog::ObjectIO;
+use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::VersionedObject;
 use parking_lot::Mutex;
 
@@ -166,6 +168,32 @@ impl ObjectIO for LocalFsCasStore {
         let path = self.path(key)?;
         fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))
     }
+    fn get_many(&self, paths: &[&str]) -> anyhow::Result<Vec<Vec<u8>>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        if paths.len() == 1 {
+            return Ok(vec![self.get(paths[0])?]);
+        }
+        let mut unique: Vec<Vec<u8>> = Vec::new();
+        let mut index_by_path: HashMap<&str, usize> = HashMap::with_capacity(paths.len());
+        let mut order: Vec<usize> = Vec::with_capacity(paths.len());
+        for &path in paths {
+            if let Some(&idx) = index_by_path.get(path) {
+                order.push(idx);
+            } else {
+                let bytes = self.get(path)?;
+                let idx = unique.len();
+                unique.push(bytes);
+                index_by_path.insert(path, idx);
+                order.push(idx);
+            }
+        }
+        if unique.len() == paths.len() {
+            return Ok(unique);
+        }
+        Ok(order.into_iter().map(|idx| unique[idx].clone()).collect())
+    }
     fn put(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
         if matches!(
             self.put_if_not_exists(key, bytes)?,
@@ -177,6 +205,14 @@ impl ObjectIO for LocalFsCasStore {
     }
 }
 impl CasObjectStore for LocalFsCasStore {
+    fn exists(&self, key: &str) -> Result<bool, S3CasError> {
+        let path = self.path(key).map_err(S3CasError::from)?;
+        match fs::metadata(&path) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(S3CasError::Operation(e.to_string())),
+        }
+    }
     fn get_with_etag(&self, key: &str) -> anyhow::Result<Option<VersionedObject>> {
         read(&self.path(key)?)
     }

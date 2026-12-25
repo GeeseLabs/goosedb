@@ -764,6 +764,297 @@ pub mod http_client {
 pub mod iceberg {
     use super::*;
 
+    /// Writes a self-contained Iceberg v2 table at `table_dir` containing `list`, `struct`, and
+    /// `map` columns (matching external PyIceberg metadata & Parquet field-ID layout) for
+    /// `REGISTER TABLE` + `DESCRIBE` + `SELECT` end-to-end tests.
+    pub fn write_nested_iceberg_table_fixture(table_dir: &Path) -> exn::Result<(), IoError> {
+        use arrow_array::Int32Array;
+        use arrow_array::Int64Array;
+        use arrow_array::ListArray;
+        use arrow_array::MapArray;
+        use arrow_array::RecordBatch;
+        use arrow_array::StringArray;
+        use arrow_array::StructArray;
+        use arrow_buffer::NullBuffer;
+        use arrow_buffer::OffsetBuffer;
+        use arrow_schema::DataType as ArrowDataType;
+        use arrow_schema::Field as ArrowField;
+        use arrow_schema::Fields as ArrowFields;
+        use arrow_schema::Schema as ArrowSchema;
+        use parquet::arrow::ArrowWriter;
+
+        use crate::iceberg::manifest::DataFileEntry;
+        use crate::iceberg::manifest::ManifestEntry;
+        use crate::iceberg::manifest::ManifestListEntry;
+        use crate::iceberg::manifest::write_manifest_file_with_version;
+        use crate::iceberg::manifest::write_manifest_list_with_meta;
+        use crate::iceberg::metadata::IcebergField;
+        use crate::iceberg::metadata::IcebergSchema;
+        use crate::iceberg::metadata::path_to_file_uri;
+
+        let data_dir = table_dir.join("data");
+        let meta_dir = table_dir.join("metadata");
+        std::fs::create_dir_all(&data_dir).map_err(|e| IoError::internal(e.to_string()))?;
+        std::fs::create_dir_all(&meta_dir).map_err(|e| IoError::internal(e.to_string()))?;
+
+        let with_id = |field: ArrowField, id: i32| {
+            field.with_metadata(HashMap::from([(
+                "PARQUET:field_id".to_owned(),
+                id.to_string(),
+            )]))
+        };
+
+        let id_field = with_id(ArrowField::new("id", ArrowDataType::Int64, true), 1);
+        let tags_elem = Arc::new(with_id(
+            ArrowField::new("element", ArrowDataType::Int32, true),
+            3,
+        ));
+        let tags_field = with_id(
+            ArrowField::new("tags", ArrowDataType::List(Arc::clone(&tags_elem)), true),
+            2,
+        );
+        let profile_fields = ArrowFields::from(vec![
+            with_id(ArrowField::new("name", ArrowDataType::Utf8, true), 5),
+            with_id(ArrowField::new("score", ArrowDataType::Int32, true), 6),
+        ]);
+        let profile_field = with_id(
+            ArrowField::new(
+                "profile",
+                ArrowDataType::Struct(profile_fields.clone()),
+                true,
+            ),
+            4,
+        );
+        let map_entries_fields = ArrowFields::from(vec![
+            with_id(ArrowField::new("key", ArrowDataType::Utf8, false), 8),
+            with_id(ArrowField::new("value", ArrowDataType::Int32, true), 9),
+        ]);
+        let map_entries = Arc::new(ArrowField::new(
+            "entries",
+            ArrowDataType::Struct(map_entries_fields.clone()),
+            false,
+        ));
+        let attrs_field = with_id(
+            ArrowField::new(
+                "attrs",
+                ArrowDataType::Map(Arc::clone(&map_entries), false),
+                true,
+            ),
+            7,
+        );
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            id_field,
+            tags_field,
+            profile_field,
+            attrs_field,
+        ]));
+
+        let id_col = Arc::new(Int64Array::from(vec![Some(1), Some(2)]));
+        let tags_col = Arc::new(ListArray::new(
+            tags_elem,
+            OffsetBuffer::new(vec![0i32, 2, 2].into()),
+            Arc::new(Int32Array::from(vec![Some(1), Some(2)])),
+            None,
+        ));
+        let profile_col = Arc::new(StructArray::new(
+            profile_fields,
+            vec![
+                Arc::new(StringArray::from(vec![Some("alice"), None])),
+                Arc::new(Int32Array::from(vec![Some(42), None])),
+            ],
+            Some(NullBuffer::from(vec![true, false])),
+        ));
+        let map_entries_array = StructArray::new(
+            map_entries_fields,
+            vec![
+                Arc::new(StringArray::from(vec!["k1", "k2"])),
+                Arc::new(Int32Array::from(vec![Some(10), Some(20)])),
+            ],
+            None,
+        );
+        let attrs_col = Arc::new(MapArray::new(
+            map_entries,
+            OffsetBuffer::new(vec![0i32, 2, 2].into()),
+            map_entries_array,
+            None,
+            false,
+        ));
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![id_col, tags_col, profile_col, attrs_col],
+        )
+        .map_err(|e| IoError::internal(e.to_string()))?;
+
+        let data_path = data_dir.join("00000-nested.parquet");
+        let file =
+            std::fs::File::create(&data_path).map_err(|e| IoError::internal(e.to_string()))?;
+        let mut writer = ArrowWriter::try_new(file, arrow_schema, None)
+            .map_err(|e| IoError::internal(e.to_string()))?;
+        writer
+            .write(&batch)
+            .map_err(|e| IoError::internal(e.to_string()))?;
+        writer
+            .close()
+            .map_err(|e| IoError::internal(e.to_string()))?;
+        let file_size = std::fs::metadata(&data_path)
+            .map_err(|e| IoError::internal(e.to_string()))?
+            .len() as i64;
+
+        let table_uri = path_to_file_uri(table_dir)?;
+        let data_uri = path_to_file_uri(&data_path)?;
+        let manifest_path = meta_dir.join("manifest-1.avro");
+        let manifest_uri = path_to_file_uri(&manifest_path)?;
+        let ml_path = meta_dir.join("snap-1.avro");
+        let ml_uri = path_to_file_uri(&ml_path)?;
+
+        let ice_schema = IcebergSchema {
+            schema_type: "struct".to_owned(),
+            schema_id: 0,
+            fields: vec![
+                IcebergField {
+                    id: 1,
+                    name: "id".to_owned(),
+                    required: false,
+                    field_type: serde_json::json!("long"),
+                    doc: None,
+                    initial_default: None,
+                    write_default: None,
+                },
+                IcebergField {
+                    id: 2,
+                    name: "tags".to_owned(),
+                    required: false,
+                    field_type: serde_json::json!({
+                        "type": "list",
+                        "element-id": 3,
+                        "element": "int",
+                        "element-required": false,
+                    }),
+                    doc: None,
+                    initial_default: None,
+                    write_default: None,
+                },
+                IcebergField {
+                    id: 4,
+                    name: "profile".to_owned(),
+                    required: false,
+                    field_type: serde_json::json!({
+                        "type": "struct",
+                        "fields": [
+                            {"id": 5, "name": "name", "required": false, "type": "string"},
+                            {"id": 6, "name": "score", "required": false, "type": "int"},
+                        ],
+                    }),
+                    doc: None,
+                    initial_default: None,
+                    write_default: None,
+                },
+                IcebergField {
+                    id: 7,
+                    name: "attrs".to_owned(),
+                    required: false,
+                    field_type: serde_json::json!({
+                        "type": "map",
+                        "key-id": 8,
+                        "key": "string",
+                        "value-id": 9,
+                        "value": "int",
+                        "value-required": false,
+                    }),
+                    doc: None,
+                    initial_default: None,
+                    write_default: None,
+                },
+            ],
+            identifier_field_ids: Vec::new(),
+        };
+
+        let entry = ManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            first_row_id: None,
+            data_file: DataFileEntry {
+                content: 0,
+                file_path: data_uri,
+                file_format: "PARQUET".to_owned(),
+                record_count: 2,
+                file_size_in_bytes: file_size,
+                partition: HashMap::new(),
+                column_sizes: HashMap::new(),
+                value_counts: HashMap::new(),
+                null_value_counts: HashMap::new(),
+                nan_value_counts: HashMap::new(),
+                lower_bounds: HashMap::new(),
+                upper_bounds: HashMap::new(),
+                split_offsets: Vec::new(),
+                equality_ids: Vec::new(),
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
+            },
+        };
+        write_manifest_file_with_version(&manifest_path, &ice_schema, None, &[entry], 2)?;
+        let manifest_len = std::fs::metadata(&manifest_path)
+            .map_err(|e| IoError::internal(e.to_string()))?
+            .len() as i64;
+        let ml_entry = ManifestListEntry {
+            manifest_path: manifest_uri,
+            manifest_length: manifest_len,
+            partition_spec_id: 0,
+            content: 0,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_snapshot_id: 1,
+            added_files_count: 1,
+            existing_files_count: 0,
+            deleted_files_count: 0,
+            added_rows_count: Some(2),
+            existing_rows_count: Some(0),
+            deleted_rows_count: 0,
+            partitions: Some(Vec::new()),
+            first_row_id: None,
+        };
+        write_manifest_list_with_meta(&ml_path, &[ml_entry], 2, 1, None, 1)?;
+
+        let meta_json = serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "11111111-2222-4333-8444-555555555555",
+            "location": table_uri,
+            "last-sequence-number": 1,
+            "last-updated-ms": 1700000000000_i64,
+            "last-column-id": 9,
+            "current-schema-id": 0,
+            "schemas": [ice_schema],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "properties": {},
+            "current-snapshot-id": 1,
+            "refs": {"main": {"snapshot-id": 1, "type": "branch"}},
+            "snapshots": [{
+                "snapshot-id": 1,
+                "sequence-number": 1,
+                "timestamp-ms": 1700000000000_i64,
+                "manifest-list": ml_uri,
+                "summary": {"operation": "append"},
+                "schema-id": 0,
+            }],
+            "snapshot-log": [{"timestamp-ms": 1700000000000_i64, "snapshot-id": 1}],
+            "metadata-log": [],
+        });
+        let meta_bytes =
+            serde_json::to_vec_pretty(&meta_json).map_err(|e| IoError::internal(e.to_string()))?;
+        std::fs::write(meta_dir.join("v1.metadata.json"), meta_bytes)
+            .map_err(|e| IoError::internal(e.to_string()))?;
+        Ok(())
+    }
+
     pub mod compact {}
 
     pub mod manifest {

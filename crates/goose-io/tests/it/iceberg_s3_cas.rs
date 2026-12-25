@@ -1161,3 +1161,143 @@ fn directory_catalog_append_rebases_on_stale_binding_and_rejects_spec_change() {
     }
     assert_eq!(ids, [5]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_cas_fast_paths_exists_commit_from_loaded_and_delete_many() {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+    let metrics = Arc::clone(&state);
+
+    tokio::task::spawn_blocking(move || {
+        let creds = s3_credentials(addr);
+        let warehouse = format!("s3://{BUCKET}/warehouse-fast");
+        let catalog = S3CasCatalogAdapter::open(&warehouse, creds.clone()).unwrap();
+        let store = OpenDalObjectStore::with_credentials(creds);
+        let ns = vec!["perf".to_owned()];
+        catalog.create_namespace(&ns, BTreeMap::new()).unwrap();
+
+        let location = S3CasCatalogAdapter::default_location(&warehouse, &ns, "events").unwrap();
+        let initial = empty_table_metadata(&location, "22222222-3333-4444-8555-666666666666");
+        catalog.create_table(&ns, "events", &initial).unwrap();
+
+        // 1. Existence checks use HEAD (`stat`) with zero GET requests.
+        let gets_before = metrics.get_requests.load(Ordering::Relaxed);
+        let heads_before = metrics.head_requests.load(Ordering::Relaxed);
+        assert!(catalog.namespace_exists(&ns).unwrap());
+        assert!(catalog.table_exists(&ns, "events").unwrap());
+        assert!(!catalog.view_exists(&ns, "events").unwrap());
+        assert_eq!(
+            metrics.get_requests.load(Ordering::Relaxed) - gets_before,
+            0,
+            "exists() must use HEAD/stat without GET body transfers"
+        );
+        assert!(
+            metrics.head_requests.load(Ordering::Relaxed) - heads_before >= 2,
+            "expected HEAD requests for existing namespace and table"
+        );
+
+        // 2. 15 cumulative append commits via `commit_table_from_loaded_with_origin` stay O(1).
+        let mut loaded = catalog.load_table(&ns, "events").unwrap().unwrap();
+        let mut prior_manifests = Vec::new();
+        let mut gets_per_commit = Vec::with_capacity(15);
+        let mut heads_per_commit = Vec::with_capacity(15);
+        for snap_id in 1..=15_i64 {
+            let seq = loaded.metadata.json()["last-sequence-number"]
+                .as_u64()
+                .unwrap()
+                + 1;
+            let base = format!("{location}/metadata/snap-{snap_id}");
+            let mut snap = Snapshot {
+                snapshot_id: snap_id,
+                parent_snapshot_id: loaded.metadata.current().map(|s| s.snapshot_id),
+                sequence_number: seq,
+                timestamp_ms: 1_700_000_000_000 + snap_id,
+                manifest_list: format!("{base}.list"),
+                summary: BTreeMap::from([("operation".to_owned(), "append".to_owned())]),
+                schema_id: Some(0),
+                first_row_id: None,
+                added_rows: None,
+            };
+            let data = Entry {
+                path: format!("{location}/data/part-{snap_id}.parquet"),
+                size: 64,
+                snapshot: snap_id,
+                count: 1,
+                sequence: seq,
+                file_sequence: seq,
+                ..Entry::default()
+            };
+            let (m, manifest_bytes) = manifest::encode_manifest(
+                &loaded.metadata,
+                &snap,
+                format!("{base}.avro"),
+                &[data],
+                &[],
+                [7; 16],
+            )
+            .unwrap();
+            let m_path = m.manifest_path.clone();
+            let st = store.clone();
+            run_io(async move { st.write_all(&m_path, manifest_bytes).await }).unwrap();
+
+            let mut list = prior_manifests.clone();
+            list.push(m);
+            manifest::allocate_list(&loaded.metadata, &mut snap, &mut list).unwrap();
+            let ml_bytes = manifest::encode_list(&snap, &list, [9; 16]).unwrap();
+            let ml_path = snap.manifest_list.clone();
+            let st = store.clone();
+            run_io(async move { st.write_all(&ml_path, ml_bytes).await }).unwrap();
+            prior_manifests = list;
+            let next = loaded.metadata.with_snapshot(&snap).unwrap();
+
+            let gets_before = metrics.get_requests.load(Ordering::Relaxed);
+            let heads_before = metrics.head_requests.load(Ordering::Relaxed);
+            loaded = catalog
+                .commit_table_from_loaded_with_origin(
+                    &ns,
+                    "events",
+                    &loaded,
+                    &next,
+                    &WriteOriginWire::Adhoc,
+                )
+                .unwrap();
+            gets_per_commit.push(metrics.get_requests.load(Ordering::Relaxed) - gets_before);
+            heads_per_commit.push(metrics.head_requests.load(Ordering::Relaxed) - heads_before);
+        }
+
+        // Commit #15 reads only the parent manifest list, new manifest list, and 1 new manifest
+        // (3 GETs, 0 HEADs), never re-loading the pointer/metadata or historical manifests #1..#14.
+        assert_eq!(
+            *gets_per_commit.last().unwrap(),
+            3,
+            "expected exactly 3 GETs on commit #15 (parent list + new list + new manifest), \
+             got gets={gets_per_commit:?}"
+        );
+        assert_eq!(
+            *heads_per_commit.last().unwrap(),
+            0,
+            "expected 0 HEADs on commit_table_from_loaded, got heads={heads_per_commit:?}"
+        );
+        assert_eq!(gets_per_commit[4], gets_per_commit[14]);
+
+        // 3. DROP TABLE with purge exercises `OpenDalCasStore::delete_many`.
+        catalog.drop_table(&ns, "events", true).unwrap();
+        assert!(!catalog.table_exists(&ns, "events").unwrap());
+        let remaining: Vec<String> = metrics
+            .objects
+            .read()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with("warehouse-fast/perf/events/"))
+            .cloned()
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "expected purged table objects to be deleted, remaining={remaining:?}"
+        );
+    })
+    .await
+    .unwrap();
+    shutdown.request_shutdown();
+    handle.await.unwrap();
+}

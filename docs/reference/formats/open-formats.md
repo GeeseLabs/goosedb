@@ -19,6 +19,7 @@ SELECT filename, COUNT(*) FROM read_parquet('s3://bucket/logs/*.parquet', filena
   - Pushes join runtime filters (including lossless integer-widened keys) and `LIKE` / `STARTS_WITH` prefix bounds into row-group and page pruning.
   - Evaluates predicates directly on dictionary codes before decoding payloads, projects accessed `Variant` struct leaves, and unions heterogeneous file schemas by column name with lossless numeric widening.
 - **Write profiles & encodings**:
+  - GooseDB reads nested groups, JSON, and logical `VARIANT` as `Variant`. By default it exports each such column, including `ARRAY` and `OBJECT` values, as one flat `BYTE_ARRAY` leaf annotated with `LogicalType::Json`. This avoids the extra repetition and definition levels of nested `LIST`, `MAP`, or `STRUCT` groups and keeps the schema stable across readers.
   - Parallel row-group writers target `64 MiB` row groups and `8 MiB` column chunks with dictionary encoding enabled by default on non-`Boolean`, non-`Null` columns.
   - `PROFILE` selects `fast_query` (`SNAPPY` + row-group stats), `balanced` (`ZSTD(3)` + page stats), or `compact_archive` (`ZSTD(3)` + page stats + `BYTE_STREAM_SPLIT` float fallback).
   - `COMPRESSION` accepts `auto`, `UNCOMPRESSED` / `NONE`, `SNAPPY`, `ZSTD[(1..=22)]`, `GZIP`, and `LZ4` / `LZ4_RAW`.
