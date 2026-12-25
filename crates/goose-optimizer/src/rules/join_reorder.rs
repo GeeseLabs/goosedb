@@ -351,10 +351,6 @@ impl StatisticsProvider for PricingStats<'_> {
         self.source.column_stats(table, col)
     }
 
-    fn column_histogram(&self, table: &str, col: &str) -> Option<goose_ir::stats::ColumnHistogram> {
-        self.source.column_histogram(table, col)
-    }
-
     fn column_distinct_count(&self, table: &str, col: &str) -> Option<u64> {
         self.source.column_distinct_count(table, col)
     }
@@ -2897,13 +2893,13 @@ fn price_join_pairs(
             let left_slots: Vec<usize> = keys
                 .iter()
                 .filter_map(|(l, _, _)| {
-                    goose_ir::properties::direct_slot(l, &leaves[i].schema_ref())
+                    goose_ir::properties::column_slot(l, &leaves[i].schema_ref())
                 })
                 .collect();
             let right_slots: Vec<usize> = keys
                 .iter()
                 .filter_map(|(_, r, _)| {
-                    goose_ir::properties::direct_slot(r, &leaves[j].schema_ref())
+                    goose_ir::properties::column_slot(r, &leaves[j].schema_ref())
                 })
                 .collect();
             let unique_left = leaf_props[i].unique_on(&left_slots);

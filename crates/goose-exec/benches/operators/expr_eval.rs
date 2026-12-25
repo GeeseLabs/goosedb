@@ -249,6 +249,7 @@ fn unnest_outer_on_filter(bencher: Bencher) {
         },
     );
     let plan = PhysicalPlan::Unnest {
+        mode: goose_ir::UnnestMode::Unnest,
         outer_on: Some(outer_on),
         input: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("t", in_schema.as_ref().clone()),

@@ -24,11 +24,11 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use goose_ir::Expr;
+use goose_ir::FrameBound;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::WindowExpr;
-use goose_ir::WindowFrameBound as Bound;
-use goose_ir::WindowFrameUnits;
+use goose_ir::WindowFrame;
 use goose_ir::WindowFunc;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
@@ -2077,20 +2077,18 @@ fn order_partition(
     len
 }
 
-// Return a clamped, half-open endpoint. Apply the exclusive-end adjustment
-// before clamping so a frame entirely before the partition stays empty.
-fn endpoint(bound: Bound, row: usize, peer: usize, len: usize, end: bool, range: bool) -> usize {
+// Return a clamped, half-open endpoint for ROWS bounds. Apply the exclusive-end
+// adjustment before clamping so a frame entirely before the partition stays empty.
+fn endpoint(bound: FrameBound<u64>, row: usize, len: usize, end: bool) -> usize {
     let adjust = usize::from(end);
     match bound {
-        Bound::UnboundedPreceding => 0,
-        Bound::UnboundedFollowing => len,
-        Bound::RangePreceding(_) | Bound::RangeFollowing(_) => unreachable!("numeric RANGE"),
-        Bound::CurrentRow if range => peer,
-        Bound::CurrentRow => row + adjust,
-        Bound::Preceding(n) => {
+        FrameBound::UnboundedPreceding => 0,
+        FrameBound::UnboundedFollowing => len,
+        FrameBound::CurrentRow => row + adjust,
+        FrameBound::Preceding(n) => {
             (row + adjust).saturating_sub(usize::try_from(n).unwrap_or(usize::MAX))
         }
-        Bound::Following(n) => (row + adjust)
+        FrameBound::Following(n) => (row + adjust)
             .saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
             .min(len),
     }

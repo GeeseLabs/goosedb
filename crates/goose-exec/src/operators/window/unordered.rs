@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::hash::TableMap;
-use goose_ir::properties::direct_slot;
+use goose_ir::properties::column_slot;
 use goose_vector::Bitmap;
 use goose_vector::DictionaryVector;
 use goose_vector::MutableBitmap;
@@ -311,7 +311,7 @@ pub fn decimal_window(
     let [arg] = expr.args.as_slice() else {
         return Ok(None);
     };
-    let Some(value_slot) = direct_slot(arg, input) else {
+    let Some(value_slot) = column_slot(arg, input) else {
         return Ok(None);
     };
     let DataType::Decimal(_, scale) = input.field(value_slot).data_type else {
@@ -321,7 +321,7 @@ pub fn decimal_window(
         .partition_by
         .iter()
         .map(|key| {
-            direct_slot(key, input)
+            column_slot(key, input)
                 .filter(|&i| matches!(input.field(i).data_type, DataType::Int32 | DataType::Int64))
         })
         .collect::<Option<Vec<_>>>()

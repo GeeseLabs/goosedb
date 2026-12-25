@@ -33,12 +33,11 @@ use goose_exec::test_utils::operators::window::*;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::FrameBound as Bound;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::WindowExpr;
-use goose_ir::WindowFrameBound as Bound;
-use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
 use goose_ir::col;
 use goose_vector::RowVector;
@@ -818,8 +817,7 @@ fn window_partition_groups_handles_single_int_nulls_and_multi_key_without_global
         make_win(
             WindowFunc::Sum,
             vec![col("v")],
-            Some(WindowFrame {
-                units: WindowFrameUnits::Range,
+            Some(WindowFrame::Range {
                 start: Bound::UnboundedPreceding,
                 end: Bound::CurrentRow,
             }),
@@ -827,8 +825,7 @@ fn window_partition_groups_handles_single_int_nulls_and_multi_key_without_global
         make_win(
             WindowFunc::Sum,
             vec![col("v")],
-            Some(WindowFrame {
-                units: WindowFrameUnits::Rows,
+            Some(WindowFrame::Rows {
                 start: Bound::UnboundedPreceding,
                 end: Bound::CurrentRow,
             }),
@@ -1063,8 +1060,7 @@ fn skewed_giant_partition_window_matches_single_threaded_reference() {
             args: vec![goose_ir::col("amt")],
             partition_by: part,
             order_by: ord,
-            frame: Some(goose_ir::WindowFrame {
-                units: goose_ir::WindowFrameUnits::Rows,
+            frame: Some(goose_ir::WindowFrame::Rows {
                 start: Bound::UnboundedPreceding,
                 end: Bound::CurrentRow,
             }),

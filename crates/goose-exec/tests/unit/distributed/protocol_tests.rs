@@ -181,8 +181,10 @@ fn iceberg_partition_layout_round_trips_in_worker_plans() {
             partition_field_name: "slot".into(),
             transform: goose_ir::PartitionTransform::Bucket(31),
         });
-    spec.options.iceberg_base_spec_id = Some(42);
-    spec.options.iceberg_base_table_uuid = Some("table-uuid".into());
+    spec.options.iceberg_base_spec = Some(goose_ir::IcebergBaseSpec {
+        spec_id: 42,
+        table_uuid: "table-uuid".into(),
+    });
     spec.options.iceberg_temporal_columns = [
         ("t".into(), IcebergTemporalType::Time),
         ("ts".into(), IcebergTemporalType::Timestamptz),
@@ -2115,14 +2117,13 @@ fn coalesce_shuffle_segments_and_mixed_incoming_exchanges_roundtrip() {
 fn numeric_range_window_roundtrip() {
     use goose_ir::DataType;
     use goose_ir::Field;
+    use goose_ir::FrameBound;
     use goose_ir::RangeOffset;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
     use goose_ir::SortExpr;
     use goose_ir::WindowExpr;
     use goose_ir::WindowFrame;
-    use goose_ir::WindowFrameBound;
-    use goose_ir::WindowFrameUnits;
     use goose_ir::WindowFunc;
 
     let input_schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
@@ -2135,12 +2136,9 @@ fn numeric_range_window_roundtrip() {
         args: vec![],
         partition_by: vec![],
         order_by: vec![SortExpr::new(goose_ir::col("k"), false, true)],
-        frame: Some(WindowFrame {
-            units: WindowFrameUnits::Range,
-            start: WindowFrameBound::RangePreceding(RangeOffset::Exact(125, 2)),
-            end: WindowFrameBound::RangeFollowing(
-                RangeOffset::new(&ScalarValue::Float64(0.5)).unwrap(),
-            ),
+        frame: Some(WindowFrame::Range {
+            start: FrameBound::Preceding(RangeOffset::Exact(125, 2)),
+            end: FrameBound::Following(RangeOffset::new(&ScalarValue::Float64(0.5)).unwrap()),
         }),
         filter: None,
         data_type: DataType::Int64,

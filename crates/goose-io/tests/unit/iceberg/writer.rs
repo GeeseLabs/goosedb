@@ -573,7 +573,10 @@ fn replacing_a_uuid_less_v1_table_persists_a_writable_identity() {
         assert_eq!(metadata.table_uuid.len(), 36);
         let options = open().write_options().unwrap();
         assert_eq!(
-            options.iceberg_base_table_uuid.as_deref(),
+            options
+                .iceberg_base_spec
+                .as_ref()
+                .map(|s| s.table_uuid.as_ref()),
             Some(metadata.table_uuid.as_str())
         );
     }
@@ -753,7 +756,7 @@ fn bound_commits_reject_purged_and_recreated_tables_with_the_same_spec() {
             .unwrap()
     };
     let bound = create();
-    assert_eq!(bound.iceberg_base_spec_id, Some(0));
+    assert_eq!(bound.iceberg_base_spec.as_ref().map(|s| s.spec_id), Some(0));
     let reject = |mode, partition_by: &[String], message: &str| {
         let err = IcebergTableWriter::commit_parquet_files_location_with_options(
             location,
@@ -793,10 +796,16 @@ fn bound_commits_reject_purged_and_recreated_tables_with_the_same_spec() {
         assert!(!table.join("metadata").exists());
     }
     let replacement = create();
-    assert_eq!(replacement.iceberg_base_spec_id, Some(0));
+    assert_eq!(
+        replacement.iceberg_base_spec.as_ref().map(|s| s.spec_id),
+        Some(0)
+    );
     assert_ne!(
-        replacement.iceberg_base_table_uuid,
-        bound.iceberg_base_table_uuid
+        replacement
+            .iceberg_base_spec
+            .as_ref()
+            .map(|s| &s.table_uuid),
+        bound.iceberg_base_spec.as_ref().map(|s| &s.table_uuid)
     );
     reject_replacement("UUID changed");
     for mode in [SinkWriteMode::Append, SinkWriteMode::Overwrite] {
@@ -911,11 +920,7 @@ fn bound_write_rejects_long_replaced_by_time_under_the_same_spec() {
     };
     commit(SinkWriteMode::Overwrite, &replacement).unwrap();
     let current = bind();
-    assert_eq!(
-        current.iceberg_base_table_uuid,
-        stale.iceberg_base_table_uuid
-    );
-    assert_eq!(current.iceberg_base_spec_id, stale.iceberg_base_spec_id);
+    assert_eq!(current.iceberg_base_spec, stale.iceberg_base_spec);
     assert_eq!(
         current.iceberg_temporal_columns,
         replacement.iceberg_temporal_columns

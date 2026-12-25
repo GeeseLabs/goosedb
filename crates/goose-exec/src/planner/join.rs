@@ -51,7 +51,7 @@ impl PhysicalPlanner<'_> {
                 .iter()
                 .map(|(_, key)| key)
                 .chain([right_time])
-                .filter_map(|key| goose_ir::properties::direct_slot(key, &build_schema))
+                .filter_map(|key| goose_ir::properties::column_slot(key, &build_schema))
                 .collect::<Vec<_>>();
             goose_ir::properties::LogicalProperties::derive(right).unique_on(&slots)
         };
@@ -1455,7 +1455,7 @@ fn filtered_group_keys(input: &LogicalPlan, on: &[(Expr, Expr)]) -> bool {
         && default_groups.is_empty()
         && (0..group_exprs.len()).all(|slot| {
             on.iter()
-                .any(|(key, _)| goose_ir::properties::direct_slot(key, schema) == Some(slot))
+                .any(|(key, _)| goose_ir::properties::column_slot(key, schema) == Some(slot))
         })
 }
 

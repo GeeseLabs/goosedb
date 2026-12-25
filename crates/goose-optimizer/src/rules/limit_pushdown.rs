@@ -21,7 +21,7 @@ use goose_ir::Transformed;
 use goose_ir::map_plan_children;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
-use goose_ir::properties::direct_slot;
+use goose_ir::properties::column_slot;
 
 use super::bindings::column_at;
 use super::bindings::map_columns;
@@ -277,7 +277,7 @@ fn push_order(
                     return false;
                 }
                 let mapped = remap(&keys, schema, &source, |i| {
-                    direct_slot(exprs.get(i)?, &source)
+                    column_slot(exprs.get(i)?, &source)
                 });
                 child = input;
                 mapped

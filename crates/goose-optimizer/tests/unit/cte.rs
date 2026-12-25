@@ -639,6 +639,7 @@ fn unnest_join_condition_contributes_cte_dependencies() {
     let schema = goose_ir::Schema::empty();
     let dependency = LogicalPlan::CteRef { id: 1, schema };
     let unnest = LogicalPlan::Unnest {
+        mode: goose_ir::UnnestMode::Unnest,
         input: Box::default(),
         exprs: vec![],
         fields: vec![],
@@ -1315,8 +1316,14 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
         },
     ];
     assert!(
-        goose_ir::plan::validate_grouping_sets(&prune_sets, &prune_group_exprs, &prune_schema)
-            .is_ok()
+        goose_ir::plan::validate_default_groups_with_sets(
+            &[],
+            &prune_group_exprs,
+            &prune_sets,
+            &prune_proj.schema(),
+            &prune_schema,
+        )
+        .is_ok()
     );
     let prune_cte = LogicalPlan::Aggregate {
         input: Box::new(prune_proj.clone()),

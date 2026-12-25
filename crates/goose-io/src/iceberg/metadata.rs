@@ -479,7 +479,7 @@ pub(super) fn validate_iceberg_write_options(
     fallback_format: Option<IcebergDataFormat>,
 ) -> exn::Result<(), IoError> {
     options
-        .validate_iceberg_expected_snapshot_id()
+        .validate_iceberg_expected_snapshot()
         .map_err(|e| IoError::invalid_sql(e.to_string()))?;
     options
         .validate_iceberg_summary_properties()

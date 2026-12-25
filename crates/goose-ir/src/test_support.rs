@@ -293,6 +293,7 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
             input,
             exprs,
             fields,
+            ..
         } => {
             bind_plan_in_place(input, outer);
             let in_schema = input.schema();

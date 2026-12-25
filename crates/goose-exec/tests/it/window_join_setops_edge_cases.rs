@@ -32,6 +32,7 @@ use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::FrameBound;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
@@ -40,8 +41,8 @@ use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFrame;
-use goose_ir::WindowFrameBound as Bound;
-use goose_ir::WindowFrameUnits;
+
+type Bound = FrameBound<u64>;
 use goose_ir::WindowFunc;
 use goose_ir::binary;
 use goose_ir::col_typed;
@@ -345,11 +346,7 @@ fn window(
 }
 
 fn rows_frame(start: Bound, end: Bound) -> Option<WindowFrame> {
-    Some(WindowFrame {
-        units: WindowFrameUnits::Rows,
-        start,
-        end,
-    })
+    Some(WindowFrame::Rows { start, end })
 }
 
 fn integer_literal(dt: &DataType, v: i128) -> ScalarValue {
@@ -707,7 +704,6 @@ fn reference_rows_frame(rows: &[Row], agg: Agg, start: Bound, end: Bound) -> Vec
                 Bound::CurrentRow => at,
                 Bound::Following(n) => at + i128::from(n),
                 Bound::UnboundedFollowing => len,
-                Bound::RangePreceding(_) | Bound::RangeFollowing(_) => unreachable!("ROWS only"),
             }
             .clamp(0, len);
             let hi = match end {
@@ -716,7 +712,6 @@ fn reference_rows_frame(rows: &[Row], agg: Agg, start: Bound, end: Bound) -> Vec
                 Bound::CurrentRow => at + 1,
                 Bound::Following(n) => at + i128::from(n) + 1,
                 Bound::UnboundedFollowing => len,
-                Bound::RangePreceding(_) | Bound::RangeFollowing(_) => unreachable!("ROWS only"),
             }
             .clamp(0, len);
             let frame = if lo < hi {

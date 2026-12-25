@@ -91,6 +91,7 @@ pub fn eval_oracle(
         }
         LogicalPlan::Values { rows, .. } => Ok(rows.clone()),
         LogicalPlan::Unnest {
+            mode,
             outer_on,
             input,
             exprs,
@@ -100,7 +101,7 @@ pub fn eval_oracle(
             let schema = input.schema();
             let mut out = Vec::new();
             let output_schema = plan.schema();
-            let flatten = goose_ir::plan::is_flatten_unnest(exprs, fields);
+            let flatten = *mode == goose_ir::UnnestMode::Flatten;
             for row in eval_oracle(input, ctx)? {
                 let start = out.len();
                 let values = exprs
@@ -663,19 +664,20 @@ fn mixed_range_cmp(
 fn range_cmp(
     candidate: &ScalarValue,
     current: &ScalarValue,
-    bound: goose_ir::WindowFrameBound,
+    bound: goose_ir::FrameBound<goose_ir::RangeOffset>,
     asc: bool,
 ) -> Ordering {
-    use goose_ir::WindowFrameBound as B;
+    use goose_ir::FrameBound as B;
     use goose_ir::decimal;
     let reverse = |cmp: Ordering| if asc { cmp } else { cmp.reverse() };
-    let offset = match bound {
+    let (offset, is_preceding) = match bound {
         B::UnboundedPreceding => return Ordering::Greater,
         B::UnboundedFollowing => return Ordering::Less,
         B::CurrentRow => return reverse(candidate.cmp(current)),
-        _ => bound.offset().unwrap(),
+        B::Preceding(offset) => (offset, true),
+        B::Following(offset) => (offset, false),
     };
-    let subtract = bound.is_preceding() == asc;
+    let subtract = is_preceding == asc;
     if let goose_ir::RangeOffset::Interval { months, micros } = offset {
         let to_micros = |v: &ScalarValue| match v {
             ScalarValue::Date32(d) => {
@@ -755,8 +757,8 @@ fn oracle_windows(
     windows: &[goose_ir::WindowExpr],
     limit: Option<usize>,
 ) -> exn::Result<Vec<Vec<ScalarValue>>, TestUtilError> {
-    use goose_ir::WindowFrameBound as B;
-    use goose_ir::WindowFrameUnits;
+    use goose_ir::FrameBound as B;
+    use goose_ir::WindowFrame;
     use goose_ir::WindowFunc;
     let mut output = rows.clone();
     let mut keep = vec![true; rows.len()];
@@ -915,31 +917,35 @@ fn oracle_windows(
                     let mut frame_rows = Vec::new();
                     // For RANGE, compare each candidate to the current row in sort order.
                     // For ROWS, test signed distances directly, including off-partition bounds.
-                    let delta = |b: B| match b {
+                    let delta = |b: B<u64>| match b {
                         B::CurrentRow => 0,
                         B::Preceding(n) => -i128::from(n),
                         B::Following(n) => i128::from(n),
-                        B::RangePreceding(_) | B::RangeFollowing(_) => unreachable!("ROWS only"),
                         B::UnboundedPreceding => i128::MIN,
                         B::UnboundedFollowing => i128::MAX,
                     };
-                    let start = w.frame.map_or(B::UnboundedPreceding, |f| f.start);
-                    let end = w.frame.map_or(B::CurrentRow, |f| f.end);
                     for (j, (key_j, id_j)) in sorted.iter().enumerate() {
-                        let included = if w.frame.is_some_and(|f| f.has_range_offset()) {
-                            let (v, k) = (&key_j[0], &key[0]);
-                            if v.is_null() || k.is_null() {
-                                v.is_null() && k.is_null()
-                            } else {
-                                let cmp = |b| range_cmp(v, k, b, w.order_by[0].asc);
-                                cmp(start).is_ge() && cmp(end).is_le()
+                        let included = match w.frame {
+                            Some(WindowFrame::Range { start, end })
+                                if start.offset().is_some() || end.offset().is_some() =>
+                            {
+                                let (v, k) = (&key_j[0], &key[0]);
+                                if v.is_null() || k.is_null() {
+                                    v.is_null() && k.is_null()
+                                } else {
+                                    let cmp = |b| range_cmp(v, k, b, w.order_by[0].asc);
+                                    cmp(start).is_ge() && cmp(end).is_le()
+                                }
                             }
-                        } else if w.frame.is_some_and(|f| f.units == WindowFrameUnits::Rows) {
-                            (delta(start)..=delta(end)).contains(&(j as i128 - i as i128))
-                        } else {
-                            let ord = compare_order_keys(key_j, key, &w.order_by);
-                            (start == B::UnboundedPreceding || ord.is_ge())
-                                && (end == B::UnboundedFollowing || ord.is_le())
+                            Some(WindowFrame::Rows { start, end }) => {
+                                (delta(start)..=delta(end)).contains(&(j as i128 - i as i128))
+                            }
+                            Some(WindowFrame::Range { start, end }) => {
+                                let ord = compare_order_keys(key_j, key, &w.order_by);
+                                (start == B::UnboundedPreceding || ord.is_ge())
+                                    && (end == B::UnboundedFollowing || ord.is_le())
+                            }
+                            None => compare_order_keys(key_j, key, &w.order_by).is_le(),
                         };
                         if included {
                             frame_rows.push(rows[*id_j].clone());

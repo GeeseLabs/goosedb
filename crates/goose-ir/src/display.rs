@@ -35,6 +35,7 @@ use crate::plan::SinkWriteMode;
 use crate::plan::SortExpr;
 
 mod explain;
+mod profile;
 pub use explain::ExplainFormat;
 pub use explain::ExplainNode;
 

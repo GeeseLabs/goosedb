@@ -375,7 +375,9 @@ async fn conditional_replay_keeps_committed_worker_object() {
                 &[],
                 std::slice::from_ref(&file),
                 SinkWriteMode::Append,
-                &SinkOptions::default().with_iceberg_expected_snapshot_id(None),
+                &SinkOptions::default().with_iceberg_expected_snapshot(
+                    goose_ir::IcebergSnapshotPrecondition::RequireEmpty,
+                ),
                 &credentials,
             )
         };

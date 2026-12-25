@@ -256,7 +256,7 @@ fn check_conservation(case: Case, tables: Vec<Table>) {
         if let Distribution::Hash(classes, _) = distribution {
             let key_slots: Vec<_> = classes
                 .iter()
-                .map(|choices| goose_ir::properties::direct_slot(&choices[0].0, &schema).unwrap())
+                .map(|choices| goose_ir::properties::column_slot(&choices[0].0, &schema).unwrap())
                 .collect();
             assert!(
                 colocated(&buckets, &key_slots),

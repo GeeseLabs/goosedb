@@ -174,8 +174,8 @@ fn extract_witness_scan<'a>(
         if !exprs.iter().all(|e| is_safe_expr(e, &input_schema)) {
             return None;
         }
-        key_slot = goose_ir::properties::direct_slot(exprs.get(key_slot)?, &input_schema)?;
-        val_slot = goose_ir::properties::direct_slot(exprs.get(val_slot)?, &input_schema)?;
+        key_slot = goose_ir::properties::column_slot(exprs.get(key_slot)?, &input_schema)?;
+        val_slot = goose_ir::properties::column_slot(exprs.get(val_slot)?, &input_schema)?;
         plan = input;
     }
     if let PhysicalPlan::Filter { input, predicate } = plan {
@@ -233,7 +233,7 @@ fn hash_exchange_width_and_input(
         return None;
     }
     let schema = input.schema();
-    if goose_ir::properties::direct_slot(&keys[0], &schema) != Some(expected_key_slot) {
+    if goose_ir::properties::column_slot(&keys[0], &schema) != Some(expected_key_slot) {
         return None;
     }
     Some((*width, input.as_ref()))
@@ -253,7 +253,7 @@ fn candidate_hash_partition(
         return (*width == peer_width
             && keys.len() == 1
             && keys[0].is_infallible()
-            && goose_ir::properties::direct_slot(&keys[0], cand_schema) == Some(left_key))
+            && goose_ir::properties::column_slot(&keys[0], cand_schema) == Some(left_key))
         .then_some(None);
     }
     let part = crate::planner::hash_partitioning(candidate)?;
@@ -263,7 +263,7 @@ fn candidate_hash_partition(
     (*width == peer_width
         && keys.len() == 1
         && keys[0].is_infallible()
-        && goose_ir::properties::direct_slot(&keys[0], cand_schema) == Some(left_key))
+        && goose_ir::properties::column_slot(&keys[0], cand_schema) == Some(left_key))
     .then_some(Some(part))
 }
 

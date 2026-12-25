@@ -185,19 +185,17 @@ impl ValueRange {
     }
 
     fn closed_ordinals(&self, min: i128, max: i128) -> Option<(i128, i128)> {
-        use DomainCut::*;
-
         let lo = match &self.start {
-            Start => min,
-            Before(v) => ordinal(v),
-            After(v) => ordinal(v).checked_add(1)?,
-            End => return None,
+            DomainCut::Start => min,
+            DomainCut::Before(v) => ordinal(v),
+            DomainCut::After(v) => ordinal(v).checked_add(1)?,
+            DomainCut::End => return None,
         };
         let hi = match &self.end {
-            End => max,
-            After(v) => ordinal(v),
-            Before(v) => ordinal(v).checked_sub(1)?,
-            Start => return None,
+            DomainCut::End => max,
+            DomainCut::After(v) => ordinal(v),
+            DomainCut::Before(v) => ordinal(v).checked_sub(1)?,
+            DomainCut::Start => return None,
         };
         let (lo, hi) = (lo.max(min), hi.min(max));
         (lo <= hi).then_some((lo, hi))
@@ -799,18 +797,22 @@ impl ProvenDomain {
     }
 
     fn from_comparison(dt: &DataType, op: BinaryOp, lit: &Expr, negate: bool) -> Option<Self> {
-        use BinaryOp::*;
-        use DomainCut::*;
         let Expr::Literal(v) = lit else { return None };
         if v.is_null() {
             return Some(Self::empty(dt.clone()));
         }
         let value = predicate_literal(v, dt)?;
         // Build =, < and <=. The other comparisons invert membership on non-NULL values.
-        let invert = negate ^ matches!(op, NotEq | GtEq | Gt);
+        let invert = negate ^ matches!(op, BinaryOp::NotEq | BinaryOp::GtEq | BinaryOp::Gt);
         if is_nan(&value) {
-            let ordinary = matches!(op, Lt | GtEq | LtEq | Gt);
-            let nan = matches!(op, Eq | NotEq | LtEq | Gt);
+            let ordinary = matches!(
+                op,
+                BinaryOp::Lt | BinaryOp::GtEq | BinaryOp::LtEq | BinaryOp::Gt
+            );
+            let nan = matches!(
+                op,
+                BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::LtEq | BinaryOp::Gt
+            );
             return Self::comparison_set(
                 dt,
                 ordinary.then(ValueRange::all).into_iter().collect(),
@@ -819,9 +821,13 @@ impl ProvenDomain {
             );
         }
         let range = match op {
-            Eq | NotEq => ValueRange::point(value),
-            Lt | GtEq => ValueRange::new(Start, Before(value)),
-            LtEq | Gt => ValueRange::new(Start, After(value)),
+            BinaryOp::Eq | BinaryOp::NotEq => ValueRange::point(value),
+            BinaryOp::Lt | BinaryOp::GtEq => {
+                ValueRange::new(DomainCut::Start, DomainCut::Before(value))
+            }
+            BinaryOp::LtEq | BinaryOp::Gt => {
+                ValueRange::new(DomainCut::Start, DomainCut::After(value))
+            }
             _ => None,
         }?;
         Self::comparison_set(dt, vec![range], false, invert)
@@ -836,14 +842,6 @@ impl ProvenDomain {
         // Include NULL before complementing so the result always excludes NULL.
         let domain = ValueDomain::try_from_parts(dt.clone(), ranges, invert, nan).ok()?;
         Some(Self(if invert { domain.complement() } else { domain }))
-    }
-
-    pub fn as_value_domain(&self) -> &ValueDomain {
-        &self.0
-    }
-
-    pub fn into_value_domain(self) -> ValueDomain {
-        self.0
     }
 
     pub fn complement(&self) -> Self {
@@ -882,7 +880,7 @@ impl ProvenDomain {
     }
 
     pub fn to_observed(&self) -> ObservedDomain {
-        ObservedDomain::from_proven(self)
+        ObservedDomain(self.0.clone())
     }
 }
 
@@ -937,10 +935,6 @@ impl ObservedDomain {
             ValueDomain::try_from_parts(dt.clone(), ordinary, nullable, nan)
                 .unwrap_or_else(|_| ValueDomain::all(dt.clone())),
         )
-    }
-
-    pub fn from_proven(proven: &ProvenDomain) -> Self {
-        Self(proven.as_value_domain().clone())
     }
 }
 

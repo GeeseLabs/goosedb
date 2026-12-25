@@ -93,7 +93,7 @@ impl IcebergTableWriter {
 
     /// Atomically commits staged data files to a local path or remote object-storage Iceberg
     /// location with full [`SinkOptions`] (including optimistic CAS
-    /// `iceberg_expected_snapshot_id` and custom `iceberg_summary_properties`).
+    /// `iceberg_expected_snapshot` and custom `iceberg_summary_properties`).
     pub fn commit_parquet_files_location_with_options(
         location: &str,
         schema: &Schema,
@@ -206,7 +206,7 @@ impl IcebergTableWriter {
         // An append adds rows to whatever the table holds. Other writes replace the state
         // their statement was bound to.
         let rebase =
-            mode == IcebergCommitMode::Append && options.iceberg_expected_snapshot_id.is_none();
+            mode == IcebergCommitMode::Append && options.iceberg_expected_snapshot.is_unchecked();
         let mut catalog = options
             .iceberg_catalog
             .as_deref()
@@ -276,7 +276,7 @@ impl IcebergTableWriter {
                 now_ms,
             )
             .inspect_err(|_| {
-                if options.iceberg_expected_snapshot_id.is_some() {
+                if options.iceberg_expected_snapshot.is_checked() {
                     crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
                 }
             })?;
@@ -404,7 +404,7 @@ impl IcebergTableWriter {
                 }
                 RemoteMetadataPublish::DefiniteConflict(error) => {
                     attempt_artifacts.keys = attempts;
-                    if error_if_exists || options.iceberg_expected_snapshot_id.is_some() {
+                    if error_if_exists || options.iceberg_expected_snapshot.is_checked() {
                         retain_worker_files(worker_uris(), &mut uploads);
                     }
                     uploaded_data_artifacts.keys = uploads;

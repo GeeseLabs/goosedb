@@ -237,6 +237,7 @@ fn total_functions_cross_unnest_join_and_project() {
     let year = scalar_fn(ScalarFunc::ExtractYear, vec![col("d")]);
     let p = goose_optimizer::test_utils::project_named(base, vec![(text, "name"), (year, "year")]);
     let left = LogicalPlan::Unnest {
+        mode: goose_ir::UnnestMode::Unnest,
         input: Box::new(p),
         outer_on: None,
         exprs: vec![scalar_fn(ScalarFunc::MakeArray, vec![lit(1i64)])],
@@ -294,6 +295,7 @@ fn pushdown_preserves_fallible_sibling_evaluation() {
     ));
     let cast = goose_ir::cast(col("s"), DataType::Int64);
     let unnest = LogicalPlan::Unnest {
+        mode: goose_ir::UnnestMode::Unnest,
         input: Box::new(t.clone()),
         exprs: vec![scalar_fn(ScalarFunc::MakeArray, vec![cast])],
         fields: vec![Field::new("v", DataType::Variant, true)],

@@ -70,7 +70,7 @@ impl IcebergTableWriter {
     }
 
     /// Atomically commits pre-written staged data files into a local Iceberg table using
-    /// caller-supplied [`SinkOptions`] (including optimistic CAS `iceberg_expected_snapshot_id`
+    /// caller-supplied [`SinkOptions`] (including optimistic CAS `iceberg_expected_snapshot`
     /// and custom `iceberg_summary_properties`).
     pub fn commit_parquet_files_with_options(
         table_dir: &Path,
@@ -152,7 +152,7 @@ impl IcebergTableWriter {
             ))));
         }
         if existing_uri.is_none()
-            && options.iceberg_base_spec_id.is_none()
+            && options.iceberg_base_spec.is_none()
             && table_dir.exists()
             && !crate::sink::discover_parquet_files(table_dir)?.is_empty()
         {

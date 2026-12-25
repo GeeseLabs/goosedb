@@ -1035,7 +1035,7 @@ pub(super) fn join_with_cost(
                     return false;
                 };
                 let schema = fs.merge(&ds);
-                let slot = |e: &Expr| goose_ir::properties::direct_slot(e, &schema);
+                let slot = |e: &Expr| goose_ir::properties::column_slot(e, &schema);
                 let key_slots = [slot(left), slot(right)];
                 groups
                     .iter()

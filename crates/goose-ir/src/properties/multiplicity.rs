@@ -17,10 +17,12 @@ use std::collections::BTreeSet;
 
 use super::LogicalProperties as Facts;
 use super::MAX_FUNCTIONAL_DEPS;
+use super::bounds::non_null_domain;
+use super::bounds::nullable_domain;
+use super::bounds::union_domains;
 use super::equal_key_slots;
+use super::equal_slots;
 use super::is_substitutable_eq_type;
-use super::non_null_domain;
-use super::nullable_domain;
 use crate::BinaryOp;
 use crate::Expr;
 use crate::JoinType;
@@ -106,8 +108,7 @@ fn null_safe_key_slots(residual: Option<&Expr>, ls: &Schema, rs: &Schema) -> Vec
             else {
                 return None;
             };
-            super::equal_slots(left, right, ls, rs)
-                .or_else(|| super::equal_slots(right, left, ls, rs))
+            equal_slots(left, right, ls, rs).or_else(|| equal_slots(right, left, ls, rs))
         })
         .collect()
 }
@@ -155,10 +156,9 @@ pub(super) fn join(
     mut l: Facts,
     r: Facts,
 ) -> Facts {
-    use JoinType::*;
     l.ordering.clear();
     match kind {
-        LeftSemi => {
+        JoinType::LeftSemi => {
             return semi(
                 l,
                 r,
@@ -167,7 +167,7 @@ pub(super) fn join(
                 null_safe_key_slots(residual, ls, rs).into_iter(),
             );
         }
-        RightSemi => {
+        JoinType::RightSemi => {
             return semi(
                 r,
                 l,
@@ -178,12 +178,12 @@ pub(super) fn join(
                     .map(|(a, b)| (b, a)),
             );
         }
-        LeftAnti => {
+        JoinType::LeftAnti => {
             l.min_rows = 0;
             return l;
         }
-        LeftMark | LeftMarkIn => return l,
-        Single => {
+        JoinType::LeftMark | JoinType::LeftMarkIn => return l,
+        JoinType::Single => {
             // A correlated probe may miss even on a nonempty build. Only expose payload
             // slots present in the output schema, excluding hidden correlation keys.
             let nullable = r.min_rows == 0 || !on.is_empty() || residual.is_some();
@@ -200,7 +200,7 @@ pub(super) fn join(
             }
             return l;
         }
-        Full => {
+        JoinType::Full => {
             let mut out = Facts {
                 min_rows: l.min_rows.max(r.min_rows),
                 ..Facts::default()
@@ -215,22 +215,24 @@ pub(super) fn join(
     let one_left = l.unique_on(&lk);
     let one_right = r.unique_on(&rk);
     let mut max_rows = product(
-        l.max_rows.map(|n| if kind == Right { n.max(1) } else { n }),
-        r.max_rows.map(|n| if kind == Left { n.max(1) } else { n }),
+        l.max_rows
+            .map(|n| if kind == JoinType::Right { n.max(1) } else { n }),
+        r.max_rows
+            .map(|n| if kind == JoinType::Left { n.max(1) } else { n }),
     );
     let mut keys = Vec::new();
-    if one_right && kind != Right {
+    if one_right && kind != JoinType::Right {
         max_rows = tighter(max_rows, l.max_rows);
         keys.extend(l.candidate_keys().map(<[usize]>::to_vec));
     }
-    if one_left && kind != Left {
+    if one_left && kind != JoinType::Left {
         max_rows = tighter(max_rows, r.max_rows);
         keys.extend(
             r.candidate_keys()
                 .map(|key| key.iter().map(|i| i + ls.len()).collect()),
         );
     }
-    if matches!(kind, Inner | Cross) && !one_left && !one_right {
+    if matches!(kind, JoinType::Inner | JoinType::Cross) && !one_left && !one_right {
         for a in l.candidate_keys() {
             for b in r.candidate_keys() {
                 keys.push(
@@ -243,8 +245,8 @@ pub(super) fn join(
         }
     }
     let min_rows = match kind {
-        Left => l.min_rows,
-        Right => r.min_rows,
+        JoinType::Left => l.min_rows,
+        JoinType::Right => r.min_rows,
         _ if on.is_empty() && residual.is_none() => l.min_rows.saturating_mul(r.min_rows),
         _ => 0,
     };
@@ -253,10 +255,10 @@ pub(super) fn join(
         max_rows,
         ..Facts::default()
     };
-    append_side(&mut result, l, 0, ls.len(), kind == Right);
-    append_side(&mut result, r, ls.len(), rs.len(), kind == Left);
+    append_side(&mut result, l, 0, ls.len(), kind == JoinType::Right);
+    append_side(&mut result, r, ls.len(), rs.len(), kind == JoinType::Left);
     match kind {
-        Inner | Cross => {
+        JoinType::Inner | JoinType::Cross => {
             if one_right && !rs.is_empty() {
                 result
                     .functional_deps
@@ -277,12 +279,16 @@ pub(super) fn join(
                 result.propagate_equivalences();
             }
         }
-        Left if one_right && lk.len() == on.len() && residual.is_none() && !rs.is_empty() => {
+        JoinType::Left
+            if one_right && lk.len() == on.len() && residual.is_none() && !rs.is_empty() =>
+        {
             result
                 .functional_deps
                 .insert(lk, (ls.len()..ls.len() + rs.len()).collect());
         }
-        Right if one_left && rk.len() == on.len() && residual.is_none() && !ls.is_empty() => {
+        JoinType::Right
+            if one_left && rk.len() == on.len() && residual.is_none() && !ls.is_empty() =>
+        {
             result.functional_deps.insert(
                 rk.iter().map(|&i| ls.len() + i).collect(),
                 (0..ls.len()).collect(),
@@ -332,7 +338,7 @@ pub(super) fn union(inputs: impl Iterator<Item = Facts>, schema: &Schema) -> Fac
     let live: Vec<&Facts> = inputs.iter().filter(|p| !p.is_contradictory()).collect();
     for (i, f) in schema.fields.iter().enumerate() {
         let dt = &f.data_type;
-        let domain = super::union_domains(dt, live.iter().map(|p| p.domain_or_all(i, dt)));
+        let domain = union_domains(dt, live.iter().map(|p| p.domain_or_all(i, dt)));
         out.record_domain(i, domain);
     }
     match live.as_slice() {

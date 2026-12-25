@@ -102,7 +102,7 @@ pub(super) fn compute_step_needed_cols(
     None
 }
 
-pub(super) use goose_ir::properties::direct_slot as bare_column_index;
+pub(super) use goose_ir::properties::column_slot as bare_column_index;
 
 pub(super) enum GroupingOutput<'plan> {
     Complete(BatchStream, ExecutionProfileNode),

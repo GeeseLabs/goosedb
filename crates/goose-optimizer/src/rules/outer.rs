@@ -22,7 +22,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
-use goose_ir::properties::direct_slot;
+use goose_ir::properties::column_slot;
 
 use super::bindings::column_at;
 use super::bindings::slot;
@@ -150,7 +150,7 @@ pub fn projected_join(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize
                 let source = input.schema_ref();
                 let step = exprs
                     .iter()
-                    .map(|e| direct_slot(e, &source))
+                    .map(|e| column_slot(e, &source))
                     .collect::<Option<Vec<_>>>()?;
                 for i in &mut slots {
                     *i = step[*i];

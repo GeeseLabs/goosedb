@@ -296,12 +296,14 @@ pub(super) fn try_push_simple_step(
             true
         }
         PhysicalPlan::Unnest {
+            mode,
             input,
             exprs,
             fields,
             outer_on,
         } => {
             let op = UnnestOp::new_compiled(
+                *mode,
                 outer_on.clone(),
                 exprs.clone(),
                 fields.clone(),

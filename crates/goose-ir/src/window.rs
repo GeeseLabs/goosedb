@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::hash::Hash;
+use std::hash::Hasher;
+
 use crate::AggFunc;
 use crate::DataType;
 use crate::Expr;
@@ -22,6 +25,7 @@ use crate::Schema;
 use crate::SortExpr;
 use crate::decimal;
 use crate::display::CteLabels;
+use crate::expr::sum_output_type;
 use crate::types::OrderedF64;
 
 #[derive(
@@ -101,13 +105,6 @@ impl WindowFunc {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
 )]
-pub enum WindowFrameUnits {
-    Rows,
-    Range,
-}
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-)]
 pub enum RangeOffset {
     Exact(i128, i8),
     Float(OrderedF64),
@@ -135,7 +132,7 @@ impl RangeOffset {
         Ok(offset)
     }
 
-    pub fn is_interval(self) -> bool {
+    fn is_interval(self) -> bool {
         matches!(self, Self::Interval { .. })
     }
 
@@ -161,54 +158,139 @@ impl RangeOffset {
     }
 }
 
+impl std::fmt::Display for RangeOffset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Interval { months, micros } => {
+                write!(f, "INTERVAL '{months} months {micros} microseconds'")
+            }
+            other => write!(f, "{}", other.scalar()),
+        }
+    }
+}
+
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
 )]
-pub enum WindowFrameBound {
+pub enum FrameBound<O> {
     UnboundedPreceding,
-    Preceding(u64),
+    Preceding(O),
     CurrentRow,
-    Following(u64),
+    Following(O),
     UnboundedFollowing,
-    RangePreceding(RangeOffset),
-    RangeFollowing(RangeOffset),
 }
 
-impl WindowFrameBound {
-    pub fn offset(self) -> Option<RangeOffset> {
+impl<O: Copy> FrameBound<O> {
+    pub fn offset(self) -> Option<O> {
         match self {
-            Self::Preceding(n) | Self::Following(n) => Some(RangeOffset::Exact(n.into(), 0)),
-            Self::RangePreceding(n) | Self::RangeFollowing(n) => Some(n),
+            Self::Preceding(n) | Self::Following(n) => Some(n),
             _ => None,
         }
     }
 
     pub fn is_preceding(self) -> bool {
-        matches!(self, Self::Preceding(_) | Self::RangePreceding(_))
+        matches!(self, Self::Preceding(_))
+    }
+
+    fn is_prefix_end(self) -> bool {
+        matches!(self, Self::CurrentRow | Self::Preceding(_))
+    }
+
+    fn is_backward_start(self) -> bool {
+        matches!(self, Self::UnboundedPreceding | Self::Preceding(_))
     }
 }
+
+fn valid_frame_endpoints<O>(start: FrameBound<O>, end: FrameBound<O>) -> bool {
+    !matches!(
+        (start, end),
+        (FrameBound::UnboundedFollowing, _)
+            | (_, FrameBound::UnboundedPreceding)
+            | (
+                FrameBound::Following(_),
+                FrameBound::CurrentRow | FrameBound::Preceding(_)
+            )
+            | (FrameBound::CurrentRow, FrameBound::Preceding(_))
+    )
+}
+
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
 )]
-pub struct WindowFrame {
-    pub units: WindowFrameUnits,
-    pub start: WindowFrameBound,
-    pub end: WindowFrameBound,
+pub enum WindowFrame {
+    Rows {
+        start: FrameBound<u64>,
+        end: FrameBound<u64>,
+    },
+    Range {
+        start: FrameBound<RangeOffset>,
+        end: FrameBound<RangeOffset>,
+    },
 }
+
 impl WindowFrame {
+    pub fn is_range(self) -> bool {
+        matches!(self, Self::Range { .. })
+    }
+
     pub fn has_range_offset(&self) -> bool {
-        self.units == WindowFrameUnits::Range
-            && (self.start.offset().is_some() || self.end.offset().is_some())
+        matches!(
+            self,
+            Self::Range { start, end } if start.offset().is_some() || end.offset().is_some()
+        )
+    }
+
+    pub fn is_unbounded_start(&self) -> bool {
+        matches!(
+            self,
+            Self::Rows {
+                start: FrameBound::UnboundedPreceding,
+                ..
+            } | Self::Range {
+                start: FrameBound::UnboundedPreceding,
+                ..
+            }
+        )
+    }
+
+    pub fn is_whole_partition(&self) -> bool {
+        matches!(
+            self,
+            Self::Rows {
+                start: FrameBound::UnboundedPreceding,
+                end: FrameBound::UnboundedFollowing,
+            } | Self::Range {
+                start: FrameBound::UnboundedPreceding,
+                end: FrameBound::UnboundedFollowing,
+            }
+        )
+    }
+
+    fn has_prefix_end(self) -> bool {
+        match self {
+            Self::Rows { end, .. } => end.is_prefix_end(),
+            Self::Range { end, .. } => end.is_prefix_end(),
+        }
+    }
+
+    fn has_backward_start(self) -> bool {
+        match self {
+            Self::Rows { start, .. } => start.is_backward_start(),
+            Self::Range { start, .. } => start.is_backward_start(),
+        }
     }
 
     pub fn validate_order(&self, order: &[SortExpr], schema: &Schema) -> Result<(), IrError> {
         self.validate()?;
-        if !self.has_range_offset() {
+        let Self::Range { start, end } = *self else {
+            return Ok(());
+        };
+        if start.offset().is_none() && end.offset().is_none() {
             return Ok(());
         }
         let mut has_numeric = false;
         let mut has_interval = false;
-        for bound in [self.start, self.end] {
+        for bound in [start, end] {
             if let Some(offset) = bound.offset() {
                 if offset.is_interval() {
                     has_interval = true;
@@ -243,34 +325,23 @@ impl WindowFrame {
     }
 
     pub fn validate(&self) -> Result<(), IrError> {
-        use WindowFrameBound::*;
-        for bound in [self.start, self.end] {
-            if let RangePreceding(offset) | RangeFollowing(offset) = bound {
-                if self.units != WindowFrameUnits::Range {
-                    return Err(IrError::invalid_sql(
-                        "ROWS requires unsigned integer offsets",
-                    ));
+        let valid = match *self {
+            Self::Rows { start, end } => valid_frame_endpoints(start, end),
+            Self::Range { start, end } => {
+                for bound in [start, end] {
+                    if let Some(offset) = bound.offset() {
+                        offset.validate()?;
+                    }
                 }
-                offset.validate()?;
+                valid_frame_endpoints(start, end)
             }
-        }
-        if matches!(
-            (self.start, self.end),
-            (UnboundedFollowing, _)
-                | (_, UnboundedPreceding)
-                | (
-                    Following(_) | RangeFollowing(_),
-                    CurrentRow | Preceding(_) | RangePreceding(_)
-                )
-                | (CurrentRow, Preceding(_) | RangePreceding(_))
-        ) {
+        };
+        if !valid {
             return Err(IrError::invalid_sql("Invalid window frame endpoints"));
         }
         Ok(())
     }
 }
-use std::hash::Hash;
-use std::hash::Hasher;
 
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct WindowExpr {
@@ -329,14 +400,11 @@ impl WindowExpr {
             | WindowFunc::Avg
             | WindowFunc::PercentRank
             | WindowFunc::CumeDist => DataType::Float64,
-            WindowFunc::Sum => match self.args.first().map(Expr::get_type) {
-                Some(DataType::Decimal(_, s)) => DataType::Decimal(38, s),
-                Some(dt) if dt.is_signed_integer() => DataType::Int64,
-                Some(dt) if dt.is_unsigned_integer() => DataType::UInt64,
-                Some(DataType::Float32 | DataType::Float64) => DataType::Float64,
-                Some(other) => other,
-                None => DataType::Null,
-            },
+            WindowFunc::Sum => self
+                .args
+                .first()
+                .map(Expr::get_type)
+                .map_or(DataType::Null, sum_output_type),
             WindowFunc::Min
             | WindowFunc::Max
             | WindowFunc::Lag
@@ -356,10 +424,7 @@ impl WindowExpr {
         let mut rank = None;
         let mut peers = false;
         for w in windows {
-            use WindowFrameBound::*;
-            if w.frame
-                .is_some_and(|f| !matches!(f.end, CurrentRow | Preceding(_) | RangePreceding(_)))
-            {
+            if w.frame.is_some_and(|f| !f.has_prefix_end()) {
                 return None;
             }
             match w.func {
@@ -368,11 +433,9 @@ impl WindowExpr {
                     matches!(offset, Expr::Literal(value) if value.as_integer().is_some_and(|n| n >= 0))
                 ) => {}
                 WindowFunc::FirstValue
-                    if w.frame
-                        .is_none_or(|f| f.start == UnboundedPreceding || f.start.is_preceding()) =>
+                    if w.frame.is_none_or(|f| f.has_backward_start()) =>
                 {
-                    peers |= w.ignore_nulls
-                        && w.frame.is_none_or(|f| f.units == WindowFrameUnits::Range);
+                    peers |= w.ignore_nulls && w.frame.is_none_or(WindowFrame::is_range);
                 }
                 f if f.is_value() => return None,
                 WindowFunc::DenseRank => rank = Some(WindowFunc::DenseRank),
@@ -381,7 +444,7 @@ impl WindowExpr {
                 }
                 WindowFunc::RowNumber if rank.is_none() => rank = Some(WindowFunc::RowNumber),
                 f if f.aggregate().is_some() => {
-                    peers |= w.frame.is_none_or(|f| f.units == WindowFrameUnits::Range)
+                    peers |= w.frame.is_none_or(WindowFrame::is_range);
                 }
                 _ => {}
             }
@@ -521,10 +584,9 @@ impl WindowExpr {
             }
         };
         let dt = match (self.func, arg) {
-            (WindowFunc::Sum, Some(DataType::Decimal(_, s))) => DataType::Decimal(38, s),
-            (WindowFunc::Sum, Some(dt)) if dt.is_signed_integer() => DataType::Int64,
-            (WindowFunc::Sum, Some(dt)) if dt.is_unsigned_integer() => DataType::UInt64,
-            (WindowFunc::Sum, Some(DataType::Float32 | DataType::Float64)) => DataType::Float64,
+            (WindowFunc::Sum, Some(dt)) if dt.is_numeric() || dt == DataType::Null => {
+                sum_output_type(dt)
+            }
             (
                 WindowFunc::Avg
                 | WindowFunc::StddevSamp
@@ -534,7 +596,6 @@ impl WindowExpr {
                 | WindowFunc::KurtosisPop,
                 Some(dt),
             ) if dt.is_numeric() || dt == DataType::Null => DataType::Float64,
-            (WindowFunc::Sum, Some(DataType::Null)) => DataType::Null,
             (WindowFunc::Min | WindowFunc::Max, Some(dt)) => dt,
             (
                 WindowFunc::RowNumber
@@ -557,7 +618,7 @@ impl WindowExpr {
     }
 }
 
-impl std::fmt::Display for WindowFrameBound {
+impl<O: std::fmt::Display> std::fmt::Display for FrameBound<O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CurrentRow => f.write_str("CURRENT ROW"),
@@ -565,20 +626,6 @@ impl std::fmt::Display for WindowFrameBound {
             Self::UnboundedFollowing => f.write_str("UNBOUNDED FOLLOWING"),
             Self::Preceding(n) => write!(f, "{n} PRECEDING"),
             Self::Following(n) => write!(f, "{n} FOLLOWING"),
-            Self::RangePreceding(RangeOffset::Interval { months, micros }) => {
-                write!(
-                    f,
-                    "INTERVAL '{months} months {micros} microseconds' PRECEDING"
-                )
-            }
-            Self::RangeFollowing(RangeOffset::Interval { months, micros }) => {
-                write!(
-                    f,
-                    "INTERVAL '{months} months {micros} microseconds' FOLLOWING"
-                )
-            }
-            Self::RangePreceding(n) => write!(f, "{} PRECEDING", n.scalar()),
-            Self::RangeFollowing(n) => write!(f, "{} FOLLOWING", n.scalar()),
         }
     }
 }
@@ -630,11 +677,14 @@ impl WindowExpr {
             clauses.push(format!("ORDER BY {}", labels.sort(&self.order_by)));
         }
         if let Some(frame) = self.frame {
-            let units = match frame.units {
-                WindowFrameUnits::Rows => "ROWS",
-                WindowFrameUnits::Range => "RANGE",
-            };
-            clauses.push(format!("{units} BETWEEN {} AND {}", frame.start, frame.end));
+            match frame {
+                WindowFrame::Rows { start, end } => {
+                    clauses.push(format!("ROWS BETWEEN {start} AND {end}"));
+                }
+                WindowFrame::Range { start, end } => {
+                    clauses.push(format!("RANGE BETWEEN {start} AND {end}"));
+                }
+            }
         }
         write!(f, "{func}({args})")?;
         if self.ignore_nulls {

@@ -1320,6 +1320,7 @@ impl<'a> PlanNormalizer<'a> {
                 input,
                 exprs,
                 fields,
+                ..
             } => {
                 self.normalize_plan(input);
                 for e in exprs {

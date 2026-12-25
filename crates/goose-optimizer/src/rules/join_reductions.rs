@@ -31,7 +31,7 @@ use goose_ir::memo::PlanFeatures;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
-use goose_ir::properties::direct_slot;
+use goose_ir::properties::column_slot;
 use goose_ir::split_conjunction;
 use goose_ir::transform_plan_down_infallible;
 
@@ -361,11 +361,11 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
             // has already marked fields extended by nested outer joins nullable.
             let index = predicates.iter().position(|p| {
                 let Expr::IsNull(e) = p else { return false };
-                direct_slot(e, &output)
+                column_slot(e, &output)
                     .and_then(|i| slots[i].checked_sub(ls.len()))
                     .is_some_and(|i| {
                         !rs.field(i).nullable
-                            || on.iter().any(|(_, key)| direct_slot(key, &rs) == Some(i))
+                            || on.iter().any(|(_, key)| column_slot(key, &rs) == Some(i))
                     })
             })?;
             if !predicates[..index]
@@ -418,7 +418,7 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
                 } = &predicates[i]
                     && [expr, low, high]
                         .iter()
-                        .all(|e| direct_slot(e, &output).is_some())
+                        .all(|e| column_slot(e, &output).is_some())
                 {
                     let bounds = [
                         expr.clone().gte(*low.clone()),
@@ -436,8 +436,8 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
                 else {
                     return None;
                 };
-                let l = slots[direct_slot(left, &output)?];
-                let r = slots[direct_slot(right, &output)?];
+                let l = slots[column_slot(left, &output)?];
+                let r = slots[column_slot(right, &output)?];
                 (op.is_comparison()
                     && (l == ls.len()) != (r == ls.len())
                     && schema.field(l).data_type == schema.field(r).data_type)

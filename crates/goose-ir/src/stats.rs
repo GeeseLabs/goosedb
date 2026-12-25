@@ -17,11 +17,6 @@ mod evidence;
 pub use evidence::Estimate;
 pub use evidence::Provenance;
 pub mod cardinality;
-mod histogram;
-pub use histogram::ColumnHistogram;
-pub use histogram::HistogramBucket;
-pub use histogram::InMemoryStatisticsProvider;
-pub use histogram::McvEntry;
 mod join_risk;
 mod scan;
 pub use scan::RowEstimate;
@@ -29,15 +24,14 @@ pub use scan::default_filter_selectivity;
 pub use scan::literal_domain;
 pub use scan::scan_cardinality;
 mod range_selectivity;
-pub use bounds::column_literal;
 pub use bounds::disjunction_arms;
 pub use bounds::scan_bounds;
-pub use range_selectivity::estimate_filter_selectivity;
 pub use range_selectivity::merge_closed_ranges;
 use stacksafe::stacksafe;
 
 use crate::BinaryOp;
 use crate::Expr;
+use crate::JoinType;
 use crate::ScalarFunc;
 use crate::ScalarValue;
 /// Logical table statistics exposed to the optimizer without binding `goose-ir`
@@ -90,10 +84,6 @@ pub trait StatisticsProvider: Send + Sync {
 
     fn table_stats(&self, table_name: &str) -> Option<TableStatistics>;
     fn column_stats(&self, _table: &str, _column: &str) -> Option<ColumnStatistics> {
-        None
-    }
-    /// Optional equi-depth histogram and Top-K MCV profile for skew-aware point/range estimation.
-    fn column_histogram(&self, _table: &str, _column: &str) -> Option<ColumnHistogram> {
         None
     }
     /// Estimated matching rows in the unfiltered source, summed over physical splits.
@@ -225,7 +215,7 @@ pub fn combine_conjunctive_selectivities(rates: &mut [f64]) -> f64 {
 ///   contracts proportionally to `s` (`d_eff = (d * s).clamp(1.0, d)`).
 /// - Then Cardenas / Yao occupancy computes the expected surviving distinct values when
 ///   `selected_rows` tuples are drawn from the remaining domain.
-pub fn cardenas_distinct_count(
+fn cardenas_distinct_count(
     distinct: u64,
     total_rows: Option<f64>,
     selected_rows: Option<f64>,
@@ -394,17 +384,6 @@ pub fn extra_key_selectivity(extra: usize) -> f64 {
     0.75_f64.powi(extra.min(4) as i32)
 }
 
-/// Common logical and physical estimate for an equi-join and its residual predicate.
-pub fn estimate_join_cardinality(
-    l: CardinalityEstimate,
-    r: CardinalityEstimate,
-    kind: crate::JoinType,
-    keys: usize,
-    filter: Option<&Expr>,
-) -> CardinalityEstimate {
-    estimate_join_cardinality_with_ndvs(l, r, kind, keys, &[], filter)
-}
-
 /// Estimate grouped output from distinct key domains, bounded by the input.
 pub fn estimate_group_count(input_rows: f64, key_ndvs: &[Option<u64>]) -> f64 {
     if input_rows <= 0.0 {
@@ -422,12 +401,11 @@ pub fn estimate_group_count(input_rows: f64, key_ndvs: &[Option<u64>]) -> f64 {
 pub fn estimate_join_cardinality_with_ndvs(
     l: CardinalityEstimate,
     r: CardinalityEstimate,
-    kind: crate::JoinType,
+    kind: JoinType,
     keys: usize,
     key_ndvs: &[(Option<u64>, Option<u64>)],
     filter: Option<&Expr>,
 ) -> CardinalityEstimate {
-    use crate::JoinType;
     if kind == JoinType::RightSemi {
         // A right semi join keeps the right rows a left semi join with swapped inputs keeps.
         let swapped: Vec<_> = key_ndvs.iter().map(|&(a, b)| (b, a)).collect();
@@ -630,5 +608,6 @@ pub mod test_utils {
     pub use super::join_risk::input_product;
     pub use super::range_selectivity::ColumnDistribution;
     pub use super::range_selectivity::disjoint_branch_fraction;
+    pub use super::range_selectivity::estimate_filter_selectivity;
     pub use super::range_selectivity::with_frequency;
 }

@@ -58,7 +58,7 @@ use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::NumericBound;
 use goose_ir::properties::SchemaSlotIndex;
-use goose_ir::properties::direct_slot;
+use goose_ir::properties::column_slot;
 use goose_ir::properties::expr_numeric_bound;
 use goose_ir::properties::rewrite_with_properties;
 use goose_ir::split_conjunction;
@@ -561,7 +561,7 @@ fn is_exact_identity_project(input: &LogicalPlan, exprs: &[Expr], schema: &Schem
         && *schema == *input_schema
         && exprs.iter().enumerate().all(|(i, e)| {
             schema.field(i).qualifier == input_schema.field(i).qualifier
-                && direct_slot(e, &input_schema) == Some(i)
+                && column_slot(e, &input_schema) == Some(i)
         })
 }
 

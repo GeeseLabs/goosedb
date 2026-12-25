@@ -16,6 +16,7 @@
 
 use std::fmt::Write;
 
+use super::ExplainFormat;
 use super::ExplainNode;
 use super::TreePrefix;
 
@@ -61,7 +62,7 @@ pub(super) fn render(root: &ExplainNode) -> String {
         writeln!(
             out,
             "== Physical Plan ==\n{}",
-            plan.children[0].render(super::ExplainFormat::Text)
+            plan.children[0].render(ExplainFormat::Text)
         )
         .unwrap();
         children = rest;

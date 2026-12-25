@@ -88,7 +88,7 @@ pub fn absorb_project(input: &mut PhysicalPlan, exprs: &[Expr], output: &Schema)
     }
     let mut slots = Vec::new();
     for (out_idx, (expr, field)) in exprs.iter().zip(&output.fields).enumerate() {
-        let Some(i) = goose_ir::properties::direct_slot(expr, &source) else {
+        let Some(i) = goose_ir::properties::column_slot(expr, &source) else {
             return false;
         };
         let src = source.field(i);

@@ -68,7 +68,12 @@ fn legacy_v1_partition_spec_is_never_assumed_unpartitioned() {
         if transform == "identity" {
             assert_eq!(source.partition_columns(), ["id"]);
             assert_eq!(
-                source.write_options().unwrap().iceberg_base_spec_id,
+                source
+                    .write_options()
+                    .unwrap()
+                    .iceberg_base_spec
+                    .as_ref()
+                    .map(|s| s.spec_id),
                 Some(0)
             );
         } else {

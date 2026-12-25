@@ -609,8 +609,7 @@ mod iceberg_layout_tests {
             write_mode: SinkWriteMode::Append,
             requested: None,
             temporal_columns: Default::default(),
-            base_spec_id: None,
-            base_table_uuid: None,
+            base_spec: None,
             schema: Schema::new(vec![Field::new("id", DataType::Int64, false)]),
         })
     }

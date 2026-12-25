@@ -522,7 +522,7 @@ impl EtlOptionBuilder {
                 let expected = if trimmed.eq_ignore_ascii_case("null")
                     || (ctx_name != "INSERT" && trimmed.eq_ignore_ascii_case("none"))
                 {
-                    None
+                    goose_ir::IcebergSnapshotPrecondition::RequireEmpty
                 } else {
                     let id = trimmed.parse::<i64>().map_err(|e| {
                         SqlError::invalid_sql(format!(
@@ -534,9 +534,9 @@ impl EtlOptionBuilder {
                             "Option '{key}' must be >= 0 or NULL"
                         )));
                     }
-                    Some(id)
+                    goose_ir::IcebergSnapshotPrecondition::RequireSnapshot(id)
                 };
-                self.options.iceberg_expected_snapshot_id = Some(expected);
+                self.options.iceberg_expected_snapshot = expected;
             }
             "delimiter" | "header" | "quote" => {
                 self.options.format_options.insert(folded, raw.to_owned());

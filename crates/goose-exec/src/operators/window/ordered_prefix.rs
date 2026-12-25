@@ -29,12 +29,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 use goose_ir::DataType;
+use goose_ir::FrameBound;
 use goose_ir::Schema;
 use goose_ir::WindowExpr;
-use goose_ir::WindowFrameBound as Bound;
-use goose_ir::WindowFrameUnits;
+use goose_ir::WindowFrame;
 use goose_ir::WindowFunc;
-use goose_ir::properties::direct_slot;
+use goose_ir::properties::column_slot;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -109,14 +109,15 @@ impl PrefixSpec {
             return None;
         }
         let is_range = match expr.frame {
-            None => true,
-            Some(f)
-                if f.start == Bound::UnboundedPreceding
-                    && f.end == Bound::CurrentRow
-                    && matches!(f.units, WindowFrameUnits::Range | WindowFrameUnits::Rows) =>
-            {
-                f.units == WindowFrameUnits::Range
-            }
+            None
+            | Some(WindowFrame::Range {
+                start: FrameBound::UnboundedPreceding,
+                end: FrameBound::CurrentRow,
+            }) => true,
+            Some(WindowFrame::Rows {
+                start: FrameBound::UnboundedPreceding,
+                end: FrameBound::CurrentRow,
+            }) => false,
             Some(_) => return None,
         };
         let kind = match (expr.func, input_type, output_type) {
@@ -823,7 +824,7 @@ pub(super) fn try_execute_ordered_batches(
         return Ok(None);
     }
     let order_spec = &first.order_by[0];
-    let Some(order_slot) = direct_slot(&order_spec.expr, input) else {
+    let Some(order_slot) = column_slot(&order_spec.expr, input) else {
         return Ok(None);
     };
     let order_ty = &input.field(order_slot).data_type;
@@ -850,7 +851,7 @@ pub(super) fn try_execute_ordered_batches(
         let (value_slot, in_ty) = match expr.args.as_slice() {
             [] => (None, None),
             [arg] => {
-                let Some(slot) = direct_slot(arg, input) else {
+                let Some(slot) = column_slot(arg, input) else {
                     return Ok(None);
                 };
                 (Some(slot), Some(&input.field(slot).data_type))

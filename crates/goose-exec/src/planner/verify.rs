@@ -548,6 +548,7 @@ fn shape(plan: &P) -> Check {
                 .map_err(invalid("Expand"))?;
         }
         P::Unnest {
+            mode,
             outer_on,
             input,
             exprs,
@@ -562,7 +563,7 @@ fn shape(plan: &P) -> Check {
                 output.fields.extend_from_slice(fields);
                 resolve("Unnest condition", on, &output)?;
             }
-            goose_ir::plan::validate_unnest(&input, exprs, fields, outer_on.as_ref())
+            goose_ir::plan::validate_unnest(&input, exprs, fields, outer_on.as_ref(), *mode)
                 .map_err(invalid("Unnest"))?;
         }
         P::Union { inputs, schema } | P::SetOperation { inputs, schema, .. } => {

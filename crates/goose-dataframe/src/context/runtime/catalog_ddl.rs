@@ -681,7 +681,7 @@ impl SessionContext {
             })?;
         let requested = std::mem::replace(&mut spec.options, target.options);
         spec.options.iceberg_summary_properties = summary;
-        spec.options.iceberg_expected_snapshot_id = requested.iceberg_expected_snapshot_id;
+        spec.options.iceberg_expected_snapshot = requested.iceberg_expected_snapshot;
         spec.options.write_origin = requested.write_origin;
         spec.options.sort_order = requested.sort_order;
         spec.target_path = target.path;

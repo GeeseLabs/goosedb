@@ -162,6 +162,7 @@ fn group_certificates_follow_scan_occurrences_and_exclude_unnest_elements() {
     let stats = MockStats::rows([("arrays", 1)]);
     for outer_on in [None, Some(lit(true))] {
         let unnest = LogicalPlan::Unnest {
+            mode: goose_ir::UnnestMode::Unnest,
             input: Box::new(input.clone()),
             exprs: vec![col_ref(&array)],
             fields: vec![element.clone()],
@@ -536,7 +537,7 @@ fn broad_semi_keys_preserve_fact_probe_and_narrow_keys_still_discount() {
         base_rows: 2_000_000.,
     };
     let estimate = |n| {
-        goose_ir::stats::estimate_join_cardinality(
+        goose_ir::stats::estimate_join_cardinality_with_ndvs(
             left,
             CardinalityEstimate {
                 est_rows: n,
@@ -544,6 +545,7 @@ fn broad_semi_keys_preserve_fact_probe_and_narrow_keys_still_discount() {
             },
             JoinType::LeftSemi,
             1,
+            &[],
             None,
         )
     };

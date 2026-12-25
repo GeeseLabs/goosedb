@@ -16,7 +16,7 @@ use std::cmp::Ordering;
 
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
-use goose_ir::properties::direct_slot;
+use goose_ir::properties::column_slot;
 use goose_vector::DecodedRow::Constant;
 use goose_vector::DecodedRow::Flat;
 use goose_vector::FlatVector;
@@ -80,8 +80,8 @@ impl PhysicalPlan {
         let mut residual = !extra.is_empty();
         for term in bounds {
             let (Some(probe), Some(build)) = (
-                direct_slot(&term.left_expr, &left),
-                direct_slot(&term.right_expr, &right),
+                column_slot(&term.left_expr, &left),
+                column_slot(&term.right_expr, &right),
             ) else {
                 residual = true;
                 continue;

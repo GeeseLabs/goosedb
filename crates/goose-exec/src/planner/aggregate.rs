@@ -1854,7 +1854,7 @@ fn try_build_pruned_distributed_rollup(
             .partition_by
             .iter()
             .map(|e| {
-                goose_ir::properties::direct_slot(e, schema).filter(|&i| i < rollup_keys.len())
+                goose_ir::properties::column_slot(e, schema).filter(|&i| i < rollup_keys.len())
             })
             .collect();
         mapped.filter(|v| !v.is_empty())

@@ -462,18 +462,30 @@ impl FrameBounds {
         partition: &std::ops::Range<usize>,
         mut key: impl FnMut(usize, usize) -> exn::Result<ScalarValue, ExecError>,
     ) -> exn::Result<(usize, usize), ExecError> {
-        let frame = expr.frame;
-        let lo = frame.map_or(Bound::UnboundedPreceding, |f| f.start);
-        let hi = frame.map_or(Bound::CurrentRow, |f| f.end);
         let base = partition.start;
-        if !frame.is_some_and(|f| f.has_range_offset()) {
-            let range = frame.is_none_or(|f| f.units == WindowFrameUnits::Range);
-            let at = |b, p: usize, end| {
-                base + endpoint(b, row - base, p - base, partition.len(), end, range)
-            };
-            let a = at(lo, peer.start, false);
-            return Ok((a, at(hi, peer.end, true).max(a)));
-        }
+        let (lo, hi) = match expr.frame {
+            Some(WindowFrame::Rows { start, end }) => {
+                let at = |b, end| base + endpoint(b, row - base, partition.len(), end);
+                let a = at(start, false);
+                return Ok((a, at(end, true).max(a)));
+            }
+            None => return Ok((base, peer.end.max(base))),
+            Some(WindowFrame::Range { start, end })
+                if start.offset().is_none() && end.offset().is_none() =>
+            {
+                let at = |b, p: usize| match b {
+                    FrameBound::UnboundedPreceding => base,
+                    FrameBound::UnboundedFollowing => partition.end,
+                    FrameBound::CurrentRow => p,
+                    FrameBound::Preceding(_) | FrameBound::Following(_) => {
+                        unreachable!("checked above")
+                    }
+                };
+                let a = at(start, peer.start);
+                return Ok((a, at(end, peer.end).max(a)));
+            }
+            Some(WindowFrame::Range { start, end }) => (start, end),
+        };
         if row != peer.start {
             return Ok(self.interval());
         }
@@ -485,8 +497,8 @@ impl FrameBounds {
             // NULL peers define offset bounds, but unbounded ends still span the partition.
             let Some(offset) = bound.offset().filter(|_| !current.is_null()) else {
                 *pos = match bound {
-                    Bound::UnboundedPreceding => base,
-                    Bound::UnboundedFollowing => partition.end,
+                    FrameBound::UnboundedPreceding => base,
+                    FrameBound::UnboundedFollowing => partition.end,
                     _ if i == 0 => peer.start,
                     _ => peer.end,
                 };

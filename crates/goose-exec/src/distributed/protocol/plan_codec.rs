@@ -28,8 +28,7 @@ use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkSpec;
 use goose_ir::WindowExpr;
-use goose_ir::WindowFrameBound;
-use goose_ir::WindowFrameUnits;
+use goose_ir::WindowFrame;
 
 use super::buf::BufReader;
 use super::buf::BufWriter;
@@ -283,15 +282,9 @@ fn validate_window(w: &WindowExpr, depth: usize) -> exn::Result<(), DistributedE
     for sort in &w.order_by {
         validate_expr(&sort.expr, depth)?;
     }
-    if let Some(frame) = &w.frame {
-        for bound in [frame.start, frame.end] {
-            if let WindowFrameBound::RangePreceding(n) | WindowFrameBound::RangeFollowing(n) = bound
-            {
-                if frame.units != WindowFrameUnits::Range {
-                    exn::bail!(DistributedError::data_corruption(
-                        "ROWS frame cannot carry a RANGE offset"
-                    ));
-                }
+    if let Some(WindowFrame::Range { start, end }) = &w.frame {
+        for bound in [start, end] {
+            if let Some(n) = bound.offset() {
                 n.validate()
                     .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
             }
@@ -360,10 +353,9 @@ pub(super) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), Distributed
     }
     let opts = &spec.options;
     let has_iceberg_extra = !opts.iceberg_partitions.is_empty()
-        || opts.iceberg_base_spec_id.is_some()
-        || opts.iceberg_base_table_uuid.is_some()
+        || opts.iceberg_base_spec.is_some()
         || !opts.iceberg_temporal_columns.is_empty()
-        || opts.iceberg_expected_snapshot_id.is_some()
+        || opts.iceberg_expected_snapshot.is_checked()
         || !opts.iceberg_summary_properties.is_empty()
         || !opts.sort_order.is_empty()
         || !opts.iceberg_table_properties.is_empty()
@@ -380,7 +372,7 @@ pub(super) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), Distributed
             "Property removal requires overwrite"
         ));
     }
-    opts.validate_iceberg_expected_snapshot_id()
+    opts.validate_iceberg_expected_snapshot()
         .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
     opts.validate_iceberg_summary_properties()
         .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
@@ -392,11 +384,6 @@ pub(super) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), Distributed
                 "Invalid Iceberg partition transform"
             ));
         }
-    }
-    if opts.iceberg_base_spec_id.is_some() != opts.iceberg_base_table_uuid.is_some() {
-        exn::bail!(DistributedError::data_corruption(
-            "Incomplete Iceberg write binding"
-        ));
     }
     if opts.iceberg_catalog.is_some() && spec.format != SinkFormat::Iceberg {
         exn::bail!(DistributedError::data_corruption(
@@ -525,6 +512,7 @@ pub(super) fn validate_physical_plan(
             validate_schema(schema)
         }
         PhysicalPlan::Unnest {
+            mode,
             outer_on,
             input,
             exprs,
@@ -540,8 +528,14 @@ pub(super) fn validate_physical_plan(
             if let Some(on) = outer_on {
                 validate_expr(on, next)?;
             }
-            goose_ir::plan::validate_unnest(&input.schema(), exprs, fields, outer_on.as_ref())
-                .map_err(|e| DistributedError::data_corruption(e.to_string()).into())
+            goose_ir::plan::validate_unnest(
+                &input.schema(),
+                exprs,
+                fields,
+                outer_on.as_ref(),
+                *mode,
+            )
+            .map_err(|e| DistributedError::data_corruption(e.to_string()).into())
         }
         PhysicalPlan::Expand {
             input,

@@ -26,6 +26,8 @@ use goose_ir::StatisticsProvider;
 use goose_ir::TableScanSpec;
 use goose_ir::TableStatistics;
 use goose_ir::Transformed;
+use goose_ir::UnnestMode;
+use goose_ir::memo::PlanFeatures;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
@@ -114,6 +116,24 @@ fn interner_preserves_physical_float_decimal_variant_and_qualifier_identity() {
         memo.schema_of(id_q2).field(0).qualifier.as_deref(),
         Some("q2")
     );
+
+    // Distinct UnnestMode values must intern to distinct PlanIds.
+    let unnest_field = Field::new("v", DataType::Variant, true).with_id(ColumnId(2));
+    let unnest_std = LogicalPlan::Unnest {
+        input: Box::new(base.clone()),
+        mode: UnnestMode::Unnest,
+        outer_on: None,
+        exprs: vec![Expr::Literal(ScalarValue::Variant(VariantValue::int(1)))],
+        fields: vec![unnest_field.clone()],
+    };
+    let unnest_flatten = LogicalPlan::Unnest {
+        input: Box::new(base),
+        mode: UnnestMode::Flatten,
+        outer_on: None,
+        exprs: vec![Expr::Literal(ScalarValue::Variant(VariantValue::int(1)))],
+        fields: vec![unnest_field],
+    };
+    assert_ne!(memo.intern(&unnest_std), memo.intern(&unnest_flatten));
 }
 
 #[test]
@@ -208,7 +228,7 @@ fn properties_and_statistics_remain_strictly_separated() {
 }
 
 #[test]
-fn rewrite_with_properties_skips_fixed_subtrees_and_invalidates_on_scope_change() {
+fn rewrite_lazy_skips_fixed_subtrees_and_invalidates_on_scope_change() {
     let mut memo = PlanMemo::new();
     let f = Field::new("a", DataType::Int64, false).with_id(ColumnId(1));
     let plan = LogicalPlan::Filter {
@@ -218,14 +238,17 @@ fn rewrite_with_properties_skips_fixed_subtrees_and_invalidates_on_scope_change(
 
     const TAG: u8 = 42;
     let mut visits = 0usize;
-    let (res1, id1, _) = memo
-        .rewrite_with_properties(
-            plan.clone(),
+    let root_id = memo.intern(&plan);
+    let (res1, id1) = memo
+        .rewrite_lazy_with_id_opt(
+            plan,
+            root_id,
             ScopeId::EMPTY,
-            Some(TAG),
-            &mut |n, _, _, _| {
+            Some((TAG, false)),
+            PlanFeatures::EMPTY,
+            &mut |n, _, _, _, _, _| {
                 visits += 1;
-                Ok(Transformed::no(n))
+                Ok((Transformed::no(n), None))
             },
         )
         .unwrap();
@@ -233,11 +256,18 @@ fn rewrite_with_properties_skips_fixed_subtrees_and_invalidates_on_scope_change(
     assert_eq!(visits, 2);
 
     // Second pass with same PlanId + ScopeId + TAG must skip the entire root in O(1).
-    let (res2, id2, _) = memo
-        .rewrite_with_properties(res1.data, ScopeId::EMPTY, Some(TAG), &mut |n, _, _, _| {
-            visits += 1;
-            Ok(Transformed::no(n))
-        })
+    let (res2, id2) = memo
+        .rewrite_lazy_with_id_opt(
+            res1.data,
+            id1,
+            ScopeId::EMPTY,
+            Some((TAG, false)),
+            PlanFeatures::EMPTY,
+            &mut |n, _, _, _, _, _| {
+                visits += 1;
+                Ok((Transformed::no(n), None))
+            },
+        )
         .unwrap();
     assert!(!res2.transformed);
     assert_eq!(id1, id2);
@@ -247,11 +277,18 @@ fn rewrite_with_properties_skips_fixed_subtrees_and_invalidates_on_scope_change(
     // Changing ScopeId must NOT reuse the fixed mark from ScopeId::EMPTY.
     let def_id = memo.intern(&LogicalPlan::one_row());
     let new_scope = memo.extend_scope(ScopeId::EMPTY, 99, def_id, ScopeId::EMPTY);
-    let (_, _, _) = memo
-        .rewrite_with_properties(res2.data, new_scope, Some(TAG), &mut |n, _, _, _| {
-            visits += 1;
-            Ok(Transformed::no(n))
-        })
+    let _ = memo
+        .rewrite_lazy_with_id_opt(
+            res2.data,
+            id2,
+            new_scope,
+            Some((TAG, false)),
+            PlanFeatures::EMPTY,
+            &mut |n, _, _, _, _, _| {
+                visits += 1;
+                Ok((Transformed::no(n), None))
+            },
+        )
         .unwrap();
     assert_eq!(visits, 4);
 }
@@ -292,15 +329,28 @@ fn parent_is_not_marked_fixed_when_child_synthesizes_unvisited_replacement() {
         }
     };
 
-    let (r1, _, _) = memo
-        .rewrite_with_properties(root, ScopeId::EMPTY, Some(TAG), &mut |n, _, _, _| step(n))
+    let root_id = memo.intern(&root);
+    let (r1, id1) = memo
+        .rewrite_lazy_with_id_opt(
+            root,
+            root_id,
+            ScopeId::EMPTY,
+            Some((TAG, false)),
+            PlanFeatures::EMPTY,
+            &mut |n, _, _, _, _, _| Ok((step(n)?, None)),
+        )
         .unwrap();
     assert!(r1.transformed);
 
-    let (r2, _, _) = memo
-        .rewrite_with_properties(r1.data, ScopeId::EMPTY, Some(TAG), &mut |n, _, _, _| {
-            step(n)
-        })
+    let (r2, _) = memo
+        .rewrite_lazy_with_id_opt(
+            r1.data,
+            id1,
+            ScopeId::EMPTY,
+            Some((TAG, false)),
+            PlanFeatures::EMPTY,
+            &mut |n, _, _, _, _, _| Ok((step(n)?, None)),
+        )
         .unwrap();
     assert!(
         r2.transformed,

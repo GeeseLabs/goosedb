@@ -5025,7 +5025,14 @@ mod iceberg_tables {
         let snapshot = fx.snapshot(2, 1, 1, 0, &[&manifest]);
         fx.publish(2, vec![schema], vec![historical, active], vec![snapshot]);
         let src = fx.open(None);
-        assert_eq!(src.write_options().unwrap().iceberg_base_spec_id, Some(1));
+        assert_eq!(
+            src.write_options()
+                .unwrap()
+                .iceberg_base_spec
+                .as_ref()
+                .map(|s| s.spec_id),
+            Some(1)
+        );
         assert_eq!(scan(&src, None, &[]), [vec![int(7)]]);
         let config = goose_io::DataCompactionConfig {
             force_rewrite_all: true,

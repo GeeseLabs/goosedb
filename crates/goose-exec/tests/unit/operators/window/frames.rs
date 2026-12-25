@@ -17,11 +17,11 @@ use std::sync::Arc;
 
 use goose_exec::test_utils::operators::window::frames::*;
 use goose_ir::DataType;
+use goose_ir::FrameBound as Bound;
 use goose_ir::RangeOffset;
 use goose_ir::ScalarValue;
 use goose_ir::WindowExpr;
-use goose_ir::WindowFrameBound as Bound;
-use goose_ir::WindowFrameUnits;
+use goose_ir::WindowFrame;
 use goose_ir::WindowFunc;
 use goose_ir::types::OrderedF64;
 use goose_vector::FlatVector;
@@ -210,8 +210,7 @@ fn float_sum_to_unbounded_following_is_linear_and_exact() {
         args: vec![goose_ir::col("v")],
         partition_by: vec![],
         order_by: vec![SortExpr::new(goose_ir::col("o"), true, false)],
-        frame: Some(goose_ir::WindowFrame {
-            units: WindowFrameUnits::Rows,
+        frame: Some(WindowFrame::Rows {
             start: Bound::CurrentRow,
             end: Bound::UnboundedFollowing,
         }),
@@ -406,8 +405,7 @@ fn sliding_ignore_nulls_and_new_window_funcs_linear_on_large_partition() {
         true,
         false,
     )];
-    let wide_frame = Some(goose_ir::WindowFrame {
-        units: WindowFrameUnits::Rows,
+    let wide_frame = Some(WindowFrame::Rows {
         start: Bound::Preceding(2_500),
         end: Bound::Following(2_500),
     });

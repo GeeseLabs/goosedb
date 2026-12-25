@@ -562,6 +562,7 @@ impl Rewrite {
                 }
             }
             LogicalPlan::Unnest {
+                mode,
                 outer_on,
                 input,
                 exprs,
@@ -574,6 +575,7 @@ impl Rewrite {
                     new_exprs.push(self.expr(expr, &mut base)?);
                 }
                 let output = LogicalPlan::Unnest {
+                    mode: *mode,
                     outer_on: outer_on.clone(),
                     input: Box::new(base),
                     exprs: new_exprs,

@@ -340,8 +340,7 @@ impl SessionContext {
             if spec.overwrite {
                 // Sample overwrite replaces the table schema and layout rather than inheriting
                 // the prior table's bound Iceberg spec or temporal column map.
-                options.iceberg_base_spec_id = None;
-                options.iceberg_base_table_uuid = None;
+                options.iceberg_base_spec = None;
                 options.iceberg_temporal_columns.clear();
                 options.iceberg_partitions.clear();
             } else {

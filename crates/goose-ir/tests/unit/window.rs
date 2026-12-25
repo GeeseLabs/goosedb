@@ -17,7 +17,7 @@ mod tests {
 
     #[test]
     fn only_backward_values_preserve_a_rank_prefix() {
-        use WindowFrameBound::*;
+        use FrameBound::*;
         use WindowFunc::*;
         let rank = WindowExpr {
             func: RowNumber,
@@ -54,8 +54,7 @@ mod tests {
             assert_eq!(prefix(func, vec![col("v")], None), None);
         }
         let frame = |end| {
-            Some(WindowFrame {
-                units: WindowFrameUnits::Rows,
+            Some(WindowFrame::Rows {
                 start: Preceding(2),
                 end,
             })

@@ -885,9 +885,9 @@ async fn s3_cas_conflicts_exhaust_attempts_without_changing_the_table() {
         let before = table.state.keys_with_prefix("rebase/");
         let pointer = || table.state.objects.read().unwrap()[REBASE_POINTER].clone();
         let pointer_before = pointer();
-        let pinned = table
-            .bound(true)
-            .with_iceberg_expected_snapshot_id(Some(committed.snapshot_id));
+        let pinned = table.bound(true).with_iceberg_expected_snapshot(
+            goose_ir::IcebergSnapshotPrecondition::RequireSnapshot(committed.snapshot_id),
+        );
         // Only an unpinned append may repeat its pointer update.
         for (mode, options, attempts) in [
             (SinkWriteMode::Append, table.bound(true), 5),
@@ -1104,9 +1104,9 @@ fn directory_catalog_append_rebases_on_stale_binding_and_rejects_spec_change() {
         &[],
         &[stage(4)],
         SinkWriteMode::Append,
-        &stale_append
-            .clone()
-            .with_iceberg_expected_snapshot_id(Some(first.snapshot_id)),
+        &stale_append.clone().with_iceberg_expected_snapshot(
+            goose_ir::IcebergSnapshotPrecondition::RequireSnapshot(first.snapshot_id),
+        ),
         &creds,
     )
     .unwrap_err();

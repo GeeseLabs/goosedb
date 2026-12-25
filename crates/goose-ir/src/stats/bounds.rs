@@ -18,7 +18,6 @@ use stacksafe::stacksafe;
 
 use crate::BinaryOp;
 use crate::Expr;
-use crate::ScalarValue;
 use crate::Schema;
 use crate::domain::ProvenDomain;
 use crate::properties::MAX_DOMAIN_RANGES;
@@ -45,12 +44,6 @@ pub fn disjunction_arms(expr: &Expr) -> Vec<&Expr> {
     let mut out = Vec::new();
     arms(expr, &mut out);
     out
-}
-pub fn column_literal<'a>(a: &'a Expr, b: &'a Expr) -> Option<(&'a Expr, &'a ScalarValue)> {
-    match (a, b) {
-        (c @ Expr::Column { .. }, Expr::Literal(v)) => Some((c, v)),
-        _ => None,
-    }
 }
 
 /// Inclusive per-column bounds implied by all arms of a disjunction or an IN list.

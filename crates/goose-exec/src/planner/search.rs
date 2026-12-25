@@ -34,7 +34,7 @@ use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
-use goose_ir::properties::direct_slot;
+use goose_ir::properties::column_slot;
 
 use super::PhysicalPlan;
 use super::PhysicalPlanner;
@@ -763,6 +763,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
                 upper_bound,
             ),
             LogicalPlan::Unnest {
+                mode,
                 outer_on,
                 input,
                 exprs,
@@ -779,9 +780,11 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
                     exprs,
                     fields,
                     outer_on.as_ref(),
+                    *mode,
                 )
                 .map_err(ExecError::from)?;
                 let raw = PhysicalPlan::Unnest {
+                    mode: *mode,
                     outer_on: outer_on.clone(),
                     input: Box::new((*child.plan).clone()),
                     exprs: exprs.clone(),
@@ -2632,7 +2635,7 @@ fn map_prop_key_through_project(
 ) -> Option<PropKey> {
     let out_slot = key.to_slot(output_schema)?;
     let expr = exprs.get(out_slot)?;
-    if direct_slot(expr, input_schema).is_some() {
+    if column_slot(expr, input_schema).is_some() {
         Some(PropKey::from_expr(expr, input_schema))
     } else {
         None

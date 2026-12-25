@@ -313,6 +313,7 @@ fn empty_unary_chain_keeps_output_fields_and_one_row_sources() {
         schema: src,
     };
     node = LogicalPlan::Unnest {
+        mode: goose_ir::UnnestMode::Unnest,
         input: Box::new(node),
         outer_on: None,
         exprs: vec![],
