@@ -134,6 +134,23 @@ pub struct UpdateAssignment {
 }
 
 #[derive(Debug)]
+pub enum MergeAction {
+    Update(Vec<UpdateAssignment>),
+    Delete,
+    Insert {
+        columns: Vec<ObjectName>,
+        values: Vec<Expr>,
+    },
+}
+
+#[derive(Debug)]
+pub struct MergeClause {
+    pub matched: bool,
+    pub condition: Option<Expr>,
+    pub action: MergeAction,
+}
+
+#[derive(Debug)]
 pub enum Statement {
     Query(Box<Query>),
     Sample(SampleCall),
@@ -167,6 +184,13 @@ pub enum Statement {
         assignments: Vec<UpdateAssignment>,
         from: Vec<TableWithJoins>,
         selection: Option<Expr>,
+    },
+    Merge {
+        table: ObjectName,
+        alias: Option<Ident>,
+        source: Box<TableWithJoins>,
+        on: Expr,
+        clauses: Vec<MergeClause>,
     },
     Drop {
         names: Vec<ObjectName>,

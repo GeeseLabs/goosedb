@@ -345,7 +345,7 @@ DELETE FROM t WHERE a=1
 statement error TableNotFound
 UPDATE t SET a=1 WHERE a=2
 
-statement error InvalidSql Row-level DELETE, UPDATE and MERGE are not supported
+statement error TableNotFound
 MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET a=1
 
 statement error InvalidSql Unsupported typed string literal: TIME

@@ -450,10 +450,6 @@ fn long_additive_chains_bind_ordinary_and_interval_operands() {
 fn unsupported_statements_report_the_operation_without_echoing_values() {
     let catalog = test_catalog();
     for (sql, hint) in [
-        (
-            "MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET secret='private'",
-            "Row-level",
-        ),
         ("TRUNCATE TABLE private", "TRUNCATE"),
         ("BEGIN", "Multi-statement transactions"),
         ("COMMIT", "Multi-statement transactions"),
@@ -468,6 +464,7 @@ fn unsupported_statements_report_the_operation_without_echoing_values() {
     for sql in [
         "DELETE FROM t WHERE secret = 'private'",
         "UPDATE t SET secret = 'private'",
+        "MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET secret='private'",
     ] {
         let err = sql_to_plan(sql, &catalog).unwrap_err();
         assert_eq!(err.code, ErrorCode::TableNotFound, "{sql}: {err}");

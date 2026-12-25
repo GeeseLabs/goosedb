@@ -397,6 +397,15 @@ pub enum SqlStatement {
         plan: LogicalPlan,
         explain: Option<crate::ExplainOptions>,
     },
+    Merge {
+        table: String,
+        file_col: String,
+        pos_col: String,
+        row_id_col: String,
+        action_col: String,
+        plan: LogicalPlan,
+        explain: Option<crate::ExplainOptions>,
+    },
     DynamicPivot(Box<DynamicPivot>),
     LoadSample(Box<SampleLoadSpec>),
     Explain {
@@ -530,7 +539,8 @@ impl<'a> SqlBinder<'a> {
             | SqlStatement::Sink { input: plan, .. }
             | SqlStatement::Explain { plan, .. }
             | SqlStatement::Delete { plan, .. }
-            | SqlStatement::Update { plan, .. } => plan,
+            | SqlStatement::Update { plan, .. }
+            | SqlStatement::Merge { plan, .. } => plan,
             SqlStatement::DynamicPivot(pivot) => &mut pivot.input,
             _ => return Ok(statement),
         };
@@ -636,6 +646,13 @@ impl<'a> SqlBinder<'a> {
                 &from,
                 selection.as_ref(),
             ),
+            Statement::Merge {
+                table,
+                alias,
+                source,
+                on,
+                clauses,
+            } => self.bind_merge(&table, alias.as_ref(), &source, &on, &clauses),
             Statement::ShowViews => Ok(SqlStatement::ShowViews),
             Statement::DropView {
                 name,
@@ -815,6 +832,33 @@ impl<'a> SqlBinder<'a> {
                             file_col,
                             pos_col,
                             row_id_col,
+                            plan,
+                            explain: Some(options),
+                        })
+                    }
+                    SqlStatement::Merge {
+                        table,
+                        file_col,
+                        pos_col,
+                        row_id_col,
+                        action_col,
+                        plan,
+                        ..
+                    } => {
+                        if options.analyze {
+                            exn::bail!(
+                                SqlError::invalid_sql(
+                                    "EXPLAIN ANALYZE is not supported for MERGE statements"
+                                )
+                                .with_span(keyword)
+                            );
+                        }
+                        Ok(SqlStatement::Merge {
+                            table,
+                            file_col,
+                            pos_col,
+                            row_id_col,
+                            action_col,
                             plan,
                             explain: Some(options),
                         })

@@ -513,11 +513,12 @@ impl QueryPreview {
             SqlStatement::AlterTable { .. } => "AlterTable",
             SqlStatement::RenameTable { .. } => "RenameTable",
             SqlStatement::Delete { table, explain, .. }
-            | SqlStatement::Update { table, explain, .. } => {
-                let write_label = if matches!(statement, SqlStatement::Update { .. }) {
-                    "Update"
-                } else {
-                    "Delete"
+            | SqlStatement::Update { table, explain, .. }
+            | SqlStatement::Merge { table, explain, .. } => {
+                let write_label = match statement {
+                    SqlStatement::Update { .. } => "Update",
+                    SqlStatement::Merge { .. } => "Merge",
+                    _ => "Delete",
                 };
                 self.bytes = None;
                 if explain.is_none()
@@ -601,7 +602,8 @@ impl ControlPlane {
                 SqlStatement::Query(plan)
                 | SqlStatement::Sink { input: plan, .. }
                 | SqlStatement::Delete { plan, .. }
-                | SqlStatement::Update { plan, .. },
+                | SqlStatement::Update { plan, .. }
+                | SqlStatement::Merge { plan, .. },
             ) => plan.referenced_tables(),
             _ => Vec::new(),
         }
@@ -903,7 +905,9 @@ impl ControlPlane {
             | SqlStatement::AlterTable { name, .. } => {
                 self.check_table_location(state, name, TableAccess::Write)?
             }
-            SqlStatement::Delete { table, plan, .. } | SqlStatement::Update { table, plan, .. } => {
+            SqlStatement::Delete { table, plan, .. }
+            | SqlStatement::Update { table, plan, .. }
+            | SqlStatement::Merge { table, plan, .. } => {
                 self.check_table_location(state, table, TableAccess::Write)?;
                 for source in plan.referenced_tables() {
                     self.check_table_location(state, &source, TableAccess::Select)?;
@@ -994,7 +998,8 @@ impl ControlPlane {
             | SqlStatement::Sink { input: plan, .. }
             | SqlStatement::Explain { plan, .. }
             | SqlStatement::Delete { plan, .. }
-            | SqlStatement::Update { plan, .. } = stmt
+            | SqlStatement::Update { plan, .. }
+            | SqlStatement::Merge { plan, .. } = stmt
             && !plan.referenced_tables().is_empty()
         {
             return Err(
@@ -1274,6 +1279,7 @@ impl ControlPlane {
             | SqlStatement::RenameTable { .. }
             | SqlStatement::Delete { .. }
             | SqlStatement::Update { .. }
+            | SqlStatement::Merge { .. }
             | SqlStatement::NoOp { .. }) => return Ok(Some(PreparedStatement::Direct(direct))),
         };
         self.prepare_logical_plan(logical, sink, explain, capture, session)

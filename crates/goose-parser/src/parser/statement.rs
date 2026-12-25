@@ -39,13 +39,14 @@ use crate::ExplainFormat;
 use crate::ExplainOptions;
 use crate::ast::CreateConflict;
 use crate::ast::Ident;
+use crate::ast::MergeAction;
+use crate::ast::MergeClause;
 use crate::ast::ObjectName;
 use crate::ast::ParsedCreateView;
 use crate::ast::Statement;
 use crate::ast::UpdateAssignment;
 use crate::lexer::Kind;
 
-const ROW_WRITE: &str = "Row-level DELETE, UPDATE and MERGE are not supported; rewrite partitions or tables with INSERT OVERWRITE or CREATE OR REPLACE TABLE";
 const TRANSACTION: &str =
     "Multi-statement transactions are not supported; each statement commits atomically";
 
@@ -112,7 +113,7 @@ fn statement_body(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let (create, copy, call) = (storage::create, storage::copy, storage::call);
     let (create_schema, drop_schema, alter) =
         (alter::create_schema, alter::drop_schema, alter::alter_table);
-    rule! { #exploratory | #select | #catalog | #create_view | #drop_view | #create_schema | #drop_schema | #alter | #create | #copy | #call | #insert | #drop_table | #describe | #show | #delete | #update | #unsupported }.parse(i)
+    rule! { #exploratory | #select | #catalog | #create_view | #drop_view | #create_schema | #drop_schema | #alter | #create | #copy | #call | #insert | #drop_table | #describe | #show | #delete | #update | #merge | #unsupported }.parse(i)
 }
 
 fn create_view(i: Grammar<'_>) -> Parsed<'_, Statement> {
@@ -248,6 +249,81 @@ fn update(i: Grammar<'_>) -> Parsed<'_, Statement> {
     ))
 }
 
+fn merge_clause(i: Grammar<'_>) -> Parsed<'_, MergeClause> {
+    let assignment = || {
+        rule! { #name ~ ^"=" ~ ^#expr }.map(|(column, _, value)| UpdateAssignment { column, value })
+    };
+    let (rest, (_, not_tok, _)) = rule! { "WHEN" ~ "NOT"? ~ ^"MATCHED" }.parse(i)?;
+    let matched = not_tok.is_none();
+    let rest = if !matched {
+        if let Ok((after_by, _)) = rule! { "BY" }.parse(rest) {
+            if let Ok((after_target, _)) = rule! { "TARGET" }.parse(after_by) {
+                after_target
+            } else if rule! { "SOURCE" }.parse(after_by).is_ok() {
+                return Err(nom::Err::Failure(
+                    after_by.error("MERGE WHEN NOT MATCHED BY SOURCE is not supported"),
+                ));
+            } else {
+                return Err(nom::Err::Failure(
+                    after_by.error("Expected TARGET after WHEN NOT MATCHED BY"),
+                ));
+            }
+        } else {
+            rest
+        }
+    } else {
+        rest
+    };
+    let (rest, cond) = rule! { ("AND" ~ ^#expr)? }.parse(rest)?;
+    let (rest, _) = rule! { ^"THEN" }.parse(rest)?;
+    let (rest, action) = if matched {
+        let upd = rule! { "UPDATE" ~ ^"SET" ~ ^#comma1(assignment(), false) }
+            .map(|(_, _, assignments)| MergeAction::Update(assignments));
+        let del = rule! { "DELETE" }.map(|_| MergeAction::Delete);
+        rule! { ^(#upd | #del) }.parse(rest)?
+    } else {
+        let col_list = rule! { "(" ~ ^#comma1(name, false) ~ ^")" }.map(|(_, cols, _)| cols);
+        let vals = rule! { "(" ~ ^#comma1(expr, false) ~ ^")" }.map(|(_, vs, _)| vs);
+        let ins =
+            rule! { "INSERT" ~ #col_list? ~ ^"VALUES" ~ ^#vals }.map(|(_, columns, _, values)| {
+                MergeAction::Insert {
+                    columns: columns.unwrap_or_default(),
+                    values,
+                }
+            });
+        rule! { ^#ins }.parse(rest)?
+    };
+    Ok((
+        rest,
+        MergeClause {
+            matched,
+            condition: cond.map(|(_, e)| e),
+            action,
+        },
+    ))
+}
+
+fn merge(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let alias = opt_dml_alias("USING");
+    let (rest, (_, _, table, alias, _, source, _, on, first_clause, mut more_clauses)) = rule! {
+        "MERGE" ~ "INTO"? ~ ^#name ~ #alias ~ ^"USING" ~ ^#relation::joined ~ ^"ON" ~ ^#expr ~ ^#merge_clause ~ #merge_clause* : "MERGE"
+    }
+    .parse(i)?;
+    let mut clauses = Vec::with_capacity(1 + more_clauses.len());
+    clauses.push(first_clause);
+    clauses.append(&mut more_clauses);
+    Ok((
+        rest,
+        Statement::Merge {
+            table,
+            alias,
+            source: Box::new(source),
+            on,
+            clauses,
+        },
+    ))
+}
+
 fn drop_table(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let (rest, (_, temporary, _, if_exists, names, purge)) = rule! {
         "DROP" ~ ("TEMP" | "TEMPORARY")? ~ ^"TABLE" ~ ("IF" ~ ^"EXISTS")? ~ ^#names ~ "PURGE"? : "DROP TABLE"
@@ -292,32 +368,6 @@ fn show(i: Grammar<'_>) -> Parsed<'_, Statement> {
 }
 
 fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    fn opt_alias(stop: &'static str) -> impl Fn(Grammar<'_>) -> Parsed<'_, ()> {
-        move |i| {
-            let alias = name_token(NameRole::ImplicitAlias);
-            if let Ok((rest, _)) = rule! { "AS" ~ ^#alias }.parse(i) {
-                return Ok((rest, ()));
-            }
-            if !i.at(stop)
-                && let Ok((rest, _)) = name_token(NameRole::ImplicitAlias).parse(i)
-            {
-                return Ok((rest, ()));
-            }
-            Ok((i, ()))
-        }
-    }
-    fn unsupported_merge(i: Grammar<'_>) -> Parsed<'_, &'static str> {
-        let (mut rest, _) =
-            rule! { "MERGE" ~ ^"INTO" ~ ^#name ~ #opt_alias("USING") ~ ^"USING" }.parse(i)?;
-        while let Some(token) = rest.peek() {
-            if token.text == ";" {
-                break;
-            }
-            rest.pos += 1;
-        }
-        Ok((rest, ROW_WRITE))
-    }
-    let merge = unsupported_merge;
     let truncate = rule! { "TRUNCATE" ~ "TABLE"? ~ ^#name }.map(|_| {
         "TRUNCATE is not supported; replace the table with INSERT OVERWRITE or CREATE OR REPLACE TABLE"
     });
@@ -325,7 +375,7 @@ fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let start = rule! { "START" ~ ^"TRANSACTION" }.map(|_| TRANSACTION);
     let savepoint = rule! { "SAVEPOINT" ~ ^#ident }.map(|_| TRANSACTION);
     let release = rule! { "RELEASE" ~ "SAVEPOINT"? ~ ^#ident }.map(|_| TRANSACTION);
-    rule! { #merge | #truncate | #simple | #start | #savepoint | #release }
+    rule! { #truncate | #simple | #start | #savepoint | #release }
         .map(Statement::Unsupported)
         .parse(i)
 }

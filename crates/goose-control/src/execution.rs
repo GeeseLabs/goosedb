@@ -185,6 +185,11 @@ impl ControlPlane {
                 table,
                 explain: None,
                 ..
+            }
+            | SqlStatement::Merge {
+                table,
+                explain: None,
+                ..
             } => {
                 if let Some(location) = session
                     .dml_output_location(table)
@@ -356,6 +361,7 @@ impl ControlPlane {
                 PreparedStatement::Direct(
                     SqlStatement::Delete { explain: Some(o), .. }
                         | SqlStatement::Update { explain: Some(o), .. }
+                        | SqlStatement::Merge { explain: Some(o), .. }
                 ) if o.format == ExplainFormat::Json
             );
             let (mut response, post_commit) = self.execute_sql_inner(

@@ -69,6 +69,7 @@ impl SessionContext {
                     | SqlStatement::RenameTable { .. }
                     | SqlStatement::Delete { explain: None, .. }
                     | SqlStatement::Update { explain: None, .. }
+                    | SqlStatement::Merge { explain: None, .. }
             )
         {
             exn::bail!(DataFrameError::access_denied(
@@ -236,6 +237,15 @@ impl SessionContext {
                 plan,
                 explain,
             } => self.execute_update(table, file_col, pos_col, row_id_col, plan, explain),
+            SqlStatement::Merge {
+                table,
+                file_col,
+                pos_col,
+                row_id_col,
+                plan,
+                explain,
+                ..
+            } => self.execute_merge(table, file_col, pos_col, row_id_col, plan, explain),
             SqlStatement::NoOp { message } => ddl_status_output(&message),
             _ => exn::bail!(DataFrameError::invalid_sql(
                 "Expected a metadata or DDL statement"
@@ -461,9 +471,9 @@ impl SessionContext {
             | SqlStatement::CreateTable { name, .. }
             | SqlStatement::AlterTable { name, .. }
             | SqlStatement::RenameTable { name, .. } => Some(name.as_str()),
-            SqlStatement::Delete { table, .. } | SqlStatement::Update { table, .. } => {
-                Some(table.as_str())
-            }
+            SqlStatement::Delete { table, .. }
+            | SqlStatement::Update { table, .. }
+            | SqlStatement::Merge { table, .. } => Some(table.as_str()),
             SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
                 sink: Some(spec), ..
@@ -481,9 +491,9 @@ impl SessionContext {
             }
             | SqlStatement::AlterTable { name, .. }
             | SqlStatement::RenameTable { name, .. } => Some(name.as_str()),
-            SqlStatement::Delete { table, .. } | SqlStatement::Update { table, .. } => {
-                Some(table.as_str())
-            }
+            SqlStatement::Delete { table, .. }
+            | SqlStatement::Update { table, .. }
+            | SqlStatement::Merge { table, .. } => Some(table.as_str()),
             SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
                 sink: Some(spec), ..

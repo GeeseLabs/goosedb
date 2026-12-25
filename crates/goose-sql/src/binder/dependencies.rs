@@ -407,6 +407,35 @@ impl SourceCollector<'_> {
                             self.expr(pred);
                         }
                     }
+                    Statement::Merge {
+                        table,
+                        source,
+                        on,
+                        clauses,
+                        ..
+                    } => {
+                        self.table(table);
+                        self.join(source);
+                        self.expr(on);
+                        for clause in clauses {
+                            if let Some(cond) = &clause.condition {
+                                self.expr(cond);
+                            }
+                            match &clause.action {
+                                crate::syntax::ast::MergeAction::Update(assignments) => {
+                                    for assign in assignments {
+                                        self.expr(&assign.value);
+                                    }
+                                }
+                                crate::syntax::ast::MergeAction::Insert { values, .. } => {
+                                    for val in values {
+                                        self.expr(val);
+                                    }
+                                }
+                                crate::syntax::ast::MergeAction::Delete => {}
+                            }
+                        }
+                    }
                     Statement::Drop {
                         names,
                         temporary: false,
