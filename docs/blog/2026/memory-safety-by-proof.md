@@ -15,6 +15,9 @@ sidebar: false
 prev:
   text: "Subtraction is harder than addition: shrinking our query compiler stack"
   link: /blog/2026/compiler-subtraction
+next:
+  text: "Beating 120-DPU Athena for a Dollar"
+  link: /blog/2026/one-terabyte-athena-and-hot-nvme
 ---
 
 In a distributed SQL engine, a single skewed join or opaque predicate can throw a planner's row-count estimate off by 100× — in our earlier [cardinality estimation post](./cardinality-estimation.md), estimates on the exact same files drifted 4,000× apart. **Memory safety can't depend on row-count guesses.**
