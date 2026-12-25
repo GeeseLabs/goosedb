@@ -193,6 +193,7 @@ pub fn main() {
                 true,
             )
             .and_then(|settings| settings.show(std::io::stdout().lock())),
+            Command::Config(ConfigCommand::Export(args)) => config::export::run(*args),
         };
         match res {
             Ok(()) => 0,

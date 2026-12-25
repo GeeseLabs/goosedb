@@ -96,6 +96,7 @@ pub enum CommandId {
     NullValue,
     Set,
     Settings,
+    Config,
     History,
     Clear,
     Help,
@@ -372,6 +373,15 @@ pub const COMMANDS: &[CommandSpec] = &[
         ".settings [key]",
         "Show current REPL and workspace settings",
         ArgCompleter::Setting,
+    ),
+    cmd(
+        CommandId::Config,
+        ".config",
+        &[],
+        CommandCategory::Session,
+        ".config [show|export [--format toml|json] [path]]",
+        "Show or export effective session configuration as redacted TOML/JSON",
+        ArgCompleter::Values(&["show", "export"]),
     ),
     cmd(
         CommandId::History,

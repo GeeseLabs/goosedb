@@ -15,6 +15,9 @@
 pub mod cli {
     pub use crate::cli::Cli;
     pub use crate::cli::Command;
+    pub use crate::cli::ConfigCommand;
+    pub use crate::cli::ConfigExportArgs;
+    pub use crate::cli::ConfigExportFormat;
     pub use crate::cli::ConfigFiles;
     pub use crate::cli::FlockCommand;
     pub use crate::cli::JobCommand;
@@ -53,6 +56,12 @@ pub mod config {
     pub mod diagnostic {
         pub use crate::config::diagnostic::diagnostic;
         pub use crate::config::diagnostic::parse;
+    }
+    pub mod export {
+        pub use crate::config::export::dispatch_repl_config;
+        pub use crate::config::export::render_cli_export;
+        pub use crate::config::export::render_redacted_config;
+        pub use crate::config::export::render_repl_config;
     }
     pub mod layers {
         pub use crate::config::layers::Settings;
