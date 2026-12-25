@@ -301,11 +301,9 @@ impl PhysicalPlanner<'_> {
             let p_right = (*r_w.plan).clone();
             let l_schema = p_left.schema();
             let r_schema = p_right.schema();
-            let extracted = filter.as_ref().and_then(|expr| {
-                (!join_type.appends_subquery_value())
-                    .then(|| extract_null_join_keys(on, expr, &l_schema, &r_schema))
-                    .flatten()
-            });
+            let extracted = filter
+                .as_ref()
+                .and_then(|expr| extract_null_join_keys(join_type, on, expr, &l_schema, &r_schema));
             let (on_slice, filter_rem, null_equals_null) = match &extracted {
                 Some((keys, remaining, flags)) => {
                     (keys.as_slice(), remaining.clone(), flags.as_slice())
@@ -419,9 +417,7 @@ impl PhysicalPlanner<'_> {
         let l_logical_schema = left.schema();
         let r_logical_schema = right.schema();
         let logical_extracted = filter.as_ref().and_then(|expr| {
-            (!join_type.appends_subquery_value())
-                .then(|| extract_null_join_keys(on, expr, &l_logical_schema, &r_logical_schema))
-                .flatten()
+            extract_null_join_keys(join_type, on, expr, &l_logical_schema, &r_logical_schema)
         });
         let (log_on_slice, log_filter_rem, log_null_eq) = match &logical_extracted {
             Some((keys, remaining, flags)) => {
@@ -486,11 +482,9 @@ impl PhysicalPlanner<'_> {
         let prepare_sides = |p_left: &PhysicalPlan, p_right: &PhysicalPlan| {
             let ls = p_left.schema();
             let rs = p_right.schema();
-            let extracted = filter.as_ref().and_then(|expr| {
-                (!join_type.appends_subquery_value())
-                    .then(|| extract_null_join_keys(on, expr, &ls, &rs))
-                    .flatten()
-            });
+            let extracted = filter
+                .as_ref()
+                .and_then(|expr| extract_null_join_keys(join_type, on, expr, &ls, &rs));
             let (on_s, flt, null_eq) = match &extracted {
                 Some((keys, remaining, flags)) => {
                     (keys.as_slice(), remaining.clone(), flags.to_vec())
@@ -1172,11 +1166,15 @@ fn is_broadcast_cte_subtree(
 }
 
 fn extract_null_join_keys(
+    join_type: JoinType,
     original: &[(Expr, Expr)],
     filter: &Expr,
     left_schema: &Schema,
     right_schema: &Schema,
 ) -> Option<JoinKeyExtraction> {
+    if join_type == JoinType::LeftMarkIn && original.is_empty() {
+        return None;
+    }
     fn column_side(expr: &Expr, schema: &Schema) -> bool {
         match expr {
             Expr::Column {
@@ -1227,6 +1225,19 @@ fn extract_null_join_keys(
     }
     if keys.is_empty() {
         return None;
+    }
+    if join_type == JoinType::LeftMarkIn {
+        // LeftMarkIn reserves the last key slot for the IN membership key; insert
+        // null-safe correlation domain keys before it so the membership slot stays last.
+        let domain_len = original.len() - 1;
+        let mut combined = Vec::with_capacity(original.len() + keys.len());
+        combined.extend_from_slice(&original[..domain_len]);
+        combined.extend(keys);
+        combined.push(original[domain_len].clone());
+        let mut flags = vec![false; domain_len];
+        flags.resize(combined.len() - 1, true);
+        flags.push(false);
+        return Some((combined, combine_conjunction(residual), flags));
     }
     let count = original.len() + keys.len();
     let mut flags = vec![false; original.len()];

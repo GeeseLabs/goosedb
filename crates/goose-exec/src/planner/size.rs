@@ -502,8 +502,10 @@ impl<'a> PlanSizer<'a> {
         let rs = right.schema_ref();
         let merged = ls.merge(&rs);
         goose_ir::split_join_condition_with(condition, &ls, &rs, |c| {
-            goose_function::expr_is_infallible(c, Some(&merged))
-                || self.is_bounded_int_equality(c, left, &ls, right, &rs)
+            // A hash key runs once per input row, a residual once per candidate pair.
+            c.is_deterministic_scalar()
+                && (goose_function::expr_is_infallible(c, Some(&merged))
+                    || self.is_bounded_int_equality(c, left, &ls, right, &rs))
         })
     }
 

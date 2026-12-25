@@ -1,0 +1,24 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Filter: (r > 0.5)
+│ facts: not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
+└─ Project: [x AS r]
+   └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Project: [x AS r]
+│ facts: not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
+└─ Filter: (x > 0.5)
+   │ facts: not_null=[x], bounds={x: [0.5000000000000001, inf] | NaN}
+   └─ TableScan: t projection=[*], filters=[(x > 0.5)]
+
+== Final Logical Plan == [verify: ok]
+Project: [x AS r]
+│ facts: not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
+└─ Filter: (x > 0.5)
+   │ facts: not_null=[x], bounds={x: [0.5000000000000001, inf] | NaN}
+   └─ TableScan: t projection=[*], filters=[(x > 0.5)]
