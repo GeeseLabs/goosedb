@@ -20,6 +20,7 @@
 //! table never affect the other.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,6 +42,7 @@ use crate::iceberg::compact::SnapshotVersionIds;
 use crate::iceberg::compact::TrackedManifestEntry;
 use crate::iceberg::compact::assign_compaction_manifest_row_ids;
 use crate::iceberg::compact::partition_specs_map;
+use crate::iceberg::compact::validate_maintenance_layout;
 use crate::iceberg::compact::write_snapshot_manifests;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::read_manifest_list_at;
@@ -227,8 +229,13 @@ fn load_local_metadata_checked(
         return Ok(Some((0, local_dir.to_path_buf(), meta)));
     }
     let meta_dir = local_dir.join("metadata");
-    if !meta_dir.exists() {
+    if meta_dir.symlink_metadata().is_err() {
         return Ok(None);
+    }
+    policy.check_concrete_read_path(&meta_dir.to_string_lossy())?;
+    let hint_path = meta_dir.join("version-hint.text");
+    if hint_path.symlink_metadata().is_ok() {
+        policy.check_concrete_read_path(&hint_path.to_string_lossy())?;
     }
     let Some((ver, meta_path)) = discover_local_metadata_checked(&meta_dir, &policy.local)? else {
         return Ok(None);
@@ -408,44 +415,145 @@ fn select_active_default_spec_id(
         .map_or(src_meta.default_spec_id, |s| s.spec_id)
 }
 
+fn required_spec_ids(
+    active_default_spec_id: i32,
+    data_items: &[TrackedManifestEntry],
+    delete_items: &[TrackedManifestEntry],
+) -> HashSet<i32> {
+    let mut ids = HashSet::new();
+    ids.insert(active_default_spec_id);
+    for item in data_items.iter().chain(delete_items.iter()) {
+        ids.insert(item.spec_id);
+    }
+    ids
+}
+
+fn sort_orders_compatible(
+    extra: &HashMap<String, serde_json::Value>,
+    schema: &IcebergSchema,
+) -> bool {
+    let field_ids: HashSet<i32> = schema.fields.iter().map(|f| f.id).collect();
+    let Some(orders) = extra
+        .get("sort-orders")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    orders.iter().all(|order| {
+        order
+            .get("fields")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|fields| {
+                fields.iter().all(|f| {
+                    f.get("source-id")
+                        .and_then(serde_json::Value::as_i64)
+                        .and_then(|id| i32::try_from(id).ok())
+                        .is_some_and(|id| field_ids.contains(&id))
+                })
+            })
+    })
+}
+
 struct ClonedMetadataLayout {
     metadata: IcebergTableMetadata,
     spec_id_remap: HashMap<i32, i32>,
 }
 
-fn build_cloned_metadata_skeleton(
-    src_meta: &IcebergTableMetadata,
-    active_schema: &IcebergSchema,
+struct ClonedMetadataBuildInput<'a> {
+    src_meta: &'a IcebergTableMetadata,
+    active_schema: &'a IcebergSchema,
     active_default_spec_id: i32,
-    existing_dst: Option<&IcebergTableMetadata>,
+    used_spec_ids: &'a HashSet<i32>,
+    existing_dst: Option<&'a IcebergTableMetadata>,
     dst_uri: String,
     now_ms: i64,
-    write_origin: &WriteOriginWire,
+    write_origin: &'a WriteOriginWire,
+}
+
+fn validate_metadata_spec(meta: &IcebergTableMetadata) -> exn::Result<(), IoError> {
+    let bytes = serialize_iceberg_metadata_json(meta, None)?;
+    goose_iceberg_spec::TableMetadata::parse(&bytes).map_err(|e| {
+        IoError::invalid_sql(format!(
+            "Cloned table metadata violates Apache Iceberg schema or partition evolution rules: {e}"
+        ))
+    })?;
+    Ok(())
+}
+
+fn build_cloned_metadata_skeleton(
+    input: ClonedMetadataBuildInput<'_>,
 ) -> exn::Result<ClonedMetadataLayout, IoError> {
+    let ClonedMetadataBuildInput {
+        src_meta,
+        active_schema,
+        active_default_spec_id,
+        used_spec_ids,
+        existing_dst,
+        dst_uri,
+        now_ms,
+        write_origin,
+    } = input;
     let mut spec_id_remap = HashMap::new();
     let Some(prev) = existing_dst else {
+        // Keep only schemas at or before `active_schema.schema_id` so historical snapshot
+        // clones never carry future evolved schemas that break `validate_schema_transition`.
+        let mut schemas: Vec<IcebergSchema> = src_meta
+            .schemas
+            .iter()
+            .filter(|s| s.schema_id <= active_schema.schema_id)
+            .cloned()
+            .collect();
+        if !schemas
+            .iter()
+            .any(|s| s.schema_id == active_schema.schema_id)
+        {
+            schemas.push(active_schema.clone());
+        }
+        let partition_specs: Vec<PartitionSpec> = src_meta
+            .partition_specs
+            .iter()
+            .filter(|s| used_spec_ids.contains(&s.spec_id))
+            .cloned()
+            .collect();
+        for spec in &partition_specs {
+            spec_id_remap.insert(spec.spec_id, spec.spec_id);
+        }
+        let mut max_part_id = 999i32;
+        for spec in &partition_specs {
+            for pf in &spec.fields {
+                max_part_id = max_part_id.max(pf.field_id);
+            }
+        }
         let mut extra = HashMap::new();
-        for key in ["last-partition-id", "sort-orders", "default-sort-order-id"] {
-            if let Some(val) = src_meta.extra.get(key) {
-                extra.insert(key.to_owned(), val.clone());
+        extra.insert(
+            "last-partition-id".to_owned(),
+            serde_json::json!(max_part_id),
+        );
+        if sort_orders_compatible(&src_meta.extra, active_schema) {
+            for key in ["sort-orders", "default-sort-order-id"] {
+                if let Some(val) = src_meta.extra.get(key) {
+                    extra.insert(key.to_owned(), val.clone());
+                }
             }
         }
         extra.insert("refs".to_owned(), serde_json::json!({}));
         extra.insert("snapshot-log".to_owned(), serde_json::json!([]));
-        for spec in &src_meta.partition_specs {
-            spec_id_remap.insert(spec.spec_id, spec.spec_id);
-        }
+        let last_column_id = schemas
+            .iter()
+            .flat_map(|s| s.fields.iter().map(|f| f.id))
+            .fold(0, i32::max)
+            .max(src_meta.last_column_id);
         let metadata = IcebergTableMetadata {
             format_version: src_meta.format_version,
             table_uuid: new_table_uuid(),
             location: dst_uri,
             last_sequence_number: 0,
             last_updated_ms: now_ms,
-            last_column_id: src_meta.last_column_id,
+            last_column_id,
             current_schema_id: active_schema.schema_id,
-            schemas: src_meta.schemas.clone(),
+            schemas,
             default_spec_id: active_default_spec_id,
-            partition_specs: src_meta.partition_specs.clone(),
+            partition_specs,
             properties: build_cloned_properties(&src_meta.properties, None, write_origin),
             current_snapshot_id: None,
             snapshots: Vec::new(),
@@ -456,6 +564,7 @@ fn build_cloned_metadata_skeleton(
             },
             extra,
         };
+        validate_metadata_spec(&metadata)?;
         return Ok(ClonedMetadataLayout {
             metadata,
             spec_id_remap,
@@ -497,8 +606,12 @@ fn build_cloned_metadata_skeleton(
 
     let mut partition_specs = prev.partition_specs.clone();
     let mut max_spec_id = partition_specs.iter().map(|s| s.spec_id).max().unwrap_or(0);
-    let mut max_part_field_id = prev.last_partition_id()?.max(src_meta.last_partition_id()?);
-    for src_spec in &src_meta.partition_specs {
+    let mut max_part_field_id = prev.last_partition_id()?;
+    for src_spec in src_meta
+        .partition_specs
+        .iter()
+        .filter(|s| used_spec_ids.contains(&s.spec_id))
+    {
         if let Some(existing) = partition_specs
             .iter()
             .find(|s| spec_fields_equal(s, src_spec))
@@ -510,8 +623,11 @@ fn build_cloned_metadata_skeleton(
                 .ok_or_else(|| IoError::overflow("Iceberg spec-id overflow"))?;
             let mut new_spec = src_spec.clone();
             new_spec.spec_id = max_spec_id;
-            for pf in &new_spec.fields {
-                max_part_field_id = max_part_field_id.max(pf.field_id);
+            for pf in &mut new_spec.fields {
+                max_part_field_id = max_part_field_id
+                    .checked_add(1)
+                    .ok_or_else(|| IoError::overflow("Iceberg partition field-id overflow"))?;
+                pf.field_id = max_part_field_id;
             }
             partition_specs.push(new_spec);
             spec_id_remap.insert(src_spec.spec_id, max_spec_id);
@@ -527,15 +643,13 @@ fn build_cloned_metadata_skeleton(
         "last-partition-id".to_owned(),
         serde_json::json!(max_part_field_id),
     );
-    if !extra.contains_key("sort-orders")
-        && let Some(val) = src_meta.extra.get("sort-orders")
+    if !extra.contains_key("sort-orders") && sort_orders_compatible(&src_meta.extra, active_schema)
     {
-        extra.insert("sort-orders".to_owned(), val.clone());
-    }
-    if !extra.contains_key("default-sort-order-id")
-        && let Some(val) = src_meta.extra.get("default-sort-order-id")
-    {
-        extra.insert("default-sort-order-id".to_owned(), val.clone());
+        for key in ["sort-orders", "default-sort-order-id"] {
+            if let Some(val) = src_meta.extra.get(key) {
+                extra.insert(key.to_owned(), val.clone());
+            }
+        }
     }
     let table_uuid = if prev.table_uuid.is_empty() {
         new_table_uuid()
@@ -555,15 +669,86 @@ fn build_cloned_metadata_skeleton(
         default_spec_id,
         partition_specs,
         properties: build_cloned_properties(&src_meta.properties, Some(prev), write_origin),
-        current_snapshot_id: None,
+        current_snapshot_id: prev.current_snapshot_id,
         snapshots: prev.snapshots.clone(),
         next_row_id,
         extra,
     };
+    validate_metadata_spec(&metadata)?;
     Ok(ClonedMetadataLayout {
         metadata,
         spec_id_remap,
     })
+}
+
+/// Live and historical file paths observed on an existing destination table before `replace: true`
+/// so shared live files preserve their original `EXISTING` allocation and dropped historical
+/// data files are never silently reintroduced with conflicting v3 row IDs.
+#[derive(Default)]
+struct PrevDestinationFiles {
+    live_by_path: HashMap<String, TrackedManifestEntry>,
+    dropped_data_paths: HashSet<String>,
+}
+
+fn load_prev_destination_files(
+    prev: &IcebergTableMetadata,
+    dst_backend: &CompactBackend,
+    dst_local_dir: Option<&Path>,
+    dst_credentials: &StorageCredentials,
+) -> exn::Result<PrevDestinationFiles, IoError> {
+    let mut state = PrevDestinationFiles::default();
+    let Some(cur_id) = prev.current_snapshot_id else {
+        return Ok(state);
+    };
+    let normalize_entry_path = |raw: &str| -> exn::Result<String, IoError> {
+        if let Some(dir) = dst_local_dir {
+            let abs = resolve_iceberg_path_with_location(dir, Some(&prev.location), raw);
+            path_to_file_uri(&abs)
+        } else {
+            resolve_checked_iceberg_location(
+                Path::new(""),
+                Some(&prev.location),
+                raw,
+                dst_credentials.location_policy(),
+            )
+        }
+    };
+    if let Some(cur_snap) = prev.snapshots.iter().find(|s| s.snapshot_id == cur_id) {
+        if let Some(dir) = dst_local_dir {
+            validate_local_snapshot_manifest_paths(
+                dir,
+                prev,
+                cur_snap,
+                dst_credentials.location_policy(),
+            )?;
+        }
+        let entries = dst_backend.load_snapshot_entries(prev, cur_snap)?;
+        for item in entries.data.into_iter().chain(entries.deletes) {
+            let norm = normalize_entry_path(&item.entry.data_file.file_path)?;
+            state.live_by_path.insert(norm, item);
+        }
+    }
+    for snap in &prev.snapshots {
+        if snap.snapshot_id == cur_id {
+            continue;
+        }
+        if let Some(dir) = dst_local_dir {
+            validate_local_snapshot_manifest_paths(
+                dir,
+                prev,
+                snap,
+                dst_credentials.location_policy(),
+            )?;
+        }
+        let entries = dst_backend.load_snapshot_entries(prev, snap)?;
+        for item in entries.data {
+            let norm = normalize_entry_path(&item.entry.data_file.file_path)?;
+            if !state.live_by_path.contains_key(&norm) {
+                state.dropped_data_paths.insert(norm);
+            }
+        }
+    }
+    Ok(state)
 }
 
 struct CloneSnapshotInput<'a> {
@@ -573,6 +758,7 @@ struct CloneSnapshotInput<'a> {
     delete_items: &'a [TrackedManifestEntry],
     spec_id_remap: &'a HashMap<i32, i32>,
     existing_dst: Option<&'a IcebergTableMetadata>,
+    prev_files: &'a PrevDestinationFiles,
     next_ver: u64,
     now_ms: i64,
 }
@@ -580,6 +766,7 @@ struct CloneSnapshotInput<'a> {
 fn prepare_cloned_snapshot_entries(
     items: &[TrackedManifestEntry],
     spec_id_remap: &HashMap<i32, i32>,
+    prev_files: &PrevDestinationFiles,
     dst_snap_id: i64,
     dst_seq: i64,
     is_v3: bool,
@@ -591,17 +778,41 @@ fn prepare_cloned_snapshot_entries(
                 "Cannot zero-copy clone Iceberg v3 table with legacy Parquet position delete files; run OPTIMIZE first"
             ));
         }
+        let path = &item.entry.data_file.file_path;
+        if item.entry.data_file.content == 0 && prev_files.dropped_data_paths.contains(path) {
+            exn::bail!(IoError::invalid_sql(
+                "Cannot replace table via CLONE when reintroducing a previously dropped data file; DROP TABLE and re-clone instead"
+            ));
+        }
         let mut cloned = item.clone();
-        cloned.spec_id = spec_id_remap
-            .get(&item.spec_id)
-            .copied()
-            .unwrap_or(item.spec_id);
-        cloned.entry.status = 1;
-        cloned.entry.snapshot_id = Some(dst_snap_id);
-        cloned.entry.sequence_number = Some(item.effective_seq);
-        cloned.entry.file_sequence_number = Some(dst_seq);
-        if is_v3 && cloned.entry.data_file.content == 0 {
-            cloned.entry.first_row_id = None;
+        if let Some(prev_live) = prev_files.live_by_path.get(path) {
+            // File is already live in the replaced table's current snapshot: retain its exact
+            // EXISTING metadata and v3 row allocation to preserve AllocationHistory invariants.
+            cloned.spec_id = prev_live.spec_id;
+            cloned.effective_seq = prev_live.effective_seq;
+            cloned.entry.status = 0;
+            cloned.entry.snapshot_id = prev_live.entry.snapshot_id;
+            cloned.entry.sequence_number = prev_live
+                .entry
+                .sequence_number
+                .or(Some(prev_live.effective_seq));
+            cloned.entry.file_sequence_number = prev_live
+                .entry
+                .file_sequence_number
+                .or(Some(prev_live.effective_seq));
+            cloned.entry.first_row_id = prev_live.entry.first_row_id;
+        } else {
+            cloned.spec_id = spec_id_remap
+                .get(&item.spec_id)
+                .copied()
+                .unwrap_or(item.spec_id);
+            cloned.entry.status = 1;
+            cloned.entry.snapshot_id = Some(dst_snap_id);
+            cloned.entry.sequence_number = Some(item.effective_seq);
+            cloned.entry.file_sequence_number = Some(dst_seq);
+            if is_v3 && cloned.entry.data_file.content == 0 {
+                cloned.entry.first_row_id = None;
+            }
         }
         out.push(cloned);
     }
@@ -620,10 +831,12 @@ fn attach_cloned_snapshot(
         delete_items,
         spec_id_remap,
         existing_dst,
+        prev_files,
         next_ver,
         now_ms,
     } = *input;
     let dst_snap_id = allocate_snapshot_id(existing_dst, None)?;
+    let parent_snapshot_id = existing_dst.and_then(|m| m.current_snapshot_id);
     let base_seq = dst_meta
         .last_sequence_number
         .max(src_meta.last_sequence_number)
@@ -637,10 +850,22 @@ fn attach_cloned_snapshot(
     let active_schema = dst_meta.current_schema()?.clone();
     let specs_map = partition_specs_map(dst_meta);
 
-    let staged_data =
-        prepare_cloned_snapshot_entries(data_items, spec_id_remap, dst_snap_id, dst_seq, is_v3)?;
-    let staged_deletes =
-        prepare_cloned_snapshot_entries(delete_items, spec_id_remap, dst_snap_id, dst_seq, is_v3)?;
+    let staged_data = prepare_cloned_snapshot_entries(
+        data_items,
+        spec_id_remap,
+        prev_files,
+        dst_snap_id,
+        dst_seq,
+        is_v3,
+    )?;
+    let staged_deletes = prepare_cloned_snapshot_entries(
+        delete_items,
+        spec_id_remap,
+        prev_files,
+        dst_snap_id,
+        dst_seq,
+        is_v3,
+    )?;
 
     let ctx = SnapshotManifestWriteCtx {
         base_uri: &dst_meta.location,
@@ -668,8 +893,13 @@ fn attach_cloned_snapshot(
         now_ms,
     };
     let ml_rel = format!("metadata/snap-{dst_snap_id}-1-{commit_id}.avro");
-    let ml_uri =
-        guard.write_manifest_list(&dst_meta.location, &ml_rel, &manifest_entries, &ids, None)?;
+    let ml_uri = guard.write_manifest_list(
+        &dst_meta.location,
+        &ml_rel,
+        &manifest_entries,
+        &ids,
+        parent_snapshot_id,
+    )?;
 
     let total_records = staged_data.iter().try_fold(0u64, |acc, item| {
         let count = u64::try_from(item.entry.data_file.record_count).map_err(|_| {
@@ -684,6 +914,17 @@ fn attach_cloned_snapshot(
         acc.checked_add(sz)
             .ok_or_else(|| IoError::overflow("Iceberg cloned file size overflow"))
     })?;
+    let added_data_files = staged_data.iter().filter(|i| i.entry.status == 1).count();
+    let added_records = staged_data
+        .iter()
+        .filter(|i| i.entry.status == 1)
+        .try_fold(0u64, |acc, item| {
+            let count = u64::try_from(item.entry.data_file.record_count).map_err(|_| {
+                IoError::data_corruption("Negative Iceberg manifest entry record count")
+            })?;
+            acc.checked_add(count)
+                .ok_or_else(|| IoError::overflow("Iceberg cloned row count overflow"))
+        })?;
     let mut total_pos_deletes = 0u64;
     let mut total_eq_deletes = 0u64;
     for item in &staged_deletes {
@@ -705,10 +946,14 @@ fn attach_cloned_snapshot(
     }
 
     let mut summary = HashMap::new();
-    summary.insert("operation".to_owned(), "append".to_owned());
-    summary.insert("added-data-files".to_owned(), staged_data.len().to_string());
-    summary.insert("added-records".to_owned(), total_records.to_string());
-    summary.insert("added-files-size".to_owned(), total_data_bytes.to_string());
+    let op = if parent_snapshot_id.is_some() {
+        "overwrite"
+    } else {
+        "append"
+    };
+    summary.insert("operation".to_owned(), op.to_owned());
+    summary.insert("added-data-files".to_owned(), added_data_files.to_string());
+    summary.insert("added-records".to_owned(), added_records.to_string());
     summary.insert("total-data-files".to_owned(), staged_data.len().to_string());
     summary.insert(
         "total-delete-files".to_owned(),
@@ -733,7 +978,7 @@ fn attach_cloned_snapshot(
     dst_meta.current_snapshot_id = Some(dst_snap_id);
     dst_meta.snapshots.push(IcebergSnapshot {
         snapshot_id: dst_snap_id,
-        parent_snapshot_id: None,
+        parent_snapshot_id,
         sequence_number: dst_seq,
         timestamp_ms: now_ms,
         manifest_list: ml_uri,
@@ -861,17 +1106,30 @@ pub fn clone_iceberg_table(
     validate_clone_dest_write_policy(dst_location, dst_credentials)?;
     crate::validate_dataset_ancestors(dst_location, dst_credentials)?;
 
-    let (src_backend, src_meta) = match src_catalog {
+    let (src_backend, src_meta, src_local_dir): (
+        CompactBackend,
+        IcebergTableMetadata,
+        Option<PathBuf>,
+    ) = match src_catalog {
         Some(target) => {
             let backend = CompactBackend::from_catalog(src_location, target, src_credentials)?;
             let loaded = backend.load_metadata("No source Iceberg table found")?;
-            (backend, loaded.metadata)
+            let local_dir = if !is_remote_uri(&loaded.metadata.location) {
+                let dir = local_path_from_location(&loaded.metadata.location)?;
+                src_credentials
+                    .location_policy()
+                    .check_concrete_read_path(&dir.to_string_lossy())?;
+                Some(dir)
+            } else {
+                None
+            };
+            (backend, loaded.metadata, local_dir)
         }
         None if src_remote => {
             let canonical = crate::canonicalize_remote_uri(src_location)?;
             let backend = CompactBackend::from_location(&canonical, src_credentials)?;
             let loaded = backend.load_metadata("No source Iceberg table found")?;
-            (backend, loaded.metadata)
+            (backend, loaded.metadata, None)
         }
         None => {
             let local_src = local_path_from_location(src_location)?;
@@ -880,21 +1138,34 @@ pub fn clone_iceberg_table(
             else {
                 exn::bail!(IoError::table_not_found("No source Iceberg table found"));
             };
+            if is_remote_uri(&meta.location) {
+                exn::bail!(IoError::access_denied(
+                    "Local source Iceberg metadata cannot reference a remote table location"
+                ));
+            }
+            let meta_local_dir = local_path_from_location(&meta.location)?;
+            src_credentials
+                .location_policy()
+                .check_concrete_read_path(&meta_local_dir.to_string_lossy())?;
             let backend_dir = if local_src.is_file() {
-                local_path_from_location(&meta.location)?
+                meta_local_dir
             } else {
                 local_src
             };
-            (CompactBackend::Local(backend_dir), meta)
+            (
+                CompactBackend::Local(backend_dir.clone()),
+                meta,
+                Some(backend_dir),
+            )
         }
     };
 
-    if src_remote && !is_remote_uri(&src_meta.location) {
+    let src_meta_is_remote = is_remote_uri(&src_meta.location);
+    if src_remote && !src_meta_is_remote {
         exn::bail!(IoError::access_denied(
             "Remote source Iceberg metadata cannot reference a local table location"
         ));
     }
-    let src_meta_is_remote = is_remote_uri(&src_meta.location);
     if dst_remote && !src_meta_is_remote {
         exn::bail!(IoError::access_denied(
             "Remote Iceberg clone cannot reference local source files"
@@ -929,16 +1200,6 @@ pub fn clone_iceberg_table(
         })?
         .clone();
 
-    let src_local_dir: Option<PathBuf> = if !src_meta_is_remote {
-        let dir = local_path_from_location(&src_meta.location)?;
-        src_credentials
-            .location_policy()
-            .check_concrete_read_path(&dir.to_string_lossy())?;
-        Some(dir)
-    } else {
-        None
-    };
-
     let (data_items, delete_items) = if let Some(ref snap) = src_snap {
         if let Some(ref local_dir) = src_local_dir {
             validate_local_snapshot_manifest_paths(
@@ -972,12 +1233,19 @@ pub fn clone_iceberg_table(
 
     let active_default_spec_id =
         select_active_default_spec_id(&src_meta, &active_schema, &data_items);
+    let used_spec_ids = required_spec_ids(active_default_spec_id, &data_items, &delete_items);
     let cloned_data_files = data_items.len();
     let cloned_delete_files = delete_items.len();
     let now_ms = current_timestamp_ms();
     let dst_label = redact_uri(dst_location);
 
     if let Some(target) = &request.target_catalog {
+        let local_lock = if !dst_remote {
+            let dst_dir = local_path_from_location(dst_location)?;
+            Some((lock_sink_target(&dst_dir)?, dst_dir))
+        } else {
+            None
+        };
         let catalog = CatalogCommit::open(target, dst_location, dst_credentials)?
             .with_write_origin(&request.write_origin);
         let DestinationVersion {
@@ -1000,20 +1268,28 @@ pub fn clone_iceberg_table(
         let ClonedMetadataLayout {
             metadata: mut dst_meta,
             spec_id_remap,
-        } = build_cloned_metadata_skeleton(
-            &src_meta,
-            &active_schema,
+        } = build_cloned_metadata_skeleton(ClonedMetadataBuildInput {
+            src_meta: &src_meta,
+            active_schema: &active_schema,
             active_default_spec_id,
-            existing_meta.as_ref(),
+            used_spec_ids: &used_spec_ids,
+            existing_dst: existing_meta.as_ref(),
             dst_uri,
             now_ms,
-            &request.write_origin,
-        )?;
+            write_origin: &request.write_origin,
+        })?;
         let (target_snapshot_id, cloned_rows, meta_loc) = if dst_remote {
             let store = Arc::new(OpenDalObjectStore::from_uri(
                 &dst_meta.location,
                 dst_credentials.clone(),
             )?);
+            let prev_files = if let Some(ref prev) = existing_meta {
+                let dst_backend =
+                    CompactBackend::from_location(&dst_meta.location, dst_credentials)?;
+                load_prev_destination_files(prev, &dst_backend, None, dst_credentials)?
+            } else {
+                PrevDestinationFiles::default()
+            };
             let mut guard =
                 ManifestWriteGuard::remote(store.clone(), RemoteCommitArtifacts::new(store), None);
             let (snap_id, rows) = if let Some(ref snap) = src_snap {
@@ -1024,6 +1300,7 @@ pub fn clone_iceberg_table(
                     delete_items: &delete_items,
                     spec_id_remap: &spec_id_remap,
                     existing_dst: existing_meta.as_ref(),
+                    prev_files: &prev_files,
                     next_ver,
                     now_ms,
                 };
@@ -1036,11 +1313,18 @@ pub fn clone_iceberg_table(
             let published = publish_via_catalog_guarded(&catalog, bytes, &mut guard)?;
             (snap_id, rows, published)
         } else {
-            let dst_dir = local_path_from_location(dst_location)?;
-            if next_ver == 1 {
-                ensure_directories(&dst_dir, Path::new("data"))?;
-                ensure_directories(&dst_dir, Path::new("metadata"))?;
+            let (_lock, dst_dir) = local_lock.expect("local catalog clone acquired lock");
+            ensure_directories(&dst_dir, Path::new("data"))?;
+            ensure_directories(&dst_dir, Path::new("metadata"))?;
+            if next_ver > 1 {
+                validate_maintenance_layout(&dst_dir)?;
             }
+            let prev_files = if let Some(ref prev) = existing_meta {
+                let dst_backend = CompactBackend::Local(dst_dir.clone());
+                load_prev_destination_files(prev, &dst_backend, Some(&dst_dir), dst_credentials)?
+            } else {
+                PrevDestinationFiles::default()
+            };
             let mut guard = ManifestWriteGuard::local(&dst_dir);
             let (snap_id, rows) = if let Some(ref snap) = src_snap {
                 let input = CloneSnapshotInput {
@@ -1050,6 +1334,7 @@ pub fn clone_iceberg_table(
                     delete_items: &delete_items,
                     spec_id_remap: &spec_id_remap,
                     existing_dst: existing_meta.as_ref(),
+                    prev_files: &prev_files,
                     next_ver,
                     now_ms,
                 };
@@ -1101,23 +1386,31 @@ pub fn clone_iceberg_table(
             &request.write_origin,
             &dst_label,
         )?;
-        if next_ver == 1 {
-            ensure_directories(&dst_dir, Path::new("data"))?;
-            ensure_directories(&dst_dir, Path::new("metadata"))?;
+        ensure_directories(&dst_dir, Path::new("data"))?;
+        ensure_directories(&dst_dir, Path::new("metadata"))?;
+        if next_ver > 1 {
+            validate_maintenance_layout(&dst_dir)?;
         }
         let dst_uri = path_to_file_uri(&dst_dir)?;
         let ClonedMetadataLayout {
             metadata: mut dst_meta,
             spec_id_remap,
-        } = build_cloned_metadata_skeleton(
-            &src_meta,
-            &active_schema,
+        } = build_cloned_metadata_skeleton(ClonedMetadataBuildInput {
+            src_meta: &src_meta,
+            active_schema: &active_schema,
             active_default_spec_id,
-            existing_meta.as_ref(),
+            used_spec_ids: &used_spec_ids,
+            existing_dst: existing_meta.as_ref(),
             dst_uri,
             now_ms,
-            &request.write_origin,
-        )?;
+            write_origin: &request.write_origin,
+        })?;
+        let prev_files = if let Some(ref prev) = existing_meta {
+            let dst_backend = CompactBackend::Local(dst_dir.clone());
+            load_prev_destination_files(prev, &dst_backend, Some(&dst_dir), dst_credentials)?
+        } else {
+            PrevDestinationFiles::default()
+        };
         let mut guard = ManifestWriteGuard::local(&dst_dir);
         let (target_snapshot_id, cloned_rows) = if let Some(ref snap) = src_snap {
             let input = CloneSnapshotInput {
@@ -1127,6 +1420,7 @@ pub fn clone_iceberg_table(
                 delete_items: &delete_items,
                 spec_id_remap: &spec_id_remap,
                 existing_dst: existing_meta.as_ref(),
+                prev_files: &prev_files,
                 next_ver,
                 now_ms,
             };
@@ -1176,15 +1470,22 @@ pub fn clone_iceberg_table(
     let ClonedMetadataLayout {
         metadata: mut dst_meta,
         spec_id_remap,
-    } = build_cloned_metadata_skeleton(
-        &src_meta,
-        &active_schema,
+    } = build_cloned_metadata_skeleton(ClonedMetadataBuildInput {
+        src_meta: &src_meta,
+        active_schema: &active_schema,
         active_default_spec_id,
-        existing_meta.as_ref(),
-        canonical_dst.trim_end_matches('/').to_owned(),
+        used_spec_ids: &used_spec_ids,
+        existing_dst: existing_meta.as_ref(),
+        dst_uri: canonical_dst.trim_end_matches('/').to_owned(),
         now_ms,
-        &request.write_origin,
-    )?;
+        write_origin: &request.write_origin,
+    })?;
+    let prev_files = if let Some(ref prev) = existing_meta {
+        let dst_backend = CompactBackend::from_location(&dst_meta.location, dst_credentials)?;
+        load_prev_destination_files(prev, &dst_backend, None, dst_credentials)?
+    } else {
+        PrevDestinationFiles::default()
+    };
     let mut guard = ManifestWriteGuard::remote(
         store.clone(),
         RemoteCommitArtifacts::new(store.clone()),
@@ -1198,6 +1499,7 @@ pub fn clone_iceberg_table(
             delete_items: &delete_items,
             spec_id_remap: &spec_id_remap,
             existing_dst: existing_meta.as_ref(),
+            prev_files: &prev_files,
             next_ver,
             now_ms,
         };

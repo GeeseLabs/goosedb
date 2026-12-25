@@ -682,4 +682,77 @@ fn clone_directory_catalog_validates_spec_and_preserves_current_schema_evolution
     let dst_meta2 = IcebergTableMetadata::load_from_file(Path::new(meta_path2)).unwrap();
     assert!(dst_meta2.current_schema_id > dst_meta.current_schema_id);
     assert_eq!(dst_meta2.current_schema().unwrap().fields[0].name, "k");
+
+    // Re-cloning the exact same live source onto the catalog table (`replace: true`) preserves
+    // EXISTING file allocations + parent_snapshot_id without tripping AllocationHistory.
+    let loaded_prev2 = catalog
+        .load_table(&["analytics".to_owned()], "dst_cat")
+        .unwrap()
+        .unwrap();
+    let recloned = clone_iceberg_table(
+        &src2_dir.to_string_lossy(),
+        None,
+        &creds,
+        &dst_dir.to_string_lossy(),
+        &creds,
+        IcebergCloneRequest {
+            replace: true,
+            target_catalog: Some(goose_ir::plan::IcebergCatalogWrite {
+                kind: goose_ir::plan::IcebergCatalogKind::Directory,
+                warehouse: wh.to_string_lossy().into_owned(),
+                namespace: vec!["analytics".into()],
+                name: "dst_cat".into(),
+                base: Some((loaded_prev2.etag, loaded_prev2.pointer.metadata_location)),
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(recloned.target_snapshot_id.is_some());
+
+    // Historical snapshot clone excludes future evolved schemas (validating via
+    // TableMetadata::parse).
+    let snap1 = IcebergTableMetadata::load_from_table_dir(&src_dir)
+        .unwrap()
+        .current_snapshot_id
+        .unwrap();
+    let hist_dst = wh.join("hist_clone");
+    clone_iceberg_table(
+        &src_dir.to_string_lossy(),
+        None,
+        &creds,
+        &hist_dst.to_string_lossy(),
+        &creds,
+        IcebergCloneRequest {
+            selector: IcebergSnapshotSelector::SnapshotId(snap1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hist_meta = IcebergTableMetadata::load_from_table_dir(&hist_dst).unwrap();
+    assert_eq!(hist_meta.current_schema_id, 0);
+    assert_eq!(hist_meta.schemas.len(), 1);
+
+    // Local source metadata spoofing a remote `location` fails closed with AccessDenied.
+    let spoof_dir = wh.join("spoof_src");
+    IcebergTableWriter::write_table_v3(&spoof_dir, &schema2, &[], None, 1024, &[]).unwrap();
+    let spoof_meta_path = spoof_dir.join("metadata").join("v1.metadata.json");
+    let mut spoof_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&spoof_meta_path).unwrap()).unwrap();
+    spoof_json["location"] = serde_json::json!("s3://spoofed-bucket/table");
+    std::fs::write(
+        &spoof_meta_path,
+        serde_json::to_vec_pretty(&spoof_json).unwrap(),
+    )
+    .unwrap();
+    let spoof_err = clone_iceberg_table(
+        &spoof_dir.to_string_lossy(),
+        None,
+        &creds,
+        &wh.join("spoof_dst").to_string_lossy(),
+        &creds,
+        IcebergCloneRequest::default(),
+    )
+    .unwrap_err();
+    assert_eq!(spoof_err.code, ErrorCode::AccessDenied);
 }
