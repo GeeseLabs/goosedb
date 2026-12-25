@@ -14,6 +14,7 @@
 
 mod commit;
 mod execute;
+mod maintain_guard;
 mod maintenance;
 mod plan;
 
@@ -39,6 +40,10 @@ pub use execute::execute_managed_compaction_group;
 pub(crate) use execute::execute_managed_compaction_group_with_credentials;
 use goose_ir::ScalarValue;
 use goose_ir::WriteOriginWire;
+pub use maintain_guard::RowsetDigest;
+pub use maintain_guard::validate_maintain_commit_operation;
+pub use maintain_guard::validate_replace_rowset_equivalence;
+pub use maintain_guard::validate_snapshot_gc_transition;
 pub use maintenance::expire_snapshots;
 pub use maintenance::expire_snapshots_catalog;
 pub use maintenance::expire_snapshots_location;
@@ -154,6 +159,10 @@ pub struct DataCompactionConfig {
         with = "crate::iceberg::ownership::WriteOriginDef"
     )]
     pub write_origin: WriteOriginWire,
+    /// When true, the commit layer cryptographically verifies order-independent logical rowset
+    /// equivalence between replaced input files and compacted outputs before publishing metadata.
+    #[serde(default)]
+    pub verify_rowset_equivalence: bool,
 }
 
 impl Default for DataCompactionConfig {
@@ -173,6 +182,7 @@ impl Default for DataCompactionConfig {
             sort_by: Vec::new(),
             encoder: AdaptiveEncoderConfig::default(),
             write_origin: WriteOriginWire::Adhoc,
+            verify_rowset_equivalence: false,
         }
     }
 }
@@ -210,6 +220,7 @@ pub struct DataCompactionPlan {
     /// All live data bytes in the base snapshot, including files outside the rewrite groups.
     pub total_data_bytes_before: u64,
     pub groups: Vec<CompactionGroupPlan>,
+    pub verify_rowset_equivalence: bool,
 }
 
 impl DataCompactionPlan {

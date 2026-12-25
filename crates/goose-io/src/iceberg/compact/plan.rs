@@ -134,6 +134,7 @@ fn plan_with_backend(
             total_delete_files_before: 0,
             total_data_bytes_before: 0,
             groups: Vec::new(),
+            verify_rowset_equivalence: config.verify_rowset_equivalence,
         });
     };
 
@@ -296,6 +297,7 @@ fn plan_with_backend(
         total_delete_files_before,
         total_data_bytes_before,
         groups,
+        verify_rowset_equivalence: config.verify_rowset_equivalence,
     })
 }
 

@@ -27,6 +27,7 @@ use super::CatalogTableTarget;
 use super::CompactBackend;
 use super::ExpireSnapshotsReport;
 use super::OrphanFilesReport;
+use super::maintain_guard::validate_snapshot_gc_transition;
 use super::retry_overtaken;
 use super::validate_maintenance_layout;
 use super::validate_maintenance_version;
@@ -222,6 +223,7 @@ fn expire_snapshots_once(
         }));
     }
 
+    let before_meta = metadata.clone();
     let Some(prep) = prepare_snapshot_expiration(metadata, retain_count, older_than_ms)? else {
         return Ok(Attempt::Done(ExpireSnapshotsReport {
             snapshots_before,
@@ -256,6 +258,17 @@ fn expire_snapshots_once(
             )?;
 
             apply_expiration_to_metadata(metadata, prep.kept_snapshots, &prep.keep_ids);
+            let canon_root = table_dir.canonicalize().map_err(|e| {
+                IoError::internal(format!(
+                    "Failed to canonicalize {}: {e}",
+                    table_dir.display()
+                ))
+            })?;
+            let delete_files: HashSet<PathBuf> = expired_files
+                .into_iter()
+                .filter(|path| !kept_files.contains(path) && path.starts_with(&canon_root))
+                .collect();
+            validate_snapshot_gc_transition(&before_meta, metadata, &kept_files, &delete_files)?;
             write_metadata_and_hint(
                 &table_dir.join("metadata"),
                 next_ver,
@@ -263,18 +276,9 @@ fn expire_snapshots_once(
                 Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
             )?;
 
-            let canon_root = table_dir.canonicalize().map_err(|e| {
-                IoError::internal(format!(
-                    "Failed to canonicalize {}: {e}",
-                    table_dir.display()
-                ))
-            })?;
             let mut files_deleted = 0usize;
             let mut bytes_freed = 0u64;
-            for path in expired_files {
-                if kept_files.contains(&path) || !path.starts_with(&canon_root) {
-                    continue;
-                }
+            for path in delete_files {
                 let sz = match std::fs::metadata(&path) {
                     Ok(md) if md.is_file() => md.len(),
                     Ok(_) => continue,
@@ -328,6 +332,13 @@ fn expire_snapshots_once(
             )?;
 
             apply_expiration_to_metadata(metadata, prep.kept_snapshots, &prep.keep_ids);
+            let canonical = object_key(&metadata.location)?;
+            let prefix = format!("{}/", canonical.trim_end_matches('/'));
+            let delete_keys: HashSet<String> = expired_keys
+                .into_iter()
+                .filter(|key| !kept_keys.contains(key) && key.starts_with(&prefix))
+                .collect();
+            validate_snapshot_gc_transition(&before_meta, metadata, &kept_keys, &delete_keys)?;
             if let Some(base) = &loaded_table.catalog_base {
                 let prior = Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri));
                 match base.publish(metadata, prior, origin) {
@@ -351,12 +362,7 @@ fn expire_snapshots_once(
 
             let mut files_deleted = 0usize;
             let mut bytes_freed = 0u64;
-            let canonical = object_key(&metadata.location)?;
-            let prefix = format!("{}/", canonical.trim_end_matches('/'));
-            for key in expired_keys {
-                if kept_keys.contains(&key) || !key.starts_with(&prefix) {
-                    continue;
-                }
+            for key in delete_keys {
                 let obj = Arc::clone(obj_store);
                 let k1 = key.clone();
                 let sz = crate::run_io(async move { obj.file_len(&k1).await }).unwrap_or(0);

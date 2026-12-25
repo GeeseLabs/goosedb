@@ -38,6 +38,9 @@ use super::SnapshotManifestWriteCtx;
 use super::SnapshotVersionIds;
 use super::TrackedManifestEntry;
 use super::assign_compaction_manifest_row_ids;
+use super::maintain_guard::RowsetVerifyCtx;
+use super::maintain_guard::validate_maintain_commit_operation;
+use super::maintain_guard::verify_compaction_rowset_equivalence;
 use super::partition_lookup_schema;
 use super::partition_specs_map;
 use super::retry_overtaken;
@@ -358,6 +361,14 @@ fn commit_data_compaction_once(
     let ids = SnapshotVersionIds::allocate(metadata, loaded_table.prev_ver)?;
     backend.normalize_local_location(metadata)?;
     let base_uri = metadata.location.clone();
+    let input_has_complete_lineage = ids.is_v3
+        && loaded
+            .data
+            .iter()
+            .filter(|d| {
+                compacted_keys.contains(&backend.file_key(&base_uri, &d.entry.data_file.file_path))
+            })
+            .all(|d| d.entry.first_row_id.is_some());
     if let CompactBackend::Local(dir) = backend {
         ensure_directories(dir, Path::new("data"))?;
         ensure_directories(dir, Path::new("metadata"))?;
@@ -514,6 +525,10 @@ fn commit_data_compaction_once(
     };
     let written_manifests =
         write_snapshot_manifests(&manifest_ctx, &all_data, &surviving_deletes, &mut guard)?;
+    let manifest_unassigned_rows: Vec<i64> = written_manifests
+        .iter()
+        .map(|m| m.unassigned_rows)
+        .collect();
 
     let (manifest_list_entries, allocated_rows) = assign_compaction_manifest_row_ids(
         written_manifests,
@@ -534,7 +549,9 @@ fn commit_data_compaction_once(
     )?;
 
     let mut summary = HashMap::new();
-    summary.insert("operation".to_string(), "replace".to_string());
+    let operation = "replace";
+    validate_maintain_commit_operation(operation)?;
+    summary.insert("operation".to_string(), operation.to_string());
     summary.insert("added-data-files".to_string(), files_created.to_string());
     summary.insert(
         "deleted-data-files".to_string(),
@@ -572,6 +589,26 @@ fn commit_data_compaction_once(
         first_row_id: snapshot_first_row_id,
         added_rows: allocated_rows,
     });
+
+    if plan.verify_rowset_equivalence {
+        let output_keys: HashSet<FileRefKey> = all_data
+            .iter()
+            .filter(|d| d.entry.status == 1)
+            .map(|d| backend.file_key(&base_uri, &d.entry.data_file.file_path))
+            .collect();
+        verify_compaction_rowset_equivalence(&RowsetVerifyCtx {
+            backend,
+            metadata,
+            prev_snapshot_id: prev_snap.snapshot_id,
+            next_snapshot_id: ids.next_snap,
+            input_keys: &compacted_keys,
+            output_keys: &output_keys,
+            manifest_list: &manifest_list_entries,
+            manifest_unassigned_rows: &manifest_unassigned_rows,
+            snapshot_first_row_id,
+            input_has_complete_lineage,
+        })?;
+    }
 
     let published = guard
         .commit_metadata(
