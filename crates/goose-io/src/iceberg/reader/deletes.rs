@@ -60,7 +60,6 @@ use crate::iceberg::deletion_vector::read_puffin_deletion_vector;
 use crate::iceberg::deletion_vector::read_puffin_deletion_vector_from_store;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::PartitionSpec;
-use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::stored_type::StoredType;
 use crate::iceberg::stored_type::check_parquet_column;
 use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
@@ -1272,11 +1271,7 @@ impl IcebergTableSource {
             let size = df
                 .content_size_in_bytes
                 .ok_or_else(|| IoError::data_corruption("Deletion vector lacks a size"))?;
-            let dv_key = resolve_iceberg_location(
-                &self.table_dir,
-                Some(&self.table_location),
-                &df.file_path,
-            );
+            let dv_key = self.resolve_checked_location(&df.file_path)?;
             applicable_dvs.push((delete, data, target_key, dv_key, offset, size));
         }
         self.prefetch_puffin_dvs(&applicable_dvs)?;
@@ -1320,11 +1315,7 @@ impl IcebergTableSource {
                 continue;
             }
 
-            let del_key = resolve_iceberg_location(
-                &self.table_dir,
-                Some(&self.table_location),
-                &df.file_path,
-            );
+            let del_key = self.resolve_checked_location(&df.file_path)?;
             applicable_pos_files.push((delete, referenced, del_key));
         }
         self.prefetch_pos_delete_parquets(&applicable_pos_files)?;
@@ -1368,11 +1359,7 @@ impl IcebergTableSource {
             if matching_keys.is_empty() {
                 continue;
             }
-            let del_key = resolve_iceberg_location(
-                &self.table_dir,
-                Some(&self.table_location),
-                &df.file_path,
-            );
+            let del_key = self.resolve_checked_location(&df.file_path)?;
             applicable_eq_files.push((delete, matching_keys, del_key));
         }
         // Spilled files live only in the weak cache. Pin the prefetched sets

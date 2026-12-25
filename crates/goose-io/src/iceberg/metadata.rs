@@ -1693,3 +1693,25 @@ pub fn resolve_iceberg_location(
         .to_string_lossy()
         .into_owned()
 }
+
+/// Resolves an Iceberg metadata, manifest, data, or delete file location and enforces
+/// `policy` plus scheme containment: a remote table (`s3://`, `gs://`, `az://`, `http(s)://`)
+/// may never dereference a local filesystem path or `file://` URI, and every resolved path
+/// must satisfy `policy.check_read_path`.
+pub(crate) fn resolve_checked_iceberg_location(
+    table_dir: &Path,
+    table_location: Option<&str>,
+    raw: &str,
+    policy: &crate::LocationPolicy,
+) -> exn::Result<String, IoError> {
+    let table_is_remote = table_location.is_some_and(crate::is_remote_uri);
+    let resolved = resolve_iceberg_location(table_dir, table_location, raw);
+    if table_is_remote && !crate::is_remote_uri(&resolved) {
+        exn::bail!(IoError::access_denied(format!(
+            "Remote Iceberg table cannot reference local path '{}'",
+            crate::redact_uri(raw)
+        )));
+    }
+    policy.check_read_path(&resolved)?;
+    Ok(resolved)
+}

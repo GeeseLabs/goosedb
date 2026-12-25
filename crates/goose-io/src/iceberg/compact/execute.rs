@@ -138,7 +138,8 @@ pub fn execute_managed_compaction_group(
             "Worker compaction requires an active coordinator staging directory",
         )));
     }
-    execute_local(task.into())
+    let creds = StorageCredentials::from_wire_entries(task.storage_credentials.clone())?;
+    execute_local(task.into(), &creds)
 }
 
 /// Executes one bin-packed compaction group: scans the input files (applying schema evolution
@@ -149,12 +150,21 @@ pub fn execute_managed_compaction_group(
 pub fn execute_compaction_group(
     task: &CompactionGroupTask,
 ) -> exn::Result<CompactionGroupOutcome, IoError> {
-    execute_local(task.into())
+    execute_local(task.into(), &StorageCredentials::default())
 }
 
-fn execute_local(work: CompactionExecution<'_>) -> exn::Result<CompactionGroupOutcome, IoError> {
+fn execute_local(
+    work: CompactionExecution<'_>,
+    credentials: &StorageCredentials,
+) -> exn::Result<CompactionGroupOutcome, IoError> {
     let task = work.task;
     let t0 = Instant::now();
+    credentials
+        .location_policy()
+        .check_read_path(&task.table_dir.to_string_lossy())?;
+    credentials
+        .location_policy()
+        .check_write_path(&task.staging_dir.to_string_lossy())?;
     validate_maintenance_layout(&task.table_dir)?;
     validate_sink_run_id(&task.run_id)?;
     let managed = validate_compaction_staging(&task.table_dir, &task.staging_dir)?;
@@ -186,9 +196,14 @@ fn execute_local(work: CompactionExecution<'_>) -> exn::Result<CompactionGroupOu
     // metadata files after the catalog's commits, so listing `metadata/` cannot find them.
     let meta = match task.base_metadata_location.as_deref() {
         Some(location) => {
+            credentials.location_policy().check_read_path(location)?;
             IcebergTableMetadata::load_from_file(&local_path_from_location(location)?)?
         }
         None => {
+            let meta_dir = task.table_dir.join("metadata");
+            credentials
+                .location_policy()
+                .check_read_path(&meta_dir.to_string_lossy())?;
             let Some((_, _, meta)) = load_existing_metadata_version(&task.table_dir)? else {
                 return Err(exn::Exn::new(IoError::internal(format!(
                     "No Iceberg table found at {}",
@@ -211,6 +226,7 @@ fn execute_local(work: CompactionExecution<'_>) -> exn::Result<CompactionGroupOu
         meta,
         task.base_snapshot_id,
         &allowed_keys,
+        credentials.clone(),
     )?;
     if allowed_keys.len() != task.input_file_paths.len()
         || src.try_data_files()?.len() != allowed_keys.len()
@@ -243,7 +259,7 @@ pub fn execute_compaction_group_location<'a>(
     let task = work.task;
     let location = task.location();
     if !is_remote_uri(&location) {
-        return execute_local(work);
+        return execute_local(work, credentials);
     }
 
     let t0 = Instant::now();

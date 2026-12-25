@@ -36,7 +36,6 @@ use super::super::deletion_vector::validate_puffin_tail;
 use super::IcebergTableSource;
 use crate::IoError;
 use crate::iceberg::metadata::IcebergTableMetadata;
-use crate::iceberg::metadata::resolve_iceberg_location;
 
 const THETA: &str = "apache-datasketches-theta-v1";
 // Limit each compressed and decompressed metadata allocation during preparation.
@@ -353,11 +352,8 @@ fn read_statistics_file(
         .get("statistics-path")
         .and_then(Value::as_str)
         .ok_or(Ignored("puffin-missing-path"))?;
-    let key = resolve_iceberg_location(&table.table_dir, Some(&table.table_location), path);
-    table
-        .storage_credentials
-        .location_policy()
-        .check_read_path(&key)
+    let key = table
+        .resolve_checked_location(path)
         .map_err(|_| Ignored("puffin-location-denied"))?;
     let (json, start) = read_footer(table, &key, file)?;
     for blob in json

@@ -15,28 +15,38 @@
 //! Read-only Apache Iceberg metadata relations (`snapshots`, `history`, `files`, `manifests`,
 //! `partitions`) exposed for named Iceberg tables.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use goose_ir::DataType;
+use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_vector::CustomMorsel;
+use goose_vector::IoMorsel;
 use goose_vector::MemoryTableSource;
 use goose_vector::RowVector;
+use goose_vector::ScanPlanStats;
+use goose_vector::TableSource;
 use goose_vector::Vector;
 
+use crate::ObjectStore;
 use crate::error::IoError;
+use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at_with_schemas;
 use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
-use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::iceberg::metadata::resolve_checked_iceberg_location;
 use crate::iceberg::reader::IcebergTableSource;
 
 /// The five standard read-only Apache Iceberg metadata relations.
@@ -249,19 +259,38 @@ fn field_types_for_metadata(
 }
 
 impl IcebergTableSource {
-    /// Materializes one of the five read-only Apache Iceberg metadata relations
+    /// Opens one of the five read-only Apache Iceberg metadata relations
     /// (`snapshots`, `history`, `files`, `manifests`, `partitions`) for this table.
+    ///
+    /// `files` returns a lazy streaming [`TableSource`] that decodes one manifest at a time under
+    /// [`goose_vector::ScanByteBudget`] and enforces this table's [`crate::LocationPolicy`] on
+    /// every manifest path, avoiding full-table materialization on `LIMIT` queries.
     pub fn open_metadata_table(
         &self,
         canonical_name: &str,
         kind: IcebergMetadataTable,
-    ) -> exn::Result<MemoryTableSource, IoError> {
+    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
         let metadata = self.load_current_metadata()?;
         let schema = kind.schema();
+        if kind == IcebergMetadataTable::Files {
+            let manifest_list = self.current_manifests(&metadata)?;
+            let field_types = field_types_for_metadata(&metadata);
+            return Ok(Arc::new(IcebergFilesTableSource {
+                name: canonical_name.to_owned(),
+                schema,
+                table_dir: self.table_dir().to_path_buf(),
+                table_location: self.table_location().to_owned(),
+                store: self.object_store().cloned(),
+                policy: self.storage_credentials_policy().clone(),
+                manifest_list: Arc::new(manifest_list),
+                all_schemas: Arc::new(metadata.schemas),
+                field_types: Arc::new(field_types),
+            }));
+        }
         let rows = match kind {
             IcebergMetadataTable::Snapshots => build_snapshots_rows(&metadata)?,
             IcebergMetadataTable::History => build_history_rows(&metadata),
-            IcebergMetadataTable::Files => self.build_files_rows(&metadata)?,
+            IcebergMetadataTable::Files => unreachable!("handled above"),
             IcebergMetadataTable::Manifests => self.build_manifests_rows(&metadata)?,
             IcebergMetadataTable::Partitions => self.build_partitions_rows(&metadata)?,
         };
@@ -270,13 +299,19 @@ impl IcebergTableSource {
         } else {
             vec![build_batch(&schema, rows)?]
         };
-        Ok(MemoryTableSource::new(canonical_name, schema, batches))
+        Ok(Arc::new(MemoryTableSource::new(
+            canonical_name,
+            schema,
+            batches,
+        )))
     }
 
     fn load_current_metadata(&self) -> exn::Result<IcebergTableMetadata, IoError> {
         let location = self
             .metadata_location()
             .ok_or_else(|| IoError::invalid_sql("Iceberg metadata unavailable on this source"))?;
+        self.storage_credentials_policy()
+            .check_read_path(location)?;
         if let Some(store) = self.object_store() {
             IcebergTableMetadata::load_from_store(store, location)
         } else {
@@ -291,62 +326,13 @@ impl IcebergTableSource {
         let Some(snapshot) = metadata.resolve_snapshot(None)? else {
             return Ok(Vec::new());
         };
-        let ml_key = resolve_iceberg_location(
+        let ml_key = resolve_checked_iceberg_location(
             self.table_dir(),
             Some(self.table_location()),
             &snapshot.manifest_list,
-        );
+            self.storage_credentials_policy(),
+        )?;
         read_manifest_list_at(self.object_store(), &ml_key)
-    }
-
-    fn build_files_rows(
-        &self,
-        metadata: &IcebergTableMetadata,
-    ) -> exn::Result<Vec<Vec<ScalarValue>>, IoError> {
-        let manifest_list = self.current_manifests(metadata)?;
-        let field_types = field_types_for_metadata(metadata);
-        let mut rows = Vec::new();
-        for manifest in &manifest_list {
-            let m_key = resolve_iceberg_location(
-                self.table_dir(),
-                Some(self.table_location()),
-                &manifest.manifest_path,
-            );
-            let entries = read_snapshot_manifest_at_with_schemas(
-                self.object_store(),
-                &m_key,
-                manifest,
-                None,
-                &metadata.schemas,
-            )?;
-            for entry in entries {
-                if entry.status == 2 {
-                    continue;
-                }
-                let df = entry.data_file;
-                let part_json = partition_to_json(&df.partition);
-                rows.push(vec![
-                    ScalarValue::Int32(df.content),
-                    ScalarValue::Utf8(df.file_path),
-                    ScalarValue::Utf8(df.file_format),
-                    ScalarValue::Int32(manifest.partition_spec_id),
-                    json_variant(&part_json)?,
-                    ScalarValue::Int64(df.record_count),
-                    ScalarValue::Int64(df.file_size_in_bytes),
-                    json_variant(&i32_i64_map_to_json(&df.column_sizes))?,
-                    json_variant(&i32_i64_map_to_json(&df.value_counts))?,
-                    json_variant(&i32_i64_map_to_json(&df.null_value_counts))?,
-                    json_variant(&i32_i64_map_to_json(&df.nan_value_counts))?,
-                    json_variant(&bounds_map_to_json(&df.lower_bounds, &field_types))?,
-                    json_variant(&bounds_map_to_json(&df.upper_bounds, &field_types))?,
-                    json_variant(&serde_json::json!(df.split_offsets))?,
-                    json_variant(&serde_json::json!(df.equality_ids))?,
-                    df.referenced_data_file
-                        .map_or(ScalarValue::Null(DataType::Utf8), ScalarValue::Utf8),
-                ]);
-            }
-        }
-        Ok(rows)
     }
 
     fn build_manifests_rows(
@@ -417,11 +403,7 @@ impl IcebergTableSource {
 
         let mut groups: BTreeMap<(i32, String), PartitionAcc> = BTreeMap::new();
         for manifest in &manifest_list {
-            let m_key = resolve_iceberg_location(
-                self.table_dir(),
-                Some(self.table_location()),
-                &manifest.manifest_path,
-            );
+            let m_key = self.resolve_checked_location(&manifest.manifest_path)?;
             let entries = read_snapshot_manifest_at_with_schemas(
                 self.object_store(),
                 &m_key,
@@ -590,4 +572,290 @@ fn build_history_rows(metadata: &IcebergTableMetadata) -> Vec<Vec<ScalarValue>> 
             ]
         })
         .collect()
+}
+
+/// Streaming per-manifest [`TableSource`] for the Iceberg `$files` metadata relation.
+///
+/// Opens and decodes one manifest Avro file per morsel on demand, materializing only projected
+/// columns in bounded row batches charged against [`goose_vector::ScanByteBudget`] so queries like
+/// `SELECT file_path FROM "tbl$files" LIMIT 1` stop early without reading all manifests.
+struct IcebergFilesTableSource {
+    name: String,
+    schema: Schema,
+    table_dir: PathBuf,
+    table_location: String,
+    store: Option<Arc<dyn ObjectStore>>,
+    policy: crate::LocationPolicy,
+    manifest_list: Arc<Vec<ManifestListEntry>>,
+    all_schemas: Arc<Vec<IcebergSchema>>,
+    field_types: Arc<HashMap<i32, (IcebergField, DataType)>>,
+}
+
+#[derive(Debug)]
+struct IcebergFilesMorsel {
+    manifest_idx: usize,
+    projection: Option<Vec<usize>>,
+    estimated_rows: usize,
+}
+
+impl CustomMorsel for IcebergFilesMorsel {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn estimated_rows(&self) -> usize {
+        self.estimated_rows
+    }
+}
+
+fn check_metadata_scan_active() -> exn::Result<(), IoError> {
+    if goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
+        || goose_vector::ScanByteBudget::current()
+            .read_cancellation()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+    {
+        exn::bail!(IoError::new(
+            goose_ir::ErrorCode::Cancelled,
+            "Metadata scan cancelled"
+        ));
+    }
+    Ok(())
+}
+
+fn files_col_value(
+    col_idx: usize,
+    entry: &ManifestEntry,
+    partition_spec_id: i32,
+    field_types: &HashMap<i32, (IcebergField, DataType)>,
+) -> exn::Result<ScalarValue, IoError> {
+    let df = &entry.data_file;
+    Ok(match col_idx {
+        0 => ScalarValue::Int32(df.content),
+        1 => ScalarValue::Utf8(df.file_path.clone()),
+        2 => ScalarValue::Utf8(df.file_format.clone()),
+        3 => ScalarValue::Int32(partition_spec_id),
+        4 => json_variant(&partition_to_json(&df.partition))?,
+        5 => ScalarValue::Int64(df.record_count),
+        6 => ScalarValue::Int64(df.file_size_in_bytes),
+        7 => json_variant(&i32_i64_map_to_json(&df.column_sizes))?,
+        8 => json_variant(&i32_i64_map_to_json(&df.value_counts))?,
+        9 => json_variant(&i32_i64_map_to_json(&df.null_value_counts))?,
+        10 => json_variant(&i32_i64_map_to_json(&df.nan_value_counts))?,
+        11 => json_variant(&bounds_map_to_json(&df.lower_bounds, field_types))?,
+        12 => json_variant(&bounds_map_to_json(&df.upper_bounds, field_types))?,
+        13 => json_variant(&serde_json::json!(df.split_offsets))?,
+        14 => json_variant(&serde_json::json!(df.equality_ids))?,
+        15 => df
+            .referenced_data_file
+            .clone()
+            .map_or(ScalarValue::Null(DataType::Utf8), ScalarValue::Utf8),
+        other => exn::bail!(IoError::internal(format!(
+            "Invalid $files column index {other}"
+        ))),
+    })
+}
+
+fn build_projected_files_batch(
+    full_schema: &Schema,
+    projection: Option<&[usize]>,
+    entries: &[&ManifestEntry],
+    partition_spec_id: i32,
+    field_types: &HashMap<i32, (IcebergField, DataType)>,
+) -> exn::Result<RowVector, IoError> {
+    let col_indices: Vec<usize> = match projection {
+        Some(idxs) => idxs.to_vec(),
+        None => (0..full_schema.len()).collect(),
+    };
+    let proj_schema = Arc::new(full_schema.project(&col_indices).map_err(IoError::from)?);
+    let mut columns = Vec::with_capacity(col_indices.len());
+    for &col_idx in &col_indices {
+        let dt = &full_schema.field(col_idx).data_type;
+        let mut vals = Vec::with_capacity(entries.len());
+        for entry in entries {
+            vals.push(files_col_value(
+                col_idx,
+                entry,
+                partition_spec_id,
+                field_types,
+            )?);
+        }
+        columns.push(Vector::from_scalars(dt, &vals).map_err(IoError::from_vector)?);
+    }
+    RowVector::new_with_rows(proj_schema, columns, entries.len()).map_err(IoError::from_vector)
+}
+
+impl TableSource for IcebergFilesTableSource {
+    fn supports_stable_rescan(&self) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        let total: u64 = self
+            .manifest_list
+            .iter()
+            .filter_map(|m| u64::try_from(m.manifest_length).ok())
+            .sum();
+        Some(total)
+    }
+
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+        if self.manifest_list.is_empty() {
+            return Some(goose_ir::stats::Estimate::Exact {
+                value: 0,
+                source: goose_ir::stats::Provenance::IcebergManifestList,
+            });
+        }
+        let total = self.manifest_list.iter().try_fold(0_u64, |acc, m| {
+            let added = u64::try_from(m.added_files_count).ok()?;
+            let existing = u64::try_from(m.existing_files_count).ok()?;
+            let deleted = u64::try_from(m.deleted_files_count).ok()?;
+            if added == 0 && existing == 0 && deleted == 0 {
+                return None;
+            }
+            acc.checked_add(added)?.checked_add(existing)
+        })?;
+        Some(goose_ir::stats::Estimate::Exact {
+            value: total,
+            source: goose_ir::stats::Provenance::IcebergManifestList,
+        })
+    }
+
+    fn row_count_upper_bound(&self) -> Option<u64> {
+        self.estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value)
+    }
+
+    fn plan_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        _filters: &[Expr],
+        _morsel_size: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let mut morsels = Vec::with_capacity(self.manifest_list.len());
+        let mut bytes_scanned = 0_u64;
+        for (manifest_idx, manifest) in self.manifest_list.iter().enumerate() {
+            let live_files = manifest
+                .added_files_count
+                .max(0)
+                .saturating_add(manifest.existing_files_count.max(0))
+                as usize;
+            if live_files == 0 && manifest.deleted_files_count > 0 {
+                continue;
+            }
+            bytes_scanned =
+                bytes_scanned.saturating_add(u64::try_from(manifest.manifest_length).unwrap_or(0));
+            morsels.push(IoMorsel::Custom(Arc::new(IcebergFilesMorsel {
+                manifest_idx,
+                projection: projection.map(<[usize]>::to_vec),
+                estimated_rows: live_files,
+            })));
+        }
+        let stats = ScanPlanStats {
+            total_files: self.manifest_list.len(),
+            total_row_groups: morsels.len(),
+            bytes_scanned,
+            ..Default::default()
+        };
+        Ok((morsels, stats))
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        let mut out = Vec::new();
+        self.read_morsel_streaming(morsel, batch_size, usize::MAX, &mut |batch| {
+            out.push(batch);
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    fn read_morsel_streaming(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        _max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError> {
+        let IoMorsel::Custom(custom) = morsel else {
+            exn::bail!(IoError::internal(
+                "IcebergFilesTableSource received non-Custom morsel"
+            ));
+        };
+        let Some(fm) = custom.as_any().downcast_ref::<IcebergFilesMorsel>() else {
+            exn::bail!(IoError::internal(
+                "IcebergFilesTableSource received unexpected CustomMorsel"
+            ));
+        };
+        check_metadata_scan_active()?;
+        let manifest = &self.manifest_list[fm.manifest_idx];
+        let m_key = resolve_checked_iceberg_location(
+            &self.table_dir,
+            Some(&self.table_location),
+            &manifest.manifest_path,
+            &self.policy,
+        )?;
+        let expected_bytes = usize::try_from(manifest.manifest_length)
+            .ok()
+            .filter(|&len| len > 0);
+        let entries = read_snapshot_manifest_at_with_schemas(
+            self.store.as_ref(),
+            &m_key,
+            manifest,
+            expected_bytes,
+            &self.all_schemas,
+        )?;
+        let chunk_rows = batch_size.clamp(1, 2048);
+        let mut live_chunk: Vec<&ManifestEntry> = Vec::with_capacity(chunk_rows);
+        for entry in &entries {
+            if entry.status == 2 {
+                continue;
+            }
+            live_chunk.push(entry);
+            if live_chunk.len() >= chunk_rows {
+                check_metadata_scan_active()?;
+                let batch = build_projected_files_batch(
+                    &self.schema,
+                    fm.projection.as_deref(),
+                    &live_chunk,
+                    manifest.partition_spec_id,
+                    &self.field_types,
+                )?;
+                let batch_bytes = batch.decoded_bytes();
+                goose_vector::ScanByteBudget::current().charge(batch_bytes)?;
+                live_chunk.clear();
+                if !on_batch(batch)? {
+                    return Ok(());
+                }
+            }
+        }
+        if !live_chunk.is_empty() {
+            check_metadata_scan_active()?;
+            let batch = build_projected_files_batch(
+                &self.schema,
+                fm.projection.as_deref(),
+                &live_chunk,
+                manifest.partition_spec_id,
+                &self.field_types,
+            )?;
+            let batch_bytes = batch.decoded_bytes();
+            goose_vector::ScanByteBudget::current().charge(batch_bytes)?;
+            let _ = on_batch(batch)?;
+        }
+        Ok(())
+    }
 }

@@ -30,7 +30,6 @@ use crate::error::IoError;
 use crate::iceberg::manifest::fetch_snapshot_manifest_bytes_async;
 use crate::iceberg::manifest::parse_snapshot_manifest_bytes_with_schemas;
 use crate::iceberg::metadata::IcebergDataFormat;
-use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
 use crate::object_store::RawParquetFooter;
 use crate::object_store::decode_parquet_footer_metadata;
@@ -77,14 +76,7 @@ impl IcebergTableSource {
                     cached_data_manifests.push(Arc::clone(parsed));
                 } else {
                     let manifest = &self.manifest_list[m_idx];
-                    let m_key = resolve_iceberg_location(
-                        &self.table_dir,
-                        Some(&self.table_location),
-                        &manifest.manifest_path,
-                    );
-                    self.storage_credentials
-                        .location_policy()
-                        .check_read_path(&m_key)?;
+                    let m_key = self.resolve_checked_location(&manifest.manifest_path)?;
                     uncached_data_manifests.push((
                         m_idx,
                         m_key,
@@ -103,14 +95,7 @@ impl IcebergTableSource {
                     continue;
                 }
                 if !guard.contains_key(&m_idx) {
-                    let m_key = resolve_iceberg_location(
-                        &self.table_dir,
-                        Some(&self.table_location),
-                        &manifest.manifest_path,
-                    );
-                    self.storage_credentials
-                        .location_policy()
-                        .check_read_path(&m_key)?;
+                    let m_key = self.resolve_checked_location(&manifest.manifest_path)?;
                     uncached_delete_manifests.push((
                         m_idx,
                         m_key,
@@ -135,24 +120,21 @@ impl IcebergTableSource {
         let queued_footers: parking_lot::Mutex<HashSet<String>> = parking_lot::Mutex::new(queued);
         // `(resolved_key, known_len, is_goose)` of each surviving data file this scan owns
         // whose footer or `.goose` catalog is not cached yet.
-        let footer_of = |tracked: &TrackedFile| {
-            if owned.is_some_and(|owned| !owned.contains(&tracked.file.file_path)) {
-                return None;
-            }
-            let resolved_key = resolve_iceberg_location(
-                &self.table_dir,
-                Some(&self.table_location),
-                &tracked.file.file_path,
-            );
-            let known_len = (tracked.file.file_size_in_bytes > 0)
-                .then_some(tracked.file.file_size_in_bytes as u64);
-            let is_goose = IcebergDataFormat::of_manifest(&tracked.file.file_format)
-                == Some(IcebergDataFormat::Goose);
-            queued_footers
-                .lock()
-                .insert(resolved_key.clone())
-                .then_some((resolved_key, known_len, is_goose))
-        };
+        let footer_of =
+            |tracked: &TrackedFile| -> exn::Result<Option<(String, Option<u64>, bool)>, IoError> {
+                if owned.is_some_and(|owned| !owned.contains(&tracked.file.file_path)) {
+                    return Ok(None);
+                }
+                let resolved_key = self.resolve_checked_location(&tracked.file.file_path)?;
+                let known_len = (tracked.file.file_size_in_bytes > 0)
+                    .then_some(tracked.file.file_size_in_bytes as u64);
+                let is_goose = IcebergDataFormat::of_manifest(&tracked.file.file_format)
+                    == Some(IcebergDataFormat::Goose);
+                Ok(queued_footers
+                    .lock()
+                    .insert(resolved_key.clone())
+                    .then_some((resolved_key, known_len, is_goose)))
+            };
         let mut initial_footers: Vec<(String, Option<u64>, bool)> = Vec::new();
         let mut any_surviving_data = false;
 
@@ -162,8 +144,8 @@ impl IcebergTableSource {
                     continue;
                 }
                 any_surviving_data = true;
-                if include_footers {
-                    initial_footers.extend(footer_of(tracked));
+                if include_footers && let Some(entry) = footer_of(tracked)? {
+                    initial_footers.push(entry);
                 }
             }
         }
@@ -345,7 +327,7 @@ impl IcebergTableSource {
                                 }
                                 manifest_had_surviving = true;
                                 if include_footers
-                                    && let Some(job) = footer_of(tracked).and_then(footer_job)
+                                    && let Some(job) = footer_of(tracked)?.and_then(footer_job)
                                 {
                                     enqueue_low(job);
                                 }
@@ -457,7 +439,9 @@ impl IcebergTableSource {
                         if self.is_data_file_pruned(tracked, zone_filters) {
                             continue;
                         }
-                        local_footers.extend(footer_of(tracked));
+                        if let Some(entry) = footer_of(tracked)? {
+                            local_footers.push(entry);
+                        }
                     }
                 }
             }
