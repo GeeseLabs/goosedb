@@ -30,10 +30,11 @@ use goose_ir::properties::column_slot;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::transform_expr_up_opt;
 
-use super::bindings::slot;
-use super::bindings::total;
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 use crate::SUBTREE_REDUNDANT_ELIM;
+use crate::support::bindings::slot;
+use crate::support::bindings::total;
 
 /// Eliminate identity projections, merge safe adjacent projections, and flatten redundant unions.
 pub struct RedundantElimination;
@@ -100,18 +101,27 @@ fn try_merge_projects(
 
     let mut merged = Vec::with_capacity(outer_exprs.len());
     for oe in outer_exprs {
+        let mut substituted_literal = false;
         let rewritten = transform_expr_up_opt(oe.clone(), &mut |e| {
             if matches!(e, Expr::Column { .. }) {
                 let idx = slot(&e, inner_schema)?;
-                Some(Transformed::yes(inner_exprs[idx].clone()))
+                let replacement = &inner_exprs[idx];
+                if crate::verify::is_literal_expr(replacement) {
+                    substituted_literal = true;
+                }
+                Some(Transformed::yes(replacement.clone()))
             } else {
                 Some(Transformed::no(e))
             }
         })?
         .data;
-        // Refuse merges that change an expression's inferred return type (e.g. inlining a
-        // literal scale argument into ROUND(decimal, n)).
-        if oe.data_type(inner_schema).ok() != rewritten.data_type(base_schema).ok() {
+        // Refuse merges that change the expression's or any subexpression's derived
+        // return type (e.g. inlining a literal unit into DATE_ADD or scale into ROUND).
+        if oe.data_type(inner_schema).ok() != rewritten.data_type(base_schema).ok()
+            || (substituted_literal
+                && !crate::verify::expr_preserves_derived_types(&rewritten)
+                && crate::verify::expr_preserves_derived_types(oe))
+        {
             return None;
         }
         merged.push(rewritten);
@@ -120,16 +130,7 @@ fn try_merge_projects(
 }
 
 fn rebind_columns(expr: &mut Expr, bindings: &HashMap<ColumnId, ColumnId>) {
-    *expr = goose_ir::transform_expr_up_infallible(expr.take(), &mut |mut e| {
-        if let Expr::Column { id, .. } = &mut e
-            && let Some(&new) = bindings.get(id)
-        {
-            *id = new;
-            return Transformed::yes(e);
-        }
-        Transformed::no(e)
-    })
-    .data;
+    crate::support::bindings::rebind_expr_ids(expr, |id| bindings.get(&id).map(|&new| (new, None)));
 }
 
 /// Self-joins can assign fresh IDs to a scan's outputs. Move those bindings
@@ -371,18 +372,13 @@ fn sort_may_be_covered_or_redundant(
             let agg_schema = cur.schema_ref();
             if exprs.iter().any(|k| {
                 slot(&k.expr, input_schema).is_some_and(|i| {
-                    proj_exprs.get(i).is_some_and(|pe| {
-                        let inner = pe;
-                        match inner {
-                            Expr::Column { .. } => {
-                                slot(inner, &agg_schema).is_some_and(has_non_const_agg)
-                            }
-                            Expr::Literal(_) => false,
-                            _ => inner.any_expr(&mut |e| {
-                                matches!(e, Expr::Column { .. })
-                                    && slot(e, &agg_schema).is_some_and(has_non_const_agg)
-                            }),
-                        }
+                    proj_exprs.get(i).is_some_and(|pe| match pe {
+                        Expr::Column { .. } => slot(pe, &agg_schema).is_some_and(has_non_const_agg),
+                        Expr::Literal(_) => false,
+                        _ => pe.any_expr(&mut |e| {
+                            matches!(e, Expr::Column { .. })
+                                && slot(e, &agg_schema).is_some_and(has_non_const_agg)
+                        }),
                     })
                 })
             }) {
@@ -445,7 +441,6 @@ fn reduce_empty_join(
     plan: &mut LogicalPlan,
     children: &[Arc<LogicalProperties>],
 ) -> Option<LogicalPlan> {
-    use JoinType::*;
     let LogicalPlan::Join {
         left,
         right,
@@ -462,20 +457,21 @@ fn reduce_empty_join(
     }
     // Keys may still be evaluated on the nonempty input, even with no matches.
     let (ls, rs) = (left.schema_ref(), right.schema_ref());
-    let (on, _) = super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs);
+    let (on, _) =
+        crate::support::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs);
     if on
         .iter()
         .any(|(a, b)| (!l && !total(a, &ls)) || (!r && !total(b, &rs)))
     {
         return None;
     }
-    if *join_type == LeftAnti && r {
+    if *join_type == JoinType::LeftAnti && r {
         return align(left, schema);
     }
     let empty_result = match join_type {
-        Inner | Cross | LeftSemi | RightSemi => true,
-        Left | LeftAnti => l,
-        Right => r,
+        JoinType::Inner | JoinType::Cross | JoinType::LeftSemi | JoinType::RightSemi => true,
+        JoinType::Left | JoinType::LeftAnti => l,
+        JoinType::Right => r,
         _ => false,
     };
     (empty_result && (l || children[0].infallible) && (r || children[1].infallible))
@@ -489,7 +485,7 @@ pub(crate) mod test_counters {
     }
 }
 #[cfg(feature = "test-utils")]
-use test_counters::*;
+use test_counters::TEST_UNION_INPUT_CHECKS;
 
 fn flatten_union(
     children: &[Arc<LogicalProperties>],
@@ -601,20 +597,8 @@ impl OptimizerRule for RedundantElimination {
         "RedundantElimination"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let mut memo = PlanMemo::new();
-        self.optimize_with_memo(plan, None, &mut memo)
-    }
-
-    fn optimize_with_memo(
-        &self,
-        plan: LogicalPlan,
-        stats: Option<&dyn goose_ir::StatisticsProvider>,
-        memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let root_id = memo.intern(&plan);
-        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, memo)?;
-        Ok((plan, changed))
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::RedundantElimination)
     }
 
     fn optimize_with_memo_id(

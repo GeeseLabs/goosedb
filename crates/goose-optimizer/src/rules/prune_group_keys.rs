@@ -33,9 +33,10 @@ use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::is_substitutable_eq_type;
 
-use super::bindings::slot;
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 use crate::SUBTREE_PRUNE_GROUP_KEYS;
+use crate::support::bindings::slot;
 
 /// Prune functionally-determined redundant `GROUP BY` keys into `ANY_VALUE(...)`.
 pub struct PruneGroupByKeys;
@@ -45,20 +46,8 @@ impl OptimizerRule for PruneGroupByKeys {
         "PruneGroupByKeys"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let mut memo = PlanMemo::new();
-        self.optimize_with_memo(plan, None, &mut memo)
-    }
-
-    fn optimize_with_memo(
-        &self,
-        plan: LogicalPlan,
-        stats: Option<&dyn goose_ir::StatisticsProvider>,
-        memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let root_id = memo.intern(&plan);
-        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, memo)?;
-        Ok((plan, changed))
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::PruneGroupByKeys)
     }
 
     fn optimize_with_memo_id(

@@ -21,7 +21,7 @@ use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_optimizer::OptimizerRule;
-use goose_optimizer::rules::existential::ExistentialSelfJoin;
+use goose_optimizer::rules::ExistentialSelfJoin;
 use goose_optimizer::test_utils::MockStats;
 use goose_optimizer::test_utils::count_nodes;
 

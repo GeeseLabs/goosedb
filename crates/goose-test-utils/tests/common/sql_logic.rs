@@ -44,7 +44,6 @@ fn workspace_root() -> PathBuf {
 }
 
 pub fn run_suite(ctx: &mut SessionContext, root: &std::path::Path, name: &str) {
-    crate::known_violations::register();
     let workspace = workspace_root();
     let file = workspace.join("tests/sqllogictest").join(name);
     let fixtures = workspace.join("crates/goose-dataframe/tests/fixtures");

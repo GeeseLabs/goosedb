@@ -15,7 +15,18 @@
 //! Bounded physical-property estimates for distributed inner-join enumeration.
 //! These estimates select an equivalent logical tree; execution still proves
 //! both input distributions and inserts exchanges in the physical planner.
-use super::*;
+use std::collections::HashMap;
+use std::collections::HashSet;
+
+use goose_ir::LogicalPlan;
+use goose_ir::Schema;
+
+use super::EquiEdge;
+use super::ExchangeStrategy;
+use super::JoinReorder;
+use super::JoinTree;
+use super::connected_splits;
+use super::join_work;
 
 // At most 32 edges, each contributing at most two distinct column slots.
 pub type HashKeys = u64;
@@ -248,11 +259,6 @@ pub fn estimated_delivery(
     };
     let left_aligned = chosen.is_some() && l_pos == chosen;
     let right_aligned = chosen.is_some() && r_pos == chosen;
-    let repart = (if left_aligned { 0 } else { left_bytes }).saturating_add(if right_aligned {
-        0
-    } else {
-        right_bytes
-    });
     // Inner-join equality makes both names usable only after this join.
     let delivered = if let Some(idx) = chosen {
         let mut classes = [0; MAX_HASH_COMPONENTS];
@@ -283,29 +289,18 @@ pub fn estimated_delivery(
     } else {
         HashLayout::ANY
     };
-    let repart_cost = goose_ir::stats::repartition_exchange_cost(
-        repart,
-        network.broadcast_threshold,
-        network.workers,
+    let (strategy, cost) = network.choose_exchange(
+        left_bytes,
+        right_bytes,
+        left_aligned,
+        right_aligned,
+        true,
+        true,
     );
-    let broadcast = |build, probe| {
-        goose_ir::stats::broadcast_exchange_cost(
-            build,
-            probe,
-            Some(repart_cost),
-            network.broadcast_threshold,
-            network.workers,
-        )
-    };
-    let right_bcast = broadcast(right_bytes, left_bytes);
-    let left_bcast = broadcast(left_bytes, right_bytes);
-    if let Some(b) = right_bcast.filter(|&b| b <= repart_cost && left_bcast.is_none_or(|l| b <= l))
-    {
-        (left.expand(crossing, true), b)
-    } else if let Some(b) = left_bcast.filter(|&b| b <= repart_cost) {
-        (right.expand(crossing, false), b)
-    } else {
-        (delivered, repart_cost)
+    match strategy {
+        ExchangeStrategy::BroadcastRight => (left.expand(crossing, true), cost),
+        ExchangeStrategy::BroadcastLeft => (right.expand(crossing, false), cost),
+        ExchangeStrategy::Repartition => (delivered, cost),
     }
 }
 

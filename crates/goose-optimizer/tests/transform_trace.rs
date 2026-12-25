@@ -34,19 +34,30 @@ use goose_ir::binary;
 use goose_ir::col_ref;
 use goose_ir::col_with_id;
 use goose_ir::lit;
+use goose_ir::next_column_id;
 use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::TraceOptions;
 use goose_optimizer::VerifyStatus;
 use goose_optimizer::rules::PredicatePushdown;
 use goose_optimizer::rules::SubqueryDecorrelation;
-use goose_optimizer::trace::display_tree_with_facts;
+use goose_optimizer::test_utils::trace::display_tree_with_facts;
 
 fn bound_scan(table: &str, cols: &[(u32, &str, DataType, bool)]) -> LogicalPlan {
     let fields = cols
         .iter()
         .map(|(id, name, dt, nullable)| {
             Field::new(*name, dt.clone(), *nullable).with_id(ColumnId(*id))
+        })
+        .collect();
+    LogicalPlan::TableScan(TableScanSpec::new(table, Schema::new(fields)))
+}
+
+fn fresh_scan(table: &str, cols: &[(&str, DataType, bool)]) -> LogicalPlan {
+    let fields = cols
+        .iter()
+        .map(|(name, dt, nullable)| {
+            Field::new(*name, dt.clone(), *nullable).with_id(next_column_id())
         })
         .collect();
     LogicalPlan::TableScan(TableScanSpec::new(table, Schema::new(fields)))
@@ -235,9 +246,15 @@ impl OptimizerRule for CorruptTypeRule {
         "CorruptTypeRule"
     }
 
-    fn optimize(&self, mut plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
+    fn optimize_with_memo_id(
+        &self,
+        mut plan: LogicalPlan,
+        root_id: goose_ir::memo::PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        _memo: &mut goose_ir::memo::PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<goose_ir::memo::PlanId>), IrError> {
         let LogicalPlan::Filter { predicate, .. } = &mut plan else {
-            return Ok((plan, false));
+            return Ok((plan, false, Some(root_id)));
         };
         // Deliberately write a mismatched stored column type (Utf8 vs Int64) to trigger verifier.
         let bad_col = Expr::Column {
@@ -247,7 +264,7 @@ impl OptimizerRule for CorruptTypeRule {
             data_type: DataType::Utf8,
         };
         *predicate = bad_col.eq(lit(1_i64));
-        Ok((plan, true))
+        Ok((plan, true, None))
     }
 }
 
@@ -258,8 +275,14 @@ impl OptimizerRule for NeverReachedRule {
         "NeverReachedRule"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
-        Ok((plan, false))
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: goose_ir::memo::PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        _memo: &mut goose_ir::memo::PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<goose_ir::memo::PlanId>), IrError> {
+        Ok((plan, false, Some(root_id)))
     }
 }
 
@@ -1926,7 +1949,6 @@ fn scalar_agg_subquery_for_trace(
     func: AggFunc,
     arg: Option<Expr>,
     out_ty: DataType,
-    agg_id: u32,
 ) -> Expr {
     let input = match filter {
         Some(predicate) => LogicalPlan::Filter {
@@ -1945,7 +1967,7 @@ fn scalar_agg_subquery_for_trace(
         ignore_nulls: false,
         limit: None,
     };
-    let agg_field = Field::new("agg_out", out_ty, func != AggFunc::Count).with_id(ColumnId(agg_id));
+    let agg_field = Field::new("agg_out", out_ty, func != AggFunc::Count).with_id(next_column_id());
     let agg_plan = LogicalPlan::Aggregate {
         input: Box::new(input),
         group_exprs: vec![],
@@ -1963,19 +1985,19 @@ fn scalar_agg_subquery_for_trace(
 
 #[test]
 fn positive_case_coalesce_shared_scalar_aggregates_fuse_into_single_scan() {
-    let outer = bound_scan("outer_tbl", &[(1, "flag", DataType::Int64, false)]);
-    let sales = |base: u32| {
-        bound_scan(
+    let outer = fresh_scan("outer_tbl", &[("flag", DataType::Int64, false)]);
+    let sales = || {
+        fresh_scan(
             "sales",
             &[
-                (base, "qty", DataType::Int64, true),
-                (base + 1, "amt", DataType::Decimal(7, 2), true),
-                (base + 2, "net", DataType::Decimal(7, 2), true),
+                ("qty", DataType::Int64, true),
+                ("amt", DataType::Decimal(7, 2), true),
+                ("net", DataType::Decimal(7, 2), true),
             ],
         )
     };
 
-    let s1 = sales(10);
+    let s1 = sales();
     let q1 = col_ref(s1.schema().field(0));
     let cnt = scalar_agg_subquery_for_trace(
         s1,
@@ -1983,9 +2005,8 @@ fn positive_case_coalesce_shared_scalar_aggregates_fuse_into_single_scan() {
         AggFunc::Count,
         None,
         DataType::Int64,
-        13,
     );
-    let s2 = sales(20);
+    let s2 = sales();
     let q2 = col_ref(s2.schema().field(0));
     let amt2 = col_ref(s2.schema().field(1));
     let avg_amt = scalar_agg_subquery_for_trace(
@@ -1994,9 +2015,8 @@ fn positive_case_coalesce_shared_scalar_aggregates_fuse_into_single_scan() {
         AggFunc::Avg,
         Some(amt2),
         DataType::Float64,
-        23,
     );
-    let s3 = sales(30);
+    let s3 = sales();
     let q3 = col_ref(s3.schema().field(0));
     let net3 = col_ref(s3.schema().field(2));
     let avg_net = scalar_agg_subquery_for_trace(
@@ -2005,9 +2025,8 @@ fn positive_case_coalesce_shared_scalar_aggregates_fuse_into_single_scan() {
         AggFunc::Avg,
         Some(net3),
         DataType::Float64,
-        33,
     );
-    let s4 = sales(40);
+    let s4 = sales();
     let q4 = col_ref(s4.schema().field(0));
     let amt4 = col_ref(s4.schema().field(1));
     let coal_a = scalar_agg_subquery_for_trace(
@@ -2016,9 +2035,8 @@ fn positive_case_coalesce_shared_scalar_aggregates_fuse_into_single_scan() {
         AggFunc::Avg,
         Some(amt4),
         DataType::Float64,
-        43,
     );
-    let s5 = sales(50);
+    let s5 = sales();
     let q5 = col_ref(s5.schema().field(0));
     let net5 = col_ref(s5.schema().field(2));
     let coal_b = scalar_agg_subquery_for_trace(
@@ -2027,7 +2045,6 @@ fn positive_case_coalesce_shared_scalar_aggregates_fuse_into_single_scan() {
         AggFunc::Avg,
         Some(net5),
         DataType::Float64,
-        53,
     );
 
     let case_expr = Expr::Case {
@@ -2045,8 +2062,8 @@ fn positive_case_coalesce_shared_scalar_aggregates_fuse_into_single_scan() {
         input: Box::new(outer),
         exprs: vec![case_expr, coalesce_expr],
         schema: Schema::new(vec![
-            Field::new("bucket", DataType::Float64, true).with_id(ColumnId(60)),
-            Field::new("fallback", DataType::Float64, true).with_id(ColumnId(61)),
+            Field::new("bucket", DataType::Float64, true).with_id(next_column_id()),
+            Field::new("fallback", DataType::Float64, true).with_id(next_column_id()),
         ]),
     };
 
@@ -2073,23 +2090,23 @@ fn positive_case_coalesce_shared_scalar_aggregates_fuse_into_single_scan() {
 
 #[test]
 fn negative_guard_case_fallible_int_sum_and_unshared_scalar_agg_keep_left_semi() {
-    let outer = bound_scan("outer_tbl", &[(1, "flag", DataType::Int64, false)]);
+    let outer = fresh_scan("outer_tbl", &[("flag", DataType::Int64, false)]);
     let flag = col_ref(outer.schema().field(0));
-    let sales = |base: u32| {
-        bound_scan(
+    let sales = || {
+        fresh_scan(
             "sales",
             &[
-                (base, "qty", DataType::Int64, true),
-                (base + 1, "amt", DataType::Decimal(7, 2), true),
+                ("qty", DataType::Int64, true),
+                ("amt", DataType::Decimal(7, 2), true),
             ],
         )
     };
-    let other = bound_scan("other_tbl", &[(70, "v", DataType::Decimal(7, 2), true)]);
+    let other = fresh_scan("other_tbl", &[("v", DataType::Decimal(7, 2), true)]);
 
     // 1. Fallible division inside THEN arm.
-    let s1 = sales(10);
-    let cnt1 = scalar_agg_subquery_for_trace(s1, None, AggFunc::Count, None, DataType::Int64, 12);
-    let s2 = sales(20);
+    let s1 = sales();
+    let cnt1 = scalar_agg_subquery_for_trace(s1, None, AggFunc::Count, None, DataType::Int64);
+    let s2 = sales();
     let q2 = col_ref(s2.schema().field(0));
     let div_avg = scalar_agg_subquery_for_trace(
         s2,
@@ -2097,12 +2114,11 @@ fn negative_guard_case_fallible_int_sum_and_unshared_scalar_agg_keep_left_semi()
         AggFunc::Avg,
         Some(binary(lit(1i64), BinaryOp::Div, q2)),
         DataType::Float64,
-        22,
     );
-    let s3 = sales(30);
+    let s3 = sales();
     let amt3 = col_ref(s3.schema().field(1));
     let safe_avg =
-        scalar_agg_subquery_for_trace(s3, None, AggFunc::Avg, Some(amt3), DataType::Float64, 32);
+        scalar_agg_subquery_for_trace(s3, None, AggFunc::Avg, Some(amt3), DataType::Float64);
     let fallible_case = Expr::Case {
         operand: None,
         when_then: vec![(cnt1.lt(lit(0i64)), div_avg)],
@@ -2111,14 +2127,13 @@ fn negative_guard_case_fallible_int_sum_and_unshared_scalar_agg_keep_left_semi()
     };
 
     // 2. Overflow-prone integer SUM inside THEN arm.
-    let s4 = sales(40);
-    let cnt4 = scalar_agg_subquery_for_trace(s4, None, AggFunc::Count, None, DataType::Int64, 42);
-    let s5 = sales(50);
+    let s4 = sales();
+    let cnt4 = scalar_agg_subquery_for_trace(s4, None, AggFunc::Count, None, DataType::Int64);
+    let s5 = sales();
     let q5 = col_ref(s5.schema().field(0));
-    let int_sum =
-        scalar_agg_subquery_for_trace(s5, None, AggFunc::Sum, Some(q5), DataType::Int64, 52);
-    let s6 = sales(60);
-    let cnt6 = scalar_agg_subquery_for_trace(s6, None, AggFunc::Count, None, DataType::Int64, 62);
+    let int_sum = scalar_agg_subquery_for_trace(s5, None, AggFunc::Sum, Some(q5), DataType::Int64);
+    let s6 = sales();
+    let cnt6 = scalar_agg_subquery_for_trace(s6, None, AggFunc::Count, None, DataType::Int64);
     let sum_case = Expr::Case {
         operand: None,
         when_then: vec![(cnt4.lt(lit(0i64)), int_sum)],
@@ -2129,7 +2144,7 @@ fn negative_guard_case_fallible_int_sum_and_unshared_scalar_agg_keep_left_semi()
     // 3. Unshared single-table scalar agg arm (other_tbl appears once).
     let ov = col_ref(other.schema().field(0));
     let unshared_avg =
-        scalar_agg_subquery_for_trace(other, None, AggFunc::Avg, Some(ov), DataType::Float64, 71);
+        scalar_agg_subquery_for_trace(other, None, AggFunc::Avg, Some(ov), DataType::Float64);
     let unshared_case = Expr::Case {
         operand: None,
         when_then: vec![(flag.gt(lit(0i64)), unshared_avg)],
@@ -2141,9 +2156,9 @@ fn negative_guard_case_fallible_int_sum_and_unshared_scalar_agg_keep_left_semi()
         input: Box::new(outer),
         exprs: vec![fallible_case, sum_case, unshared_case],
         schema: Schema::new(vec![
-            Field::new("fallible_out", DataType::Float64, true).with_id(ColumnId(80)),
-            Field::new("sum_out", DataType::Int64, true).with_id(ColumnId(81)),
-            Field::new("unshared_out", DataType::Float64, true).with_id(ColumnId(82)),
+            Field::new("fallible_out", DataType::Float64, true).with_id(next_column_id()),
+            Field::new("sum_out", DataType::Int64, true).with_id(next_column_id()),
+            Field::new("unshared_out", DataType::Float64, true).with_id(next_column_id()),
         ]),
     };
 
@@ -2240,19 +2255,17 @@ fn negative_guard_disjoint_integer_intervals_stay_unmerged() {
 }
 
 /// `SELECT (SELECT COUNT(*) FROM b WHERE b.k = o.k HAVING COUNT(*) > <limit>) FROM o`
-fn scalar_count_with_having(limit: Expr) -> LogicalPlan {
-    let outer = bound_scan(
+fn scalar_count_with_having(limit: impl FnOnce(&Schema) -> Expr) -> LogicalPlan {
+    let outer = fresh_scan(
         "o",
-        &[
-            (1, "k", DataType::Int64, true),
-            (2, "v", DataType::Int64, true),
-        ],
+        &[("k", DataType::Int64, true), ("v", DataType::Int64, true)],
     );
-    let inner = bound_scan("b", &[(3, "k", DataType::Int64, true)]);
-    let count = Field::new("n", DataType::Int64, false).with_id(ColumnId(4));
-    let matching = col_ref(inner.schema().field(0)).eq(outer_ref(1, "k"));
+    let outer_schema = outer.schema();
+    let inner = fresh_scan("b", &[("k", DataType::Int64, true)]);
+    let count = Field::new("n", DataType::Int64, false).with_id(next_column_id());
+    let matching = col_ref(inner.schema().field(0)).eq(outer_ref(outer_schema.field(0)));
     let subquery = LogicalPlan::Filter {
-        predicate: col_ref(&count).gt(limit),
+        predicate: col_ref(&count).gt(limit(&outer_schema)),
         input: Box::new(LogicalPlan::Aggregate {
             input: Box::new(LogicalPlan::Filter {
                 input: Box::new(inner),
@@ -2269,18 +2282,18 @@ fn scalar_count_with_having(limit: Expr) -> LogicalPlan {
         input: Box::new(outer),
         exprs: vec![Expr::ScalarSubquery(Box::new(subquery))],
         schema: Schema::new(vec![
-            Field::new("n", DataType::Int64, true).with_id(ColumnId(5)),
+            Field::new("n", DataType::Int64, true).with_id(next_column_id()),
         ]),
     }
 }
 
-fn outer_ref(id: u32, name: &str) -> Expr {
+fn outer_ref(field: &Field) -> Expr {
     Expr::OuterColumn {
-        id: ColumnId(id),
+        id: field.column_id(),
         qualifier: None,
-        name: name.into(),
-        data_type: DataType::Int64,
-        nullable: true,
+        name: field.name.clone(),
+        data_type: field.data_type.clone(),
+        nullable: field.nullable,
         depth: 1,
     }
 }
@@ -2289,7 +2302,11 @@ fn outer_ref(id: u32, name: &str) -> Expr {
 fn positive_outer_having_restores_empty_groups_over_binding_domain() {
     let options = TraceOptions::default().with_facts(true).with_verify(true);
     let result = Optimizer::with_rules(vec![Box::new(SubqueryDecorrelation)], 1)
-        .optimize_with_trace_options(scalar_count_with_having(outer_ref(2, "v")), None, &options)
+        .optimize_with_trace_options(
+            scalar_count_with_having(|outer| outer_ref(outer.field(1))),
+            None,
+            &options,
+        )
         .unwrap();
     assert!(!result.has_verify_errors(), "unexpected verify failure");
     insta::assert_snapshot!(
@@ -2307,7 +2324,7 @@ fn negative_guard_local_having_skips_binding_domain() {
         .with_verify(true)
         .with_why_not("SubqueryDecorrelation");
     let result = Optimizer::with_rules(vec![Box::new(SubqueryDecorrelation)], 1)
-        .optimize_with_trace_options(scalar_count_with_having(lit(1i64)), None, &options)
+        .optimize_with_trace_options(scalar_count_with_having(|_| lit(1i64)), None, &options)
         .unwrap();
     assert!(!result.has_verify_errors(), "unexpected verify failure");
     let tree = result.plan.display_tree();
@@ -2421,4 +2438,172 @@ Filter: ((v < k) OR (v IS NULL))
       ├─ TableScan: l projection=[*]
       └─ TableScan: r projection=[*]
     ");
+}
+
+fn eager_distinct_join_plan() -> LogicalPlan {
+    let fact = fresh_scan(
+        "fact",
+        &[
+            ("f_key", DataType::Int64, false),
+            ("f_grp", DataType::Int64, false),
+        ],
+    );
+    let dim = fresh_scan(
+        "dim",
+        &[
+            ("d_key", DataType::Int64, false),
+            ("d_val", DataType::Int64, false),
+        ],
+    );
+    let f_key = col_ref(fact.schema().field(0));
+    let f_grp = col_ref(fact.schema().field(1));
+    let d_key = col_ref(dim.schema().field(0));
+    let d_val = col_ref(dim.schema().field(1));
+    let join = LogicalPlan::Join {
+        left: Box::new(fact.clone()),
+        right: Box::new(dim.clone()),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(f_key.eq(d_key)),
+        schema: fact.schema().merge(&dim.schema()),
+    };
+    let out_schema = Schema::new(vec![
+        fact.schema().field(1).clone(),
+        dim.schema().field(1).clone(),
+    ]);
+    LogicalPlan::Aggregate {
+        input: Box::new(join),
+        group_exprs: vec![f_grp, d_val],
+        grouping_sets: vec![],
+        aggr_exprs: vec![],
+        default_groups: vec![],
+        schema: out_schema,
+    }
+}
+
+#[test]
+fn positive_eager_distinct_pushdown_trace_snapshot() {
+    let plan = eager_distinct_join_plan();
+    let stats =
+        goose_optimizer::test_utils::MockStats::rows([("fact", 1_000_000), ("dim", 10_000)])
+            .with_ndvs([
+                ("fact", "f_key", 1_000),
+                ("fact", "f_grp", 10),
+                ("dim", "d_key", 10_000),
+                ("dim", "d_val", 100),
+            ]);
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, Some(&stats), &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let rendered = result.render_trace(&options);
+    assert!(
+        rendered.contains("EagerDistinctPushdown (APPLIED) [verify: ok]"),
+        "expected EagerDistinctPushdown to fire:\n{rendered}"
+    );
+    insta::assert_snapshot!("positive_eager_distinct_pushdown", rendered);
+}
+
+#[test]
+fn negative_guard_eager_distinct_pushdown_without_stats_why_not() {
+    let plan = eager_distinct_join_plan();
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("EagerDistinctPushdown");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let rendered = result.render_trace(&options);
+    assert!(
+        rendered.contains(
+            "EagerDistinctPushdown (unchanged) -- why-not: no catalog statistics provided"
+        ),
+        "expected EagerDistinctPushdown why-not diagnostic:\n{rendered}"
+    );
+    insta::assert_snapshot!("negative_guard_eager_distinct_pushdown_why_not", rendered);
+}
+
+#[test]
+fn positive_constant_substitution_preserves_derived_types_snapshot() {
+    let n_field = Field::new("n", DataType::Int64, false).with_id(next_column_id());
+    let values = LogicalPlan::Values {
+        rows: vec![vec![ScalarValue::Int64(2)]],
+        schema: Schema::new(vec![n_field.clone()]),
+    };
+    let expr = binary(col_ref(&n_field), BinaryOp::Add, lit(3_i64));
+    let out_field = Field::new("out", DataType::Int64, false).with_id(next_column_id());
+    let plan = LogicalPlan::Project {
+        input: Box::new(values),
+        exprs: vec![expr],
+        schema: Schema::new(vec![out_field]),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let rendered = result.render_trace(&options);
+    assert!(
+        rendered.contains("EquivalencePropagation (APPLIED) [verify: ok]"),
+        "expected safe constant substitution to fire:\n{rendered}"
+    );
+    insta::assert_snapshot!(
+        "positive_constant_substitution_preserves_derived_types",
+        rendered
+    );
+}
+
+#[test]
+fn negative_guard_literal_sensitive_date_add_blocks_const_substitution() {
+    let day_field = Field::new("day", DataType::Utf8, false).with_id(next_column_id());
+    let d_field = Field::new("d", DataType::Date32, false).with_id(next_column_id());
+    let values = LogicalPlan::Values {
+        rows: vec![vec![
+            ScalarValue::Utf8("year".to_owned()),
+            ScalarValue::Date32(18013),
+        ]],
+        schema: Schema::new(vec![day_field.clone(), d_field.clone()]),
+    };
+    // With a non-literal unit column, the binder derives TimestampMicros for DATE_ADD(day, 2, d).
+    // Substituting the constant 'year' into the unit slot would silently change the derived type
+    // to Date32, violating expression type invariants.
+    let date_add = Expr::ScalarFunction {
+        func: ScalarFunc::DateAdd,
+        args: vec![col_ref(&day_field), lit(2_i64), col_ref(&d_field)],
+        data_type: DataType::TimestampMicros,
+    };
+    let out_field = Field::new("ts", DataType::TimestampMicros, false).with_id(next_column_id());
+    let plan = LogicalPlan::Project {
+        input: Box::new(values),
+        exprs: vec![date_add],
+        schema: Schema::new(vec![out_field]),
+    };
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("EquivalencePropagation");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let final_tree = result.plan.display_tree();
+    assert!(
+        final_tree.contains("DATE_ADD(day, 2, d)") || final_tree.contains("date_add(day, 2, d)"),
+        "unit column must not be substituted with literal 'year':\n{final_tree}"
+    );
+    let rendered = result.render_trace(&options);
+    assert!(
+        rendered.contains("EquivalencePropagation (unchanged) -- why-not:"),
+        "expected EquivalencePropagation guard diagnostic:\n{rendered}"
+    );
+    insta::assert_snapshot!(
+        "negative_guard_literal_sensitive_date_add_blocks_const_substitution",
+        rendered
+    );
 }

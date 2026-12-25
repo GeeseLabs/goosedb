@@ -36,10 +36,13 @@ use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::col_with_id;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::resolved_col_ref;
 use goose_ir::transform_expr_up;
 
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 
 pub struct SubqueryDecorrelation;
@@ -49,15 +52,25 @@ impl OptimizerRule for SubqueryDecorrelation {
         "SubqueryDecorrelation"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::SubqueryDecorrelation)
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        _memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
         if !plan.any_expr(&mut |e| matches!(e, Expr::OuterColumn { .. }) || is_subquery(e)) {
-            return Ok((plan, false));
+            return Ok((plan, false, Some(root_id)));
         }
         let mut rewrite = Rewrite::default();
         domain::reserve_cte_ids(&plan, &mut rewrite.cte_ids);
         let mut result = rewrite.plan(plan)?;
         if !rewrite.lifted_ctes.is_empty() {
-            result = super::cte::wrap_or_merge_ctes(result, rewrite.lifted_ctes);
+            result = super::inline_cte::wrap_or_merge_ctes(result, rewrite.lifted_ctes);
         }
         // Unsupported correlations must fail during planning, including when the outer input is
         // empty.
@@ -66,7 +79,8 @@ impl OptimizerRule for SubqueryDecorrelation {
                 "Unsupported subquery or outer reference after decorrelation",
             ));
         }
-        Ok((result, rewrite.changed))
+        let out_id = (!rewrite.changed).then_some(root_id);
+        Ok((result, rewrite.changed, out_id))
     }
 }
 

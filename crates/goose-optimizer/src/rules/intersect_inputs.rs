@@ -21,46 +21,18 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
 use goose_ir::Transformed;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
 use goose_ir::stats::cardinality::distinct_tuple_bound;
 use goose_ir::stats::cardinality::estimate_cardinality;
 
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
+use crate::support::bindings::is_positional_distinct_aggregate;
 
 pub struct IntersectInputs;
-
-fn is_row_distinct_aggregate(plan: &LogicalPlan) -> bool {
-    let LogicalPlan::Aggregate {
-        input,
-        group_exprs,
-        grouping_sets,
-        aggr_exprs,
-        default_groups,
-        schema,
-    } = plan
-    else {
-        return false;
-    };
-    if !aggr_exprs.is_empty()
-        || !grouping_sets.is_empty()
-        || !default_groups.is_empty()
-        || group_exprs.is_empty()
-    {
-        return false;
-    }
-    let input_schema = input.schema_ref();
-    if group_exprs.len() != input_schema.len() || schema.len() != input_schema.len() {
-        return false;
-    }
-    group_exprs.iter().enumerate().all(|(i, expr)| {
-        matches!(
-            expr,
-            Expr::Column { id, name, qualifier, .. }
-                if input_schema.resolve_column(*id, qualifier.as_deref(), name) == Some(i)
-        )
-    })
-}
 
 fn is_null_safe_intersect_join(plan: &LogicalPlan) -> bool {
     let LogicalPlan::Join {
@@ -117,23 +89,25 @@ impl OptimizerRule for IntersectInputs {
         "IntersectInputs"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
-        Ok((plan, false))
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::IntersectInputs)
     }
 
-    fn optimize_with_stats(
+    fn optimize_with_memo_id(
         &self,
         plan: LogicalPlan,
+        root_id: PlanId,
         stats: Option<&dyn StatisticsProvider>,
-    ) -> Result<(LogicalPlan, bool), IrError> {
+        _memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
         let Some(stats) = stats else {
-            return Ok((plan, false));
+            return Ok((plan, false, Some(root_id)));
         };
         let result = goose_ir::transform_plan_up(plan, &mut |mut node| {
             // Case 1: Outer Aggregate(distinct) wrapping a desugared INTERSECT LeftSemi join.
             // If `left` is highly repetitive, deduplicate `left` below the semi join and replace
             // the now-redundant outer Aggregate(distinct) with a passthrough Project.
-            if is_row_distinct_aggregate(&node)
+            if is_positional_distinct_aggregate(&node)
                 && let LogicalPlan::Aggregate {
                     input,
                     group_exprs,
@@ -178,6 +152,7 @@ impl OptimizerRule for IntersectInputs {
 
             Ok(Transformed::no(node))
         })?;
-        Ok((result.data, result.transformed))
+        let out_id = (!result.transformed).then_some(root_id);
+        Ok((result.data, result.transformed, out_id))
     }
 }

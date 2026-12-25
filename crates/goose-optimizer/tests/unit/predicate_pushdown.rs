@@ -470,7 +470,9 @@ fn cross_equality_invalidation_visits_each_filter_bucket_once() {
     let LogicalPlan::Join { left, .. } = &plan else {
         panic!()
     };
-    let mut analysis = CteBlockAnalysis::analyze(&plan);
+    let mut memo = goose_ir::memo::PlanMemo::new();
+    let root_id = memo.intern(&plan);
+    let mut analysis = CteBlockAnalysis::analyze_with_memo(&plan, root_id, &mut memo);
     let pred = (col("x") + lit(1i64)).eq(col("y"));
     TEST_CROSS_INSIDE_STEPS.with(|c| c.set(0));
     TEST_CROSS_INVALIDATE_STEPS.with(|c| c.set(0));

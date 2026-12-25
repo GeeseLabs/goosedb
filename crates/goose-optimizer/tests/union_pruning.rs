@@ -72,7 +72,7 @@ fn union_pruning_ignores_conflicting_keys_in_discarded_slots() {
         schema: Schema::new(vec![out_keep]),
     };
 
-    let (pruned, changed) = ProjectionPruning.optimize(root).unwrap();
+    let (pruned, changed) = ProjectionPruning::new().optimize(root).unwrap();
     assert!(changed, "expected Union to narrow to slot 0");
     let LogicalPlan::Project { input, .. } = &pruned else {
         panic!("expected Project above Union");
@@ -89,7 +89,7 @@ fn union_pruning_ignores_conflicting_keys_in_discarded_slots() {
             "branch {idx} should be narrowed to 1 column"
         );
     }
-    let (_, changed_again) = ProjectionPruning.optimize(pruned).unwrap();
+    let (_, changed_again) = ProjectionPruning::new().optimize(pruned).unwrap();
     assert!(!changed_again, "Union pruning must be idempotent");
 }
 
@@ -131,7 +131,7 @@ fn union_count_star_picks_narrowest_unambiguous_slot() {
         schema: Schema::new(vec![count_field]),
     };
 
-    let (pruned, changed) = ProjectionPruning.optimize(root).unwrap();
+    let (pruned, changed) = ProjectionPruning::new().optimize(root).unwrap();
     assert!(changed, "expected COUNT(*) Union to narrow to slot 1");
     let LogicalPlan::Aggregate { input, .. } = &pruned else {
         panic!("expected Aggregate");
@@ -141,7 +141,7 @@ fn union_count_star_picks_narrowest_unambiguous_slot() {
     };
     assert_eq!(schema.fields, vec![out_id]);
     assert!(inputs.iter().all(|b| b.schema().len() == 1));
-    let (_, changed_again) = ProjectionPruning.optimize(pruned).unwrap();
+    let (_, changed_again) = ProjectionPruning::new().optimize(pruned).unwrap();
     assert!(!changed_again, "COUNT(*) Union pruning must be idempotent");
 }
 
@@ -174,7 +174,7 @@ fn union_pruning_refuses_when_kept_slot_is_ambiguous() {
         schema: Schema::new(vec![out_keep]),
     };
 
-    let (pruned, changed) = ProjectionPruning.optimize(root).unwrap();
+    let (pruned, changed) = ProjectionPruning::new().optimize(root).unwrap();
     assert!(!changed, "ambiguous kept slot must not narrow Union");
     let LogicalPlan::Project { input, .. } = &pruned else {
         panic!("expected Project");

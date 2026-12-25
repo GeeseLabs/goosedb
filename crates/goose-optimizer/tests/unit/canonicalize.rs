@@ -532,9 +532,16 @@ fn verify_each_mode_catches_invalid_rule_output_even_when_toggled_explicitly() {
             "BreakTypeRule"
         }
 
-        fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        fn optimize_with_memo_id(
+            &self,
+            plan: LogicalPlan,
+            _root_id: goose_ir::memo::PlanId,
+            _stats: Option<&dyn goose_ir::StatisticsProvider>,
+            _memo: &mut goose_ir::memo::PlanMemo,
+        ) -> Result<(LogicalPlan, bool, Option<goose_ir::memo::PlanId>), goose_ir::IrError>
+        {
             // Produce an invalid non-Boolean Filter predicate on a valid bound plan.
-            Ok((filter(plan, lit(42i64)), true))
+            Ok((filter(plan, lit(42i64)), true, None))
         }
     }
 

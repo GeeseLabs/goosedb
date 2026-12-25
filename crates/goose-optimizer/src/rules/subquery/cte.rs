@@ -27,7 +27,7 @@ use goose_ir::transform_plan_up;
 use super::Rewrite;
 use super::dependent::DependentJoin;
 use super::has_parent_reference;
-use crate::rules::bindings::wrap_filter;
+use crate::support::bindings::wrap_filter;
 
 #[derive(Clone)]
 struct BoundCte {

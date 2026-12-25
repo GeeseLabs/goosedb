@@ -272,9 +272,10 @@ fn benchmark_tpcds_99q_and_diamond_cte_20() {
             // Aggregate MemoStats across 1 full TPC-DS 99q pass.
             let mut total_memo = MemoStats::default();
             for (_, plan) in &plans {
-                let (_, stats) = opt
-                    .optimize_with_stats_and_memo(plan.clone(), Some(&catalog))
+                let (_, memo) = opt
+                    .optimize_with_stats_returning_memo(plan.clone(), Some(&catalog))
                     .unwrap();
+                let stats = memo.stats();
                 total_memo.intern_hits += stats.intern_hits;
                 total_memo.intern_misses += stats.intern_misses;
                 total_memo.prop_hits += stats.prop_hits;
@@ -327,9 +328,10 @@ fn benchmark_tpcds_99q_and_diamond_cte_20() {
                     runs_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
                 }
                 runs_ms.sort_by(|a, b| a.total_cmp(b));
-                let (_, d_stats) = opt
-                    .optimize_with_stats_and_memo(plan.clone(), Some(&catalog))
+                let (_, d_memo) = opt
+                    .optimize_with_stats_returning_memo(plan.clone(), Some(&catalog))
                     .unwrap();
+                let d_stats = d_memo.stats();
                 eprintln!(
                     "{label}: median={:.3}ms min={:.3}ms max={:.3}ms | memo={d_stats:?}",
                     runs_ms[2], runs_ms[0], runs_ms[4]

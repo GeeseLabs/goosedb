@@ -25,12 +25,15 @@ use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 use goose_ir::stats::disjunction_arms;
 use goose_ir::transform_plan_up;
 use stacksafe::stacksafe;
 
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 
 /// Pushes pure, infallible single-side expressions from a `Project` directly onto the
@@ -105,7 +108,7 @@ fn narrow_project_node(node: &mut LogicalPlan) -> bool {
     if contains_join(left) && is_unfiltered_scan(right) {
         let left_schema = left.schema();
         let right_schema = right.schema();
-        let (_, residual) = super::bindings::split_join_condition_infallible(
+        let (_, residual) = crate::support::bindings::split_join_condition_infallible(
             condition.as_ref(),
             &left_schema,
             &right_schema,
@@ -169,13 +172,12 @@ fn unwrap_passthrough_project(
     {
         let in_schema = input.schema();
         let all_passthrough = exprs.iter().zip(&schema.fields).all(|(e, out_f)| {
-            let inner = e;
             let Expr::Column {
                 id,
                 qualifier,
                 name,
                 ..
-            } = inner
+            } = e
             else {
                 return false;
             };
@@ -331,43 +333,33 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
         return false;
     }
 
-    let mut new_left_fields = left_schema.fields.clone();
-    if !pushed_left.is_empty() {
-        let mut new_left_exprs: Vec<Expr> = left_schema.fields.iter().map(col_ref).collect();
-        for (field, aliased_expr) in pushed_left {
-            new_left_exprs.push(aliased_expr);
-            new_left_fields.push(field.clone());
+    let mut wrap_pushed_side = |side: &mut Box<LogicalPlan>,
+                                side_schema: &Schema,
+                                pushed: Vec<(Field, Expr)>|
+     -> Vec<Field> {
+        let mut new_fields = side_schema.fields.clone();
+        if pushed.is_empty() {
+            return new_fields;
+        }
+        let mut new_exprs: Vec<Expr> = side_schema.fields.iter().map(col_ref).collect();
+        for (field, aliased_expr) in pushed {
+            new_exprs.push(aliased_expr);
+            new_fields.push(field.clone());
             if let Some((ref mut proj_exprs, ref mut proj_schema)) = mid_proj {
                 proj_exprs.push(col_ref(&field));
                 proj_schema.fields.push(field);
             }
         }
-        let orig_left = left.take();
-        **left = LogicalPlan::Project {
-            exprs: new_left_exprs,
-            input: Box::new(orig_left),
-            schema: Schema::new(new_left_fields.clone()),
+        let orig = side.take();
+        **side = LogicalPlan::Project {
+            exprs: new_exprs,
+            input: Box::new(orig),
+            schema: Schema::new(new_fields.clone()),
         };
-    }
-
-    let mut new_right_fields = right_schema.fields.clone();
-    if !pushed_right.is_empty() {
-        let mut new_right_exprs: Vec<Expr> = right_schema.fields.iter().map(col_ref).collect();
-        for (field, aliased_expr) in pushed_right {
-            new_right_exprs.push(aliased_expr);
-            new_right_fields.push(field.clone());
-            if let Some((ref mut proj_exprs, ref mut proj_schema)) = mid_proj {
-                proj_exprs.push(col_ref(&field));
-                proj_schema.fields.push(field);
-            }
-        }
-        let orig_right = right.take();
-        **right = LogicalPlan::Project {
-            exprs: new_right_exprs,
-            input: Box::new(orig_right),
-            schema: Schema::new(new_right_fields.clone()),
-        };
-    }
+        new_fields
+    };
+    let new_left_fields = wrap_pushed_side(left, &left_schema, pushed_left);
+    let new_right_fields = wrap_pushed_side(right, &right_schema, pushed_right);
 
     let mut new_join_fields = Vec::with_capacity(new_left_fields.len() + new_right_fields.len());
     new_join_fields.extend(new_left_fields);
@@ -390,7 +382,17 @@ impl OptimizerRule for NarrowJoinProject {
         "NarrowJoinProject"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::NarrowJoinProject)
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        _memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
         let res = transform_plan_up(plan, &mut |mut node| {
             let changed = narrow_project_node(&mut node) || narrow_filter_disjunction(&mut node);
             Ok(if changed {
@@ -399,18 +401,18 @@ impl OptimizerRule for NarrowJoinProject {
                 Transformed::no(node)
             })
         })?;
-        Ok((res.data, res.transformed))
+        let out_id = (!res.transformed).then_some(root_id);
+        Ok((res.data, res.transformed, out_id))
     }
 }
 
-#[stacksafe]
 fn collect_right_only_slots(
     expr: &Expr,
     left_schema: &Schema,
     right_schema: &Schema,
     out: &mut HashSet<usize>,
 ) -> bool {
-    match expr {
+    !expr.any_expr(&mut |node| match node {
         Expr::Column {
             id,
             qualifier,
@@ -421,64 +423,28 @@ fn collect_right_only_slots(
                 .resolve_column(*id, qualifier.as_deref(), name)
                 .is_some()
             {
-                return false;
+                return true;
             }
             let Some(slot) = right_schema.resolve_column(*id, qualifier.as_deref(), name) else {
-                return false;
+                return true;
             };
             out.insert(slot);
-            true
+            false
         }
-        Expr::OuterColumn { .. }
-        | Expr::ScalarSubquery(_)
-        | Expr::Exists { .. }
-        | Expr::InSubquery { .. } => false,
-        Expr::Literal(_) => true,
-        Expr::UnaryExpr { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::Cast { expr, .. }
-        | Expr::TryCast { expr, .. }
-        | Expr::Try(expr) => collect_right_only_slots(expr, left_schema, right_schema, out),
-        Expr::BinaryExpr { left, right, .. } => {
-            collect_right_only_slots(left, left_schema, right_schema, out)
-                && collect_right_only_slots(right, left_schema, right_schema, out)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_right_only_slots(expr, left_schema, right_schema, out)
-                && collect_right_only_slots(low, left_schema, right_schema, out)
-                && collect_right_only_slots(high, left_schema, right_schema, out)
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_right_only_slots(expr, left_schema, right_schema, out)
-                && list
-                    .iter()
-                    .all(|e| collect_right_only_slots(e, left_schema, right_schema, out))
-        }
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-            ..
-        } => {
-            operand
-                .as_deref()
-                .is_none_or(|e| collect_right_only_slots(e, left_schema, right_schema, out))
-                && when_then.iter().all(|(w, t)| {
-                    collect_right_only_slots(w, left_schema, right_schema, out)
-                        && collect_right_only_slots(t, left_schema, right_schema, out)
-                })
-                && else_expr
-                    .as_deref()
-                    .is_none_or(|e| collect_right_only_slots(e, left_schema, right_schema, out))
-        }
-        Expr::ScalarFunction { args, .. } => args
-            .iter()
-            .all(|e| collect_right_only_slots(e, left_schema, right_schema, out)),
-        _ => false,
-    }
+        Expr::Literal(_)
+        | Expr::UnaryExpr { .. }
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::Cast { .. }
+        | Expr::TryCast { .. }
+        | Expr::Try(_)
+        | Expr::BinaryExpr { .. }
+        | Expr::Between { .. }
+        | Expr::InList { .. }
+        | Expr::Case { .. }
+        | Expr::ScalarFunction { .. } => false,
+        _ => true,
+    })
 }
 
 fn collect_referenced_right_slots(expr: &Expr, right_schema: &Schema, out: &mut HashSet<usize>) {
@@ -527,14 +493,13 @@ fn try_narrow_side(
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut by_expr = HashMap::<_, usize>::new();
     for (proj_idx, expr) in exprs.iter().enumerate() {
-        let inner = expr;
-        let is_non_trivial = !matches!(inner, Expr::Column { .. } | Expr::Literal(_));
+        let is_non_trivial = !matches!(expr, Expr::Column { .. } | Expr::Literal(_));
         let mut right_slots = HashSet::new();
         let target_only = is_non_trivial
-            && collect_right_only_slots(inner, other_schema, target_schema, &mut right_slots)
+            && collect_right_only_slots(expr, other_schema, target_schema, &mut right_slots)
             && !right_slots.is_empty();
         let infallible = target_only
-            && inner
+            && expr
                 .properties_with(
                     Some(target_schema),
                     false,
@@ -543,21 +508,20 @@ fn try_narrow_side(
                 )
                 .can_speculate();
         let out_field = if infallible {
-            inner
-                .to_field(target_schema)
+            expr.to_field(target_schema)
                 .ok()
                 .filter(|f| f.data_type != DataType::Null)
         } else {
             None
         };
         if let Some(out_field) = out_field {
-            let key = super::bindings::ExprKey::new(inner, target_schema)?;
+            let key = crate::support::bindings::ExprKey::new(expr, target_schema)?;
             if let Some(&i) = by_expr.get(&key) {
                 candidates[i].proj_indices.push(proj_idx);
             } else {
                 by_expr.insert(key, candidates.len());
                 candidates.push(Candidate {
-                    inner: inner.clone(),
+                    inner: expr.clone(),
                     out_field,
                     right_slots,
                     proj_indices: vec![proj_idx],
@@ -640,7 +604,10 @@ fn try_narrow_side(
     let mut new_target_fields = Vec::with_capacity(new_target_exprs.capacity());
     for (slot, field) in target_schema.fields.iter().enumerate() {
         if !freed_slots.contains(&slot) {
-            new_target_exprs.push(super::bindings::resolved_col_ref(target_schema, slot)?);
+            new_target_exprs.push(crate::support::bindings::resolved_col_ref(
+                target_schema,
+                slot,
+            )?);
             new_target_fields.push(field.clone());
         }
     }

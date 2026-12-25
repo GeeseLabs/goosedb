@@ -25,11 +25,14 @@ use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
-use goose_ir::transform_plan_up;
 
-use super::bindings::total;
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 use crate::SUBTREE_CONSTANT_FOLDING;
+use crate::support::bindings::is_small_literal;
+use crate::support::bindings::memo_node_expr_schema;
+use crate::support::bindings::skip_trivial_expr_node;
+use crate::support::bindings::total;
 
 /// Evaluates constant expressions via 1-row `FuncRegistry` evaluation and simplifies
 /// boolean/arithmetic algebraic identities.
@@ -40,43 +43,8 @@ impl OptimizerRule for ConstantFolding {
         "ConstantFolding"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let res = transform_plan_up(plan, &mut |node| {
-            let mut cached_schema: Option<goose_ir::Schema> = None;
-            let input_schema = || -> goose_ir::Schema {
-                let inputs = node.children();
-                match inputs.as_slice() {
-                    [] => node.schema(),
-                    [one] => one.schema(),
-                    [left, right] => left.schema().merge(&right.schema()),
-                    _ => node.schema(),
-                }
-            };
-            if matches!(
-                node,
-                LogicalPlan::Limit { .. }
-                    | LogicalPlan::WithCtes { .. }
-                    | LogicalPlan::CteRef { .. }
-                    | LogicalPlan::Union { .. }
-            ) {
-                return Ok(Transformed::no(node));
-            }
-            let schema = cached_schema.get_or_insert_with(input_schema).clone();
-            let expr_res = transform_plan_exprs(node, &mut |expr| simplify(expr, &schema, true))?;
-            Ok(expr_res)
-        })?;
-        Ok((res.data, res.transformed))
-    }
-
-    fn optimize_with_memo(
-        &self,
-        plan: LogicalPlan,
-        stats: Option<&dyn goose_ir::StatisticsProvider>,
-        memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let root_id = memo.intern(&plan);
-        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, memo)?;
-        Ok((plan, changed))
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::ConstantFolding)
     }
 
     fn optimize_with_memo_id(
@@ -93,73 +61,13 @@ impl OptimizerRule for ConstantFolding {
             Some((SUBTREE_CONSTANT_FOLDING, false)),
             goose_ir::memo::PlanFeatures::EMPTY,
             &mut |node, node_id, child_ids, memo, _scope, _env| {
-                let skip = matches!(
-                    &node,
-                    LogicalPlan::Limit { .. }
-                        | LogicalPlan::WithCtes { .. }
-                        | LogicalPlan::CteRef { .. }
-                        | LogicalPlan::Union { .. }
-                        | LogicalPlan::Values { .. }
-                ) || matches!(&node, LogicalPlan::TableScan(spec) if spec.filters.is_empty())
-                    || matches!(
-                        &node,
-                        LogicalPlan::Join {
-                            kind: goose_ir::JoinKind::Regular(_),
-                            condition: None,
-                            ..
-                        }
-                    )
-                    || matches!(
-                        &node,
-                        LogicalPlan::Project { exprs, .. }
-                            if exprs.iter().all(|e| matches!(
-                                e,
-                                Expr::Column { .. } | Expr::Literal(_)
-                            ))
-                    )
-                    || matches!(
-                        &node,
-                        LogicalPlan::Sort { exprs, .. }
-                            if exprs.iter().all(|s| matches!(
-                                &s.expr,
-                                Expr::Column { .. } | Expr::Literal(_)
-                            ))
-                    );
-                if skip {
+                if skip_trivial_expr_node(&node)
+                    || matches!(&node, LogicalPlan::TableScan(spec) if spec.filters.is_empty())
+                {
                     return Ok((Transformed::no(node), Some(node_id)));
                 }
-                let schema_arc: Option<std::sync::Arc<Schema>>;
-                let schema_owned: Schema;
-                let schema: &Schema = match &node {
-                    LogicalPlan::Join { .. } => {
-                        let ls = memo.schema_of(child_ids[0]);
-                        let rs = memo.schema_of(child_ids[1]);
-                        let js = memo.schema_of(node_id);
-                        if js.len() == ls.len() + rs.len()
-                            && js.fields[..ls.len()] == ls.fields
-                            && js.fields[ls.len()..] == rs.fields
-                        {
-                            schema_arc = Some(js);
-                            schema_arc.as_deref().unwrap()
-                        } else {
-                            schema_owned = ls.merge(&rs);
-                            &schema_owned
-                        }
-                    }
-                    LogicalPlan::TableScan(_) => {
-                        schema_arc = Some(memo.schema_of(node_id));
-                        schema_arc.as_deref().unwrap()
-                    }
-                    _ if child_ids.len() == 1 => {
-                        schema_arc = Some(memo.schema_of(child_ids[0]));
-                        schema_arc.as_deref().unwrap()
-                    }
-                    _ => {
-                        schema_owned = node.schema();
-                        &schema_owned
-                    }
-                };
-                let res = transform_plan_exprs(node, &mut |expr| simplify(expr, schema, true))?;
+                let schema = memo_node_expr_schema(&node, node_id, child_ids, memo);
+                let res = transform_plan_exprs(node, &mut |expr| simplify(expr, &schema, true))?;
                 let out_id = if res.transformed {
                     Some(memo.intern_with_children(&res.data, child_ids))
                 } else {
@@ -173,44 +81,38 @@ impl OptimizerRule for ConstantFolding {
 }
 
 fn fold_bounded(reg: &FuncRegistry, node: &Expr) -> Option<ScalarValue> {
-    fn small(value: &ScalarValue) -> bool {
-        match value {
-            ScalarValue::Utf8(text) => text.len() <= goose_function::MAX_STRING_BYTES,
-            ScalarValue::Variant(value) => {
-                value.as_bytes().len() <= goose_function::MAX_STRING_BYTES
-            }
-            _ => true,
-        }
-    }
     let children: &[&Expr] = match node {
         Expr::BinaryExpr { left, right, .. } => &[left, right],
         Expr::UnaryExpr { expr, .. } | Expr::Cast { expr, .. } | Expr::TryCast { expr, .. } => {
             &[expr]
         }
+        Expr::Between {
+            expr, low, high, ..
+        } => &[expr, low, high],
         Expr::ScalarFunction { args, .. } => {
             let safe = args
                 .iter()
-                .all(|arg| matches!(arg, Expr::Literal(value) if small(value)));
+                .all(|arg| matches!(arg, Expr::Literal(value) if is_small_literal(value)));
             return safe
-                .then(|| reg.eval_constant_expr(node).filter(small))
+                .then(|| reg.eval_constant_expr(node).filter(is_small_literal))
                 .flatten();
         }
         Expr::InList { expr, list, .. } => {
-            let safe = matches!(expr.as_ref(), Expr::Literal(value) if small(value))
+            let safe = matches!(expr.as_ref(), Expr::Literal(value) if is_small_literal(value))
                 && list
                     .iter()
-                    .all(|item| matches!(item, Expr::Literal(value) if small(value)));
+                    .all(|item| matches!(item, Expr::Literal(value) if is_small_literal(value)));
             return safe
-                .then(|| reg.eval_constant_expr(node).filter(small))
+                .then(|| reg.eval_constant_expr(node).filter(is_small_literal))
                 .flatten();
         }
         _ => &[],
     };
     if children
         .iter()
-        .all(|child| matches!(child, Expr::Literal(value) if small(value)))
+        .all(|child| matches!(child, Expr::Literal(value) if is_small_literal(value)))
     {
-        reg.eval_constant_expr(node).filter(small)
+        reg.eval_constant_expr(node).filter(is_small_literal)
     } else {
         None
     }
@@ -269,7 +171,6 @@ fn can_push_not(inner: &Expr, schema: &Schema) -> bool {
 
 #[stacksafe::stacksafe]
 fn push_not(inner: &mut Expr) -> Option<Expr> {
-    use BinaryOp::*;
     match inner {
         Expr::UnaryExpr {
             op: UnaryOp::Not,
@@ -283,23 +184,27 @@ fn push_not(inner: &mut Expr) -> Option<Expr> {
             left, op, right, ..
         } => {
             *op = match *op {
-                And | Or => {
+                BinaryOp::And | BinaryOp::Or => {
                     for child in [left, right] {
                         **child = push_not(child)
                             .unwrap_or_else(|| goose_ir::unary(UnaryOp::Not, child.take()));
                     }
-                    if *op == And { Or } else { And }
+                    if *op == BinaryOp::And {
+                        BinaryOp::Or
+                    } else {
+                        BinaryOp::And
+                    }
                 }
-                Eq => NotEq,
-                NotEq => Eq,
-                IsDistinctFrom => IsNotDistinctFrom,
-                IsNotDistinctFrom => IsDistinctFrom,
+                BinaryOp::Eq => BinaryOp::NotEq,
+                BinaryOp::NotEq => BinaryOp::Eq,
+                BinaryOp::IsDistinctFrom => BinaryOp::IsNotDistinctFrom,
+                BinaryOp::IsNotDistinctFrom => BinaryOp::IsDistinctFrom,
                 // OrderedF32, OrderedF64 and mixed integer/float comparisons
                 // place NaN last, so the ordered pairs are complements too.
-                Lt => GtEq,
-                LtEq => Gt,
-                Gt => LtEq,
-                GtEq => Lt,
+                BinaryOp::Lt => BinaryOp::GtEq,
+                BinaryOp::LtEq => BinaryOp::Gt,
+                BinaryOp::Gt => BinaryOp::LtEq,
+                BinaryOp::GtEq => BinaryOp::Lt,
                 _ => return None,
             };
         }
@@ -332,11 +237,15 @@ pub(crate) fn simplify(
             Expr::UnaryExpr { expr: inner, .. }
             | Expr::Cast { expr: inner, .. }
             | Expr::TryCast { expr: inner, .. } => matches!(inner.as_ref(), Expr::Literal(_)),
-            Expr::Try(inner) => !inner.any_expr(&mut |expr| {
-                matches!(expr, Expr::Literal(value)
-                    if matches!(value, ScalarValue::Utf8(text) if text.len() > goose_function::MAX_STRING_BYTES)
-                    || matches!(value, ScalarValue::Variant(value) if value.as_bytes().len() > goose_function::MAX_STRING_BYTES))
-            }),
+            Expr::Try(inner) => !inner.any_expr(
+                &mut |expr| matches!(expr, Expr::Literal(value) if !is_small_literal(value)),
+            ),
+            Expr::Between {
+                expr, low, high, ..
+            } => matches!(
+                (expr.as_ref(), low.as_ref(), high.as_ref()),
+                (Expr::Literal(_), Expr::Literal(_), Expr::Literal(_))
+            ),
             Expr::ScalarFunction { args, .. } => {
                 !args.is_empty() && args.iter().all(|a| matches!(a, Expr::Literal(_)))
             }

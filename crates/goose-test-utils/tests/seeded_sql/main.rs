@@ -25,9 +25,6 @@ use goose_test_utils::fixtures::SplitMixRng;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::sql_fixture::SqlFixture;
 
-#[path = "../common/known_violations.rs"]
-mod known_violations;
-
 struct Case {
     seed: u64,
     drivers: usize,
@@ -45,7 +42,6 @@ impl Case {
     }
 
     fn compare(&self, ctx: &SessionContext) -> Vec<Vec<ScalarValue>> {
-        known_violations::register();
         let query = self.checked(ctx.fixture_query(&self.sql));
         let mut expected = self.checked(eval_oracle(query.logical_plan(), ctx));
         let schema = Arc::new(query.schema());

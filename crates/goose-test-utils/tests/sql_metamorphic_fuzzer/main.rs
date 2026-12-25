@@ -407,27 +407,25 @@ fn build_random_subset_optimizer(seed: u64, needs_decorrelation: bool) -> (Strin
         ("InlineCte", || Box::new(rules::InlineCte)),
         ("ConstantFolding", || Box::new(rules::ConstantFolding)),
         ("FilterMerge", || Box::new(rules::FilterMerge)),
-        ("JoinReductions", || {
-            Box::new(rules::join_reductions::JoinReductions)
-        }),
+        ("JoinReductions", || Box::new(rules::JoinReductions)),
         ("EquivalencePropagation", || {
             Box::new(rules::EquivalencePropagation)
         }),
         ("PredicatePushdown", || Box::new(rules::PredicatePushdown)),
-        ("SharedCteFilters", || {
-            Box::new(rules::cte::SharedCteFilters)
-        }),
+        ("SharedCteFilters", || Box::new(rules::SharedCteFilters)),
         ("WindowTopNPushdown", || Box::new(rules::WindowTopNPushdown)),
-        ("ProjectionPruning", || Box::new(rules::ProjectionPruning)),
+        ("ProjectionPruning", || {
+            Box::new(rules::ProjectionPruning::new())
+        }),
         ("ExistentialSelfJoin", || {
-            Box::new(rules::existential::ExistentialSelfJoin)
+            Box::new(rules::ExistentialSelfJoin)
         }),
         ("LimitPushdown", || Box::new(rules::LimitPushdown)),
         ("RedundantElimination", || {
             Box::new(rules::RedundantElimination)
         }),
         ("EagerDistinctPushdown", || {
-            Box::new(rules::eager_distinct::EagerDistinctPushdown)
+            Box::new(rules::EagerDistinctPushdown)
         }),
     ];
     for (name, ctor) in pool {

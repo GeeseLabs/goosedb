@@ -154,17 +154,23 @@ impl OptimizerRule for StaleSchema {
         "StaleSchema"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: goose_ir::memo::PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        _memo: &mut goose_ir::memo::PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<goose_ir::memo::PlanId>), IrError> {
         let [a, ..] = fields();
         if matches!(plan, LogicalPlan::Project { .. }) {
-            return Ok((plan, false));
+            return Ok((plan, false, Some(root_id)));
         }
         let stale = LogicalPlan::Project {
             input: Box::new(plan),
             exprs: vec![col_ref(&a)],
             schema: Schema::new(vec![Field::new("a", DataType::Utf8, false)]),
         };
-        Ok((stale, true))
+        Ok((stale, true, None))
     }
 }
 

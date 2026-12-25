@@ -31,13 +31,13 @@ use goose_ir::next_column_id;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::split_conjunction;
 
-use super::super::bindings::canonical;
-use super::super::bindings::map_columns;
-use super::super::bindings::resolved_col_ref;
-use super::super::bindings::same_in_schema;
-use super::super::bindings::slot;
-use super::super::bindings::total;
 use super::Rewrite;
+use crate::support::bindings::canonical;
+use crate::support::bindings::map_columns;
+use crate::support::bindings::resolved_col_ref;
+use crate::support::bindings::same_in_schema;
+use crate::support::bindings::slot;
+use crate::support::bindings::total;
 
 // Translate the scalar's projection chain into one expression over its aggregate row.
 fn scalar_aggregate(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Expr)> {
@@ -485,7 +485,7 @@ impl Rewrite {
                 Some(ordinal)
             }
             _ if plan.schema() == *dim => {
-                *plan = super::super::bindings::wrap_filter(plan.take(), predicates);
+                *plan = crate::support::bindings::wrap_filter(plan.take(), predicates);
                 self.append_window(
                     plan,
                     row_window(WindowFunc::RowNumber, vec![], vec![], DataType::Int64),

@@ -319,12 +319,14 @@ fn deep_union_cte_is_visited_once_per_pruning_walk() {
     };
     TEST_CTE_USE_VISITS.set(0);
     TEST_PRUNE_VISITS.set(0);
-    let (_, changed) = ProjectionPruning.optimize(plan).unwrap();
+    let (_, changed) = ProjectionPruning::new().optimize(plan).unwrap();
     assert!(!changed);
-    // WithCtes and its reference, DEPTH unions and DEPTH + 1 leaves.
-    let nodes = 2 * DEPTH + 3;
-    assert_eq!(TEST_CTE_USE_VISITS.get(), nodes);
-    assert_eq!(TEST_PRUNE_VISITS.get(), nodes);
+    // Memo feature flags let collect_cte_uses skip the CTE-free producer in O(1)
+    // (visiting only WithCtes and CteRef), and PlanMemo hash-consing caches the
+    // repeated leaf scan so pruning visits only unique nodes (WithCtes, CteRef,
+    // DEPTH unions, and 1 leaf).
+    assert_eq!(TEST_CTE_USE_VISITS.get(), 2);
+    assert_eq!(TEST_PRUNE_VISITS.get(), DEPTH + 3);
 }
 
 #[test]

@@ -39,7 +39,7 @@ use super::bindings::total;
 /// Group the fact input by its join keys. Outer joins still merge states after
 /// null extension. Inner joins can project them when each dimension group and
 /// each matching dimension key identifies at most one row.
-pub(super) fn place(
+pub(crate) fn place(
     plan: &LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
 ) -> Option<LogicalPlan> {
@@ -153,11 +153,11 @@ pub(super) fn place(
         return None;
     }
     if let Some(provider) = stats {
-        let rows = crate::cardinality::estimate_cardinality(fact, stats).est_rows;
+        let rows = goose_ir::stats::cardinality::estimate_cardinality(fact, stats).est_rows;
         let ndvs = keys
             .iter()
             .map(|k| {
-                crate::cardinality::key_ndv_expr_with_ctes(
+                goose_ir::stats::cardinality::key_ndv_expr_with_ctes(
                     fact,
                     &col_ref(fs.field(*k)),
                     provider,
@@ -166,7 +166,7 @@ pub(super) fn place(
             })
             .collect::<Vec<_>>();
         let groups = goose_ir::stats::estimate_group_count(rows, &ndvs);
-        let preserved = crate::cardinality::estimate_cardinality(dimension, stats);
+        let preserved = goose_ir::stats::cardinality::estimate_cardinality(dimension, stats);
         // For a filtered dimension, bound the fraction of witness keys it can
         // match. Leave the scan available to the join filter if it can pass
         // fewer rows than a full preaggregation would emit groups.

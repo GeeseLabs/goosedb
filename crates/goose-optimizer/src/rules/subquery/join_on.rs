@@ -31,7 +31,7 @@ use goose_ir::split_conjunction;
 use super::Rewrite;
 use super::is_subquery;
 use super::restore;
-use crate::rules::bindings::wrap_filter;
+use crate::support::bindings::wrap_filter;
 
 impl Rewrite {
     pub(super) fn identify_join_rows(&mut self, plan: &mut LogicalPlan) -> Result<Field, IrError> {

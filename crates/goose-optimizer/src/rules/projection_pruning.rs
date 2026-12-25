@@ -29,68 +29,48 @@ use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::SchemaSlotIndex;
 
-use super::cte::Replay;
+use super::shared_cte_filters::Replay;
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 
 /// Top-down column pruning: tracks required column keys (`ColumnId` when bound) from root to
 /// leaves, pruning unused `Project` outputs and populating `TableScan.projection`.
-pub struct ProjectionPruning;
+/// When `narrow_payloads` is `true`, also installs narrow exchange payload projections after
+/// join reordering reaches its fixed point.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProjectionPruning {
+    pub narrow_payloads: bool,
+}
 
-impl OptimizerRule for ProjectionPruning {
-    fn name(&self) -> &'static str {
-        "ProjectionPruning"
+impl ProjectionPruning {
+    pub const fn new() -> Self {
+        Self {
+            narrow_payloads: false,
+        }
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
-        let mut memo = PlanMemo::new();
-        let (plan, changed, _) = prune_output(plan, false, None, &mut memo)?;
-        Ok((plan, changed))
-    }
-
-    fn optimize_with_memo(
-        &self,
-        plan: LogicalPlan,
-        _stats: Option<&dyn goose_ir::StatisticsProvider>,
-        memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool), IrError> {
-        let (plan, changed, _) = prune_output(plan, false, None, memo)?;
-        Ok((plan, changed))
-    }
-
-    fn optimize_with_memo_id(
-        &self,
-        plan: LogicalPlan,
-        root_id: PlanId,
-        _stats: Option<&dyn goose_ir::StatisticsProvider>,
-        memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
-        prune_output(plan, false, Some(root_id), memo)
+    pub(crate) const fn final_pass() -> Self {
+        Self {
+            narrow_payloads: true,
+        }
     }
 }
 
-/// Install narrow exchange payloads after join reordering reaches its fixed point.
-/// Reordering can otherwise expand and rebuild the very same projection on each pass.
-pub(crate) struct FinalProjectionPruning;
-
-impl OptimizerRule for FinalProjectionPruning {
+impl OptimizerRule for ProjectionPruning {
     fn name(&self) -> &'static str {
-        "FinalProjectionPruning"
+        if self.narrow_payloads {
+            "FinalProjectionPruning"
+        } else {
+            "ProjectionPruning"
+        }
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
-        let mut memo = PlanMemo::new();
-        let (plan, changed, _) = prune_output(plan, true, None, &mut memo)?;
-        Ok((plan, changed))
-    }
-
-    fn optimize_with_memo(
-        &self,
-        plan: LogicalPlan,
-        _stats: Option<&dyn goose_ir::StatisticsProvider>,
-        memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool), IrError> {
-        let (plan, changed, _) = prune_output(plan, true, None, memo)?;
-        Ok((plan, changed))
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(if self.narrow_payloads {
+            BuiltinRuleId::FinalProjectionPruning
+        } else {
+            BuiltinRuleId::ProjectionPruning
+        })
     }
 
     fn optimize_with_memo_id(
@@ -100,7 +80,7 @@ impl OptimizerRule for FinalProjectionPruning {
         _stats: Option<&dyn goose_ir::StatisticsProvider>,
         memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
-        prune_output(plan, true, Some(root_id), memo)
+        prune_output(plan, self.narrow_payloads, Some(root_id), memo)
     }
 }
 
@@ -169,7 +149,7 @@ fn prune_node_with_memo(
 ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
     let features = root_id.map(|id| memo.features_of(id));
     let has_cte = features.map_or_else(
-        || super::cte::contains_cte(&plan),
+        || super::inline_cte::contains_cte(&plan),
         |f| f.intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER)),
     );
     let mut uses = CteUses::default();
@@ -199,7 +179,10 @@ fn prune_node_with_memo(
 }
 
 pub(crate) mod types {
-    use super::*;
+    use std::collections::HashMap;
+    use std::collections::HashSet;
+
+    use goose_ir::Schema;
 
     #[derive(Default)]
     pub struct CteUses<'a> {
@@ -207,7 +190,7 @@ pub(crate) mod types {
         pub consumers: HashMap<u64, Vec<&'a Schema>>,
     }
 }
-use types::*;
+use types::CteUses;
 
 #[cfg(feature = "test-utils")]
 pub(crate) mod test_counters {
@@ -218,7 +201,11 @@ pub(crate) mod test_counters {
     }
 }
 #[cfg(feature = "test-utils")]
-use test_counters::*;
+use test_counters::TEST_CTE_USE_VISITS;
+#[cfg(feature = "test-utils")]
+use test_counters::TEST_PRUNE_FIELD_COMPARISONS;
+#[cfg(feature = "test-utils")]
+use test_counters::TEST_PRUNE_VISITS;
 
 // Count full scans at their width and each indexed probe at unit cost.
 fn count_fields(_n: usize) {
@@ -1209,7 +1196,7 @@ fn prune_inner(
                 if required.iter().all(|&k| {
                     kept_index.first_by_id(k).is_some() && other_index.first_by_id(k).is_none()
                 }) {
-                    let (on, filter) = super::bindings::split_join_condition_infallible(
+                    let (on, filter) = crate::support::bindings::split_join_condition_infallible(
                         condition.as_ref(),
                         &ls_ref,
                         &rs_ref,

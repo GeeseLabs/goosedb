@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use goose_ir::stats::CardinalityEstimate;
-pub use goose_ir::stats::cardinality::estimate_cardinality;
-pub(crate) use goose_ir::stats::cardinality::estimate_cardinality_with_ctes;
-pub(crate) use goose_ir::stats::cardinality::key_ndv_expr_with_ctes;
-pub use goose_ir::stats::estimate_predicate_selectivity;
-pub(crate) use goose_ir::stats::extra_key_selectivity;
+//! Shared non-rule support libraries used across optimizer rules: column binding
+//! resolution, disjunction factoring, join membership analysis, additive offset
+//! inversion, and outer-join null-rejection/aggregate helpers.
+
+pub(crate) mod bindings;
+pub(crate) mod disjunction;
+pub(crate) mod membership;
+pub(crate) mod offset;
+pub(crate) mod outer;
+pub(crate) mod outer_aggregate;

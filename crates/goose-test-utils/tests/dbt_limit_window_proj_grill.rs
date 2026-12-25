@@ -524,7 +524,7 @@ fn bounded_cte_consumers_converge_without_reinserting_limits() {
         )
         .unwrap();
     let result = Optimizer::new()
-        .optimize_with_trace((*bound).clone())
+        .optimize_with_trace_and_stats((*bound).clone(), None)
         .unwrap();
     let passes = result
         .trace

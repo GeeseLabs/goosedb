@@ -35,29 +35,28 @@ use goose_ir::memo::ScopeId;
 use goose_ir::min;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
+use goose_ir::stats::CardinalityEstimate;
+use goose_ir::stats::cardinality::estimate_cardinality_with_ctes;
+use goose_ir::stats::cardinality::key_ndv_expr_with_ctes;
 
-use super::bindings::ExprKey;
-use super::bindings::resolved_col_ref;
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 use crate::SUBTREE_EXISTENTIAL_FALSE;
 use crate::SUBTREE_EXISTENTIAL_TRUE;
-use crate::cardinality::CardinalityEstimate;
-use crate::cardinality::estimate_cardinality_with_ctes;
+use crate::support::bindings::ExprKey;
+use crate::support::bindings::canonical;
+use crate::support::bindings::is_duplicate_insensitive_join_right;
+use crate::support::bindings::is_grouping_only_aggregate;
+use crate::support::bindings::map_columns;
+use crate::support::bindings::resolved_col_ref;
+use crate::support::bindings::slot;
 
 pub struct ExistentialSelfJoin;
 fn child_mode(p: &LogicalPlan, insensitive: bool, index: usize) -> bool {
     match p {
-        LogicalPlan::Aggregate {
-            group_exprs,
-            grouping_sets,
-            aggr_exprs,
-            default_groups,
-            ..
-        } if !group_exprs.is_empty()
-            && grouping_sets.is_empty()
-            && aggr_exprs.is_empty()
-            && default_groups.is_empty()
-            && group_exprs.iter().all(Expr::is_deterministic_scalar) =>
+        LogicalPlan::Aggregate { group_exprs, .. }
+            if is_grouping_only_aggregate(p)
+                && group_exprs.iter().all(Expr::is_deterministic_scalar) =>
         {
             true
         }
@@ -67,16 +66,10 @@ fn child_mode(p: &LogicalPlan, insensitive: bool, index: usize) -> bool {
         LogicalPlan::Filter { predicate, .. } => insensitive && predicate.is_deterministic_scalar(),
         LogicalPlan::WithCtes { .. } => insensitive,
         LogicalPlan::Join {
-            kind:
-                goose_ir::JoinKind::Regular(
-                    JoinType::LeftSemi
-                    | JoinType::LeftAnti
-                    | JoinType::LeftMark
-                    | JoinType::LeftMarkIn,
-                )
-                | goose_ir::JoinKind::MarkIn(_),
-            ..
-        } => index == 1 || insensitive,
+            kind, condition, ..
+        } if is_duplicate_insensitive_join_right(kind, condition.as_ref()) => {
+            index == 1 || insensitive
+        }
         LogicalPlan::Join {
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             ..
@@ -86,9 +79,6 @@ fn child_mode(p: &LogicalPlan, insensitive: bool, index: usize) -> bool {
 }
 /// Reduce a column to its expression on a canonical deterministic relation.
 fn lineage(p: &LogicalPlan, e: &Expr) -> Option<(LogicalPlan, ExprKey)> {
-    use super::bindings::canonical;
-    use super::bindings::map_columns;
-    use super::bindings::slot;
     match p {
         LogicalPlan::Project {
             input,
@@ -123,8 +113,6 @@ struct SelfJoin {
     restrictions: Vec<Expr>,
 }
 fn analyze(join: &LogicalPlan) -> Option<SelfJoin> {
-    use super::bindings::map_columns;
-    use super::bindings::slot;
     let LogicalPlan::Join {
         left,
         right,
@@ -137,7 +125,7 @@ fn analyze(join: &LogicalPlan) -> Option<SelfJoin> {
     };
     let (ls, rs) = (left.schema(), right.schema());
     let (on, Some(filter)) =
-        super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs)
+        crate::support::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs)
     else {
         return None;
     };
@@ -172,7 +160,7 @@ fn analyze(join: &LogicalPlan) -> Option<SelfJoin> {
                 .find(|(pos, _)| *pos == i)
                 .map(|(_, e)| e.clone())
         }) {
-            if !super::bindings::total(&e, &ls) {
+            if !crate::support::bindings::total(&e, &ls) {
                 return None;
             }
             restrictions.push(e);
@@ -212,8 +200,6 @@ fn analyze(join: &LogicalPlan) -> Option<SelfJoin> {
     })
 }
 fn summary(join: &LogicalPlan, expressions: &[Expr], schema: &Schema) -> Option<LogicalPlan> {
-    use super::bindings::map_columns;
-    use super::bindings::slot;
     let SelfJoin {
         keys,
         output_keys,
@@ -306,7 +292,7 @@ fn direct(p: &LogicalPlan) -> Option<LogicalPlan> {
             schema,
             kind: goose_ir::JoinKind::Regular(ty @ (JoinType::LeftSemi | JoinType::LeftAnti)),
         } => {
-            let (on, None) = super::bindings::split_join_condition_infallible(
+            let (on, None) = crate::support::bindings::split_join_condition_infallible(
                 condition.as_ref(),
                 &left.schema_ref(),
                 &right.schema_ref(),
@@ -393,7 +379,8 @@ fn match_disjoint_inner_equijoin(plan: &LogicalPlan) -> Option<DisjointInnerEqui
     };
     let ls = left.schema();
     let rs = right.schema();
-    let (on, None) = super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs)
+    let (on, None) =
+        crate::support::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs)
     else {
         return None;
     };
@@ -445,38 +432,36 @@ impl DisjointInnerEquiJoin<'_> {
     }
 }
 
-struct LazyCteCards<'a, 'm> {
+struct ExistentialCtx<'a, 'm> {
+    m: &'a HashMap<u64, bool>,
     stats: Option<&'a dyn StatisticsProvider>,
-    cte_defs: &'a HashMap<u64, &'a LogicalPlan>,
-    cte_order: &'a [(u64, &'a LogicalPlan, ScopeId)],
     memo: &'m mut PlanMemo,
-    cache: HashMap<u64, CardinalityEstimate>,
+    cards: HashMap<u64, CardinalityEstimate>,
+    cte_order: Vec<(u64, &'a LogicalPlan, ScopeId)>,
+    cte_defs: HashMap<u64, &'a LogicalPlan>,
 }
 
-impl<'a> LazyCteCards<'a, '_> {
-    fn ensure_all(&mut self) -> &HashMap<u64, CardinalityEstimate> {
-        if self.cache.len() < self.cte_defs.len() {
+impl<'a> ExistentialCtx<'a, '_> {
+    fn ensure_cte_cards(&mut self) {
+        if self.cards.len() < self.cte_defs.len() {
             // Estimate enclosing CTEs in lexical definition order so every earlier CTE
             // populates `memo.stats_cache` before any later CTE referencing it.
-            for &(cid, def_plan, scope) in self.cte_order {
-                if let std::collections::hash_map::Entry::Vacant(e) = self.cache.entry(cid) {
+            for &(cid, def_plan, scope) in &self.cte_order {
+                if let std::collections::hash_map::Entry::Vacant(e) = self.cards.entry(cid) {
                     let est = self
                         .memo
-                        .row_estimate_with_ctes(def_plan, scope, self.stats, self.cte_defs)
+                        .row_estimate_with_ctes(def_plan, scope, self.stats, &self.cte_defs)
                         .cardinality();
                     e.insert(est);
                 }
             }
         }
-        &self.cache
     }
 }
 
 fn dedup_unprojected_join_side<'a>(
     p: &LogicalPlan,
-    stats: Option<&dyn StatisticsProvider>,
-    cte_cards: &mut LazyCteCards<'a, '_>,
-    cte_defs: &HashMap<u64, &'a LogicalPlan>,
+    ctx: &mut ExistentialCtx<'a, '_>,
 ) -> Option<LogicalPlan> {
     let LogicalPlan::Project {
         input,
@@ -507,7 +492,7 @@ fn dedup_unprojected_join_side<'a>(
         let Expr::Column { .. } = fk else {
             return None;
         };
-        let slot = super::bindings::slot(fk, fact_schema)?;
+        let slot = crate::support::bindings::slot(fk, fact_schema)?;
         let field = fact_schema.field(slot);
         if seen.insert(field.column_id()) {
             key_fields.push(field.clone());
@@ -516,10 +501,10 @@ fn dedup_unprojected_join_side<'a>(
     if key_fields.is_empty() {
         return None;
     }
-    let cte_plan = |id| cte_defs.get(&id).copied();
-    let cards = cte_cards.ensure_all();
-    let fact_est = estimate_cardinality_with_ctes(fact, stats, cards, cte_plan).est_rows;
-    let dim_est = estimate_cardinality_with_ctes(dim, stats, cards, cte_plan).est_rows;
+    ctx.ensure_cte_cards();
+    let cte_plan = |id| ctx.cte_defs.get(&id).copied();
+    let fact_est = estimate_cardinality_with_ctes(fact, ctx.stats, &ctx.cards, cte_plan).est_rows;
+    let dim_est = estimate_cardinality_with_ctes(dim, ctx.stats, &ctx.cards, cte_plan).est_rows;
     let key_width: f64 = key_fields
         .iter()
         .map(|f| f.data_type.nominal_byte_width() as f64)
@@ -531,15 +516,11 @@ fn dedup_unprojected_join_side<'a>(
         .map(|f| f.data_type.nominal_byte_width() as f64)
         .sum::<f64>()
         .max(4.0);
-    let dedup_est = stats
+    let dedup_est = ctx
+        .stats
         .and_then(|stats| {
             key_fields.iter().try_fold(1.0, |product, field| {
-                let ndv = crate::cardinality::key_ndv_expr_with_ctes(
-                    fact,
-                    &col_ref(field),
-                    stats,
-                    cte_defs,
-                )?;
+                let ndv = key_ndv_expr_with_ctes(fact, &col_ref(field), stats, &ctx.cte_defs)?;
                 Some((product * ndv as f64).min(fact_est))
             })
         })
@@ -586,9 +567,7 @@ fn dedup_unprojected_join_side<'a>(
 /// as `RightSemi` (preserving runtime filter pushdown and enabling early probe termination).
 fn semi_unprojected_join_side<'a>(
     p: &LogicalPlan,
-    stats: Option<&dyn StatisticsProvider>,
-    cte_cards: &mut LazyCteCards<'a, '_>,
-    cte_defs: &HashMap<u64, &'a LogicalPlan>,
+    ctx: &mut ExistentialCtx<'a, '_>,
 ) -> Option<LogicalPlan> {
     let LogicalPlan::Aggregate {
         input,
@@ -660,10 +639,11 @@ fn semi_unprojected_join_side<'a>(
     // Avoid pulling a small selective `fact` out of a multi-table join component before
     // `JoinReorder` can consider joining it early with `dim`.
     if matches!(dim, LogicalPlan::Join { .. }) {
-        let cte_plan = |id| cte_defs.get(&id).copied();
-        let cards = cte_cards.ensure_all();
-        let fact_est = estimate_cardinality_with_ctes(fact, stats, cards, cte_plan).est_rows;
-        let dim_est = estimate_cardinality_with_ctes(dim, stats, cards, cte_plan).est_rows;
+        ctx.ensure_cte_cards();
+        let cte_plan = |id| ctx.cte_defs.get(&id).copied();
+        let fact_est =
+            estimate_cardinality_with_ctes(fact, ctx.stats, &ctx.cards, cte_plan).est_rows;
+        let dim_est = estimate_cardinality_with_ctes(dim, ctx.stats, &ctx.cards, cte_plan).est_rows;
         if fact_est < dim_est {
             return None;
         }
@@ -710,29 +690,9 @@ impl OptimizerRule for ExistentialSelfJoin {
     fn name(&self) -> &'static str {
         "ExistentialSelfJoin"
     }
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        self.optimize_with_stats(plan, None)
-    }
-    fn optimize_with_stats(
-        &self,
-        plan: LogicalPlan,
-        stats: Option<&dyn StatisticsProvider>,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let mut memo = PlanMemo::new();
-        let root_id = memo.intern(&plan);
-        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, &mut memo)?;
-        Ok((plan, changed))
-    }
 
-    fn optimize_with_memo(
-        &self,
-        plan: LogicalPlan,
-        stats: Option<&dyn StatisticsProvider>,
-        memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let root_id = memo.intern(&plan);
-        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, memo)?;
-        Ok((plan, changed))
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::ExistentialSelfJoin)
     }
 
     fn optimize_with_memo_id(
@@ -765,23 +725,14 @@ impl OptimizerRule for ExistentialSelfJoin {
             }
         }
         #[stacksafe::stacksafe]
-        #[expect(
-            clippy::too_many_arguments,
-            reason = "Internal recursive walk threads PlanId, ScopeId, PlanMemo, and CTE maps"
-        )]
         fn walk<'a>(
+            ctx: &mut ExistentialCtx<'a, '_>,
             p: &'a LogicalPlan,
             orig_id: PlanId,
             scope: ScopeId,
             mode: bool,
-            m: &HashMap<u64, bool>,
-            stats: Option<&'a dyn StatisticsProvider>,
-            precomputed_cards: &HashMap<u64, CardinalityEstimate>,
-            cte_order: &[(u64, &'a LogicalPlan, ScopeId)],
-            cte_defs: &HashMap<u64, &'a LogicalPlan>,
-            memo: &mut PlanMemo,
         ) -> Result<Option<LogicalPlan>, goose_ir::IrError> {
-            let features = memo.features_of(orig_id);
+            let features = ctx.memo.features_of(orig_id);
             if !features
                 .intersects(PlanFeatures::HAS_JOIN.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER))
             {
@@ -792,129 +743,95 @@ impl OptimizerRule for ExistentialSelfJoin {
             } else {
                 SUBTREE_EXISTENTIAL_FALSE
             };
-            if memo.is_stats_subtree_fixed(orig_id, scope, tag) {
-                memo.record_subtree_skip();
+            if ctx.memo.is_stats_subtree_fixed(orig_id, scope, tag) {
+                ctx.memo.record_subtree_skip();
                 return Ok(None);
             }
             if let Some(q) = direct(p) {
                 return Ok(Some(q));
             }
-            if matches!(p, LogicalPlan::Aggregate { .. }) {
-                let mut lazy = LazyCteCards {
-                    stats,
-                    cte_defs,
-                    cte_order,
-                    memo,
-                    cache: precomputed_cards.clone(),
-                };
-                if let Some(q) = semi_unprojected_join_side(p, stats, &mut lazy, cte_defs) {
-                    return Ok(Some(q));
-                }
+            if matches!(p, LogicalPlan::Aggregate { .. })
+                && let Some(q) = semi_unprojected_join_side(p, ctx)
+            {
+                return Ok(Some(q));
             }
             if mode {
                 if let Some(q) = simplify(p) {
                     return Ok(Some(q));
                 }
-                if matches!(p, LogicalPlan::Project { .. }) {
-                    let mut lazy = LazyCteCards {
-                        stats,
-                        cte_defs,
-                        cte_order,
-                        memo,
-                        cache: precomputed_cards.clone(),
-                    };
-                    if let Some(q) = dedup_unprojected_join_side(p, stats, &mut lazy, cte_defs) {
-                        return Ok(Some(q));
-                    }
+                if matches!(p, LogicalPlan::Project { .. })
+                    && let Some(q) = dedup_unprojected_join_side(p, ctx)
+                {
+                    return Ok(Some(q));
                 }
             }
             if let LogicalPlan::WithCtes { ctes, body } = p {
-                let orig_children: Vec<PlanId> = memo.child_ids_of(orig_id).to_vec();
+                let orig_children: Vec<PlanId> = ctx.memo.child_ids_of(orig_id).to_vec();
+                let saved_cards = ctx.cards.clone();
+                let saved_order = ctx.cte_order.clone();
+                let saved_defs = ctx.cte_defs.clone();
                 let mut changed = false;
                 let mut new_cte_plans: Vec<Option<LogicalPlan>> = Vec::with_capacity(ctes.len());
-                let mut scoped_cards = precomputed_cards.clone();
-                let mut scoped_order = cte_order.to_vec();
-                let mut defs = cte_defs.clone();
                 let mut cur_scope = scope;
-                for (idx, cte) in ctes.iter().enumerate() {
-                    let cte_mode = m.get(&cte.id).copied().unwrap_or(false);
-                    let def_scope = memo.mask_scope(cur_scope, cte.id);
-                    let def_id = orig_children[idx];
-                    let next_opt = walk(
-                        &cte.plan,
-                        def_id,
-                        def_scope,
-                        cte_mode,
-                        m,
-                        stats,
-                        &scoped_cards,
-                        &scoped_order,
-                        &defs,
-                        memo,
-                    )?;
-                    let final_def_id = if let Some(ref next) = next_opt {
-                        changed = true;
-                        let nid = memo.intern(next);
-                        // Ensure earlier CTEs are in `memo.stats_cache` in lexical order before
-                        // estimating `next`.
-                        let mut lazy = LazyCteCards {
-                            stats,
-                            cte_defs: &defs,
-                            cte_order: &scoped_order,
-                            memo,
-                            cache: scoped_cards.clone(),
+                let result = (|| -> Result<Option<LogicalPlan>, goose_ir::IrError> {
+                    for (idx, cte) in ctes.iter().enumerate() {
+                        let cte_mode = ctx.m.get(&cte.id).copied().unwrap_or(false);
+                        let def_scope = ctx.memo.mask_scope(cur_scope, cte.id);
+                        let def_id = orig_children[idx];
+                        let next_opt = walk(ctx, &cte.plan, def_id, def_scope, cte_mode)?;
+                        let final_def_id = if let Some(ref next) = next_opt {
+                            changed = true;
+                            let nid = ctx.memo.intern(next);
+                            // Ensure earlier CTEs are in `memo.stats_cache` in lexical order before
+                            // estimating `next`.
+                            ctx.ensure_cte_cards();
+                            let est = ctx
+                                .memo
+                                .row_estimate_with_ctes(next, def_scope, ctx.stats, &ctx.cte_defs)
+                                .cardinality();
+                            ctx.cards.insert(cte.id, est);
+                            nid
+                        } else {
+                            ctx.cards.remove(&cte.id);
+                            def_id
                         };
-                        let _ = lazy.ensure_all();
-                        let est = memo
-                            .row_estimate_with_ctes(next, def_scope, stats, &defs)
-                            .cardinality();
-                        scoped_cards.insert(cte.id, est);
-                        nid
-                    } else {
-                        scoped_cards.remove(&cte.id);
-                        def_id
-                    };
-                    scoped_order.retain(|&(id, _, _)| id != cte.id);
-                    scoped_order.push((cte.id, &cte.plan, def_scope));
-                    defs.insert(cte.id, &cte.plan);
-                    cur_scope = memo.extend_scope(cur_scope, cte.id, final_def_id, def_scope);
-                    new_cte_plans.push(next_opt);
-                }
-                let body_id = orig_children[ctes.len()];
-                let next_body = walk(
-                    body,
-                    body_id,
-                    cur_scope,
-                    mode,
-                    m,
-                    stats,
-                    &scoped_cards,
-                    &scoped_order,
-                    &defs,
-                    memo,
-                )?;
-                changed |= next_body.is_some();
-                if !changed {
-                    memo.mark_stats_subtree_fixed(orig_id, scope, tag);
-                    return Ok(None);
-                }
-                let new_ctes = ctes
-                    .iter()
-                    .zip(new_cte_plans)
-                    .map(|(cte, next)| CteDef {
-                        materialized: cte.materialized,
-                        id: cte.id,
-                        plan: next.unwrap_or_else(|| cte.plan.clone()),
-                    })
-                    .collect();
-                return Ok(Some(LogicalPlan::WithCtes {
-                    ctes: new_ctes,
-                    body: Box::new(next_body.unwrap_or_else(|| (**body).clone())),
-                }));
+                        ctx.cte_order.retain(|&(id, _, _)| id != cte.id);
+                        ctx.cte_order.push((cte.id, &cte.plan, def_scope));
+                        ctx.cte_defs.insert(cte.id, &cte.plan);
+                        cur_scope =
+                            ctx.memo
+                                .extend_scope(cur_scope, cte.id, final_def_id, def_scope);
+                        new_cte_plans.push(next_opt);
+                    }
+                    let body_id = orig_children[ctes.len()];
+                    let next_body = walk(ctx, body, body_id, cur_scope, mode)?;
+                    changed |= next_body.is_some();
+                    if !changed {
+                        ctx.memo.mark_stats_subtree_fixed(orig_id, scope, tag);
+                        return Ok(None);
+                    }
+                    let new_ctes = ctes
+                        .iter()
+                        .zip(new_cte_plans)
+                        .map(|(cte, next)| CteDef {
+                            materialized: cte.materialized,
+                            id: cte.id,
+                            plan: next.unwrap_or_else(|| cte.plan.clone()),
+                        })
+                        .collect();
+                    Ok(Some(LogicalPlan::WithCtes {
+                        ctes: new_ctes,
+                        body: Box::new(next_body.unwrap_or_else(|| (**body).clone())),
+                    }))
+                })();
+                ctx.cards = saved_cards;
+                ctx.cte_order = saved_order;
+                ctx.cte_defs = saved_defs;
+                return result;
             }
             let mut child_buf = [orig_id; 2];
             let mut child_vec: Vec<PlanId> = Vec::new();
-            let orig_slice = memo.child_ids_of(orig_id);
+            let orig_slice = ctx.memo.child_ids_of(orig_id);
             let num_children = orig_slice.len();
             if num_children <= 2 {
                 child_buf[..num_children].copy_from_slice(orig_slice);
@@ -931,18 +848,7 @@ impl OptimizerRule for ExistentialSelfJoin {
             let mut changed = false;
             let mut idx = 0usize;
             p.try_for_each_child(|c| {
-                let next = walk(
-                    c,
-                    orig_ids[idx],
-                    scope,
-                    child_mode(p, mode, idx),
-                    m,
-                    stats,
-                    precomputed_cards,
-                    cte_order,
-                    cte_defs,
-                    memo,
-                )?;
+                let next = walk(ctx, c, orig_ids[idx], scope, child_mode(p, mode, idx))?;
                 changed |= next.is_some();
                 if num_children <= 2 {
                     repl_buf[idx] = next;
@@ -967,7 +873,7 @@ impl OptimizerRule for ExistentialSelfJoin {
                 });
                 Ok(Some(p.with_new_children(built)?))
             } else {
-                memo.mark_stats_subtree_fixed(orig_id, scope, tag);
+                ctx.memo.mark_stats_subtree_fixed(orig_id, scope, tag);
                 Ok(None)
             }
         }
@@ -978,20 +884,16 @@ impl OptimizerRule for ExistentialSelfJoin {
         {
             collect(&plan, false, &mut m);
         }
-        let precomputed_cards = HashMap::new();
+        let mut ctx = ExistentialCtx {
+            m: &m,
+            stats,
+            memo,
+            cards: HashMap::new(),
+            cte_order: Vec::new(),
+            cte_defs: HashMap::new(),
+        };
         Ok(
-            match walk(
-                &plan,
-                root_id,
-                ScopeId::EMPTY,
-                false,
-                &m,
-                stats,
-                &precomputed_cards,
-                &[],
-                &HashMap::new(),
-                memo,
-            )? {
+            match walk(&mut ctx, &plan, root_id, ScopeId::EMPTY, false)? {
                 Some(next) => (next, true, None),
                 None => (plan, false, Some(root_id)),
             },

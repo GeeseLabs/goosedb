@@ -32,7 +32,10 @@ use goose_ir::WindowFrame;
 use goose_ir::WindowFunc;
 use goose_ir::col_ref;
 use goose_ir::map_plan_children;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
 
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 
 pub struct ReorderWindows;
@@ -42,9 +45,20 @@ impl OptimizerRule for ReorderWindows {
         "ReorderWindows"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::ReorderWindows)
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        _memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
         let res = rewrite_plan(plan)?;
-        Ok((res.data, res.transformed))
+        let out_id = (!res.transformed).then_some(root_id);
+        Ok((res.data, res.transformed, out_id))
     }
 }
 

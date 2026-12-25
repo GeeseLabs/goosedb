@@ -20,7 +20,7 @@ use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::qualified_col;
 use goose_optimizer::OptimizerRule;
-use goose_optimizer::rules::common_subplans::CommonSubplans;
+use goose_optimizer::rules::CommonSubplans;
 use goose_optimizer::test_utils::bindings::canonical;
 #[test]
 fn independently_restrict_repeated_joins_only_when_lookups_are_selective() {
@@ -58,16 +58,16 @@ fn independently_restrict_repeated_joins_only_when_lookups_are_selective() {
         output(branch("month", 1_i64)),
         LogicalPlan::distinct(output(branch("year", 1999))),
     );
-    assert!(CommonSubplans.optimize(divergent.clone()).unwrap().1);
+    assert!(CommonSubplans::new().optimize(divergent.clone()).unwrap().1);
     assert!(
-        !CommonSubplans
+        !CommonSubplans::new()
             .optimize_with_stats(divergent, Some(&stats))
             .unwrap()
             .1
     );
     let similar = union(branch("month", 1), branch("month", 2));
     assert!(
-        CommonSubplans
+        CommonSubplans::new()
             .optimize_with_stats(similar, Some(&stats))
             .unwrap()
             .1
@@ -159,7 +159,7 @@ fn shares_repeated_aggregates_over_ssa_cte_refs() {
         }),
     };
 
-    let (opt, changed) = CommonSubplans.optimize(plan).unwrap();
+    let (opt, changed) = CommonSubplans::new().optimize(plan).unwrap();
     assert!(
         changed,
         "repeated aggregates over fresh-SSA CteRefs must be shared"
@@ -259,7 +259,7 @@ fn skips_non_deterministic_scalar_functions_over_cte_refs() {
         }),
     };
 
-    let (_, changed) = CommonSubplans.optimize(plan).unwrap();
+    let (_, changed) = CommonSubplans::new().optimize(plan).unwrap();
     assert!(
         !changed,
         "repeated aggregates containing non-deterministic scalar functions must not be shared"
@@ -330,7 +330,7 @@ fn shares_commuted_inner_equijoin_with_pruned_projection_and_keeps_outer_join_or
         schema: b1.schema(),
         inputs: vec![b1, b2],
     };
-    let (opt, changed) = CommonSubplans.optimize(union).unwrap();
+    let (opt, changed) = CommonSubplans::new().optimize(union).unwrap();
     assert!(
         changed,
         "commuted inner equijoins with different pruned projections must share one CTE:\n{opt}"
@@ -380,7 +380,7 @@ fn shares_commuted_inner_equijoin_with_pruned_projection_and_keeps_outer_join_or
         schema: lb1.schema(),
         inputs: vec![lb1, lb2],
     };
-    let (_, outer_changed) = CommonSubplans.optimize(outer_union).unwrap();
+    let (_, outer_changed) = CommonSubplans::new().optimize(outer_union).unwrap();
     assert!(
         !outer_changed,
         "LEFT JOIN must never be treated as commutative by CommonSubplans"

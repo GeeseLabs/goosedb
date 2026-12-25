@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "common/known_violations.rs"]
-mod known_violations;
 #[path = "common/sql_logic.rs"]
 mod sql_logic;
 
@@ -49,43 +47,26 @@ mod sqllogictest_parallel {
     super::slt_tests!(super::run_in_parallel);
 }
 
-/// Each tolerated defect still breaks verification after the named rule. Remove the entry
-/// from `known_violations.rs` and its query here once the rule is fixed.
+/// Regression test: substituting a constant into literal-sensitive scalar functions
+/// (such as `DATE_ADD(unit, n, d)`) must never alter the derived expression type.
 #[test]
-fn known_rule_violations_still_reproduce() {
+fn literal_sensitive_date_add_verifies_after_every_optimizer_pass() {
     use goose_optimizer::Optimizer;
     use goose_optimizer::verify::Phase;
     use goose_optimizer::verify::verify_plan;
 
-    known_violations::register();
-    let reproducers = ["WITH t(day,d) AS (VALUES ('year',DATE '2019-04-27')) \
-         SELECT DATE_ADD(\"day\",2,d)=DATE '2021-04-27' FROM t"];
-    assert_eq!(
-        known_violations::KNOWN_RULE_VIOLATIONS.len(),
-        reproducers.len()
-    );
+    let sql = "WITH t(day,d) AS (VALUES ('year',DATE '2019-04-27')) \
+         SELECT DATE_ADD(\"day\",2,d)=DATE '2021-04-27' FROM t";
     let ctx = SessionContext::new();
-    for (known, sql) in known_violations::KNOWN_RULE_VIOLATIONS
-        .iter()
-        .zip(reproducers)
-    {
-        let bound = ctx.query_logical_plan(sql).unwrap();
-        verify_plan(&bound, Phase::Bound).unwrap();
-        let mut first = None;
-        Optimizer::new()
-            .optimize_with_observer((*bound).clone(), None, |_, rule, changed, plan| {
-                if changed
-                    && first.is_none()
-                    && let Err(error) = verify_plan(plan, Phase::Bound)
-                {
-                    first = Some((rule, error.to_string()));
-                }
-            })
-            .unwrap();
-        let (rule, error) = first.unwrap_or_else(|| panic!("{known:?} no longer reproduces"));
-        assert!(
-            rule == known.rule && error.contains(known.error),
-            "{known:?} became {rule}: {error}"
-        );
-    }
+    let bound = ctx.query_logical_plan(sql).unwrap();
+    verify_plan(&bound, Phase::Bound).unwrap();
+    let optimized = Optimizer::new()
+        .optimize_with_observer((*bound).clone(), None, |_, rule, changed, plan| {
+            if changed {
+                verify_plan(plan, Phase::Bound)
+                    .unwrap_or_else(|e| panic!("rule {rule} produced invalid plan: {e}"));
+            }
+        })
+        .unwrap();
+    verify_plan(&optimized, Phase::Optimized).unwrap();
 }

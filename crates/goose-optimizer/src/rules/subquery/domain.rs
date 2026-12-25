@@ -31,16 +31,19 @@ use goose_ir::Transformed;
 use goose_ir::binary;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
+use goose_ir::lit;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up;
+use goose_ir::transform_plan_up;
 
 use super::Pulled;
 use super::Rewrite;
+use super::conditional;
 use super::correlation_key;
 use super::has_outer;
-use crate::rules::bindings::wrap_filter;
-use crate::rules::cte::visit_direct_subqueries;
+use super::restore;
+use crate::support::bindings::wrap_filter;
 
 #[stacksafe::stacksafe]
 pub fn reserve_cte_ids(plan: &LogicalPlan, ids: &mut HashSet<u64>) {
@@ -51,7 +54,7 @@ pub fn reserve_cte_ids(plan: &LogicalPlan, ids: &mut HashSet<u64>) {
         }
         _ => {}
     }
-    visit_direct_subqueries(plan, &mut |sub| reserve_cte_ids(sub, ids));
+    plan.visit_direct_subqueries(&mut |sub| reserve_cte_ids(sub, ids));
     for child in plan.children() {
         reserve_cte_ids(child, ids);
     }
@@ -481,11 +484,6 @@ impl Rewrite {
         outer: &mut LogicalPlan,
         guard: &Expr,
     ) -> Result<LogicalPlan, IrError> {
-        use goose_ir::lit;
-        use goose_ir::transform_plan_up;
-
-        use super::conditional;
-        use super::restore;
         #[stacksafe::stacksafe]
         fn has_cardinality_check(plan: &LogicalPlan) -> bool {
             matches!(
@@ -624,7 +622,7 @@ impl Rewrite {
                 continue;
             }
             let alias = self.fresh();
-            let expr = crate::rules::bindings::resolved_col_ref(&schema, index)
+            let expr = crate::support::bindings::resolved_col_ref(&schema, index)
                 .ok_or_else(|| IrError::invalid_plan("Ambiguous correlated binding"))?;
             let field = expr
                 .to_named_field(&schema, &alias)?

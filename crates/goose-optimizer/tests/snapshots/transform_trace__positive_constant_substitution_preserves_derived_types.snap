@@ -1,0 +1,27 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Project: [(n + 3) AS out]
+│ facts: rows=1..=1, fallible, const={out=5}, not_null=[out]
+└─ Values: 1 rows, schema=[n: Int64]
+     facts: rows=1..=1, const={n=2}, not_null=[n]
+
+== Optimization Passes ==
+[main iter 0] EquivalencePropagation (APPLIED) [verify: ok]
+Project: [(2 + 3) AS out]
+│ facts: rows=1..=1, fallible, const={out=5}, not_null=[out]
+└─ Values: 1 rows, schema=[n: Int64]
+     facts: rows=1..=1, const={n=2}, not_null=[n]
+[main iter 1] ConstantFolding (APPLIED) [verify: ok]
+Project: [5 AS out]
+│ facts: rows=1..=1, const={out=5}, not_null=[out]
+└─ Values: 1 rows, schema=[n: Int64]
+     facts: rows=1..=1, const={n=2}, not_null=[n]
+
+== Final Logical Plan == [verify: ok]
+Project: [5 AS out]
+│ facts: rows=1..=1, const={out=5}, not_null=[out]
+└─ Values: 1 rows, schema=[n: Int64]
+     facts: rows=1..=1, const={n=2}, not_null=[n]

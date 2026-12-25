@@ -27,7 +27,7 @@ use goose_ir::lit;
 use goose_ir::next_column_id;
 use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
-use goose_optimizer::rules::subquery::SubqueryDecorrelation;
+use goose_optimizer::rules::SubqueryDecorrelation;
 use goose_optimizer::test_utils::bound_field;
 use goose_optimizer::test_utils::bound_scan;
 use goose_optimizer::test_utils::count_nodes;

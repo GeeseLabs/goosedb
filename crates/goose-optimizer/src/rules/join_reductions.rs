@@ -35,6 +35,7 @@ use goose_ir::properties::column_slot;
 use goose_ir::split_conjunction;
 use goose_ir::transform_plan_down_infallible;
 
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 use crate::SUBTREE_JOIN_REDUCTIONS;
 
@@ -43,28 +44,9 @@ impl OptimizerRule for JoinReductions {
     fn name(&self) -> &'static str {
         "JoinReductions"
     }
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        self.optimize_with_stats(plan, None)
-    }
 
-    fn optimize_with_stats(
-        &self,
-        plan: LogicalPlan,
-        stats: Option<&dyn goose_ir::StatisticsProvider>,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let mut memo = PlanMemo::new();
-        self.optimize_with_memo(plan, stats, &mut memo)
-    }
-
-    fn optimize_with_memo(
-        &self,
-        plan: LogicalPlan,
-        stats: Option<&dyn goose_ir::StatisticsProvider>,
-        memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let root_id = memo.intern(&plan);
-        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, memo)?;
-        Ok((plan, changed))
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::JoinReductions)
     }
 
     fn optimize_with_memo_id(
@@ -92,10 +74,10 @@ impl OptimizerRule for JoinReductions {
                 {
                     return Ok((Transformed::yes(q), None));
                 }
-                if let Some(q) = super::membership::place(&p, stats) {
+                if let Some(q) = crate::support::membership::place(&p, stats) {
                     return Ok((Transformed::yes(q), None));
                 }
-                if let Some(q) = super::outer_aggregate::place(&p, stats) {
+                if let Some(q) = crate::support::outer_aggregate::place(&p, stats) {
                     return Ok((Transformed::yes(q), None));
                 }
                 Ok((Transformed::no(p), Some(node_id)))
@@ -109,7 +91,7 @@ impl OptimizerRule for JoinReductions {
         {
             return Ok((res.data, res.transformed, Some(mid_id)));
         }
-        let outer = transform_plan_down_infallible(res.data, &mut super::outer::rewrite);
+        let outer = transform_plan_down_infallible(res.data, &mut crate::support::outer::rewrite);
         let out_id = if outer.transformed {
             None
         } else {
@@ -325,7 +307,7 @@ fn pull_scalar_cross_above_aggregate(
     })
 }
 pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
-    let (join, slots) = super::outer::projected_join(input)?;
+    let (join, slots) = crate::support::outer::projected_join(input)?;
     let LogicalPlan::Join {
         left,
         right,
@@ -338,7 +320,8 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
     };
     let ls = left.schema();
     let rs = right.schema();
-    let (on, None) = super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs)
+    let (on, None) =
+        crate::support::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs)
     else {
         return None;
     };
@@ -370,7 +353,7 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
             })?;
             if !predicates[..index]
                 .iter()
-                .all(|p| super::bindings::total(p, &output))
+                .all(|p| crate::support::bindings::total(p, &output))
             {
                 return None;
             }
@@ -454,7 +437,7 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
             })?;
             if !predicates[..i]
                 .iter()
-                .all(|p| super::bindings::total(p, &output))
+                .all(|p| crate::support::bindings::total(p, &output))
             {
                 return None;
             }

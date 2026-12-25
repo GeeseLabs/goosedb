@@ -30,6 +30,7 @@ pub(crate) use goose_ir::stats::scan_bounds;
 
 use super::bindings::ExprKey;
 use super::bindings::column_id;
+use super::bindings::for_each_conjunct_ref;
 use super::bindings::slot;
 use super::bindings::total;
 
@@ -39,7 +40,7 @@ std::thread_local! {
     pub static TEST_EQUALITY_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(super) fn side_predicate_by(
+pub(crate) fn side_predicate_by(
     expr: &Expr,
     schema: &Schema,
     mut on_side: impl FnMut(&Expr) -> bool,
@@ -62,7 +63,7 @@ pub(super) fn side_predicate_by(
 
 /// Projects single-column restrictions present in every arm of `expr` in one pass,
 /// stopping if total scanned conjuncts exceed `max_work`.
-pub(super) fn column_side_predicates(
+pub(crate) fn column_side_predicates(
     expr: &Expr,
     schema: &Schema,
     use_types: bool,
@@ -259,34 +260,6 @@ fn operator_total(expr: &mut Expr, schema: &Schema) -> bool {
     safe
 }
 
-fn int_scalar_to_i128(v: &ScalarValue) -> Option<i128> {
-    match v {
-        ScalarValue::Int8(x) => Some(i128::from(*x)),
-        ScalarValue::Int16(x) => Some(i128::from(*x)),
-        ScalarValue::Int32(x) => Some(i128::from(*x)),
-        ScalarValue::Int64(x) => Some(i128::from(*x)),
-        ScalarValue::UInt8(x) => Some(i128::from(*x)),
-        ScalarValue::UInt16(x) => Some(i128::from(*x)),
-        ScalarValue::UInt32(x) => Some(i128::from(*x)),
-        ScalarValue::UInt64(x) => Some(i128::from(*x)),
-        _ => None,
-    }
-}
-
-fn i128_to_int_scalar(v: i128, dt: &DataType) -> Option<ScalarValue> {
-    Some(match dt {
-        DataType::Int8 => ScalarValue::Int8(i8::try_from(v).ok()?),
-        DataType::Int16 => ScalarValue::Int16(i16::try_from(v).ok()?),
-        DataType::Int32 => ScalarValue::Int32(i32::try_from(v).ok()?),
-        DataType::Int64 => ScalarValue::Int64(i64::try_from(v).ok()?),
-        DataType::UInt8 => ScalarValue::UInt8(u8::try_from(v).ok()?),
-        DataType::UInt16 => ScalarValue::UInt16(u16::try_from(v).ok()?),
-        DataType::UInt32 => ScalarValue::UInt32(u32::try_from(v).ok()?),
-        DataType::UInt64 => ScalarValue::UInt64(u64::try_from(v).ok()?),
-        _ => return None,
-    })
-}
-
 /// Extracts a non-empty closed integer interval `[lo, hi]` over a single integer column
 /// from `BETWEEN` or a conjunction of integer comparisons (`>=`, `>`, `<=`, `<`, `=`).
 fn integer_interval_term<'a>(
@@ -306,33 +279,19 @@ fn integer_interval_term<'a>(
         if !dt.is_integer() {
             return None;
         }
-        let lo = int_scalar_to_i128(lo_v)?;
-        let hi = int_scalar_to_i128(hi_v)?;
+        let lo = lo_v.as_integer()?;
+        let hi = hi_v.as_integer()?;
         if lo <= hi
-            && i128_to_int_scalar(lo, &dt).is_some()
-            && i128_to_int_scalar(hi, &dt).is_some()
+            && ScalarValue::from_integer(lo, &dt).is_ok()
+            && ScalarValue::from_integer(hi, &dt).is_ok()
         {
             return Some((expr.as_ref(), dt, lo, hi));
         }
         return None;
     }
 
-    fn collect_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
-        if let Expr::BinaryExpr {
-            left,
-            op: BinaryOp::And,
-            right,
-            ..
-        } = expr
-        {
-            collect_and(left, out);
-            collect_and(right, out);
-        } else {
-            out.push(expr);
-        }
-    }
     let mut parts = Vec::new();
-    collect_and(arm, &mut parts);
+    for_each_conjunct_ref(arm, &mut |part| parts.push(part));
     let mut key: Option<(&'a Expr, usize, goose_ir::ColumnId, DataType)> = None;
     let mut lo: Option<i128> = None;
     let mut hi: Option<i128> = None;
@@ -344,9 +303,9 @@ fn integer_interval_term<'a>(
             return None;
         };
         let (col_expr, norm_op, val) = match (left.as_ref(), right.as_ref()) {
-            (c @ Expr::Column { .. }, Expr::Literal(v)) => (c, *op, int_scalar_to_i128(v)?),
+            (c @ Expr::Column { .. }, Expr::Literal(v)) => (c, *op, v.as_integer()?),
             (Expr::Literal(v), c @ Expr::Column { .. }) => {
-                (c, op.flip_comparison()?, int_scalar_to_i128(v)?)
+                (c, op.flip_comparison()?, v.as_integer()?)
             }
             _ => return None,
         };
@@ -383,7 +342,10 @@ fn integer_interval_term<'a>(
     }
     let (col_expr, _, _, dt) = key?;
     let (lo, hi) = (lo?, hi?);
-    if lo <= hi && i128_to_int_scalar(lo, &dt).is_some() && i128_to_int_scalar(hi, &dt).is_some() {
+    if lo <= hi
+        && ScalarValue::from_integer(lo, &dt).is_ok()
+        && ScalarValue::from_integer(hi, &dt).is_ok()
+    {
         Some((col_expr, dt, lo, hi))
     } else {
         None
@@ -426,11 +388,11 @@ fn fold_integer_intervals(arms: &mut [&mut Expr], schema: &Schema) -> Option<Exp
         }
         let mut rebuilt = Vec::with_capacity(merged.len());
         for (lo, hi) in merged {
-            let lo_lit = lit(i128_to_int_scalar(lo, &dt)?);
+            let lo_lit = lit(ScalarValue::from_integer(lo, &dt).ok()?);
             let candidate = if lo == hi {
                 key.clone().eq(lo_lit)
             } else {
-                let hi_lit = lit(i128_to_int_scalar(hi, &dt)?);
+                let hi_lit = lit(ScalarValue::from_integer(hi, &dt).ok()?);
                 Expr::Between {
                     expr: Box::new(key.clone()),
                     negated: false,

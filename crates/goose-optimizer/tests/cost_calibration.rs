@@ -22,7 +22,7 @@ use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_optimizer::Optimizer;
 use goose_optimizer::TraceOptions;
-use goose_optimizer::rules::join_reorder::JoinCostModel;
+use goose_optimizer::rules::JoinCostModel;
 use goose_optimizer::test_utils::MockStats;
 use goose_optimizer::test_utils::bound_field;
 use goose_optimizer::test_utils::join;

@@ -16,8 +16,8 @@
 //! common-subplan sharing) with catalog-based cardinality, join fanout, and NDV estimation.
 
 pub(crate) mod algebra;
-pub mod cardinality;
 pub mod rules;
+pub(crate) mod support;
 pub mod trace;
 pub mod verify;
 
@@ -30,7 +30,6 @@ use std::fmt::Write;
 use goose_ir::IrError;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
-pub use goose_ir::memo::MemoStats;
 use goose_ir::memo::PlanFeatures;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
@@ -77,104 +76,151 @@ pub(crate) const FACT_INFALLIBLE: u8 = 1;
 pub(crate) const FACT_STRUCT_INFALLIBLE: u8 = 2;
 pub(crate) const FACT_EQUIV_SAFE_INV: u8 = 3;
 
-const RULE_KEY_JOIN_REORDER: u16 = 23;
+const RULE_KEY_JOIN_REORDER: u16 = BuiltinRuleId::JoinReorder.cache_key();
 
-/// O(1) structural precondition check using bottom-up [`PlanFeatures`] cached on each `PlanId`.
-/// Returns `false` only when the rule is guaranteed to be a no-op on the entire plan.
-fn builtin_rule_can_apply(rule_name: &str, features: PlanFeatures) -> bool {
-    let has_subq = features.intersects(PlanFeatures::HAS_SUBQUERY_OR_OUTER);
-    if rule_name == "SubqueryDecorrelation" {
-        return has_subq;
-    }
-    if has_subq {
-        return true;
-    }
-    match rule_name {
-        "InlineCte" | "SharedCteFilters" => features.intersects(PlanFeatures::HAS_CTE),
-        "WindowTopNPushdown" | "ReorderWindows" => features.intersects(PlanFeatures::HAS_WINDOW),
-        "MergeSameTableAggregates" => {
-            features.contains(PlanFeatures::HAS_AGGREGATE)
-                && features.contains(PlanFeatures::HAS_JOIN)
-        }
-        "FilterMerge" => features.intersects(PlanFeatures::HAS_FILTER),
-        "LimitPushdown" => {
-            features.intersects(PlanFeatures::HAS_LIMIT.union(PlanFeatures::HAS_JOIN))
-        }
-        "JoinReductions" | "ExistentialSelfJoin" | "IntersectInputs" | "NarrowJoinProject" => {
-            features.intersects(PlanFeatures::HAS_JOIN)
-        }
-        "PredicatePushdown" => {
-            features.intersects(PlanFeatures::HAS_FILTER.union(PlanFeatures::HAS_JOIN_CONDITION))
-        }
-        "GroupedMembership" | "PruneGroupByKeys" => {
-            features.intersects(PlanFeatures::HAS_AGGREGATE)
-        }
-        "EagerDistinctPushdown" => {
-            features.contains(PlanFeatures::HAS_AGGREGATE)
-                && features.contains(PlanFeatures::HAS_INNER_OR_CROSS_JOIN)
-        }
-        _ => true,
-    }
+/// Closed identifier for built-in optimizer rules, unifying memo fixpoint keys,
+/// structural `PlanFeatures` pre-checks, and `why-not` trace diagnostics.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinRuleId {
+    SubqueryDecorrelation,
+    InlineCte,
+    ConstantFolding,
+    MergeSameTableAggregates,
+    FilterMerge,
+    Canonicalize,
+    JoinReductions,
+    EquivalencePropagation,
+    PredicatePushdown,
+    SharedCteFilters,
+    WindowTopNPushdown,
+    ProjectionPruning,
+    ExistentialSelfJoin,
+    LimitPushdown,
+    RedundantElimination,
+    GroupedMembership,
+    IntersectInputs,
+    PreReorderCommonSubplans,
+    CommonSubplans,
+    FinalProjectionPruning,
+    NarrowJoinProject,
+    EagerDistinctPushdown,
+    JoinReorder,
+    PruneGroupByKeys,
+    ReorderWindows,
 }
 
-fn builtin_rule_cache_key(stage: OptimizerStage, rule_name: &str) -> Option<u16> {
-    Some(match (stage, rule_name) {
-        (_, "SubqueryDecorrelation") => 1,
-        (_, "InlineCte") => 2,
-        (_, "ConstantFolding") => 3,
-        (_, "MergeSameTableAggregates") => 4,
-        (_, "FilterMerge") => 5,
-        (_, "Canonicalize") => 6,
-        (_, "JoinReductions") => 7,
-        (_, "EquivalencePropagation") => 8,
-        (_, "PredicatePushdown") => 9,
-        (_, "SharedCteFilters") => 10,
-        (_, "WindowTopNPushdown") => 11,
-        (_, "ProjectionPruning") => 12,
-        (_, "ExistentialSelfJoin") => 13,
-        (_, "LimitPushdown") => 14,
-        (_, "RedundantElimination") => 15,
-        (_, "GroupedMembership") => 16,
-        (_, "IntersectInputs") => 17,
-        (OptimizerStage::PreReorder, "CommonSubplans") => 18,
-        (_, "CommonSubplans") => 19,
-        (_, "FinalProjectionPruning") => 20,
-        (_, "NarrowJoinProject") => 21,
-        (_, "EagerDistinctPushdown") => 22,
-        (_, "JoinReorder") => RULE_KEY_JOIN_REORDER,
-        (_, "PruneGroupByKeys") => 24,
-        (_, "ReorderWindows") => 25,
-        _ => return None,
-    })
+impl BuiltinRuleId {
+    /// Stable per-rule cache key for `PlanMemo` fixpoint tracking.
+    pub(crate) const fn cache_key(self) -> u16 {
+        match self {
+            Self::SubqueryDecorrelation => 1,
+            Self::InlineCte => 2,
+            Self::ConstantFolding => 3,
+            Self::MergeSameTableAggregates => 4,
+            Self::FilterMerge => 5,
+            Self::Canonicalize => 6,
+            Self::JoinReductions => 7,
+            Self::EquivalencePropagation => 8,
+            Self::PredicatePushdown => 9,
+            Self::SharedCteFilters => 10,
+            Self::WindowTopNPushdown => 11,
+            Self::ProjectionPruning => 12,
+            Self::ExistentialSelfJoin => 13,
+            Self::LimitPushdown => 14,
+            Self::RedundantElimination => 15,
+            Self::GroupedMembership => 16,
+            Self::IntersectInputs => 17,
+            Self::PreReorderCommonSubplans => 18,
+            Self::CommonSubplans => 19,
+            Self::FinalProjectionPruning => 20,
+            Self::NarrowJoinProject => 21,
+            Self::EagerDistinctPushdown => 22,
+            Self::JoinReorder => 23,
+            Self::PruneGroupByKeys => 24,
+            Self::ReorderWindows => 25,
+        }
+    }
+
+    /// O(1) structural precondition check using bottom-up [`PlanFeatures`] cached on each `PlanId`.
+    /// Returns `false` only when the rule is guaranteed to be a no-op on the entire plan.
+    pub(crate) fn can_apply(self, features: PlanFeatures) -> bool {
+        let has_subq = features.intersects(PlanFeatures::HAS_SUBQUERY_OR_OUTER);
+        if self == Self::SubqueryDecorrelation {
+            return has_subq;
+        }
+        if has_subq {
+            return true;
+        }
+        match self {
+            Self::InlineCte | Self::SharedCteFilters => features.intersects(PlanFeatures::HAS_CTE),
+            Self::WindowTopNPushdown | Self::ReorderWindows => {
+                features.intersects(PlanFeatures::HAS_WINDOW)
+            }
+            Self::MergeSameTableAggregates => {
+                features.contains(PlanFeatures::HAS_AGGREGATE)
+                    && features.contains(PlanFeatures::HAS_JOIN)
+            }
+            Self::FilterMerge => features.intersects(PlanFeatures::HAS_FILTER),
+            Self::LimitPushdown => {
+                features.intersects(PlanFeatures::HAS_LIMIT.union(PlanFeatures::HAS_JOIN))
+            }
+            Self::JoinReductions
+            | Self::ExistentialSelfJoin
+            | Self::IntersectInputs
+            | Self::NarrowJoinProject
+            | Self::JoinReorder => features.intersects(PlanFeatures::HAS_JOIN),
+            Self::PredicatePushdown => features
+                .intersects(PlanFeatures::HAS_FILTER.union(PlanFeatures::HAS_JOIN_CONDITION)),
+            Self::GroupedMembership | Self::PruneGroupByKeys => {
+                features.intersects(PlanFeatures::HAS_AGGREGATE)
+            }
+            Self::EagerDistinctPushdown => {
+                features.contains(PlanFeatures::HAS_AGGREGATE)
+                    && features.contains(PlanFeatures::HAS_INNER_OR_CROSS_JOIN)
+            }
+            Self::SubqueryDecorrelation
+            | Self::ConstantFolding
+            | Self::Canonicalize
+            | Self::EquivalencePropagation
+            | Self::ProjectionPruning
+            | Self::FinalProjectionPruning
+            | Self::RedundantElimination
+            | Self::PreReorderCommonSubplans
+            | Self::CommonSubplans => true,
+        }
+    }
 }
 
 pub trait OptimizerRule: Send + Sync {
     fn name(&self) -> &'static str;
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError>;
-    fn optimize_with_stats(
-        &self,
-        plan: LogicalPlan,
-        _stats: Option<&dyn StatisticsProvider>,
-    ) -> Result<(LogicalPlan, bool), IrError> {
-        self.optimize(plan)
+
+    #[doc(hidden)]
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        None
     }
-    fn optimize_with_memo(
-        &self,
-        plan: LogicalPlan,
-        stats: Option<&dyn StatisticsProvider>,
-        _memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool), IrError> {
-        self.optimize_with_stats(plan, stats)
-    }
+
     fn optimize_with_memo_id(
         &self,
         plan: LogicalPlan,
-        _root_id: PlanId,
+        root_id: PlanId,
         stats: Option<&dyn StatisticsProvider>,
         memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
-        let (plan, changed) = self.optimize_with_memo(plan, stats, memo)?;
-        Ok((plan, changed, None))
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError>;
+
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
+        self.optimize_with_stats(plan, None)
+    }
+
+    fn optimize_with_stats(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+    ) -> Result<(LogicalPlan, bool), IrError> {
+        let mut memo = PlanMemo::new();
+        let root_id = memo.intern(&plan);
+        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, &mut memo)?;
+        Ok((plan, changed))
     }
 }
 
@@ -196,6 +242,7 @@ pub struct PreRoutingPlan {
 struct RuleEvent<'a> {
     stage: OptimizerStage,
     iteration: usize,
+    rule_id: Option<BuiltinRuleId>,
     rule_name: &'static str,
     changed: bool,
     skipped: bool,
@@ -218,7 +265,7 @@ fn record_entry(
     options: &TraceOptions,
     has_stats: bool,
 ) -> bool {
-    let is_canon = event.rule_name == "Canonicalize" && !event.skipped;
+    let is_canon = event.rule_id == Some(BuiltinRuleId::Canonicalize) && !event.skipped;
     let verify = if options.verify_each_pass && (event.changed || is_canon) {
         verify_status(event.plan, Phase::Bound, is_canon)
     } else {
@@ -228,7 +275,7 @@ fn record_entry(
     let needs_why_not = !event.changed
         && (options.matches_why_not(event.rule_name) || (options.all_passes && event.skipped));
     let why_not = needs_why_not
-        .then(|| trace::diagnose_why_not(event.rule_name, event.plan, event.skipped, has_stats));
+        .then(|| trace::diagnose_why_not(event.rule_id, event.plan, event.skipped, has_stats));
     let plan_tree = if event.changed {
         event.plan.display_tree()
     } else {
@@ -277,17 +324,21 @@ impl Default for Optimizer {
 
 const MAX_STAGE_ROUNDS: usize = 3;
 
+const PRE_REORDER_COMMON_SUBPLANS: rules::common_subplans::CommonSubplans =
+    rules::common_subplans::CommonSubplans::pre_reorder();
+const POST_LAYOUT_COMMON_SUBPLANS: rules::common_subplans::CommonSubplans =
+    rules::common_subplans::CommonSubplans::new();
+const FINAL_PROJECTION_PRUNING: ProjectionPruning = ProjectionPruning::final_pass();
+
 const PRE_REORDER_STRUCTURAL_RULES: &[&dyn OptimizerRule] = &[
-    &rules::aggregate_membership::GroupedMembership,
+    &rules::grouped_membership::GroupedMembership,
     &rules::intersect_inputs::IntersectInputs,
-    &rules::common_subplans::PreReorderCommonSubplans,
-    &rules::cte::SharedCteFilters,
+    &PRE_REORDER_COMMON_SUBPLANS,
+    &rules::shared_cte_filters::SharedCteFilters,
 ];
 
-const PRE_REORDER_NARROW_RULES: &[&dyn OptimizerRule] = &[
-    &rules::projection_pruning::FinalProjectionPruning,
-    &RedundantElimination,
-];
+const PRE_REORDER_NARROW_RULES: &[&dyn OptimizerRule] =
+    &[&FINAL_PROJECTION_PRUNING, &RedundantElimination];
 
 const POST_REORDER_RULES: &[&dyn OptimizerRule] = &[
     &PredicatePushdown,
@@ -297,14 +348,12 @@ const POST_REORDER_RULES: &[&dyn OptimizerRule] = &[
 ];
 
 const POST_LAYOUT_CTE_RULES: &[&dyn OptimizerRule] = &[
-    &rules::common_subplans::CommonSubplans,
-    &rules::cte::SharedCteFilters,
+    &POST_LAYOUT_COMMON_SUBPLANS,
+    &rules::shared_cte_filters::SharedCteFilters,
 ];
 
-const POST_LAYOUT_NARROW_RULES: &[&dyn OptimizerRule] = &[
-    &rules::projection_pruning::FinalProjectionPruning,
-    &RedundantElimination,
-];
+const POST_LAYOUT_NARROW_RULES: &[&dyn OptimizerRule] =
+    &[&FINAL_PROJECTION_PRUNING, &RedundantElimination];
 
 const POST_LAYOUT_NARROW_JOIN_PROJECT: &[&dyn OptimizerRule] =
     &[&rules::narrow_join_project::NarrowJoinProject];
@@ -340,16 +389,16 @@ impl Optimizer {
                 Box::new(rules::SubqueryDecorrelation),
                 Box::new(rules::InlineCte),
                 Box::new(ConstantFolding),
-                Box::new(rules::fuse_aggregates::MergeSameTableAggregates),
+                Box::new(rules::MergeSameTableAggregates),
                 Box::new(FilterMerge),
                 Box::new(Canonicalize),
                 Box::new(rules::join_reductions::JoinReductions),
                 Box::new(rules::EquivalencePropagation),
                 Box::new(PredicatePushdown),
-                Box::new(rules::cte::SharedCteFilters),
+                Box::new(rules::shared_cte_filters::SharedCteFilters),
                 Box::new(rules::WindowTopNPushdown),
                 Box::new(rules::ReorderWindows),
-                Box::new(ProjectionPruning),
+                Box::new(ProjectionPruning::new()),
                 Box::new(rules::existential::ExistentialSelfJoin),
                 Box::new(LimitPushdown),
                 Box::new(PruneGroupByKeys),
@@ -422,11 +471,6 @@ impl Optimizer {
         self
     }
 
-    /// Returns whether per-pass verification (`-verify-each`) is active.
-    pub fn verify_each(&self) -> bool {
-        self.verify_each
-    }
-
     /// Omit one named rewrite in every stage while preserving the other rules and topology.
     pub fn without_rule(mut self, name: impl Into<String>) -> Self {
         self.skipped_rule = Some(name.into());
@@ -452,19 +496,8 @@ impl Optimizer {
         plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
     ) -> Result<LogicalPlan, IrError> {
-        self.optimize_with_stats_and_memo(plan, stats)
+        self.optimize_with_stats_returning_memo(plan, stats)
             .map(|(plan, _)| plan)
-    }
-
-    /// Optimize `plan` using an isolated per-query [`PlanMemo`] and return the memo hit/miss
-    /// counters alongside the optimized plan.
-    pub fn optimize_with_stats_and_memo(
-        &self,
-        plan: LogicalPlan,
-        stats: Option<&dyn StatisticsProvider>,
-    ) -> Result<(LogicalPlan, MemoStats), IrError> {
-        let (plan, memo) = self.optimize_with_stats_returning_memo(plan, stats)?;
-        Ok((plan, memo.stats()))
     }
 
     /// Optimize `plan` and return the populated [`PlanMemo`] so downstream physical planning
@@ -477,23 +510,16 @@ impl Optimizer {
         let checks = RuleChecks::for_input_with_mode(&plan, self.verify_each);
         let mut memo = PlanMemo::new();
         let mut noop = |_: RuleEvent<'_>| -> bool { false };
-        let (plan, current_id, next_iteration, _) =
-            self.normalize_with_checks(plan, &checks, stats, &mut memo, &mut noop)?;
-        let (plan, _) = self.finish(
-            plan,
-            current_id,
-            self.topology,
+        let mut runner = PassRunner {
+            optimizer: self,
+            checks: &checks,
             stats,
-            (next_iteration, &checks),
-            None,
-            &mut memo,
-            &mut noop,
-        )?;
+            memo: &mut memo,
+            observe: &mut noop,
+        };
+        let (plan, current_id, next_iteration, _) = runner.normalize(plan)?;
+        let (plan, _) = runner.finish(plan, current_id, self.topology, next_iteration, None)?;
         Ok((plan, memo))
-    }
-
-    pub fn optimize_with_trace(&self, plan: LogicalPlan) -> Result<OptimizationResult, IrError> {
-        self.optimize_with_trace_and_stats(plan, None)
     }
 
     pub fn optimize_with_trace_and_stats(
@@ -536,21 +562,26 @@ impl Optimizer {
             RuleChecks::for_input_with_mode(&plan, self.verify_each)
         };
         let mut memo = PlanMemo::new();
-        let (plan, current_id, iteration, halted) =
-            self.normalize_with_checks(plan, &checks, stats, &mut memo, &mut observe)?;
-        let (plan, halted) = if halted {
-            (plan, true)
-        } else {
-            self.finish(
-                plan,
-                current_id,
-                self.topology,
+        let (plan, halted) = {
+            let mut runner = PassRunner {
+                optimizer: self,
+                checks: &checks,
                 stats,
-                (iteration, &checks),
-                Some(&join_trace),
-                &mut memo,
-                &mut observe,
-            )?
+                memo: &mut memo,
+                observe: &mut observe,
+            };
+            let (plan, current_id, iteration, halted) = runner.normalize(plan)?;
+            if halted {
+                (plan, true)
+            } else {
+                runner.finish(
+                    plan,
+                    current_id,
+                    self.topology,
+                    iteration,
+                    Some(&join_trace),
+                )?
+            }
         };
         let final_plan_tree = plan.display_tree();
         let final_plan_tree_with_facts = if options.include_facts {
@@ -602,13 +633,22 @@ impl Optimizer {
         let has_stats = stats.is_some();
         let checks = RuleChecks::for_input_with_mode(&plan, self.verify_each);
         let mut memo = PlanMemo::new();
-        let (plan, _, next_iteration, _) =
-            self.normalize_with_checks(plan, &checks, stats, &mut memo, &mut |event| {
+        let (plan, _, next_iteration, _) = {
+            let mut observe = |event: RuleEvent<'_>| {
                 if let Some(trace) = &mut trace {
                     record_entry(trace, event, &options, has_stats);
                 }
                 false
-            })?;
+            };
+            let mut runner = PassRunner {
+                optimizer: self,
+                checks: &checks,
+                stats,
+                memo: &mut memo,
+                observe: &mut observe,
+            };
+            runner.normalize(plan)?
+        };
         Ok(PreRoutingPlan {
             plan,
             trace,
@@ -653,21 +693,22 @@ impl Optimizer {
             .map(|_| std::cell::RefCell::new(JoinTrace::default()));
         let options = TraceOptions::default();
         let has_stats = stats.is_some();
-        let (plan, _) = self.finish(
-            plan,
-            current_id,
-            pool,
-            stats,
-            (next_iteration, &checks),
-            join_trace.as_ref(),
-            &mut memo,
-            &mut |event| {
+        let (plan, _) = {
+            let mut observe = |event: RuleEvent<'_>| {
                 if let Some(trace) = &mut trace {
                     record_entry(trace, event, &options, has_stats);
                 }
                 false
-            },
-        )?;
+            };
+            let mut runner = PassRunner {
+                optimizer: self,
+                checks: &checks,
+                stats,
+                memo: &mut memo,
+                observe: &mut observe,
+            };
+            runner.finish(plan, current_id, pool, next_iteration, join_trace.as_ref())?
+        };
         let final_plan_tree = if trace.is_some() {
             plan.display_tree()
         } else {
@@ -709,141 +750,36 @@ impl Optimizer {
             }
             false
         };
-        let (plan, current_id, next_iteration, _) =
-            self.normalize_with_checks(plan, &checks, stats, &mut memo, &mut forward)?;
-        self.finish(
-            plan,
-            current_id,
-            self.topology,
+        let mut runner = PassRunner {
+            optimizer: self,
+            checks: &checks,
             stats,
-            (next_iteration, &checks),
-            None,
-            &mut memo,
-            &mut forward,
-        )
-        .map(|(plan, _)| plan)
+            memo: &mut memo,
+            observe: &mut forward,
+        };
+        let (plan, current_id, next_iteration, _) = runner.normalize(plan)?;
+        runner
+            .finish(plan, current_id, self.topology, next_iteration, None)
+            .map(|(plan, _)| plan)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Internal stage driver threads current PlanId and PlanMemo across rule passes"
-    )]
-    fn apply_rules(
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn normalize_with_checks(
         &self,
-        mut plan: LogicalPlan,
-        current_id: &mut PlanId,
-        rules: &[&dyn OptimizerRule],
-        stage: OptimizerStage,
-        (iteration, checks): (usize, &RuleChecks),
-        stats: Option<&dyn StatisticsProvider>,
-        memo: &mut PlanMemo,
-        observe: &mut impl FnMut(RuleEvent<'_>) -> bool,
-    ) -> Result<(LogicalPlan, bool, bool, bool), IrError> {
-        let mut any_changed = false;
-        let mut structural_changed = false;
-        for &rule in rules {
-            if self.is_skipped(rule.name()) {
-                let halt = observe(RuleEvent {
-                    stage,
-                    iteration,
-                    rule_name: rule.name(),
-                    changed: false,
-                    skipped: true,
-                    plan: &plan,
-                });
-                if halt {
-                    return Ok((plan, any_changed, structural_changed, true));
-                }
-                continue;
-            }
-            let rule_key = builtin_rule_cache_key(stage, rule.name());
-            if let Some(key) = rule_key
-                && (memo.is_rule_fixed(*current_id, key)
-                    || !builtin_rule_can_apply(rule.name(), memo.features_of(*current_id)))
-            {
-                memo.record_rule_fixpoint_skip();
-                let halt = observe(RuleEvent {
-                    stage,
-                    iteration,
-                    rule_name: rule.name(),
-                    changed: false,
-                    skipped: false,
-                    plan: &plan,
-                });
-                if halt {
-                    return Ok((plan, any_changed, structural_changed, true));
-                }
-                continue;
-            }
-            let before = checks.before(&plan);
-            let (next_plan, changed, next_id) =
-                rule.optimize_with_memo_id(plan, *current_id, stats, memo)?;
-            checks.after(rule.name(), before, &next_plan, changed)?;
-            if changed {
-                *current_id = next_id.unwrap_or_else(|| memo.intern(&next_plan));
-                if rule.name() != "Canonicalize" {
-                    structural_changed = true;
-                }
-            } else if let Some(key) = rule_key {
-                memo.mark_rule_fixed(*current_id, key);
-            }
-            let halt = observe(RuleEvent {
-                stage,
-                iteration,
-                rule_name: rule.name(),
-                changed,
-                skipped: false,
-                plan: &next_plan,
-            });
-            plan = next_plan;
-            any_changed |= changed;
-            if halt {
-                return Ok((plan, any_changed, structural_changed, true));
-            }
-        }
-        Ok((plan, any_changed, structural_changed, false))
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Internal fixpoint loop threads PlanId and PlanMemo across iterations"
-    )]
-    fn run_main_fixpoint(
-        &self,
-        mut plan: LogicalPlan,
-        current_id: &mut PlanId,
+        plan: LogicalPlan,
         checks: &RuleChecks,
         stats: Option<&dyn StatisticsProvider>,
-        start_iter: usize,
         memo: &mut PlanMemo,
         observe: &mut impl FnMut(RuleEvent<'_>) -> bool,
-    ) -> Result<(LogicalPlan, bool, usize, bool), IrError> {
-        let main: Vec<_> = self.rules.iter().map(|r| r.as_ref()).collect();
-        let mut next_iter = start_iter;
-        let mut structural_changed = false;
-        for offset in 0..self.max_iterations {
-            let iteration = start_iter + offset;
-            next_iter = iteration + 1;
-            let (next_plan, any_changed, iter_structural, halted) = self.apply_rules(
-                plan,
-                current_id,
-                &main,
-                OptimizerStage::Main,
-                (iteration, checks),
-                stats,
-                memo,
-                observe,
-            )?;
-            plan = next_plan;
-            structural_changed |= iter_structural;
-            if halted {
-                return Ok((plan, structural_changed, next_iter, true));
-            }
-            if !any_changed {
-                break;
-            }
-        }
-        Ok((plan, structural_changed, next_iter, false))
+    ) -> Result<(LogicalPlan, PlanId, usize, bool), IrError> {
+        let mut runner = PassRunner {
+            optimizer: self,
+            checks,
+            stats,
+            memo,
+            observe,
+        };
+        runner.normalize(plan)
     }
 
     /// Runs `rewrite` on the query and on each branch of its recursive CTEs as separate plans, so
@@ -873,39 +809,159 @@ impl Optimizer {
         let id = memo.intern(&plan);
         Ok((plan, id, outcome))
     }
+}
 
-    fn normalize_with_checks(
-        &self,
+struct PassRunner<'a, F> {
+    optimizer: &'a Optimizer,
+    checks: &'a RuleChecks,
+    stats: Option<&'a dyn StatisticsProvider>,
+    memo: &'a mut PlanMemo,
+    observe: &'a mut F,
+}
+
+impl<'a, F: FnMut(RuleEvent<'_>) -> bool> PassRunner<'a, F> {
+    fn apply_rules(
+        &mut self,
         mut plan: LogicalPlan,
-        checks: &RuleChecks,
-        stats: Option<&dyn StatisticsProvider>,
-        memo: &mut PlanMemo,
-        observe: &mut impl FnMut(RuleEvent<'_>) -> bool,
+        current_id: &mut PlanId,
+        rules: &[&dyn OptimizerRule],
+        stage: OptimizerStage,
+        iteration: usize,
+    ) -> Result<(LogicalPlan, bool, bool, bool), IrError> {
+        let mut any_changed = false;
+        let mut structural_changed = false;
+        for &rule in rules {
+            let rule_id = rule.builtin_id();
+            if self.optimizer.is_skipped(rule.name()) {
+                let halt = (self.observe)(RuleEvent {
+                    stage,
+                    iteration,
+                    rule_id,
+                    rule_name: rule.name(),
+                    changed: false,
+                    skipped: true,
+                    plan: &plan,
+                });
+                if halt {
+                    return Ok((plan, any_changed, structural_changed, true));
+                }
+                continue;
+            }
+            if let Some(id) = rule_id
+                && (self.memo.is_rule_fixed(*current_id, id.cache_key())
+                    || !id.can_apply(self.memo.features_of(*current_id)))
+            {
+                self.memo.record_rule_fixpoint_skip();
+                let halt = (self.observe)(RuleEvent {
+                    stage,
+                    iteration,
+                    rule_id,
+                    rule_name: rule.name(),
+                    changed: false,
+                    skipped: false,
+                    plan: &plan,
+                });
+                if halt {
+                    return Ok((plan, any_changed, structural_changed, true));
+                }
+                continue;
+            }
+            let before = self.checks.before(&plan);
+            let (next_plan, changed, next_id) =
+                rule.optimize_with_memo_id(plan, *current_id, self.stats, self.memo)?;
+            self.checks
+                .after(rule.name(), before, &next_plan, changed)?;
+            if changed {
+                *current_id = next_id.unwrap_or_else(|| self.memo.intern(&next_plan));
+                if rule_id != Some(BuiltinRuleId::Canonicalize) {
+                    structural_changed = true;
+                }
+            } else if let Some(id) = rule_id {
+                self.memo.mark_rule_fixed(*current_id, id.cache_key());
+            }
+            let halt = (self.observe)(RuleEvent {
+                stage,
+                iteration,
+                rule_id,
+                rule_name: rule.name(),
+                changed,
+                skipped: false,
+                plan: &next_plan,
+            });
+            plan = next_plan;
+            any_changed |= changed;
+            if halt {
+                return Ok((plan, any_changed, structural_changed, true));
+            }
+        }
+        Ok((plan, any_changed, structural_changed, false))
+    }
+
+    fn run_main_fixpoint(
+        &mut self,
+        mut plan: LogicalPlan,
+        current_id: &mut PlanId,
+        start_iter: usize,
+    ) -> Result<(LogicalPlan, bool, usize, bool), IrError> {
+        let main: Vec<_> = self.optimizer.rules.iter().map(|r| r.as_ref()).collect();
+        let mut next_iter = start_iter;
+        let mut structural_changed = false;
+        for offset in 0..self.optimizer.max_iterations {
+            let iteration = start_iter + offset;
+            next_iter = iteration + 1;
+            let (next_plan, any_changed, iter_structural, halted) =
+                self.apply_rules(plan, current_id, &main, OptimizerStage::Main, iteration)?;
+            plan = next_plan;
+            structural_changed |= iter_structural;
+            if halted {
+                return Ok((plan, structural_changed, next_iter, true));
+            }
+            if !any_changed {
+                break;
+            }
+        }
+        Ok((plan, structural_changed, next_iter, false))
+    }
+
+    fn normalize(
+        &mut self,
+        mut plan: LogicalPlan,
     ) -> Result<(LogicalPlan, PlanId, usize, bool), IrError> {
         if recursion::has_recursive_cte(&plan) {
+            let optimizer = self.optimizer;
+            let stats = self.stats;
+            let observe = &mut *self.observe;
             let (plan, id, (iterations, halted)) =
-                self.rewrite_recursive_branches(plan, memo, |plan, checks, memo| {
-                    let (plan, _, iterations, halted) =
-                        self.normalize_with_checks(plan, checks, stats, memo, observe)?;
+                optimizer.rewrite_recursive_branches(plan, self.memo, |plan, checks, memo| {
+                    let mut child = PassRunner {
+                        optimizer,
+                        checks,
+                        stats,
+                        memo,
+                        observe,
+                    };
+                    let (plan, _, iterations, halted) = child.normalize(plan)?;
                     Ok((plan, (iterations, halted)))
                 })?;
             return Ok((plan, id, iterations, halted));
         }
-        let mut current_id = memo.intern(&plan);
+        let mut current_id = self.memo.intern(&plan);
         // Stage 1: budgeted fixpoint for decorrelation and CTE inlining.
-        if !self.normalize_rules.is_empty() {
-            let norm: Vec<_> = self.normalize_rules.iter().map(|r| r.as_ref()).collect();
-            let norm_budget = self.max_iterations.max(1);
+        if !self.optimizer.normalize_rules.is_empty() {
+            let norm: Vec<_> = self
+                .optimizer
+                .normalize_rules
+                .iter()
+                .map(|r| r.as_ref())
+                .collect();
+            let norm_budget = self.optimizer.max_iterations.max(1);
             for iteration in 0..norm_budget {
                 let (next, any_changed, _, halted) = self.apply_rules(
                     plan,
                     &mut current_id,
                     &norm,
                     OptimizerStage::Normalize,
-                    (iteration, checks),
-                    stats,
-                    memo,
-                    observe,
+                    iteration,
                 )?;
                 plan = next;
                 if halted {
@@ -920,27 +976,20 @@ impl Optimizer {
         // pre-reorder rewrites (e.g. GroupedMembership, IntersectInputs, SharedCteFilters)
         // immediately expose follow-up Main simplifications before JoinReorder.
         let mut next_iter = 0usize;
-        let max_rounds = if self.topology.is_some() && self.max_iterations > 0 {
+        let max_rounds = if self.optimizer.topology.is_some() && self.optimizer.max_iterations > 0 {
             MAX_STAGE_ROUNDS
         } else {
             1
         };
         for round in 0..max_rounds {
-            let (next, _, iter_after, halted) = self.run_main_fixpoint(
-                plan,
-                &mut current_id,
-                checks,
-                stats,
-                next_iter,
-                memo,
-                observe,
-            )?;
+            let (next, _, iter_after, halted) =
+                self.run_main_fixpoint(plan, &mut current_id, next_iter)?;
             plan = next;
             next_iter = iter_after;
             if halted {
                 return Ok((plan, current_id, next_iter, true));
             }
-            if self.topology.is_none() {
+            if self.optimizer.topology.is_none() {
                 break;
             }
             let (next, pre_changed, _, halted) = self.apply_rules(
@@ -948,10 +997,7 @@ impl Optimizer {
                 &mut current_id,
                 PRE_REORDER_STRUCTURAL_RULES,
                 OptimizerStage::PreReorder,
-                (next_iter, checks),
-                stats,
-                memo,
-                observe,
+                next_iter,
             )?;
             plan = next;
             if halted {
@@ -965,33 +1011,27 @@ impl Optimizer {
         // including non-join common subplans and grouped membership.
         // Defer inner-join CTE lifting until after JoinReorder so SQL FROM order cannot
         // freeze an unselective fact-dimension prefix across selective dimensions.
-        if self.topology.is_some() {
+        if self.optimizer.topology.is_some() {
             let (next, pre_narrow_changed, _, halted) = self.apply_rules(
                 plan,
                 &mut current_id,
                 PRE_REORDER_NARROW_RULES,
                 OptimizerStage::PreReorder,
-                (next_iter, checks),
-                stats,
-                memo,
-                observe,
+                next_iter,
             )?;
             plan = next;
             if halted {
                 return Ok((plan, current_id, next_iter, true));
             }
             if pre_narrow_changed {
-                let mut need_main = self.skipped_rule.is_some();
+                let mut need_main = self.optimizer.skipped_rule.is_some();
                 if !need_main {
                     let (next, probe_changed, _, halted) = self.apply_rules(
                         plan,
                         &mut current_id,
                         NARROW_FOLLOWUP_PROBE,
                         OptimizerStage::Main,
-                        (next_iter, checks),
-                        stats,
-                        memo,
-                        observe,
+                        next_iter,
                     )?;
                     plan = next;
                     next_iter += 1;
@@ -1001,15 +1041,8 @@ impl Optimizer {
                     need_main = probe_changed;
                 }
                 if need_main {
-                    let (next, _, iter_after, halted) = self.run_main_fixpoint(
-                        plan,
-                        &mut current_id,
-                        checks,
-                        stats,
-                        next_iter,
-                        memo,
-                        observe,
-                    )?;
+                    let (next, _, iter_after, halted) =
+                        self.run_main_fixpoint(plan, &mut current_id, next_iter)?;
                     plan = next;
                     next_iter = iter_after;
                     if halted {
@@ -1021,31 +1054,33 @@ impl Optimizer {
         Ok((plan, current_id, next_iter, false))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Internal post-routing driver threads PlanId and PlanMemo across reorder/layout rounds"
-    )]
     fn finish(
-        &self,
+        &mut self,
         mut plan: LogicalPlan,
         mut current_id: PlanId,
         pool: Option<JoinReorder>,
-        stats: Option<&dyn StatisticsProvider>,
-        (mut next_iter, checks): (usize, &RuleChecks),
+        mut next_iter: usize,
         join_trace: Option<&std::cell::RefCell<JoinTrace>>,
-        memo: &mut PlanMemo,
-        observe: &mut impl FnMut(RuleEvent<'_>) -> bool,
     ) -> Result<(LogicalPlan, bool), IrError> {
         if recursion::has_recursive_cte(&plan) {
+            let optimizer = self.optimizer;
+            let stats = self.stats;
+            let observe = &mut *self.observe;
             let (plan, _, halted) =
-                self.rewrite_recursive_branches(plan, memo, |plan, checks, memo| {
+                optimizer.rewrite_recursive_branches(plan, self.memo, |plan, checks, memo| {
                     let id = memo.intern(&plan);
-                    let progress = (next_iter, checks);
-                    self.finish(plan, id, pool, stats, progress, join_trace, memo, observe)
+                    let mut child = PassRunner {
+                        optimizer,
+                        checks,
+                        stats,
+                        memo,
+                        observe,
+                    };
+                    child.finish(plan, id, pool, next_iter, join_trace)
                 })?;
             return Ok((plan, halted));
         }
-        if let (Some(trace), Some(stats)) = (join_trace, stats) {
+        if let (Some(trace), Some(stats)) = (join_trace, self.stats) {
             for table in plan.referenced_tables() {
                 for reason in stats.ignored_statistics(&table) {
                     writeln!(
@@ -1057,7 +1092,7 @@ impl Optimizer {
             }
         }
         if let Some(rule) = pool {
-            let max_rounds = if self.max_iterations == 0 {
+            let max_rounds = if self.optimizer.max_iterations == 0 {
                 1
             } else {
                 MAX_STAGE_ROUNDS
@@ -1065,11 +1100,12 @@ impl Optimizer {
             for round in 0..max_rounds {
                 let round_start_id = (round > 0).then_some(current_id);
                 let mut needs_another_round = false;
-                if self.is_skipped(JoinReorder::NAME) {
+                if self.optimizer.is_skipped(JoinReorder::NAME) {
                     if round == 0 {
-                        let halt = observe(RuleEvent {
+                        let halt = (self.observe)(RuleEvent {
                             stage: OptimizerStage::JoinReorder,
                             iteration: next_iter,
+                            rule_id: Some(BuiltinRuleId::JoinReorder),
                             rule_name: JoinReorder::NAME,
                             changed: false,
                             skipped: true,
@@ -1080,15 +1116,14 @@ impl Optimizer {
                         }
                     }
                 } else if join_trace.is_none()
-                    && (memo.is_rule_fixed(current_id, RULE_KEY_JOIN_REORDER)
-                        || !memo
-                            .features_of(current_id)
-                            .intersects(PlanFeatures::HAS_JOIN))
+                    && (self.memo.is_rule_fixed(current_id, RULE_KEY_JOIN_REORDER)
+                        || !BuiltinRuleId::JoinReorder.can_apply(self.memo.features_of(current_id)))
                 {
-                    memo.record_rule_fixpoint_skip();
-                    let halt = observe(RuleEvent {
+                    self.memo.record_rule_fixpoint_skip();
+                    let halt = (self.observe)(RuleEvent {
                         stage: OptimizerStage::JoinReorder,
                         iteration: next_iter,
+                        rule_id: Some(BuiltinRuleId::JoinReorder),
                         rule_name: JoinReorder::NAME,
                         changed: false,
                         skipped: false,
@@ -1105,18 +1140,25 @@ impl Optimizer {
                         guard.subsets.clear();
                         guard.scan_components.clear();
                     }
-                    let before = checks.before(&plan);
-                    let (next, changed, out_id) =
-                        rule.search_with_memo_id(plan, Some(current_id), stats, join_trace, memo)?;
-                    checks.after(JoinReorder::NAME, before, &next, changed)?;
+                    let before = self.checks.before(&plan);
+                    let (next, changed, out_id) = rule.search_with_memo_id(
+                        plan,
+                        Some(current_id),
+                        self.stats,
+                        join_trace,
+                        self.memo,
+                    )?;
+                    self.checks
+                        .after(JoinReorder::NAME, before, &next, changed)?;
                     if changed {
-                        current_id = out_id.unwrap_or_else(|| memo.intern(&next));
+                        current_id = out_id.unwrap_or_else(|| self.memo.intern(&next));
                     } else {
-                        memo.mark_rule_fixed(current_id, RULE_KEY_JOIN_REORDER);
+                        self.memo.mark_rule_fixed(current_id, RULE_KEY_JOIN_REORDER);
                     }
-                    let halt = observe(RuleEvent {
+                    let halt = (self.observe)(RuleEvent {
                         stage: OptimizerStage::JoinReorder,
                         iteration: next_iter,
+                        rule_id: Some(BuiltinRuleId::JoinReorder),
                         rule_name: JoinReorder::NAME,
                         changed,
                         skipped: false,
@@ -1136,25 +1178,15 @@ impl Optimizer {
                             &mut current_id,
                             POST_REORDER_RULES,
                             OptimizerStage::PostReorder,
-                            (next_iter, checks),
-                            stats,
-                            memo,
-                            observe,
+                            next_iter,
                         )?;
                         plan = next;
                         if halted {
                             return Ok((plan, true));
                         }
                         if post_reorder_changed {
-                            let (next, _, iter_after, halted) = self.run_main_fixpoint(
-                                plan,
-                                &mut current_id,
-                                checks,
-                                stats,
-                                next_iter,
-                                memo,
-                                observe,
-                            )?;
+                            let (next, _, iter_after, halted) =
+                                self.run_main_fixpoint(plan, &mut current_id, next_iter)?;
                             plan = next;
                             next_iter = iter_after;
                             if halted {
@@ -1173,10 +1205,7 @@ impl Optimizer {
                     &mut current_id,
                     POST_LAYOUT_CTE_RULES,
                     OptimizerStage::PostLayout,
-                    (layout_iter, checks),
-                    stats,
-                    memo,
-                    observe,
+                    layout_iter,
                 )?;
                 plan = next;
                 if halted {
@@ -1187,10 +1216,7 @@ impl Optimizer {
                     &mut current_id,
                     POST_LAYOUT_NARROW_RULES,
                     OptimizerStage::PostLayout,
-                    (layout_iter, checks),
-                    stats,
-                    memo,
-                    observe,
+                    layout_iter,
                 )?;
                 plan = next;
                 if halted {
@@ -1201,10 +1227,7 @@ impl Optimizer {
                     &mut current_id,
                     POST_LAYOUT_NARROW_JOIN_PROJECT,
                     OptimizerStage::PostLayout,
-                    (layout_iter, checks),
-                    stats,
-                    memo,
-                    observe,
+                    layout_iter,
                 )?;
                 plan = next;
                 if halted {
@@ -1216,10 +1239,7 @@ impl Optimizer {
                         &mut current_id,
                         POST_LAYOUT_NARROW_RULES,
                         OptimizerStage::PostLayout,
-                        (layout_iter, checks),
-                        stats,
-                        memo,
-                        observe,
+                        layout_iter,
                     )?;
                     plan = next;
                     if halted {
@@ -1230,10 +1250,7 @@ impl Optimizer {
                         &mut current_id,
                         POST_LAYOUT_NARROW_JOIN_PROJECT,
                         OptimizerStage::PostLayout,
-                        (layout_iter, checks),
-                        stats,
-                        memo,
-                        observe,
+                        layout_iter,
                     )?;
                     plan = next;
                     if halted {
@@ -1245,18 +1262,15 @@ impl Optimizer {
                     &mut current_id,
                     POST_LAYOUT_EAGER_DISTINCT,
                     OptimizerStage::PostLayout,
-                    (layout_iter, checks),
-                    stats,
-                    memo,
-                    observe,
+                    layout_iter,
                 )?;
                 plan = next;
                 if halted {
                     return Ok((plan, true));
                 }
                 let layout_structural = cte_changed || narrow_changed || eager_changed;
-                let mut need_post_main =
-                    layout_structural || (narrow_prune_changed && self.skipped_rule.is_some());
+                let mut need_post_main = layout_structural
+                    || (narrow_prune_changed && self.optimizer.skipped_rule.is_some());
                 let mut probe_changed = false;
                 if !need_post_main && narrow_prune_changed {
                     let (next, changed, _, halted) = self.apply_rules(
@@ -1264,10 +1278,7 @@ impl Optimizer {
                         &mut current_id,
                         NARROW_FOLLOWUP_PROBE,
                         OptimizerStage::Main,
-                        (layout_iter, checks),
-                        stats,
-                        memo,
-                        observe,
+                        layout_iter,
                     )?;
                     plan = next;
                     if halted {
@@ -1280,11 +1291,7 @@ impl Optimizer {
                     let (next, main_changed, iter_after, halted) = self.run_main_fixpoint(
                         plan,
                         &mut current_id,
-                        checks,
-                        stats,
                         layout_iter + usize::from(probe_changed),
-                        memo,
-                        observe,
                     )?;
                     plan = next;
                     next_iter = iter_after;
@@ -1297,10 +1304,7 @@ impl Optimizer {
                             &mut current_id,
                             POST_LAYOUT_NARROW_RULES,
                             OptimizerStage::PostLayout,
-                            (next_iter, checks),
-                            stats,
-                            memo,
-                            observe,
+                            next_iter,
                         )?;
                         plan = next;
                         if halted {
@@ -1317,16 +1321,13 @@ impl Optimizer {
                     break;
                 }
             }
-            if self.has_active_canonicalize() {
+            if self.optimizer.has_active_canonicalize() {
                 let (next, _, _, halted) = self.apply_rules(
                     plan,
                     &mut current_id,
                     &[&Canonicalize],
                     OptimizerStage::PostLayout,
-                    (next_iter, checks),
-                    stats,
-                    memo,
-                    observe,
+                    next_iter,
                 )?;
                 plan = next;
                 if halted {
@@ -1335,8 +1336,9 @@ impl Optimizer {
             }
         }
         // Only the complete pipeline promises a plan that physical planning accepts.
-        if pool.is_some() && self.skipped_rule.is_none() {
-            checks.output(&plan, self.has_active_canonicalize())?;
+        if pool.is_some() && self.optimizer.skipped_rule.is_none() {
+            self.checks
+                .output(&plan, self.optimizer.has_active_canonicalize())?;
         }
         Ok((plan, false))
     }

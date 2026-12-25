@@ -48,6 +48,8 @@ use goose_ir::TableScanSpec;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::join_condition;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
 use goose_ir::next_column_id;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::column_slot;
@@ -57,24 +59,15 @@ use goose_ir::stats::estimate_predicate_selectivity;
 use goose_ir::stats::literal_domain;
 use goose_ir::stats::scan_cardinality;
 
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
+use crate::support::bindings::has_unique_bound_ids;
+use crate::support::bindings::is_duplicate_insensitive_join_right;
+use crate::support::bindings::is_grouping_only_aggregate;
+use crate::support::bindings::schemas_disjoint_bound_ids;
+use crate::support::bindings::total;
 
 pub struct EagerDistinctPushdown;
-
-fn is_duplicate_insensitive_right(kind: &JoinKind, condition: Option<&Expr>) -> bool {
-    if !condition.is_none_or(Expr::is_deterministic_scalar) {
-        return false;
-    }
-    match kind {
-        JoinKind::Regular(
-            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark | JoinType::LeftMarkIn,
-        ) => true,
-        JoinKind::MarkIn(spec) => {
-            spec.left_expr.is_deterministic_scalar() && spec.right_expr.is_deterministic_scalar()
-        }
-        _ => false,
-    }
-}
 
 #[stacksafe::stacksafe]
 fn rewrite_eager_distinct(
@@ -91,7 +84,7 @@ fn rewrite_eager_distinct(
             condition,
             ..
         } => {
-            let right_insensitive = is_duplicate_insensitive_right(kind, condition.as_ref());
+            let right_insensitive = is_duplicate_insensitive_join_right(kind, condition.as_ref());
             let left_insensitive = right_insensitive && dup_insensitive;
             let l = rewrite_eager_distinct(left.take(), left_insensitive, stats)?;
             let r = rewrite_eager_distinct(right.take(), right_insensitive, stats)?;
@@ -132,12 +125,10 @@ fn rewrite_eager_distinct(
     }
 
     let LogicalPlan::Aggregate {
-        default_groups,
         input,
         group_exprs,
-        grouping_sets,
-        aggr_exprs,
         schema,
+        ..
     } = &node
     else {
         return Ok(Transformed {
@@ -145,16 +136,9 @@ fn rewrite_eager_distinct(
             transformed: changed,
         });
     };
-    if !aggr_exprs.is_empty()
-        || !grouping_sets.is_empty()
-        || !default_groups.is_empty()
-        || group_exprs.is_empty()
+    if !is_grouping_only_aggregate(&node)
         || schema.fields.len() != group_exprs.len()
-        || !schema
-            .fields
-            .iter()
-            .enumerate()
-            .all(|(i, f)| schema.index_of_id(f.column_id()) == Some(i))
+        || !has_unique_bound_ids(schema)
     {
         return Ok(Transformed {
             data: node,
@@ -213,20 +197,23 @@ impl OptimizerRule for EagerDistinctPushdown {
         "EagerDistinctPushdown"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
-        Ok((plan, false))
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::EagerDistinctPushdown)
     }
 
-    fn optimize_with_stats(
+    fn optimize_with_memo_id(
         &self,
         plan: LogicalPlan,
+        root_id: PlanId,
         stats: Option<&dyn StatisticsProvider>,
-    ) -> Result<(LogicalPlan, bool), IrError> {
+        _memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
         let Some(stats) = stats else {
-            return Ok((plan, false));
+            return Ok((plan, false, Some(root_id)));
         };
         let result = rewrite_eager_distinct(plan, false, stats)?;
-        Ok((result.data, result.transformed))
+        let out_id = (!result.transformed).then_some(root_id);
+        Ok((result.data, result.transformed, out_id))
     }
 }
 
@@ -238,13 +225,7 @@ fn bare(expr: &Expr) -> Option<&str> {
 }
 
 fn total_on_schema(expr: &Expr, schema: &Schema) -> bool {
-    only_uses_schema(expr, schema, false)
-        && expr.is_infallible_with(
-            Some(schema),
-            false,
-            &|func| func == goose_ir::ScalarFunc::Coalesce,
-            None,
-        )
+    only_uses_schema(expr, schema, false) && total(expr, schema)
 }
 
 fn only_uses_schema(expr: &Expr, schema: &Schema, require_column: bool) -> bool {
@@ -415,53 +396,22 @@ fn base_rows(plan: &LogicalPlan, stats: &dyn StatisticsProvider, fact_only: bool
     }
 }
 
-fn key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvider) -> Option<u64> {
-    match plan {
-        LogicalPlan::TableScan(spec) => stats
-            .distinct_estimate(&spec.table_name, name)
-            .map(goose_ir::stats::Estimate::costing_value)
-            .into_iter()
-            .chain(spec.filters.iter().filter_map(|e| literal_domain(e, name)))
-            .min(),
-        LogicalPlan::Project {
-            input,
-            schema,
-            exprs,
-        } => key_ndv(input, bare(&exprs[schema.index_of(name)?])?, stats),
-        LogicalPlan::Filter { input, predicate } => key_ndv(input, name, stats)
-            .into_iter()
-            .chain(literal_domain(predicate, name))
-            .min(),
-        LogicalPlan::Aggregate {
-            input,
-            group_exprs,
-            schema,
-            ..
-        } => {
-            let expr = group_exprs.get(schema.index_of(name)?)?;
-            key_ndv(input, bare(expr)?, stats)
-        }
-        LogicalPlan::Join { left, right, .. } => {
-            let source = match (left.schema().index_of(name), right.schema().index_of(name)) {
-                (Some(_), None) => left,
-                (None, Some(_)) => right,
-                _ => return None,
-            };
-            key_ndv(source, name, stats).or_else(|| base_rows(source, stats, true))
-        }
-        LogicalPlan::Union { inputs, schema } if !inputs.is_empty() => {
-            let idx = schema.index_of(name)?;
-            inputs.iter().try_fold(0u64, |acc, input| {
-                let input_schema = input.schema_ref();
-                let field = input_schema.fields.get(idx)?;
-                Some(acc.saturating_add(key_ndv(input, &field.name, stats)?))
-            })
-        }
-        _ => None,
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NdvMode {
+    Unfiltered,
+    Filtered,
+    CompositeDistinct,
 }
 
-fn filtered_key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvider) -> Option<u64> {
+/// Unified key-NDV estimator across unfiltered base domains, filtered dimension sides,
+/// and composite `DISTINCT` keys (bounding smaller joined dimensions by their filtered
+/// surviving rows without double-attenuating the dominant fact spine).
+fn estimate_key_ndv(
+    plan: &LogicalPlan,
+    name: &str,
+    stats: &dyn StatisticsProvider,
+    mode: NdvMode,
+) -> Option<u64> {
     let row_cap = |rows: f64| (rows.is_finite() && rows > 0.0).then(|| rows.ceil() as u64);
     match plan {
         LogicalPlan::TableScan(spec) => {
@@ -471,29 +421,36 @@ fn filtered_key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvid
                 .into_iter()
                 .chain(spec.filters.iter().filter_map(|e| literal_domain(e, name)))
                 .min();
-            let scan_cap = scan_rows(spec, stats, None).and_then(|e| row_cap(e.est_rows));
-            match (base, scan_cap) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
+            if mode == NdvMode::Filtered {
+                let scan_cap = scan_rows(spec, stats, None).and_then(|e| row_cap(e.est_rows));
+                match (base, scan_cap) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            } else {
+                base
             }
         }
         LogicalPlan::Project {
             input,
             schema,
             exprs,
-        } => filtered_key_ndv(input, bare(&exprs[schema.index_of(name)?])?, stats),
+        } => estimate_key_ndv(input, bare(&exprs[schema.index_of(name)?])?, stats, mode),
         LogicalPlan::Filter { input, predicate } => {
-            let inner = filtered_key_ndv(input, name, stats);
+            let inner = estimate_key_ndv(input, name, stats, mode);
             let lit = literal_domain(predicate, name);
-            let rows_cap = match filter_input(plan) {
-                (LogicalPlan::TableScan(spec), factor) => {
-                    scan_rows(spec, stats, None).and_then(|e| row_cap(e.est_rows * factor))
-                }
-                _ => {
-                    let est = goose_ir::stats::cardinality::estimate_cardinality(plan, Some(stats));
-                    row_cap(est.est_rows)
-                }
-            };
+            let rows_cap = (mode == NdvMode::Filtered)
+                .then(|| match filter_input(plan) {
+                    (LogicalPlan::TableScan(spec), factor) => {
+                        scan_rows(spec, stats, None).and_then(|e| row_cap(e.est_rows * factor))
+                    }
+                    _ => {
+                        let est =
+                            goose_ir::stats::cardinality::estimate_cardinality(plan, Some(stats));
+                        row_cap(est.est_rows)
+                    }
+                })
+                .flatten();
             inner.into_iter().chain(lit).chain(rows_cap).min()
         }
         LogicalPlan::Aggregate {
@@ -503,51 +460,7 @@ fn filtered_key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvid
             ..
         } => {
             let expr = group_exprs.get(schema.index_of(name)?)?;
-            filtered_key_ndv(input, bare(expr)?, stats)
-        }
-        LogicalPlan::Join { left, right, .. } => {
-            let source = match (left.schema().index_of(name), right.schema().index_of(name)) {
-                (Some(_), None) => left,
-                (None, Some(_)) => right,
-                _ => return None,
-            };
-            filtered_key_ndv(source, name, stats).or_else(|| base_rows(source, stats, true))
-        }
-        LogicalPlan::Union { inputs, schema } if !inputs.is_empty() => {
-            let idx = schema.index_of(name)?;
-            inputs.iter().try_fold(0u64, |acc, input| {
-                let input_schema = input.schema_ref();
-                let field = input_schema.fields.get(idx)?;
-                Some(acc.saturating_add(filtered_key_ndv(input, &field.name, stats)?))
-            })
-        }
-        _ => key_ndv(plan, name, stats),
-    }
-}
-
-/// Estimates distinct values of `name` for a composite `DISTINCT` key over `plan`:
-/// columns coming from a smaller joined dimension side are bounded by that dimension's
-/// filtered surviving rows, while columns on the dominant fact spine keep their
-/// unfiltered `key_ndv` so fact survival attenuation is never applied twice.
-fn distinct_key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvider) -> Option<u64> {
-    match plan {
-        LogicalPlan::Project {
-            input,
-            schema,
-            exprs,
-        } => distinct_key_ndv(input, bare(&exprs[schema.index_of(name)?])?, stats),
-        LogicalPlan::Filter { input, predicate } => distinct_key_ndv(input, name, stats)
-            .into_iter()
-            .chain(literal_domain(predicate, name))
-            .min(),
-        LogicalPlan::Aggregate {
-            input,
-            group_exprs,
-            schema,
-            ..
-        } => {
-            let expr = group_exprs.get(schema.index_of(name)?)?;
-            distinct_key_ndv(input, bare(expr)?, stats)
+            estimate_key_ndv(input, bare(expr)?, stats, mode)
         }
         LogicalPlan::Join { left, right, .. } => {
             let (source, other) =
@@ -556,29 +469,39 @@ fn distinct_key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvid
                     (None, Some(_)) => (right, left),
                     _ => return None,
                 };
-            let is_smaller_side = match (
-                base_rows(source, stats, false),
-                base_rows(other, stats, false),
-            ) {
-                (Some(s), Some(o)) => s < o,
-                _ => false,
-            };
-            if is_smaller_side {
-                filtered_key_ndv(source, name, stats).or_else(|| base_rows(source, stats, true))
+            let child_mode = if mode == NdvMode::CompositeDistinct
+                && matches!(
+                    (
+                        base_rows(source, stats, false),
+                        base_rows(other, stats, false),
+                    ),
+                    (Some(s), Some(o)) if s < o
+                ) {
+                NdvMode::Filtered
             } else {
-                distinct_key_ndv(source, name, stats).or_else(|| base_rows(source, stats, true))
-            }
+                mode
+            };
+            estimate_key_ndv(source, name, stats, child_mode)
+                .or_else(|| base_rows(source, stats, true))
         }
         LogicalPlan::Union { inputs, schema } if !inputs.is_empty() => {
             let idx = schema.index_of(name)?;
             inputs.iter().try_fold(0u64, |acc, input| {
                 let input_schema = input.schema_ref();
                 let field = input_schema.fields.get(idx)?;
-                Some(acc.saturating_add(distinct_key_ndv(input, &field.name, stats)?))
+                Some(acc.saturating_add(estimate_key_ndv(input, &field.name, stats, mode)?))
             })
         }
-        _ => key_ndv(plan, name, stats),
+        _ => None,
     }
+}
+
+fn key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvider) -> Option<u64> {
+    estimate_key_ndv(plan, name, stats, NdvMode::Unfiltered)
+}
+
+fn distinct_key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvider) -> Option<u64> {
+    estimate_key_ndv(plan, name, stats, NdvMode::CompositeDistinct)
 }
 
 fn selectivity(plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> f64 {
@@ -654,7 +577,7 @@ fn cheaper_distinct(
 }
 
 fn inline_projection(expr: &Expr, schema: &Schema, exprs: &[Expr]) -> Option<Expr> {
-    super::bindings::map_columns(expr, |col_expr| {
+    crate::support::bindings::map_columns(expr, |col_expr| {
         let idx = column_slot(col_expr, schema)?;
         Some(exprs.get(idx)?.clone())
     })
@@ -743,11 +666,7 @@ fn push_distinct_below_join(
     }
     let fs = fact.schema();
     let ds = dim.schema();
-    if fs
-        .fields
-        .iter()
-        .any(|f| ds.index_of_id(f.column_id()).is_some())
-    {
+    if !schemas_disjoint_bound_ids(&fs, &ds) {
         return Ok(None);
     }
 

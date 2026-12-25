@@ -1,0 +1,63 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Aggregate: groupBy=[[f_grp, d_val]], aggr=[[]]
+│ facts: unique=[(f_grp, d_val)]
+└─ Join (Inner): on=[f_key = d_key]
+   │ facts: not_null=[f_key, d_key], equiv=[[f_key, d_key]]
+   ├─ TableScan: fact projection=[*]
+   └─ TableScan: dim projection=[*]
+
+== Optimization Passes ==
+[normalize iter 0] SubqueryDecorrelation (unchanged)
+[normalize iter 0] InlineCte (unchanged)
+[main iter 0] SubqueryDecorrelation (unchanged)
+[main iter 0] InlineCte (unchanged)
+[main iter 0] ConstantFolding (unchanged)
+[main iter 0] MergeSameTableAggregates (unchanged)
+[main iter 0] FilterMerge (unchanged)
+[main iter 0] Canonicalize (unchanged) [verify: ok]
+[main iter 0] JoinReductions (unchanged)
+[main iter 0] EquivalencePropagation (unchanged)
+[main iter 0] PredicatePushdown (unchanged)
+[main iter 0] SharedCteFilters (unchanged)
+[main iter 0] WindowTopNPushdown (unchanged)
+[main iter 0] ReorderWindows (unchanged)
+[main iter 0] ProjectionPruning (unchanged)
+[main iter 0] ExistentialSelfJoin (unchanged)
+[main iter 0] LimitPushdown (unchanged)
+[main iter 0] PruneGroupByKeys (unchanged)
+[main iter 0] RedundantElimination (unchanged)
+[pre-reorder iter 1] GroupedMembership (unchanged)
+[pre-reorder iter 1] IntersectInputs (unchanged)
+[pre-reorder iter 1] CommonSubplans (unchanged)
+[pre-reorder iter 1] SharedCteFilters (unchanged)
+[pre-reorder iter 1] FinalProjectionPruning (unchanged)
+[pre-reorder iter 1] RedundantElimination (unchanged)
+[join-reorder iter 1] JoinReorder (unchanged)
+[post-layout iter 2] CommonSubplans (unchanged)
+[post-layout iter 2] SharedCteFilters (unchanged)
+[post-layout iter 2] FinalProjectionPruning (unchanged)
+[post-layout iter 2] RedundantElimination (unchanged)
+[post-layout iter 2] NarrowJoinProject (unchanged)
+[post-layout iter 2] EagerDistinctPushdown (unchanged) -- why-not: no catalog statistics provided
+[post-layout iter 2] Canonicalize (unchanged) [verify: ok]
+(0 passes modified the plan)
+
+== Join Search Trace ==
+join component=0 path=two-table leaves=2
+leaf id=0 table=fact base=10000 rows=10000 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:base-rows):point=10000
+leaf id=1 table=dim base=10000 rows=10000 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:base-rows):point=10000
+edge left=0 right=1 keys=f_key=d_key
+join estimate basis=0 mask=3 assumed_domain=10000 capped_floor=10000 floor_source=default:max-base-selectivity risk=97876.06036044384 risk_source=risk:unknown-key-multiplicity upper=unknown
+chosen tree=(0,1)
+
+== Final Logical Plan == [verify: ok]
+Aggregate: groupBy=[[f_grp, d_val]], aggr=[[]]
+│ facts: unique=[(f_grp, d_val)]
+└─ Join (Inner): on=[f_key = d_key]
+   │ facts: not_null=[f_key, d_key], equiv=[[f_key, d_key]]
+   ├─ TableScan: fact projection=[*]
+   └─ TableScan: dim projection=[*]
