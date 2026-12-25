@@ -12,21 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Vectorized arithmetic kernels built on [`goose_vector::VectorView`] and the `vectorize_*`
-//! helpers.
+//! Scalar math and numeric functions (`ROUND`, `FLOOR`, `CEIL`, `TRUNC`, trig, `WIDTH_BUCKET`,
+//! `GREATEST`, `LEAST`, `ZEROIFNULL`, `NULLIFZERO`, `RANDOM`).
 
-use std::borrow::Cow;
-
-use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
+use goose_vector::AlignedBuffer;
+use goose_vector::Bitmap;
 use goose_vector::BooleanType;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::ConcreteType;
 use goose_vector::Decimal128;
 use goose_vector::Decimal128Type;
 use goose_vector::DecimalMeta;
+use goose_vector::FlatVector;
 use goose_vector::Float32Type;
 use goose_vector::Float64;
 use goose_vector::Float64Type;
@@ -35,476 +35,21 @@ use goose_vector::Int32;
 use goose_vector::Int32Type;
 use goose_vector::Int64;
 use goose_vector::Int64Type;
+use goose_vector::MutableBuffer;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
+use goose_vector::bitmap::combine_nulls;
 
-use crate::cast::eval_cast;
 use crate::error::FunctionError;
-use crate::eval_abs as vec_eval_abs;
-use crate::eval_binary as vec_eval_binary;
-use crate::eval_unary_neg as vec_eval_unary_neg;
+use crate::kernels::cast_vector;
+use crate::kernels::cast_vector_with_active;
+use crate::kernels::mask_vector;
+use crate::vectorize::eval_masked_scalar;
 use crate::vectorize::vectorize_1;
 use crate::vectorize::vectorize_1_fallible;
 use crate::vectorize::vectorize_1_nullable;
 use crate::vectorize::vectorize_2;
 use crate::vectorize::vectorize_2_fallible;
-
-/// Evaluates binary arithmetic (`+`, `-`, `*`, `/`, `%`) respecting `active` lanes.
-///
-/// When `active` is `None` (all lanes active) and both operands already match `out_type` for
-/// non-decimal primitives, delegates directly to `goose-vector`'s contiguous slice fast paths.
-/// When `active` is `Some(sel)`, unselected lanes NEVER execute division/modulo/decimal overflow
-/// checks.
-pub fn eval_binary_arith(
-    op: BinaryOp,
-    lhs: &Vector,
-    rhs: &Vector,
-    active: Option<&SelectivityVector>,
-    out_type: &DataType,
-) -> exn::Result<Vector, FunctionError> {
-    let len = lhs.len();
-    let selected = active.map_or(len, SelectivityVector::active_count);
-    if selected == 0 {
-        let dt = if *out_type != DataType::Null {
-            out_type.clone()
-        } else {
-            goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type())
-                .unwrap_or(DataType::Null)
-        };
-        return Ok(Vector::new_null(dt, len));
-    }
-
-    let target_dt = if *out_type != DataType::Null {
-        out_type.clone()
-    } else {
-        goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type()).ok_or_else(
-            || {
-                FunctionError::type_mismatch(format!(
-                    "Cannot apply {op} to {:?} and {:?}",
-                    lhs.data_type(),
-                    rhs.data_type()
-                ))
-            },
-        )?
-    };
-
-    if lhs.data_type() == DataType::Null || rhs.data_type() == DataType::Null {
-        return Ok(Vector::new_null(target_dt, len));
-    }
-
-    // The dense kernels derive their output type from the operands. Preserve a
-    // caller's explicit decimal scale, a wider numeric output, and the masked
-    // evaluator's coercions.
-    let native = goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type());
-    let native_type = || native.as_ref() == Some(&target_dt);
-    let widened = native
-        .as_ref()
-        .is_some_and(|n| *n != target_dt && n.is_numeric() && target_dt.is_numeric());
-    if selected == len
-        && (active.is_none() && !widened && !matches!(target_dt, DataType::Decimal(..))
-            || native_type())
-    {
-        return vec_eval_binary(lhs, op, rhs).map_err(FunctionError::from_vector);
-    }
-    if matches!(lhs, Vector::Constant(_)) && matches!(rhs, Vector::Constant(_)) && native_type() {
-        let scalar = vec_eval_binary(lhs, op, rhs).map_err(FunctionError::from_vector)?;
-        return mask_vector(&scalar, active);
-    }
-
-    // Preserve dictionary encoding on masked `Dict op Const`, `Const op Dict`, and
-    // same-codes `Dict op Dict` when native types match: evaluate once on the smaller
-    // dictionary entries and apply `active` only to the outer validity bitmap.
-    if native_type()
-        && let Some(dict_out) = crate::kernels::eval_dictionary_broadcast(lhs, op, rhs)
-    {
-        return mask_vector(&dict_out, active);
-    }
-
-    if matches!(op, BinaryOp::Div | BinaryOp::IntDiv)
-        && goose_ir::decimal::parts(&lhs.data_type()).is_some()
-        && goose_ir::decimal::parts(&rhs.data_type()).is_some()
-    {
-        let masked = if matches!(lhs, Vector::Constant(_)) && !matches!(rhs, Vector::Constant(_)) {
-            vec_eval_binary(lhs, op, &mask_vector(rhs, active)?)
-        } else {
-            vec_eval_binary(&mask_vector(lhs, active)?, op, rhs)
-        };
-        return masked.map_err(FunctionError::from_vector);
-    }
-    if let DataType::Decimal(p, s) = target_dt {
-        // In a mostly selected batch the contiguous coefficient loop is cheaper
-        // than a scalar builder. Mark inactive rows NULL on one operand so the
-        // binary kernel skips their arithmetic, including any overflow checks.
-        if selected >= len.div_ceil(2) && native_type() {
-            let masked = match (lhs, rhs) {
-                (Vector::Flat(_), Vector::Flat(_) | Vector::Constant(_)) => {
-                    vec_eval_binary(&mask_vector(lhs, active)?, op, rhs)
-                }
-                (Vector::Constant(_), Vector::Flat(_)) => {
-                    vec_eval_binary(lhs, op, &mask_vector(rhs, active)?)
-                }
-                _ => return eval_fixed_decimal(lhs, op, rhs, active, p, s),
-            };
-            return masked.map_err(FunctionError::from_vector);
-        }
-        return eval_fixed_decimal(lhs, op, rhs, active, p, s);
-    }
-    // Cast operands lazily on active lanes only if types differ.
-    let l_ref = if lhs.data_type() == target_dt {
-        lhs
-    } else {
-        &eval_cast(lhs, active, &target_dt)?
-    };
-    let r_ref = if rhs.data_type() == target_dt {
-        rhs
-    } else {
-        &eval_cast(rhs, active, &target_dt)?
-    };
-
-    // Evaluate constant-pair arithmetic once as a scalar and mask only the result.
-    if matches!(l_ref, Vector::Constant(_)) && matches!(r_ref, Vector::Constant(_)) {
-        let scalar = vec_eval_binary(l_ref, op, r_ref).map_err(FunctionError::from_vector)?;
-        return mask_vector(&scalar, active);
-    }
-    // Dictionary fast path after type coercion (e.g. `Dict(Int32) + Int64` -> `Dict(Int64) +
-    // Int64`).
-    if let Some(dict_out) = crate::kernels::eval_dictionary_broadcast(l_ref, op, r_ref) {
-        return mask_vector(&dict_out, active);
-    }
-    // Sparse active-lane fast path: when <= 25% of rows are active, evaluate ONLY
-    // selected non-null rows instead of scanning the full `0..len` physical batch.
-    if let Some(sel) = active
-        && selected.saturating_mul(4) <= len
-        && let Some(sparse_out) = eval_sparse_primitive_arith(op, l_ref, r_ref, sel, &target_dt)
-    {
-        return sparse_out;
-    }
-    // One masked operand supplies the result validity for all primitive operations.
-    // Preserve a constant right operand for the scalar-broadcast kernels.
-    let masked = if matches!(l_ref, Vector::Constant(_)) && !matches!(r_ref, Vector::Constant(_)) {
-        vec_eval_binary(l_ref, op, &mask_vector(r_ref, active)?)
-    } else {
-        vec_eval_binary(&mask_vector(l_ref, active)?, op, r_ref)
-    };
-    masked.map_err(FunctionError::from_vector)
-}
-
-/// Evaluates primitive binary arithmetic/bitwise operations strictly on active non-null
-/// indices when `active` is sparse (`<= 25%` of `len`), avoiding full-batch scans and
-/// unnecessary dictionary flattening.
-fn eval_sparse_primitive_arith(
-    op: BinaryOp,
-    lhs: &Vector,
-    rhs: &Vector,
-    active: &SelectivityVector,
-    target_dt: &DataType,
-) -> Option<exn::Result<Vector, FunctionError>> {
-    use goose_vector::FlatVector;
-    use goose_vector::MutableBuffer;
-    use goose_vector::bitmap::combine_nulls;
-
-    let len = lhs.len();
-    let act_bm = active.bitmap()?;
-    let l_nulls = lhs.null_bitmap();
-    let r_nulls = rhs.null_bitmap();
-    let op_nulls = combine_nulls(l_nulls.as_ref(), r_nulls.as_ref());
-    let valid = combine_nulls(Some(act_bm), op_nulls.as_ref())?;
-    if !valid.any_set() {
-        return Some(Ok(Vector::new_null(target_dt.clone(), len)));
-    }
-
-    macro_rules! sparse_int_kind {
-        ($kind:ident, $ty:ty) => {{
-            enum Src<'a> {
-                Flat(&'a [$ty]),
-                Const($ty),
-                Dict(&'a [u32], &'a [$ty]),
-            }
-            fn to_src<'a>(v: &'a Vector) -> Option<Src<'a>> {
-                match v {
-                    Vector::Flat(FlatVector::$kind { values, .. }) => {
-                        Some(Src::Flat(values.as_slice()))
-                    }
-                    Vector::Constant(c) => match *c.value() {
-                        ScalarValue::$kind(x) => Some(Src::Const(x)),
-                        _ => None,
-                    },
-                    Vector::Dictionary(d) => match d.values.as_ref() {
-                        FlatVector::$kind { values, .. } => {
-                            Some(Src::Dict(d.indices.as_slice(), values.as_slice()))
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                }
-            }
-            let ls = to_src(lhs)?;
-            let rs = to_src(rhs)?;
-            let get = |s: &Src<'_>, i: usize| -> $ty {
-                match s {
-                    Src::Flat(sl) => sl[i],
-                    Src::Const(c) => *c,
-                    Src::Dict(idx, vals) => vals[idx[i] as usize],
-                }
-            };
-            let mut out = MutableBuffer::<$ty>::zeroed(len);
-            let dst = out.as_mut_slice();
-            for i in valid.iter_set_bits() {
-                let a = get(&ls, i);
-                let b = get(&rs, i);
-                let res: Option<$ty> = match op {
-                    BinaryOp::Add => a.checked_add(b),
-                    BinaryOp::Sub => a.checked_sub(b),
-                    BinaryOp::Mul => a.checked_mul(b),
-                    BinaryOp::IntDiv if b == 0 => {
-                        return Some(Err(exn::Exn::new(FunctionError::new(
-                            goose_ir::ErrorCode::DivisionByZero,
-                            "Division by zero",
-                        ))));
-                    }
-                    BinaryOp::Mod if b == 0 => {
-                        return Some(Err(exn::Exn::new(FunctionError::new(
-                            goose_ir::ErrorCode::DivisionByZero,
-                            "Modulo by zero",
-                        ))));
-                    }
-                    BinaryOp::IntDiv => a.checked_div(b),
-                    BinaryOp::Mod => Some(a.wrapping_rem(b)),
-                    BinaryOp::BitAnd => Some(a & b),
-                    BinaryOp::BitOr => Some(a | b),
-                    BinaryOp::BitXor => Some(a ^ b),
-                    BinaryOp::ShiftLeft => u32::try_from(b)
-                        .ok()
-                        .and_then(|n| a.checked_shl(n).filter(|&r| (r >> n) == a)),
-                    BinaryOp::ShiftRight => u32::try_from(b).ok().and_then(|n| a.checked_shr(n)),
-                    _ => return None,
-                };
-                let Some(v) = res else {
-                    let msg = if op == BinaryOp::IntDiv {
-                        "Integer division overflow"
-                    } else {
-                        "Integer arithmetic overflow"
-                    };
-                    return Some(Err(exn::Exn::new(FunctionError::overflow(msg))));
-                };
-                dst[i] = v;
-            }
-            Some(Ok(Vector::Flat(FlatVector::$kind {
-                values: out.freeze(),
-                nulls: Some(valid),
-            })))
-        }};
-    }
-
-    macro_rules! sparse_float_kind {
-        ($kind:ident, $ty:ty) => {{
-            enum Src<'a> {
-                Flat(&'a [$ty]),
-                Const($ty),
-                Dict(&'a [u32], &'a [$ty]),
-            }
-            fn to_src<'a>(v: &'a Vector) -> Option<Src<'a>> {
-                match v {
-                    Vector::Flat(FlatVector::$kind { values, .. }) => {
-                        Some(Src::Flat(values.as_slice()))
-                    }
-                    Vector::Constant(c) => match *c.value() {
-                        ScalarValue::$kind(x) => Some(Src::Const(x)),
-                        _ => None,
-                    },
-                    Vector::Dictionary(d) => match d.values.as_ref() {
-                        FlatVector::$kind { values, .. } => {
-                            Some(Src::Dict(d.indices.as_slice(), values.as_slice()))
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                }
-            }
-            let ls = to_src(lhs)?;
-            let rs = to_src(rhs)?;
-            let get = |s: &Src<'_>, i: usize| -> $ty {
-                match s {
-                    Src::Flat(sl) => sl[i],
-                    Src::Const(c) => *c,
-                    Src::Dict(idx, vals) => vals[idx[i] as usize],
-                }
-            };
-            let mut out = MutableBuffer::<$ty>::zeroed(len);
-            let dst = out.as_mut_slice();
-            for i in valid.iter_set_bits() {
-                let a = get(&ls, i);
-                let b = get(&rs, i);
-                dst[i] = match op {
-                    BinaryOp::Add => a + b,
-                    BinaryOp::Sub => a - b,
-                    BinaryOp::Mul => a * b,
-                    BinaryOp::Div => a / b,
-                    BinaryOp::Mod => a % b,
-                    _ => return None,
-                };
-            }
-            Some(Ok(Vector::Flat(FlatVector::$kind {
-                values: out.freeze(),
-                nulls: Some(valid),
-            })))
-        }};
-    }
-
-    match target_dt {
-        DataType::Int8 => sparse_int_kind!(Int8, i8),
-        DataType::Int16 => sparse_int_kind!(Int16, i16),
-        DataType::Int32 => sparse_int_kind!(Int32, i32),
-        DataType::Int64 => sparse_int_kind!(Int64, i64),
-        DataType::UInt8 => sparse_int_kind!(UInt8, u8),
-        DataType::UInt16 => sparse_int_kind!(UInt16, u16),
-        DataType::UInt32 => sparse_int_kind!(UInt32, u32),
-        DataType::UInt64 => sparse_int_kind!(UInt64, u64),
-        DataType::Float32 => sparse_float_kind!(Float32, f32),
-        DataType::Float64 => sparse_float_kind!(Float64, f64),
-        _ => None,
-    }
-}
-
-fn eval_fixed_decimal(
-    lhs: &Vector,
-    op: BinaryOp,
-    rhs: &Vector,
-    active: Option<&SelectivityVector>,
-    p: u8,
-    s: i8,
-) -> exn::Result<Vector, FunctionError> {
-    let l_vec = coerce_to_decimal_input(lhs, active)?;
-    let r_vec = coerce_to_decimal_input(rhs, active)?;
-    let l_dec = l_vec
-        .view::<Decimal128Type>()
-        .ok_or_else(|| FunctionError::type_mismatch("Expected Decimal128"))?;
-    let r_dec = r_vec
-        .view::<Decimal128Type>()
-        .ok_or_else(|| FunctionError::type_mismatch("Expected Decimal128"))?;
-    let l_meta = l_dec.meta();
-    let r_meta = r_dec.meta();
-    vectorize_2_fallible::<Decimal128Type, Decimal128Type, Decimal128Type, _>(
-        l_dec,
-        r_dec,
-        active,
-        DecimalMeta::new(p, s),
-        |a, b| {
-            let coeff = goose_ir::decimal::fixed_arithmetic(
-                (a.0, l_meta.scale),
-                op,
-                (b.0, r_meta.scale),
-                p,
-                s,
-            )
-            .map_err(FunctionError::from_ir)?;
-            Ok(Decimal128(coeff))
-        },
-    )
-}
-
-fn mask_vector(
-    vector: &Vector,
-    active: Option<&SelectivityVector>,
-) -> exn::Result<Vector, FunctionError> {
-    vector
-        .clone()
-        .with_active_rows(active.and_then(SelectivityVector::bitmap))
-        .map_err(FunctionError::from_vector)
-}
-
-pub fn eval_bit_not(
-    arg: &Vector,
-    active: Option<&SelectivityVector>,
-) -> exn::Result<Vector, FunctionError> {
-    if active.is_some_and(SelectivityVector::is_empty_selection) {
-        return Ok(Vector::new_null(arg.data_type(), arg.len()));
-    }
-    if matches!(arg, Vector::Constant(_)) {
-        let scalar = crate::kernels::eval_bit_not(arg).map_err(FunctionError::from_vector)?;
-        return mask_vector(&scalar, active);
-    }
-    crate::kernels::eval_bit_not(&mask_vector(arg, active)?).map_err(FunctionError::from_vector)
-}
-
-fn coerce_to_decimal_input<'a>(
-    vec: &'a Vector,
-    active: Option<&SelectivityVector>,
-) -> exn::Result<Cow<'a, Vector>, FunctionError> {
-    match vec.data_type() {
-        DataType::Decimal(..) => Ok(Cow::Borrowed(vec)),
-        DataType::Int32 => {
-            let c = vec
-                .view::<Int32Type>()
-                .ok_or_else(|| FunctionError::type_mismatch("Expected Int32"))?;
-            Ok(Cow::Owned(vectorize_1::<Int32Type, Decimal128Type, _>(
-                c,
-                active,
-                DecimalMeta::new(10, 0),
-                |v| Decimal128(i128::from(v.0)),
-            )))
-        }
-        DataType::Int64 => {
-            let c = vec
-                .view::<Int64Type>()
-                .ok_or_else(|| FunctionError::type_mismatch("Expected Int64"))?;
-            Ok(Cow::Owned(vectorize_1::<Int64Type, Decimal128Type, _>(
-                c,
-                active,
-                DecimalMeta::new(19, 0),
-                |v| Decimal128(i128::from(v.0)),
-            )))
-        }
-        ref dt if dt.is_integer() => {
-            let (p, s) = goose_ir::decimal::parts(dt).expect("integer precision");
-            Ok(Cow::Owned(eval_cast(
-                vec,
-                active,
-                &DataType::Decimal(p, s),
-            )?))
-        }
-        other => Err(exn::Exn::new(FunctionError::type_mismatch(format!(
-            "Expected fixed-point numeric operand, got {other}"
-        )))),
-    }
-}
-
-fn masked_signed_unary(
-    arg: &Vector,
-    active: Option<&SelectivityVector>,
-    eval: fn(&Vector) -> exn::Result<Vector, goose_vector::VectorError>,
-) -> exn::Result<Vector, FunctionError> {
-    if arg.data_type() == DataType::Null
-        || arg.is_empty()
-        || active.is_some_and(SelectivityVector::is_empty_selection)
-    {
-        return Ok(Vector::new_null(arg.data_type(), arg.len()));
-    }
-    if active.is_none() {
-        return eval(arg).map_err(FunctionError::from_vector);
-    }
-    if matches!(arg, Vector::Constant(_)) {
-        let scalar = eval(arg).map_err(FunctionError::from_vector)?;
-        return mask_vector(&scalar, active);
-    }
-    eval(&mask_vector(arg, active)?).map_err(FunctionError::from_vector)
-}
-
-/// Evaluates unary negation on selected lanes.
-pub fn eval_unary_neg(
-    arg: &Vector,
-    active: Option<&SelectivityVector>,
-) -> exn::Result<Vector, FunctionError> {
-    masked_signed_unary(arg, active, vec_eval_unary_neg)
-}
-
-/// Evaluates absolute value on selected lanes.
-pub fn eval_abs(
-    arg: &Vector,
-    active: Option<&SelectivityVector>,
-) -> exn::Result<Vector, FunctionError> {
-    masked_signed_unary(arg, active, vec_eval_abs)
-}
 
 fn round_quotient(value: i128, divisor: i128) -> i128 {
     let adjustment = if (value % divisor).unsigned_abs() >= divisor as u128 / 2 {
@@ -626,21 +171,21 @@ fn round_float(x: f64, digits: i64) -> f64 {
 enum RoundDigits {
     Fixed(i64),
     Column {
-        values: goose_vector::AlignedBuffer<i64>,
-        valid: Option<goose_vector::Bitmap>,
+        values: AlignedBuffer<i64>,
+        valid: Option<Bitmap>,
     },
 }
 
 fn round_values<T: Copy + Default + Send + Sync + 'static>(
     source: &[T],
-    valid: Option<&goose_vector::Bitmap>,
+    valid: Option<&Bitmap>,
     digits: &RoundDigits,
     mut round: impl FnMut(T, i64) -> exn::Result<T, FunctionError>,
-) -> exn::Result<(goose_vector::AlignedBuffer<T>, Option<goose_vector::Bitmap>), FunctionError> {
-    let mut out = goose_vector::MutableBuffer::with_capacity(source.len());
+) -> exn::Result<(AlignedBuffer<T>, Option<Bitmap>), FunctionError> {
+    let mut out = MutableBuffer::with_capacity(source.len());
     macro_rules! apply {
         ($valid:expr, |$i:ident| $digits:expr) => {{
-            let valid: Option<&goose_vector::Bitmap> = $valid;
+            let valid: Option<&Bitmap> = $valid;
             if let Some(valid) = valid {
                 for ($i, &value) in source.iter().enumerate() {
                     out.push(if valid.is_set($i) {
@@ -665,7 +210,7 @@ fn round_values<T: Copy + Default + Send + Sync + 'static>(
             values,
             valid: digit_valid,
         } => {
-            let validity = merge_validity(valid, digit_valid.as_ref());
+            let validity = combine_nulls(valid, digit_valid.as_ref());
             apply!(validity.as_ref(), |row| values[row]);
             validity
         }
@@ -673,24 +218,13 @@ fn round_values<T: Copy + Default + Send + Sync + 'static>(
     Ok((out.freeze(), validity))
 }
 
-fn merge_validity(
-    left: Option<&goose_vector::Bitmap>,
-    right: Option<&goose_vector::Bitmap>,
-) -> Option<goose_vector::Bitmap> {
-    match (left, right) {
-        (Some(a), Some(b)) => Some(a.bitwise_and(b)),
-        (a, b) => a.or(b).cloned(),
-    }
-}
-
 /// Evaluates ROUND on typed values and either fixed or per-row precision.
-pub fn eval_round(
+pub(crate) fn eval_round(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out_type: &DataType,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
-    use goose_vector::FlatVector;
     if args.is_empty() || args.len() > 2 {
         exn::bail!(FunctionError::invalid_sql("ROUND expects 1 or 2 arguments"));
     }
@@ -714,7 +248,7 @@ pub fn eval_round(
         args[0]
     };
     let source = first.try_to_flat().map_err(FunctionError::from_vector)?;
-    let valid = merge_validity(source.nulls(), if constant { None } else { active });
+    let valid = combine_nulls(source.nulls(), if constant { None } else { active });
     if valid.as_ref().is_some_and(|valid| !valid.any_set()) {
         return Ok(Vector::new_null(dt, len));
     }
@@ -727,7 +261,7 @@ pub fn eval_round(
         let digits = if digits.data_type() == DataType::Int64 {
             digits
         } else {
-            &crate::cast_vector_with_active(digits, valid.as_ref(), &DataType::Int64, false)
+            &cast_vector_with_active(digits, valid.as_ref(), &DataType::Int64, false)
                 .map_err(FunctionError::from_vector)?
         };
         match digits {
@@ -791,7 +325,7 @@ pub fn eval_round(
     let result = Vector::Flat(integer!(
         Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64
     ));
-    let result = crate::cast_vector(&result, &dt).map_err(FunctionError::from_vector)?;
+    let result = cast_vector(&result, &dt).map_err(FunctionError::from_vector)?;
     Ok(if constant {
         Vector::new_constant(result.get_scalar(0), len)
     } else {
@@ -863,13 +397,13 @@ fn eval_extrema(
             DataType::Decimal(..) => ordered!(Decimal128Type),
             DataType::Date32 => ordered!(goose_vector::Date32Type),
             DataType::TimestampMicros => ordered!(goose_vector::TimestampMicrosType),
-            DataType::Boolean => ordered!(goose_vector::BooleanType),
+            DataType::Boolean => ordered!(BooleanType),
             DataType::Utf8 => ordered!(goose_vector::Utf8Type),
             DataType::Binary => ordered!(goose_vector::concrete::BinaryType),
             _ => {}
         }
     }
-    crate::vectorize::eval_masked_scalar(args, active, out_type, len, |row| {
+    eval_masked_scalar(args, active, out_type, len, |row| {
         let values = row.iter().filter(|v| !v.is_null());
         let result = if greatest { values.max() } else { values.min() };
         Ok(result
@@ -1246,43 +780,42 @@ pub(crate) fn eval_numeric_func(
     out_type: &DataType,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
-    use ScalarFunc::*;
     if len == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
         return Ok(Vector::new_null(out_type.clone(), len));
     }
-    if func == Pi {
+    if func == ScalarFunc::Pi {
         return mask_vector(
             &Vector::new_constant(ScalarValue::Float64(std::f64::consts::PI), len),
             active,
         );
     }
-    if func == Random {
+    if func == ScalarFunc::Random {
         return Ok(eval_random(active, len));
     }
-    if func == ZeroIfNull {
+    if func == ScalarFunc::ZeroIfNull {
         return eval_zero_if_null(args[0], active, len);
     }
-    if func == NullIfZero {
+    if func == ScalarFunc::NullIfZero {
         return eval_null_if_zero(args[0], active, len);
     }
-    if matches!(func, IsNan | IsInf) {
-        return eval_float_predicate(args[0], active, len, func == IsNan);
+    if matches!(func, ScalarFunc::IsNan | ScalarFunc::IsInf) {
+        return eval_float_predicate(args[0], active, len, func == ScalarFunc::IsNan);
     }
-    if matches!(func, Greatest | Least) {
-        return eval_extrema(args, active, out_type, len, func == Greatest);
+    if matches!(func, ScalarFunc::Greatest | ScalarFunc::Least) {
+        return eval_extrema(args, active, out_type, len, func == ScalarFunc::Greatest);
     }
     if args.iter().any(|v| {
         v.data_type() == DataType::Null || matches!(v, Vector::Constant(c) if c.value().is_null())
     }) {
         return Ok(Vector::new_null(out_type.clone(), len));
     }
-    if func == WidthBucket {
+    if func == ScalarFunc::WidthBucket {
         return eval_width_bucket(args, active, len);
     }
     let arg = args[0];
     let dt = arg.data_type();
     let invalid = || FunctionError::type_mismatch(format!("Invalid arguments for {func}"));
-    if func == Sign {
+    if func == ScalarFunc::Sign {
         goose_vector::with_number_types!(|T| {
             if dt == <T as ConcreteType>::default_data_type() {
                 let input = arg.view::<T>().ok_or_else(invalid)?;
@@ -1300,14 +833,17 @@ pub(crate) fn eval_numeric_func(
             |x| Int32(x.0.signum() as i32),
         ));
     }
-    if matches!(func, Floor | Ceil | Trunc) {
+    if matches!(
+        func,
+        ScalarFunc::Floor | ScalarFunc::Ceil | ScalarFunc::Trunc
+    ) {
         macro_rules! round_float {
             ($ty:ident, $kind:ident) => {{
                 let input = arg.view::<goose_vector::$ty>().ok_or_else(invalid)?;
                 vectorize_1::<goose_vector::$ty, goose_vector::$ty, _>(input, active, (), |x| {
                     goose_vector::$kind(match func {
-                        Floor => x.0.floor(),
-                        Ceil => x.0.ceil(),
+                        ScalarFunc::Floor => x.0.floor(),
+                        ScalarFunc::Ceil => x.0.ceil(),
                         _ => x.0.trunc(),
                     })
                 })
@@ -1326,8 +862,8 @@ pub(crate) fn eval_numeric_func(
                     DecimalMeta::new(p, 0),
                     |x| {
                         let rounded = match func {
-                            Floor => x.0.div_euclid(factor),
-                            Ceil => {
+                            ScalarFunc::Floor => x.0.div_euclid(factor),
+                            ScalarFunc::Ceil => {
                                 x.0.div_euclid(factor) + i128::from(x.0.rem_euclid(factor) != 0)
                             }
                             _ => x.0 / factor,
@@ -1342,7 +878,7 @@ pub(crate) fn eval_numeric_func(
         });
     }
     let input = arg.view::<Float64Type>().ok_or_else(invalid)?;
-    if func == Power {
+    if func == ScalarFunc::Power {
         let exponent = args[1].view::<Float64Type>().ok_or_else(invalid)?;
         return vectorize_2_fallible::<Float64Type, Float64Type, Float64Type, _>(
             input,
@@ -1359,7 +895,7 @@ pub(crate) fn eval_numeric_func(
             },
         );
     }
-    if func == Log {
+    if func == ScalarFunc::Log {
         let value = args[1].view::<Float64Type>().ok_or_else(invalid)?;
         return vectorize_2_fallible::<Float64Type, Float64Type, Float64Type, _>(
             input,
@@ -1381,7 +917,7 @@ pub(crate) fn eval_numeric_func(
             },
         );
     }
-    if func == Div0 {
+    if func == ScalarFunc::Div0 {
         let divisor = args[1].view::<Float64Type>().ok_or_else(invalid)?;
         return Ok(vectorize_2::<Float64Type, Float64Type, Float64Type, _>(
             input,
@@ -1391,7 +927,7 @@ pub(crate) fn eval_numeric_func(
             |Float64(a), Float64(b)| Float64(if b == 0.0 { 0.0 } else { a / b }),
         ));
     }
-    if func == Atan2 {
+    if func == ScalarFunc::Atan2 {
         let x = args[1].view::<Float64Type>().ok_or_else(invalid)?;
         return Ok(vectorize_2::<Float64Type, Float64Type, Float64Type, _>(
             input,
@@ -1403,31 +939,33 @@ pub(crate) fn eval_numeric_func(
     }
     vectorize_1_fallible::<Float64Type, Float64Type, _>(input, active, (), |Float64(x)| {
         Ok(Float64(match func {
-            Sqrt if x < 0.0 => exn::bail!(FunctionError::invalid_sql(
+            ScalarFunc::Sqrt if x < 0.0 => exn::bail!(FunctionError::invalid_sql(
                 "SQRT expects a non-negative argument"
             )),
-            Ln | Log10 | Log2 if x <= 0.0 => exn::bail!(FunctionError::invalid_sql(format!(
-                "{func} expects a positive argument"
-            ))),
-            Asin | Acos if !x.is_nan() && !(-1.0..=1.0).contains(&x) => {
+            ScalarFunc::Ln | ScalarFunc::Log10 | ScalarFunc::Log2 if x <= 0.0 => {
+                exn::bail!(FunctionError::invalid_sql(format!(
+                    "{func} expects a positive argument"
+                )))
+            }
+            ScalarFunc::Asin | ScalarFunc::Acos if !x.is_nan() && !(-1.0..=1.0).contains(&x) => {
                 exn::bail!(FunctionError::invalid_sql(format!(
                     "{func} expects an argument in [-1, 1]"
                 )))
             }
-            Sqrt => x.sqrt(),
-            Cbrt => x.cbrt(),
-            Exp => x.exp(),
-            Ln => x.ln(),
-            Log10 => x.log10(),
-            Log2 => x.log2(),
-            Sin => x.sin(),
-            Cos => x.cos(),
-            Tan => x.tan(),
-            Asin => x.asin(),
-            Acos => x.acos(),
-            Atan => x.atan(),
-            Degrees => x.to_degrees(),
-            Radians => x.to_radians(),
+            ScalarFunc::Sqrt => x.sqrt(),
+            ScalarFunc::Cbrt => x.cbrt(),
+            ScalarFunc::Exp => x.exp(),
+            ScalarFunc::Ln => x.ln(),
+            ScalarFunc::Log10 => x.log10(),
+            ScalarFunc::Log2 => x.log2(),
+            ScalarFunc::Sin => x.sin(),
+            ScalarFunc::Cos => x.cos(),
+            ScalarFunc::Tan => x.tan(),
+            ScalarFunc::Asin => x.asin(),
+            ScalarFunc::Acos => x.acos(),
+            ScalarFunc::Atan => x.atan(),
+            ScalarFunc::Degrees => x.to_degrees(),
+            ScalarFunc::Radians => x.to_radians(),
             _ => exn::bail!(invalid()),
         }))
     })

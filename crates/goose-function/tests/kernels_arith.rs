@@ -939,14 +939,14 @@ fn checked_div_mod_neg_abs_handle_min_and_null_lanes_without_panicking() {
 
 #[test]
 fn kernels_unary_extract_case_and_length_matrix_snapshot() {
-    use goose_function::kernels::convert_string_case;
-    use goose_function::kernels::eval_extract_year;
-    use goose_function::kernels::eval_octet_length;
-    use goose_function::kernels::eval_string_length;
-    use goose_function::kernels::eval_string_length_with_active;
-    use goose_function::kernels::eval_string_upper_lower;
-    use goose_function::kernels::eval_string_upper_lower_with_active;
-    use goose_function::kernels::eval_unary_not;
+    use goose_function::test_utils::convert_string_case;
+    use goose_function::test_utils::eval_extract_year;
+    use goose_function::test_utils::eval_octet_length;
+    use goose_function::test_utils::eval_string_length;
+    use goose_function::test_utils::eval_string_length_with_active;
+    use goose_function::test_utils::eval_string_upper_lower;
+    use goose_function::test_utils::eval_string_upper_lower_with_active;
+    use goose_function::test_utils::eval_unary_not;
 
     let mut report = String::new();
 

@@ -15,17 +15,6 @@
 use goose_function::FuncRegistry;
 use goose_function::FunctionError;
 use goose_function::temporal::MICROS_PER_DAY;
-use goose_function::temporal::eval_date_add;
-use goose_function::temporal::eval_date_diff;
-use goose_function::temporal::eval_date_parse;
-use goose_function::temporal::eval_date_part;
-use goose_function::temporal::eval_date_trunc;
-use goose_function::temporal::eval_epoch;
-use goose_function::temporal::eval_extract_part;
-use goose_function::temporal::eval_from_unixtime;
-use goose_function::temporal::eval_strftime;
-use goose_function::temporal::eval_strptime;
-use goose_function::temporal::eval_try_strptime;
 use goose_function::temporal::parse_timestamp_literal;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -76,13 +65,24 @@ fn stamp(micros: i64) -> Vector {
     Vector::new_constant(ScalarValue::TimestampMicros(micros), 1)
 }
 
+fn eval_fn(
+    func: ScalarFunc,
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    out: &DataType,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    FuncRegistry::get().eval_scalar(func, args, active, out, len)
+}
+
 fn scalar(result: exn::Result<Vector, FunctionError>) -> Result<ScalarValue, ErrorCode> {
     result.map(|v| v.get_scalar(0)).map_err(|err| err.code)
 }
 
 fn add(unit: &str, count: i64, value: &Vector, out: &DataType) -> Result<ScalarValue, ErrorCode> {
     let count = Vector::new_constant(ScalarValue::Int64(count), 1);
-    scalar(eval_date_add(
+    scalar(eval_fn(
+        ScalarFunc::DateAdd,
         &[&text(unit, 1), &count, value],
         None,
         out,
@@ -91,11 +91,18 @@ fn add(unit: &str, count: i64, value: &Vector, out: &DataType) -> Result<ScalarV
 }
 
 fn trunc(unit: &str, value: &Vector, out: &DataType) -> Result<ScalarValue, ErrorCode> {
-    scalar(eval_date_trunc(&[&text(unit, 1), value], None, out, 1))
+    scalar(eval_fn(
+        ScalarFunc::DateTrunc,
+        &[&text(unit, 1), value],
+        None,
+        out,
+        1,
+    ))
 }
 
 fn diff(unit: &str, start: &Vector, end: &Vector) -> Result<ScalarValue, ErrorCode> {
-    scalar(eval_date_diff(
+    scalar(eval_fn(
+        ScalarFunc::DateDiff,
         &[&text(unit, 1), start, end],
         None,
         &DataType::Int64,
@@ -104,7 +111,8 @@ fn diff(unit: &str, start: &Vector, end: &Vector) -> Result<ScalarValue, ErrorCo
 }
 
 fn strftime(micros: i64, format: &str) -> Result<ScalarValue, ErrorCode> {
-    scalar(eval_strftime(
+    scalar(eval_fn(
+        ScalarFunc::Strftime,
         &[&stamp(micros), &text(format, 1)],
         None,
         &DataType::Utf8,
@@ -113,7 +121,8 @@ fn strftime(micros: i64, format: &str) -> Result<ScalarValue, ErrorCode> {
 }
 
 fn strptime(input: &str, format: &str) -> Result<ScalarValue, ErrorCode> {
-    scalar(eval_strptime(
+    scalar(eval_fn(
+        ScalarFunc::Strptime,
         &[&text(input, 1), &text(format, 1)],
         None,
         &DataType::TimestampMicros,
@@ -208,7 +217,8 @@ fn date_add_clamps_month_ends_and_reports_overflow() {
     .unwrap();
     let days = Vector::new_constant(ScalarValue::Date32(0), 3);
     let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&[false, true, true]));
-    let out = eval_date_add(
+    let out = eval_fn(
+        ScalarFunc::DateAdd,
         &[&text("day", 3), &counts, &days],
         Some(&active),
         &DataType::Date32,
@@ -218,7 +228,8 @@ fn date_add_clamps_month_ends_and_reports_overflow() {
     assert!(out.is_null(0) && out.is_null(1));
     assert_eq!(out.get_scalar(2), ScalarValue::Date32(1));
     assert!(
-        eval_date_add(
+        eval_fn(
+            ScalarFunc::DateAdd,
             &[&text("day", 3), &counts, &days],
             None,
             &DataType::Date32,
@@ -243,10 +254,17 @@ fn date_add_with_constant_interval_skips_inactive_and_null_rows() {
     let unit = text("day", 3);
     let args = [&unit, &count, &days];
     let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&[false, true, true]));
-    let out = eval_date_add(&args, Some(&active), &DataType::Date32, 3).unwrap();
+    let out = eval_fn(
+        ScalarFunc::DateAdd,
+        &args,
+        Some(&active),
+        &DataType::Date32,
+        3,
+    )
+    .unwrap();
     assert!(out.is_null(0) && out.is_null(1));
     assert_eq!(out.get_scalar(2), ScalarValue::Date32(0));
-    assert!(eval_date_add(&args, None, &DataType::Date32, 3).is_err());
+    assert!(eval_fn(ScalarFunc::DateAdd, &args, None, &DataType::Date32, 3).is_err());
 }
 
 #[test]
@@ -345,8 +363,14 @@ fn date_part_fields_follow_iso_weeks_and_day_numbers() {
     )
     .unwrap();
     let part = |name: &str| -> Result<Vec<i64>, ErrorCode> {
-        let out = eval_date_part(&[&text(name, 6), &values], None, &DataType::Int64, 6)
-            .map_err(|err| err.code)?;
+        let out = eval_fn(
+            ScalarFunc::DatePart,
+            &[&text(name, 6), &values],
+            None,
+            &DataType::Int64,
+            6,
+        )
+        .map_err(|err| err.code)?;
         Ok((0..6)
             .map(|row| match out.get_scalar(row) {
                 ScalarValue::Int64(v) => v,
@@ -404,7 +428,7 @@ fn extract_epoch_and_unix_time_cover_the_supported_range() {
     for (func, values) in expected {
         // The unmasked fast path and the masked path agree.
         for active in [None, Some(&all)] {
-            let out = eval_extract_part(func, &days, active).unwrap();
+            let out = eval_fn(func, &[&days], active, &DataType::Int32, days.len()).unwrap();
             let rows = [0, 1, 2, 3, 5, 6];
             for (row, value) in rows.into_iter().zip(values) {
                 assert_eq!(
@@ -426,13 +450,28 @@ fn extract_epoch_and_unix_time_cover_the_supported_range() {
     )
     .unwrap();
     for active in [None, Some(&SelectivityVector::all(3))] {
-        let years = eval_extract_part(ScalarFunc::ExtractYear, &stamps, active).unwrap();
+        let years = eval_fn(
+            ScalarFunc::ExtractYear,
+            &[&stamps],
+            active,
+            &DataType::Int32,
+            stamps.len(),
+        )
+        .unwrap();
         for (row, year) in [1969, -290_308, 294_247].into_iter().enumerate() {
             assert_eq!(years.get_scalar(row), ScalarValue::Int32(year));
         }
     }
 
-    let epoch = |value: Vector| scalar(eval_epoch(&[&value], None, &DataType::Float64, 1));
+    let epoch = |value: Vector| {
+        scalar(eval_fn(
+            ScalarFunc::ExtractEpoch,
+            &[&value],
+            None,
+            &DataType::Float64,
+            1,
+        ))
+    };
     assert_eq!(epoch(date(1)), Ok(ScalarValue::Float64(86_400.0)));
     assert_eq!(epoch(stamp(-1)), Ok(ScalarValue::Float64(-0.000_001)));
     assert_eq!(
@@ -441,7 +480,8 @@ fn extract_epoch_and_unix_time_cover_the_supported_range() {
     );
 
     let unix = |value: ScalarValue| {
-        scalar(eval_from_unixtime(
+        scalar(eval_fn(
+            ScalarFunc::FromUnixtime,
             &[&Vector::new_constant(value, 1)],
             None,
             &DataType::TimestampMicros,
@@ -587,7 +627,8 @@ fn strftime_and_strptime_round_trip_calendar_extremes() {
             Err(ErrorCode::InvalidSql),
             "{input}"
         );
-        let tried = eval_try_strptime(
+        let tried = eval_fn(
+            ScalarFunc::TryStrptime,
             &[&text(input, 1), &text(format, 1)],
             None,
             &DataType::TimestampMicros,
@@ -599,7 +640,8 @@ fn strftime_and_strptime_round_trip_calendar_extremes() {
 }
 
 fn date_parse(input: &str, format: &str) -> Result<ScalarValue, ErrorCode> {
-    scalar(eval_date_parse(
+    scalar(eval_fn(
+        ScalarFunc::DateParse,
         &[&text(input, 1), &text(format, 1)],
         None,
         &DataType::TimestampMicros,
@@ -708,7 +750,14 @@ fn date_parse_and_posix_format_matrix_snapshot() {
     )
     .unwrap();
     let mask = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, true, false, true]));
-    let formatted = eval_strftime(&[&ts_vals, &fmts], Some(&mask), &DataType::Utf8, 4).unwrap();
+    let formatted = eval_fn(
+        ScalarFunc::Strftime,
+        &[&ts_vals, &fmts],
+        Some(&mask),
+        &DataType::Utf8,
+        4,
+    )
+    .unwrap();
     assert_eq!(
         formatted.get_scalar(0),
         ScalarValue::Utf8("2000-02-29 09:05 2 2 060".into())
@@ -722,19 +771,37 @@ fn date_parse_and_posix_format_matrix_snapshot() {
     let null_str = Vector::new_null(DataType::Utf8, 2);
     let ok_fmt = text("%Y-%m-%d", 2);
     assert!(
-        eval_strftime(&[&null_ts, &ok_fmt], None, &DataType::Utf8, 2)
-            .unwrap()
-            .is_null(0)
+        eval_fn(
+            ScalarFunc::Strftime,
+            &[&null_ts, &ok_fmt],
+            None,
+            &DataType::Utf8,
+            2
+        )
+        .unwrap()
+        .is_null(0)
     );
     assert!(
-        eval_date_parse(&[&null_str, &ok_fmt], None, &DataType::TimestampMicros, 2)
-            .unwrap()
-            .is_null(0)
+        eval_fn(
+            ScalarFunc::DateParse,
+            &[&null_str, &ok_fmt],
+            None,
+            &DataType::TimestampMicros,
+            2
+        )
+        .unwrap()
+        .is_null(0)
     );
     assert!(
-        eval_strptime(&[&null_str, &ok_fmt], None, &DataType::TimestampMicros, 2)
-            .unwrap()
-            .is_null(0)
+        eval_fn(
+            ScalarFunc::Strptime,
+            &[&null_str, &ok_fmt],
+            None,
+            &DataType::TimestampMicros,
+            2
+        )
+        .unwrap()
+        .is_null(0)
     );
 
     // parse_timestamp_literal smoke & invalid check
@@ -879,4 +946,26 @@ fn date_bucket_covers_all_units_origins_and_errors() {
         ),
         Err(ErrorCode::InvalidSql)
     );
+}
+
+#[test]
+fn fixed_unit_micros_matches_calendar_vs_fixed_units() {
+    use goose_function::temporal::TemporalUnit;
+    use goose_function::temporal::fixed_unit_micros;
+
+    let fixed = [
+        (TemporalUnit::Microsecond, Some(1)),
+        (TemporalUnit::Millisecond, Some(1_000)),
+        (TemporalUnit::Second, Some(1_000_000)),
+        (TemporalUnit::Minute, Some(60_000_000)),
+        (TemporalUnit::Hour, Some(HOUR)),
+        (TemporalUnit::Day, Some(D)),
+        (TemporalUnit::Week, Some(7 * D)),
+        (TemporalUnit::Month, None),
+        (TemporalUnit::Quarter, None),
+        (TemporalUnit::Year, None),
+    ];
+    for (unit, expected) in fixed {
+        assert_eq!(fixed_unit_micros(unit), expected, "{unit:?}");
+    }
 }

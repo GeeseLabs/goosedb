@@ -14,6 +14,9 @@
 
 //! Vectorized semi-structured `Variant` & JSON scalar kernels.
 
+pub(crate) mod array;
+pub(crate) mod object;
+
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::VariantBuilderExt;
@@ -34,6 +37,106 @@ use goose_vector::bitmap::combine_nulls;
 use goose_vector::eval_memory::EvalScratchGuard;
 
 use crate::error::FunctionError;
+use crate::kernels::variant_display_bytes;
+use crate::kernels::variant_json_bytes;
+use crate::kernels::variant_scratch_bytes;
+
+pub(super) fn text_at(v: &Vector, row: usize) -> exn::Result<Option<&str>, FunctionError> {
+    match v.decoded_row(row) {
+        None => Ok(None),
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i)) => {
+            Ok(Some(views[i].as_str(buffers)))
+        }
+        Some(goose_vector::DecodedRow::Constant(ScalarValue::Utf8(s))) => Ok(Some(s)),
+        _ => exn::bail!(FunctionError::type_mismatch("Expected UTF-8 string")),
+    }
+}
+
+pub(super) fn append_row_to_variant(
+    arg: &Vector,
+    row: usize,
+    builder: &mut VariantBuilder,
+) -> exn::Result<(), FunctionError> {
+    match arg.decoded_row(row) {
+        None => {
+            builder.add_json_null();
+            return Ok(());
+        }
+        Some(goose_vector::DecodedRow::Constant(v)) => builder.add_scalar(v),
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i)) => {
+            builder.add_string(views[i].as_str(buffers))
+        }
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Binary { views, buffers, .. }, i)) => {
+            builder.add_binary(views[i].0.as_bytes(buffers))
+        }
+        Some(goose_vector::DecodedRow::Flat(FlatVector::Variant { slices, arena, .. }, i)) => {
+            builder.add_value(slices[i].as_variant(arena.as_slice()))
+        }
+        Some(goose_vector::DecodedRow::Flat(flat, i)) => builder.add_scalar(&flat.get_scalar(i)),
+    }
+    .map_err(FunctionError::from_ir)?;
+    Ok(())
+}
+
+/// Shared unary `Variant -> Variant` transform driver (handles empty/null/constant/active lanes
+/// and per-row memory admission for `STRIP_NULL_VALUES`, `ARRAY_COMPACT`, `ARRAY_DISTINCT`, etc.).
+pub(super) fn eval_unary_variant_transform<S>(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+    len: usize,
+    fn_name: &str,
+    mut state: S,
+    mut transform: impl FnMut(
+        VariantRef<'_>,
+        &mut VariantBuilder,
+        &mut S,
+        Option<&mut VariantVectorBuilder>,
+    ) -> exn::Result<(), FunctionError>,
+) -> exn::Result<Vector, FunctionError> {
+    if len == 0
+        || active.is_some_and(|s| s.active_count() == 0)
+        || arg.data_type() == DataType::Null
+    {
+        return Ok(Vector::new_null(DataType::Variant, len));
+    }
+    if let Some(value) = arg.broadcast_value() {
+        if value.is_null() {
+            return Ok(Vector::new_null(DataType::Variant, len));
+        }
+        let ScalarValue::Variant(v) = value else {
+            exn::bail!(FunctionError::type_mismatch(format!(
+                "{fn_name} expects Variant, got {}",
+                value.data_type()
+            )));
+        };
+        let mut vb = VariantBuilder::new();
+        transform(v.as_ref(), &mut vb, &mut state, None)?;
+        let out_v = vb.finish().map_err(FunctionError::from_ir)?;
+        goose_vector::eval_memory::try_reserve_eval_bytes(out_v.as_bytes().len())
+            .map_err(FunctionError::from_vector)?;
+        return Ok(Vector::new_constant(ScalarValue::Variant(out_v), len));
+    }
+    let mut out =
+        VariantVectorBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
+    let mut vb = VariantBuilder::new();
+    for row in 0..len {
+        if active.is_some_and(|s| !s.is_selected(row)) {
+            out.append_null();
+            continue;
+        }
+        let Some(v) = arg.variant_at(row) else {
+            out.append_null();
+            continue;
+        };
+        vb.clear();
+        transform(v, &mut vb, &mut state, Some(&mut out))?;
+        out.try_append_builder(&mut vb)
+            .map_err(FunctionError::from_vector)?;
+    }
+    Ok(Vector::Flat(
+        out.try_finish().map_err(FunctionError::from_vector)?,
+    ))
+}
 
 pub(crate) fn eval_map(
     keys: &Vector,
@@ -123,30 +226,7 @@ pub(crate) fn eval_make_array(
         builder.clear();
         builder.begin_array();
         for arg in args {
-            // Borrow variable-width payloads directly from the input column.
-            match arg.decoded_row(row) {
-                None => {
-                    builder.add_json_null();
-                    continue;
-                }
-                Some(goose_vector::DecodedRow::Constant(v)) => builder.add_scalar(v),
-                Some(goose_vector::DecodedRow::Flat(
-                    FlatVector::Utf8 { views, buffers, .. },
-                    i,
-                )) => builder.add_string(views[i].as_str(buffers)),
-                Some(goose_vector::DecodedRow::Flat(
-                    FlatVector::Binary { views, buffers, .. },
-                    i,
-                )) => builder.add_binary(views[i].0.as_bytes(buffers)),
-                Some(goose_vector::DecodedRow::Flat(
-                    FlatVector::Variant { slices, arena, .. },
-                    i,
-                )) => builder.add_value(slices[i].as_variant(arena.as_slice())),
-                Some(goose_vector::DecodedRow::Flat(flat, i)) => {
-                    builder.add_scalar(&flat.get_scalar(i))
-                }
-            }
-            .map_err(FunctionError::from_ir)?;
+            append_row_to_variant(arg, row, &mut builder)?;
         }
         builder.end_array().map_err(FunctionError::from_ir)?;
         out.try_append_builder(&mut builder)
@@ -155,17 +235,6 @@ pub(crate) fn eval_make_array(
     Ok(Vector::Flat(
         out.try_finish().map_err(FunctionError::from_vector)?,
     ))
-}
-
-fn text_at(v: &Vector, row: usize) -> exn::Result<Option<&str>, FunctionError> {
-    match v.decoded_row(row) {
-        None => Ok(None),
-        Some(goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i)) => {
-            Ok(Some(views[i].as_str(buffers)))
-        }
-        Some(goose_vector::DecodedRow::Constant(ScalarValue::Utf8(s))) => Ok(Some(s)),
-        _ => exn::bail!(FunctionError::type_mismatch("Expected UTF-8 string")),
-    }
 }
 
 pub(crate) fn eval_string_split(
@@ -311,7 +380,7 @@ fn json_entries(s: &str) -> usize {
 }
 
 /// `PARSE_JSON(str)` (`strict = true`) and `TRY_PARSE_JSON(str)` (`strict = false`).
-pub fn eval_parse_json(
+pub(crate) fn eval_parse_json(
     arg: &Vector,
     active: Option<&SelectivityVector>,
     strict: bool,
@@ -339,7 +408,7 @@ pub fn eval_parse_json(
                 value.data_type()
             )));
         };
-        let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
+        let mut scratch = EvalScratchGuard::default();
         if goose_vector::eval_memory::is_active() {
             scratch
                 .try_reserve_total(VariantVectorBuilder::row_workspace(
@@ -407,7 +476,7 @@ pub fn eval_parse_json(
 
 /// `TO_JSON(variant_or_scalar)` -> UTF-8 JSON text (`JsonNull` -> `"null"`, SQL `NULL` -> SQL
 /// `NULL`).
-pub fn eval_to_json(
+pub(crate) fn eval_to_json(
     arg: &Vector,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {
@@ -503,7 +572,7 @@ fn write_json(
 ) -> exn::Result<(), FunctionError> {
     scratch.clear();
     if goose_vector::eval_memory::is_active() {
-        let bytes = json_bytes(value);
+        let bytes = variant_json_bytes(value);
         guard
             .try_reserve_total(bytes)
             .map_err(FunctionError::from_vector)?;
@@ -644,48 +713,26 @@ fn path_workspace(path: &str) -> exn::Result<EvalScratchGuard, FunctionError> {
     Ok(guard)
 }
 
-// Use the serializer itself to include escaping and decimal expansion.
-fn json_bytes(value: VariantRef<'_>) -> usize {
-    struct Length(usize);
-    impl std::fmt::Write for Length {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            self.0 = self.0.saturating_add(s.len());
-            Ok(())
-        }
-    }
-    let mut len = Length(0);
-    goose_ir::variant::json::write_variant_json_to(value, &mut len)
-        .expect("counting bytes cannot fail");
-    len.0
-}
-
-fn display_bytes(value: VariantRef<'_>) -> usize {
-    match value {
-        VariantRef::Binary(b) => b.len().saturating_mul(2),
-        VariantRef::String(s) => s.len(),
-        VariantRef::Object(_) | VariantRef::Array(_) => json_bytes(value),
-        _ => 352,
-    }
-}
-
 fn admit_format(
     value: VariantRef<'_>,
     scratch: &mut String,
     guard: &mut EvalScratchGuard,
 ) -> exn::Result<(), FunctionError> {
-    if goose_vector::eval_memory::is_active() && !matches!(value, VariantRef::String(_)) {
-        let bytes = display_bytes(value);
-        guard
-            .try_reserve_total(bytes)
-            .map_err(FunctionError::from_vector)?;
-        scratch.clear();
-        scratch.reserve_exact(bytes);
+    if goose_vector::eval_memory::is_active() {
+        let bytes = variant_scratch_bytes(value);
+        if bytes > 0 {
+            guard
+                .try_reserve_total(bytes)
+                .map_err(FunctionError::from_vector)?;
+            scratch.clear();
+            scratch.reserve_exact(bytes);
+        }
     }
     Ok(())
 }
 
 /// Reads scalar JSON text or Variant values using a strict rooted path.
-pub fn eval_json_extract_scalar(
+pub(crate) fn eval_json_extract_scalar(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     _out: &DataType,
@@ -697,7 +744,7 @@ pub fn eval_json_extract_scalar(
     {
         return Ok(Vector::new_null(DataType::Utf8, len));
     }
-    let mut parse_guard = goose_vector::eval_memory::EvalScratchGuard::default();
+    let mut parse_guard = EvalScratchGuard::default();
     let parse_text = match args[0].data_type() {
         DataType::Utf8 => true,
         DataType::Variant => false,
@@ -794,7 +841,7 @@ fn eval_lookup<'a>(v: VariantRef<'a>, key: LookupKey<'_>) -> Option<VariantRef<'
 
 /// Evaluates `VARIANT_GET`, `VARIANT_GET_STR`, `VARIANT_GET_FIELD`, `VARIANT_GET_FIELD_STR`,
 /// `JSON_EXTRACT`, and `JSON_EXTRACT_STRING`.
-pub fn eval_variant_get(
+pub(crate) fn eval_variant_get(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     as_str: bool,
@@ -917,7 +964,7 @@ fn constant_lookup(
         && let Some(v) = found
     {
         let bytes = if text {
-            display_bytes(v)
+            variant_display_bytes(v)
         } else {
             v.encoded_size_upper_bound()
         };
@@ -1107,7 +1154,7 @@ fn prepare_variant_unary<'a>(
 }
 
 /// `VARIANT_TYPEOF(v)` -> UTF-8 runtime type tag name.
-pub fn eval_variant_typeof(
+pub(crate) fn eval_variant_typeof(
     arg: &Vector,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {
@@ -1146,7 +1193,7 @@ pub fn eval_variant_typeof(
 }
 
 /// `ARRAY_LENGTH(v)` -> `Int64` element count for Variant arrays, SQL `NULL` otherwise.
-pub fn eval_array_length(
+pub(crate) fn eval_array_length(
     arg: &Vector,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {
@@ -1205,7 +1252,7 @@ fn build_object_keys_array<'a>(
 }
 
 /// `OBJECT_KEYS(v)` -> `Variant` array of sorted UTF-8 object keys, SQL `NULL` for non-objects.
-pub fn eval_object_keys(
+pub(crate) fn eval_object_keys(
     arg: &Vector,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {
@@ -1218,7 +1265,7 @@ pub fn eval_object_keys(
         VariantSource::Const(v) => {
             let scalar = match v.as_ref() {
                 VariantRef::Object(obj) => {
-                    let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
+                    let mut scratch = EvalScratchGuard::default();
                     scratch
                         .try_reserve_total(VariantVectorBuilder::row_workspace(
                             obj.iter().map(|(k, _)| k.len()).sum(),
@@ -1272,7 +1319,7 @@ pub fn eval_object_keys(
 
 /// `IS_NULL_VALUE(v)` -> `true` for JSON `null` (`VariantRef::JsonNull`), `false` for non-null
 /// Variant values, SQL `NULL` for SQL `NULL`.
-pub fn eval_is_null_value(
+pub(crate) fn eval_is_null_value(
     arg: &Vector,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {

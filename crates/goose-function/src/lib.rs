@@ -16,29 +16,20 @@
 //! `eval_range` zone-map interval propagation, and two-phase `UntypedExpr -> type_check -> Expr`.
 
 pub mod aggr;
-pub mod arith;
-pub mod cast;
 pub mod check;
-pub mod cmp;
 pub mod common_type;
-pub mod crypto;
-pub mod error;
-mod interval;
+mod crypto;
+mod error;
 pub mod kernels;
-mod like;
-pub mod overload;
-pub mod range;
-mod regex;
+mod math;
+mod overload;
+mod range;
 pub mod registry;
 pub mod string;
 pub mod temporal;
-mod temporal_format;
 pub mod variant;
-mod variant_ops;
-pub mod vectorize;
+mod vectorize;
 
-pub use aggr::AggregateDescriptor;
-pub use aggr::WindowDescriptor;
 pub use check::coerce_to;
 pub use check::type_check;
 pub use check::type_check_expr;
@@ -46,47 +37,105 @@ pub use check::type_check_window;
 pub use error::FunctionError;
 pub use kernels::MAX_STRING_BYTES;
 pub use kernels::cast_vector;
-pub use kernels::cast_vector_with_active;
 pub use kernels::constant_matches_between;
-pub use kernels::convert_string_case;
-pub use kernels::eval_abs;
 pub use kernels::eval_between_selection;
-pub use kernels::eval_binary;
-pub use kernels::eval_cmp_selection;
+pub use kernels::eval_cast;
 pub use kernels::eval_cmp_selection_with_active;
 pub use kernels::eval_comparison;
-pub use kernels::eval_extract_year;
+pub use kernels::eval_distinct;
+pub use kernels::eval_distinct_selection;
 pub use kernels::eval_is_null;
-pub use kernels::eval_string_length;
-pub use kernels::eval_string_upper_lower;
-pub use kernels::eval_unary_neg;
-pub use kernels::eval_unary_not;
+pub use kernels::eval_try_cast;
 pub use kernels::hash_key_column;
 pub use kernels::hash_key_row;
 pub use kernels::hash_vector;
 pub use kernels::select_boolean;
-pub use kernels::try_cast_vector;
 pub use range::eval_expr_range;
 pub use range::eval_expr_range_with;
-pub use regex::CompiledRegexMatcher;
-pub use regex::regex_matches_each;
 pub use registry::BinaryOpEntry;
+pub use registry::DictPolicy;
 pub use registry::FuncRegistry;
-pub use registry::FunctionSig;
 pub use registry::ScalarFuncEntry;
 pub use registry::UnaryOpEntry;
-pub use registry::single_row_batch;
 pub use string::CompiledLikeMatcher;
-pub use vectorize::vectorize_1;
-pub use vectorize::vectorize_1_fallible;
-pub use vectorize::vectorize_1_nullable;
-pub use vectorize::vectorize_1_nullable_fallible;
-pub use vectorize::vectorize_2;
-pub use vectorize::vectorize_2_fallible;
-pub use vectorize::vectorize_2_nullable;
-pub use vectorize::vectorize_2_nullable_fallible;
-pub use vectorize::vectorize_3;
-pub use vectorize::vectorize_3_fallible;
+pub use string::CompiledRegexMatcher;
+pub use string::regex_matches_each;
+
+/// Internal hooks exposed strictly for integration tests under the `test-utils` feature.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod test_utils {
+    pub use crate::kernels::convert_string_case;
+    pub use crate::kernels::eval_abs;
+    pub use crate::kernels::eval_binary;
+    pub use crate::kernels::eval_bit_not;
+    pub use crate::kernels::eval_cmp_selection;
+    pub use crate::kernels::eval_comparison_with_active;
+    pub use crate::kernels::eval_string_length;
+    pub use crate::kernels::eval_string_upper_lower;
+    pub use crate::kernels::eval_unary_neg;
+    pub use crate::kernels::try_adjusted_decimal_product;
+    pub use crate::kernels::try_cast_vector;
+    pub use crate::overload::resolve as resolve_overload;
+    pub use crate::vectorize::vectorize_1;
+    pub use crate::vectorize::vectorize_1_fallible;
+    pub use crate::vectorize::vectorize_1_nullable;
+    pub use crate::vectorize::vectorize_1_nullable_fallible;
+    pub use crate::vectorize::vectorize_2;
+    pub use crate::vectorize::vectorize_2_fallible;
+    pub use crate::vectorize::vectorize_2_nullable;
+    pub use crate::vectorize::vectorize_2_nullable_fallible;
+    pub use crate::vectorize::vectorize_3_fallible;
+
+    pub fn cast_vector_with_active(
+        vec: &goose_vector::Vector,
+        active: Option<&goose_vector::Bitmap>,
+        target: &goose_ir::DataType,
+        try_mode: bool,
+    ) -> exn::Result<goose_vector::Vector, goose_vector::VectorError> {
+        crate::kernels::cast_vector_with_active(vec, active, target, try_mode)
+    }
+
+    pub fn validate_try_operand(
+        expr: &goose_ir::UntypedExpr,
+    ) -> exn::Result<(), crate::FunctionError> {
+        crate::check::validate_try_operand(expr)
+    }
+
+    pub fn eval_unary_not(
+        vec: &goose_vector::Vector,
+    ) -> exn::Result<goose_vector::Vector, goose_vector::VectorError> {
+        crate::kernels::eval_unary_not(vec)
+    }
+
+    pub fn eval_extract_year(
+        vec: &goose_vector::Vector,
+    ) -> exn::Result<goose_vector::Vector, crate::FunctionError> {
+        crate::temporal::eval_extract_year_dense(vec)
+    }
+
+    pub fn eval_octet_length(
+        vec: &goose_vector::Vector,
+        active: Option<&goose_vector::Bitmap>,
+    ) -> exn::Result<goose_vector::Vector, goose_vector::VectorError> {
+        crate::kernels::eval_octet_length(vec, active)
+    }
+
+    pub fn eval_string_length_with_active(
+        vec: &goose_vector::Vector,
+        active: Option<&goose_vector::Bitmap>,
+    ) -> exn::Result<goose_vector::Vector, goose_vector::VectorError> {
+        crate::kernels::eval_string_length_with_active(vec, active)
+    }
+
+    pub fn eval_string_upper_lower_with_active(
+        vec: &goose_vector::Vector,
+        upper: bool,
+        active: Option<&goose_vector::Bitmap>,
+    ) -> exn::Result<goose_vector::Vector, goose_vector::VectorError> {
+        crate::kernels::eval_string_upper_lower_with_active(vec, upper, active)
+    }
+}
 
 /// Whether a registered scalar function never errors on valid typed inputs.
 pub fn scalar_is_total(func: goose_ir::ScalarFunc) -> bool {

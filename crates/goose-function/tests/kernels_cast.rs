@@ -15,8 +15,8 @@
 use std::sync::Arc;
 
 use goose_function::kernels::cast_vector;
-use goose_function::kernels::cast_vector_with_active;
 use goose_function::kernels::try_cast_vector;
+use goose_function::test_utils::cast_vector_with_active;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::AlignedBuffer;

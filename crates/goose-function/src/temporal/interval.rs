@@ -25,8 +25,8 @@ use goose_vector::NullRange;
 use goose_vector::OrderedF32;
 use goose_vector::OrderedF64;
 
-use crate::regex::literal_regex;
 use crate::string::LiteralPattern;
+use crate::string::literal_regex;
 
 fn bool_range(can_be_false: bool, can_be_true: bool, contains_null: bool) -> DataRange {
     match (can_be_false, can_be_true) {
@@ -434,11 +434,7 @@ pub(crate) fn eval_range_cast(arg: &DataRange, target: &DataType) -> Option<Data
         && (target.is_integer() || target.is_float() || matches!(target, DataType::Decimal(..))))
         || matches!(
             (&source, target),
-            (
-                DataType::Int32,
-                DataType::Int64 | DataType::Float64 | DataType::Decimal(..)
-            ) | (DataType::Int64, DataType::Float64 | DataType::Decimal(..))
-                | (DataType::Float32, DataType::Float64)
+            (DataType::Float32, DataType::Float64)
                 | (
                     DataType::Date32,
                     DataType::TimestampMicros | DataType::Int32 | DataType::Int64

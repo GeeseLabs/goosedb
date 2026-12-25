@@ -34,7 +34,125 @@ pub fn approx_distinct_precision(error: f64) -> Option<u8> {
 pub struct AggregateDescriptor {
     pub func: AggFunc,
     pub name: &'static str,
-    pub nullable: bool,
+    pub sql_callable: bool,
+    pub aliases: &'static [&'static str],
+}
+
+fn resolve_aggregate_return_type(
+    func: AggFunc,
+    name: &'static str,
+    arg_types: &[DataType],
+) -> exn::Result<DataType, FunctionError> {
+    match func {
+        AggFunc::Count => {
+            if arg_types.len() > 1 {
+                exn::bail!(FunctionError::invalid_sql("COUNT expects 0 or 1 argument"));
+            }
+            Ok(DataType::Int64)
+        }
+        AggFunc::Sum => {
+            let [arg] = arg_types else {
+                exn::bail!(FunctionError::invalid_sql("SUM requires 1 argument"));
+            };
+            match arg {
+                DataType::Decimal(_, s) => Ok(DataType::Decimal(38, *s)),
+                dt if dt.is_signed_integer() => Ok(DataType::Int64),
+                dt if dt.is_unsigned_integer() => Ok(DataType::UInt64),
+                DataType::Float32 | DataType::Float64 => Ok(DataType::Float64),
+                DataType::Null => Ok(DataType::Null),
+                other => exn::bail!(FunctionError::type_mismatch(format!(
+                    "SUM does not support argument type {other}"
+                ))),
+            }
+        }
+        AggFunc::Min | AggFunc::Max => {
+            let [arg] = arg_types else {
+                exn::bail!(FunctionError::invalid_sql(format!(
+                    "{name} requires 1 argument"
+                )));
+            };
+            Ok(arg.clone())
+        }
+        AggFunc::AnyValue if arg_types.len() == 1 => Ok(arg_types[0].clone()),
+        AggFunc::ArgMax | AggFunc::ArgMin if arg_types.len() == 2 => Ok(arg_types[0].clone()),
+        AggFunc::BoolAnd | AggFunc::BoolOr
+            if matches!(arg_types, [DataType::Boolean | DataType::Null]) =>
+        {
+            Ok(DataType::Boolean)
+        }
+        AggFunc::StringAgg
+            if matches!(
+                arg_types,
+                [DataType::Utf8] | [DataType::Utf8, DataType::Utf8]
+            ) =>
+        {
+            Ok(DataType::Utf8)
+        }
+        AggFunc::ArrayAgg if arg_types.len() == 1 => Ok(DataType::Variant),
+        AggFunc::JsonObjectAgg if matches!(arg_types, [DataType::Utf8 | DataType::Null, _]) => {
+            Ok(DataType::Variant)
+        }
+        AggFunc::ApproxCountDistinct if matches!(arg_types, [_] | [_, DataType::Float64]) => {
+            Ok(DataType::Int64)
+        }
+        AggFunc::ApproxPercentile | AggFunc::ApproxQuantile if matches!(arg_types, [t, DataType::Float64] if t.is_numeric() || *t == DataType::Null) => {
+            Ok(DataType::Float64)
+        }
+        AggFunc::ApproxQuantiles
+            if matches!(
+                arg_types,
+                [t, DataType::Variant | DataType::Null]
+                    if t.is_numeric() || *t == DataType::Null
+            ) =>
+        {
+            Ok(DataType::Variant)
+        }
+        AggFunc::BitAndAgg | AggFunc::BitOrAgg | AggFunc::BitXorAgg if matches!(arg_types, [t] if t.is_integer() || *t == DataType::Null) => {
+            Ok(arg_types[0].clone())
+        }
+        AggFunc::Median if matches!(arg_types, [DataType::Date32 | DataType::TimestampMicros]) => {
+            Ok(arg_types[0].clone())
+        }
+        AggFunc::Median if matches!(arg_types, [t] if t.is_numeric() || *t == DataType::Null) => {
+            Ok(DataType::Float64)
+        }
+        AggFunc::Mode if arg_types.len() == 1 => Ok(arg_types[0].clone()),
+        AggFunc::PercentileDisc if matches!(arg_types, [_, DataType::Float64]) => {
+            Ok(arg_types[0].clone())
+        }
+        AggFunc::PercentileCont if matches!(arg_types, [t, DataType::Float64] if t.is_numeric() || *t == DataType::Null) => {
+            Ok(DataType::Float64)
+        }
+        AggFunc::Avg | AggFunc::StddevSamp | AggFunc::StddevSampCentered => {
+            let [arg] = arg_types else {
+                exn::bail!(FunctionError::invalid_sql(format!(
+                    "{name} requires 1 argument"
+                )));
+            };
+            if !arg.is_numeric() && *arg != DataType::Null {
+                exn::bail!(FunctionError::type_mismatch(format!(
+                    "{name} does not support argument type {arg}"
+                )));
+            }
+            Ok(DataType::Float64)
+        }
+        f if f.uses_moments() => {
+            let arity = if f.uses_pairs() { 2 } else { 1 };
+            if arg_types.len() != arity
+                || !arg_types
+                    .iter()
+                    .all(|t| t.is_numeric() || *t == DataType::Null)
+            {
+                exn::bail!(FunctionError::invalid_sql(format!(
+                    "{name} expects {arity} numeric arguments"
+                )));
+            }
+            Ok(DataType::Float64)
+        }
+        _ => exn::bail!(FunctionError::invalid_sql(format!(
+            "Invalid arguments for {name}"
+        ))),
+    }
 }
 
 impl AggregateDescriptor {
@@ -42,123 +160,7 @@ impl AggregateDescriptor {
         &self,
         arg_types: &[DataType],
     ) -> exn::Result<DataType, FunctionError> {
-        match self.func {
-            AggFunc::Count => {
-                if arg_types.len() > 1 {
-                    exn::bail!(FunctionError::invalid_sql("COUNT expects 0 or 1 argument"));
-                }
-                Ok(DataType::Int64)
-            }
-            AggFunc::Sum => {
-                let [arg] = arg_types else {
-                    exn::bail!(FunctionError::invalid_sql("SUM requires 1 argument"));
-                };
-                match arg {
-                    DataType::Decimal(_, s) => Ok(DataType::Decimal(38, *s)),
-                    dt if dt.is_signed_integer() => Ok(DataType::Int64),
-                    dt if dt.is_unsigned_integer() => Ok(DataType::UInt64),
-                    DataType::Float32 | DataType::Float64 => Ok(DataType::Float64),
-                    DataType::Null => Ok(DataType::Null),
-                    other => exn::bail!(FunctionError::type_mismatch(format!(
-                        "SUM does not support argument type {other}"
-                    ))),
-                }
-            }
-            AggFunc::Min | AggFunc::Max => {
-                let [arg] = arg_types else {
-                    exn::bail!(FunctionError::invalid_sql(format!(
-                        "{} requires 1 argument",
-                        self.name
-                    )));
-                };
-                Ok(arg.clone())
-            }
-            AggFunc::AnyValue if arg_types.len() == 1 => Ok(arg_types[0].clone()),
-            AggFunc::ArgMax | AggFunc::ArgMin if arg_types.len() == 2 => Ok(arg_types[0].clone()),
-            AggFunc::BoolAnd | AggFunc::BoolOr
-                if matches!(arg_types, [DataType::Boolean | DataType::Null]) =>
-            {
-                Ok(DataType::Boolean)
-            }
-            AggFunc::StringAgg
-                if matches!(
-                    arg_types,
-                    [DataType::Utf8] | [DataType::Utf8, DataType::Utf8]
-                ) =>
-            {
-                Ok(DataType::Utf8)
-            }
-            AggFunc::ArrayAgg if arg_types.len() == 1 => Ok(DataType::Variant),
-            AggFunc::JsonObjectAgg if matches!(arg_types, [DataType::Utf8 | DataType::Null, _]) => {
-                Ok(DataType::Variant)
-            }
-            AggFunc::ApproxCountDistinct if matches!(arg_types, [_] | [_, DataType::Float64]) => {
-                Ok(DataType::Int64)
-            }
-            AggFunc::ApproxPercentile | AggFunc::ApproxQuantile if matches!(arg_types, [t, DataType::Float64] if t.is_numeric() || *t == DataType::Null) => {
-                Ok(DataType::Float64)
-            }
-            AggFunc::ApproxQuantiles
-                if matches!(
-                    arg_types,
-                    [t, DataType::Variant | DataType::Null]
-                        if t.is_numeric() || *t == DataType::Null
-                ) =>
-            {
-                Ok(DataType::Variant)
-            }
-            AggFunc::BitAndAgg | AggFunc::BitOrAgg | AggFunc::BitXorAgg if matches!(arg_types, [t] if t.is_integer() || *t == DataType::Null) => {
-                Ok(arg_types[0].clone())
-            }
-            AggFunc::Median
-                if matches!(arg_types, [DataType::Date32 | DataType::TimestampMicros]) =>
-            {
-                Ok(arg_types[0].clone())
-            }
-            AggFunc::Median if matches!(arg_types, [t] if t.is_numeric() || *t == DataType::Null) => {
-                Ok(DataType::Float64)
-            }
-            AggFunc::Mode if arg_types.len() == 1 => Ok(arg_types[0].clone()),
-            AggFunc::PercentileDisc if matches!(arg_types, [_, DataType::Float64]) => {
-                Ok(arg_types[0].clone())
-            }
-            AggFunc::PercentileCont if matches!(arg_types, [t, DataType::Float64] if t.is_numeric() || *t == DataType::Null) => {
-                Ok(DataType::Float64)
-            }
-            f if f.uses_moments() => {
-                let arity = if f.uses_pairs() { 2 } else { 1 };
-                if arg_types.len() != arity
-                    || !arg_types
-                        .iter()
-                        .all(|t| t.is_numeric() || *t == DataType::Null)
-                {
-                    exn::bail!(FunctionError::invalid_sql(format!(
-                        "{} expects {arity} numeric arguments",
-                        self.name
-                    )));
-                }
-                Ok(DataType::Float64)
-            }
-            AggFunc::Avg | AggFunc::StddevSamp => {
-                let [arg] = arg_types else {
-                    exn::bail!(FunctionError::invalid_sql(format!(
-                        "{} requires 1 argument",
-                        self.name
-                    )));
-                };
-                if !arg.is_numeric() && *arg != DataType::Null {
-                    exn::bail!(FunctionError::type_mismatch(format!(
-                        "{} does not support argument type {arg}",
-                        self.name
-                    )));
-                }
-                Ok(DataType::Float64)
-            }
-            _ => exn::bail!(FunctionError::invalid_sql(format!(
-                "Invalid arguments for {}",
-                self.name
-            ))),
-        }
+        resolve_aggregate_return_type(self.func, self.name, arg_types)
     }
 
     /// Canonical partial-aggregate state schema for two-phase / distributed aggregation.
@@ -223,7 +225,16 @@ impl AggregateDescriptor {
 pub struct WindowDescriptor {
     pub func: WindowFunc,
     pub name: &'static str,
-    pub nullable: bool,
+    pub aliases: &'static [&'static str],
+}
+
+fn require_window_integer_arg(arg: &DataType, message: &str) -> exn::Result<(), FunctionError> {
+    if !arg.is_integer() && *arg != DataType::Null {
+        exn::bail!(FunctionError::type_mismatch(format!(
+            "{message}, got {arg}"
+        )));
+    }
+    Ok(())
 }
 
 impl WindowDescriptor {
@@ -231,6 +242,9 @@ impl WindowDescriptor {
         &self,
         arg_types: &[DataType],
     ) -> exn::Result<DataType, FunctionError> {
+        if let Some(agg) = self.func.aggregate() {
+            return resolve_aggregate_return_type(agg, self.name, arg_types);
+        }
         match self.func {
             WindowFunc::Lag | WindowFunc::Lead if (1..=3).contains(&arg_types.len()) => {
                 Ok(arg_types[0].clone())
@@ -238,28 +252,27 @@ impl WindowDescriptor {
             WindowFunc::FirstValue | WindowFunc::LastValue if arg_types.len() == 1 => {
                 Ok(arg_types[0].clone())
             }
-            WindowFunc::NthValue if matches!(arg_types, [_, DataType::Int64 | DataType::Null]) => {
-                Ok(arg_types[0].clone())
+            WindowFunc::NthValue => {
+                let [value, nth] = arg_types else {
+                    exn::bail!(FunctionError::invalid_sql(format!(
+                        "Invalid number of arguments to {}",
+                        self.name
+                    )));
+                };
+                require_window_integer_arg(nth, "NTH_VALUE index must be an integer")?;
+                Ok(value.clone())
             }
-            WindowFunc::Lag
-            | WindowFunc::Lead
-            | WindowFunc::FirstValue
-            | WindowFunc::LastValue
-            | WindowFunc::NthValue => {
+            WindowFunc::Lag | WindowFunc::Lead | WindowFunc::FirstValue | WindowFunc::LastValue => {
                 exn::bail!(FunctionError::invalid_sql(format!(
                     "Invalid number of arguments to {}",
                     self.name
                 )))
             }
             WindowFunc::Ntile => {
-                let [arg] = arg_types else {
+                let [buckets] = arg_types else {
                     exn::bail!(FunctionError::invalid_sql("NTILE requires 1 argument"));
                 };
-                if !arg.is_integer() && *arg != DataType::Null {
-                    exn::bail!(FunctionError::type_mismatch(format!(
-                        "NTILE requires an integer bucket count, got {arg}"
-                    )));
-                }
+                require_window_integer_arg(buckets, "NTILE requires an integer bucket count")?;
                 Ok(DataType::Int64)
             }
             WindowFunc::PercentRank | WindowFunc::CumeDist => {
@@ -280,56 +293,7 @@ impl WindowDescriptor {
                 }
                 Ok(DataType::Int64)
             }
-            WindowFunc::Count => {
-                if arg_types.len() > 1 {
-                    exn::bail!(FunctionError::invalid_sql("COUNT expects 0 or 1 argument"));
-                }
-                Ok(DataType::Int64)
-            }
-            WindowFunc::Sum => {
-                let [arg] = arg_types else {
-                    exn::bail!(FunctionError::invalid_sql("SUM requires 1 argument"));
-                };
-                match arg {
-                    DataType::Decimal(_, s) => Ok(DataType::Decimal(38, *s)),
-                    dt if dt.is_signed_integer() => Ok(DataType::Int64),
-                    dt if dt.is_unsigned_integer() => Ok(DataType::UInt64),
-                    DataType::Float32 | DataType::Float64 => Ok(DataType::Float64),
-                    DataType::Null => Ok(DataType::Null),
-                    other => exn::bail!(FunctionError::type_mismatch(format!(
-                        "Unsupported window argument {other} for SUM"
-                    ))),
-                }
-            }
-            WindowFunc::Avg
-            | WindowFunc::StddevSamp
-            | WindowFunc::SkewnessSamp
-            | WindowFunc::SkewnessPop
-            | WindowFunc::KurtosisSamp
-            | WindowFunc::KurtosisPop => {
-                let [arg] = arg_types else {
-                    exn::bail!(FunctionError::invalid_sql(format!(
-                        "{} requires 1 argument",
-                        self.name
-                    )));
-                };
-                if !arg.is_numeric() && *arg != DataType::Null {
-                    exn::bail!(FunctionError::type_mismatch(format!(
-                        "Unsupported window argument {arg} for {}",
-                        self.name
-                    )));
-                }
-                Ok(DataType::Float64)
-            }
-            WindowFunc::Min | WindowFunc::Max => {
-                let [arg] = arg_types else {
-                    exn::bail!(FunctionError::invalid_sql(format!(
-                        "{} requires 1 argument",
-                        self.name
-                    )));
-                };
-                Ok(arg.clone())
-            }
+            _ => unreachable!("aggregate-backed window functions are handled above"),
         }
     }
 }

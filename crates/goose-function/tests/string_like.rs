@@ -18,12 +18,6 @@ use goose_function::CompiledLikeMatcher;
 use goose_function::FuncRegistry;
 use goose_function::FunctionError;
 use goose_function::string::LiteralLikeMatcher;
-use goose_function::string::eval_generic_string_func;
-use goose_function::string::eval_hex;
-use goose_function::string::eval_length;
-use goose_function::string::eval_octet_length;
-use goose_function::string::eval_unhex;
-use goose_function::string::eval_upper_lower;
 use goose_function::string::match_literal_like;
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
@@ -172,8 +166,16 @@ fn mixed_case_conversion_preserves_expansions_and_context() {
     }
     input.append_null();
     let input = Vector::Flat(input.finish());
+    let reg = FuncRegistry::get();
     for upper in [true, false] {
-        let result = eval_upper_lower(&input, upper, None).unwrap();
+        let func = if upper {
+            ScalarFunc::Upper
+        } else {
+            ScalarFunc::Lower
+        };
+        let result = reg
+            .eval_scalar(func, &[&input], None, &DataType::Utf8, input.len())
+            .unwrap();
         for (i, s) in values.iter().enumerate() {
             let expected = if upper {
                 s.to_uppercase()
@@ -286,15 +288,16 @@ fn slices_propagate_dictionary_nulls_arguments_and_selection() {
     .unwrap();
     let start = Vector::new_constant(ScalarValue::Int64(2), 5);
     let mask = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, true, true, true, false]));
+    let reg = FuncRegistry::get();
     for (func, expected) in [(ScalarFunc::Left, "é字"), (ScalarFunc::Right, "符😀")] {
-        let out =
-            eval_generic_string_func(func, &[&text, &length], Some(&mask), &DataType::Utf8, 5)
-                .unwrap();
+        let out = reg
+            .eval_scalar(func, &[&text, &length], Some(&mask), &DataType::Utf8, 5)
+            .unwrap();
         assert_eq!(out.get_scalar(0), ScalarValue::Utf8(expected.into()));
         assert!((1..5).all(|i| out.is_null(i)));
     }
     let eval = |args: &[&Vector]| {
-        eval_generic_string_func(ScalarFunc::Substring, args, Some(&mask), &DataType::Utf8, 5)
+        reg.eval_scalar(ScalarFunc::Substring, args, Some(&mask), &DataType::Utf8, 5)
             .unwrap()
     };
     let out = eval(&[&text, &start, &length]);
@@ -318,27 +321,52 @@ fn text_and_binary_kernels_use_unicode_rules_and_skip_inactive_errors() {
         &strings.map(|s| ScalarValue::Utf8(s.to_owned())),
     )
     .unwrap();
-    let upper = eval_upper_lower(&text, true, None).unwrap();
-    let lower = eval_upper_lower(&text, false, None).unwrap();
+    let reg = FuncRegistry::get();
+    let len = strings.len();
+    let upper = reg
+        .eval_scalar(ScalarFunc::Upper, &[&text], None, &DataType::Utf8, len)
+        .unwrap();
+    let lower = reg
+        .eval_scalar(ScalarFunc::Lower, &[&text], None, &DataType::Utf8, len)
+        .unwrap();
     assert_eq!(upper.get_scalar(1), ScalarValue::Utf8("STRASSE".to_owned()));
     assert_eq!(lower.get_scalar(2), ScalarValue::Utf8("ος".to_owned()));
-    let lengths = eval_length(&text, None).unwrap();
-    let octets = eval_octet_length(&text, None).unwrap();
+    let lengths = reg
+        .eval_scalar(ScalarFunc::Length, &[&text], None, &DataType::Int32, len)
+        .unwrap();
+    let octets = reg
+        .eval_scalar(
+            ScalarFunc::OctetLength,
+            &[&text],
+            None,
+            &DataType::Int32,
+            len,
+        )
+        .unwrap();
     assert_eq!(lengths.get_scalar(1), ScalarValue::Int32(6));
     assert_eq!(octets.get_scalar(1), ScalarValue::Int32(7));
-    let pattern = Vector::new_constant(ScalarValue::Utf8("%ß%".to_owned()), strings.len());
-    let like = eval_generic_string_func(
-        ScalarFunc::Like,
-        &[&text, &pattern],
-        None,
-        &DataType::Boolean,
-        strings.len(),
-    )
-    .unwrap();
+    let pattern = Vector::new_constant(ScalarValue::Utf8("%ß%".to_owned()), len);
+    let like = reg
+        .eval_scalar(
+            ScalarFunc::Like,
+            &[&text, &pattern],
+            None,
+            &DataType::Boolean,
+            len,
+        )
+        .unwrap();
     assert_eq!(like.get_scalar(1), ScalarValue::Boolean(true));
     assert_eq!(like.get_scalar(0), ScalarValue::Boolean(false));
     let masked = SelectivityVector::from_bitmap(Bitmap::from_bools(&[false, false, false, true]));
-    let hex = eval_hex(&text, Some(&masked)).unwrap();
+    let hex = reg
+        .eval_scalar(
+            ScalarFunc::Hex,
+            &[&text],
+            Some(&masked),
+            &DataType::Utf8,
+            len,
+        )
+        .unwrap();
     assert_eq!(hex.get_scalar(3), ScalarValue::Utf8("C3A9".to_owned()));
     assert!(hex.is_null(0));
     let decode = Vector::from_scalars(
@@ -351,7 +379,15 @@ fn text_and_binary_kernels_use_unicode_rules_and_skip_inactive_errors() {
         ],
     )
     .unwrap();
-    let binary = eval_unhex(&decode, Some(&masked)).unwrap();
+    let binary = reg
+        .eval_scalar(
+            ScalarFunc::Unhex,
+            &[&decode],
+            Some(&masked),
+            &DataType::Binary,
+            len,
+        )
+        .unwrap();
     assert_eq!(binary.get_scalar(3), ScalarValue::Binary(vec![0xc3, 0xa9]));
     assert!(binary.is_null(0));
 }
@@ -977,4 +1013,30 @@ fn compiled_like_matcher_and_string_functions_matrix_snapshot() {
     }
 
     insta::assert_snapshot!("string_like_and_transforms_matrix", report);
+}
+
+#[test]
+fn compiled_like_matcher_accounts_for_multi_literal_memory() {
+    let two = CompiledLikeMatcher::try_new("%alpha%gamma%", None, false).unwrap();
+    let middle = "beta_middle_segment_payload";
+    let pattern = format!("%alpha%{middle}%gamma%");
+    let three = CompiledLikeMatcher::try_new(&pattern, None, false).unwrap();
+    assert!(
+        three.approx_memory_bytes() >= two.approx_memory_bytes() + middle.len(),
+        "multi-literal memory {} should include middle segment {} over {}",
+        three.approx_memory_bytes(),
+        middle.len(),
+        two.approx_memory_bytes()
+    );
+    let input = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8(format!("xxalpha123{middle}456gammayy")),
+            ScalarValue::Utf8("xxalpha123456gammayy".into()),
+        ],
+    )
+    .unwrap();
+    let out = three.eval(&input, None).unwrap();
+    assert_eq!(out.get_scalar(0), ScalarValue::Boolean(true));
+    assert_eq!(out.get_scalar(1), ScalarValue::Boolean(false));
 }

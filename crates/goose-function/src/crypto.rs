@@ -40,6 +40,7 @@ use hashcrew::xxhash::Xxh64;
 use hashcrew::xxhash::xxh64;
 
 use crate::error::FunctionError;
+use crate::kernels::push_hex_bytes;
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const NULL_XXH64_SEED: u64 = 0xd6e8_feb8_6659_fd93;
@@ -49,10 +50,7 @@ const COMBINE_XXH64_SEED: u64 = 0x94d0_49bb_1331_11eb;
 fn format_hex_lower(bytes: &[u8], out: &mut String) {
     out.clear();
     out.reserve(bytes.len() * 2);
-    for &b in bytes {
-        out.push(char::from(HEX_LOWER[usize::from(b >> 4)]));
-        out.push(char::from(HEX_LOWER[usize::from(b & 0x0f)]));
-    }
+    push_hex_bytes(bytes, false, out);
 }
 
 fn format_uuid(bytes: &[u8; 16], out: &mut String) {
@@ -149,7 +147,7 @@ fn combine_xxh64(acc: u64, next: u64) -> u64 {
     xxh64(&buf, COMBINE_XXH64_SEED)
 }
 
-pub fn eval_xxhash64(
+pub(crate) fn eval_xxhash64(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     _out: &DataType,
@@ -430,7 +428,7 @@ fn eval_bytes_to_utf8(
     Ok(Vector::Flat(out.finish()))
 }
 
-pub fn eval_md5(
+pub(crate) fn eval_md5(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     _out: &DataType,
@@ -443,7 +441,7 @@ pub fn eval_md5(
     })
 }
 
-pub fn eval_sha256(
+pub(crate) fn eval_sha256(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     _out: &DataType,
@@ -456,7 +454,7 @@ pub fn eval_sha256(
     })
 }
 
-pub fn eval_base64_encode(
+pub(crate) fn eval_base64_encode(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     _out: &DataType,
@@ -475,7 +473,7 @@ pub fn eval_base64_encode(
     })
 }
 
-pub fn eval_base64_decode(
+pub(crate) fn eval_base64_decode(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     len: usize,
@@ -529,7 +527,7 @@ pub fn eval_base64_decode(
     Ok(Vector::Flat(out.finish()))
 }
 
-pub fn eval_uuid(
+pub(crate) fn eval_uuid(
     _args: &[&Vector],
     active: Option<&SelectivityVector>,
     _out: &DataType,
@@ -558,7 +556,7 @@ pub fn eval_uuid(
     Ok(Vector::Flat(out.finish()))
 }
 
-pub fn eval_uuid_v7(
+pub(crate) fn eval_uuid_v7(
     _args: &[&Vector],
     active: Option<&SelectivityVector>,
     _out: &DataType,
