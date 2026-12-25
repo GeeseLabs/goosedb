@@ -40,7 +40,7 @@ impl SchemaProvider for IcebergCatalog {
             spec,
             &TableFunctionSpec::IcebergSnapshot {
                 table: "orders".into(),
-                time_travel: self.time_travel,
+                time_travel: self.time_travel.clone(),
             }
         );
         Ok(Some(ResolvedTableSource::new(

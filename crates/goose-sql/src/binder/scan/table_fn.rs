@@ -405,6 +405,11 @@ pub(super) fn bind_file_table_function(
                     extract_table_fn_string_arg(expr, func_name)?,
                 )),
                 (ScanFileFormat::Iceberg, "snapshot_id") => {
+                    if time_travel.is_some() {
+                        exn::bail!(SqlError::invalid_sql(format!(
+                            "{func_name}() cannot combine multiple Iceberg time-travel selectors"
+                        )));
+                    }
                     let id = extract_table_fn_int_arg(expr, func_name, key)?;
                     if id < 0 {
                         exn::bail!(SqlError::invalid_sql(format!(
@@ -412,6 +417,24 @@ pub(super) fn bind_file_table_function(
                         )));
                     }
                     time_travel = Some(TimeTravel::SnapshotId(id));
+                }
+                (ScanFileFormat::Iceberg, "branch" | "tag") => {
+                    if time_travel.is_some() {
+                        exn::bail!(SqlError::invalid_sql(format!(
+                            "{func_name}() cannot combine multiple Iceberg time-travel selectors"
+                        )));
+                    }
+                    let ref_name = extract_table_fn_string_arg(expr, func_name)?;
+                    if ref_name.trim().is_empty() {
+                        exn::bail!(SqlError::invalid_sql(format!(
+                            "{func_name}() option '{key}' must be non-empty"
+                        )));
+                    }
+                    time_travel = Some(if key == "branch" {
+                        TimeTravel::Branch(ref_name)
+                    } else {
+                        TimeTravel::Tag(ref_name)
+                    });
                 }
                 (fmt, "sample_size") if fmt.is_delimited() => {
                     let count = extract_table_fn_int_arg(expr, func_name, key)?;

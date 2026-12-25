@@ -1,0 +1,400 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! End-to-end SQL tests for Iceberg `AT (VERSION | TIMESTAMP | BRANCH | TAG => ...)`
+//! time travel and zero-copy `CREATE [OR REPLACE] TABLE dst CLONE src [AT (...)]`.
+
+use std::path::Path;
+
+use goose_dataframe::internal::SessionContext;
+use goose_dataframe::internal::SqlOutput;
+use goose_io::IcebergTableMetadata;
+use goose_io::LocationPolicy;
+use goose_io::credentials::StorageCredentials;
+use goose_ir::ErrorCode;
+use goose_ir::ScalarValue;
+
+fn collect_rows(ctx: &mut SessionContext, sql: &str) -> Vec<Vec<ScalarValue>> {
+    let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(sql).unwrap() else {
+        panic!("expected rows from {sql}");
+    };
+    let mut rows = Vec::new();
+    for batch in batches {
+        let b = batch.compact();
+        for r in 0..b.num_rows {
+            rows.push(
+                (0..b.columns.len())
+                    .map(|c| b.columns[c].get_scalar(r))
+                    .collect(),
+            );
+        }
+    }
+    rows
+}
+
+fn count_files(dir: &Path) -> usize {
+    if !dir.exists() {
+        return 0;
+    }
+    let mut n = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            n += count_files(&p);
+        } else {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn attach_refs_and_separate_timestamps(
+    table_dir: &Path,
+    snap1: i64,
+    snap2: i64,
+    ts1: i64,
+    ts2: i64,
+) {
+    let hint_path = table_dir.join("metadata").join("version-hint.text");
+    let ver: u64 = std::fs::read_to_string(&hint_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let meta_path = table_dir
+        .join("metadata")
+        .join(format!("v{ver}.metadata.json"));
+    let mut raw = std::fs::read_to_string(&meta_path).unwrap();
+    let extra = format!(
+        r#""dev": {{"snapshot-id": {snap1}, "type": "branch"}}, "v1_tag": {{"snapshot-id": {snap1}, "type": "tag"}}, "main":"#
+    );
+    assert!(raw.contains("\"main\":"), "expected main ref in metadata");
+    raw = raw.replacen("\"main\":", &extra, 1);
+    if ts2 <= ts1 {
+        let needle = format!("\"snapshot-id\": {snap2}");
+        if let Some(pos) = raw.find(&needle) {
+            let ts_needle = format!("\"timestamp-ms\": {ts2}");
+            if let Some(rel) = raw[pos..].find(&ts_needle) {
+                let start = pos + rel;
+                let end = start + ts_needle.len();
+                let bumped = format!("\"timestamp-ms\": {}", ts1 + 60_000);
+                raw.replace_range(start..end, &bumped);
+            }
+        }
+    }
+    std::fs::write(&meta_path, raw).unwrap();
+}
+
+#[test]
+fn sql_time_travel_at_syntax_branch_tag_and_zero_copy_clone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src_tbl");
+    let clone_cur_dir = tmp.path().join("clone_cur");
+    let clone_branch_dir = tmp.path().join("clone_branch");
+    let clone_tag_dir = tmp.path().join("clone_tag");
+
+    let mut ctx = SessionContext::new();
+    ctx.set_location_policy(LocationPolicy::confined(vec![tmp.path().to_path_buf()]));
+
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE src (id BIGINT NOT NULL, region VARCHAR NOT NULL, val BIGINT NOT NULL) \
+         PARTITION BY (region) LOCATION '{}'",
+        src_dir.display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO src VALUES (1, 'us', 10), (2, 'eu', 20)")
+        .unwrap();
+    let meta1 = IcebergTableMetadata::load_from_table_dir(&src_dir).unwrap();
+    let snap1 = meta1.current_snapshot_id.unwrap();
+    let ts1 = meta1
+        .snapshots
+        .iter()
+        .find(|s| s.snapshot_id == snap1)
+        .unwrap()
+        .timestamp_ms;
+
+    ctx.execute_etl_sql("INSERT INTO src VALUES (3, 'us', 30)")
+        .unwrap();
+    let meta2 = IcebergTableMetadata::load_from_table_dir(&src_dir).unwrap();
+    let snap2 = meta2.current_snapshot_id.unwrap();
+    let ts2 = meta2
+        .snapshots
+        .iter()
+        .find(|s| s.snapshot_id == snap2)
+        .unwrap()
+        .timestamp_ms;
+
+    // Attach named branch `dev` -> snap1 and tag `v1_tag` -> snap1 (and ensure deterministic
+    // timestamp separation without wall-clock sleep), then re-open via table refresh.
+    attach_refs_and_separate_timestamps(&src_dir, snap1, snap2, ts1, ts2);
+    let creds = StorageCredentials::default()
+        .with_location_policy(LocationPolicy::confined(vec![tmp.path().to_path_buf()]));
+    ctx.register_iceberg_location("src", &src_dir.to_string_lossy(), None, creds)
+        .unwrap();
+
+    // 1. Implicit alias `at` remains valid (AT only starts time travel when followed by `(`).
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT at.id FROM src at ORDER BY at.id"),
+        vec![
+            vec![ScalarValue::Int64(1)],
+            vec![ScalarValue::Int64(2)],
+            vec![ScalarValue::Int64(3)],
+        ]
+    );
+
+    // 2. AT (VERSION => ...), AT (TIMESTAMP => ...), AT (BRANCH => ...), AT (TAG => ...).
+    assert_eq!(
+        collect_rows(
+            &mut ctx,
+            &format!("SELECT id, val FROM src AT (VERSION => {snap1}) ORDER BY id")
+        ),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(10)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(20)],
+        ]
+    );
+    assert_eq!(
+        collect_rows(
+            &mut ctx,
+            &format!(
+                "SELECT id, val FROM src AT (TIMESTAMP => TIMESTAMP '1970-01-01 00:00:00' + INTERVAL '{ts1}' MILLISECOND) ORDER BY id"
+            )
+        ),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(10)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(20)],
+        ]
+    );
+    assert_eq!(
+        collect_rows(
+            &mut ctx,
+            "SELECT id, val FROM src AT (BRANCH => 'dev') ORDER BY id"
+        ),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(10)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(20)],
+        ]
+    );
+    assert_eq!(
+        collect_rows(
+            &mut ctx,
+            "SELECT id, val FROM src AT (TAG => 'v1_tag') ORDER BY id"
+        ),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(10)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(20)],
+        ]
+    );
+    assert_eq!(
+        collect_rows(
+            &mut ctx,
+            "SELECT id FROM src FOR BRANCH AS OF 'dev' ORDER BY id"
+        ),
+        vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]]
+    );
+    assert_eq!(
+        collect_rows(
+            &mut ctx,
+            &format!(
+                "SELECT id FROM read_iceberg('{}', branch => 'dev') ORDER BY id",
+                src_dir.display()
+            )
+        ),
+        vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]]
+    );
+    assert_eq!(
+        collect_rows(
+            &mut ctx,
+            &format!(
+                "SELECT id FROM read_iceberg('{}', tag => 'v1_tag') ORDER BY id",
+                src_dir.display()
+            )
+        ),
+        vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]]
+    );
+
+    // 3. Zero-copy CREATE TABLE dst CLONE src [AT (...)].
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE dst_cur CLONE src LOCATION '{}'",
+        clone_cur_dir.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        count_files(&clone_cur_dir.join("data")),
+        0,
+        "zero-copy CLONE must not copy Parquet data files"
+    );
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id, val FROM dst_cur ORDER BY id"),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(10)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(20)],
+            vec![ScalarValue::Int64(3), ScalarValue::Int64(30)],
+        ]
+    );
+
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE dst_branch CLONE src AT (BRANCH => 'dev') LOCATION '{}'",
+        clone_branch_dir.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id, val FROM dst_branch ORDER BY id"),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(10)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(20)],
+        ]
+    );
+
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE dst_tag CLONE src AT (TAG => 'v1_tag') LOCATION '{}'",
+        clone_tag_dir.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id FROM dst_tag ORDER BY id"),
+        vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]]
+    );
+
+    // 4. Independent mutation isolation: mutating dst_cur does not affect src.
+    ctx.execute_etl_sql("INSERT INTO dst_cur VALUES (4, 'ap', 40)")
+        .unwrap();
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id FROM dst_cur ORDER BY id"),
+        vec![
+            vec![ScalarValue::Int64(1)],
+            vec![ScalarValue::Int64(2)],
+            vec![ScalarValue::Int64(3)],
+            vec![ScalarValue::Int64(4)],
+        ]
+    );
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id FROM src ORDER BY id"),
+        vec![
+            vec![ScalarValue::Int64(1)],
+            vec![ScalarValue::Int64(2)],
+            vec![ScalarValue::Int64(3)],
+        ]
+    );
+
+    // 5. IF NOT EXISTS skips cleanly; duplicate without OR REPLACE fails; OR REPLACE updates clone.
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE IF NOT EXISTS dst_branch CLONE src AT (VERSION => {snap2}) LOCATION '{}'",
+        clone_branch_dir.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id FROM dst_branch ORDER BY id"),
+        vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]]
+    );
+    assert_eq!(
+        ctx.execute_etl_sql(&format!(
+            "CREATE TABLE dst_branch CLONE src AT (VERSION => {snap2}) LOCATION '{}'",
+            clone_branch_dir.display()
+        ))
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidSql
+    );
+    ctx.execute_etl_sql(&format!(
+        "CREATE OR REPLACE TABLE dst_branch CLONE src AT (VERSION => {snap2}) LOCATION '{}'",
+        clone_branch_dir.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id FROM dst_branch ORDER BY id"),
+        vec![
+            vec![ScalarValue::Int64(1)],
+            vec![ScalarValue::Int64(2)],
+            vec![ScalarValue::Int64(3)],
+        ]
+    );
+}
+
+#[test]
+fn sql_clone_and_time_travel_reject_invalid_forms_and_guardrails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("src_tbl");
+    let dst_dir = tmp.path().join("dst_tbl");
+
+    let mut ctx = SessionContext::new();
+    ctx.set_location_policy(LocationPolicy::confined(vec![tmp.path().to_path_buf()]));
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE src (id BIGINT NOT NULL) LOCATION '{}'",
+        src_dir.display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO src VALUES (1)").unwrap();
+
+    // Non-Iceberg temp table must be rejected as CLONE source.
+    ctx.execute_etl_sql("CREATE TEMP TABLE mem_tbl AS SELECT 1 AS id")
+        .unwrap();
+
+    assert_eq!(
+        ctx.execute_etl_sql(&format!(
+            "CREATE TABLE bad_dst CLONE mem_tbl LOCATION '{}'",
+            dst_dir.display()
+        ))
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidSql
+    );
+    assert_eq!(
+        ctx.execute_etl_sql("CREATE TEMP TABLE tmp_clone CLONE src")
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSql
+    );
+    assert_eq!(
+        ctx.execute_etl_sql(&format!(
+            "EXPLAIN CREATE TABLE bad_dst CLONE src LOCATION '{}'",
+            dst_dir.display()
+        ))
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidSql
+    );
+    assert_eq!(
+        ctx.execute_etl_sql("SELECT * FROM src AT (BRANCH => '')")
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSql
+    );
+    assert_eq!(
+        ctx.execute_etl_sql("SELECT * FROM src AT (BRANCH => 'no_such_branch')")
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSql
+    );
+    assert_eq!(
+        ctx.execute_etl_sql(&format!(
+            "CREATE OR REPLACE TABLE src CLONE src LOCATION '{}'",
+            src_dir.display()
+        ))
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidSql
+    );
+
+    ctx.set_read_only(true);
+    assert_eq!(
+        ctx.execute_etl_sql(&format!(
+            "CREATE TABLE ro_dst CLONE src LOCATION '{}'",
+            dst_dir.display()
+        ))
+        .unwrap_err()
+        .code,
+        ErrorCode::AccessDenied
+    );
+}

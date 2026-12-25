@@ -244,7 +244,13 @@ impl SqlBinder<'_> {
             order_by,
         } = create;
         let or_replace = conflict == CreateConflict::Replace;
-        if !order_by.is_empty() && (temporary || matches!(source, CreateSource::Columns(_))) {
+        if !order_by.is_empty()
+            && (temporary
+                || matches!(
+                    source,
+                    CreateSource::Columns(_) | CreateSource::Clone { .. }
+                ))
+        {
             exn::bail!(SqlError::invalid_sql(
                 "Storage ORDER BY requires persistent CREATE TABLE AS SELECT"
             ));
@@ -314,13 +320,23 @@ impl SqlBinder<'_> {
         };
         let if_not_exists = conflict == CreateConflict::Ignore;
         if temporary {
+            if matches!(source, CreateSource::Clone { .. }) {
+                exn::bail!(SqlError::invalid_sql(
+                    "CREATE TEMP TABLE ... CLONE is not supported; use CREATE TABLE ... CLONE"
+                ));
+            }
             options.format = SinkFormat::Memory;
-        } else if matches!(source, CreateSource::Columns(_)) && !options.format_explicit {
+        } else if matches!(
+            source,
+            CreateSource::Columns(_) | CreateSource::Clone { .. }
+        ) && !options.format_explicit
+        {
             options.format = SinkFormat::Iceberg;
         }
         self.provider.validate_table_write(&table_name, temporary)?;
         if !temporary
             && !options.format_explicit
+            && !matches!(source, CreateSource::Clone { .. })
             && self.use_goose_default(&table_name, options.location.as_deref())
         {
             options.format = SinkFormat::Goose;
@@ -390,6 +406,74 @@ impl SqlBinder<'_> {
                     options,
                     explaining,
                 );
+            }
+            (
+                CreateSource::Clone {
+                    source: src_name,
+                    version,
+                },
+                _,
+            ) => {
+                if options.format != SinkFormat::Iceberg {
+                    exn::bail!(SqlError::invalid_sql(
+                        "CREATE TABLE ... CLONE requires an Iceberg destination table"
+                    ));
+                }
+                if !options.partition_by.is_empty() || !partition_columns.is_empty() {
+                    exn::bail!(SqlError::invalid_sql(
+                        "CREATE TABLE ... CLONE inherits the source partition specification and does not accept PARTITION BY"
+                    ));
+                }
+                if !options.options.iceberg_summary_properties.is_empty() {
+                    exn::bail!(SqlError::invalid_sql(
+                        "CREATE TABLE ... CLONE does not accept snapshot summary options ('summary.*')"
+                    ));
+                }
+                self.provider.validate_source_read()?;
+                let resolved_source = self.resolve_table_reference(&src_name)?;
+                if resolved_source.is_empty() {
+                    exn::bail!(SqlError::invalid_sql(
+                        "CREATE TABLE ... CLONE requires a non-empty source table name"
+                    ));
+                }
+                let time_travel = version
+                    .as_ref()
+                    .map(|v| self.bind_table_version(v))
+                    .transpose()?;
+                if if_not_exists && already_exists {
+                    return Ok(SqlStatement::NoOp {
+                        message: format!("Table '{table_name}' already exists; skipped"),
+                    });
+                }
+                if !or_replace && already_exists {
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "Table '{table_name}' already exists"
+                    )));
+                }
+                let target_path = self.resolve_ctas_path(
+                    &table_name,
+                    &mut options,
+                    or_replace,
+                    false,
+                    explaining,
+                )?;
+                options.options.iceberg_catalog = self
+                    .provider
+                    .iceberg_catalog_for_create(
+                        &table_name,
+                        &target_path,
+                        &SinkFormat::Iceberg,
+                        or_replace,
+                    )?
+                    .map(Box::new);
+                return Ok(SqlStatement::CloneTable {
+                    name: table_name,
+                    source: resolved_source,
+                    time_travel,
+                    location: target_path,
+                    options: Box::new(options.options),
+                    conflict,
+                });
             }
             (CreateSource::Query(query, _), declared) => (query, declared),
             (CreateSource::Columns(_), None) => unreachable!("empty CREATE has column definitions"),
@@ -490,7 +574,7 @@ fn bind_declared_schema(
 ) -> exn::Result<Option<Schema>, SqlError> {
     let columns = match source {
         CreateSource::Columns(cols) | CreateSource::Query(_, Some(cols)) => cols.as_slice(),
-        CreateSource::Query(_, None) => return Ok(None),
+        CreateSource::Query(_, None) | CreateSource::Clone { .. } => return Ok(None),
     };
     let mut fields = Vec::new();
     let mut seen_partitions = HashSet::new();

@@ -1797,7 +1797,10 @@ impl SessionContext {
                 options,
                 format: goose_ir::SinkFormat::Iceberg,
                 ..
-            } => options.write_origin = self.write_origin.clone(),
+            }
+            | SqlStatement::CloneTable { options, .. } => {
+                options.write_origin = self.write_origin.clone()
+            }
             _ => {}
         }
         statement
@@ -1979,6 +1982,7 @@ impl SessionContext {
             SqlStatement::CreateView { .. }
             | SqlStatement::DropView { .. }
             | SqlStatement::CreateTable { .. }
+            | SqlStatement::CloneTable { .. }
             | SqlStatement::DropTable { .. }
             | SqlStatement::CreateSchema { .. }
             | SqlStatement::DropSchema { .. }

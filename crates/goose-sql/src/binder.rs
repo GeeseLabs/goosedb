@@ -445,6 +445,14 @@ pub enum SqlStatement {
         options: Box<goose_ir::SinkOptions>,
         conflict: CreateConflict,
     },
+    CloneTable {
+        name: String,
+        source: String,
+        time_travel: Option<TimeTravel>,
+        location: String,
+        options: Box<goose_ir::SinkOptions>,
+        conflict: CreateConflict,
+    },
     DropTable {
         name: String,
         temporary: bool,
@@ -764,14 +772,19 @@ impl<'a> SqlBinder<'a> {
                             .with_span(keyword)
                     ),
                     Statement::Create(c)
-                        if matches!(c.source, crate::syntax::ast::CreateSource::Columns(_)) =>
+                        if matches!(
+                            c.source,
+                            crate::syntax::ast::CreateSource::Columns(_)
+                                | crate::syntax::ast::CreateSource::Clone { .. }
+                        ) =>
                     {
-                        exn::bail!(
-                            SqlError::invalid_sql(
+                        let msg =
+                            if matches!(c.source, crate::syntax::ast::CreateSource::Clone { .. }) {
+                                "EXPLAIN is not supported for CREATE TABLE ... CLONE statements"
+                            } else {
                                 "EXPLAIN is not supported for empty CREATE TABLE statements"
-                            )
-                            .with_span(keyword)
-                        )
+                            };
+                        exn::bail!(SqlError::invalid_sql(msg).with_span(keyword))
                     }
                     _ => {}
                 }

@@ -535,7 +535,10 @@ impl SqlBinder<'_> {
         })
     }
 
-    fn bind_table_version(&self, version: &ast::TableVersion) -> exn::Result<TimeTravel, SqlError> {
+    pub(in crate::binder) fn bind_table_version(
+        &self,
+        version: &ast::TableVersion,
+    ) -> exn::Result<TimeTravel, SqlError> {
         let scope = BindScope::default();
         let registry = goose_function::FuncRegistry::get();
         let span = version.expr().span;
@@ -613,6 +616,40 @@ impl SqlBinder<'_> {
                     }
                 };
                 Ok(TimeTravel::TimestampMs(timestamp_ms))
+            }
+            ast::TableVersion::Branch(_) | ast::TableVersion::Tag(_) => {
+                let kind = if matches!(version, ast::TableVersion::Branch(_)) {
+                    "BRANCH"
+                } else {
+                    "TAG"
+                };
+                let value = registry.eval_constant_expr(&bound).ok_or_else(|| {
+                    SqlError::invalid_sql(format!(
+                        "{kind} time travel requires a constant non-empty string ref name"
+                    ))
+                    .with_span(span)
+                })?;
+                let ScalarValue::Utf8(ref_name) = value else {
+                    exn::bail!(
+                        SqlError::invalid_sql(format!(
+                            "{kind} time travel requires a constant non-empty string ref name"
+                        ))
+                        .with_span(span)
+                    );
+                };
+                if ref_name.trim().is_empty() {
+                    exn::bail!(
+                        SqlError::invalid_sql(format!(
+                            "Invalid Iceberg {kind} ref name: must be non-empty"
+                        ))
+                        .with_span(span)
+                    );
+                }
+                if matches!(version, ast::TableVersion::Branch(_)) {
+                    Ok(TimeTravel::Branch(ref_name))
+                } else {
+                    Ok(TimeTravel::Tag(ref_name))
+                }
             }
         }
     }

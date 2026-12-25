@@ -404,6 +404,7 @@ impl ControlPlane {
                 let changed = match &direct {
                     SqlStatement::DropTable { name, .. }
                     | SqlStatement::CreateTable { name, .. }
+                    | SqlStatement::CloneTable { name, .. }
                     | SqlStatement::AlterTable { name, .. }
                     | SqlStatement::RenameTable { name, .. } => Some(name.clone()),
                     SqlStatement::DropSchema { name, .. } => Some(name.join(".")),
@@ -411,6 +412,7 @@ impl ControlPlane {
                 };
                 let (label, mutates_catalog) = match &direct {
                     SqlStatement::CreateTable { .. } => ("CreateTable", true),
+                    SqlStatement::CloneTable { .. } => ("CloneTable", true),
                     SqlStatement::DropTable { .. } => ("DropTable", true),
                     SqlStatement::CreateSchema { .. } => ("CreateSchema", true),
                     SqlStatement::DropSchema { .. } => ("DropSchema", true),

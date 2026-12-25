@@ -506,6 +506,7 @@ impl QueryPreview {
             SqlStatement::ShowTables => "ShowTables",
             SqlStatement::DescribeTable { .. } => "DescribeTable",
             SqlStatement::CreateTable { .. } => "CreateTable",
+            SqlStatement::CloneTable { .. } => "CloneTable",
             SqlStatement::DropTable { .. } => {
                 control.validate_purge(state, statement)?;
                 "DropTable"
@@ -907,6 +908,10 @@ impl ControlPlane {
             | SqlStatement::AlterTable { name, .. } => {
                 self.check_table_location(state, name, TableAccess::Write)?
             }
+            SqlStatement::CloneTable { name, source, .. } => {
+                self.check_table_location(state, name, TableAccess::Write)?;
+                self.check_table_location(state, source, TableAccess::Select)?;
+            }
             SqlStatement::Delete { table, plan, .. }
             | SqlStatement::Update { table, plan, .. }
             | SqlStatement::Merge { table, plan, .. } => {
@@ -1137,6 +1142,38 @@ impl ControlPlane {
                         },
                     ))
                 }
+                SqlStatement::CloneTable {
+                    name,
+                    source,
+                    location,
+                    options,
+                    conflict,
+                    ..
+                } => {
+                    if conflict == goose_sql::CreateConflict::Ignore
+                        && preview
+                            .session
+                            .catalog_table_exists(&name)
+                            .map_err(ControlError::from_sql)?
+                    {
+                        continue;
+                    }
+                    let schema = preview
+                        .session
+                        .table_schema_checked(&source)
+                        .map_err(ControlError::from_sql)?
+                        .unwrap_or_else(|| goose_ir::Schema::new(Vec::new()));
+                    Some((
+                        name,
+                        schema,
+                        SinkTableTarget {
+                            path: location,
+                            format: SinkFormat::Iceberg,
+                            options: *options,
+                            partition_by: Vec::new(),
+                        },
+                    ))
+                }
                 SqlStatement::Sink {
                     ref spec,
                     ref input,
@@ -1299,6 +1336,7 @@ impl ControlPlane {
             | SqlStatement::ShowTables
             | SqlStatement::DescribeTable { .. }
             | SqlStatement::CreateTable { .. }
+            | SqlStatement::CloneTable { .. }
             | SqlStatement::DropTable { .. }
             | SqlStatement::CreateSchema { .. }
             | SqlStatement::DropSchema { .. }
