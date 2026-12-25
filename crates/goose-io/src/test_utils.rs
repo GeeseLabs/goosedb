@@ -1077,6 +1077,28 @@ pub mod iceberg {
             crate::iceberg::manifest::parse_manifest_file_bytes(bytes, label)
         }
 
+        pub fn parse_manifest_file_bytes_with_schemas(
+            bytes: &[u8],
+            label: &str,
+            historical_schemas: &[crate::iceberg::metadata::IcebergSchema],
+        ) -> exn::Result<Vec<ManifestEntry>, IoError> {
+            crate::iceberg::manifest::parse_manifest_file_bytes_with_schemas(
+                bytes,
+                label,
+                historical_schemas,
+            )
+        }
+
+        pub fn encode_timestamp_nanos_partition_value(
+            utc: bool,
+            value: &goose_ir::ScalarValue,
+        ) -> Option<goose_iceberg_spec::manifest::raw::RawPartitionValue> {
+            crate::iceberg::manifest::encode_stored_partition_value(
+                crate::iceberg::stored_type::StoredType::TimestampNanos { utc },
+                value,
+            )
+        }
+
         pub fn parse_manifest_list_bytes(
             bytes: &[u8],
             label: &str,

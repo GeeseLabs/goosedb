@@ -391,3 +391,225 @@ mod manifest_length_tests {
         check_manifest_entry_count("manifest.avro", &list_entry, &[]).unwrap();
     }
 }
+
+#[test]
+fn day_partition_writes_avro_date_logical_type() {
+    let schema = IcebergSchema {
+        identifier_field_ids: Vec::new(),
+        schema_id: 0,
+        schema_type: "struct".into(),
+        fields: vec![IcebergField {
+            doc: None,
+            id: 1,
+            name: "ts".into(),
+            required: false,
+            field_type: "timestamp".into(),
+            initial_default: None,
+            write_default: None,
+        }],
+    };
+    let spec = PartitionSpec {
+        spec_id: 0,
+        fields: vec![PartitionField {
+            source_id: Some(1),
+            source_ids: None,
+            field_id: 1000,
+            name: "ts_day".into(),
+            transform: "day".into(),
+        }],
+    };
+    let mut data_file = test_data_file();
+    data_file
+        .partition
+        .insert("ts_day".into(), Some(ScalarValue::Date32(20_123)));
+    let entry = ManifestEntry {
+        status: 1,
+        snapshot_id: Some(1),
+        sequence_number: Some(1),
+        file_sequence_number: Some(1),
+        first_row_id: None,
+        data_file,
+    };
+    let bytes = write_manifest_file_to_bytes(&schema, Some(&spec), &[entry], 3).unwrap();
+    let (header, raw_entries) = spec_raw::decode_manifest(&bytes).unwrap();
+    let avro_schema: serde_json::Value =
+        serde_json::from_slice(&header.metadata["avro.schema"]).unwrap();
+    let r102_fields = avro_schema["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "data_file")
+        .unwrap()["type"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "partition")
+        .unwrap()["type"]["fields"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        r102_fields[0]["type"],
+        serde_json::json!(["null", {"type": "int", "logicalType": "date"}])
+    );
+    assert_eq!(
+        raw_entries[0].data_file.partition,
+        vec![("ts_day".into(), spec_raw::RawPartitionValue::Date(20_123))]
+    );
+    let decoded = parse_manifest_file_bytes(&bytes, "day logicalType date").unwrap();
+    assert_eq!(
+        decoded[0].data_file.partition["ts_day"],
+        Some(ScalarValue::Date32(20_123))
+    );
+}
+
+#[test]
+fn timestamp_nanos_encodes_as_avro_long_and_decodes_after_drop_column() {
+    let micros = 1_700_000_000_123_456_i64;
+    let nanos = micros * 1_000;
+    let encoded =
+        encode_timestamp_nanos_partition_value(false, &ScalarValue::TimestampMicros(micros))
+            .unwrap();
+    assert_eq!(encoded, spec_raw::RawPartitionValue::Long(nanos));
+
+    let historical_schema = IcebergSchema {
+        identifier_field_ids: Vec::new(),
+        schema_id: 0,
+        schema_type: "struct".into(),
+        fields: vec![
+            IcebergField {
+                doc: None,
+                id: 1,
+                name: "id".into(),
+                required: true,
+                field_type: "long".into(),
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                doc: None,
+                id: 2,
+                name: "ts_ns".into(),
+                required: false,
+                field_type: "timestamp_ns".into(),
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                doc: None,
+                id: 3,
+                name: "uid".into(),
+                required: false,
+                field_type: "uuid".into(),
+                initial_default: None,
+                write_default: None,
+            },
+        ],
+    };
+    let post_drop_schema = IcebergSchema {
+        identifier_field_ids: Vec::new(),
+        schema_id: 1,
+        schema_type: "struct".into(),
+        fields: vec![historical_schema.fields[0].clone()],
+    };
+    let spec_fields = vec![
+        PartitionField {
+            source_id: Some(2),
+            source_ids: None,
+            field_id: 1000,
+            name: "ts_ns".into(),
+            transform: "identity".into(),
+        },
+        PartitionField {
+            source_id: Some(3),
+            source_ids: None,
+            field_id: 1001,
+            name: "uid".into(),
+            transform: "identity".into(),
+        },
+    ];
+    let uuid_bytes: [u8; 16] = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
+        0x10,
+    ];
+    let raw_entry = spec_raw::RawManifestEntry {
+        status: 0,
+        snapshot_id: Some(1),
+        sequence_number: Some(1),
+        file_sequence_number: Some(1),
+        first_row_id: Some(0),
+        data_file: spec_raw::RawDataFile {
+            content: 0,
+            file_path: "data/part.parquet".into(),
+            file_format: "PARQUET".into(),
+            partition: vec![
+                ("ts_ns".into(), encoded),
+                (
+                    "uid".into(),
+                    spec_raw::RawPartitionValue::Fixed(uuid_bytes.to_vec()),
+                ),
+            ],
+            record_count: 1,
+            file_size_in_bytes: 128,
+            column_sizes: Default::default(),
+            value_counts: Default::default(),
+            null_value_counts: Default::default(),
+            nan_value_counts: Default::default(),
+            lower_bounds: Default::default(),
+            upper_bounds: Default::default(),
+            split_offsets: Vec::new(),
+            equality_ids: Vec::new(),
+            sort_order_id: None,
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        },
+    };
+    let part_specs = vec![
+        spec_raw::RawPartitionFieldSpec {
+            avro_name: "ts_ns".into(),
+            field_id: 1000,
+            avro_type: serde_json::json!({
+                "type": "long",
+                "logicalType": "timestamp-nanos",
+                "adjust-to-utc": false,
+            }),
+        },
+        spec_raw::RawPartitionFieldSpec {
+            avro_name: "uid".into(),
+            field_id: 1001,
+            avro_type: serde_json::json!({
+                "type": "fixed",
+                "name": "uuid_1001",
+                "size": 16,
+            }),
+        },
+    ];
+    let user_metadata = [
+        ("schema", serde_json::to_string(&post_drop_schema).unwrap()),
+        ("schema-id", "1".to_owned()),
+        (
+            "partition-spec",
+            serde_json::to_string(&spec_fields).unwrap(),
+        ),
+        ("partition-spec-id", "0".to_owned()),
+        ("format-version", "3".to_owned()),
+        ("content", "data".to_owned()),
+    ];
+    let bytes = spec_raw::encode_manifest(&[raw_entry], &part_specs, 3, &user_metadata).unwrap();
+    let decoded = parse_manifest_file_bytes_with_schemas(
+        &bytes,
+        "post-drop stored types",
+        &[historical_schema, post_drop_schema],
+    )
+    .unwrap();
+    assert_eq!(
+        decoded[0].data_file.partition["ts_ns"],
+        Some(ScalarValue::TimestampMicros(micros))
+    );
+    assert_eq!(
+        decoded[0].data_file.partition["uid"],
+        Some(ScalarValue::Utf8(
+            "01234567-89ab-cdef-fedc-ba9876543210".into()
+        ))
+    );
+}

@@ -38,6 +38,7 @@ use super::SnapshotManifestWriteCtx;
 use super::SnapshotVersionIds;
 use super::TrackedManifestEntry;
 use super::assign_compaction_manifest_row_ids;
+use super::partition_lookup_schema;
 use super::partition_specs_map;
 use super::retry_overtaken;
 use super::validate_compaction_staging;
@@ -407,10 +408,14 @@ fn commit_data_compaction_once(
                 out_file,
                 &mut encode_reports,
             )?;
-            crate::iceberg::writer::validate_staged_partition_map(
+            let group_spec = partition_specs.get(&group.partition_spec_id);
+            let group_part_schema = group_spec
+                .map(|spec| partition_lookup_schema(&active_schema, &metadata.schemas, spec));
+            crate::iceberg::writer::validate_staged_partition_map_with_lookup(
                 &group.partition_values,
                 &active_schema,
-                partition_specs.get(&group.partition_spec_id),
+                group_part_schema.as_deref().unwrap_or(&active_schema),
+                group_spec,
                 Some(&footer_stats),
             )?;
 
@@ -506,11 +511,11 @@ fn commit_data_compaction_once(
         max_entries_per_manifest: None,
         naming: ManifestFileNaming::DataOrDeletes,
     };
-    let mut manifest_list_entries =
+    let written_manifests =
         write_snapshot_manifests(&manifest_ctx, &all_data, &surviving_deletes, &mut guard)?;
 
-    let allocated_rows = assign_compaction_manifest_row_ids(
-        &mut manifest_list_entries,
+    let (manifest_list_entries, allocated_rows) = assign_compaction_manifest_row_ids(
+        written_manifests,
         &mut metadata.next_row_id,
         ids.is_v3,
     )?;
@@ -959,12 +964,12 @@ fn rewrite_manifests_once(
         max_entries_per_manifest: Some(max_entries_per_manifest.max(1)),
         naming: ManifestFileNaming::IndexedRewrite,
     };
-    let mut manifest_list_entries =
+    let written_manifests =
         write_snapshot_manifests(&manifest_ctx, &existing_data, &existing_deletes, &mut guard)?;
 
     let snapshot_first_row_id = ids.is_v3.then_some(metadata.next_row_id.unwrap_or(0));
-    let allocated_rows = assign_compaction_manifest_row_ids(
-        &mut manifest_list_entries,
+    let (manifest_list_entries, allocated_rows) = assign_compaction_manifest_row_ids(
+        written_manifests,
         &mut metadata.next_row_id,
         ids.is_v3,
     )?;

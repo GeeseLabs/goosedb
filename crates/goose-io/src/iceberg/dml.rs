@@ -462,10 +462,13 @@ fn commit_with_backend(
         max_entries_per_manifest: None,
         naming: ManifestFileNaming::DataOrDeletes,
     };
-    let mut manifests =
+    let written_manifests =
         write_snapshot_manifests(&manifest_ctx, &all_data, &surviving_deletes, &mut guard)?;
-    let allocated_rows =
-        assign_compaction_manifest_row_ids(&mut manifests, &mut metadata.next_row_id, ids.is_v3)?;
+    let (manifests, allocated_rows) = assign_compaction_manifest_row_ids(
+        written_manifests,
+        &mut metadata.next_row_id,
+        ids.is_v3,
+    )?;
     let ml_rel = format!(
         "metadata/snap-{}-{commit_id}-manifest-list.avro",
         ids.next_snap

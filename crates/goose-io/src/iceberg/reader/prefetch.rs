@@ -28,7 +28,7 @@ use super::TrackedFile;
 use super::goose_file::GooseDataFile;
 use crate::error::IoError;
 use crate::iceberg::manifest::fetch_snapshot_manifest_bytes_async;
-use crate::iceberg::manifest::parse_snapshot_manifest_bytes;
+use crate::iceberg::manifest::parse_snapshot_manifest_bytes_with_schemas;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
@@ -329,11 +329,12 @@ impl IcebergTableSource {
                         StageRaw::Manifest(bytes),
                     ) => {
                         let manifest = &self.manifest_list[idx];
-                        let entries = parse_snapshot_manifest_bytes(
+                        let entries = parse_snapshot_manifest_bytes_with_schemas(
                             bytes.as_ref(),
                             &key,
                             manifest,
                             expected_bytes.is_some(),
+                            &self.all_schemas,
                         )?;
                         let parsed = self.build_parsed_manifest(idx, entries)?;
                         if is_data {

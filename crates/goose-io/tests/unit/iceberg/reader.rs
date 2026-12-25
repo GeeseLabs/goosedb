@@ -107,17 +107,15 @@ fn manifest_nan_counts_preserve_matching_files() {
     }
 }
 
-/// Gives the partition field `d_day` of a manifest the logical type `date`. Dropping defaults,
-/// which only matter to other schemas, makes room for it: the manifest list records the length.
-fn annotate_day_field(manifest: &mut [u8]) {
+/// Strips the logical type `date` from the partition field `d_day` of a manifest to simulate a
+/// legacy plain-`int` day manifest while keeping the manifest byte length unchanged.
+fn strip_day_logical_type(manifest: &mut [u8]) {
     fn edit(schema: &mut serde_json::Value) {
         match schema {
             serde_json::Value::Object(fields) => {
-                fields.remove("default");
                 if fields.get("name").is_some_and(|name| name == "d_day") {
-                    assert!(!fields["type"].to_string().contains("date"));
-                    let day = serde_json::json!({"type": "int", "logicalType": "date"});
-                    fields.insert("type".into(), serde_json::json!(["null", day]));
+                    assert!(fields["type"].to_string().contains("date"));
+                    fields.insert("type".into(), serde_json::json!(["null", "int"]));
                 }
                 fields.values_mut().for_each(edit);
             }
@@ -177,7 +175,7 @@ fn day_int_and_date_manifests_share_bounds_and_delete_keys() {
     )
     .unwrap();
     let mut bytes = std::fs::read(&path).unwrap();
-    annotate_day_field(&mut bytes);
+    strip_day_logical_type(&mut bytes);
     std::fs::write(path, bytes).unwrap();
 
     let legacy = open();

@@ -59,7 +59,7 @@ use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
-use crate::iceberg::manifest::map_manifest_files;
+use crate::iceberg::manifest::map_manifest_files_with_schemas;
 use crate::iceberg::manifest::normalize_partition_value;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::resolve_file_row_ids;
@@ -949,7 +949,12 @@ impl CompactBackend {
             .iter()
             .map(|m| self.resolve_key(table_location, &m.manifest_path))
             .collect::<exn::Result<_, IoError>>()?;
-        for (manifest, mut entries) in mlist.iter().zip(map_manifest_files(store, keys, Ok)?) {
+        for (manifest, mut entries) in mlist.iter().zip(map_manifest_files_with_schemas(
+            store,
+            keys,
+            &metadata.schemas,
+            Ok,
+        )?) {
             resolve_file_row_ids(&mut entries, manifest.content, manifest.first_row_id)?;
             // Group old and new files by the same typed tuple, including delete files.
             let spec = partition_spec(metadata, manifest.partition_spec_id)?;
@@ -1072,7 +1077,9 @@ fn validate_output_spec(metadata: &IcebergTableMetadata, id: i32) -> exn::Result
     let schema = metadata.current_schema()?;
     reject_nested_fields(&schema.fields)?;
     reject_nanosecond_fields(&schema.fields)?;
-    partition_spec(metadata, id)?.validate_for_write(schema)
+    let spec = partition_spec(metadata, id)?;
+    let lookup_schema = partition_lookup_schema(schema, &metadata.schemas, spec);
+    spec.validate_for_write(&lookup_schema)
 }
 
 fn validate_output_specs(
@@ -1137,38 +1144,60 @@ impl SnapshotVersionIds {
     }
 }
 
-/// Assigns Iceberg v3 manifest `first_row_id` values for data compaction (`content == 0` requires
-/// a non-null `first_row_id` in v3, and newly `ADDED` compacted files without explicit per-entry
-/// `first_row_id` inherit from the manifest and reserve `added_rows_count` IDs so later appends
-/// never collide).
+/// A freshly written snapshot manifest paired with the exact number of v3 data rows in it that
+/// still inherit `first_row_id` from the manifest (both newly `ADDED` files and pre-upgrade v2
+/// `EXISTING` files with `entry.first_row_id == None`).
+pub(crate) struct WrittenManifest {
+    pub(crate) entry: ManifestListEntry,
+    pub(crate) unassigned_rows: i64,
+}
+
+/// Assigns Iceberg v3 manifest `first_row_id` values for data compaction/DML/rewrite manifests.
+///
+/// Every newly written v3 data manifest (`content == 0`) requires a non-null `first_row_id` and
+/// reserves `unassigned_rows` IDs (covering both `ADDED` files and any v2->v3 upgraded `EXISTING`
+/// files whose `entry.first_row_id` is `None`) so subsequent manifests and future appends never
+/// collide in `_row_id`.
 pub(crate) fn assign_compaction_manifest_row_ids(
-    manifests: &mut [ManifestListEntry],
+    manifests: Vec<WrittenManifest>,
     next_row_id: &mut Option<i64>,
     is_v3: bool,
-) -> exn::Result<Option<i64>, IoError> {
+) -> exn::Result<(Vec<ManifestListEntry>, Option<i64>), IoError> {
     if !is_v3 {
-        return Ok(None);
+        let entries = manifests
+            .into_iter()
+            .map(|mut m| {
+                m.entry.first_row_id = None;
+                m.entry
+            })
+            .collect();
+        return Ok((entries, None));
     }
     let start = next_row_id.unwrap_or(0);
     let mut cursor = start;
-    for manifest in manifests {
-        if manifest.content == 0 {
-            manifest.first_row_id = Some(cursor);
-            let added = manifest
-                .added_rows_count
-                .filter(|&n| n >= 0)
-                .ok_or_else(|| {
-                    IoError::data_corruption("Missing added rows for row ID assignment")
-                })?;
+    let mut out = Vec::with_capacity(manifests.len());
+    for WrittenManifest {
+        mut entry,
+        unassigned_rows,
+    } in manifests
+    {
+        if entry.content == 0 {
+            if unassigned_rows < 0 {
+                exn::bail!(IoError::data_corruption(
+                    "Negative unassigned row count for row ID assignment"
+                ));
+            }
+            entry.first_row_id = Some(cursor);
             cursor = cursor
-                .checked_add(added)
+                .checked_add(unassigned_rows)
                 .ok_or_else(|| IoError::overflow("Iceberg row ID overflow"))?;
         } else {
-            manifest.first_row_id = None;
+            entry.first_row_id = None;
         }
+        out.push(entry);
     }
     *next_row_id = Some(cursor);
-    Ok(Some(cursor - start))
+    Ok((out, Some(cursor - start)))
 }
 
 pub(crate) enum ManifestWriteGuard<'a> {
@@ -1444,7 +1473,7 @@ pub(crate) struct SnapshotManifestWriteCtx<'a> {
     pub(crate) naming: ManifestFileNaming,
 }
 
-fn partition_lookup_schema<'a>(
+pub(super) fn partition_lookup_schema<'a>(
     active_schema: &'a IcebergSchema,
     all_schemas: &[IcebergSchema],
     spec: &PartitionSpec,
@@ -1475,7 +1504,7 @@ pub(crate) fn write_snapshot_manifests(
     data_items: &[TrackedManifestEntry],
     delete_items: &[TrackedManifestEntry],
     guard: &mut ManifestWriteGuard<'_>,
-) -> exn::Result<Vec<ManifestListEntry>, IoError> {
+) -> exn::Result<Vec<WrittenManifest>, IoError> {
     let mut manifest_list_entries = Vec::new();
     let mut m_idx = 0usize;
     for (content, items) in [(0i32, data_items), (1i32, delete_items)] {
@@ -1533,38 +1562,76 @@ pub(crate) fn write_snapshot_manifests(
                     guard.write_manifest(ctx, &manifest_rel, &part_schema, ps, &entries)?;
                 let added_files = entries.iter().filter(|e| e.status == 1).count() as i32;
                 let existing_files = entries.iter().filter(|e| e.status == 0).count() as i32;
-                let added_rows: i64 = entries
-                    .iter()
-                    .filter(|e| e.status == 1)
-                    .map(|e| e.data_file.record_count)
-                    .sum();
-                let existing_rows: i64 = entries
-                    .iter()
-                    .filter(|e| e.status == 0)
-                    .map(|e| e.data_file.record_count)
-                    .sum();
+                let added_rows =
+                    entries
+                        .iter()
+                        .filter(|e| e.status == 1)
+                        .try_fold(0i64, |acc, e| {
+                            if e.data_file.record_count < 0 {
+                                return Err(exn::Exn::new(IoError::data_corruption(
+                                    "Negative Iceberg manifest entry record count",
+                                )));
+                            }
+                            acc.checked_add(e.data_file.record_count).ok_or_else(|| {
+                                exn::Exn::new(IoError::overflow("Iceberg row count overflow"))
+                            })
+                        })?;
+                let existing_rows =
+                    entries
+                        .iter()
+                        .filter(|e| e.status == 0)
+                        .try_fold(0i64, |acc, e| {
+                            if e.data_file.record_count < 0 {
+                                return Err(exn::Exn::new(IoError::data_corruption(
+                                    "Negative Iceberg manifest entry record count",
+                                )));
+                            }
+                            acc.checked_add(e.data_file.record_count).ok_or_else(|| {
+                                exn::Exn::new(IoError::overflow("Iceberg row count overflow"))
+                            })
+                        })?;
+                let unassigned_rows = if content == 0 {
+                    entries
+                        .iter()
+                        .filter(|e| e.data_file.content == 0 && e.first_row_id.is_none())
+                        .try_fold(0i64, |acc, e| {
+                            if e.data_file.record_count < 0 {
+                                return Err(exn::Exn::new(IoError::data_corruption(
+                                    "Negative Iceberg manifest entry record count",
+                                )));
+                            }
+                            acc.checked_add(e.data_file.record_count).ok_or_else(|| {
+                                exn::Exn::new(IoError::overflow("Iceberg row ID overflow"))
+                            })
+                        })?
+                } else {
+                    0
+                };
                 let min_seq = chunk
                     .iter()
                     .map(|g| g.effective_seq)
                     .min()
                     .unwrap_or(ctx.next_seq);
                 let part_summaries = compute_partition_summaries(&part_schema, ps, &entries)?;
-                manifest_list_entries.push(ManifestListEntry {
-                    manifest_path: manifest_uri,
-                    manifest_length: manifest_len,
-                    partition_spec_id: spec_id,
-                    content,
-                    sequence_number: ctx.next_seq,
-                    min_sequence_number: min_seq,
-                    added_snapshot_id: ctx.next_snap,
-                    added_files_count: added_files,
-                    existing_files_count: existing_files,
-                    deleted_files_count: 0,
-                    added_rows_count: Some(added_rows),
-                    existing_rows_count: Some(existing_rows),
-                    deleted_rows_count: 0,
-                    partitions: part_summaries,
-                    first_row_id: None,
+                manifest_list_entries.push(WrittenManifest {
+                    entry: ManifestListEntry {
+                        manifest_path: manifest_uri,
+                        manifest_length: manifest_len,
+                        partition_spec_id: spec_id,
+                        content,
+                        sequence_number: ctx.next_seq,
+                        min_sequence_number: min_seq,
+                        added_snapshot_id: ctx.next_snap,
+                        added_files_count: added_files,
+                        existing_files_count: existing_files,
+                        deleted_files_count: 0,
+                        added_rows_count: Some(added_rows),
+                        existing_rows_count: Some(existing_rows),
+                        deleted_rows_count: 0,
+                        partitions: part_summaries,
+                        first_row_id: None,
+                    },
+                    unassigned_rows,
                 });
             }
         }

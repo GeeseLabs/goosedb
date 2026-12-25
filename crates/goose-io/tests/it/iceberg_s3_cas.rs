@@ -1265,12 +1265,13 @@ async fn s3_cas_fast_paths_exists_commit_from_loaded_and_delete_many() {
             heads_per_commit.push(metrics.head_requests.load(Ordering::Relaxed) - heads_before);
         }
 
-        // Commit #15 reads only the parent manifest list, new manifest list, and 1 new manifest
-        // (3 GETs, 0 HEADs), never re-loading the pointer/metadata or historical manifests #1..#14.
+        // Commit #15 runs Tier-2b O(M_cur + ΔM) validation (parent list + new list + 15 live
+        // manifests = 17 GETs, 0 HEADs), checking live path uniqueness across M_cur without
+        // re-loading pointer/metadata or walking O(S·M) historical snapshots.
         assert_eq!(
             *gets_per_commit.last().unwrap(),
-            3,
-            "expected exactly 3 GETs on commit #15 (parent list + new list + new manifest), \
+            17,
+            "expected exactly 17 GETs on commit #15 (2 lists + 15 live manifests), \
              got gets={gets_per_commit:?}"
         );
         assert_eq!(
@@ -1278,7 +1279,8 @@ async fn s3_cas_fast_paths_exists_commit_from_loaded_and_delete_many() {
             0,
             "expected 0 HEADs on commit_table_from_loaded, got heads={heads_per_commit:?}"
         );
-        assert_eq!(gets_per_commit[4], gets_per_commit[14]);
+        assert_eq!(gets_per_commit[4], 7);
+        assert_eq!(gets_per_commit[14], 17);
 
         // 3. DROP TABLE with purge exercises `OpenDalCasStore::delete_many`.
         catalog.drop_table(&ns, "events", true).unwrap();
