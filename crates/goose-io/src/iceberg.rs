@@ -74,6 +74,7 @@ pub use deletion_vector::encode_puffin_deletion_vectors_to_bytes;
 pub use deletion_vector::read_puffin_deletion_vector;
 pub use deletion_vector::write_puffin_deletion_vectors;
 pub use dml::DEFAULT_COW_REWRITE_RATIO;
+pub use dml::DmlConflictPolicy;
 pub use dml::IcebergDmlPolicy;
 pub use dml::IcebergDmlReport;
 pub use dml::IcebergDmlRequest;

@@ -427,6 +427,7 @@ fn commit_data_compaction_once(
                 spec_id: group.partition_spec_id,
                 effective_seq: ids.next_seq,
                 legacy_mixed_manifest: false,
+                source_manifest: None,
                 entry: ManifestEntry {
                     status: 1,
                     snapshot_id: Some(ids.next_snap),

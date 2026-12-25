@@ -330,6 +330,7 @@ pub(super) fn rewrite_file_cow(
             spec_id: item.spec_id,
             effective_seq: ctx.next_seq,
             legacy_mixed_manifest: false,
+            source_manifest: None,
             entry: ManifestEntry {
                 status: 1,
                 snapshot_id: Some(ctx.next_snap),
