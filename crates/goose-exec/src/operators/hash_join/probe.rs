@@ -35,6 +35,7 @@ use super::JoinProbeScratch;
 use super::NULL_ROW_SENTINEL;
 use super::ProbeSpec;
 use super::assemble::AssembleSpec;
+use super::assemble::BuildPayload;
 use super::assemble::assemble_join_batch;
 use super::hash_u64;
 use super::lookup::EntryGeneric;
@@ -1188,7 +1189,25 @@ impl HashJoinTable {
             return self.probe_empty_build(probe_batch, spec, scratch, t0, emit_batch);
         };
 
-        if spec.residual_filter.is_some() {
+        if let Some(flt) = spec.residual_filter {
+            if spec.probe_keys.is_empty()
+                && matches!(self.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+                && let BuildPayload::Columnar(build_batch) = self.build_payload()
+                && build_batch.selection.is_none()
+                && build_batch.num_rows > 0
+                && (build_batch.num_rows <= 256 || build_batch.num_rows <= active_in)
+            {
+                return self.probe_keyless_semi_anti_residual(
+                    probe_batch,
+                    build_batch,
+                    flt,
+                    spec,
+                    scratch,
+                    t0,
+                    stop,
+                    emit_batch,
+                );
+            }
             return self.probe_with_residual(probe_batch, index, spec, scratch, t0, emit_batch);
         }
 
@@ -1594,6 +1613,142 @@ impl HashJoinTable {
             DirectIntKey::I64(values, valid) => probe_as!(values, valid),
         }
         emitter.flush(out_p, out_b, sel.is_none() && out_p.len() == probe_rows)?;
+        emitter.finish_wall(t0);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Short-circuiting keyless LeftSemi/LeftAnti residual probe avoids copying probe rows per build row"
+    )]
+    fn probe_keyless_semi_anti_residual(
+        &self,
+        probe_batch: &RowVector,
+        build_batch: &RowVector,
+        flt: &Expr,
+        spec: &ProbeSpec<'_>,
+        scratch: &mut JoinProbeScratch,
+        t0: Instant,
+        stop: impl Fn() -> bool,
+        emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(), ExecError> {
+        let compact_probe = probe_batch.compact();
+        let probe_rows = compact_probe.num_rows;
+        let bn = build_batch.num_rows;
+        debug_assert!(bn > 0);
+        if probe_rows == 0 || stop() {
+            self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+            return Ok(());
+        }
+
+        let (candidate_schema, (probe_cols, build_cols)) =
+            residual_inputs(flt, &compact_probe.schema, &build_batch.schema);
+        let candidate_schema = Arc::new(candidate_schema);
+        let mut probe_vecs: Vec<Vector> = probe_cols
+            .iter()
+            .map(|&col| compact_probe.columns[col].clone())
+            .collect();
+
+        let mut unmatched = vec![true; probe_rows];
+        let mut orig_rows: Vec<u32> = (0..probe_rows as u32).collect();
+        let mut keep_local: Vec<u32> = Vec::new();
+        let mut columns = Vec::with_capacity(probe_vecs.len() + build_cols.len());
+        let mut compact_charge =
+            MemoryReservation::new(self.probe_pool.clone(), "HashJoin semi/anti compact");
+        let constant_across_build = build_cols.is_empty() && flt.is_deterministic_scalar();
+
+        for b_row in 0..bn {
+            let cur_rows = orig_rows.len();
+            if cur_rows == 0 || stop() {
+                break;
+            }
+            columns.clear();
+            columns.extend(probe_vecs.iter().cloned());
+            for &b_col in &build_cols {
+                columns.push(Vector::new_constant(
+                    build_batch.columns[b_col].get_scalar(b_row),
+                    cur_rows,
+                ));
+            }
+            let cand_batch = RowVector::new_with_rows(
+                Arc::clone(&candidate_schema),
+                std::mem::take(&mut columns),
+                cur_rows,
+            )
+            .map_err(ExecError::from_vector)?;
+            let (sel, _filter_charge) = self.eval_residual(flt, &cand_batch)?;
+            columns = cand_batch.columns;
+            let mut any_matched = false;
+            for local_row in sel.iter_selected() {
+                let orig_row = orig_rows[local_row] as usize;
+                if unmatched[orig_row] {
+                    unmatched[orig_row] = false;
+                    any_matched = true;
+                }
+            }
+            if constant_across_build {
+                break;
+            }
+            if any_matched && b_row + 1 < bn {
+                keep_local.clear();
+                let mut write = 0;
+                for local_idx in 0..cur_rows {
+                    let orig_row = orig_rows[local_idx];
+                    if unmatched[orig_row as usize] {
+                        keep_local.push(local_idx as u32);
+                        orig_rows[write] = orig_row;
+                        write += 1;
+                    }
+                }
+                orig_rows.truncate(write);
+                if orig_rows.is_empty() {
+                    break;
+                }
+                let next_bytes = probe_vecs.iter().fold(0usize, |acc, v| {
+                    acc.saturating_add(
+                        orig_rows
+                            .len()
+                            .saturating_mul(v.data_type().nominal_byte_width()),
+                    )
+                });
+                let peak_bytes = compact_charge.bytes().max(next_bytes);
+                compact_charge.try_resize(peak_bytes)?;
+                for vec in &mut probe_vecs {
+                    *vec = vec.take_shared(&keep_local);
+                }
+                compact_charge.try_resize(next_bytes)?;
+            }
+        }
+
+        if stop() {
+            self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+            return Ok(());
+        }
+
+        let chunk_limit = spec.batch_size.max(1);
+        let out_p = &mut scratch.out_probe_indices;
+        let out_b = &mut scratch.out_build_indices;
+        out_p.clear();
+        out_b.clear();
+        let mut emitter = ProbeEmitter::new(self, &compact_probe, spec, emit_batch);
+        let emit_unmatched = self.join_type == JoinType::LeftAnti;
+        let mut stopped = false;
+        for (row, &is_unmatched) in unmatched.iter().enumerate() {
+            if is_unmatched == emit_unmatched {
+                out_p.push(row as u32);
+                out_b.push(NULL_ROW_SENTINEL);
+                if out_p.len() >= chunk_limit {
+                    emitter.flush(out_p, out_b, false)?;
+                    if stop() {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !stopped {
+            emitter.flush(out_p, out_b, out_p.len() == probe_rows)?;
+        }
         emitter.finish_wall(t0);
         Ok(())
     }

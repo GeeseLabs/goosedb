@@ -68,6 +68,12 @@ pub(super) fn execute(
 
     let cache = CteResults::default();
     let step_ctx = scoped(ctx, &cache);
+    let step_cte_refs = (!step_has_table_scan(step)).then(|| non_self_cte_refs(step, *id));
+    let single_driver_config = (ctx.config.num_drivers > 1 && step_cte_refs.is_some()).then(|| {
+        let mut config = ctx.config.clone();
+        config.num_drivers = 1;
+        config
+    });
     let stale = dependent_ctes(step, *id);
     let mut step_profile: Option<ExecutionProfileNode> = None;
     let mut iterations = 0;
@@ -84,8 +90,25 @@ pub(super) fn execute(
             ));
         }
         iterations += 1;
+        let delta_rows = added.num_rows();
         cache.begin_iteration(*id, added, &stale);
-        let (rows, profile) = execute_node_stream(step, &step_ctx, sink_summary)?;
+        let small_step = delta_rows < ctx.config.batch_size
+            && step_cte_refs.as_ref().is_some_and(|refs| {
+                refs.iter().all(|&cte_id| {
+                    let rows = cache
+                        .materialized_rows(cte_id)
+                        .or_else(|| ctx.cte_results.and_then(|c| c.materialized_rows(cte_id)));
+                    rows.is_none_or(|n| n < ctx.config.batch_size as u64)
+                })
+            });
+        let iter_ctx = match &single_driver_config {
+            Some(config) if small_step => ExecutionContext {
+                config,
+                ..step_ctx.clone()
+            },
+            _ => step_ctx.clone(),
+        };
+        let (rows, profile) = execute_node_stream(step, &iter_ctx, sink_summary)?;
         match &mut step_profile {
             Some(total) => merge_profile_trees(total, &profile),
             None => step_profile = Some(profile),
@@ -114,6 +137,26 @@ fn scoped<'a>(ctx: &ExecutionContext<'a>, cache: &'a CteResults) -> ExecutionCon
         cte_results: Some(cache),
         ..ctx.clone()
     }
+}
+
+fn step_has_table_scan(plan: &PhysicalPlan) -> bool {
+    let mut has_scan = false;
+    plan.visit(&mut |node| {
+        has_scan |= matches!(node, PhysicalPlan::Scan { .. });
+    });
+    has_scan
+}
+
+fn non_self_cte_refs(plan: &PhysicalPlan, self_id: u64) -> Vec<u64> {
+    let mut refs = HashSet::new();
+    plan.visit(&mut |node| {
+        if let PhysicalPlan::CteRef { id, .. } = node
+            && *id != self_id
+        {
+            refs.insert(*id);
+        }
+    });
+    refs.into_iter().collect()
 }
 
 /// CTEs defined in the recursive term that read the working table and change every iteration.

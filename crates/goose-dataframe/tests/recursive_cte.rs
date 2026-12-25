@@ -383,3 +383,95 @@ fn views_tables_and_explain_accept_recursive_queries() {
     assert!(tree.contains("max_iterations=10000"), "{tree}");
     assert!(!tree.contains('\u{1}'), "{tree}");
 }
+
+#[test]
+fn recursive_sudoku_decorrelates_directly_to_left_anti_and_preserves_fallibility() {
+    let sudoku = "WITH RECURSIVE \
+        input(sud) AS (VALUES('53..7....6..195....98....6.8...6...34..8.3..17...2...6.6....28....419..5....8..79')), \
+        digits(z, lp) AS (VALUES('1', 1) UNION ALL SELECT CAST(lp+1 AS TEXT), lp+1 FROM digits WHERE lp<9), \
+        x(s, ind) AS ( \
+            SELECT sud, instr(sud, '.') FROM input \
+            UNION ALL \
+            SELECT substr(s, 1, ind-1) || z || substr(s, ind+1), \
+                   instr(substr(s, 1, ind-1) || z || substr(s, ind+1), '.') \
+            FROM x, digits AS z \
+            WHERE ind > 0 AND NOT EXISTS ( \
+                SELECT 1 FROM digits AS lp \
+                WHERE z.z = substr(s, ((ind-1) div 9)*9 + lp, 1) \
+                   OR z.z = substr(s, ((ind-1)%9) + (lp-1)*9 + 1, 1) \
+                   OR z.z = substr(s, (((ind-1) div 3) % 3) * 3 + ((ind-1) div 27) * 27 + lp + ((lp-1) div 3) * 6, 1) \
+            ) \
+        ) \
+        SELECT s FROM x WHERE ind = 0";
+    let expected =
+        "534678912672195348198342567859761423426853791713924856961537284287419635345286179";
+
+    for drivers in [1, 4] {
+        let mut ctx = session(ExecutionConfig::default().with_num_drivers(drivers));
+        let plan = ctx
+            .physical_query_plan(&ctx.query_logical_plan(sudoku).unwrap())
+            .unwrap();
+        let tree = plan.display_tree();
+        assert!(tree.contains("HashJoinExec (LeftAnti)"), "{tree}");
+        assert!(
+            !tree.contains("HashAggExec"),
+            "non-equi NOT EXISTS should decorrelate directly without binding-domain HashAgg:\n{tree}"
+        );
+        let pool = MemoryPool::new(64 << 20);
+        let rows = run(&ctx, sudoku, &pool, &Arc::default()).unwrap();
+        assert_eq!(rows, expected);
+
+        // Edge matrix for direct LeftSemi/LeftAnti keyless residual probe & guarded fallibility:
+        // 1. Empty outer with fallible correlated non-equi / equi inner key must not divide by
+        //    zero.
+        // 2. Local fallible conjunct (`1 / inner.c > 0`) on unmatched inner row must stay guarded.
+        // 3. NULLs, pre-filtered probe rows, probe-only / build-only filters, and LIMIT
+        //    cancellation.
+        for (sql, want) in [
+            (
+                "SELECT a FROM (VALUES (1)) o(a) WHERE a > 10 AND EXISTS \
+                 (SELECT 1 FROM (VALUES (0)) i(b) WHERE o.a > 1 / i.b)",
+                "",
+            ),
+            (
+                "SELECT a FROM (VALUES (1)) o(a) WHERE a > 10 AND EXISTS \
+                 (SELECT 1 FROM (VALUES (0)) i(b) WHERE o.a = 1 / i.b)",
+                "",
+            ),
+            (
+                "SELECT a FROM (VALUES (1)) o(a) WHERE EXISTS \
+                 (SELECT 1 FROM (VALUES (1, 1), (2, 0)) i(b, c) WHERE o.a = i.b AND 1 / i.c > 0)",
+                "1",
+            ),
+            (
+                "SELECT a FROM (VALUES (0)) o(a) WHERE NOT EXISTS \
+                 (SELECT 1 FROM (VALUES (1)) i(b) WHERE o.a != 0 AND 1 / o.a = i.b)",
+                "0",
+            ),
+            (
+                "SELECT a FROM (VALUES (1), (2), (NULL), (5)) o(a) WHERE a IS DISTINCT FROM 2 \
+                 AND NOT EXISTS (SELECT 1 FROM (VALUES (NULL), (3), (4)) i(b) WHERE o.a + i.b > 7)",
+                "1,NULL",
+            ),
+            (
+                "SELECT a FROM (VALUES (1), (2), (NULL), (5)) o(a) WHERE EXISTS \
+                 (SELECT 1 FROM (VALUES (NULL), (3), (4)) i(b) WHERE o.a + i.b > 7)",
+                "5",
+            ),
+            (
+                "SELECT a FROM (VALUES (1), (2), (3)) o(a) WHERE NOT EXISTS \
+                 (SELECT 1 FROM (VALUES (10), (20)) i(b) WHERE o.a > 1)",
+                "1",
+            ),
+            (
+                "SELECT a FROM (VALUES (1), (2), (3)) o(a) WHERE EXISTS \
+                 (SELECT 1 FROM (VALUES (10), (20)) i(b) WHERE i.b > 15) LIMIT 2",
+                "1,2",
+            ),
+        ] {
+            let rows = run(&ctx, sql, &pool, &Arc::default()).unwrap();
+            assert_eq!(rows, want, "{sql}");
+        }
+        check(&mut ctx, sudoku, expected);
+    }
+}

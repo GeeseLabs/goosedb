@@ -260,9 +260,46 @@ fn sum_may_overflow_statically(agg: &Expr, input: &LogicalPlan, input_schema: &S
 /// aggregate (e.g. a `Values` literal `SUM` exceeding `i64::MAX`), or evaluating fallible
 /// expressions on the finished groups (e.g. `10 / SUM(v)` or narrowing `CAST`).
 #[stacksafe::stacksafe]
+fn has_any_correlation_key(plan: &LogicalPlan) -> bool {
+    let predicate_has_key = |predicate: &Expr| {
+        let factored = crate::rules::predicate_pushdown::factor_common_conjuncts(predicate.clone())
+            .map(|t| t.data)
+            .unwrap_or_else(|_| predicate.clone());
+        split_conjunction(factored)
+            .iter()
+            .any(|c| correlation_key(c).is_some())
+    };
+    let direct = match plan {
+        LogicalPlan::Filter { predicate, .. } => predicate_has_key(predicate),
+        LogicalPlan::Join {
+            condition: Some(cond),
+            ..
+        } => predicate_has_key(cond),
+        _ => false,
+    };
+    direct || plan.children().into_iter().any(has_any_correlation_key)
+}
+
 fn requires_guarded_domain(plan: &LogicalPlan) -> bool {
+    // Only skip guarding correlated non-equi Filter conjuncts when the subquery has no
+    // equi-correlation keys anywhere, so `split_correlation_predicates_in` cannot reorder an
+    // equi-key across a fallible correlated predicate.
+    let under_key_consumer = has_any_correlation_key(plan);
+    requires_guarded_domain_inner(plan, under_key_consumer)
+}
+
+#[stacksafe::stacksafe]
+fn requires_guarded_domain_inner(plan: &LogicalPlan, under_key_consumer: bool) -> bool {
+    let child_consumes_keys = under_key_consumer
+        || matches!(
+            plan,
+            LogicalPlan::Aggregate { .. } | LogicalPlan::Limit { .. } | LogicalPlan::Window { .. }
+        );
     let children = plan.children();
-    if children.iter().any(|child| requires_guarded_domain(child)) {
+    if children
+        .iter()
+        .any(|child| requires_guarded_domain_inner(child, child_consumes_keys))
+    {
         return true;
     }
     let schema = match children.as_slice() {
@@ -313,7 +350,19 @@ fn requires_guarded_domain(plan: &LogicalPlan) -> bool {
                     _ => fallible(agg),
                 })
         }
-        LogicalPlan::Filter { predicate, .. } => fallible(predicate),
+        LogicalPlan::Filter { predicate, .. } => {
+            if under_key_consumer {
+                fallible(predicate)
+            } else {
+                let factored =
+                    crate::rules::predicate_pushdown::factor_common_conjuncts(predicate.clone())
+                        .map(|t| t.data)
+                        .unwrap_or_else(|_| predicate.clone());
+                split_conjunction(factored)
+                    .into_iter()
+                    .any(|conjunct| !has_outer(&conjunct) && fallible(&conjunct))
+            }
+        }
         LogicalPlan::Project { exprs, .. } => exprs.iter().any(fallible),
         LogicalPlan::Join {
             kind, condition, ..
