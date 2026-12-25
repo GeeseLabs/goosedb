@@ -15,6 +15,9 @@ sidebar: false
 prev:
   text: "减法比加法难：我们把查询编译栈往小了重写了一遍"
   link: /zh/blog/2026/compiler-subtraction
+next:
+  text: "1 美元跑赢满配 Athena"
+  link: /zh/blog/2026/one-terabyte-athena-and-hot-nvme
 ---
 
 在分布式 SQL 引擎里，一条带数据倾斜的连接或黑盒过滤谓词，随手就能让优化器的行数估算偏出 100 倍——我们在[《join order 里烦人的基数估算》](./cardinality-estimation.md)里甚至量到过同一批文件相差 4,000 倍。**内存安全不能押在行数猜测上。**

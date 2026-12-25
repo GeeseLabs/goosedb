@@ -42,6 +42,8 @@ import PrologueScaleWidget from './components/blog/PrologueScaleWidget.vue'
 import PrologueTimelineWidget from './components/blog/PrologueTimelineWidget.vue'
 import ScaleClusterCurveWidget from './components/blog/ScaleClusterCurveWidget.vue'
 import ScaleSingleNodeWidget from './components/blog/ScaleSingleNodeWidget.vue'
+import ScaleoutAthenaCompareWidget from './components/blog/ScaleoutAthenaCompareWidget.vue'
+import ScaleoutCurve2026Widget from './components/blog/ScaleoutCurve2026Widget.vue'
 import ShuffleBreakevenWidget from './components/blog/ShuffleBreakevenWidget.vue'
 import ShuffleQuerySplitWidget from './components/blog/ShuffleQuerySplitWidget.vue'
 import ShuffleReservoirWidget from './components/blog/ShuffleReservoirWidget.vue'
@@ -82,6 +84,8 @@ export default {
     app.component('ShuffleReservoirWidget', ShuffleReservoirWidget)
     app.component('ScaleSingleNodeWidget', ScaleSingleNodeWidget)
     app.component('ScaleClusterCurveWidget', ScaleClusterCurveWidget)
+    app.component('ScaleoutAthenaCompareWidget', ScaleoutAthenaCompareWidget)
+    app.component('ScaleoutCurve2026Widget', ScaleoutCurve2026Widget)
     app.component('DdzRfArchWidget', DdzRfArchWidget)
     app.component('DdzRfAblationWidget', DdzRfAblationWidget)
     app.component('DdzRfCompareWidget', DdzRfCompareWidget)
