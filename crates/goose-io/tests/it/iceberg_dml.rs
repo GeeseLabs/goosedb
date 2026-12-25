@@ -19,8 +19,11 @@ use std::sync::Arc;
 use goose_io::IcebergTableSource;
 use goose_io::IcebergTableWriter;
 use goose_io::TableSource;
+use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::IcebergCommitMode;
+use goose_io::iceberg::IcebergDmlRequest;
 use goose_io::iceberg::IcebergStagedFile;
+use goose_io::iceberg::commit_iceberg_dml_location;
 use goose_io::iceberg::encode_puffin_deletion_vectors_to_bytes;
 use goose_io::iceberg::read_puffin_deletion_vector;
 use goose_io::write_parquet_file_with_field_ids;
@@ -262,4 +265,181 @@ fn row_locator_columns_and_puffin_byte_encoder() {
         encode_puffin_deletion_vectors_to_bytes(&[("a.parquet".to_owned(), vec![u64::MAX])])
             .is_err()
     );
+}
+
+fn scan_ids_and_locators(table_dir: &Path) -> Vec<(i64, String, i64)> {
+    let src = IcebergTableSource::open("t", table_dir, None)
+        .unwrap()
+        .with_row_locator_columns("__file", "__pos")
+        .unwrap();
+    let mut rows = Vec::new();
+    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    for morsel in morsels {
+        src.read_morsel_streaming(&morsel, 1024, 4 * 1024 * 1024, &mut |batch| {
+            for r in 0..batch.num_rows {
+                let ScalarValue::Int64(id) = batch.columns[0].get_scalar(r) else {
+                    panic!("expected Int64 id");
+                };
+                let ScalarValue::Utf8(file) = batch.columns[2].get_scalar(r) else {
+                    panic!("expected Utf8 file");
+                };
+                let ScalarValue::Int64(pos) = batch.columns[3].get_scalar(r) else {
+                    panic!("expected Int64 pos");
+                };
+                rows.push((id, file, pos));
+            }
+            Ok(true)
+        })
+        .unwrap();
+    }
+    rows.sort_by_key(|r| r.0);
+    rows
+}
+
+#[test]
+fn commit_iceberg_dml_puffin_dv_merge_file_drop_and_conflicts() {
+    let dir = TestDir::new("iceberg_dml_commit");
+    let table_dir = dir.path().join("tbl");
+    let staging = dir.path().join("stage");
+    std::fs::create_dir_all(&staging).unwrap();
+    let schema = locator_schema();
+
+    let f1 = stage_file(
+        &staging,
+        "f1.parquet",
+        &schema,
+        &[0, 1, 2, 3, 4],
+        &[0, 10, 20, 30, 40],
+    );
+    let f2 = stage_file(
+        &staging,
+        "f2.parquet",
+        &schema,
+        &[10, 11, 12],
+        &[100, 110, 120],
+    );
+    let init = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[f1, f2],
+        IcebergCommitMode::Overwrite,
+        &goose_ir::SinkOptions::default(),
+    )
+    .unwrap();
+    let loc = table_dir.to_string_lossy().into_owned();
+    let creds = StorageCredentials::default();
+
+    let rows = scan_ids_and_locators(&table_dir);
+    let file_a = rows[0].1.clone();
+    let file_b = rows[5].1.clone();
+
+    // 1. Sparse Puffin DV delete with duplicate positions.
+    let mut r1_req = IcebergDmlRequest::new(init.snapshot_id);
+    r1_req.deleted_positions.insert(file_a.clone(), vec![1, 1]);
+    let r1 = commit_iceberg_dml_location(&loc, r1_req, &creds).unwrap();
+    assert!(
+        r1.committed && r1.deleted_rows == 1 && r1.dv_files_written == 1 && r1.files_removed == 0
+    );
+    let snap1 = r1.new_snapshot_id.unwrap();
+    assert_eq!(
+        scan_ids_and_locators(&table_dir)
+            .iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>(),
+        vec![0, 2, 3, 4, 10, 11, 12]
+    );
+
+    // Idempotent re-delete of already-deleted position returns committed=false.
+    let mut noop = IcebergDmlRequest::new(snap1);
+    noop.deleted_positions.insert(file_a.clone(), vec![1]);
+    assert!(
+        !commit_iceberg_dml_location(&loc, noop, &creds)
+            .unwrap()
+            .committed
+    );
+
+    // 2. Second delete on same file A merges into ONE Puffin DV (single DV per data file).
+    let mut r2_req = IcebergDmlRequest::new(snap1);
+    r2_req.deleted_positions.insert(file_a.clone(), vec![3]);
+    let r2 = commit_iceberg_dml_location(&loc, r2_req, &creds).unwrap();
+    assert!(r2.committed && r2.deleted_rows == 1 && r2.dv_files_written == 1);
+    let snap2 = r2.new_snapshot_id.unwrap();
+    let meta = goose_io::IcebergTableMetadata::load_from_table_dir(&table_dir).unwrap();
+    let s2 = meta.resolve_snapshot(Some(snap2)).unwrap().unwrap();
+    assert_eq!(
+        s2.summary.get("total-delete-files").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        scan_ids_and_locators(&table_dir)
+            .iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>(),
+        vec![0, 2, 4, 10, 11, 12]
+    );
+
+    // 3. 100% file drop on file B, then negative edge checks while file A is live.
+    let mut r3_req = IcebergDmlRequest::new(snap2);
+    r3_req
+        .deleted_positions
+        .insert(file_b.clone(), vec![0, 1, 2]);
+    let r3 = commit_iceberg_dml_location(&loc, r3_req, &creds).unwrap();
+    assert!(
+        r3.committed && r3.deleted_rows == 3 && r3.files_removed == 1 && r3.dv_files_written == 0
+    );
+    let snap3 = r3.new_snapshot_id.unwrap();
+    assert_eq!(
+        scan_ids_and_locators(&table_dir)
+            .iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>(),
+        vec![0, 2, 4]
+    );
+
+    // 4. Negative edge matrix: stale snapshot, unknown file, out-of-bounds pos.
+    assert_eq!(
+        commit_iceberg_dml_location(&loc, IcebergDmlRequest::new(init.snapshot_id), &creds)
+            .unwrap_err()
+            .code,
+        ErrorCode::CasConflict
+    );
+    let mut unknown = IcebergDmlRequest::new(snap3);
+    unknown
+        .deleted_positions
+        .insert("data/missing.parquet".to_owned(), vec![0]);
+    assert_eq!(
+        commit_iceberg_dml_location(&loc, unknown, &creds)
+            .unwrap_err()
+            .code,
+        ErrorCode::CasConflict
+    );
+    let mut oob = IcebergDmlRequest::new(snap3);
+    oob.deleted_positions.insert(file_a.clone(), vec![99]);
+    assert_eq!(
+        commit_iceberg_dml_location(&loc, oob, &creds)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSql
+    );
+
+    // 5. Deleting all remaining rows on file A (with existing DV [1, 3]) drops file A + its DV.
+    let mut r4_req = IcebergDmlRequest::new(snap3);
+    r4_req.deleted_positions.insert(file_a, vec![0, 2, 4]);
+    let r4 = commit_iceberg_dml_location(&loc, r4_req, &creds).unwrap();
+    assert!(
+        r4.committed && r4.deleted_rows == 3 && r4.files_removed == 1 && r4.dv_files_written == 0
+    );
+    let snap4 = r4.new_snapshot_id.unwrap();
+    let meta4 = goose_io::IcebergTableMetadata::load_from_table_dir(&table_dir).unwrap();
+    let s4 = meta4.resolve_snapshot(Some(snap4)).unwrap().unwrap();
+    assert_eq!(
+        s4.summary.get("total-data-files").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        s4.summary.get("total-delete-files").map(String::as_str),
+        Some("0")
+    );
+    assert!(scan_ids_and_locators(&table_dir).is_empty());
 }
