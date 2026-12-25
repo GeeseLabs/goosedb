@@ -244,6 +244,11 @@ fn merge_candidates(
     let mut existing = Vec::new();
     for m in manifests.extract_if(.., |m| eligible(m)).take(FAN_IN) {
         let key = resolve_iceberg_location(table_dir, Some(&metadata.location), &m.manifest_path);
+        if store.is_some() && !crate::is_remote_uri(&key) {
+            exn::bail!(IoError::access_denied(
+                "Remote Iceberg table cannot reference local manifest path"
+            ));
+        }
         let entries = read_snapshot_manifest_at_with_schemas(
             store,
             &key,
@@ -291,6 +296,11 @@ fn read_prior_append_state(
         Some(&prev_meta.location),
         &cur_snap.manifest_list,
     );
+    if store.is_some() && !crate::is_remote_uri(&ml_key) {
+        exn::bail!(IoError::access_denied(
+            "Remote Iceberg table cannot reference local manifest list"
+        ));
+    }
     let mut mlist = read_manifest_list_at(store, &ml_key)?;
     // A v1 manifest list may omit file and row counts (omitted file counts decode as -1).
     // Reconstruct every missing counter before carrying that manifest into a v2/v3 list.
@@ -305,10 +315,19 @@ fn read_prior_append_state(
                 || manifest.deleted_rows_count < 0
         })
         .collect();
-    let keys = missing
+    let keys: Vec<String> = missing
         .iter()
-        .map(|m| resolve_iceberg_location(table_dir, Some(&prev_meta.location), &m.manifest_path))
-        .collect();
+        .map(|m| {
+            let key =
+                resolve_iceberg_location(table_dir, Some(&prev_meta.location), &m.manifest_path);
+            if store.is_some() && !crate::is_remote_uri(&key) {
+                exn::bail!(IoError::access_denied(
+                    "Remote Iceberg table cannot reference local manifest path"
+                ));
+            }
+            Ok(key)
+        })
+        .collect::<exn::Result<Vec<_>, IoError>>()?;
     let counts = map_manifest_files(store, keys, |entries| {
         let mut added_files = 0_i32;
         let mut existing_files = 0_i32;

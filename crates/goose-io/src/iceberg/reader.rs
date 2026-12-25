@@ -728,7 +728,7 @@ impl IcebergTableSource {
             );
         }
         let local_path = crate::absolute_local_path(location)?;
-        policy.check_read_path(&local_path.to_string_lossy())?;
+        policy.check_concrete_read_path(&local_path.to_string_lossy())?;
         if policy.local == crate::LocalPathPolicy::Unrestricted {
             let metadata_path = if local_path.is_file() {
                 local_path.clone()
@@ -738,7 +738,7 @@ impl IcebergTableSource {
                 )?
                 .1
             };
-            policy.check_read_path(&metadata_path.to_string_lossy())?;
+            policy.check_concrete_read_path(&metadata_path.to_string_lossy())?;
             let metadata = IcebergTableMetadata::load_from_file(&metadata_path)?;
             let table_dir = if local_path.is_file() {
                 derive_local_table_dir(&metadata_path, &metadata.location)
@@ -789,16 +789,17 @@ impl IcebergTableSource {
     ) -> exn::Result<Self, IoError> {
         if !crate::is_remote_uri(location) {
             let local_path = crate::absolute_local_path(location)?;
-            credentials
-                .location_policy()
-                .check_read_path(&local_path.to_string_lossy())?;
+            let policy = credentials.location_policy();
+            policy.check_concrete_read_path(&local_path.to_string_lossy())?;
             let allowed_paths: HashSet<PathBuf> = allowed_keys.iter().map(PathBuf::from).collect();
-            let (_, meta_path) = super::metadata::find_latest_metadata_file_with_version(
+            let (_, meta_path) = super::metadata::discover_local_metadata_checked(
                 &local_path.join("metadata"),
-            )?;
-            credentials
-                .location_policy()
-                .check_read_path(&meta_path.to_string_lossy())?;
+                &policy.local,
+            )?
+            .ok_or_else(|| {
+                IoError::table_not_found("No Iceberg metadata at the requested location")
+            })?;
+            policy.check_concrete_read_path(&meta_path.to_string_lossy())?;
             let metadata = IcebergTableMetadata::load_from_file(&meta_path)?;
             return Self::open_for_compaction(
                 name,
@@ -830,6 +831,11 @@ impl IcebergTableSource {
             };
             metadata
         };
+        if !crate::is_remote_uri(&metadata.location) {
+            exn::bail!(IoError::access_denied(
+                "Remote Iceberg table metadata cannot point to a local location"
+            ));
+        }
         Self::from_metadata_filtered(IcebergOpenContext {
             name,
             table_dir: PathBuf::new(),
@@ -886,6 +892,11 @@ impl IcebergTableSource {
         metadata: IcebergTableMetadata,
     ) -> exn::Result<Self, IoError> {
         let table_dir = if crate::is_remote_uri(metadata_location) {
+            if !crate::is_remote_uri(&metadata.location) {
+                exn::bail!(IoError::access_denied(
+                    "Remote Iceberg table metadata cannot point to a local location"
+                ));
+            }
             PathBuf::new()
         } else {
             derive_local_table_dir(&local_iceberg_path(metadata_location), &metadata.location)

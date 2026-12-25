@@ -139,10 +139,14 @@ fn streaming_files_metadata_table_streams_lazily_projects_and_charges_budget() {
     assert_eq!(paths.len(), 3);
     assert_eq!(total_records, 30);
 
-    // ScanByteBudget enforcement: a tiny byte limit blocks streaming `$files` cleanly.
+    // ScanByteBudget enforcement: a tiny byte limit blocks streaming `$files` BEFORE decoding
+    // the manifest, even on an empty projection (`SELECT COUNT(*) FROM "tbl$files"`).
     let tiny = ScanByteBudget::new(Some(1));
     let _guard = tiny.enter();
-    let err = files_src.read_morsel(&morsels[0], 16).unwrap_err();
+    let (empty_proj_morsels, _) = files_src.plan_morsels(Some(&[]), &[], 1024).unwrap();
+    let err = files_src
+        .read_morsel(&empty_proj_morsels[0], 16)
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidSql);
     drop(_guard);
 
@@ -207,6 +211,28 @@ fn confined_policy_blocks_local_compaction_and_out_of_root_metadata_tables() {
     // `encode_stage_source` must also enforce policy on surviving data files before encoding.
     let err = src.encode_stage_source(&[]).unwrap_err();
     assert_eq!(err.code, ErrorCode::AccessDenied);
+
+    // P1-1: `plan_data_compaction_location` must also enforce local `LocationPolicy`.
+    let err = goose_io::plan_data_compaction_location(
+        &table_dir.to_string_lossy(),
+        &DataCompactionConfig::default(),
+        &confined,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AccessDenied);
+
+    // P0-3: `check_concrete_read_path` must not split `*`/`?` globs over symlinks.
+    #[cfg(unix)]
+    {
+        let link_star = allowed_dir.join("link*");
+        std::os::unix::fs::symlink(&table_dir, &link_star).unwrap();
+        let escaped = link_star.join("metadata");
+        let err = confined
+            .location_policy()
+            .check_concrete_read_path(&escaped.to_string_lossy())
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AccessDenied);
+    }
 }
 
 #[test]

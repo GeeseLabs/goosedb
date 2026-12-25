@@ -54,12 +54,10 @@ use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::reject_nanosecond_fields;
 use crate::iceberg::metadata::reject_nested_fields;
-use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::reader::IcebergTableSource;
 use crate::iceberg::reader::data_file_key;
 use crate::iceberg::writer::compute_parquet_footer_stats_from_metadata;
 use crate::iceberg::writer::goose_file_stats;
-use crate::iceberg::writer::load_existing_metadata_version;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
 use crate::opendal_store::is_remote_uri;
@@ -129,17 +127,23 @@ fn checkpoint() -> exn::Result<(), IoError> {
 pub fn execute_managed_compaction_group(
     task: &CompactionRequest,
 ) -> exn::Result<CompactionGroupOutcome, IoError> {
+    let creds = StorageCredentials::from_wire_entries(task.storage_credentials.clone())?;
+    execute_managed_compaction_group_with_credentials(task, &creds)
+}
+
+pub(crate) fn execute_managed_compaction_group_with_credentials(
+    task: &CompactionRequest,
+    credentials: &StorageCredentials,
+) -> exn::Result<CompactionGroupOutcome, IoError> {
     if is_remote_uri(&task.location()) {
-        let creds = StorageCredentials::from_wire_entries(task.storage_credentials.clone())?;
-        return execute_compaction_group_location(task, &creds);
+        return execute_compaction_group_location(task, credentials);
     }
     if !validate_compaction_staging(&task.table_dir, &task.staging_dir)? {
         return Err(exn::Exn::new(IoError::internal(
             "Worker compaction requires an active coordinator staging directory",
         )));
     }
-    let creds = StorageCredentials::from_wire_entries(task.storage_credentials.clone())?;
-    execute_local(task.into(), &creds)
+    execute_local(task.into(), credentials)
 }
 
 /// Executes one bin-packed compaction group: scans the input files (applying schema evolution
@@ -161,7 +165,7 @@ fn execute_local(
     let t0 = Instant::now();
     credentials
         .location_policy()
-        .check_read_path(&task.table_dir.to_string_lossy())?;
+        .check_concrete_read_path(&task.table_dir.to_string_lossy())?;
     credentials
         .location_policy()
         .check_write_path(&task.staging_dir.to_string_lossy())?;
@@ -196,21 +200,30 @@ fn execute_local(
     // metadata files after the catalog's commits, so listing `metadata/` cannot find them.
     let meta = match task.base_metadata_location.as_deref() {
         Some(location) => {
-            credentials.location_policy().check_read_path(location)?;
+            credentials
+                .location_policy()
+                .check_concrete_read_path(location)?;
             IcebergTableMetadata::load_from_file(&local_path_from_location(location)?)?
         }
         None => {
             let meta_dir = task.table_dir.join("metadata");
             credentials
                 .location_policy()
-                .check_read_path(&meta_dir.to_string_lossy())?;
-            let Some((_, _, meta)) = load_existing_metadata_version(&task.table_dir)? else {
+                .check_concrete_read_path(&meta_dir.to_string_lossy())?;
+            let Some((_, meta_path)) = crate::iceberg::metadata::discover_local_metadata_checked(
+                &meta_dir,
+                &credentials.location_policy().local,
+            )?
+            else {
                 return Err(exn::Exn::new(IoError::internal(format!(
                     "No Iceberg table found at {}",
                     task.table_dir.display()
                 ))));
             };
-            meta
+            credentials
+                .location_policy()
+                .check_concrete_read_path(&meta_path.to_string_lossy())?;
+            IcebergTableMetadata::load_from_file(&meta_path)?
         }
     };
     validate_output_spec(&meta, task.partition_spec_id)?;
@@ -282,6 +295,11 @@ pub fn execute_compaction_group_location<'a>(
         effective_creds.clone(),
     )?);
     let (meta_source, meta) = if let Some(meta_loc) = task.base_metadata_location.as_deref() {
+        if !is_remote_uri(meta_loc) {
+            exn::bail!(IoError::access_denied(
+                "Remote Iceberg compaction cannot read local base_metadata_location"
+            ));
+        }
         let obj_store: Arc<dyn crate::ObjectStore> =
             Arc::clone(&opendal) as Arc<dyn crate::ObjectStore>;
         (
@@ -298,13 +316,25 @@ pub fn execute_compaction_group_location<'a>(
         };
         (location.as_str(), meta)
     };
+    if !is_remote_uri(&meta.location) {
+        exn::bail!(IoError::access_denied(
+            "Remote Iceberg table metadata cannot point to a local location"
+        ));
+    }
     validate_output_spec(&meta, task.partition_spec_id)?;
     let active_schema = meta.current_schema()?.clone();
     let allowed_keys: HashSet<String> = task
         .input_file_paths
         .iter()
-        .map(|fp| resolve_iceberg_location(Path::new(""), Some(&meta.location), fp))
-        .collect();
+        .map(|fp| {
+            crate::iceberg::metadata::resolve_checked_iceberg_location(
+                Path::new(""),
+                Some(&meta.location),
+                fp,
+                effective_creds.location_policy(),
+            )
+        })
+        .collect::<exn::Result<HashSet<String>, IoError>>()?;
 
     let src = IcebergTableSource::open_location_for_compaction(
         format!("compact_g{}", task.group_id),

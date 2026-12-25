@@ -1712,6 +1712,6 @@ pub(crate) fn resolve_checked_iceberg_location(
             crate::redact_uri(raw)
         )));
     }
-    policy.check_read_path(&resolved)?;
+    policy.check_concrete_read_path(&resolved)?;
     Ok(resolved)
 }

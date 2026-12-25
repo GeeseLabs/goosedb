@@ -846,6 +846,11 @@ fn protect_remote_metadata_files(
 ) -> exn::Result<(), IoError> {
     for (_, raw_uri) in protected_metadata_uris(metadata)? {
         let uri = resolve_iceberg_location(Path::new(""), Some(&metadata.location), &raw_uri);
+        if !crate::is_remote_uri(&uri) {
+            exn::bail!(IoError::access_denied(
+                "Remote Iceberg table metadata cannot reference a local path"
+            ));
+        }
         keys.insert(object_key(&uri)?);
     }
     Ok(())

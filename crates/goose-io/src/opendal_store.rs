@@ -792,8 +792,17 @@ impl OpenDalObjectStore {
     }
 
     fn resolve_target(&self, key: &str) -> exn::Result<ResolvedTarget, IoError> {
-        self.credentials.location_policy().check_read_path(key)?;
+        self.credentials
+            .location_policy()
+            .check_concrete_read_path(key)?;
         let parsed = parse_location(key)?;
+        if self.root_uri.as_deref().is_some_and(crate::is_remote_uri)
+            && matches!(parsed.scheme, ParsedScheme::Fs { .. })
+        {
+            exn::bail!(IoError::access_denied(
+                "Remote object store cannot access local filesystem paths"
+            ));
+        }
         // Single timestamp check BEFORE any scheme early-return (including HttpDirect): rejects
         // expired or out-of-prefix locations whenever scoped credentials are configured,
         // eliminating both confused-deputy fallback and clock TOCTOU.
@@ -806,8 +815,17 @@ impl OpenDalObjectStore {
         key: &str,
         for_write: bool,
     ) -> exn::Result<ResolvedTarget, IoError> {
-        self.credentials.location_policy().check_read_path(key)?;
+        self.credentials
+            .location_policy()
+            .check_concrete_read_path(key)?;
         let parsed = parse_location(key)?;
+        if self.root_uri.as_deref().is_some_and(crate::is_remote_uri)
+            && matches!(parsed.scheme, ParsedScheme::Fs { .. })
+        {
+            exn::bail!(IoError::access_denied(
+                "Remote object store cannot access local filesystem paths"
+            ));
+        }
         // Single timestamp check BEFORE any scheme early-return (including HttpDirect): rejects
         // expired or out-of-prefix locations whenever scoped credentials are configured,
         // eliminating both confused-deputy fallback and clock TOCTOU.

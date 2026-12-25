@@ -311,7 +311,7 @@ impl IcebergTableSource {
             .metadata_location()
             .ok_or_else(|| IoError::invalid_sql("Iceberg metadata unavailable on this source"))?;
         self.storage_credentials_policy()
-            .check_read_path(location)?;
+            .check_concrete_read_path(location)?;
         if let Some(store) = self.object_store() {
             IcebergTableMetadata::load_from_store(store, location)
         } else {
@@ -751,7 +751,10 @@ impl TableSource for IcebergFilesTableSource {
                 .max(0)
                 .saturating_add(manifest.existing_files_count.max(0))
                 as usize;
-            if live_files == 0 && manifest.deleted_files_count > 0 {
+            if manifest.added_files_count == 0
+                && manifest.existing_files_count == 0
+                && manifest.deleted_files_count > 0
+            {
                 continue;
             }
             bytes_scanned =
@@ -812,6 +815,10 @@ impl TableSource for IcebergFilesTableSource {
         let expected_bytes = usize::try_from(manifest.manifest_length)
             .ok()
             .filter(|&len| len > 0);
+        // Charge the manifest's compressed/listed length BEFORE downloading and decoding it so
+        // empty-projection scans (e.g. `SELECT COUNT(*) FROM "tbl$files"`) cannot bypass
+        // `ScanByteBudget`.
+        goose_vector::ScanByteBudget::current().charge(expected_bytes.unwrap_or(1))?;
         let entries = read_snapshot_manifest_at_with_schemas(
             self.store.as_ref(),
             &m_key,

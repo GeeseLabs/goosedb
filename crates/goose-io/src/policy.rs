@@ -388,6 +388,19 @@ impl LocationPolicy {
         Ok(())
     }
 
+    /// Checks a concrete (non-glob) read location against `self`, rejecting local paths outside
+    /// confined roots without splitting `*`/`?` glob segments (preventing symlinked `*` bypasses).
+    pub fn check_concrete_read_path(&self, location: &str) -> exn::Result<(), IoError> {
+        self.check_stdin_and_http(location)?;
+        if crate::is_remote_uri(location) {
+            self.check_denied_remote_uri(location)?;
+            return Ok(());
+        }
+        let path = crate::local_path_from_location(location)?;
+        self.check_denied_local_path(&path)?;
+        self.local.check_path(&path)
+    }
+
     pub fn check_read_path(&self, location: &str) -> exn::Result<(), IoError> {
         self.check_stdin_and_http(location)?;
         if crate::is_remote_uri(location) {

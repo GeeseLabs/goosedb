@@ -36,6 +36,7 @@ pub use execute::CompactionExecution;
 pub use execute::execute_compaction_group;
 pub use execute::execute_compaction_group_location;
 pub use execute::execute_managed_compaction_group;
+pub(crate) use execute::execute_managed_compaction_group_with_credentials;
 use goose_ir::ScalarValue;
 use goose_ir::WriteOriginWire;
 pub use maintenance::expire_snapshots;
@@ -693,7 +694,11 @@ impl CompactBackend {
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         if !is_remote_uri(location) {
-            return Ok(Self::Local(local_path_from_location(location)?));
+            let local = local_path_from_location(location)?;
+            credentials
+                .location_policy()
+                .check_concrete_read_path(&local.to_string_lossy())?;
+            return Ok(Self::Local(local));
         }
         let base_uri = location.trim_end_matches('/').to_owned();
         let store = Arc::new(OpenDalObjectStore::from_uri(
@@ -914,11 +919,14 @@ impl CompactBackend {
                     .map(|s| s.to_owned())
                     .ok_or_else(|| exn::Exn::new(IoError::invalid_sql("Non-UTF-8 Iceberg path")))
             }
-            Self::Remote { .. } => Ok(resolve_iceberg_location(
-                Path::new(""),
-                Some(table_location),
-                raw,
-            )),
+            Self::Remote { store, .. } => {
+                crate::iceberg::metadata::resolve_checked_iceberg_location(
+                    Path::new(""),
+                    Some(table_location),
+                    raw,
+                    store.credentials.location_policy(),
+                )
+            }
         }
     }
 

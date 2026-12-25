@@ -157,6 +157,12 @@ pub fn commit_iceberg_dml_location(
 ) -> exn::Result<IcebergDmlReport, IoError> {
     if !is_remote_uri(location) {
         let local = local_path_from_location(location)?;
+        credentials
+            .location_policy()
+            .check_concrete_read_path(&local.to_string_lossy())?;
+        credentials
+            .location_policy()
+            .check_write_path(&local.to_string_lossy())?;
         let _lock = lock_sink_target(&local)?;
         validate_maintenance_layout(&local)?;
         return commit_with_backend(&CompactBackend::Local(local), request, credentials);
