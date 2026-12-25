@@ -59,6 +59,7 @@ const SPILL_RECONCILE_INTERVAL_SECS: u64 = 30;
 
 pub struct ResolvedServeConfig {
     allow_local_paths: bool,
+    pub grants: Vec<goose_io::policy::LocationGrant>,
     read_only: bool,
     cors_allow_origins: Vec<String>,
     warehouse: Option<String>,
@@ -156,6 +157,7 @@ pub fn resolve_serve_config(
         args.allow_local_paths,
         file.server.allow_local_paths.unwrap_or(false),
     )?;
+    let grants = config::resolve_grants(&args.grants, &file.server.grants)?;
     let read_only = config::resolve_bool_env(
         args.read_only,
         "GOOSE_READ_ONLY",
@@ -349,6 +351,7 @@ pub fn resolve_serve_config(
 
     Ok(ResolvedServeConfig {
         allow_local_paths,
+        grants,
         read_only,
         cors_allow_origins,
         warehouse,
@@ -682,6 +685,7 @@ struct StartupServeSnapshot {
     pg_port: Option<u16>,
     read_only: bool,
     allow_local_paths: bool,
+    grants: Vec<goose_io::policy::LocationGrant>,
     cors_allow_origins: Vec<String>,
     warehouse: Option<String>,
     scratch_dir: Option<PathBuf>,
@@ -719,6 +723,7 @@ impl StartupServeSnapshot {
             pg_port: resolved.pg_port,
             read_only: resolved.read_only,
             allow_local_paths: resolved.allow_local_paths,
+            grants: resolved.grants.clone(),
             cors_allow_origins: resolved.cors_allow_origins.clone(),
             warehouse: resolved.warehouse.clone(),
             scratch_dir: resolved.scratch_dir.clone(),
@@ -769,6 +774,9 @@ impl StartupServeSnapshot {
         }
         if self.allow_local_paths != next.allow_local_paths {
             changed.push("server.allow_local_paths".into());
+        }
+        if self.grants != next.grants {
+            changed.push("server.grants".into());
         }
         if self.cors_allow_origins != next.cors_allow_origins {
             changed.push("server.cors_allow_origins".into());
@@ -1369,6 +1377,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         mode: "serve".into(),
         coordinator_advertise_host: advertised_host.clone(),
         allow_local_paths: resolved.allow_local_paths,
+        location_grants: resolved.grants.clone(),
         cors_allow_origins: resolved.cors_allow_origins.clone(),
         scale_out_threshold_bytes: threshold_bytes,
         num_threads: threads,

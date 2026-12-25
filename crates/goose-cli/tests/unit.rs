@@ -22,6 +22,7 @@ mod unit {
     mod error;
     mod flock;
     mod flock_profile;
+    mod grant_cli;
     mod job_ref;
     mod output;
     mod profile;

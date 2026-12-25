@@ -670,6 +670,7 @@ fn reject_stdin(location: &str) -> exn::Result<(), ControlError> {
 pub(crate) struct SessionPolicyOverlay<'a> {
     pub(crate) local_roots: &'a [PathBuf],
     pub(crate) excluded_local_roots: &'a [PathBuf],
+    pub(crate) remote_grants: &'a [goose_io::policy::LocationGrant],
     pub(crate) denied_local_roots: &'a [PathBuf],
     pub(crate) denied_remote_prefixes: &'a [String],
 }
@@ -731,6 +732,9 @@ impl ControlCatalog {
         };
         if !overlay_policy.excluded_local_roots.is_empty() {
             policy.exclude_local_grant_roots(overlay_policy.excluded_local_roots);
+        }
+        if policy.has_remote_grant_enforcement() && !overlay_policy.remote_grants.is_empty() {
+            policy.extend_grants(overlay_policy.remote_grants.iter().cloned());
         }
         policy.extend_denied_locations(
             overlay_policy.denied_local_roots,
