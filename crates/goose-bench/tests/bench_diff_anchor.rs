@@ -36,7 +36,7 @@ fn run() -> Value {
         let cost = c["anchor_normalized_cost"].as_f64().unwrap();
         assert!(cost.is_finite() && cost > 0.0);
         let expected = c["median_ns"].as_f64().unwrap() / anchor as f64;
-        assert!((cost / expected - 1.0).abs() < 1e-12);
+        assert_eq!(cost.to_bits(), expected.to_bits());
         for key in [
             "owned_arena_pages",
             "pool_peak_bytes",
