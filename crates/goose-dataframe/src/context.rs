@@ -1214,10 +1214,10 @@ impl SessionContext {
         name: &str,
         source: &dyn TableSource,
     ) -> exn::Result<(), goose_io::IoError> {
-        let policy = self.location_policy();
-        if !self.sandbox.deny_local && !policy.is_local_denied() {
+        if !self.sandbox.deny_local {
             return Ok(());
         }
+        let policy = self.location_policy();
         if let Some(loc) = self.registered_table_location(name) {
             policy.check_read_path(loc)?;
         }
@@ -1263,10 +1263,10 @@ impl SessionContext {
         &self,
         name: &str,
     ) -> exn::Result<(), goose_io::IoError> {
-        let policy = self.location_policy();
-        if !self.sandbox.deny_local && !policy.is_local_denied() {
+        if !self.sandbox.deny_local {
             return Ok(());
         }
+        let policy = self.location_policy();
         for dep in self.relation_sources(name) {
             if let Some(src) = self.registered_source(&dep) {
                 self.check_registered_source_policy(&dep, src.as_ref())?;
