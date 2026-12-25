@@ -44,6 +44,7 @@ pub use goose_ir::PartitionTransform;
 use goose_ir::ScalarValue;
 
 pub use self::alter::alter_table;
+pub(crate) use self::prepare::new_table_uuid;
 pub(crate) use self::prepare::preflight_existing_overwrite;
 pub(crate) use self::prepare::preflight_expected_snapshot_id;
 pub(crate) use self::publish::CommitArtifacts;

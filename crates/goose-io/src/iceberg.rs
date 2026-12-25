@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod catalog_commit;
+pub mod clone;
 pub mod compact;
 pub mod deletion_vector;
 pub mod dml;
@@ -29,6 +30,9 @@ pub mod s3_cas_catalog;
 pub(crate) mod stored_type;
 pub mod writer;
 
+pub use clone::IcebergCloneReport;
+pub use clone::IcebergCloneRequest;
+pub use clone::clone_iceberg_table;
 pub use compact::CatalogTableTarget;
 pub use compact::CompactionGroupOutcome;
 pub use compact::CompactionGroupPlan;
@@ -85,6 +89,7 @@ pub use goose_iceberg_catalog::CreateViewRequest;
 pub use goose_iceberg_catalog::ReplaceViewRequest;
 pub use goose_iceberg_spec::ViewMetadata;
 pub use goose_iceberg_spec::ViewRepresentation;
+pub use metadata::IcebergRefKind;
 pub use metadata::IcebergSnapshot;
 pub use metadata::IcebergSnapshotSelector;
 pub use metadata::IcebergTableMetadata;
