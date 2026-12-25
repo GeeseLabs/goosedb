@@ -575,7 +575,7 @@ const quickLinks = computed<QuickLinkItem[]>(() =>
           <img :src="withBase('/lockup-horizontal.svg')" class="light-only" height="22" alt="GooseDB by GeeseLabs" />
           <span class="sw-footer-sep" aria-hidden="true">·</span>
           <span class="sw-footer-meta">
-            {{ isZh ? 'Rust 开源分析型 SQL 引擎 · Apache-2.0' : 'Rust analytical SQL engine · Apache-2.0' }}
+            {{ isZh ? 'GooseDB by GeeseLabs · Rust 开源分析型 SQL 引擎 · Apache-2.0' : 'GooseDB by GeeseLabs · Rust analytical SQL engine · Apache-2.0' }}
           </span>
         </div>
 
@@ -585,8 +585,18 @@ const quickLinks = computed<QuickLinkItem[]>(() =>
           <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')">{{ isZh ? '基准' : 'Benchmarks' }}</a>
           <a :href="withBase(isZh ? '/zh/blog/' : '/blog/')">{{ isZh ? '博客' : 'Blog' }}</a>
           <a href="https://github.com/GeeseLabs/GooseDB" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+          <a href="https://github.com/GeeseLabs/GooseDB/blob/main/TRADEMARK.md" target="_blank" rel="noopener noreferrer">{{ isZh ? '商标声明' : 'Trademark' }}</a>
           <a :href="withBase(isZh ? '/zh/feed.xml' : '/feed.xml')">RSS</a>
           <a :href="withBase('/llms.txt')" target="_blank" rel="noopener noreferrer">llms.txt</a>
+        </div>
+      </div>
+      <div class="sw-wrap">
+        <div class="sw-footer-note">
+          {{
+            isZh
+              ? 'GooseDB by GeeseLabs（goosedb.org）由 GeeseLabs 独立以 Rust 开源构建，与韩国 ORASCOPE Co., Ltd.（goosedb.ai / goosedb.net）及其他同名项目无任何关联。'
+              : 'GooseDB by GeeseLabs (goosedb.org) is an independent open-source Rust project by GeeseLabs, unaffiliated with ORASCOPE Co., Ltd. (goosedb.ai / goosedb.net) or other similarly named projects.'
+          }}
         </div>
       </div>
     </footer>
@@ -1424,6 +1434,16 @@ const quickLinks = computed<QuickLinkItem[]>(() =>
 
 .sw-footer-links a:hover {
   color: var(--brand-text);
+}
+
+.sw-footer-note {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle, rgba(128, 136, 150, 0.16));
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink-muted);
 }
 
 /* =========================================================================

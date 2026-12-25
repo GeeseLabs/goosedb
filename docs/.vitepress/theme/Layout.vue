@@ -58,6 +58,18 @@ const blogLang = computed(() =>
       <BlogCitationPopover v-if="isBlogPost" :lang="blogLang" />
       <BlogImageLightbox v-if="isBlogPost" :lang="blogLang" />
     </template>
+    <template #layout-bottom>
+      <footer v-if="!isHomePage" class="goose-site-colophon">
+        <span v-if="blogLang === 'zh'">
+          GooseDB by GeeseLabs（goosedb.org）· 独立开源 Rust 引擎（Apache-2.0），与韩国 ORASCOPE Co., Ltd.（goosedb.ai / goosedb.net）无任何关联 ·
+          <a href="https://github.com/GeeseLabs/GooseDB/blob/main/TRADEMARK.md" target="_blank" rel="noopener noreferrer">商标与品牌声明</a>
+        </span>
+        <span v-else>
+          GooseDB by GeeseLabs (goosedb.org) · Independent open-source Rust engine (Apache-2.0), unaffiliated with ORASCOPE Co., Ltd. (goosedb.ai / goosedb.net) ·
+          <a href="https://github.com/GeeseLabs/GooseDB/blob/main/TRADEMARK.md" target="_blank" rel="noopener noreferrer">Trademark Policy</a>
+        </span>
+      </footer>
+    </template>
   </DefaultTheme.Layout>
 </template>
 
@@ -68,5 +80,27 @@ const blogLang = computed(() =>
 
 .VPNav {
   border-top: 2px solid var(--beak, #FF5C00);
+}
+
+.goose-site-colophon {
+  border-top: 1px solid var(--vp-c-divider);
+  padding: 14px 24px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--vp-c-text-3);
+}
+
+.goose-site-colophon a {
+  color: var(--vp-c-text-2);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+@media (min-width: 960px) {
+  .VPContent.has-sidebar ~ .goose-site-colophon {
+    margin-left: calc(max(0px, (100vw - var(--vp-layout-max-width)) / 2) + var(--vp-sidebar-width));
+    margin-right: max(0px, calc((100vw - var(--vp-layout-max-width)) / 2));
+  }
 }
 </style>

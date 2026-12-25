@@ -24,7 +24,7 @@ import { normalizeDate, normalizeList } from './blog'
 export const SITE = 'https://goosedb.org'
 const REPO = 'https://github.com/GeeseLabs/GooseDB'
 const OG_IMAGE = `${SITE}/og-image-1200x630.png?v=2`
-const DEFAULT_OG_ALT = 'GooseDB — Fast SQL for open data'
+const DEFAULT_OG_ALT = 'GooseDB by GeeseLabs — Fast SQL for open data'
 const TWITTER_SITE = '@GeeseLabs'
 
 /** `zh/blog/2026/x.md` -> `/zh/blog/2026/x`, `zh/index.md` -> `/zh/` (cleanUrls). */
@@ -143,10 +143,10 @@ export function seoHead(ctx: TransformContext): HeadConfig[] {
 
   const publisher = {
     '@type': 'Organization',
-    name: 'GooseDB Developers',
+    name: 'GeeseLabs',
     url: SITE,
     logo: `${SITE}/brand/apple-touch-icon-180.png`,
-    sameAs: [REPO],
+    sameAs: ['https://github.com/GeeseLabs', REPO],
   }
 
   if (post) {
@@ -196,7 +196,8 @@ export function seoHead(ctx: TransformContext): HeadConfig[] {
       jsonLd({
         '@context': 'https://schema.org',
         '@type': 'SoftwareSourceCode',
-        name: 'GooseDB',
+        name: 'GooseDB by GeeseLabs',
+        alternateName: 'GooseDB',
         description,
         url: SITE,
         codeRepository: REPO,
@@ -204,8 +205,16 @@ export function seoHead(ctx: TransformContext): HeadConfig[] {
         license: 'https://www.apache.org/licenses/LICENSE-2.0',
         inLanguage: zh ? 'zh-CN' : 'en',
         author: publisher,
+        publisher,
       }),
-      jsonLd({ '@context': 'https://schema.org', '@type': 'WebSite', name: 'GooseDB', url: SITE, publisher }),
+      jsonLd({
+        '@context': 'https://schema.org',
+        '@type': 'WebSite',
+        name: 'GooseDB by GeeseLabs',
+        alternateName: 'GooseDB',
+        url: SITE,
+        publisher,
+      }),
     )
   }
 
@@ -421,10 +430,11 @@ export function writeBlogMarkdownMirrors(siteConfig: SiteConfig): void {
 export function writeLlmsTxt(siteConfig: SiteConfig, description: string): void {
   const pages = llmsPages(siteConfig)
   const lines: string[] = [
-    '# GooseDB',
+    '# GooseDB by GeeseLabs',
     '',
     `> ${description}. Apache-2.0. Source: ${REPO}`,
     '',
+    'GooseDB by GeeseLabs is an independent open-source analytical SQL engine built in Rust by GeeseLabs (unaffiliated with ORASCOPE Co., Ltd. / goosedb.ai / goosedb.net).',
     'GooseDB runs the same engine in-process (Rust, C ABI, Python), as a CLI, or as a coordinator with stateless workers.',
     `Agent Skill (install & usage instructions for coding agents): ${SITE}/skill.md`,
     `CLI one-line installer (Linux x86_64/arm64, macOS Apple Silicon): ${SITE}/install.sh`,

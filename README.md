@@ -8,7 +8,7 @@
 </h1>
 
 <p align="center">
-  <strong>One engine to run them all — from a single goose to a flock.</strong>
+  <strong>GooseDB by GeeseLabs — One engine to run them all, from a single goose to a flock.</strong>
 </p>
 
 <p align="center">
@@ -36,7 +36,7 @@
 > **v1.0 Release Candidate — Interface Stability Contract Active**
 > GooseDB follows the [v1.0 Stability & Interface Contracts](docs/reference/stability.md) across the CLI, HTTP `/api/v1/*`, `Goosefile`, C11 ABI, and `pygoose`. Core Tier 1 interfaces are stabilizing for `1.0`, while the native `.goose` file format remains experimental. Review the [Operations Runbook](docs/guide/cluster/operations-runbook.md) before production rollout.
 
-GooseDB is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV from a single binary or embedded inside Python, C11, or Rust — or run the exact same SQL across a stateless static worker pool (a Flock).
+**GooseDB by GeeseLabs** is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV from a single binary or embedded inside Python, C11, or Rust — or run the exact same SQL across a stateless static worker pool (a Flock).
 
 ## 30-Second Local Experience
 
@@ -200,4 +200,10 @@ cargo x bench --quick
 - **Python**: `cargo build --release --locked -p goose-dataframe && pip install -e ./python` · [Python Package](python/README.md) · [Python Guide](docs/guide/embed/python.md)
 - **C11 ABI & Rust**: [C Header](crates/goose-dataframe/include/goose.h) (`cargo build --locked --release -p goose-dataframe`) · [C ABI & Rust Guide](docs/guide/embed/c-abi-and-rust.md)
 - **HTTP SDKs**: [TypeScript SDK](sdks/typescript/README.md) · [Go SDK](sdks/go/README.md) · [HTTP SDK Guide](docs/guide/embed/sdks.md)
-- **Project**: [v1.0 Stability](docs/reference/stability.md) · [Documentation Site](docs/) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)
+- **Project**: [v1.0 Stability](docs/reference/stability.md) · [Documentation Site](docs/) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Trademark Policy](TRADEMARK.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)
+
+## Trademark & Disambiguation
+
+**GooseDB by GeeseLabs** (`https://goosedb.org`, `https://github.com/GeeseLabs/GooseDB`) is an independent open-source analytical SQL engine built from scratch in Rust by GeeseLabs. Source code is licensed under [Apache-2.0](LICENSE); see [TRADEMARK.md](TRADEMARK.md) for brand and trademark guidelines (Apache-2.0 Section 6).
+
+GooseDB by GeeseLabs is **not affiliated with** ORASCOPE Co., Ltd. (Republic of Korea) or its commercial DuckDB-based products (`goosedb.ai` / `goosedb.net`, Korean Trademark Reg. No. `40-2508685`), nor with any other unrelated projects sharing a similar name.
