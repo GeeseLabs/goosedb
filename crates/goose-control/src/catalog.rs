@@ -729,6 +729,9 @@ impl ControlCatalog {
         } else {
             false
         };
+        if !overlay_policy.excluded_local_roots.is_empty() {
+            policy.exclude_local_grant_roots(overlay_policy.excluded_local_roots);
+        }
         policy.extend_denied_locations(
             overlay_policy.denied_local_roots,
             overlay_policy.denied_remote_prefixes,

@@ -268,19 +268,29 @@ impl LocationPolicy {
         self
     }
 
-    /// Attaches explicit per-location grants (`r:`, `m:`, `rw:`). Including any remote grant
-    /// activates remote allow-list enforcement so undeclared remote prefixes are rejected.
+    /// Attaches explicit per-location grants (`r:`, `m:`, `rw:`), preserving any previously
+    /// configured local grant exclusions. Including any remote grant activates remote allow-list
+    /// enforcement so undeclared remote prefixes are rejected.
     pub fn with_grants(mut self, grants: Vec<LocationGrant>) -> Self {
         if !grants.is_empty() {
-            self.grants = Some(Box::new(grant::LocationGrants::from_grants(grants, false)));
+            let mut next = grant::LocationGrants::from_grants(grants, false);
+            if let Some(prev) = self.grants.take() {
+                next.excluded_local_roots = prev.excluded_local_roots;
+            }
+            self.grants = Some(Box::new(next));
         }
         self
     }
 
     /// Attaches explicit grants and enforces remote allow-listing even when zero remote grants
-    /// are configured (deny-by-default for all remote locations).
+    /// are configured (deny-by-default for all remote locations), preserving any prior local
+    /// grant exclusions.
     pub fn with_strict_remote_grants(mut self, grants: Vec<LocationGrant>) -> Self {
-        self.grants = Some(Box::new(grant::LocationGrants::from_grants(grants, true)));
+        let mut next = grant::LocationGrants::from_grants(grants, true);
+        if let Some(prev) = self.grants.take() {
+            next.excluded_local_roots = prev.excluded_local_roots;
+        }
+        self.grants = Some(Box::new(next));
         self
     }
 
@@ -299,12 +309,13 @@ impl LocationPolicy {
         if excluded.is_empty() {
             return;
         }
-        if let Some(grants) = self.grants.as_deref_mut() {
-            grants.exclude_local_roots(excluded);
-        }
+        self.grants
+            .get_or_insert_with(Default::default)
+            .exclude_local_roots(excluded);
     }
 
-    /// Inherits remote grant boundaries (without widening local filesystem access).
+    /// Intersects `self`'s remote grant boundaries with `other`'s remote grant boundaries
+    /// (without ever widening local filesystem access or existing remote grants).
     #[doc(hidden)]
     pub fn inherit_remote_grants(&mut self, other: &Self) {
         let Some(src) = other.grants.as_deref() else {
@@ -313,15 +324,9 @@ impl LocationPolicy {
         if !src.enforce_remote {
             return;
         }
-        let remote_only: Vec<LocationGrant> = src
-            .entries
-            .iter()
-            .filter(|g| matches!(g.target, GrantTarget::Remote(_)))
-            .cloned()
-            .collect();
-        let dest = self.grants.get_or_insert_with(Default::default);
-        dest.enforce_remote = true;
-        dest.extend(remote_only);
+        self.grants
+            .get_or_insert_with(Default::default)
+            .intersect_remote_with(src);
     }
 
     pub fn grants(&self) -> &[LocationGrant] {

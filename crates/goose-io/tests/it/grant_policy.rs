@@ -42,6 +42,8 @@ fn location_grant_parses_modes_and_rejects_malformed_specs() {
         "r:s3://bucket/*/nested",
         "r:s3://bucket/a/../secret/*",
         "r:s3://bucket/a/%2e%2e/secret/*",
+        "r:https://example.com/public/../admin/*",
+        "r:https://example.com/public/%2e%2e/admin/*",
         "r:s3://bucket/path?token=secret",
         "r:s3://bucket/path#frag",
         "r:http:///missing-host",
@@ -262,7 +264,8 @@ fn local_grants_enforce_modes_symlink_confinement_and_denial_precedence() {
         err.message
     );
 
-    // RBAC excluded local root blocks access even under a broad parent rw: grant.
+    // RBAC excluded local root blocks access even under a broad parent rw: grant,
+    // regardless of whether exclude_local_grant_roots is called before or after with_grants.
     let mut rbac_policy = policy.clone();
     rbac_policy.exclude_local_grant_roots(std::slice::from_ref(&rw_dir));
     assert!(
@@ -273,6 +276,80 @@ fn local_grants_enforce_modes_symlink_confinement_and_denial_precedence() {
     assert!(
         rbac_policy
             .check_write_path(rw_dir.join("ok.parquet").to_str().unwrap())
+            .is_err()
+    );
+
+    let mut pre_excluded = LocationPolicy::confined(Vec::new());
+    pre_excluded.exclude_local_grant_roots(std::slice::from_ref(&rw_dir));
+    let pre_excluded = pre_excluded.with_grants(vec![
+        LocationGrant::parse(&format!("rw:{}", rw_dir.display())).unwrap(),
+    ]);
+    assert!(
+        pre_excluded
+            .check_read_path(rw_dir.join("ok.parquet").to_str().unwrap())
+            .is_err()
+    );
+
+    // P1-2: file:// query/fragment secrets never leak into denial hints, and abfss:// preserves
+    // `container@account`.
+    let file_err = policy
+        .check_concrete_read_path("file:///data/warehouse?token=SECRET#frag")
+        .unwrap_err();
+    assert!(!file_err.message.contains("SECRET"), "{}", file_err.message);
+    assert!(!file_err.message.contains("frag"), "{}", file_err.message);
+
+    let strict_remote = LocationPolicy::confined(Vec::new()).with_strict_remote_grants(Vec::new());
+    let az_err = strict_remote
+        .check_read_path("abfss://cont@acct.dfs.core.windows.net/data/p.parquet")
+        .unwrap_err();
+    assert!(
+        az_err
+            .message
+            .contains("--grant \"r:az://cont@acct/data/*\""),
+        "{}",
+        az_err.message
+    );
+
+    // P0-1: inherit_remote_grants intersects (never unions) remote allow-lists.
+    let parent_wide = LocationPolicy::confined(Vec::new())
+        .with_grants(vec![LocationGrant::parse("rw:s3://lake/*").unwrap()]);
+    let mut deny_all = LocationPolicy::confined(Vec::new()).with_strict_remote_grants(Vec::new());
+    deny_all.inherit_remote_grants(&parent_wide);
+    assert!(deny_all.check_read_path("s3://lake/a.parquet").is_err());
+
+    let mut narrower = LocationPolicy::confined(Vec::new())
+        .with_grants(vec![LocationGrant::parse("r:s3://lake/sub/*").unwrap()]);
+    narrower.inherit_remote_grants(&parent_wide);
+    assert!(narrower.check_read_path("s3://lake/sub/a.parquet").is_ok());
+    assert!(
+        narrower
+            .check_write_path("s3://lake/sub/a.parquet")
+            .is_err()
+    );
+    assert!(
+        narrower
+            .check_read_path("s3://lake/other/a.parquet")
+            .is_err()
+    );
+
+    let parent_sub = LocationPolicy::confined(Vec::new())
+        .with_grants(vec![LocationGrant::parse("m:s3://lake/sub/*").unwrap()]);
+    let mut child_wide = LocationPolicy::confined(Vec::new())
+        .with_grants(vec![LocationGrant::parse("rw:s3://lake/*").unwrap()]);
+    child_wide.inherit_remote_grants(&parent_sub);
+    assert!(
+        child_wide
+            .check_maintain_path("s3://lake/sub/a.parquet")
+            .is_ok()
+    );
+    assert!(
+        child_wide
+            .check_write_path("s3://lake/sub/a.parquet")
+            .is_err()
+    );
+    assert!(
+        child_wide
+            .check_read_path("s3://lake/other/a.parquet")
             .is_err()
     );
 

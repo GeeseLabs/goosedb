@@ -166,13 +166,14 @@ impl LocationGrant {
         let Some((_, rest)) = cleaned.split_once("://") else {
             exn::bail!(IoError::invalid_sql("Remote grant target must be a URI"));
         };
-        // Reject empty authority before Url::parse so WHATWG slash collapsing cannot turn `http:///host` into `http://host/`.
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
         if authority.trim().is_empty() {
             exn::bail!(IoError::invalid_sql(
                 "Remote grant URI must specify a non-empty host, bucket, or container"
             ));
         }
+        // Reject raw or percent-encoded `..` before Url::parse collapses HTTP(S) path segments.
+        reject_parent_segments(path)?;
         if crate::opendal_store::uri::is_http_uri(cleaned) {
             let url = Url::parse(cleaned)
                 .map_err(|_| IoError::invalid_sql("Invalid HTTP(S) URL in grant target"))?;
@@ -181,9 +182,6 @@ impl LocationGrant {
                     "HTTP(S) grant target must include a host"
                 ));
             }
-            reject_parent_segments(url.path().trim_start_matches('/'))?;
-        } else {
-            reject_parent_segments(path)?;
         }
         let normalized = normalize_remote_prefix(cleaned)?;
         if normalized.is_empty() {
@@ -311,6 +309,62 @@ impl LocationGrants {
         self.canonicalize_entries();
     }
 
+    /// Restricts `self` to remote grants also permitted by `other` (set intersection).
+    ///
+    /// If `self` has not yet enabled remote enforcement, it adopts `other`'s remote grants.
+    /// If `self` already enforces remote grants, each surviving entry must be permitted by BOTH
+    /// `self` and `other` using the narrower prefix and narrower [`GrantMode`].
+    pub(crate) fn intersect_remote_with(&mut self, other: &Self) {
+        if !other.enforce_remote {
+            return;
+        }
+        let other_remote: Vec<&LocationGrant> = other
+            .entries
+            .iter()
+            .filter(|g| matches!(g.target, GrantTarget::Remote(_)))
+            .collect();
+        if !self.enforce_remote {
+            self.enforce_remote = true;
+            self.entries.extend(other_remote.into_iter().cloned());
+            self.canonicalize_entries();
+            return;
+        }
+        let mut local_entries = Vec::new();
+        let mut self_remote = Vec::new();
+        for grant in self.entries.drain(..) {
+            match grant.target {
+                GrantTarget::Local(_) => local_entries.push(grant),
+                GrantTarget::Remote(_) => self_remote.push(grant),
+            }
+        }
+        let mut intersected = local_entries;
+        for a in &self_remote {
+            let GrantTarget::Remote(ref pa) = a.target else {
+                continue;
+            };
+            for b in &other_remote {
+                let GrantTarget::Remote(ref pb) = b.target else {
+                    continue;
+                };
+                let narrower = if remote_grant_within(pa, pb) {
+                    Some(pb.clone())
+                } else if remote_grant_within(pb, pa) {
+                    Some(pa.clone())
+                } else {
+                    None
+                };
+                if let Some(prefix) = narrower {
+                    intersected.push(LocationGrant {
+                        mode: a.mode.min(b.mode),
+                        target: GrantTarget::Remote(prefix),
+                    });
+                }
+            }
+        }
+        self.entries = intersected;
+        self.canonicalize_entries();
+    }
+
     pub(crate) fn exclude_local_roots(&mut self, excluded: &[PathBuf]) {
         self.excluded_local_roots.extend(
             excluded
@@ -401,12 +455,28 @@ fn suggest_grant_target(location: &str) -> String {
         return "<target>".to_owned();
     }
     if crate::is_remote_uri(trimmed) {
-        let redacted = crate::redact_uri(trimmed);
-        let clean = redacted
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(&redacted)
-            .trim_end_matches('/');
+        let stripped_qf = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let is_az = stripped_qf.split_once("://").is_some_and(|(s, _)| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "az" | "azblob" | "abfs" | "abfss"
+            )
+        });
+        let base = if is_az {
+            match normalize_remote_prefix(stripped_qf) {
+                Ok(norm) if !norm.is_empty() => norm,
+                _ => return "<uri>".to_owned(),
+            }
+        } else {
+            let redacted = crate::redact_uri(trimmed);
+            redacted
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&redacted)
+                .trim_end_matches('/')
+                .to_owned()
+        };
+        let clean = base.trim_end_matches('/');
         let Some((scheme, rest)) = clean.split_once("://") else {
             return "<uri>".to_owned();
         };
@@ -421,12 +491,14 @@ fn suggest_grant_target(location: &str) -> String {
             _ => format!("{clean}/*"),
         };
     }
-    // Use only lexical caller-supplied components so resolved symlink targets never leak.
-    let raw = if is_file_uri(trimmed) {
+    // Use only lexical caller-supplied components (stripping query/fragment) so neither
+    // URL query secrets nor resolved symlink targets leak in diagnostics.
+    let raw_full = if is_file_uri(trimmed) {
         &trimmed[7..]
     } else {
         trimmed
     };
+    let raw = raw_full.split(['?', '#']).next().unwrap_or(raw_full);
     let path = Path::new(raw);
     if path.components().any(|c| c == Component::ParentDir) {
         return "<path>".to_owned();
