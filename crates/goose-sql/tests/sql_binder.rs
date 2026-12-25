@@ -2347,3 +2347,65 @@ fn insert_by_name_aligns_columns_and_ctas_defaults_nullable() {
     assert!(!copy_input.schema().field(0).nullable);
     assert!(!copy_input.schema().field(1).nullable);
 }
+
+#[test]
+fn partial_column_insert_pads_nullable_columns_and_rejects_missing_not_null() {
+    let mut catalog = custom_catalog();
+    catalog.tables.insert(
+        "items".into(),
+        Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+            Field::new("qty", DataType::Int32, true),
+        ]),
+    );
+    catalog.sink_targets.insert(
+        "items".into(),
+        SinkTableTarget {
+            path: "memory://items".into(),
+            format: SinkFormat::Memory,
+            partition_by: Vec::new(),
+            options: Default::default(),
+        },
+    );
+
+    // Partial INSERT VALUES auto-pads omitted nullable columns with typed NULLs.
+    let values_stmt = sql_to_plan("INSERT INTO items (id) VALUES (1)", &catalog).unwrap();
+    let (input, _) = sink(&values_stmt);
+    assert_eq!(input.schema().len(), 3);
+    assert_eq!(input.schema().field(0).name, "id");
+    assert_eq!(input.schema().field(1).name, "label");
+    assert_eq!(input.schema().field(2).name, "qty");
+    let LogicalPlan::Project { exprs, .. } = input else {
+        panic!("expected Project, got {input:?}");
+    };
+    assert_eq!(
+        exprs[1],
+        goose_ir::lit(goose_ir::ScalarValue::Null(DataType::Utf8))
+    );
+    assert_eq!(
+        exprs[2],
+        goose_ir::lit(goose_ir::ScalarValue::Null(DataType::Int32))
+    );
+
+    // Partial INSERT SELECT with reordered subset works identically.
+    let select_stmt = sql_to_plan("INSERT INTO items (qty, id) SELECT 7, 2", &catalog).unwrap();
+    let (input, _) = sink(&select_stmt);
+    let LogicalPlan::Project { exprs, .. } = input else {
+        panic!("expected Project, got {input:?}");
+    };
+    assert_eq!(
+        exprs[1],
+        goose_ir::lit(goose_ir::ScalarValue::Null(DataType::Utf8))
+    );
+
+    // Omitting a NOT NULL target column fails with a non-nullable error (maps to SQLSTATE 23502).
+    let missing_not_null =
+        sql_to_plan("INSERT INTO items (label) VALUES ('x')", &catalog).unwrap_err();
+    assert_eq!(missing_not_null.code, goose_ir::ErrorCode::InvalidSql);
+    assert!(
+        missing_not_null.message.contains("non-nullable")
+            && missing_not_null.message.contains("id"),
+        "{missing_not_null}"
+    );
+}

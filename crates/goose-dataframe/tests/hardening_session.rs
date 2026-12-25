@@ -136,3 +136,95 @@ fn binding_errors_do_not_contaminate_the_next_query() {
     assert!(stream.next_batch().unwrap().is_none());
     assert_released(&stream);
 }
+
+#[test]
+fn csv_leading_zero_minute_timestamp_and_partial_insert_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open("", Default::default()).unwrap();
+    let session = db.session(Default::default()).unwrap();
+    let run_rows = |sql: &str| -> Vec<Vec<ScalarValue>> {
+        let mut stream = session.query(sql, &[]).unwrap();
+        let mut out = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            for r in 0..batch.num_rows {
+                out.push(batch.get_row(r));
+            }
+        }
+        out
+    };
+
+    // 1. Schema-less CSV > 8,192 rows followed by '02139' fails instead of silently reading 2139.
+    let zz = dir.path().join("zz.csv");
+    let mut body = String::from("zip\n");
+    for n in 10_000..=20_000 {
+        body.push_str(&format!("{n}\n"));
+    }
+    body.push_str("02139\n");
+    std::fs::write(&zz, body).unwrap();
+    let zz_path = zz.to_string_lossy();
+    let mut stream = session
+        .query(
+            &format!("SELECT typeof(zip), min(zip) FROM '{zz_path}' GROUP BY 1"),
+            &[],
+        )
+        .unwrap();
+    let err = loop {
+        match stream.next_batch() {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("expected error for leading-zero code outside sample window"),
+            Err(e) => break e,
+        }
+    };
+    assert!(
+        err.message.contains("zz.csv")
+            && err.message.contains("at line 10003")
+            && err.message.contains("02139"),
+        "{err}"
+    );
+    let rows = run_rows(&format!(
+        "SELECT min(zip) FROM read_csv('{zz_path}', types => {{'zip': 'VARCHAR'}})"
+    ));
+    assert_eq!(rows, vec![vec![ScalarValue::Utf8("02139".into())]]);
+
+    // 2. CSV COPY into TIMESTAMP / TIMESTAMPTZ accepts 'YYYY-MM-DD HH:MM' without seconds.
+    let ts_csv = dir.path().join("ts.csv");
+    std::fs::write(&ts_csv, "a,b\n2024-01-02 03:04,2024-01-02 11:04+08:00\n").unwrap();
+    run_rows("CREATE TEMP TABLE ts_t (a TIMESTAMP, b TIMESTAMPTZ)");
+    run_rows(&format!("COPY ts_t FROM '{}'", ts_csv.to_string_lossy()));
+    let expected = run_rows("SELECT CAST('2024-01-02 03:04' AS TIMESTAMP)");
+    let loaded = run_rows("SELECT a, b FROM ts_t");
+    assert_eq!(
+        loaded,
+        vec![vec![expected[0][0].clone(), expected[0][0].clone()]]
+    );
+
+    // 3. Partial-column INSERT auto-pads nullable columns with NULL and rejects missing NOT NULL.
+    run_rows("CREATE TEMP TABLE part_t (a INT NOT NULL, b VARCHAR, c INT)");
+    run_rows("INSERT INTO part_t (a) VALUES (1)");
+    run_rows("INSERT INTO part_t (c, a) SELECT 9, 2");
+    let rows = run_rows("SELECT a, b, c FROM part_t ORDER BY a");
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                ScalarValue::Int32(1),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Null(DataType::Int32),
+            ],
+            vec![
+                ScalarValue::Int32(2),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Int32(9),
+            ],
+        ]
+    );
+    let missing_err = session
+        .query("INSERT INTO part_t (b) VALUES ('x')", &[])
+        .err()
+        .unwrap();
+    assert_eq!(missing_err.code, ErrorCode::InvalidSql);
+    assert!(
+        missing_err.message.contains("non-nullable") && missing_err.message.contains("a"),
+        "{missing_err}"
+    );
+}

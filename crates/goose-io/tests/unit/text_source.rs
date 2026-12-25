@@ -1885,3 +1885,216 @@ fn csv_null_padding_default_false_and_errors_report_file_and_line() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn csv_inferred_int_rejects_leading_zero_and_plus_beyond_sample_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+
+    // Repro: schema-less CSV with > 8,192 numeric rows followed by leading-zero zip code.
+    let zz_path = dir.join("zz.csv");
+    let mut body = String::from("zip\n");
+    for n in 10_000..=20_000 {
+        body.push_str(&format!("{n}\n"));
+    }
+    body.push_str("02139\n");
+    std::fs::write(&zz_path, &body).unwrap();
+    let zz_str = zz_path.to_string_lossy().into_owned();
+
+    let src = TextTableSource::open_locations_with_options(
+        "zz",
+        vec![zz_str.clone()],
+        Some(TextFormat::Csv),
+        TextScanOptions::default(),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(src.schema().field(0).data_type, DataType::Int64);
+
+    // Both projected and unprojected (e.g. COUNT(*)) scans must fail with file:line + hint.
+    for proj in [Some(vec![0]), Some(vec![])] {
+        let (morsels, _) = src.plan_morsels(proj.as_deref(), &[], 4096).unwrap();
+        let err = morsels
+            .iter()
+            .try_for_each(|m| src.read_morsel_streaming(m, 4096, 1 << 20, &mut |_| Ok(true)))
+            .unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+        assert!(
+            err.message.contains("zz.csv")
+                && err.message.contains("at line 10003")
+                && err.message.contains("02139")
+                && err.message.contains("types => {'zip': 'VARCHAR'}")
+                && err.message.contains("sample_size"),
+            "unexpected error for proj={proj:?}: {err}"
+        );
+    }
+
+    // Explicit BIGINT override (e.g. COPY t (zip BIGINT) FROM ...) preserves compatibility.
+    let mut explicit_int = TextScanOptions::default();
+    explicit_int
+        .column_types
+        .insert("zip".into(), DataType::Int64);
+    let src_int = TextTableSource::open_locations_with_options(
+        "zz_int",
+        vec![zz_str.clone()],
+        Some(TextFormat::Csv),
+        explicit_int,
+        Default::default(),
+    )
+    .unwrap();
+    let (morsels, _) = src_int.plan_morsels(Some(&[0]), &[], 4096).unwrap();
+    let mut last_val = None;
+    for m in &morsels {
+        src_int
+            .read_morsel_streaming(m, 4096, 1 << 20, &mut |batch| {
+                if batch.num_rows > 0 {
+                    last_val = Some(batch.get_row(batch.num_rows - 1)[0].clone());
+                }
+                Ok(true)
+            })
+            .unwrap();
+    }
+    assert_eq!(last_val, Some(goose_ir::ScalarValue::Int64(2139)));
+
+    // Explicit VARCHAR override preserves "02139" verbatim.
+    let mut explicit_str = TextScanOptions::default();
+    explicit_str
+        .column_types
+        .insert("zip".into(), DataType::Utf8);
+    let src_str = TextTableSource::open_locations_with_options(
+        "zz_str",
+        vec![zz_str],
+        Some(TextFormat::Csv),
+        explicit_str,
+        Default::default(),
+    )
+    .unwrap();
+    let (morsels, _) = src_str.plan_morsels(Some(&[0]), &[], 4096).unwrap();
+    let mut last_str = None;
+    for m in &morsels {
+        src_str
+            .read_morsel_streaming(m, 4096, 1 << 20, &mut |batch| {
+                if batch.num_rows > 0 {
+                    last_str = Some(batch.get_row(batch.num_rows - 1)[0].clone());
+                }
+                Ok(true)
+            })
+            .unwrap();
+    }
+    assert_eq!(last_str, Some(goose_ir::ScalarValue::Utf8("02139".into())));
+
+    // Leading '+' and negative leading zero ('-012') outside sample_size also error; bare 0 / -0
+    // pass.
+    for (bad_val, label) in [("+15551234567", "plus"), ("-012", "neg_zero")] {
+        let p = dir.join(format!("{label}.csv"));
+        std::fs::write(&p, format!("code\n1\n2\n3\n0\n-0\n{bad_val}\n")).unwrap();
+        let opts = TextScanOptions {
+            sample_size: 2,
+            ..Default::default()
+        };
+        let s = TextTableSource::open_locations_with_options(
+            label,
+            vec![p.to_string_lossy().into_owned()],
+            Some(TextFormat::Csv),
+            opts,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(s.schema().field(0).data_type, DataType::Int64);
+        let (ms, _) = s.plan_morsels(None, &[], 64).unwrap();
+        let err = s
+            .read_morsel_streaming(&ms[0], 64, 1 << 20, &mut |_| Ok(true))
+            .unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
+        assert!(
+            err.message.contains("at line 7") && err.message.contains(bad_val),
+            "{label}: {err}"
+        );
+    }
+
+    let zeros_path = dir.join("bare_zeros.csv");
+    std::fs::write(&zeros_path, "n\n1\n2\n0\n-0\n").unwrap();
+    let zeros_src = TextTableSource::open_locations_with_options(
+        "zeros",
+        vec![zeros_path.to_string_lossy().into_owned()],
+        Some(TextFormat::Csv),
+        TextScanOptions {
+            sample_size: 2,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let (ms, _) = zeros_src.plan_morsels(None, &[], 64).unwrap();
+    let mut vals = Vec::new();
+    zeros_src
+        .read_morsel_streaming(&ms[0], 64, 1 << 20, &mut |batch| {
+            for row in 0..batch.num_rows {
+                vals.push(batch.get_row(row)[0].clone());
+            }
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(
+        vals,
+        vec![
+            goose_ir::ScalarValue::Int64(1),
+            goose_ir::ScalarValue::Int64(2),
+            goose_ir::ScalarValue::Int64(0),
+            goose_ir::ScalarValue::Int64(0),
+        ]
+    );
+}
+
+#[test]
+fn csv_timestamp_accepts_hour_minute_without_seconds() {
+    use goose_io::test_utils::text_source::infer::parse_iso_timestamp_micros;
+
+    let expected = parse_iso_timestamp_micros("2024-01-02 03:04:00").unwrap();
+    assert_eq!(
+        parse_iso_timestamp_micros("2024-01-02 03:04"),
+        Some(expected)
+    );
+    assert_eq!(
+        parse_iso_timestamp_micros("2024-01-02T03:04Z"),
+        Some(expected)
+    );
+    assert_eq!(
+        parse_iso_timestamp_micros("2024-01-02 11:04+08:00"),
+        Some(expected)
+    );
+    // Date-only values must stay Date32 during inference.
+    assert_eq!(parse_iso_timestamp_micros("2024-01-02"), None);
+
+    let raw = b"ts,tstz\n2024-01-02 03:04,2024-01-02 11:04+08:00\n2024-01-02T03:04:00,2024-01-02T03:04Z\n";
+    let inferred = TextTableSource::open_input_bytes(
+        "ts_csv",
+        raw.as_slice().into(),
+        Some(TextFormat::Csv),
+        TextScanOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        inferred.schema().field(0).data_type,
+        DataType::TimestampMicros
+    );
+    assert_eq!(
+        inferred.schema().field(1).data_type,
+        DataType::TimestampMicros
+    );
+    let (ms, _) = inferred.plan_morsels(None, &[], 64).unwrap();
+    let mut rows = Vec::new();
+    inferred
+        .read_morsel_streaming(&ms[0], 64, 1 << 20, &mut |batch| {
+            for row in 0..batch.num_rows {
+                rows.push(batch.get_row(row));
+            }
+            Ok(true)
+        })
+        .unwrap();
+    let exp = goose_ir::ScalarValue::TimestampMicros(expected);
+    assert_eq!(
+        rows,
+        vec![vec![exp.clone(), exp.clone()], vec![exp.clone(), exp]]
+    );
+}

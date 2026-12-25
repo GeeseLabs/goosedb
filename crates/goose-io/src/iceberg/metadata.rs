@@ -1074,9 +1074,23 @@ pub(super) fn local_metadata_names(
     let mut names = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| IoError::internal(e.to_string()))?;
-        policy.check_path(&entry.path())?;
-        if entry.path().is_file() {
-            names.push(entry.file_name().to_string_lossy().into_owned());
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.ends_with(".metadata.json") {
+            continue;
+        }
+        let path = entry.path();
+        policy.check_path(&path)?;
+        let is_file = match entry.file_type() {
+            Ok(ft) if ft.is_file() => true,
+            Ok(ft) if ft.is_symlink() => path.is_file(),
+            Ok(_) => false,
+            Err(_) => path.is_file(),
+        };
+        if is_file {
+            names.push(name.to_owned());
         }
     }
     Ok(names)

@@ -337,7 +337,7 @@ fn infer_temporal_or_utf8(s: &str) -> InferredType {
     }
 }
 
-fn is_leading_plus_or_zero_code(s: &str) -> bool {
+pub(super) fn is_leading_plus_or_zero_code(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
         return false;
@@ -574,6 +574,7 @@ pub fn csv_value_fits(raw: &[u8], dt: &DataType) -> bool {
     !digits.is_empty()
         && digits.len() <= width
         && (digits.len() == raw.len() || dt.is_signed_integer())
+        && !(digits.len() >= 2 && digits[0] == b'0')
         && digits.iter().all(u8::is_ascii_digit)
 }
 
@@ -584,10 +585,28 @@ pub fn csv_word(
     options: &TextScanOptions,
     binary: Option<&mut Vec<u8>>,
 ) -> exn::Result<Option<u128>, IoError> {
+    csv_word_with_column(raw, dt, options, None, binary)
+}
+
+pub(super) fn csv_word_with_column(
+    raw: &str,
+    dt: &DataType,
+    options: &TextScanOptions,
+    strict_inferred_col: Option<&str>,
+    binary: Option<&mut Vec<u8>>,
+) -> exn::Result<Option<u128>, IoError> {
     let text = raw.trim();
     if *dt == DataType::Null || is_null_text_with(raw, options) || is_null_text_with(text, options)
     {
         return Ok(None);
+    }
+    if let Some(col_name) = strict_inferred_col
+        && matches!(dt, DataType::Int64 | DataType::UInt64)
+        && is_leading_plus_or_zero_code(text)
+    {
+        exn::bail!(IoError::data_corruption(format!(
+            "Invalid inferred {dt} value {raw:?} in column '{col_name}' (leading zero or '+' would be lost); specify types => {{'{col_name}': 'VARCHAR'}} or increase sample_size"
+        )));
     }
     let word = match dt {
         DataType::Binary => hex_word(text, binary),
@@ -637,34 +656,14 @@ pub fn json_word(
 
 pub fn parse_iso_timestamp_micros(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.len() < 19 || (!s.contains('T') && !s.contains(' ')) {
+    if !s.contains(['T', 't', ' ']) {
         return None;
+    }
+    if let Ok(micros) = goose_ir::types::parse_iso_timestamp_micros(s) {
+        return Some(micros);
     }
     if let Ok(dt) = s.parse::<jiff::Timestamp>() {
         return Some(dt.as_microsecond());
     }
-    if let Ok(naive) = s.parse::<jiff::civil::DateTime>()
-        && let Ok(ts) = jiff::tz::Offset::UTC.to_timestamp(naive)
-    {
-        return Some(ts.as_microsecond());
-    }
-    // TimestampMicros covers a wider year range than civil::DateTime.
-    let (date, time) = s.split_once(['T', ' '])?;
-    let mut fields = date.rsplitn(3, '-');
-    let day: u32 = fields.next()?.parse().ok()?;
-    let month: u32 = fields.next()?.parse().ok()?;
-    let year: i32 = fields.next()?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let days = goose_ir::types::days_from_civil_wide(year, month, day);
-    if goose_ir::civil_from_days(i32::try_from(days).ok()?) != (year, month, day) {
-        return None;
-    }
-    let time = time.parse::<jiff::civil::Time>().ok()?;
-    let secs_of_day = i128::from(time.hour()) * 3_600
-        + i128::from(time.minute()) * 60
-        + i128::from(time.second());
-    let seconds = i128::from(days) * 86_400 + secs_of_day;
-    i64::try_from(seconds * 1_000_000 + i128::from(time.subsec_nanosecond() / 1000)).ok()
+    None
 }

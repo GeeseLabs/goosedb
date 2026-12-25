@@ -24,15 +24,20 @@ FROM landing.raw_events
 WHERE event_date = DATE '2026-12-24';
 ```
 
-Need atomic partition replacement for a backfill? Use `INSERT OVERWRITE` or write staged Parquet partitions with `COPY ... TO ... (MODE OVERWRITE)`. If you have legacy local or S3 Iceberg directories with standalone `v*.metadata.json` files, run `REGISTER TABLE` once to attach them to the catalog before writing.
+Need atomic partition replacement for a backfill? Use `INSERT OVERWRITE` or write staged Parquet partitions with `COPY ... TO ... (OVERWRITE TRUE)`. If you have legacy local or S3 Iceberg directories with standalone `v*.metadata.json` files, run `REGISTER TABLE` once to attach them to the catalog before writing.
 
-## 2. Compact Small Files & Maintain Snapshot Hygiene
+## 2. Batch Writes, Compact Small Files & Maintain Snapshot Hygiene
 
-Frequent micro-batch appends accumulate tiny Parquet files and delete files that slow down BI readers. Schedule periodic `OPTIMIZE TABLE` runs on your writer Flock while respecting a safe retention window for concurrent reader Flocks:
+Each Iceberg write statement commits an immutable snapshot and manifest file, so **always batch high-frequency writes on the client side** (for example, 1,000+ rows per batch completes in ~0.13 s; avoid single-row `INSERT` loops).
+
+Frequent micro-batch appends accumulate tiny Parquet files and delete files that slow down BI readers. Schedule periodic `OPTIMIZE TABLE` runs on your writer Flock to compact small data files and accelerate reads, or run `OPTIMIZE TABLE ... (ALL)` (or explicit `EXPIRE_SNAPSHOTS`) when you also want to rewrite manifests, expire old snapshots, and reclaim orphan files while respecting a safe retention window for concurrent reader Flocks:
 
 ```sql
--- Compact small files and apply deletion vectors cleanly
+-- Compact small data files and apply deletion vectors to speed up reads
 OPTIMIZE TABLE lake.silver.events;
+
+-- Full maintenance: compact data + manifests, expire old snapshots, and remove orphan files
+OPTIMIZE TABLE lake.silver.events (ALL);
 ```
 
 Always coordinate retention windows with downstream read-only Flocks so active BI queries never race with expired snapshots (see [Share Data Across Flocks](../share-across-flocks.md)).

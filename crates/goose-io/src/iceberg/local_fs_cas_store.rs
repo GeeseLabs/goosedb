@@ -19,6 +19,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use anyhow::Context;
 use aws_lc_rs::digest::SHA256;
 use aws_lc_rs::digest::digest;
 use goose_iceberg_catalog::CasObjectStore;
@@ -162,7 +163,8 @@ impl ObjectIO for LocalFsCasStore {
         self.path(key).map(|_| ())
     }
     fn get(&self, key: &str) -> anyhow::Result<Vec<u8>> {
-        Ok(fs::read(self.path(key)?)?)
+        let path = self.path(key)?;
+        fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))
     }
     fn put(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
         if matches!(

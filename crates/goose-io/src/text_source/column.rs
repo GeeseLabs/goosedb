@@ -24,7 +24,7 @@ use goose_vector::Vector;
 
 use super::TextScanOptions;
 use super::infer::JsonText;
-use super::infer::csv_word;
+use super::infer::csv_word_with_column;
 use super::infer::is_null_text_with;
 use super::infer::json_word;
 use crate::IoError;
@@ -171,6 +171,7 @@ impl Column {
         quoted: bool,
         dt: &DataType,
         opts: &TextScanOptions,
+        strict_inferred_col: Option<&str>,
     ) -> exn::Result<(), IoError> {
         if let Self::Strings(b) = self {
             if let Some(raw) = raw.filter(|s| quoted || !is_null_text_with(s, opts)) {
@@ -196,7 +197,9 @@ impl Column {
             }
             return Ok(());
         }
-        self.primitive(raw, |raw, scratch| csv_word(raw, dt, opts, scratch))
+        self.primitive(raw, |raw, scratch| {
+            csv_word_with_column(raw, dt, opts, strict_inferred_col, scratch)
+        })
     }
 
     fn primitive(
