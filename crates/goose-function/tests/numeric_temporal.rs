@@ -68,7 +68,7 @@ fn numeric_order_and_key_equivalence() {
     assert_eq!(cmp(&Int64(n + 1), &Float64(2f64.powi(53))), Greater);
     assert_eq!(
         goose_ir::types::cmp_integer_f64(i128::MAX, 2f64.powi(127)),
-        Some(Less)
+        Less
     );
     let mut seed = 0x7351;
     for _ in 0..32 {
