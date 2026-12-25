@@ -27,6 +27,7 @@ pub use scan_uri::scan_uri_key_for_test;
 mod registration;
 mod runtime;
 mod sample_load;
+mod sandbox;
 mod scan_uri;
 mod temporary;
 
@@ -75,6 +76,8 @@ pub use runtime::settle_created_table;
 pub use runtime::workspace_limits;
 pub use sample_load::SampleLoadTable;
 pub use sample_load::sample_load_output;
+pub use sandbox::SandboxEffective;
+pub use sandbox::SessionSandbox;
 
 use self::ddl::build_ddl_status_batch;
 pub(crate) use self::ddl::single_utf8_batch;
@@ -280,6 +283,7 @@ pub struct SessionContext {
     table_storage: HashMap<String, TableStorageOwnership>,
     stdin_buffer: Option<Arc<goose_io::StdinBuffer>>,
     read_only: bool,
+    sandbox: SessionSandbox,
     runtime: Arc<RuntimeContext>,
     restricted_runtime: bool,
     workspace_baseline: Option<Arc<RuntimeContext>>,
@@ -957,6 +961,7 @@ impl SessionContext {
             table_storage: HashMap::new(),
             stdin_buffer: None,
             read_only: false,
+            sandbox: SessionSandbox::default(),
             runtime: Arc::new(RuntimeContext::default()),
             write_origin: Default::default(),
             restricted_runtime: false,
@@ -1169,7 +1174,67 @@ impl SessionContext {
     }
 
     pub fn set_read_only(&mut self, read_only: bool) {
-        self.read_only = read_only;
+        self.read_only = read_only || self.sandbox.read_only;
+    }
+
+    pub fn sandbox(&self) -> SessionSandbox {
+        self.sandbox
+    }
+
+    pub(super) fn sandbox_effective(&self) -> SandboxEffective {
+        let ws = self.runtime.workspace_limits();
+        let mem = self
+            .config
+            .memory_limit_bytes
+            .into_iter()
+            .chain(self.config.remote_stage_memory_limit_bytes)
+            .min()
+            .map(|v| v as u64);
+        let rec = self
+            .max_recursion_ceiling
+            .into_iter()
+            .chain(ws.max_recursion_depth.filter(|&v| v > 0))
+            .min();
+        SandboxEffective {
+            read_only: self.is_read_only(),
+            deny_local: self.location_policy().is_local_denied(),
+            max_scan_bytes: ws.max_scan_bytes,
+            max_memory_bytes: mem,
+            timeout_ms: ws.timeout_ms,
+            max_recursion_depth: rec,
+        }
+    }
+
+    pub(super) fn sandbox_rows(&self) -> Vec<Vec<ScalarValue>> {
+        self.sandbox.rows(self.sandbox_effective())
+    }
+
+    pub(super) fn apply_sandbox_update(
+        &mut self,
+        update: goose_sql::SandboxUpdate,
+    ) -> exn::Result<(), DataFrameError> {
+        let effective = self.sandbox_effective();
+        self.sandbox.apply(update, effective)?;
+        if self.sandbox.read_only {
+            self.read_only = true;
+        }
+        if self.sandbox.deny_local {
+            self.location_policy.deny_local_access();
+            if self.runtime.workspace_policy().is_some() {
+                Arc::make_mut(&mut self.runtime).deny_local_access();
+            }
+            self.clear_adhoc_sources();
+        }
+        if let Some(mem) = self.sandbox.max_memory_bytes {
+            self.clamp_memory_limit(usize::try_from(mem).unwrap_or(usize::MAX));
+        }
+        if let Some(depth) = self.sandbox.max_recursion_depth {
+            self.clamp_max_recursion_depth(depth);
+        }
+        if self.sandbox.locked && self.config.max_recursion_iterations > 0 {
+            self.clamp_max_recursion_depth(self.config.max_recursion_iterations);
+        }
+        Ok(())
     }
 
     pub fn set_stdin_available(&mut self, available: bool) {
@@ -1213,6 +1278,7 @@ impl SessionContext {
             table_storage: self.table_storage.clone(),
             stdin_buffer: self.stdin_buffer.clone(),
             read_only: self.read_only,
+            sandbox: self.sandbox,
             runtime: self.runtime.clone(),
             write_origin: self.write_origin.clone(),
             restricted_runtime: self.restricted_runtime,
@@ -1301,6 +1367,8 @@ impl SessionContext {
         ctx.format_registry = self.format_registry.clone();
         ctx.default_storage_credentials = self.default_storage_credentials.clone();
         ctx.runtime = self.runtime.clone();
+        ctx.sandbox = self.sandbox;
+        ctx.read_only = self.read_only;
         ctx.restricted_runtime = self.restricted_runtime;
         ctx.workspace_baseline = self.workspace_baseline.clone();
         ctx.base_stage_mode = self.base_stage_mode;
@@ -1390,9 +1458,15 @@ impl SessionContext {
         self
     }
 
-    pub fn set_location_policy(&mut self, policy: goose_io::LocationPolicy) {
+    pub fn set_location_policy(&mut self, mut policy: goose_io::LocationPolicy) {
+        if self.sandbox.deny_local {
+            policy.deny_local_access();
+        }
         if self.runtime.workspace_policy().is_some() {
             Arc::make_mut(&mut self.runtime).sync_workspace_denials(&policy);
+            if self.sandbox.deny_local {
+                Arc::make_mut(&mut self.runtime).deny_local_access();
+            }
         }
         self.location_policy = policy;
         self.clear_adhoc_sources();
@@ -1831,11 +1905,31 @@ impl SessionContext {
         self.execute_script(query)
     }
 
+    fn effective_execution_limits(&self) -> goose_io::workspace::WorkspaceLimits {
+        let mut limits = self.runtime.workspace_limits();
+        limits.timeout_ms = limits
+            .timeout_ms
+            .into_iter()
+            .chain(self.sandbox.timeout_ms)
+            .min();
+        limits.max_scan_bytes = limits
+            .max_scan_bytes
+            .into_iter()
+            .chain(self.sandbox.max_scan_bytes)
+            .min();
+        limits.max_recursion_depth = limits
+            .max_recursion_depth
+            .into_iter()
+            .chain(self.sandbox.max_recursion_depth)
+            .min();
+        limits
+    }
+
     fn enter_workspace_execution(
         &self,
         previous: Option<&ScanByteBudget>,
     ) -> exn::Result<impl Sized + use<>, DataFrameError> {
-        let limits = self.runtime.workspace_limits();
+        let limits = self.effective_execution_limits();
         let host = self.config.query_deadline.enter();
         let deadline = goose_vector::QueryDeadline::after_ms(limits.timeout_ms).enter();
         let scan = self.workspace_budget(&limits, None, previous)?.enter();
@@ -1859,6 +1953,11 @@ impl SessionContext {
     }
 
     fn execute_etl_statement(&mut self, query: &str) -> exn::Result<SqlOutput, DataFrameError> {
+        let _sandbox_scope = if self.sandbox.has_execution_limits() {
+            Some(self.enter_workspace_execution(None)?)
+        } else {
+            None
+        };
         let prev_hash = self.config.query_hash.take();
         match goose_exec::flow::resolve_config_checked() {
             goose_exec::flow::FlowSampleConfigResolution::Enabled(_) => {
@@ -1961,7 +2060,10 @@ impl SessionContext {
         previous: Option<&ScanByteBudget>,
         run: impl FnOnce(&ExecutionConfig) -> exn::Result<T, DataFrameError>,
     ) -> exn::Result<T, DataFrameError> {
-        if previous.is_none() && self.workspace_digest().is_none() {
+        if previous.is_none()
+            && self.workspace_digest().is_none()
+            && !self.sandbox.has_execution_limits()
+        {
             return run(&self.config);
         }
         let _scope = self.enter_workspace_execution(previous)?;

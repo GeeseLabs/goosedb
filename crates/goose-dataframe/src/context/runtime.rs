@@ -945,6 +945,7 @@ impl SessionContext {
                     self.config.max_recursion_iterations,
                 )]]
             }
+            ContextStatement::ShowSandbox => self.sandbox_rows(),
             ContextStatement::ShowDatabases => {
                 let mut rows: Vec<Vec<ScalarValue>> = self
                     .runtime
@@ -1131,10 +1132,19 @@ impl SessionContext {
         let schema = goose_sql::context_statement_result_schema(&statement);
         match statement {
             ContextStatement::SetRecursionDepth(limit) => {
+                self.sandbox.check_recursion_depth_change(
+                    limit,
+                    self.max_recursion_ceiling,
+                    goose_exec::config::DEFAULT_MAX_RECURSION_ITERATIONS,
+                )?;
                 self.set_max_recursion_depth(
                     limit.unwrap_or(goose_exec::config::DEFAULT_MAX_RECURSION_ITERATIONS),
                 );
                 self.read_context_statement(&ContextStatement::ShowRecursionDepth)
+            }
+            ContextStatement::SetSandbox(update) => {
+                self.apply_sandbox_update(update)?;
+                self.read_context_statement(&ContextStatement::ShowSandbox)
             }
             ContextStatement::Use {
                 database,

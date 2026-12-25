@@ -25,7 +25,61 @@ use super::storage;
 use crate::ast::CatalogCommand;
 use crate::ast::ContextTarget;
 use crate::ast::OptimizeKind;
+use crate::ast::SandboxSetting;
 use crate::lexer::Kind;
+
+fn sandbox_setting(i: Grammar<'_>) -> Parsed<'_, SandboxSetting> {
+    token_if(
+        |t| {
+            t.kind == Kind::Word
+                && matches!(
+                    t.text.to_ascii_lowercase().as_str(),
+                    "sandbox_read_only"
+                        | "sandbox_deny_local"
+                        | "sandbox_max_scan_bytes"
+                        | "sandbox_max_memory"
+                        | "sandbox_timeout_ms"
+                        | "sandbox_max_recursion_depth"
+                        | "sandbox_lock"
+                )
+        },
+        "Expected a sandbox setting",
+    )
+    .map(|t| match t.text.to_ascii_lowercase().as_str() {
+        "sandbox_read_only" => SandboxSetting::ReadOnly,
+        "sandbox_deny_local" => SandboxSetting::DenyLocal,
+        "sandbox_max_scan_bytes" => SandboxSetting::MaxScanBytes,
+        "sandbox_max_memory" => SandboxSetting::MaxMemory,
+        "sandbox_timeout_ms" => SandboxSetting::TimeoutMs,
+        "sandbox_max_recursion_depth" => SandboxSetting::MaxRecursionDepth,
+        "sandbox_lock" => SandboxSetting::Lock,
+        _ => unreachable!(),
+    })
+    .parse(i)
+}
+
+fn sandbox_value(i: Grammar<'_>) -> Parsed<'_, Option<String>> {
+    let default_kw = match_text("DEFAULT").map(|_| None);
+    let quoted = storage::string.map(Some);
+    let number = token_if(|t| t.kind == Kind::Number, "Expected a number");
+    let unit = token_if(|t| t.kind == Kind::Word, "Expected a unit");
+    let signed_num = rule! { "-"? ~ #number ~ #unit? }.map(|(sign, num, unit)| {
+        let mut s = num.value();
+        if sign.is_some() {
+            s.insert(0, '-');
+        }
+        if let Some(u) = unit {
+            s.push_str(&u.value());
+        }
+        Some(s)
+    });
+    let bare_word = token_if(
+        |t| t.kind == Kind::Word,
+        "Expected a boolean, integer, size literal, or DEFAULT",
+    )
+    .map(|t| Some(t.value()));
+    rule! { #default_kw | #quoted | #signed_num | #bare_word }.parse(i)
+}
 
 pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
     let number = token_if(|t| t.kind == Kind::Number, "Expected a nonnegative integer");
@@ -41,6 +95,13 @@ pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
         rule! { "RESET" ~ "MAX_RECURSION_DEPTH" }.map(|_| CatalogCommand::SetRecursionDepth(None));
     let show_depth =
         rule! { "SHOW" ~ "MAX_RECURSION_DEPTH" }.map(|_| CatalogCommand::ShowRecursionDepth);
+    let set_sandbox = rule! {
+        "SET" ~ ("LOCAL" | "SESSION")? ~ #sandbox_setting ~ ^("=" | "TO") ~ ^#sandbox_value
+    }
+    .map(|(_, _, setting, _, value)| CatalogCommand::SetSandbox((setting, value)));
+    let reset_sandbox = rule! { "RESET" ~ #sandbox_setting }
+        .map(|(_, setting)| CatalogCommand::SetSandbox((setting, None)));
+    let show_sandbox = rule! { "SHOW" ~ "SANDBOX" }.map(|_| CatalogCommand::ShowSandbox);
     let use_stmt =
         rule! { "USE" ~ ^#ident ~ ("." ~ ^#ident)? }.map(|(_, database, ns)| CatalogCommand::Use {
             database,
@@ -68,7 +129,7 @@ pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
     let path = storage::string;
     let register = rule! { "REGISTER" ~ ^"TABLE" ~ ^#table_name ~ ^"USING" ~ ^"ICEBERG" ~ ^"LOCATION" ~ ^#path }
         .map(|(_, _, name, _, _, _, location)| CatalogCommand::RegisterTable { name: name.0, location });
-    rule! { #set_depth | #reset_depth | #show_depth | #restricted | #use_stmt | #dbs | #schemas | #views | #tables | #register | #optimize }
+    rule! { #set_depth | #reset_depth | #show_depth | #set_sandbox | #reset_sandbox | #show_sandbox | #restricted | #use_stmt | #dbs | #schemas | #views | #tables | #register | #optimize }
         .parse(i)
 }
 

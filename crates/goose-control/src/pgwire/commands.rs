@@ -148,7 +148,7 @@ impl Command {
             },
             ["SET", ..] => assignment(sql[first.len()..].trim_start())?,
             ["RESET", "ALL"] => Self::ResetAll,
-            ["RESET", name] => Self::Set {
+            ["RESET", name] if !name.to_ascii_lowercase().starts_with("sandbox_") => Self::Set {
                 local: false,
                 name: name.to_ascii_lowercase(),
                 value: None,
@@ -433,7 +433,7 @@ fn assignment(text: &str) -> Option<Command> {
             .or_else(|| keyword(rest, "TO"))?;
         (name.to_owned(), value)
     };
-    if name.is_empty() || value.is_empty() {
+    if name.is_empty() || value.is_empty() || name.to_ascii_lowercase().starts_with("sandbox_") {
         return None;
     }
     if name.eq_ignore_ascii_case(TRANSACTION_READ_ONLY) {

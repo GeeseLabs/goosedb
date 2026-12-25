@@ -24,10 +24,12 @@ use crate::syntax::ast::CatalogStatement;
 pub use crate::syntax::ast::ContextTarget;
 pub use crate::syntax::ast::OptimizeKind;
 use crate::syntax::ast::OptionValue;
+pub use crate::syntax::ast::SandboxSetting;
+pub use crate::syntax::ast::SandboxUpdate;
 
 pub type ContextOptions = BTreeMap<String, String>;
 
-pub type ContextStatement = CatalogStatement<ContextOptions, String, u64>;
+pub type ContextStatement = CatalogStatement<ContextOptions, String, u64, SandboxUpdate>;
 
 pub fn context_statement_result_schema(statement: &ContextStatement) -> Schema {
     let text = |name| Field::new(name, DataType::Utf8, false);
@@ -37,6 +39,9 @@ pub fn context_statement_result_schema(statement: &ContextStatement) -> Schema {
         ContextStatement::Use { .. } => vec![text("catalog"), text("schema")],
         ContextStatement::SetRecursionDepth(_) | ContextStatement::ShowRecursionDepth => {
             vec![Field::new("max_recursion_depth", DataType::UInt64, false)]
+        }
+        ContextStatement::SetSandbox(_) | ContextStatement::ShowSandbox => {
+            vec![text("setting"), text("value"), flag("locked")]
         }
         ContextStatement::ShowDatabases => vec![
             text("name"),
@@ -58,6 +63,127 @@ pub fn context_statement_result_schema(statement: &ContextStatement) -> Schema {
             size("bytes_after"),
             flag("dry_run"),
         ],
+    })
+}
+
+fn parse_sandbox_bool(setting: SandboxSetting, raw: &str) -> exn::Result<bool, SqlError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" => Ok(true),
+        "false" | "off" | "0" => Ok(false),
+        _ => exn::bail!(SqlError::new(
+            goose_ir::ErrorCode::InvalidRequest,
+            format!("Invalid {}: expected true or false", setting.as_str()),
+        )),
+    }
+}
+
+fn parse_sandbox_bytes(setting: SandboxSetting, raw: &str) -> exn::Result<u64, SqlError> {
+    let trimmed = raw.trim();
+    let digit_end = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let num_str = &trimmed[..digit_end];
+    let unit = trimmed[digit_end..].trim().to_ascii_lowercase();
+    let mult: u64 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "kib" => 1_024,
+        "m" | "mb" => 1_000_000,
+        "mib" => 1_024 * 1_024,
+        "g" | "gb" => 1_000_000_000,
+        "gib" => 1_024 * 1_024 * 1_024,
+        "t" | "tb" => 1_000_000_000_000,
+        "tib" => 1_024 * 1_024 * 1_024 * 1_024,
+        _ => {
+            exn::bail!(SqlError::new(
+                goose_ir::ErrorCode::InvalidRequest,
+                format!(
+                    "Invalid {}: expected a positive byte size (e.g. 1048576 or '100MiB')",
+                    setting.as_str()
+                ),
+            ));
+        }
+    };
+    let value = num_str
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(mult))
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            SqlError::new(
+                goose_ir::ErrorCode::InvalidRequest,
+                format!(
+                    "Invalid {}: expected a positive byte size (e.g. 1048576 or '100MiB')",
+                    setting.as_str()
+                ),
+            )
+        })?;
+    Ok(value)
+}
+
+fn parse_sandbox_timeout_ms(raw: &str) -> exn::Result<u64, SqlError> {
+    let trimmed = raw.trim();
+    let digit_end = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let num_str = &trimmed[..digit_end];
+    let unit = trimmed[digit_end..].trim().to_ascii_lowercase();
+    let mult: u64 = match unit.as_str() {
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "m" | "min" => 60_000,
+        "h" => 3_600_000,
+        _ => {
+            exn::bail!(SqlError::new(
+                goose_ir::ErrorCode::InvalidRequest,
+                "Invalid sandbox_timeout_ms: expected a positive duration (e.g. 5000 or '5s')",
+            ));
+        }
+    };
+    num_str
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(mult))
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            SqlError::new(
+                goose_ir::ErrorCode::InvalidRequest,
+                "Invalid sandbox_timeout_ms: expected a positive duration (e.g. 5000 or '5s')",
+            )
+            .into()
+        })
+}
+
+fn bind_sandbox_update(
+    setting: SandboxSetting,
+    raw: Option<String>,
+) -> exn::Result<SandboxUpdate, SqlError> {
+    let Some(raw) = raw else {
+        return Ok(SandboxUpdate::Reset(setting));
+    };
+    Ok(match setting {
+        SandboxSetting::ReadOnly => SandboxUpdate::ReadOnly(parse_sandbox_bool(setting, &raw)?),
+        SandboxSetting::DenyLocal => SandboxUpdate::DenyLocal(parse_sandbox_bool(setting, &raw)?),
+        SandboxSetting::MaxScanBytes => {
+            SandboxUpdate::MaxScanBytes(parse_sandbox_bytes(setting, &raw)?)
+        }
+        SandboxSetting::MaxMemory => SandboxUpdate::MaxMemory(parse_sandbox_bytes(setting, &raw)?),
+        SandboxSetting::TimeoutMs => SandboxUpdate::TimeoutMs(parse_sandbox_timeout_ms(&raw)?),
+        SandboxSetting::MaxRecursionDepth => {
+            let depth = raw
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| {
+                    SqlError::new(
+                        goose_ir::ErrorCode::InvalidRequest,
+                        "Invalid sandbox_max_recursion_depth: expected a positive integer",
+                    )
+                })?;
+            SandboxUpdate::MaxRecursionDepth(depth)
+        }
+        SandboxSetting::Lock => SandboxUpdate::Lock(parse_sandbox_bool(setting, &raw)?),
     })
 }
 
@@ -92,6 +218,10 @@ pub(crate) fn bind_catalog_command(
                 .transpose()?,
         ),
         CatalogCommand::ShowRecursionDepth => ContextStatement::ShowRecursionDepth,
+        CatalogCommand::SetSandbox((setting, value)) => {
+            ContextStatement::SetSandbox(bind_sandbox_update(setting, value)?)
+        }
+        CatalogCommand::ShowSandbox => ContextStatement::ShowSandbox,
         CatalogCommand::ShowDatabases => ContextStatement::ShowDatabases,
         CatalogCommand::ShowSchemas { database } => ContextStatement::ShowSchemas {
             database: database.map(catalog_name).transpose()?,
