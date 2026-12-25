@@ -398,6 +398,7 @@ Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or position
 | **Display** | `.nullvalue [text\|default]` | — | Set display text for SQL `NULL` (default `"NULL"` in tables, `""` in CSV/TSV). |
 | **Display** | `.headers [on\|off]` | — | Toggle column header rendering. |
 | **Display** | `.timing [on\|off]` | `.timer`, `\timing` | Toggle `Time: <ms> ms` timing lines. |
+| **Display** | `.echo [on\|off]` | — | Echo SQL statements before executing them (`.set echo`, default `off`). |
 | **Execution** | `.perf [on\|off\|export [--no-sql] <file>]` | — | Toggle operator performance profile printing or export the next capture to `<file>`. |
 | **Execution** | `.explain [on\|off]` | — | Toggle plan printing before query results. |
 | **Preferences** | `.set [key [value]]` | — | Show or change REPL preferences (`format`, `expanded`, `max_rows`, `max_width`, `max_col_width`, `null_value`, `headers`, `show_types`, `float_digits`, `timing`, `echo`, `color`, `edit_mode`, `completion`, `history_hints`, `history_file`, `history_size`). |

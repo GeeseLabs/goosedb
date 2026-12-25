@@ -34,11 +34,13 @@ use crate::repl::helper::Completion;
 use crate::repl::helper::CompletionKind;
 use crate::repl::helper::Token;
 use crate::repl::helper::bracket_pair;
+use crate::repl::helper::command_completes_path;
 use crate::repl::helper::command_requires_arg;
 use crate::repl::helper::complete_sql;
 use crate::repl::helper::completion_scope;
 use crate::repl::helper::is_function;
 use crate::repl::helper::is_keyword;
+use crate::repl::helper::is_path_completion_context;
 use crate::repl::helper::tokens;
 use crate::repl::history::ReplHistory;
 use crate::tui::catalog::truncate_ellipsis;
@@ -487,9 +489,16 @@ impl SqlEditor {
         }
     }
 
-    /// Auto-triggers completion for dot-commands (`.`, `\`), paths (`/`), and qualified identifiers
-    /// (`tbl.`).
+    /// Auto-triggers completion for dot-commands (`.`, `\`) and qualified identifiers (`tbl.`),
+    /// avoiding eager filesystem scans while typing path arguments.
     pub fn auto_trigger_completion(&mut self, typed: char, catalog: &CatalogSnapshot) {
+        let full = self.text();
+        let cursor = self.cursor_byte_offset();
+        let before = &full[..cursor];
+        if is_path_completion_context(before) {
+            self.completion = None;
+            return;
+        }
         if self.completion.is_some() {
             if typed == ';' {
                 self.completion = None;
@@ -498,7 +507,6 @@ impl SqlEditor {
             }
             return;
         }
-        let full = self.text();
         let trimmed = full.trim_start();
         let starts_meta = self.line_count() == 1
             && (trimmed == "."
@@ -512,7 +520,9 @@ impl SqlEditor {
 
     pub fn refresh_completion_if_open(&mut self, catalog: &CatalogSnapshot) {
         if self.completion.is_some() {
-            if self.is_empty() {
+            let full = self.text();
+            let cursor = self.cursor_byte_offset();
+            if self.is_empty() || is_path_completion_context(&full[..cursor]) {
                 self.completion = None;
             } else {
                 self.trigger_completion(catalog);
@@ -521,8 +531,10 @@ impl SqlEditor {
     }
 
     /// Accepts the currently selected completion item. When `drill` is true (e.g. `Right` key)
-    /// or the selected item naturally opens a deeper level (namespace, directory, `.set` key,
-    /// or argument-requiring dot-command), immediately re-triggers completion for the next level.
+    /// or the selected item naturally opens a deeper level (namespace, `.set` key,
+    /// or non-path argument-requiring dot-command), immediately re-triggers completion for the
+    /// next level. Path commands and directories avoid eager directory scans unless explicitly
+    /// drilled with `Right` or requested with `Tab`.
     pub fn accept_completion(&mut self, catalog: &CatalogSnapshot, drill: bool) -> bool {
         if drill
             && !self
@@ -541,11 +553,14 @@ impl SqlEditor {
         };
         let (insert_text, should_expand) = match chosen.kind {
             CompletionKind::Namespace => (chosen.replacement.clone(), true),
-            CompletionKind::Path if chosen.expandable => (chosen.replacement.clone(), true),
+            CompletionKind::Path if chosen.expandable => (chosen.replacement.clone(), drill),
             CompletionKind::Command
                 if chosen.expandable && (drill || command_requires_arg(&chosen.replacement)) =>
             {
-                (format!("{} ", chosen.replacement), true)
+                (
+                    format!("{} ", chosen.replacement),
+                    drill || !command_completes_path(&chosen.replacement),
+                )
             }
             CompletionKind::Value if chosen.expandable => {
                 (format!("{} ", chosen.replacement), true)
