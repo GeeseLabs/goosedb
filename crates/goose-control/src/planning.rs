@@ -477,9 +477,18 @@ impl QueryPreview {
                         target,
                         options,
                     } => {
+                        let table_name = match target {
+                            Some(goose_sql::ContextTarget::Name(parts)) => Some(parts.join(".")),
+                            _ => None,
+                        };
                         let (target, _) =
                             ControlPlane::plan_optimize(state, *kind, target.as_ref(), options)?;
-                        control.check_location(session, &target.location, TableAccess::Write)?;
+                        control.check_maintain_output(
+                            session,
+                            table_name.as_deref(),
+                            &target.location,
+                        )?;
+                        control.check_location(session, &target.location, TableAccess::Maintain)?;
                         control.validate_durable_output(&target.location)?;
                         "Optimize"
                     }
@@ -702,6 +711,25 @@ impl ControlPlane {
         name: Option<&str>,
         location: &str,
     ) -> exn::Result<(), ControlError> {
+        self.check_output_access(session, name, location, TableAccess::Write)
+    }
+
+    pub(super) fn check_maintain_output(
+        &self,
+        session: &SessionContext,
+        name: Option<&str>,
+        location: &str,
+    ) -> exn::Result<(), ControlError> {
+        self.check_output_access(session, name, location, TableAccess::Maintain)
+    }
+
+    fn check_output_access(
+        &self,
+        session: &SessionContext,
+        name: Option<&str>,
+        location: &str,
+        access: TableAccess,
+    ) -> exn::Result<(), ControlError> {
         let mount = name
             .and_then(|n| session.runtime_mount_for_table(n))
             .map(|(mount, _, _)| mount);
@@ -716,7 +744,7 @@ impl ControlPlane {
             name.unwrap_or(location),
             mount.map(|mount| mount.alias.as_str()),
             location,
-            TableAccess::Write,
+            access,
         )
     }
 
@@ -768,11 +796,16 @@ impl ControlPlane {
                 "Remote URI outside configured mounts"
             ));
         }
-        if access == TableAccess::Write {
+        if matches!(access, TableAccess::Write | TableAccess::Maintain) {
             for mount in host.mounts().iter().chain(local.mounts().iter()) {
                 if mount.read_only && authz::matches_location(&mount.source, location) {
+                    let verb = if access == TableAccess::Maintain {
+                        "optimize"
+                    } else {
+                        "write into"
+                    };
                     exn::bail!(ControlError::access_denied(format!(
-                        "Cannot write into read-only mount '{}'",
+                        "Cannot {verb} read-only mount '{}'",
                         mount.alias
                     )));
                 }
@@ -946,14 +979,14 @@ impl ControlPlane {
                         target: Some(goose_sql::ContextTarget::Location(path)),
                         ..
                     } => {
-                        self.check_location(&state.session, path, TableAccess::Write)?;
+                        self.check_location(&state.session, path, TableAccess::Maintain)?;
                         None
                     }
                     ContextStatement::Optimize {
                         target: Some(goose_sql::ContextTarget::Name(parts)),
                         ..
                     } => {
-                        self.check_table_location(state, &parts.join("."), TableAccess::Write)?;
+                        self.check_table_location(state, &parts.join("."), TableAccess::Maintain)?;
                         None
                     }
                     ContextStatement::Optimize { target: None, .. } => runtime.database(),
@@ -967,7 +1000,7 @@ impl ControlPlane {
                 };
                 if let Some(mount) = alias.and_then(|a| runtime.mounts().resolve(a)) {
                     let access = if matches!(command.as_ref(), ContextStatement::Optimize { .. }) {
-                        TableAccess::Write
+                        TableAccess::Maintain
                     } else {
                         TableAccess::Show
                     };

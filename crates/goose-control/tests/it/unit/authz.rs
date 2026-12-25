@@ -34,7 +34,9 @@ fn custom_policy_filters_catalog_and_checks_sources_and_sinks() {
                 TableAccess::Show | TableAccess::Select => {
                     resource.table_name == "sample.tpch.orders"
                 }
-                TableAccess::Write => resource.location == Some("s3://corp/out.parquet"),
+                TableAccess::Write | TableAccess::Maintain => {
+                    resource.location == Some("s3://corp/out.parquet")
+                }
             };
             if denied {
                 exn::bail!(ControlError::access_denied("Denied by test policy"));
@@ -84,6 +86,7 @@ read_only=false"#,
                 CatalogAccessRule {
                     public: false,
                     allow_roles: vec!["analyst".into()],
+                    maintain_roles: Vec::new(),
                     write_roles: vec!["writer".into()],
                 },
             ),
@@ -92,6 +95,7 @@ read_only=false"#,
                 CatalogAccessRule {
                     public: false,
                     allow_roles: vec!["auditor".into()],
+                    maintain_roles: Vec::new(),
                     write_roles: vec!["auditor".into()],
                 },
             ),
@@ -100,6 +104,7 @@ read_only=false"#,
                 CatalogAccessRule {
                     public: true,
                     allow_roles: Vec::new(),
+                    maintain_roles: Vec::new(),
                     write_roles: vec!["writer".into()],
                 },
             ),
@@ -180,6 +185,7 @@ uri="s3://corp/hr""#,
             CatalogAccessRule {
                 public: false,
                 allow_roles: vec!["analyst".into()],
+                maintain_roles: Vec::new(),
                 write_roles: Vec::new(),
             },
         )]
@@ -277,6 +283,7 @@ read_only = true"#,
             CatalogAccessRule {
                 public: false,
                 allow_roles: vec!["marketing_reader".into()],
+                maintain_roles: Vec::new(),
                 write_roles: vec!["marketing_writer".into()],
             },
         )]

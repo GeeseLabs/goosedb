@@ -223,11 +223,14 @@ async fn authorize(control: &ControlPlane, bearer: Option<&str>) -> Result<Contr
     let Some((mut principal, caller)) = auth.caller(bearer).await else {
         return Err(PgError::new("28P01", "Password authentication failed"));
     };
-    if !["query:read", "query:write"]
+    if !["query:read", "query:maintain", "query:write"]
         .iter()
         .any(|scope| principal.scopes.contains(*scope))
     {
-        return Err(PgError::new("42501", "Requires query:read or query:write"));
+        return Err(PgError::new(
+            "42501",
+            "Requires query:read, query:maintain, or query:write",
+        ));
     }
     let tenant = if auth.requires_auth() {
         crate::parse_tenant(Some(&principal.tenant)).map_err(|e| PgError::from(&e))?

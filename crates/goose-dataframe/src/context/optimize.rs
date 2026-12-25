@@ -295,7 +295,7 @@ impl SessionContext {
                 "OPTIMIZE requires an Iceberg table target"
             )),
         };
-        self.validate_write_location(&location)?;
+        self.validate_maintain_location(&location)?;
         if goose_io::goose_db::is_goose_location(&location) {
             exn::bail!(DataFrameError::invalid_sql(
                 "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table"
@@ -350,7 +350,7 @@ impl SessionContext {
                     .ok_or_else(|| {
                         DataFrameError::invalid_sql("Iceberg S3 table metadata missing location")
                     })?;
-                self.validate_write_location(&location)?;
+                self.validate_maintain_location(&location)?;
                 return Ok(Some(OptimizeLocation {
                     location,
                     format: SinkFormat::Iceberg,
@@ -370,7 +370,7 @@ impl SessionContext {
                     return Ok(None);
                 };
                 let location = loaded.metadata.location.trim_end_matches('/').to_owned();
-                self.validate_write_location(&location)?;
+                self.validate_maintain_location(&location)?;
                 let credentials = self
                     .rest_credentials(mount, &location, loaded.credentials)
                     .map_err(io)?
@@ -422,7 +422,7 @@ impl SessionContext {
             ));
         }
         let location = iceberg.table_location().to_owned();
-        self.validate_write_location(&location)?;
+        self.validate_maintain_location(&location)?;
         let grants = StorageCredentials::from_wire_entries(source.storage_credentials_wire())
             .map_err(io)?
             .with_location_policy(self.location_policy().clone());
@@ -557,8 +557,23 @@ pub fn execute_optimize_target_with_cancel(
     let creds = &target.credentials;
     creds
         .location_policy()
-        .check_write_path(location)
+        .check_maintain_path(location)
         .map_err(io)?;
+    // Defense-in-depth: whenever the caller holds only MAINTAIN (not full WRITE) on the target
+    // path, enforce logical rowset equivalence verification unconditionally.
+    let enforced_options;
+    let options = if creds.location_policy().check_write_path(location).is_err()
+        && !options.data_config.verify_rowset_equivalence
+    {
+        enforced_options = {
+            let mut copy = options.clone();
+            copy.data_config.verify_rowset_equivalence = true;
+            copy
+        };
+        &enforced_options
+    } else {
+        options
+    };
     if target.format == SinkFormat::Goose {
         exn::bail!(DataFrameError::invalid_sql(
             "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table"

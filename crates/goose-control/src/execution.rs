@@ -173,7 +173,11 @@ impl ControlPlane {
                 goose_sql::ContextStatement::Optimize {
                     target: Some(goose_sql::ContextTarget::Location(location)),
                     ..
-                } => Some((None, location.as_str())),
+                } => {
+                    self.check_maintain_output(session, None, location)?;
+                    self.validate_durable_output(location)?;
+                    None
+                }
                 _ => None,
             },
             SqlStatement::Delete {

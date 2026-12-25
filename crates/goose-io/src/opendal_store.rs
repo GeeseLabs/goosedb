@@ -489,6 +489,7 @@ pub struct OpenDalObjectStore {
     operators: Arc<Mutex<HashMap<OperatorCacheKey, (Operator, Operator)>>>,
     pub(crate) metrics: Arc<ObjectStoreMetrics>,
     wire_reads: Arc<crate::object_store::WireReads>,
+    maintain_only: bool,
 }
 
 impl std::fmt::Debug for OpenDalObjectStore {
@@ -568,6 +569,36 @@ impl OpenDalObjectStore {
             operators: Arc::new(Mutex::new(HashMap::new())),
             metrics: Arc::new(ObjectStoreMetrics::new()),
             wire_reads: io.wire_reads.clone(),
+            maintain_only: false,
+        }
+    }
+
+    /// Creates a URI-routing OpenDAL object store whose write/delete operations authorize against
+    /// [`crate::LocationPolicy::check_maintain_path`] instead of full `check_write_path`.
+    /// Reserved strictly for Iceberg table maintenance (`OPTIMIZE` / `EXPIRE SNAPSHOTS` /
+    /// `REWRITE MANIFESTS` / `REMOVE ORPHANS`).
+    pub(crate) fn with_credentials_for_maintain(credentials: StorageCredentials) -> Self {
+        let mut store = Self::with_credentials(credentials);
+        store.maintain_only = true;
+        store
+    }
+
+    /// Creates an OpenDAL object store validated for `root_uri` and authorized for maintenance
+    /// writes via [`crate::LocationPolicy::check_maintain_path`].
+    pub(crate) fn from_uri_for_maintain(
+        root_uri: impl Into<String>,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let mut store = Self::from_uri(root_uri, credentials)?;
+        store.maintain_only = true;
+        Ok(store)
+    }
+
+    fn check_mutation_path(&self, key: &str) -> exn::Result<(), IoError> {
+        if self.maintain_only {
+            self.credentials.location_policy().check_maintain_path(key)
+        } else {
+            self.credentials.location_policy().check_write_path(key)
         }
     }
 
@@ -1347,7 +1378,7 @@ impl OpenDalObjectStore {
         concurrent: usize,
         exclusive: bool,
     ) -> exn::Result<opendal::Writer, IoError> {
-        self.credentials.location_policy().check_write_path(key)?;
+        self.check_mutation_path(key)?;
         let (op, parsed, anonymous_s3) = self
             .open_dal_target_async(key, true, || "Cannot stream to a query-bearing URL".into())
             .await?;
@@ -1488,7 +1519,7 @@ impl OpenDalObjectStore {
         F: FnOnce(Operator, ParsedLocation, bool) -> Fut,
         Fut: std::future::Future<Output = exn::Result<T, IoError>>,
     {
-        self.credentials.location_policy().check_write_path(key)?;
+        self.check_mutation_path(key)?;
         let _invalidate = InvalidateCacheLease::Object(key);
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(key, bytes).await?;
@@ -2020,9 +2051,7 @@ impl OpenDalObjectStore {
         let ParsedScheme::S3 { ref bucket } = parsed.scheme else {
             return Ok(0);
         };
-        self.credentials
-            .location_policy()
-            .check_write_path(prefix_uri)?;
+        self.check_mutation_path(prefix_uri)?;
         let resolved = self.credentials.lookup_enclosing_async(prefix_uri).await?;
         let grant = resolved.as_deref().map(|(g, _)| g);
         let endpoint_policy = grant

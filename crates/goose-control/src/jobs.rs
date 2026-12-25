@@ -2582,6 +2582,11 @@ impl JobManager {
                 return Err(invalid_job_syntax(statement, &req.sql, primary).into());
             }
             let read_only = goose_sql::validate_read_only_sql(statement).is_ok();
+            let is_maintain = !read_only
+                && matches!(
+                    goose_sql::parse_context_sql(statement),
+                    Ok(Some(goose_sql::ContextStatement::Optimize { .. }))
+                );
             if req.read_only && !read_only {
                 return Err(ControlError::access_denied(
                     "Session is read-only; only read-only queries are allowed",
@@ -2597,13 +2602,19 @@ impl JobManager {
                 )
                 .into());
             }
-            let required = if read_only {
-                "query:read"
-            } else {
-                "query:write"
-            };
-            if !scopes.contains(required) {
-                return Err(ControlError::access_denied(format!("Requires {required}")).into());
+            if read_only {
+                if !scopes.contains("query:read") {
+                    return Err(ControlError::access_denied("Requires query:read").into());
+                }
+            } else if is_maintain {
+                if !scopes.contains("query:maintain") && !scopes.contains("query:write") {
+                    return Err(ControlError::access_denied(
+                        "Requires query:maintain or query:write",
+                    )
+                    .into());
+                }
+            } else if !scopes.contains("query:write") {
+                return Err(ControlError::access_denied("Requires query:write").into());
             }
             checks.push(read_only);
         }

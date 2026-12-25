@@ -186,12 +186,26 @@ fn map_cas_error(err: anyhow::Error) -> exn::Exn<IoError> {
 struct OpenDalCasStore {
     store: OpenDalObjectStore,
     credentials: StorageCredentials,
+    maintain_only: bool,
 }
 
 impl OpenDalCasStore {
     fn new(credentials: StorageCredentials) -> Self {
         let store = OpenDalObjectStore::with_credentials(credentials.clone());
-        Self { store, credentials }
+        Self {
+            store,
+            credentials,
+            maintain_only: false,
+        }
+    }
+
+    fn new_for_maintain(credentials: StorageCredentials) -> Self {
+        let store = OpenDalObjectStore::with_credentials_for_maintain(credentials.clone());
+        Self {
+            store,
+            credentials,
+            maintain_only: true,
+        }
     }
 
     /// Decides a conditional write that did not report success. The client repeats a request
@@ -345,10 +359,12 @@ impl ObjectIO for OpenDalCasStore {
 
     fn put(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.validate_object_path(path)?;
-        self.credentials
-            .location_policy()
-            .check_write_path(path)
-            .map_err(io_to_anyhow)?;
+        let policy = self.credentials.location_policy();
+        if self.maintain_only {
+            policy.check_maintain_path(path).map_err(io_to_anyhow)?;
+        } else {
+            policy.check_write_path(path).map_err(io_to_anyhow)?;
+        }
         let store = self.store.clone();
         let key = path.to_owned();
         let payload = bytes.to_vec();
@@ -502,10 +518,38 @@ pub struct S3CasCatalogAdapter {
 
 impl S3CasCatalogAdapter {
     pub fn open(warehouse: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
+        Self::open_with_mode(warehouse, credentials, false)
+    }
+
+    /// Opens an S3-CAS / local-CAS catalog adapter whose conditional metadata updates authorize
+    /// against [`crate::LocationPolicy::check_maintain_path`]. Reserved for Iceberg maintenance.
+    pub(crate) fn open_for_maintain(
+        warehouse: &str,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        Self::open_with_mode(warehouse, credentials, true)
+    }
+
+    fn open_with_mode(
+        warehouse: &str,
+        credentials: StorageCredentials,
+        maintain_only: bool,
+    ) -> exn::Result<Self, IoError> {
         let warehouse = canonical_s3_warehouse(warehouse)?;
         credentials.location_policy().check_read_path(&warehouse)?;
         let store: Arc<dyn CasObjectStore> = if is_s3_warehouse_uri(&warehouse) {
-            Arc::new(OpenDalCasStore::new(credentials.clone()))
+            if maintain_only {
+                Arc::new(OpenDalCasStore::new_for_maintain(credentials.clone()))
+            } else {
+                Arc::new(OpenDalCasStore::new(credentials.clone()))
+            }
+        } else if maintain_only {
+            Arc::new(
+                super::local_fs_cas_store::LocalFsCasStore::new_for_maintain(
+                    &warehouse,
+                    credentials.clone(),
+                )?,
+            )
         } else {
             Arc::new(super::local_fs_cas_store::LocalFsCasStore::new(
                 &warehouse,

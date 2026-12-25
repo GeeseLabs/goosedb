@@ -391,6 +391,21 @@ impl SessionContext {
         &self,
         location: &str,
     ) -> exn::Result<(), DataFrameError> {
+        self.validate_mutating_location(location, false)
+    }
+
+    pub(crate) fn validate_maintain_location(
+        &self,
+        location: &str,
+    ) -> exn::Result<(), DataFrameError> {
+        self.validate_mutating_location(location, true)
+    }
+
+    fn validate_mutating_location(
+        &self,
+        location: &str,
+        maintain_only: bool,
+    ) -> exn::Result<(), DataFrameError> {
         let catalog_target = location
             .trim()
             .to_ascii_lowercase()
@@ -420,9 +435,15 @@ impl SessionContext {
                 "Cannot write to a read-only mount"
             ));
         }
-        self.location_policy()
-            .check_write_path(location)
-            .map_err(DataFrameError::from_io)?;
+        if maintain_only {
+            self.location_policy()
+                .check_maintain_path(location)
+                .map_err(DataFrameError::from_io)?;
+        } else {
+            self.location_policy()
+                .check_write_path(location)
+                .map_err(DataFrameError::from_io)?;
+        }
         if self
             .external_storage_overlaps(location)
             .map_err(DataFrameError::from_io)?

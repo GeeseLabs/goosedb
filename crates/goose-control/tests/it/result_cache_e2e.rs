@@ -309,6 +309,7 @@ async fn http_hits_stay_within_one_tenant_and_principal() {
             goose_control::CatalogAccessRule {
                 public: false,
                 allow_roles: vec!["analyst".into()],
+                maintain_roles: Vec::new(),
                 write_roles: Vec::new(),
             },
         )]

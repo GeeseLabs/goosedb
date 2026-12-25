@@ -39,6 +39,7 @@ pub struct LocalFsCasStore {
     root: PathBuf,
     catalog_uri: String,
     credentials: StorageCredentials,
+    maintain_only: bool,
 }
 
 fn etag(bytes: &[u8]) -> String {
@@ -72,7 +73,17 @@ impl LocalFsCasStore {
             root,
             credentials,
             catalog_uri,
+            maintain_only: false,
         })
+    }
+
+    pub(crate) fn new_for_maintain(
+        root: &str,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, crate::IoError> {
+        let mut store = Self::new(root, credentials)?;
+        store.maintain_only = true;
+        Ok(store)
     }
     fn path(&self, key: &str) -> anyhow::Result<PathBuf> {
         self.credentials
@@ -106,10 +117,12 @@ impl LocalFsCasStore {
     ) -> anyhow::Result<ConditionalWrite> {
         static SHARDS: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
         let path = self.path(key)?;
-        self.credentials
-            .location_policy()
-            .check_write_path(key)
-            .map_err(io_to_anyhow)?;
+        let policy = self.credentials.location_policy();
+        if self.maintain_only {
+            policy.check_maintain_path(key).map_err(io_to_anyhow)?;
+        } else {
+            policy.check_write_path(key).map_err(io_to_anyhow)?;
+        }
         let parent = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("missing parent"))?;

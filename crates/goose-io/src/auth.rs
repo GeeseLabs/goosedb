@@ -120,6 +120,7 @@ impl Principal {
             roles: Vec::new(),
             scopes: [
                 "query:read",
+                "query:maintain",
                 "query:write",
                 "workspace:override",
                 "notebook:read",

@@ -981,7 +981,7 @@ fn server_auth(
                 Some(scopes) if scopes.is_subset(&supported) => scopes.clone(),
                 Some(_) => {
                     return Err(CliError::invalid_arg(
-                        "Unknown static token scope; valid scopes are: query:read, query:write, cluster:admin, metrics:read, workspace:override, notebook:read, notebook:write",
+                        "Unknown static token scope; valid scopes are: query:read, query:maintain, query:write, cluster:admin, metrics:read, workspace:override, notebook:read, notebook:write",
                     )
                     .into());
                 }

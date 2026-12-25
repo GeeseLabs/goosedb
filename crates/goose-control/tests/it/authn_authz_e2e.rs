@@ -958,6 +958,7 @@ read_only=false"#,
             goose_control::CatalogAccessRule {
                 public: false,
                 allow_roles: vec!["analyst".into()],
+                maintain_roles: Vec::new(),
                 write_roles: vec!["accountant".into()],
             },
         )]
@@ -1138,6 +1139,7 @@ read_only=false
                 goose_control::CatalogAccessRule {
                     public: true,
                     allow_roles: Vec::new(),
+                    maintain_roles: Vec::new(),
                     write_roles: Vec::new(),
                 },
             ),
@@ -1146,6 +1148,7 @@ read_only=false
                 goose_control::CatalogAccessRule {
                     public: false,
                     allow_roles: vec!["owner".into()],
+                    maintain_roles: Vec::new(),
                     write_roles: Vec::new(),
                 },
             ),
@@ -1226,6 +1229,7 @@ uri="s3://bucket/private""#,
             CatalogAccessRule {
                 public: false,
                 allow_roles: vec!["analyst".into()],
+                maintain_roles: Vec::new(),
                 write_roles: Vec::new(),
             },
         )]

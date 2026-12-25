@@ -40,9 +40,13 @@ impl ControlPlane {
             return Ok((output, 0, committed));
         };
         let schema = goose_sql::context_statement_result_schema(&statement);
+        let table_name = match target {
+            Some(goose_sql::ContextTarget::Name(parts)) => Some(parts.join(".")),
+            _ => None,
+        };
         let (target, options) =
             Self::plan_optimize(&self.catalog.read_state(), kind, target.as_ref(), options)?;
-        let counts = self.run_optimize(&target, &options, cancel)?;
+        let counts = self.run_optimize(table_name.as_deref(), &target, &options, cancel)?;
         let workers_used = counts.workers_used;
         let committed = counts.committed;
         let kind = if target.format == SinkFormat::Goose {
@@ -89,7 +93,7 @@ impl ControlPlane {
         let _update = snapshot.catalog_update.write();
         let _active = snapshot.cluster.begin_query();
         let table = snapshot.resolve_catalog_table(name)?;
-        snapshot.check_output(
+        snapshot.check_maintain_output(
             &snapshot.catalog.read_session(),
             Some(name),
             &table.record.location,
@@ -113,7 +117,7 @@ impl ControlPlane {
                         Some(&goose_sql::ContextTarget::Name(vec![name.to_owned()])),
                     )
                     .map_err(ControlError::from_dataframe)?;
-                return snapshot.run_optimize(&target, options, None);
+                return snapshot.run_optimize(Some(name), &target, options, None);
             }
             TableKind::Iceberg => SinkFormat::Iceberg,
             _ => exn::bail!(ControlError::invalid_sql(
@@ -129,21 +133,68 @@ impl ControlPlane {
             location: table.record.location,
             catalog: None,
         };
-        snapshot.run_optimize(&target, options, None)
+        snapshot.run_optimize(Some(name), &target, options, None)
     }
 
     fn run_optimize(
         &self,
+        table_name: Option<&str>,
         target: &goose_dataframe::context::OptimizeLocation,
         options: &goose_dataframe::context::OptimizeOptions,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> exn::Result<goose_dataframe::context::MaintenanceCounts, ControlError> {
-        self.check_location(
-            &self.catalog.read_session(),
-            &target.location,
-            TableAccess::Write,
-        )?;
+        let session = self.catalog.read_session();
+        self.check_maintain_output(&session, table_name, &target.location)?;
+        self.check_location(&session, &target.location, TableAccess::Maintain)?;
         self.validate_durable_output(&target.location)?;
+        // Whenever the caller holds MAINTAIN without full WRITE privilege (via scope, catalog
+        // RBAC role, or storage location grant), mandatorily enable logical rowset equivalence
+        // verification before committing replacement snapshots.
+        let default_db_write_ok = if table_name.is_none() {
+            let runtime = session.runtime_context();
+            match runtime
+                .database()
+                .and_then(|db| runtime.mounts().resolve(db))
+            {
+                Some(mount) => self
+                    .check_resource(
+                        &session,
+                        &mount.alias,
+                        Some(&mount.alias),
+                        &mount.source,
+                        TableAccess::Write,
+                    )
+                    .is_ok(),
+                None => true,
+            }
+        } else {
+            true
+        };
+        let has_full_write = self.principal.scopes.contains("query:write")
+            && default_db_write_ok
+            && self
+                .check_output(&session, table_name, &target.location)
+                .is_ok()
+            && self
+                .check_location(&session, &target.location, TableAccess::Write)
+                .is_ok()
+            && target
+                .credentials
+                .location_policy()
+                .check_write_path(&target.location)
+                .is_ok();
+        drop(session);
+        let enforced_options;
+        let options = if !has_full_write && !options.data_config.verify_rowset_equivalence {
+            enforced_options = {
+                let mut copy = options.clone();
+                copy.data_config.verify_rowset_equivalence = true;
+                copy
+            };
+            &enforced_options
+        } else {
+            options
+        };
         let uses_workers = options.data
             && target.format != SinkFormat::Goose
             && !catalog::is_relative_local_sink(&target.location);

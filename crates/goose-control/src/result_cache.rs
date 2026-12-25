@@ -1426,6 +1426,14 @@ fn hash_access_policy(h: &mut blake3::Hasher, policy: Option<&crate::CatalogAcce
                 for r in allow {
                     hash_str(h, r);
                 }
+                let mut maintain: Vec<&str> =
+                    rule.maintain_roles.iter().map(String::as_str).collect();
+                maintain.sort_unstable();
+                maintain.dedup();
+                h.update(&(maintain.len() as u64).to_le_bytes());
+                for r in maintain {
+                    hash_str(h, r);
+                }
                 let mut write: Vec<&str> = rule.write_roles.iter().map(String::as_str).collect();
                 write.sort_unstable();
                 write.dedup();
