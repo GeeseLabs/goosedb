@@ -1102,6 +1102,23 @@ pub(crate) fn command_requires_arg(name: &str) -> bool {
     registry::lookup_command(name).is_some_and(|spec| spec.requires_arg)
 }
 
+pub(crate) fn command_completes_path(name: &str) -> bool {
+    registry::lookup_command(name)
+        .is_some_and(|spec| matches!(spec.completer, ArgCompleter::Path { .. }))
+}
+
+/// Returns true when completing at the end of `before` would scan the host filesystem.
+pub(crate) fn is_path_completion_context(before: &str) -> bool {
+    let trimmed = before.trim_start();
+    if !trimmed.contains('\n') && trimmed.starts_with(['.', '\\']) {
+        if let Some((command, _)) = trimmed.split_once(char::is_whitespace) {
+            return command_completes_path(command);
+        }
+        return false;
+    }
+    open_string(before).is_some()
+}
+
 /// Returns a short breadcrumb describing the active hierarchical completion level
 /// (e.g. `sample.tpch.`, `.set format`, `data/sub/`), or an empty string at top level.
 pub(crate) fn completion_scope(before: &str) -> String {
@@ -1194,6 +1211,8 @@ fn matches<'a>(
     items
 }
 
+const MAX_PATH_COMPLETIONS: usize = 256;
+
 fn paths(prefix: &str, quote: Option<char>) -> Vec<Completion> {
     let (directory, name) = prefix
         .rsplit_once('/')
@@ -1215,7 +1234,11 @@ fn paths(prefix: &str, quote: Option<char>) -> Vec<Completion> {
         if !filename.starts_with(name.as_ref()) || (name.is_empty() && filename.starts_with('.')) {
             continue;
         }
-        let is_dir = entry.path().is_dir();
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+            Ok(ft) => ft.is_dir(),
+            Err(_) => entry.path().is_dir(),
+        };
         let display = if is_dir {
             format!("{filename}/")
         } else {
@@ -1224,8 +1247,7 @@ fn paths(prefix: &str, quote: Option<char>) -> Vec<Completion> {
         let detail = if is_dir {
             "dir".to_owned()
         } else {
-            entry
-                .path()
+            std::path::Path::new(&filename)
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .map(str::to_ascii_lowercase)
@@ -1244,6 +1266,9 @@ fn paths(prefix: &str, quote: Option<char>) -> Vec<Completion> {
             detail,
             expandable: is_dir,
         });
+        if result.len() >= MAX_PATH_COMPLETIONS {
+            break;
+        }
     }
     result.sort_unstable_by(|a, b| {
         b.expandable

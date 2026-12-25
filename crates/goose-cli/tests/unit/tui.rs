@@ -1220,7 +1220,7 @@ fn tui_dot_commands_control_format_headers_timing_expanded_maxrows_output_once_a
     std::fs::write(
         &script_file,
         format!(
-            "-- Leading comment before dot command\n.format csv\n{seq_reads}.output {}\nSELECT 21 AS a, 22 AS b;\n.output stdout\n.format box\nSELECT * FROM missing_in_script;\nSELECT 33 AS final_val;\n",
+            "-- Leading comment before dot command\n.format csv\n{seq_reads}.output {}\nSELECT 21 AS a, 22 AS b;\n.output stdout\n.headers on\n.format box\nSELECT * FROM missing_in_script;\nSELECT 33 AS final_val;\n",
             out_file.display()
         ),
     )
@@ -1248,6 +1248,219 @@ fn tui_dot_commands_control_format_headers_timing_expanded_maxrows_output_once_a
         pager_err.contains("Unknown command '.pager'"),
         "{pager_err}"
     );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn tui_read_respects_echo_setting_and_echo_dot_command() {
+    let (mut app, local) = sample_app();
+    let _ = app.take_pending_scrollback(120);
+    let cancel = AtomicBool::new(false);
+
+    let drive = |app: &mut WorkbenchApp, mut tick: u64| -> String {
+        while let Some(req) = app.drain_requests().into_iter().next() {
+            tick += 10;
+            match req {
+                BackendRequest::Execute {
+                    sql,
+                    explain,
+                    table_pattern,
+                    plan_only,
+                } => {
+                    let clean = sql.trim().trim_end_matches(';');
+                    let event = match local.execute(clean, explain, &cancel) {
+                        Ok(out) => BackendEvent::QueryFinished {
+                            sql,
+                            output: Arc::new(out),
+                            table_pattern,
+                            plan_only,
+                            catalog: None,
+                            connection_label: app.connection_label.clone(),
+                            catalogs: app.catalogs.clone(),
+                        },
+                        Err(err) => BackendEvent::Error {
+                            message: err.to_string(),
+                            interrupted: false,
+                        },
+                    };
+                    app.handle_backend_event(event, tick);
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+        app.take_pending_scrollback(120)
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let dir = std::env::temp_dir().join(format!("goose-tui-echo-{}", goose_io::new_run_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("queries.sql");
+    std::fs::write(
+        &script,
+        "SELECT 1 AS a;\nSELECT 2 FROM missing_echo_tbl;\nSELECT 3 AS b;\n",
+    )
+    .unwrap();
+
+    // Default `.echo off`: `.read` renders results and errors without echoing script SQL.
+    app.editor.set_text(&format!(".read {}", script.display()));
+    app.handle_key(key(KeyCode::Enter), 10);
+    let quiet_out = drive(&mut app, 20);
+    assert!(quiet_out.contains("1 row"), "{quiet_out}");
+    assert!(quiet_out.contains("missing_echo_tbl"), "{quiet_out}");
+    assert!(quiet_out.contains("3"), "{quiet_out}");
+    assert!(
+        !quiet_out.contains("❯ SELECT 1 AS a"),
+        "default .read must not echo SQL statements:\n{quiet_out}"
+    );
+    assert!(
+        !quiet_out.contains("❯ SELECT 2 FROM missing_echo_tbl"),
+        "{quiet_out}"
+    );
+    assert!(!quiet_out.contains("❯ SELECT 3 AS b"), "{quiet_out}");
+
+    // `.echo on` enables script SQL echoing, and `.echo off` disables it again.
+    app.editor.set_text(".echo on");
+    app.handle_key(key(KeyCode::Enter), 30);
+    let _ = app.take_pending_scrollback(120);
+    app.editor.set_text(&format!(".read {}", script.display()));
+    app.handle_key(key(KeyCode::Enter), 40);
+    let echoed_out = drive(&mut app, 50);
+    assert!(echoed_out.contains("❯ SELECT 1 AS a"), "{echoed_out}");
+    assert!(
+        echoed_out.contains("❯ SELECT 2 FROM missing_echo_tbl"),
+        "{echoed_out}"
+    );
+    assert!(echoed_out.contains("❯ SELECT 3 AS b"), "{echoed_out}");
+
+    // Mid-script `.echo off` stops echoing subsequent statements in the same script, and
+    // credential-bearing SQL or meta-commands are never echoed even when `.echo on`.
+    let mixed = dir.join("mixed.sql");
+    std::fs::write(
+        &mixed,
+        concat!(
+            "SELECT 10 AS echoed_col;\n",
+            "SELECT 'https://alice:topsecret@example.com/data.parquet' AS redacted_sql;\n",
+            ".describe 'https://alice:topsecret@example.com/data.parquet'\n",
+            ".echo off\n",
+            "SELECT 20 AS quiet_col;\n",
+        ),
+    )
+    .unwrap();
+    app.editor.set_text(&format!(".read {}", mixed.display()));
+    app.handle_key(key(KeyCode::Enter), 60);
+    let mixed_out = drive(&mut app, 70);
+    assert!(
+        mixed_out.contains("❯ SELECT 10 AS echoed_col"),
+        "{mixed_out}"
+    );
+    assert!(
+        !mixed_out.contains("❯ SELECT 'https://alice:topsecret@"),
+        "secret-bearing SQL must not echo:\n{mixed_out}"
+    );
+    assert!(
+        !mixed_out.contains("❯ .describe 'https://alice:topsecret@"),
+        "secret-bearing meta-command must not echo:\n{mixed_out}"
+    );
+    assert!(
+        !mixed_out.contains("❯ SELECT 20 AS quiet_col"),
+        "{mixed_out}"
+    );
+    assert!(mixed_out.contains("20"), "{mixed_out}");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn typing_read_path_does_not_auto_open_directory_completion() {
+    let (mut app, _) = sample_app();
+    let dir = std::env::temp_dir().join(format!("goose-tui-noscandir-{}", goose_io::new_run_id()));
+    let sub = dir.join("par");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("some.txt"), "SELECT 1;").unwrap();
+    std::fs::write(sub.join("other.txt"), "SELECT 2;").unwrap();
+    let dir_str = dir.display().to_string().replace('\\', "/");
+
+    // Typing `.read <dir>/par/some.txt` char-by-char (including space, `/`, and `.`) must close
+    // the dot-command popup on space and never auto-open path completion while typing.
+    let typed = format!(".read {dir_str}/par/some.txt");
+    for (i, ch) in typed.chars().enumerate() {
+        app.handle_key(key(KeyCode::Char(ch)), 10 + i as u64);
+        if i >= ".read ".len() - 1 {
+            assert!(
+                app.editor.completion.is_none(),
+                "path typing must not auto-scan at char {i} ({ch:?}) in {:?}",
+                app.editor.text()
+            );
+        }
+    }
+
+    // Accepting `.read` with Enter inserts `.read ` without auto-scanning cwd, whereas explicit
+    // Right arrow drills down into path completion.
+    app.editor.clear();
+    for ch in ".read".chars() {
+        app.handle_key(key(KeyCode::Char(ch)), 100);
+    }
+    assert!(app.editor.completion.is_some());
+    app.handle_key(key(KeyCode::Enter), 110);
+    assert_eq!(app.editor.text(), ".read ");
+    assert!(app.editor.completion.is_none());
+
+    app.editor.clear();
+    for ch in ".read".chars() {
+        app.handle_key(key(KeyCode::Char(ch)), 115);
+    }
+    app.handle_key(key(KeyCode::Right), 116);
+    assert_eq!(app.editor.text(), ".read ");
+    assert!(
+        app.editor.completion.is_some(),
+        "explicit Right drill on .read should open path completion"
+    );
+    app.handle_key(key(KeyCode::Esc), 117);
+
+    // Explicit Tab still completes paths, and accepting a single matching directory does not
+    // eagerly scan inside that directory.
+    app.handle_paste(&format!("{dir_str}/pa"));
+    app.handle_key(key(KeyCode::Tab), 120);
+    assert_eq!(app.editor.text(), format!(".read {dir_str}/par/"));
+    assert!(
+        app.editor.completion.is_none(),
+        "accepting a directory via Tab must not eagerly scan inside it"
+    );
+
+    // Explicit Tab inside a multi-file directory opens the popup; typing or backspace dismisses
+    // it rather than rescanning on every keystroke.
+    app.handle_key(key(KeyCode::Tab), 130);
+    let popup = app
+        .editor
+        .completion
+        .as_ref()
+        .expect("explicit Tab should open multi-file path popup");
+    assert_eq!(popup.items.len(), 2);
+    app.handle_key(key(KeyCode::Char('s')), 131);
+    assert!(app.editor.completion.is_none());
+    app.handle_key(key(KeyCode::Tab), 132);
+    assert_eq!(app.editor.text(), format!(".read {dir_str}/par/some.txt"));
+
+    app.editor.set_text(&format!(".read {dir_str}/par/"));
+    app.handle_key(key(KeyCode::Tab), 133);
+    assert!(app.editor.completion.is_some());
+    app.handle_key(key(KeyCode::Backspace), 134);
+    assert!(app.editor.completion.is_none());
+
+    // SQL open string with `.` must also not auto-open directory completion.
+    app.editor.clear();
+    let sql = format!("SELECT * FROM read_csv('{dir_str}/par/some.txt");
+    for (i, ch) in sql.chars().enumerate() {
+        app.handle_key(key(KeyCode::Char(ch)), 200 + i as u64);
+        assert!(
+            app.editor.completion.is_none(),
+            "typing inside SQL string path must not auto-scan at {ch:?}"
+        );
+    }
 
     std::fs::remove_dir_all(dir).unwrap();
 }

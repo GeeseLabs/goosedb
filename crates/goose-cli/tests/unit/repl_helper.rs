@@ -269,8 +269,33 @@ fn expanded_terminator_and_context_aware_completion_work() {
     assert_eq!(replacements(&helper, ".expanded a"), ["auto"]);
     assert_eq!(replacements(&helper, ".format ma"), ["markdown"]);
     assert_eq!(replacements(&helper, ".timing o"), ["on", "off"]);
+    assert_eq!(replacements(&helper, ".echo o"), ["on", "off"]);
     assert_eq!(replacements(&helper, ".set max_col"), ["max_col_width"]);
     assert_eq!(replacements(&helper, ".workspace sh"), ["show"]);
+}
+
+#[test]
+fn path_completion_caps_large_directories_but_still_finds_matching_prefix() {
+    let dir = std::env::temp_dir().join(format!("goose-path-cap-{}", goose_io::new_run_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..320 {
+        std::fs::write(dir.join(format!("item_{i:04}.txt")), "").unwrap();
+    }
+    std::fs::write(dir.join("zzz_target.sql"), "SELECT 1;").unwrap();
+
+    let helper = GooseReplHelper::new(CatalogSnapshot::default, false);
+    let dir_path = format!("{}/", dir.display().to_string().replace('\\', "/"));
+    let dir_prefix = format!(".read {dir_path}");
+    let (_, all_items) = helper.candidates(&dir_prefix);
+    assert_eq!(all_items.len(), 256);
+
+    let specific_prefix = format!("{dir_prefix}zzz_");
+    assert_eq!(
+        replacements(&helper, &specific_prefix),
+        [format!("{dir_path}zzz_target.sql")]
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

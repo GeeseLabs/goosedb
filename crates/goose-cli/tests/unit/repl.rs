@@ -294,3 +294,25 @@ fn headers_toggle_and_registry_typo_suggestions() {
     let err = commands::help(".header").unwrap_err().to_string();
     assert!(err.contains("Did you mean '.headers'?"), "{err}");
 }
+
+#[test]
+fn echo_dot_command_toggles_setting_and_help() {
+    let mut out = Vec::new();
+    let mut echo_states = Vec::new();
+    run(
+        b".echo\n.echo on\n.echo\nSELECT 1;\n.echo off\n.echo\nSELECT 2;\n"[..].as_ref(),
+        &mut out,
+        ReplSettings::new(OutputFormat::Tsv, false, false, false),
+        |_, mode, _| {
+            echo_states.push(mode.echo);
+            Ok(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "off\non\nSELECT 1\noff\n");
+    assert_eq!(echo_states, [true, false]);
+    for topic in [".echo", "echo"] {
+        let text = commands::help(topic).unwrap();
+        assert!(text.contains(".echo [on|off]"), "{topic}: {text}");
+    }
+}

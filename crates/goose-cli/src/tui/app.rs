@@ -1529,9 +1529,19 @@ impl WorkbenchApp {
     }
 
     fn handle_meta_command(&mut self, text: &str, now_ns: u64) {
+        let quiet_script = self.script_depth > 0 && !self.session.settings.echo;
+        let echo_text =
+            if quiet_script || (self.script_depth > 0 && !history::safe_to_echo_sql(text)) {
+                ""
+            } else {
+                text
+            };
         let (command, value) = registry::parse(text);
         let Some(spec) = registry::lookup_command(&command) else {
-            self.push_meta_error(text, registry::unknown_command_error(&command).to_string());
+            self.push_meta_error(
+                echo_text,
+                registry::unknown_command_error(&command).to_string(),
+            );
             return;
         };
         match spec.id {
@@ -1547,13 +1557,13 @@ impl WorkbenchApp {
             CommandId::Connect => {
                 if value.is_empty() {
                     self.transcript.push_completed(
-                        text.to_owned(),
+                        echo_text.to_owned(),
                         TurnBody::Message(self.connection_label.clone()),
                     );
                     self.status = StatusKind::Ready;
                     return;
                 }
-                self.transcript.push_running(text.to_owned());
+                self.transcript.push_running(echo_text.to_owned());
                 self.start_running(now_ns, "Connecting…");
                 self.pending_requests.push(BackendRequest::Connect {
                     args: value.to_owned(),
@@ -1562,37 +1572,37 @@ impl WorkbenchApp {
             }
             CommandId::Tables => {
                 let pattern = registry::unquote(value).to_owned();
-                self.dispatch_sql_with_echo(text, "SHOW TABLES", Some(pattern), false, now_ns);
+                self.dispatch_sql_with_echo(echo_text, "SHOW TABLES", Some(pattern), false, now_ns);
                 return;
             }
             CommandId::Catalogs => {
-                self.dispatch_sql_with_echo(text, "SHOW CATALOGS", None, false, now_ns);
+                self.dispatch_sql_with_echo(echo_text, "SHOW CATALOGS", None, false, now_ns);
                 return;
             }
             CommandId::Use => {
                 if value.is_empty() {
-                    self.push_meta_error(text, ".use requires a catalog[.namespace] argument");
+                    self.push_meta_error(echo_text, ".use requires a catalog[.namespace] argument");
                     return;
                 }
                 match registry::format_use_target(value) {
                     Ok(target) => self.dispatch_sql_with_echo(
-                        text,
+                        echo_text,
                         &format!("USE {target}"),
                         None,
                         false,
                         now_ns,
                     ),
-                    Err(err) => self.push_meta_error(text, err.to_string()),
+                    Err(err) => self.push_meta_error(echo_text, err.to_string()),
                 }
                 return;
             }
             CommandId::Schema if value.is_empty() => {
-                self.dispatch_sql_with_echo(text, "SHOW TABLES", None, false, now_ns);
+                self.dispatch_sql_with_echo(echo_text, "SHOW TABLES", None, false, now_ns);
                 return;
             }
             CommandId::Schema | CommandId::Describe | CommandId::Summarize => {
                 if value.is_empty() {
-                    self.push_meta_error(text, format!("{} requires an argument", spec.name));
+                    self.push_meta_error(echo_text, format!("{} requires an argument", spec.name));
                     return;
                 }
                 match registry::quote_table(value) {
@@ -1603,19 +1613,19 @@ impl WorkbenchApp {
                             "DESCRIBE"
                         };
                         self.dispatch_sql_with_echo(
-                            text,
+                            echo_text,
                             &format!("{verb} {table}"),
                             None,
                             false,
                             now_ns,
                         );
                     }
-                    Err(err) => self.push_meta_error(text, err.to_string()),
+                    Err(err) => self.push_meta_error(echo_text, err.to_string()),
                 }
                 return;
             }
             CommandId::Workspace => {
-                self.dispatch_sql(text, None, false, now_ns);
+                self.dispatch_sql_with_echo(echo_text, text, None, false, now_ns);
                 return;
             }
             CommandId::Settings => {
@@ -1624,7 +1634,7 @@ impl WorkbenchApp {
                 {
                     let canonical_key = registry::lookup_setting(value).map_or(value, |s| s.key);
                     self.transcript.push_completed(
-                        text.to_owned(),
+                        echo_text.to_owned(),
                         TurnBody::Message(format!("{canonical_key} = {val}")),
                     );
                     self.status = StatusKind::Ready;
@@ -1633,22 +1643,22 @@ impl WorkbenchApp {
                 if value.is_empty() {
                     let repl_vals = registry::format_all_settings(&self.session.settings);
                     self.transcript.push_completed(
-                        text.to_owned(),
+                        echo_text.to_owned(),
                         TurnBody::Message(repl_vals.trim_end().to_owned()),
                     );
                     self.status = StatusKind::Ready;
                     return;
                 }
-                self.dispatch_sql(text, None, false, now_ns);
+                self.dispatch_sql_with_echo(echo_text, text, None, false, now_ns);
                 return;
             }
             CommandId::Read => {
                 if value.is_empty() {
-                    self.push_meta_error(text, ".read requires an argument");
+                    self.push_meta_error(echo_text, ".read requires an argument");
                     return;
                 }
                 if self.script_depth >= 16 {
-                    self.push_meta_error(text, ".read nesting depth exceeded (max 16)");
+                    self.push_meta_error(echo_text, ".read nesting depth exceeded (max 16)");
                     self.script_queue.clear();
                     self.script_depth = 0;
                     return;
@@ -1671,10 +1681,12 @@ impl WorkbenchApp {
                                 }
                             })
                             .collect();
-                        self.transcript.push_completed(
-                            text.to_owned(),
-                            TurnBody::Message(format!("Reading {}", value)),
-                        );
+                        if !quiet_script {
+                            self.transcript.push_completed(
+                                echo_text.to_owned(),
+                                TurnBody::Message(format!("Reading {}", value)),
+                            );
+                        }
                         self.script_depth += 1;
                         self.script_queue.push_front(ScriptQueueItem::PopDepth);
                         for item in items.into_iter().rev() {
@@ -1683,7 +1695,7 @@ impl WorkbenchApp {
                         self.pump_script_queue(now_ns);
                     }
                     Err(err) => {
-                        self.push_meta_error(text, err.to_string());
+                        self.push_meta_error(echo_text, err.to_string());
                         self.script_queue.clear();
                         self.script_depth = 0;
                     }
@@ -1714,20 +1726,25 @@ impl WorkbenchApp {
                 }
                 let output = String::from_utf8_lossy(&buf);
                 let trimmed = output.trim_end();
-                self.transcript.push_completed(
-                    text.to_owned(),
-                    TurnBody::Message(if !trimmed.trim().is_empty() {
-                        trimmed.to_owned()
-                    } else if command == ".history" && value.is_empty() {
-                        "(no history entries)".to_owned()
-                    } else {
-                        format!("{command} updated")
-                    }),
-                );
+                if !trimmed.trim().is_empty() {
+                    self.transcript.push_completed(
+                        echo_text.to_owned(),
+                        TurnBody::Message(trimmed.to_owned()),
+                    );
+                } else if !quiet_script {
+                    self.transcript.push_completed(
+                        echo_text.to_owned(),
+                        TurnBody::Message(if command == ".history" && value.is_empty() {
+                            "(no history entries)".to_owned()
+                        } else {
+                            format!("{command} updated")
+                        }),
+                    );
+                }
                 self.status = StatusKind::Ready;
                 self.status_detail = format!("{command} ok");
             }
-            Err(err) => self.push_meta_error(text, err.to_string()),
+            Err(err) => self.push_meta_error(echo_text, err.to_string()),
         }
     }
 
@@ -1760,7 +1777,13 @@ impl WorkbenchApp {
                             return;
                         }
                     } else {
-                        self.dispatch_sql(&next, None, false, now_ns);
+                        let echo = if self.session.settings.echo && history::safe_to_echo_sql(&next)
+                        {
+                            next.as_str()
+                        } else {
+                            ""
+                        };
+                        self.dispatch_sql_with_echo(echo, &next, None, false, now_ns);
                     }
                 }
             }

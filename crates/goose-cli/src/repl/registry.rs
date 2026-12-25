@@ -91,6 +91,7 @@ pub enum CommandId {
     Expanded,
     Headers,
     Timer,
+    Echo,
     MaxRows,
     NullValue,
     Set,
@@ -324,6 +325,15 @@ pub const COMMANDS: &[CommandSpec] = &[
         CommandCategory::Display,
         ".timing [on|off]",
         "Show or hide statement timing (`.set timing`, alias `.timer`)",
+        ArgCompleter::Values(ON_OFF),
+    ),
+    cmd(
+        CommandId::Echo,
+        ".echo",
+        &[],
+        CommandCategory::Display,
+        ".echo [on|off]",
+        "Echo SQL statements before executing them (`.set echo`)",
         ArgCompleter::Values(ON_OFF),
     ),
     cmd(

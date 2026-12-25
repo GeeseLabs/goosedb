@@ -690,6 +690,9 @@ impl Session {
             registry::CommandId::Timer => {
                 self.dispatch_setting("timing", value, output, history)?;
             }
+            registry::CommandId::Echo => {
+                self.dispatch_setting("echo", value, output, history)?;
+            }
             registry::CommandId::Set => {
                 if value.is_empty() {
                     let all = registry::format_all_settings(&self.settings);
