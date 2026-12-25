@@ -1536,7 +1536,10 @@ impl CoPartitionedJoinTables {
                         let Vector::Flat(flat) = &key_vec else {
                             unreachable!()
                         };
-                        tbl.probe_utf8_batch(flat, &hashes, None, true, headroom(), gids);
+                        let page_bytes = tbl.keys.arena.page_bytes(pool.map(Arc::as_ref));
+                        tbl.probe_utf8_batch(
+                            flat, &hashes, None, true, headroom(), page_bytes, gids,
+                        );
                         piece.part
                     };
                 let right_tbl = if r_part.is_empty() {

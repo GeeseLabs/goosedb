@@ -38,6 +38,10 @@ pub struct StringArena {
     indexed: usize,
     active_batch: Option<(Arc<Vec<StringBuffer>>, u32)>,
     has_external_slabs: bool,
+    /// Bytes this arena has copied into its own tail pages. Adopted input or
+    /// source pages do not count: they do not benefit from a larger tail page
+    /// and would make a small finalize partition look hot.
+    own_bytes: usize,
 }
 
 impl StringArena {
@@ -164,6 +168,21 @@ impl StringArena {
     pub(in crate::operators) fn headroom(pool: Option<&crate::MemoryPool>) -> usize {
         pool.filter(|p| p.is_bounded())
             .map_or(usize::MAX, |p| p.available_bytes() / 4)
+    }
+
+    /// Size for the next string-arena page.
+    ///
+    /// Unbounded pools always use the maximum. Bounded pools split on their
+    /// total budget: a generous pool starts at 256 KiB (and grows hot arenas
+    /// to 512 KiB / 1 MiB), while a tight pool starts at 64 KiB so tens of
+    /// thousands of partitions cannot reserve gigabytes of page slack. Under
+    /// memory pressure a generous pool drops back to the tight-pool path.
+    #[inline]
+    pub(in crate::operators) fn page_bytes(&self, pool: Option<&crate::MemoryPool>) -> usize {
+        let Some(pool) = pool.filter(|p| p.is_bounded()) else {
+            return MAX_STRING_PAGE_BYTES;
+        };
+        page_bytes_for(self.own_bytes, pool.limit_bytes(), pool.available_bytes())
     }
 
     pub fn adopt_from_other_column(&mut self, other: &mut Self) {
@@ -483,5 +502,85 @@ pub fn store_str_bytes_paged(
         arena.tail.len() as u32,
     );
     arena.tail.extend_from_slice(bytes);
+    arena.own_bytes = arena.own_bytes.saturating_add(bytes.len());
     view
+}
+
+/// Maximum page size for a string arena.
+const MAX_STRING_PAGE_BYTES: usize = 1024 * 1024;
+/// Page size for a hot arena in a generous bounded pool.
+const HOT_STRING_PAGE_BYTES: usize = 512 * 1024;
+/// Default page size for a generous bounded pool.
+const MID_STRING_PAGE_BYTES: usize = 256 * 1024;
+/// Page size for a string arena under a tight memory budget.
+const MIN_STRING_PAGE_BYTES: usize = 64 * 1024;
+/// Bounded pools at least this large can afford 256 KiB page slack.
+const GENEROUS_POOL_BYTES: usize = 24 * 1024 * 1024 * 1024;
+/// Copied bytes after which a generous-pool arena may grow to 512 KiB.
+const OWN_BYTES_FOR_HOT_PAGE: usize = 256 * 1024;
+/// Copied bytes after which a generous-pool arena may grow to 1 MiB.
+const OWN_BYTES_FOR_MAX_PAGE: usize = 4 * 1024 * 1024;
+
+/// Chooses a string-arena page size from this arena's copied bytes, the pool's
+/// total budget, and its remaining memory.
+///
+/// A tiny pool, or a generous pool already under pressure, starts at 64 KiB
+/// and only a table that has copied several MiB grows past one page. A
+/// generous pool with at least a quarter of its budget free starts at 256 KiB
+/// immediately: this is what finalize partitions need, because each writes
+/// only tens of KiB but reading 24k tiny pages is measurably slower than
+/// reading 24k larger contiguous pages.
+#[inline]
+fn page_bytes_for(own_bytes: usize, limit_bytes: usize, available_bytes: usize) -> usize {
+    if limit_bytes == usize::MAX {
+        return MAX_STRING_PAGE_BYTES;
+    }
+    let headroom = available_bytes / 4;
+    let generous = limit_bytes >= GENEROUS_POOL_BYTES && available_bytes >= limit_bytes / 4;
+    if generous {
+        if own_bytes >= OWN_BYTES_FOR_MAX_PAGE && headroom >= MAX_STRING_PAGE_BYTES {
+            MAX_STRING_PAGE_BYTES
+        } else if own_bytes >= OWN_BYTES_FOR_HOT_PAGE && headroom >= HOT_STRING_PAGE_BYTES {
+            HOT_STRING_PAGE_BYTES
+        } else {
+            MID_STRING_PAGE_BYTES
+        }
+    } else if own_bytes >= OWN_BYTES_FOR_MAX_PAGE && headroom >= MID_STRING_PAGE_BYTES {
+        MID_STRING_PAGE_BYTES
+    } else {
+        MIN_STRING_PAGE_BYTES
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_bytes_scales_with_pool_budget_and_pressure() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(page_bytes_for(0, usize::MAX, 0), MAX_STRING_PAGE_BYTES);
+        // Tight pool: small pages, and only a several-MiB arena grows.
+        assert_eq!(page_bytes_for(0, 16 * gib, 12 * gib), MIN_STRING_PAGE_BYTES);
+        assert_eq!(
+            page_bytes_for(OWN_BYTES_FOR_MAX_PAGE, 16 * gib, 12 * gib),
+            MID_STRING_PAGE_BYTES
+        );
+        // Generous pool with room: 256 KiB immediately, then hot tiers.
+        assert_eq!(page_bytes_for(0, 64 * gib, 50 * gib), MID_STRING_PAGE_BYTES);
+        assert_eq!(
+            page_bytes_for(OWN_BYTES_FOR_HOT_PAGE, 64 * gib, 50 * gib),
+            HOT_STRING_PAGE_BYTES
+        );
+        assert_eq!(
+            page_bytes_for(OWN_BYTES_FOR_MAX_PAGE, 64 * gib, 50 * gib),
+            MAX_STRING_PAGE_BYTES
+        );
+        // Generous pool under pressure falls back to the tight path.
+        assert_eq!(page_bytes_for(0, 64 * gib, 8 * gib), MIN_STRING_PAGE_BYTES);
+        assert_eq!(
+            page_bytes_for(OWN_BYTES_FOR_MAX_PAGE, 64 * gib, 8 * gib),
+            MID_STRING_PAGE_BYTES
+        );
+    }
 }

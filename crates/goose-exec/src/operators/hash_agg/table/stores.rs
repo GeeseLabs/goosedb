@@ -519,6 +519,7 @@ impl Utf8AggTable {
         selected: Option<&[usize]>,
         check_nulls: bool,
         headroom: usize,
+        page_bytes: usize,
         out: &mut Vec<u32>,
     ) {
         #[inline(always)]
@@ -570,14 +571,6 @@ impl Utf8AggTable {
         let views = views.as_slice();
         let nulls = nulls.as_ref().filter(|_| check_nulls);
         let base = self.keys.arena.prepare_shared_input(buffers, headroom);
-        // Under a bounded memory pool, cap per-table string arena pages to 64 KiB
-        // (matching `RowTupleStore::VAR_PAGE_BYTES`) so partitioned Utf8 tables do
-        // not pre-reserve dozens of MiB of slack 1 MiB tail pages across drivers.
-        let page_bytes = if headroom == usize::MAX {
-            1024 * 1024
-        } else {
-            64 * 1024
-        };
         match selected {
             None => probe(
                 self,

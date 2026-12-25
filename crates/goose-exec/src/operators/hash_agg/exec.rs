@@ -1221,12 +1221,14 @@ impl HashAggExec {
                 *rows_seen += active_n;
                 hash_buf.resize(num_rows, 0);
                 hash_vector(key_vec, hash_buf, false);
+                let page_bytes = table.keys.arena.page_bytes(self.memory_pool.as_deref());
                 table.probe_utf8_batch(
                     flat,
                     hash_buf,
                     (!active_indices.is_empty()).then_some(active_indices),
                     true,
                     large_slab_headroom,
+                    page_bytes,
                     gids_buf,
                 );
                 values_in.update_accs(&mut table.accs, gids_buf, active_indices)
@@ -1259,12 +1261,14 @@ impl HashAggExec {
                     }
                     let tbl = &mut partitions[p];
                     let gids = &mut part_gids[p];
+                    let page_bytes = tbl.keys.arena.page_bytes(self.memory_pool.as_deref());
                     tbl.probe_utf8_batch(
                         flat,
                         hash_buf,
                         Some(rows),
                         p == 0,
                         large_slab_headroom,
+                        page_bytes,
                         gids,
                     );
                     values_in.update_accs(&mut tbl.accs, gids, rows)?;

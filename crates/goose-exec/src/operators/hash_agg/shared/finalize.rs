@@ -512,7 +512,8 @@ pub(in super::super) fn finalize_radix(
                 let Vector::Flat(flat) = &key_vec else {
                     unreachable!()
                 };
-                tbl.probe_utf8_batch(flat, &hashes, None, true, headroom(), gids);
+                let page_bytes = tbl.keys.arena.page_bytes(params.pool.map(Arc::as_ref));
+                tbl.probe_utf8_batch(flat, &hashes, None, true, headroom(), page_bytes, gids);
                 piece.part
             },
         ),
