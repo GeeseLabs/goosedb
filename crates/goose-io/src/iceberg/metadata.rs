@@ -498,13 +498,31 @@ pub(super) fn validate_iceberg_write_options(
     }
 }
 
-/// Selects which Iceberg snapshot to open for reading.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Kind of named Apache Iceberg reference (`branch` or `tag`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IcebergRefKind {
+    Branch,
+    Tag,
+}
+
+impl IcebergRefKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Branch => "branch",
+            Self::Tag => "tag",
+        }
+    }
+}
+
+/// Selects which Iceberg snapshot to open for reading or cloning.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum IcebergSnapshotSelector {
     #[default]
     Current,
     SnapshotId(i64),
     TimestampMs(i64),
+    Branch(String),
+    Tag(String),
 }
 
 impl IcebergTableMetadata {
@@ -874,6 +892,70 @@ impl IcebergTableMetadata {
         })
     }
 
+    /// Resolves a named Apache Iceberg branch or tag reference from `metadata.refs`.
+    ///
+    /// Per the Iceberg v2/v3 specification, when `ref_name == "main"` and no explicit `"main"`
+    /// entry exists in `refs`, falls back to `current-snapshot-id` unless `expected_kind` is
+    /// `Some(`[`IcebergRefKind::Tag`]`)`. Fails closed when the reference is missing, has a
+    /// mismatched type, or points to an expired snapshot.
+    pub fn resolve_snapshot_ref(
+        &self,
+        ref_name: &str,
+        expected_kind: Option<IcebergRefKind>,
+    ) -> exn::Result<Option<&IcebergSnapshot>, IoError> {
+        let trimmed = ref_name.trim();
+        if trimmed.is_empty() || trimmed != ref_name {
+            exn::bail!(IoError::invalid_sql(format!(
+                "Invalid Iceberg ref name '{ref_name}'"
+            )));
+        }
+        let kind_label = expected_kind.map_or("ref", IcebergRefKind::as_str);
+        if let Some(entry) = self
+            .extra
+            .get("refs")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|refs| refs.get(ref_name))
+        {
+            let obj = entry.as_object().ok_or_else(|| {
+                IoError::data_corruption(format!("Invalid Iceberg ref entry for '{ref_name}'"))
+            })?;
+            let actual_kind = match obj.get("type").and_then(serde_json::Value::as_str) {
+                Some("branch") => IcebergRefKind::Branch,
+                Some("tag") => IcebergRefKind::Tag,
+                other => {
+                    exn::bail!(IoError::data_corruption(format!(
+                        "Invalid Iceberg ref type {other:?} for '{ref_name}'"
+                    )));
+                }
+            };
+            if let Some(expected) = expected_kind
+                && actual_kind != expected
+            {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Iceberg ref '{ref_name}' is a {}, not a {}",
+                    actual_kind.as_str(),
+                    expected.as_str()
+                )));
+            }
+            let snap_id = obj
+                .get("snapshot-id")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|&id| id >= 0)
+                .ok_or_else(|| {
+                    IoError::data_corruption(format!(
+                        "Iceberg ref '{ref_name}' is missing a valid snapshot-id"
+                    ))
+                })?;
+            return self.resolve_snapshot(Some(snap_id));
+        }
+        if ref_name == "main" && expected_kind != Some(IcebergRefKind::Tag) {
+            return self.resolve_snapshot(None);
+        }
+        exn::bail!(IoError::invalid_sql(format!(
+            "Iceberg {kind_label} '{ref_name}' not found"
+        )))
+    }
+
     pub fn resolve_selector(
         &self,
         selector: IcebergSnapshotSelector,
@@ -883,6 +965,12 @@ impl IcebergTableMetadata {
             IcebergSnapshotSelector::SnapshotId(id) => self.resolve_snapshot(Some(id)),
             IcebergSnapshotSelector::TimestampMs(ts_ms) => {
                 self.resolve_snapshot_as_of_timestamp_ms(ts_ms).map(Some)
+            }
+            IcebergSnapshotSelector::Branch(name) => {
+                self.resolve_snapshot_ref(&name, Some(IcebergRefKind::Branch))
+            }
+            IcebergSnapshotSelector::Tag(name) => {
+                self.resolve_snapshot_ref(&name, Some(IcebergRefKind::Tag))
             }
         }
     }

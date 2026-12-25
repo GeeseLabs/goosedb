@@ -980,9 +980,9 @@ impl IcebergTableSource {
                 .absolute_path(&table_dir)
                 .map_err(|e| crate::local_access_error(&table_dir, e))?
         };
+        let is_current = matches!(selector, IcebergSnapshotSelector::Current);
         let snapshot = metadata.resolve_selector(selector)?;
-        let historical_schema_id = (!matches!(selector, IcebergSnapshotSelector::Current)
-            && !for_compaction)
+        let historical_schema_id = (!is_current && !for_compaction)
             .then(|| snapshot.and_then(|s| s.schema_id))
             .flatten();
         let ice_schema = if let Some(id) = historical_schema_id {
@@ -1115,6 +1115,18 @@ impl IcebergTableSource {
     /// the same metadata and storage grant that resolved this table.
     pub fn at_timestamp_ms(&self, name: &str, timestamp_ms: i64) -> exn::Result<Self, IoError> {
         self.at_selector(name, IcebergSnapshotSelector::TimestampMs(timestamp_ms))
+    }
+
+    /// Reopen a named Iceberg branch through the same metadata and storage grant that resolved
+    /// this table.
+    pub fn at_branch(&self, name: &str, branch: impl Into<String>) -> exn::Result<Self, IoError> {
+        self.at_selector(name, IcebergSnapshotSelector::Branch(branch.into()))
+    }
+
+    /// Reopen a named Iceberg tag through the same metadata and storage grant that resolved this
+    /// table.
+    pub fn at_tag(&self, name: &str, tag: impl Into<String>) -> exn::Result<Self, IoError> {
+        self.at_selector(name, IcebergSnapshotSelector::Tag(tag.into()))
     }
 
     /// Reopen the table at a specific [`IcebergSnapshotSelector`] through the same metadata and
