@@ -335,4 +335,75 @@ fn sql_delete_from_iceberg_sparse_dv_self_subquery_cow_drop_and_explain() {
         .unwrap_err();
     assert_eq!(sib_err.code, ErrorCode::InvalidSql);
     assert!(sib_err.message.contains("schema changed"), "{sib_err}");
+
+    // 10. Directory-mounted table cached in `adhoc_sources`: self-referencing subquery MUST rebind
+    // to the live snapshot rather than reading the stale cached S1 snapshot and deleting live rows.
+    let mount_root = dir.path().join("lake_mount");
+    std::fs::create_dir_all(&mount_root).unwrap();
+    let mounted_loc = mount_root.join("m_events");
+    let mut mount_writer = SessionContext::new();
+    mount_writer
+        .execute_etl_sql(&format!(
+            "CREATE TABLE m_events (id BIGINT, val BIGINT) USING ICEBERG LOCATION '{}'",
+            mounted_loc.display()
+        ))
+        .unwrap();
+    mount_writer
+        .execute_etl_sql("INSERT INTO m_events VALUES (1, 10), (2, 20)")
+        .unwrap();
+    let mut mount_ctx = SessionContext::new();
+    let mount_ws = goose_io::workspace::parse_str(
+        &format!(
+            "version: 1\ncatalogs:\n  lake:\n    type: directory\n    uri: '{}'\n    read_only: false\ndefaults:\n  catalog: lake\n",
+            mount_root.display()
+        ),
+        goose_io::workspace::WorkspaceFormat::Yaml,
+    )
+    .unwrap();
+    mount_ctx
+        .apply_workspace(&mount_ws, goose_io::workspace::TrustPosture::TrustedHost)
+        .unwrap();
+    // Prime `adhoc_sources` with S1 (`[1, 2]`) under both qualified and default-catalog names.
+    assert_eq!(
+        query_ids(&mut mount_ctx, "SELECT id FROM lake.m_events"),
+        vec![1, 2]
+    );
+    assert_eq!(
+        query_ids(&mut mount_ctx, "SELECT id FROM m_events"),
+        vec![1, 2]
+    );
+    // External writer appends row 3 (S2).
+    mount_writer
+        .execute_etl_sql("INSERT INTO m_events VALUES (3, 30)")
+        .unwrap();
+    // Self-referencing DELETE (both same-name and cross-alias) must read S2 for target & subquery.
+    assert_eq!(
+        ddl_status(
+            &mut mount_ctx,
+            "DELETE FROM lake.m_events WHERE id NOT IN (SELECT id FROM lake.m_events)"
+        ),
+        "Deleted 0 rows"
+    );
+    assert_eq!(
+        ddl_status(
+            &mut mount_ctx,
+            "DELETE FROM lake.m_events WHERE id NOT IN (SELECT id FROM m_events)"
+        ),
+        "Deleted 0 rows"
+    );
+    // Verify row 3 survived on disk (neither self-ref DELETE silently deleted it).
+    assert_eq!(
+        query_ids(&mut mount_writer, "SELECT id FROM m_events"),
+        vec![1, 2, 3]
+    );
+    // A committing DELETE invalidates `adhoc_sources`, so `mount_ctx` sees the post-commit
+    // snapshot.
+    assert_eq!(
+        ddl_status(&mut mount_ctx, "DELETE FROM lake.m_events WHERE id = 2"),
+        "Deleted 1 rows"
+    );
+    assert_eq!(
+        query_ids(&mut mount_ctx, "SELECT id FROM lake.m_events"),
+        vec![1, 3]
+    );
 }

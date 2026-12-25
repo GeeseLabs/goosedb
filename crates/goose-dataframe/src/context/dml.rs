@@ -513,10 +513,8 @@ impl SessionContext {
             &target_alias,
             &subquery_alias,
             |scan_name| {
-                // Never rebind explicit table-function / time-travel / metadata / adhoc URI scans.
-                if scan_name.starts_with("goose_scan://")
-                    || self.adhoc_sources.read().contains_key(scan_name)
-                {
+                // Never rebind explicit table-function / time-travel / metadata scans.
+                if scan_name.starts_with("goose_scan://") {
                     return false;
                 }
                 if scan_name == table {
