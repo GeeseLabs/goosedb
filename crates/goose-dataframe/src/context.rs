@@ -14,6 +14,7 @@
 
 mod ddl;
 mod dml;
+pub use dml::DmlExecutionRequest;
 pub use dml::DmlKind;
 pub use dml::DmlOutcome;
 pub mod filter_sample;
@@ -1938,9 +1939,10 @@ impl SessionContext {
                 table,
                 file_col,
                 pos_col,
+                row_id_col,
                 plan,
                 explain,
-            } => self.execute_update(table, file_col, pos_col, plan, explain),
+            } => self.execute_update(table, file_col, pos_col, row_id_col, plan, explain),
             SqlStatement::Explain {
                 plan,
                 sink,

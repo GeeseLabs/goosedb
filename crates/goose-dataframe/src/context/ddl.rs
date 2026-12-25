@@ -232,9 +232,10 @@ impl SessionContext {
                 table,
                 file_col,
                 pos_col,
+                row_id_col,
                 plan,
                 explain,
-            } => self.execute_update(table, file_col, pos_col, plan, explain),
+            } => self.execute_update(table, file_col, pos_col, row_id_col, plan, explain),
             SqlStatement::NoOp { message } => ddl_status_output(&message),
             _ => exn::bail!(DataFrameError::invalid_sql(
                 "Expected a metadata or DDL statement"

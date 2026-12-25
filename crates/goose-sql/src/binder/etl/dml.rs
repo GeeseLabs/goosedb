@@ -54,8 +54,10 @@ struct DmlTargetScan {
     base_schema: Schema,
     file_col: String,
     pos_col: String,
+    row_id_col: Option<String>,
     file_field: Field,
     pos_field: Field,
+    row_id_field: Option<Field>,
     scan: LogicalPlan,
     scope: BindScope,
 }
@@ -79,6 +81,7 @@ impl SqlBinder<'_> {
         name: &ObjectName,
         alias: Option<&ast::Ident>,
         op_name: &str,
+        include_row_id: bool,
     ) -> exn::Result<DmlTargetScan, SqlError> {
         self.provider.validate_source_read()?;
         let table_name = self.resolve_table_reference(name)?;
@@ -96,7 +99,7 @@ impl SqlBinder<'_> {
             })?;
         let visible_len = base_schema.len();
         let mut suffix = 0usize;
-        let (file_col, pos_col) = loop {
+        let (file_col, pos_col, row_id_col) = loop {
             let f = if suffix == 0 {
                 "__goose_dml_file".to_owned()
             } else {
@@ -107,14 +110,19 @@ impl SqlBinder<'_> {
             } else {
                 format!("__goose_dml_pos_{suffix}")
             };
+            let r = if suffix == 0 {
+                "__goose_dml_row_id".to_owned()
+            } else {
+                format!("__goose_dml_row_id_{suffix}")
+            };
             let collides = |c: &str| {
                 base_schema
                     .fields
                     .iter()
                     .any(|fld| fld.name.eq_ignore_ascii_case(c))
             };
-            if !collides(&f) && !collides(&p) {
-                break (f, p);
+            if !collides(&f) && !collides(&p) && (!include_row_id || !collides(&r)) {
+                break (f, p, include_row_id.then_some(r));
             }
             suffix += 1;
         };
@@ -122,16 +130,21 @@ impl SqlBinder<'_> {
         let mut scan_fields = base_schema.fields.clone();
         scan_fields.push(Field::new(&file_col, DataType::Utf8, false));
         scan_fields.push(Field::new(&pos_col, DataType::Int64, false));
+        if let Some(ref rid) = row_id_col {
+            scan_fields.push(Field::new(rid, DataType::Int64, true));
+        }
         let scan_schema = Schema::new(scan_fields).with_global_ids();
         let file_field = scan_schema.field(visible_len).clone();
         let pos_field = scan_schema.field(visible_len + 1).clone();
+        let row_id_field = row_id_col
+            .as_ref()
+            .map(|_| scan_schema.field(visible_len + 2).clone());
 
         let qualifier = alias
             .map(declared_name)
             .unwrap_or_else(|| table_name.clone());
         let scan = LogicalPlan::TableScan(TableScanSpec::new(table_name.clone(), scan_schema));
         let mut scope = BindScope::from_scan_schema(Some(qualifier), &scan.schema(), visible_len);
-        scope.cols.truncate(visible_len);
         if alias.is_none() && name.0.len() > 1 {
             let folded = table_name != object_name_str(name);
             let qualifiers = name
@@ -145,18 +158,29 @@ impl SqlBinder<'_> {
                     }
                 })
                 .collect::<Vec<_>>();
-            for col in &mut scope.cols {
+            for col in &mut scope.cols[..visible_len] {
                 col.qualifier_parts.clone_from(&qualifiers);
                 col.qualifier_suffixes = true;
             }
+        }
+        // Keep synthetic locator/lineage columns in `scope` so `scope.schema() == plan.schema()`
+        // across all Join/Subquery/Decorrelate/Reorder passes while making them unresolvable by
+        // user SQL expressions (`qualified_only: true` + empty `qualifier_parts`).
+        for col in &mut scope.cols[visible_len..] {
+            col.qualified_only = true;
+            col.hidden = true;
+            col.qualifier_parts.clear();
+            col.qualifier_suffixes = false;
         }
         Ok(DmlTargetScan {
             table_name,
             base_schema,
             file_col,
             pos_col,
+            row_id_col,
             file_field,
             pos_field,
+            row_id_field,
             scan,
             scope,
         })
@@ -168,7 +192,7 @@ impl SqlBinder<'_> {
         alias: Option<&ast::Ident>,
         selection: Option<&ast::Expr>,
     ) -> exn::Result<SqlStatement, SqlError> {
-        let target = self.build_dml_target_scan(name, alias, "DELETE")?;
+        let target = self.build_dml_target_scan(name, alias, "DELETE", false)?;
         let filtered = if let Some(pred) = selection {
             self.bind_where_filter(target.scan, pred, &target.scope, &Default::default())
                 .map_err(|err| SqlError::at_span(err, pred.span))?
@@ -228,19 +252,43 @@ impl SqlBinder<'_> {
                 "UPDATE requires at least one SET assignment"
             ));
         }
-        let target = self.build_dml_target_scan(name, alias, "UPDATE")?;
-        let target_cols = target.scope.cols.clone();
+        let target = self.build_dml_target_scan(name, alias, "UPDATE", true)?;
+        let target_cols = target.scope.cols[..target.base_schema.len()].to_vec();
+        let row_id_col = target
+            .row_id_col
+            .ok_or_else(|| SqlError::invalid_sql("Missing DML row_id column"))?;
+        let row_id_field = target
+            .row_id_field
+            .ok_or_else(|| SqlError::invalid_sql("Missing DML row_id field"))?;
 
         let mut acc_plan = target.scan;
         let mut acc_scope = target.scope.clone();
+        let reject_right_or_full_join = |joins: &[ast::Join]| -> exn::Result<(), SqlError> {
+            for join in joins {
+                if matches!(
+                    join.join_operator,
+                    ast::JoinOperator::Regular {
+                        kind: ast::JoinKind::RightOuter | ast::JoinKind::FullOuter,
+                        ..
+                    }
+                ) {
+                    exn::bail!(SqlError::invalid_sql(
+                        "UPDATE FROM UNNEST/FLATTEN does not support RIGHT or FULL OUTER JOIN"
+                    ));
+                }
+            }
+            Ok(())
+        };
         for twj in from {
             if crate::binder::join::is_unnest(&twj.relation) {
+                reject_right_or_full_join(&twj.joins)?;
                 (acc_plan, acc_scope) =
                     self.bind_table_unnest(acc_plan, acc_scope, &twj.relation)?;
                 (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &twj.joins)?;
                 continue;
             }
             if crate::binder::join::is_flatten(&twj.relation) {
+                reject_right_or_full_join(&twj.joins)?;
                 (acc_plan, acc_scope) =
                     self.bind_table_flatten(acc_plan, acc_scope, &twj.relation)?;
                 (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &twj.joins)?;
@@ -346,8 +394,12 @@ impl SqlBinder<'_> {
             .id
             .bound()
             .ok_or_else(|| SqlError::invalid_sql("Missing locator pos column ID"))?;
-        let mut proj_exprs = Vec::with_capacity(2 + target.base_schema.len());
-        let mut proj_fields = Vec::with_capacity(2 + target.base_schema.len());
+        let row_id_id = row_id_field
+            .id
+            .bound()
+            .ok_or_else(|| SqlError::invalid_sql("Missing locator row_id column ID"))?;
+        let mut proj_exprs = Vec::with_capacity(3 + target.base_schema.len());
+        let mut proj_fields = Vec::with_capacity(3 + target.base_schema.len());
         proj_exprs.push(Expr::Column {
             id: file_id,
             qualifier: None,
@@ -360,8 +412,15 @@ impl SqlBinder<'_> {
             name: target.pos_field.name.clone(),
             data_type: DataType::Int64,
         });
+        proj_exprs.push(Expr::Column {
+            id: row_id_id,
+            qualifier: None,
+            name: row_id_field.name.clone(),
+            data_type: DataType::Int64,
+        });
         proj_fields.push(target.file_field);
         proj_fields.push(target.pos_field);
+        proj_fields.push(row_id_field);
 
         for (idx, tf) in target.base_schema.fields.iter().enumerate() {
             let expr = match assigned[idx].take() {
@@ -393,6 +452,7 @@ impl SqlBinder<'_> {
             table: target.table_name,
             file_col: target.file_col,
             pos_col: target.pos_col,
+            row_id_col,
             plan,
             explain: None,
         })

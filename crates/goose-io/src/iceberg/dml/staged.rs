@@ -38,6 +38,7 @@ use crate::iceberg::compact::ManifestWriteGuard;
 use crate::iceberg::compact::TrackedManifestEntry;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
+use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
@@ -60,6 +61,7 @@ pub struct DmlStagingMetadata {
     schema: Schema,
     field_ids: Vec<i32>,
     ice_fields: Vec<IcebergField>,
+    format_version: i32,
     spec_id: i32,
     current_snapshot_id: Option<i64>,
     partition_spec: Option<PartitionSpec>,
@@ -99,6 +101,7 @@ impl DmlStagingMetadata {
             schema,
             field_ids,
             ice_fields: ice_schema.fields.clone(),
+            format_version: meta.format_version,
             spec_id: meta.default_spec_id,
             current_snapshot_id: meta.current_snapshot_id,
             partition_spec,
@@ -143,6 +146,10 @@ impl DmlStagingMetadata {
 
     pub fn spec_id(&self) -> i32 {
         self.spec_id
+    }
+
+    pub fn format_version(&self) -> i32 {
+        self.format_version
     }
 
     pub fn current_snapshot_id(&self) -> Option<i64> {
@@ -330,6 +337,30 @@ pub fn stage_dml_batches_to_parquet(
     target_location: &str,
     credentials: &StorageCredentials,
 ) -> exn::Result<StagedDmlFiles, IoError> {
+    stage_dml_batches_inner(meta, batches, false, target_location, credentials)
+}
+
+/// Stages updated/inserted `RowVector` batches carrying a trailing nullable `Int64` Iceberg v3
+/// `_row_id` lineage column (`field_id = 2147483540`) into temporary Parquet files. For Iceberg
+/// v3 tables, preserves each updated row's `_row_id` (and allows `NULL` for newly inserted
+/// `MERGE` rows) while omitting `_last_updated_sequence_number` so readers inherit the new
+/// commit's sequence number. For Iceberg v2 tables, strips the trailing lineage column.
+pub fn stage_dml_batches_with_row_ids(
+    meta: &DmlStagingMetadata,
+    batches: &[RowVector],
+    target_location: &str,
+    credentials: &StorageCredentials,
+) -> exn::Result<StagedDmlFiles, IoError> {
+    stage_dml_batches_inner(meta, batches, true, target_location, credentials)
+}
+
+fn stage_dml_batches_inner(
+    meta: &DmlStagingMetadata,
+    batches: &[RowVector],
+    has_trailing_row_id: bool,
+    target_location: &str,
+    credentials: &StorageCredentials,
+) -> exn::Result<StagedDmlFiles, IoError> {
     if crate::is_remote_uri(target_location) {
         credentials
             .location_policy()
@@ -349,18 +380,89 @@ pub fn stage_dml_batches_to_parquet(
             "Iceberg DML staging schema/field-id count mismatch"
         ));
     }
-    for batch in batches {
-        check_batch_nullability(schema, batch)?;
+    let write_row_id = has_trailing_row_id && meta.format_version >= 3;
+    let write_schema = if write_row_id {
+        let mut fields = schema.fields.clone();
+        fields.push(goose_ir::Field::new(
+            "_row_id",
+            goose_ir::DataType::Int64,
+            true,
+        ));
+        Schema::new(fields)
+    } else {
+        schema.clone()
+    };
+    let expected_batch_schema = if has_trailing_row_id {
+        let mut fields = schema.fields.clone();
+        fields.push(goose_ir::Field::new(
+            "_row_id",
+            goose_ir::DataType::Int64,
+            true,
+        ));
+        Schema::new(fields)
+    } else {
+        schema.clone()
+    };
+    let write_field_ids: Vec<i32> = if write_row_id {
+        let mut ids = meta.field_ids.clone();
+        ids.push(ROW_ID);
+        ids
+    } else {
+        meta.field_ids.clone()
+    };
+    let write_ice_fields: Vec<IcebergField> = if write_row_id {
+        let mut fields = meta.ice_fields.clone();
+        fields.push(IcebergField {
+            id: ROW_ID,
+            name: "_row_id".into(),
+            required: false,
+            field_type: serde_json::json!("long"),
+            doc: None,
+            initial_default: None,
+            write_default: None,
+        });
+        fields
+    } else {
+        meta.ice_fields.clone()
+    };
+    let mut encoder_cfg = AdaptiveEncoderConfig::default();
+    if write_row_id {
+        encoder_cfg
+            .column_encodings
+            .entry("_row_id".into())
+            .or_insert_with(|| "delta_binary_packed".into());
     }
+    for batch in batches {
+        check_batch_nullability(&expected_batch_schema, batch)?;
+        if has_trailing_row_id
+            && batch.columns[schema.len()].data_type() != goose_ir::DataType::Int64
+        {
+            exn::bail!(IoError::internal(
+                "Iceberg DML staged _row_id column must have type BIGINT"
+            ));
+        }
+    }
+    let write_schema_arc = Arc::new(write_schema.clone());
     let compacted_batches: Vec<RowVector> = batches
         .iter()
         .map(|b| {
-            if b.selection.is_some() {
+            let dense = if b.selection.is_some() {
                 b.compact()
             } else {
                 b.clone()
+            };
+            if has_trailing_row_id && !write_row_id {
+                RowVector::new(
+                    Arc::clone(&write_schema_arc),
+                    dense.columns[..schema.len()].to_vec(),
+                )
+                .map_err(|e| IoError::internal(e.to_string()))
+            } else {
+                Ok(dense)
             }
         })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
         .filter(|b| b.num_rows > 0)
         .collect();
     if compacted_batches.is_empty() {
@@ -411,12 +513,12 @@ pub fn stage_dml_batches_to_parquet(
         let out_path = stage_dir.join(&rel);
         let mut writer = AdaptiveParquetWriter::new_with_field_ids(
             &out_path,
-            schema,
-            AdaptiveEncoderConfig::default(),
-            Some(&meta.field_ids),
+            &write_schema,
+            encoder_cfg,
+            Some(&write_field_ids),
         )?
         .require_new_file();
-        writer.set_iceberg_types(&meta.ice_fields)?;
+        writer.set_iceberg_types(&write_ice_fields)?;
         let mut rows_written = 0u64;
         for compacted in &compacted_batches {
             rows_written = rows_written
@@ -487,12 +589,12 @@ pub fn stage_dml_batches_to_parquet(
         let out_path = stage_dir.join(&rel);
         let mut writer = AdaptiveParquetWriter::new_with_field_ids(
             &out_path,
-            schema,
-            AdaptiveEncoderConfig::default(),
-            Some(&meta.field_ids),
+            &write_schema,
+            encoder_cfg.clone(),
+            Some(&write_field_ids),
         )?
         .require_new_file();
-        writer.set_iceberg_types(&meta.ice_fields)?;
+        writer.set_iceberg_types(&write_ice_fields)?;
         let mut rows_written = 0u64;
         for (batch_idx, indices) in batch_rows {
             let slice = compacted_batches[batch_idx].take(&indices);

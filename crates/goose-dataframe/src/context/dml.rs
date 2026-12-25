@@ -28,7 +28,7 @@ use goose_io::iceberg::IcebergDmlRequest;
 use goose_io::iceberg::commit_iceberg_dml_catalog;
 use goose_io::iceberg::commit_iceberg_dml_location;
 use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
-use goose_io::iceberg::stage_dml_batches_to_parquet;
+use goose_io::iceberg::stage_dml_batches_with_row_ids;
 use goose_io::mounts::MountKind;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
@@ -94,6 +94,17 @@ impl DmlKind {
     }
 }
 
+/// Request parameters for [`SessionContext::execute_dml_outcome`].
+pub struct DmlExecutionRequest {
+    pub kind: DmlKind,
+    pub table: String,
+    pub file_col: String,
+    pub pos_col: String,
+    pub row_id_col: Option<String>,
+    pub plan: LogicalPlan,
+    pub explain: Option<ExplainOptions>,
+}
+
 /// Outcome returned by [`SessionContext::execute_dml_outcome`].
 pub struct DmlOutcome {
     pub output: SqlOutput,
@@ -132,52 +143,65 @@ impl Drop for TempCatalogGuard<'_> {
     }
 }
 
-/// Recursively rewrites the DML target `TableScan` (carrying both synthetic locator columns) to
+struct DmlRebindCtx<'a> {
+    table_name: &'a str,
+    file_col: &'a str,
+    pos_col: &'a str,
+    row_id_col: Option<&'a str>,
+    target_alias: &'a str,
+    subquery_alias: &'a str,
+}
+
+#[derive(Default)]
+struct DmlRebindState {
+    target_matches: usize,
+    self_ref_matches: usize,
+    rebound_schemas: Vec<Vec<goose_ir::Field>>,
+}
+
+/// Recursively rewrites the DML target `TableScan` (carrying synthetic locator columns) to
 /// `target_alias` and rewrites any other unpinned scan targeting the same physical Iceberg table
 /// (including qualified aliases like `default.t` / `mount.t` and scans inside `ScalarSubquery`,
 /// `InSubquery`, `Exists`, and expanded views) to `subquery_alias` so every scan reads the exact
 /// same pinned snapshot. Captures the bound visible schema of every rebound scan for drift checks.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Recursive helper threads target/subquery aliases, matcher closure, and output accumulators"
-)]
 fn rebind_dml_scans_inner<F>(
     plan: LogicalPlan,
-    table_name: &str,
-    file_col: &str,
-    pos_col: &str,
-    target_alias: &str,
-    subquery_alias: &str,
+    ctx: &DmlRebindCtx<'_>,
     is_same_target: &mut F,
-    target_matches: &mut usize,
-    self_ref_matches: &mut usize,
-    rebound_schemas: &mut Vec<Vec<goose_ir::Field>>,
+    state: &mut DmlRebindState,
 ) -> LogicalPlan
 where
     F: FnMut(&str) -> bool,
 {
     transform_plan_up_infallible(plan, &mut |mut node| {
         if let LogicalPlan::TableScan(ref mut spec) = node {
-            if spec.table_name == table_name
-                && spec.schema.index_of(file_col).is_some()
-                && spec.schema.index_of(pos_col).is_some()
+            if spec.table_name == ctx.table_name
+                && spec.schema.index_of(ctx.file_col).is_some()
+                && spec.schema.index_of(ctx.pos_col).is_some()
+                && ctx
+                    .row_id_col
+                    .is_none_or(|c| spec.schema.index_of(c).is_some())
             {
-                *target_matches += 1;
+                state.target_matches += 1;
                 let visible = spec
                     .schema
                     .fields
                     .iter()
-                    .filter(|f| f.name != file_col && f.name != pos_col)
+                    .filter(|f| {
+                        f.name != ctx.file_col
+                            && f.name != ctx.pos_col
+                            && ctx.row_id_col != Some(f.name.as_str())
+                    })
                     .cloned()
                     .collect();
-                rebound_schemas.push(visible);
-                spec.table_name = target_alias.to_owned();
+                state.rebound_schemas.push(visible);
+                spec.table_name = ctx.target_alias.to_owned();
                 return Transformed::yes(node);
             }
             if is_same_target(&spec.table_name) {
-                *self_ref_matches += 1;
-                rebound_schemas.push(spec.schema.fields.clone());
-                spec.table_name = subquery_alias.to_owned();
+                state.self_ref_matches += 1;
+                state.rebound_schemas.push(spec.schema.fields.clone());
+                spec.table_name = ctx.subquery_alias.to_owned();
                 return Transformed::yes(node);
             }
         }
@@ -186,18 +210,8 @@ where
                 Expr::ScalarSubquery(subquery)
                 | Expr::InSubquery { subquery, .. }
                 | Expr::Exists { subquery, .. } => {
-                    **subquery = rebind_dml_scans_inner(
-                        subquery.take(),
-                        table_name,
-                        file_col,
-                        pos_col,
-                        target_alias,
-                        subquery_alias,
-                        is_same_target,
-                        target_matches,
-                        self_ref_matches,
-                        rebound_schemas,
-                    );
+                    **subquery =
+                        rebind_dml_scans_inner(subquery.take(), ctx, is_same_target, state);
                     Transformed::yes(e)
                 }
                 _ => Transformed::no(e),
@@ -209,37 +223,21 @@ where
 
 fn rebind_dml_scans<F>(
     plan: LogicalPlan,
-    table_name: &str,
-    file_col: &str,
-    pos_col: &str,
-    target_alias: &str,
-    subquery_alias: &str,
+    ctx: &DmlRebindCtx<'_>,
     mut is_same_target: F,
 ) -> exn::Result<(LogicalPlan, usize, Vec<Vec<goose_ir::Field>>), DataFrameError>
 where
     F: FnMut(&str) -> bool,
 {
-    let mut target_matches = 0usize;
-    let mut self_ref_matches = 0usize;
-    let mut rebound_schemas = Vec::new();
-    let rewritten = rebind_dml_scans_inner(
-        plan,
-        table_name,
-        file_col,
-        pos_col,
-        target_alias,
-        subquery_alias,
-        &mut is_same_target,
-        &mut target_matches,
-        &mut self_ref_matches,
-        &mut rebound_schemas,
-    );
-    if target_matches != 1 {
+    let mut state = DmlRebindState::default();
+    let rewritten = rebind_dml_scans_inner(plan, ctx, &mut is_same_target, &mut state);
+    if state.target_matches != 1 {
         exn::bail!(DataFrameError::internal(format!(
-            "Expected exactly 1 DML target scan for '{table_name}', found {target_matches}"
+            "Expected exactly 1 DML target scan for '{}', found {}",
+            ctx.table_name, state.target_matches
         )));
     }
-    Ok((rewritten, self_ref_matches, rebound_schemas))
+    Ok((rewritten, state.self_ref_matches, state.rebound_schemas))
 }
 
 fn borrow_utf8_row(col: &Vector, row: usize) -> Option<&str> {
@@ -483,7 +481,15 @@ impl SessionContext {
         plan: LogicalPlan,
         explain: Option<ExplainOptions>,
     ) -> exn::Result<SqlOutput, DataFrameError> {
-        self.execute_dml(DmlKind::Delete, table, file_col, pos_col, plan, explain)
+        self.execute_dml(DmlExecutionRequest {
+            kind: DmlKind::Delete,
+            table,
+            file_col,
+            pos_col,
+            row_id_col: None,
+            plan,
+            explain,
+        })
     }
 
     pub(super) fn execute_update(
@@ -491,22 +497,23 @@ impl SessionContext {
         table: String,
         file_col: String,
         pos_col: String,
+        row_id_col: String,
         plan: LogicalPlan,
         explain: Option<ExplainOptions>,
     ) -> exn::Result<SqlOutput, DataFrameError> {
-        self.execute_dml(DmlKind::Update, table, file_col, pos_col, plan, explain)
+        self.execute_dml(DmlExecutionRequest {
+            kind: DmlKind::Update,
+            table,
+            file_col,
+            pos_col,
+            row_id_col: Some(row_id_col),
+            plan,
+            explain,
+        })
     }
 
-    fn execute_dml(
-        &mut self,
-        kind: DmlKind,
-        table: String,
-        file_col: String,
-        pos_col: String,
-        plan: LogicalPlan,
-        explain: Option<ExplainOptions>,
-    ) -> exn::Result<SqlOutput, DataFrameError> {
-        let outcome = self.execute_dml_outcome(kind, table, file_col, pos_col, plan, explain)?;
+    fn execute_dml(&mut self, req: DmlExecutionRequest) -> exn::Result<SqlOutput, DataFrameError> {
+        let outcome = self.execute_dml_outcome(req)?;
         if outcome.committed {
             self.refresh_optimized_target(&outcome.target.as_optimize_location())?;
             self.clear_adhoc_sources();
@@ -519,13 +526,17 @@ impl SessionContext {
     /// when `outcome.committed` is true.
     pub fn execute_dml_outcome(
         &mut self,
-        kind: DmlKind,
-        table: String,
-        file_col: String,
-        pos_col: String,
-        plan: LogicalPlan,
-        explain: Option<ExplainOptions>,
+        req: DmlExecutionRequest,
     ) -> exn::Result<DmlOutcome, DataFrameError> {
+        let DmlExecutionRequest {
+            kind,
+            table,
+            file_col,
+            pos_col,
+            row_id_col,
+            plan,
+            explain,
+        } = req;
         let _context = self.enter_context();
         let op = kind.op_upper();
         let past = kind.past_tense();
@@ -597,14 +608,16 @@ impl SessionContext {
         let target_alias = self.next_temp_alias("__goose_dml_target", None);
         let subquery_alias = self.next_temp_alias("__goose_dml_self", Some(&target_alias));
         let target_loc_for_match = target.location.clone();
-        let (rewritten_plan, self_ref_matches, rebound_schemas) = rebind_dml_scans(
-            plan,
-            &table,
-            &file_col,
-            &pos_col,
-            &target_alias,
-            &subquery_alias,
-            |scan_name| {
+        let rebind_ctx = DmlRebindCtx {
+            table_name: &table,
+            file_col: &file_col,
+            pos_col: &pos_col,
+            row_id_col: row_id_col.as_deref(),
+            target_alias: &target_alias,
+            subquery_alias: &subquery_alias,
+        };
+        let (rewritten_plan, self_ref_matches, rebound_schemas) =
+            rebind_dml_scans(plan, &rebind_ctx, |scan_name| {
                 // Never rebind explicit table-function / time-travel / metadata scans.
                 if scan_name.starts_with("goose_scan://") {
                     return false;
@@ -632,8 +645,7 @@ impl SessionContext {
                         .is_some_and(|other| {
                             goose_io::same_storage_location(&other.location, &target_loc_for_match)
                         })
-            },
-        )?;
+            })?;
 
         let live_schema = goose_vector::TableSource::schema(&live_src);
         for bound_visible in &rebound_schemas {
@@ -663,9 +675,14 @@ impl SessionContext {
         } else {
             None
         };
-        let locator_src = live_src
-            .with_row_locator_columns(&file_col, &pos_col)
-            .map_err(DataFrameError::from_io)?;
+        let locator_src = match row_id_col.as_deref() {
+            Some(rid) => live_src
+                .with_row_locator_and_lineage_columns(&file_col, &pos_col, rid)
+                .map_err(DataFrameError::from_io)?,
+            None => live_src
+                .with_row_locator_columns(&file_col, &pos_col)
+                .map_err(DataFrameError::from_io)?,
+        };
 
         let mut guard = TempCatalogGuard::new(self);
         guard.insert(target_alias, Arc::new(locator_src));
@@ -714,8 +731,17 @@ impl SessionContext {
             ));
         }
 
-        let update_schema_arc = staging_meta.as_ref().map(|m| Arc::new(m.schema().clone()));
-        let expected_cols = 2 + staging_meta.as_ref().map_or(0, |m| m.schema().len());
+        let update_schema_arc = staging_meta.as_ref().map(|m| {
+            let mut fields = m.schema().fields.clone();
+            fields.push(goose_ir::Field::new(
+                "_row_id",
+                goose_ir::DataType::Int64,
+                true,
+            ));
+            Arc::new(goose_ir::Schema::new(fields))
+        });
+        let data_offset = if row_id_col.is_some() { 3 } else { 2 };
+        let expected_cols = data_offset + staging_meta.as_ref().map_or(0, |m| m.schema().len());
         let mut deleted_positions: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         let mut seen_update_positions: HashMap<String, HashSet<u64>> = HashMap::new();
         let mut update_batches: Vec<RowVector> = Vec::new();
@@ -769,9 +795,9 @@ impl SessionContext {
                     deleted_positions.insert(path.to_owned(), vec![pos]);
                 }
             }
-            if let Some(schema_arc) = &update_schema_arc {
-                let data_cols = &batch.columns[2..];
-                for (field, col) in schema_arc.fields.iter().zip(data_cols.iter()) {
+            if let (Some(meta), Some(schema_arc)) = (&staging_meta, &update_schema_arc) {
+                let data_cols = &batch.columns[data_offset..];
+                for (field, col) in meta.schema().fields.iter().zip(data_cols.iter()) {
                     if !field.nullable && (0..batch.num_rows).any(|r| col.is_null(r)) {
                         exn::bail!(DataFrameError::invalid_sql(format!(
                             "Cannot assign NULL to NOT NULL column '{}'",
@@ -779,7 +805,10 @@ impl SessionContext {
                         )));
                     }
                 }
-                let data_batch = RowVector::new(Arc::clone(schema_arc), data_cols.to_vec())
+                let mut cols = Vec::with_capacity(data_cols.len() + 1);
+                cols.extend_from_slice(data_cols);
+                cols.push(batch.columns[2].clone());
+                let data_batch = RowVector::new(Arc::clone(schema_arc), cols)
                     .map_err(|e| DataFrameError::internal(e.to_string()))?;
                 update_batches.push(data_batch);
             }
@@ -807,7 +836,7 @@ impl SessionContext {
         req.write_origin = self.write_origin.clone();
 
         let _stage_guard = if let Some(meta) = &staging_meta {
-            let staged = stage_dml_batches_to_parquet(
+            let staged = stage_dml_batches_with_row_ids(
                 meta,
                 &update_batches,
                 &target.location,

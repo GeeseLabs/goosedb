@@ -393,6 +393,7 @@ pub enum SqlStatement {
         table: String,
         file_col: String,
         pos_col: String,
+        row_id_col: String,
         plan: LogicalPlan,
         explain: Option<crate::ExplainOptions>,
     },
@@ -797,6 +798,7 @@ impl<'a> SqlBinder<'a> {
                         table,
                         file_col,
                         pos_col,
+                        row_id_col,
                         plan,
                         ..
                     } => {
@@ -812,6 +814,7 @@ impl<'a> SqlBinder<'a> {
                             table,
                             file_col,
                             pos_col,
+                            row_id_col,
                             plan,
                             explain: Some(options),
                         })

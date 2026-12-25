@@ -251,7 +251,7 @@ impl ControlPlane {
                 (schema, batches, "Session context", workers_used, committed)
             }
             dml @ (SqlStatement::Delete { .. } | SqlStatement::Update { .. }) => {
-                let (kind, label, table, file_col, pos_col, plan, explain) = match dml {
+                let (kind, label, table, file_col, pos_col, row_id_col, plan, explain) = match dml {
                     SqlStatement::Delete {
                         table,
                         file_col,
@@ -264,6 +264,7 @@ impl ControlPlane {
                         table,
                         file_col,
                         pos_col,
+                        None,
                         plan,
                         explain,
                     ),
@@ -271,6 +272,7 @@ impl ControlPlane {
                         table,
                         file_col,
                         pos_col,
+                        row_id_col,
                         plan,
                         explain,
                     } => (
@@ -279,6 +281,7 @@ impl ControlPlane {
                         table,
                         file_col,
                         pos_col,
+                        Some(row_id_col),
                         plan,
                         explain,
                     ),
@@ -289,7 +292,15 @@ impl ControlPlane {
                     .read_session()
                     .fork_for_direct_execution(cancel.cloned());
                 let outcome = forked
-                    .execute_dml_outcome(kind, table.clone(), file_col, pos_col, plan, explain)
+                    .execute_dml_outcome(goose_dataframe::context::DmlExecutionRequest {
+                        kind,
+                        table: table.clone(),
+                        file_col,
+                        pos_col,
+                        row_id_col,
+                        plan,
+                        explain,
+                    })
                     .map_err(|err| self.adapt_stateless_error(ControlError::from_dataframe(err)))?;
                 match outcome.output {
                     goose_dataframe::internal::SqlOutput::Explain(explain_text) => {
