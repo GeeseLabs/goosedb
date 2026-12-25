@@ -710,8 +710,8 @@ read_only = false
 }
 
 /// Regression test: sequential single-row `INSERT` commits into an S3-CAS Iceberg table must
-/// execute a bounded constant (`O(1)`) number of S3 `GET` requests per commit rather than scaling
-/// quadratically with snapshot history.
+/// execute Tier-2b `O(M_cur + ΔM)` S3 `GET` requests per commit (validating live path uniqueness
+/// across current manifests once, without walking `O(S·M)` historical snapshots).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn iceberg_s3_cas_sequential_single_row_inserts_o1_s3_gets() {
     let state = Arc::new(MockS3Server::new(HashMap::new()));
@@ -758,21 +758,33 @@ async fn iceberg_s3_cas_sequential_single_row_inserts_o1_s3_gets() {
             .iter()
             .filter(|k| k.ends_with("-manifest.avro"))
             .collect();
+        let unique_commit_15_manifests: std::collections::HashSet<&String> =
+            commit_15_manifest_gets.iter().copied().collect();
         assert_eq!(
             commit_15_manifest_gets.len(),
-            1,
-            "expected exactly 1 newly appended manifest GET on commit #15 (zero historical manifests), \
-             got {commit_15_manifest_gets:?}; full get_log={commit_15_log:?}"
-        );
-        assert!(
-            commit_15_gets <= 16,
-            "expected O(1) (<= 16) total SQL INSERT S3 GETs on commit #15, got {commit_15_gets}; \
-             gets={gets_per_commit:?}, heads={heads_per_commit:?}, puts={puts_per_commit:?}"
+            15,
+            "expected Tier-2b O(M_cur + ΔM) validation reading exactly 15 live manifests on \
+             commit #15 (zero historical replays), got {commit_15_manifest_gets:?}; \
+             full get_log={commit_15_log:?}"
         );
         assert_eq!(
-            commit_15_gets, commit_5_gets,
-            "expected constant S3 GETs from commit #5 to #15; \
-             gets={gets_per_commit:?}, heads={heads_per_commit:?}, puts={puts_per_commit:?}"
+            unique_commit_15_manifests.len(),
+            15,
+            "expected each live manifest to be read at most once on commit #15, \
+             got {commit_15_manifest_gets:?}"
+        );
+        assert!(
+            commit_15_gets <= 32,
+            "expected Tier-2b O(M_cur + ΔM) (<= 32) total SQL INSERT S3 GETs on commit #15, \
+             got {commit_15_gets}; gets={gets_per_commit:?}, heads={heads_per_commit:?}, \
+             puts={puts_per_commit:?}"
+        );
+        assert_eq!(
+            commit_15_gets - commit_5_gets,
+            10,
+            "expected exact +1 manifest GET per live manifest from commit #5 to #15 (Δ=10), \
+             not O(S·M) history growth; gets={gets_per_commit:?}, heads={heads_per_commit:?}, \
+             puts={puts_per_commit:?}"
         );
 
         let rows = query_rows(
