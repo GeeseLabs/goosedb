@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod bench_diff;
 mod policy;
 mod workspace;
 
@@ -158,6 +159,7 @@ fn execute() -> Result<(), String> {
             cmd.extend_from_slice(rest);
             run("cargo", &cmd)
         }
+        ["bench-diff", rest @ ..] => bench_diff::run(rest).map_err(|e| e.to_string()),
         ["bench", rest @ ..] => {
             let mut cmd = vec![
                 "run",
@@ -191,7 +193,7 @@ fn execute() -> Result<(), String> {
     }
 }
 
-const USAGE: &str = "Usage: cargo x check [args...] | test [--layer unit|behavior|integration] [args...] | lint [--fix] | policy | bench [args...] | tpchgen [args...] | trace-opt [args...]";
+const USAGE: &str = "Usage: cargo x check [args...] | test [--layer unit|behavior|integration] [args...] | lint [--fix] | policy | bench [args...] | bench-diff [args...] | tpchgen [args...] | trace-opt [args...]";
 
 fn main() -> ExitCode {
     match execute() {
