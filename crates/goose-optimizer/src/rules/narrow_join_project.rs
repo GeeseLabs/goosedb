@@ -255,6 +255,10 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
         let mut left_arms: Vec<Expr> = Vec::new();
         let mut mixed_arms: Vec<Expr> = Vec::new();
         for arm in arms {
+            if !arm.is_deterministic_scalar() {
+                mixed_arms.push(arm.clone());
+                continue;
+            }
             let mut r_slots = HashSet::new();
             let mut l_slots = HashSet::new();
             if collect_right_only_slots(arm, &left_schema, &right_schema, &mut r_slots)

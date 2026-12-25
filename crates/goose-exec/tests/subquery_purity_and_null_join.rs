@@ -153,6 +153,78 @@ fn optimizer_purity_blocks_volatile_inline_mirror_cse_and_semi_collapse() {
     );
     assert_eq!(res.schema.field(0).data_type, DataType::Int64);
     assert_eq!(res.rows, vec![vec![ScalarValue::Int64(1)]]);
+
+    // 7. NarrowJoinProject must never push volatile OR arms below an Inner Join.
+    let l_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("x", DataType::Int64, false),
+    ]);
+    let r_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("a", DataType::Float64, false),
+        Field::new("b", DataType::Float64, false),
+    ]);
+    ctx.register_memory(
+        "nl",
+        l_schema.clone(),
+        vec![row_batch(
+            &l_schema,
+            &[
+                vec![ScalarValue::Int64(1); 256],
+                vec![ScalarValue::Int64(0); 256],
+            ],
+        )],
+    );
+    ctx.register_memory(
+        "nr",
+        r_schema.clone(),
+        vec![row_batch(
+            &r_schema,
+            &[
+                vec![ScalarValue::Int64(1)],
+                vec![ScalarValue::Float64(0.5)],
+                vec![ScalarValue::Float64(0.5)],
+            ],
+        )],
+    );
+    for sql in [
+        "SELECT COUNT(*) FROM nl l JOIN nr r ON l.k = r.k \
+         WHERE r.a > RANDOM() OR r.b > RANDOM() OR l.x = 1",
+        "SELECT COUNT(*) FROM nl l JOIN nr r ON l.k = r.k \
+         WHERE r.a > RANDOM() OR l.x = 1",
+        "SELECT COUNT(*) FROM nr r JOIN nl l ON r.k = l.k \
+         WHERE r.a > RANDOM() OR r.b > RANDOM() OR l.x = 1",
+    ] {
+        let bound = ctx.query_logical_plan(sql).unwrap();
+        let plan = ctx.optimize_logical(&bound).unwrap();
+        let mut found_join = false;
+        plan.try_visit(&mut |node| {
+            if let LogicalPlan::Join { left, right, .. } = node {
+                found_join = true;
+                for side in [left, right] {
+                    assert!(
+                        !side.any_expr(&mut |e| !e.is_deterministic_scalar()),
+                        "volatile OR arm leaked below join for: {sql}\n{plan:?}"
+                    );
+                }
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert!(found_join);
+    }
+    let rows = collect_rows(
+        &ctx,
+        "SELECT COUNT(*) FROM nl l JOIN nr r ON l.k = r.k \
+         WHERE r.a > RANDOM() OR r.b > RANDOM() OR l.x = 1",
+    );
+    let ScalarValue::Int64(cnt) = rows.rows[0][0] else {
+        panic!("expected Int64 count, got {:?}", rows.rows);
+    };
+    assert!(
+        cnt > 0 && cnt < 256,
+        "expected per-row binomial evaluation (0 < cnt < 256), got {cnt}"
+    );
 }
 
 #[test]
@@ -298,4 +370,72 @@ fn subquery_join_extracts_null_equals_null_keys_and_spills_under_tight_pool() {
         drop(exec_ctx);
         assert_eq!(tight_pool.reserved_bytes(), 0);
     }
+
+    // Duplicate NULL-key build rows must raise a cardinality violation for Single join
+    // and preserve 3VL semantics for LeftMarkIn (NULL IN {NULL, 77} -> NULL, 77 -> true, 99 ->
+    // NULL).
+    let edge_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("m", DataType::Int64, true),
+    ]);
+    ref_ctx.register_memory(
+        "l_null",
+        edge_schema.clone(),
+        vec![row_batch(
+            &edge_schema,
+            &[
+                vec![
+                    ScalarValue::Null(DataType::Int64),
+                    ScalarValue::Null(DataType::Int64),
+                    ScalarValue::Null(DataType::Int64),
+                ],
+                vec![
+                    ScalarValue::Null(DataType::Int64),
+                    ScalarValue::Int64(77),
+                    ScalarValue::Int64(99),
+                ],
+            ],
+        )],
+    );
+    ref_ctx.register_memory(
+        "r_dup_null",
+        edge_schema.clone(),
+        vec![row_batch(
+            &edge_schema,
+            &[
+                vec![
+                    ScalarValue::Null(DataType::Int64),
+                    ScalarValue::Null(DataType::Int64),
+                ],
+                vec![ScalarValue::Null(DataType::Int64), ScalarValue::Int64(77)],
+            ],
+        )],
+    );
+    let single_dup = ref_ctx.query_logical_plan(
+        "SELECT l.m, (SELECT r.m FROM r_dup_null r WHERE r.k IS NOT DISTINCT FROM l.k) FROM l_null l",
+    ).unwrap();
+    let single_dup_phys = ref_ctx.physical_query_plan(&single_dup).unwrap();
+    let exec_ctx = ExecutionContext::local(&cfg, ref_ctx.catalog());
+    assert!(
+        execute_physical_plan(&single_dup_phys, &exec_ctx).is_err(),
+        "Single join with duplicate NULL-key build rows must fail cardinality check"
+    );
+
+    let mark_in_rows = collect_rows(
+        &ref_ctx,
+        "SELECT l.m, l.m IN (SELECT r.m FROM r_dup_null r WHERE r.k IS NOT DISTINCT FROM l.k) AS hit \
+         FROM l_null l ORDER BY l.m NULLS FIRST",
+    )
+    .rows;
+    assert_eq!(
+        mark_in_rows,
+        vec![
+            vec![
+                ScalarValue::Null(DataType::Int64),
+                ScalarValue::Null(DataType::Boolean),
+            ],
+            vec![ScalarValue::Int64(77), ScalarValue::Boolean(true)],
+            vec![ScalarValue::Int64(99), ScalarValue::Null(DataType::Boolean)],
+        ]
+    );
 }
