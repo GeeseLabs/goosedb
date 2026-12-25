@@ -50,25 +50,17 @@ pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
         }
         Statement::Exploratory(p) => is_read_only_query(p.0.input()),
         Statement::Query(q) => is_read_only_query(&q),
-        Statement::Explain {
-            statement, options, ..
-        } => {
-            if !options.analyze {
-                true
-            } else {
-                match *statement {
-                    Statement::Query(q) => is_read_only_query(&q),
-                    Statement::Sample(call) => {
-                        matches!(
-                            super::sample_options::bind_sample_call(&call).map_err(diagnostic)?,
-                            BoundSampleCall::Query(_)
-                        )
-                    }
-                    Statement::Exploratory(p) => is_read_only_query(p.0.input()),
-                    _ => false,
-                }
+        Statement::Explain { statement, .. } => match *statement {
+            Statement::Query(q) => is_read_only_query(&q),
+            Statement::Sample(call) => {
+                matches!(
+                    super::sample_options::bind_sample_call(&call).map_err(diagnostic)?,
+                    BoundSampleCall::Query(_)
+                )
             }
-        }
+            Statement::Exploratory(p) => is_read_only_query(p.0.input()),
+            _ => false,
+        },
         _ => false,
     };
     if !allowed {

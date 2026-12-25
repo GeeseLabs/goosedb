@@ -1390,28 +1390,32 @@ async fn pgwire_liveness_flush_reload_quotas_lexer_params_and_explain_dml() {
         .await;
     assert_eq!(rows(&replies), [["00123"]], "{replies:?}");
 
-    // 2. Non-ANALYZE EXPLAIN <DML> is allowed in read-only sessions and returns result rows
-    // via PGWire, while OPTIMIZE returns summary rows in read-write sessions.
+    // 2. Write-authorized `EXPLAIN DELETE` and `OPTIMIZE TABLE` stream plan/summary rows via
+    // PGWire, while read-only sessions still reject `EXPLAIN DELETE` / `EXPLAIN ANALYZE DELETE`
+    // (avoiding external side effects such as REST catalog `stage-create` during `EXPLAIN`).
     let create_sql = format!(
         "CREATE TABLE ev USING ICEBERG LOCATION '{}' AS SELECT 1 AS id",
         table_loc.display()
     );
     control.execute_sql(&create_sql, None).unwrap();
 
-    let mut ro = server.login("ro").await;
-    let explain_del = ro.query("EXPLAIN DELETE FROM ev WHERE id = 1").await;
+    let explain_del = rw.query("EXPLAIN DELETE FROM ev WHERE id = 1").await;
     assert!(
         !rows(&explain_del).is_empty(),
-        "read-only EXPLAIN DELETE must return plan rows via PGWire: {explain_del:?}"
+        "write-authorized EXPLAIN DELETE must return plan rows via PGWire: {explain_del:?}"
     );
-    let explain_analyze = ro
-        .query("EXPLAIN ANALYZE DELETE FROM ev WHERE id = 1")
-        .await;
-    assert_eq!(
-        sqlstate(&explain_analyze),
-        "42501",
-        "read-only EXPLAIN ANALYZE DELETE must still be denied: {explain_analyze:?}"
-    );
+    let mut ro = server.login("ro").await;
+    for denied_sql in [
+        "EXPLAIN DELETE FROM ev WHERE id = 1",
+        "EXPLAIN ANALYZE DELETE FROM ev WHERE id = 1",
+    ] {
+        let denied = ro.query(denied_sql).await;
+        assert_eq!(
+            sqlstate(&denied),
+            "42501",
+            "read-only {denied_sql} must be denied: {denied:?}"
+        );
+    }
 
     let opt_replies = rw.query("OPTIMIZE TABLE ev").await;
     assert!(
@@ -1420,24 +1424,54 @@ async fn pgwire_liveness_flush_reload_quotas_lexer_params_and_explain_dml() {
     );
 
     // 3. Monotonic recursion depth clamp: restricted/read-only client cannot disable recursion
-    // limit via `SET max_recursion_depth = 0`.
-    ro.query("SET max_recursion_depth = 0").await;
-    let infinite = ro
-        .query(
-            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT MAX(n) FROM r",
-        )
+    // limit via `SET max_recursion_depth = 0`, raise it to `u64::MAX`, or bypass via inline
+    // script `SET max_recursion_depth = 0; WITH RECURSIVE ...`.
+    for set_sql in [
+        "SET max_recursion_depth = 0",
+        "SET max_recursion_depth = 18446744073709551615",
+    ] {
+        ro.query(set_sql).await;
+        let infinite = ro
+            .query(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 20000) SELECT MAX(n) FROM r",
+            )
+            .await;
+        assert!(
+            infinite.iter().any(|r| r.kind == 'E'),
+            "restricted session after `{set_sql}` must still hit recursion ceiling: {infinite:?}"
+        );
+    }
+    let script_bypass = ro
+        .query("SET max_recursion_depth = 0; WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 20000) SELECT MAX(n) FROM r")
         .await;
     assert!(
-        infinite.iter().any(|r| r.kind == 'E'),
-        "restricted session with SET max_recursion_depth = 0 must still hit recursion ceiling: {infinite:?}"
+        script_bypass.iter().any(|r| r.kind == 'E'),
+        "inline script SET max_recursion_depth = 0 must not bypass recursion ceiling: {script_bypass:?}"
     );
 
-    // 4. Sending PGWire `Terminate ('X')` while a slow query is running cancels the job
-    // promptly instead of sleeping forever in `Wire::disconnected()`.
+    // 4a. Pipelining `[Query("SELECT 1"), Terminate]` in one write without closing the socket
+    // must complete `SELECT 1` and return its rows before closing (no false abort).
+    let mut pipelined = server.login("ro").await;
+    let mut pipe_bytes = frame('Q', &cstr("SELECT 1"));
+    pipe_bytes.extend_from_slice(&frame('X', &[]));
+    pipelined.send(&pipe_bytes).await;
+    let mut pipe_replies = Vec::new();
+    while let Some(reply) = pipelined.reply().await {
+        let done = reply.kind == 'Z';
+        pipe_replies.push(reply);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(rows(&pipe_replies), [["1"]], "{pipe_replies:?}");
+
+    // 4b. Sending PGWire `Terminate ('X')` AND closing the write half (EOF) while a slow query
+    // is running must cancel the job promptly instead of sleeping forever in `peek`.
     let mut victim = server.login("ro").await;
     victim.send(&frame('Q', &cstr("SELECT n FROM paced"))).await;
     active_jobs(&control, 1).await;
     victim.send(&frame('X', &[])).await;
+    drop(victim);
     active_jobs(&control, 0).await;
 
     // 5. Pipelined `Flush ('H')` without `Sync ('S')` must still observe server drain /

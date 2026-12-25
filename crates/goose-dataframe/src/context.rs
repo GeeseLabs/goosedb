@@ -273,6 +273,7 @@ pub struct SessionContext {
     statement_epoch: std::sync::atomic::AtomicU64,
     default_storage_credentials: goose_io::credentials::StorageCredentials,
     location_policy: goose_io::LocationPolicy,
+    max_recursion_ceiling: Option<u64>,
     sink_targets: HashMap<String, SinkTableTarget>,
     // SQL readers follow commits. Independent API snapshots have no entry.
     sink_origins: HashMap<String, registration::SinkOrigin>,
@@ -950,6 +951,7 @@ impl SessionContext {
             statement_epoch: Default::default(),
             default_storage_credentials: Default::default(),
             location_policy: Default::default(),
+            max_recursion_ceiling: None,
             sink_targets: HashMap::new(),
             sink_origins: HashMap::new(),
             table_storage: HashMap::new(),
@@ -1205,6 +1207,7 @@ impl SessionContext {
             statement_epoch: Default::default(),
             default_storage_credentials: self.default_storage_credentials.clone(),
             location_policy: self.location_policy.clone(),
+            max_recursion_ceiling: self.max_recursion_ceiling,
             sink_targets: self.sink_targets.clone(),
             sink_origins: self.sink_origins.clone(),
             table_storage: self.table_storage.clone(),
@@ -1424,8 +1427,23 @@ impl SessionContext {
         );
     }
 
+    /// Applies a monotonic recursion depth ceiling that SQL `SET` / `RESET max_recursion_depth`
+    /// cannot disable (`0`) or raise.
+    pub fn clamp_max_recursion_depth(&mut self, ceiling: u64) {
+        let cap = ceiling.max(1);
+        let eff = self.max_recursion_ceiling.map_or(cap, |cur| cur.min(cap));
+        self.max_recursion_ceiling = Some(eff);
+        if self.config.max_recursion_iterations == 0 || self.config.max_recursion_iterations > eff {
+            self.config.max_recursion_iterations = eff;
+        }
+    }
+
     pub fn set_max_recursion_depth(&mut self, limit: u64) {
-        self.config.max_recursion_iterations = limit;
+        self.config.max_recursion_iterations = match self.max_recursion_ceiling {
+            Some(cap) if limit == 0 => cap,
+            Some(cap) => limit.min(cap),
+            None => limit,
+        };
     }
 
     /// Overrides the workspace preference on a request-local session.

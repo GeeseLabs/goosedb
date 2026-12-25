@@ -304,22 +304,21 @@ impl Wire {
         Ok(Message(frame))
     }
 
-    /// Completes when the client sends `Terminate ('X')` or closes its write half (EOF).
-    /// Pipelined non-terminate requests are buffered into `self.input` without loss (up to
-    /// `MAX_LOOKAHEAD_BYTES`) so follow-up messages remain intact if the active query finishes.
+    /// Completes when the client closes its write half (TCP EOF) or errors.
+    /// Consumes up to `MAX_LOOKAHEAD_BYTES` into `self.input` (so a trailing `Terminate ('X')`
+    /// before socket close does not mask EOF), while preserving pipelined requests (such as
+    /// `[Query, Terminate]` sent before closing) intact in `self.input`.
     pub async fn disconnected(&mut self) {
+        let mut buf = [0_u8; READ_BYTES];
         loop {
-            if input_has_terminate(&self.input) {
-                return;
-            }
-            if self.input.len() >= MAX_LOOKAHEAD_BYTES {
+            let room = MAX_LOOKAHEAD_BYTES.saturating_sub(self.input.len());
+            if room == 0 {
                 std::future::pending::<()>().await;
             }
-            let room = MAX_LOOKAHEAD_BYTES - self.input.len();
-            self.input.reserve(room.min(READ_BYTES));
-            match self.stream.read_buf(&mut self.input).await {
+            let take = room.min(buf.len());
+            match self.stream.read(&mut buf[..take]).await {
                 Ok(0) | Err(_) => return,
-                Ok(_) => {}
+                Ok(n) => self.input.extend_from_slice(&buf[..n]),
             }
         }
     }
@@ -465,36 +464,4 @@ impl Formats {
             each => each.get(column).copied().unwrap_or(false),
         }
     }
-}
-
-/// Walks complete PGWire frames buffered in `buf`, returning true as soon as a
-/// `Terminate ('X')` message is encountered.
-fn input_has_terminate(buf: &[u8]) -> bool {
-    let mut offset = 0usize;
-    while buf.len().saturating_sub(offset) >= 5 {
-        let kind = buf[offset];
-        let len = i32::from_be_bytes([
-            buf[offset + 1],
-            buf[offset + 2],
-            buf[offset + 3],
-            buf[offset + 4],
-        ]);
-        if kind == b'X' && len == 4 {
-            return true;
-        }
-        let Ok(len) = usize::try_from(len) else {
-            return false;
-        };
-        if len < 4 {
-            return false;
-        }
-        let Some(next) = offset.checked_add(1).and_then(|o| o.checked_add(len)) else {
-            return false;
-        };
-        if next > buf.len() {
-            return false;
-        }
-        offset = next;
-    }
-    false
 }

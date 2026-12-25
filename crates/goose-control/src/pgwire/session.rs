@@ -345,6 +345,7 @@ impl<'a> Session<'a> {
             }
             let (kind, message) = self.wire.message(MAX_FRAME_BYTES).await?;
             if kind == b'X' {
+                self.wire.flush().await?;
                 return Ok(());
             }
             if self.skip_to_sync && kind != b'S' {

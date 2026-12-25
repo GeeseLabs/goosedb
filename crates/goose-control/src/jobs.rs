@@ -1725,8 +1725,13 @@ impl JobManager {
         }
     }
 
+    pub(crate) fn prune_expired_results(&self) {
+        self.results.prune_expired_files(&*self.store);
+    }
+
     fn maybe_run_throttled_prune(&self, control: &ControlPlane) {
         const PRUNE_INTERVAL_MS: u64 = 5_000;
+        let _context = control.global.enter();
         let now_ms = control.global.monotonic_ns() / 1_000_000;
         let prev = self.last_prune_ms.load(Ordering::Relaxed);
         if prev != 0 && now_ms.saturating_sub(prev) < PRUNE_INTERVAL_MS {
@@ -2615,6 +2620,13 @@ impl JobManager {
         if control.tenant.is_some() || req.tenant.is_default() {
             req.tenant = control.tenant();
         }
+        let mut workspace_recursion_ceiling = control
+            .catalog
+            .read_session()
+            .runtime_context()
+            .workspace_limits()
+            .max_recursion_depth
+            .filter(|&v| v > 0);
         if let Some(spec) = &req.workspace {
             let limits = goose_dataframe::context::workspace_limits(spec);
             req.limits.timeout_ms = ceiling(req.limits.timeout_ms, limits.timeout_ms);
@@ -2628,6 +2640,10 @@ impl JobManager {
                         .max_inflight_reads
                         .and_then(std::num::NonZeroU32::new),
                 )
+                .min();
+            workspace_recursion_ceiling = workspace_recursion_ceiling
+                .into_iter()
+                .chain(limits.max_recursion_depth.filter(|&v| v > 0))
                 .min();
         }
         let quota = &control.principal.quota;
@@ -2645,6 +2661,7 @@ impl JobManager {
                     .default_max_recursion_depth
                     .filter(|&v| v > 0),
             )
+            .chain(workspace_recursion_ceiling)
             .min();
         let restricted = req.read_only
             || control.jobs.options.read_only
@@ -2655,7 +2672,17 @@ impl JobManager {
             recursion_ceiling,
             restricted,
         );
-        control.session_overlay_with_tenant(req.tenant.clone())
+        let overlay = control.session_overlay_with_tenant(req.tenant.clone());
+        let effective_ceiling = recursion_ceiling
+            .or_else(|| restricted.then_some(DEFAULT_RESTRICTED_MAX_RECURSION_DEPTH));
+        if let Some(cap) = effective_ceiling {
+            overlay
+                .catalog
+                .write_state()
+                .session
+                .clamp_max_recursion_depth(cap);
+        }
+        overlay
     }
 
     fn configure_session(
@@ -2800,7 +2827,11 @@ impl JobManager {
         let _slot = self
             .exec_pool
             .acquire_sync_slot(flag.as_deref(), deadline)?;
-        self.run(control, &record.job_id, req, max_rows, false)
+        let res = self.run(control, &record.job_id, req, max_rows, false);
+        drop(_slot);
+        drop(_reservation);
+        self.results.prune_expired_files(&*self.store);
+        res
     }
     fn update_active(
         &self,
@@ -3139,10 +3170,11 @@ fn clamp_recursion_depth(
     ceiling: Option<u64>,
     restricted: bool,
 ) -> Option<u64> {
-    let cap = ceiling.filter(|&v| v > 0);
+    let cap = ceiling
+        .filter(|&v| v > 0)
+        .or_else(|| restricted.then_some(DEFAULT_RESTRICTED_MAX_RECURSION_DEPTH));
     match (requested, cap) {
         (Some(0), Some(cap)) => Some(cap),
-        (Some(0), None) if restricted => Some(DEFAULT_RESTRICTED_MAX_RECURSION_DEPTH),
         (Some(0), None) => Some(0),
         (Some(req), Some(cap)) => Some(req.min(cap)),
         (Some(req), None) => Some(req),

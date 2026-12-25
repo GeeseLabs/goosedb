@@ -91,6 +91,7 @@ impl WorkspaceLimits {
             || self.max_inflight_reads == Some(0)
             || self.max_cell_input_rows == Some(0)
             || self.max_cell_input_bytes == Some(0)
+            || self.max_recursion_depth == Some(0)
         {
             exn::bail!(IoError::invalid_sql(
                 "Workspace and source limits must be positive"

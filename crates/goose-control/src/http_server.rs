@@ -248,6 +248,7 @@ impl HttpControlServer {
                 }
                 _ = &mut sweep => {
                     self.control.jobs.uploads.prune();
+                    self.control.jobs.prune_expired_results();
                     sweep.set(http_delay(Duration::from_secs(60)));
                 }
                 _ = handlers.join_next(), if !handlers.is_empty() => {}

@@ -148,6 +148,7 @@ impl Principal {
             && self.quota.max_memory_bytes != Some(0)
             && self.quota.max_timeout_ms != Some(0)
             && self.quota.max_scan_bytes != Some(0)
+            && self.quota.max_recursion_depth != Some(0)
     }
 }
 
