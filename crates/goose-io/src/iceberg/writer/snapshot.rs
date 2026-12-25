@@ -191,6 +191,22 @@ pub(crate) fn validate_staged_partition_map(
     active_part_spec: Option<&PartitionSpec>,
     footer_stats: Option<&ParquetFooterStats>,
 ) -> exn::Result<(), IoError> {
+    validate_staged_partition_map_with_lookup(
+        partition_values,
+        active_schema,
+        active_schema,
+        active_part_spec,
+        footer_stats,
+    )
+}
+
+pub(crate) fn validate_staged_partition_map_with_lookup(
+    partition_values: &HashMap<String, Option<ScalarValue>>,
+    active_schema: &IcebergSchema,
+    partition_schema: &IcebergSchema,
+    active_part_spec: Option<&PartitionSpec>,
+    footer_stats: Option<&ParquetFooterStats>,
+) -> exn::Result<(), IoError> {
     let expected_part_fields = active_part_spec
         .map(|spec| spec.fields.as_slice())
         .unwrap_or_default();
@@ -216,7 +232,7 @@ pub(crate) fn validate_staged_partition_map(
     for pf in expected_part_fields {
         let raw = &partition_values[&pf.name];
         let sv = raw.as_ref().filter(|v| !v.is_null());
-        let resolved = pf.resolve(&active_schema.fields);
+        let resolved = pf.resolve(&partition_schema.fields);
         let normalized = match (sv, &resolved) {
             (Some(value), Some((_, _, target))) => Some(
                 crate::iceberg::manifest::normalize_partition_value(value, target)?,
@@ -240,6 +256,7 @@ pub(crate) fn validate_staged_partition_map(
         }
         if let (Some(stats), Some((source_field, transform, target))) = (footer_stats, resolved)
             && stats.record_count > 0
+            && active_schema.fields.iter().any(|f| f.id == source_field.id)
         {
             let null_count = stats.null_value_counts.get(&source_field.id).copied();
             if normalized.is_none() {

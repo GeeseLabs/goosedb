@@ -14,8 +14,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::collections::HashSet;
-use std::fmt::Write;
 use std::io::Read;
 use std::path::Path;
 
@@ -217,9 +215,10 @@ fn decimal_fixed_size(precision: u8) -> usize {
 
 fn partition_field_avro_type(pf: &PartitionField, ice_schema: &IcebergSchema) -> serde_json::Value {
     let tr = pf.transform.to_ascii_lowercase();
-    // The format defines the result of every temporal transform, `day` included, as an int.
-    // A catalog commit checks manifests against that type and rejects a date.
-    if matches!(tr.as_str(), "year" | "month" | "day" | "hour") || tr.starts_with("bucket[") {
+    if tr == "day" {
+        return serde_json::json!({"type": "int", "logicalType": "date"});
+    }
+    if matches!(tr.as_str(), "year" | "month" | "hour") || tr.starts_with("bucket[") {
         return serde_json::json!("int");
     }
     if let Some(f) = pf.source(&ice_schema.fields)
@@ -282,37 +281,6 @@ fn partition_field_avro_type(pf: &PartitionField, ice_schema: &IcebergSchema) ->
         };
     }
     serde_json::json!("string")
-}
-
-/// Reserve all logical names first so an escaped name cannot shadow a legal field.
-fn partition_avro_names(fields: &[PartitionField]) -> Vec<String> {
-    let mut used: HashSet<_> = fields.iter().map(|f| f.name.clone()).collect();
-    fields
-        .iter()
-        .map(|field| {
-            let mut name = String::new();
-            for ch in field.name.chars() {
-                if name.is_empty() && ch.is_ascii_digit() {
-                    name.push('_');
-                }
-                if ch.is_ascii_alphanumeric() || ch == '_' {
-                    name.push(ch);
-                } else {
-                    write!(name, "_x{:02X}", u32::from(ch)).unwrap();
-                }
-            }
-            if name.is_empty() {
-                name.push('_');
-            }
-            if name != field.name && !used.insert(name.clone()) {
-                write!(name, "_{}", field.field_id.unsigned_abs()).unwrap();
-                while !used.insert(name.clone()) {
-                    name.push('_');
-                }
-            }
-            name
-        })
-        .collect()
 }
 
 pub fn write_manifest_list_with_meta(
@@ -522,7 +490,9 @@ pub(crate) fn write_manifest_file_to_bytes_with_partition_schema(
     let fields = part_spec
         .map(|spec| spec.fields.as_slice())
         .unwrap_or_default();
-    let names = partition_avro_names(fields);
+    let names = goose_iceberg_spec::manifest::avro_partition_names(
+        fields.iter().map(|pf| (pf.field_id, pf.name.as_str())),
+    );
     let result_types: Vec<_> = fields
         .iter()
         .map(|field| {
@@ -597,15 +567,15 @@ pub(crate) fn write_manifest_file_to_bytes_with_partition_schema(
                 (Some(value), Some((target, stored))) => {
                     let value = normalize_partition_value(value, target)?;
                     match stored {
-                        Some(stored) => spec_raw::RawPartitionValue::Fixed(
-                            stored.encode(&value).ok_or_else(|| {
+                        Some(stored) => {
+                            encode_stored_partition_value(*stored, &value).ok_or_else(|| {
                                 IoError::invalid_sql(format!(
                                     "Invalid Iceberg partition value for field '{}' of type {}",
                                     pf.name,
                                     stored.name()
                                 ))
-                            })?,
-                        ),
+                            })?
+                        }
                         None => scalar_to_raw_partition(&value),
                     }
                 }
@@ -675,6 +645,23 @@ pub(super) fn identity_stored_type(
         .filter(|_| transform == PartitionTransform::Identity)
 }
 
+/// Encodes a stored-type partition value using its matching Avro physical wire type.
+/// `timestamp_ns` / `timestamptz_ns` use Avro `long` (`timestamp-nanos`), while `uuid` and
+/// `fixed[L]` use Avro `fixed`.
+pub(crate) fn encode_stored_partition_value(
+    stored: StoredType,
+    value: &ScalarValue,
+) -> Option<spec_raw::RawPartitionValue> {
+    let bytes = stored.encode(value)?;
+    match stored {
+        StoredType::TimestampNanos { .. } => {
+            let raw: [u8; 8] = bytes.try_into().ok()?;
+            Some(spec_raw::RawPartitionValue::Long(i64::from_le_bytes(raw)))
+        }
+        StoredType::Uuid | StoredType::Fixed(_) => Some(spec_raw::RawPartitionValue::Fixed(bytes)),
+    }
+}
+
 fn scalar_to_raw_partition(sv: &ScalarValue) -> spec_raw::RawPartitionValue {
     match sv {
         ScalarValue::Decimal128(v, precision, _) => {
@@ -740,6 +727,13 @@ pub(crate) fn resolve_file_row_ids(
 }
 
 pub fn read_manifest_file(path: &Path) -> exn::Result<Vec<ManifestEntry>, IoError> {
+    read_manifest_file_with_schemas(path, &[])
+}
+
+pub(crate) fn read_manifest_file_with_schemas(
+    path: &Path,
+    historical_schemas: &[IcebergSchema],
+) -> exn::Result<Vec<ManifestEntry>, IoError> {
     let mut file = crate::caching::hot_reader(path).map_err(|e| {
         IoError::data_corruption(format!("Failed to open manifest {}: {e}", path.display()))
     })?;
@@ -747,24 +741,33 @@ pub fn read_manifest_file(path: &Path) -> exn::Result<Vec<ManifestEntry>, IoErro
     file.read_to_end(&mut bytes).map_err(|e| {
         IoError::data_corruption(format!("Failed to read manifest {}: {e}", path.display()))
     })?;
-    parse_manifest_file_bytes(&bytes, &path.to_string_lossy())
+    parse_manifest_file_bytes_with_schemas(&bytes, &path.to_string_lossy(), historical_schemas)
 }
 
 pub fn read_manifest_file_from_store(
     store: &std::sync::Arc<dyn crate::ObjectStore>,
     key: &str,
 ) -> exn::Result<Vec<ManifestEntry>, IoError> {
-    let bytes = crate::caching::hot_bytes_from_store(store, key)?;
-    parse_manifest_file_bytes(&bytes, key)
+    read_manifest_file_from_store_with_schemas(store, key, &[])
 }
 
-pub(crate) fn read_manifest_file_at(
+pub(crate) fn read_manifest_file_from_store_with_schemas(
+    store: &std::sync::Arc<dyn crate::ObjectStore>,
+    key: &str,
+    historical_schemas: &[IcebergSchema],
+) -> exn::Result<Vec<ManifestEntry>, IoError> {
+    let bytes = crate::caching::hot_bytes_from_store(store, key)?;
+    parse_manifest_file_bytes_with_schemas(&bytes, key, historical_schemas)
+}
+
+pub(crate) fn read_manifest_file_at_with_schemas(
     store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
     key: &str,
+    historical_schemas: &[IcebergSchema],
 ) -> exn::Result<Vec<ManifestEntry>, IoError> {
     match store {
-        Some(st) => read_manifest_file_from_store(st, key),
-        None => read_manifest_file(Path::new(key)),
+        Some(st) => read_manifest_file_from_store_with_schemas(st, key, historical_schemas),
+        None => read_manifest_file_with_schemas(Path::new(key), historical_schemas),
     }
 }
 
@@ -789,22 +792,46 @@ pub(super) fn map_manifest_files<T: Send + Sync>(
     keys: Vec<String>,
     map: impl Fn(Vec<ManifestEntry>) -> exn::Result<T, IoError> + Sync,
 ) -> exn::Result<Vec<T>, IoError> {
+    map_manifest_files_with_schemas(store, keys, &[], map)
+}
+
+pub(super) fn map_manifest_files_with_schemas<T: Send + Sync>(
+    store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
+    keys: Vec<String>,
+    historical_schemas: &[IcebergSchema],
+    map: impl Fn(Vec<ManifestEntry>) -> exn::Result<T, IoError> + Sync,
+) -> exn::Result<Vec<T>, IoError> {
     if keys.len() <= 1 {
         return keys
             .iter()
-            .map(|key| map(read_manifest_file_at(store, key)?))
+            .map(|key| {
+                map(read_manifest_file_at_with_schemas(
+                    store,
+                    key,
+                    historical_schemas,
+                )?)
+            })
             .collect();
     }
     if let Some(store) = store {
         return read_remote_manifests(store, keys, |bytes, key| {
-            map(parse_manifest_file_bytes(bytes, key)?)
+            map(parse_manifest_file_bytes_with_schemas(
+                bytes,
+                key,
+                historical_schemas,
+            )?)
         });
     }
     crate::parquet_reader::metadata::try_map(
         &keys,
         crate::object_store::meta_pipeline::metadata_decode_threads(keys.len()),
         || (),
-        |key, ()| map(read_manifest_file(Path::new(key))?),
+        |key, ()| {
+            map(read_manifest_file_with_schemas(
+                Path::new(key),
+                historical_schemas,
+            )?)
+        },
     )
 }
 
@@ -829,13 +856,14 @@ pub(crate) async fn fetch_snapshot_manifest_bytes_async(
     }
 }
 
-pub(crate) fn parse_snapshot_manifest_bytes(
+pub(crate) fn parse_snapshot_manifest_bytes_with_schemas(
     bytes: &[u8],
     key: &str,
     manifest: &ManifestListEntry,
     check_entry_count: bool,
+    historical_schemas: &[IcebergSchema],
 ) -> exn::Result<Vec<ManifestEntry>, IoError> {
-    let mut entries = parse_manifest_file_bytes(bytes, key)?;
+    let mut entries = parse_manifest_file_bytes_with_schemas(bytes, key, historical_schemas)?;
     if check_entry_count {
         check_manifest_entry_count(key, manifest, &entries)?;
     }
@@ -849,6 +877,16 @@ pub(crate) fn read_snapshot_manifest_at(
     manifest: &ManifestListEntry,
     expected_bytes: Option<usize>,
 ) -> exn::Result<Vec<ManifestEntry>, IoError> {
+    read_snapshot_manifest_at_with_schemas(store, key, manifest, expected_bytes, &[])
+}
+
+pub(crate) fn read_snapshot_manifest_at_with_schemas(
+    store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
+    key: &str,
+    manifest: &ManifestListEntry,
+    expected_bytes: Option<usize>,
+    historical_schemas: &[IcebergSchema],
+) -> exn::Result<Vec<ManifestEntry>, IoError> {
     let mut entries = match (expected_bytes, store) {
         (Some(size), Some(store)) => {
             let bytes = crate::object_store::admitted_range(store, key, 0, size)?;
@@ -858,7 +896,8 @@ pub(crate) fn read_snapshot_manifest_at(
                     bytes.len()
                 )));
             }
-            let entries = parse_manifest_file_bytes(bytes.as_ref(), key)?;
+            let entries =
+                parse_manifest_file_bytes_with_schemas(bytes.as_ref(), key, historical_schemas)?;
             check_manifest_entry_count(key, manifest, &entries)?;
             entries
         }
@@ -874,9 +913,9 @@ pub(crate) fn read_snapshot_manifest_at(
             file.take(size as u64)
                 .read_to_end(&mut bytes)
                 .map_err(invalid)?;
-            parse_manifest_file_bytes(&bytes, key)?
+            parse_manifest_file_bytes_with_schemas(&bytes, key, historical_schemas)?
         }
-        (None, _) => read_manifest_file_at(store, key)?,
+        (None, _) => read_manifest_file_at_with_schemas(store, key, historical_schemas)?,
     };
     resolve_file_row_ids(&mut entries, manifest.content, manifest.first_row_id)?;
     Ok(entries)
@@ -915,6 +954,14 @@ pub(crate) fn parse_manifest_file_bytes(
     bytes: &[u8],
     label: &str,
 ) -> exn::Result<Vec<ManifestEntry>, IoError> {
+    parse_manifest_file_bytes_with_schemas(bytes, label, &[])
+}
+
+pub(crate) fn parse_manifest_file_bytes_with_schemas(
+    bytes: &[u8],
+    label: &str,
+    historical_schemas: &[IcebergSchema],
+) -> exn::Result<Vec<ManifestEntry>, IoError> {
     let label = crate::redact_uri(label);
     let (header, raw_entries) = spec_raw::decode_manifest(bytes)
         .map_err(|e| IoError::data_corruption(format!("Failed to parse manifest {label}: {e}")))?;
@@ -932,6 +979,8 @@ pub(crate) fn parse_manifest_file_bytes(
             .map(|raw| serde_json::from_slice(raw))
             .transpose()
             .map_err(|e| IoError::data_corruption(format!("Invalid manifest {label}: {e}")))?;
+        let mut ordered_historical: Vec<&IcebergSchema> = historical_schemas.iter().collect();
+        ordered_historical.sort_by_key(|s| std::cmp::Reverse(s.schema_id));
         let fields: Vec<PartitionField> = if header
             .metadata
             .get("format-version")
@@ -949,10 +998,20 @@ pub(crate) fn parse_manifest_file_bytes(
             let result_type = schema
                 .as_ref()
                 .and_then(|s| field.resolve(&s.fields))
+                .or_else(|| {
+                    ordered_historical
+                        .iter()
+                        .find_map(|s| field.resolve(&s.fields))
+                })
                 .map(|(_, _, ty)| ty);
             let stored = schema
                 .as_ref()
                 .and_then(|s| field.source(&s.fields))
+                .or_else(|| {
+                    ordered_historical
+                        .iter()
+                        .find_map(|s| field.source(&s.fields))
+                })
                 .zip(transform)
                 .and_then(|(source, transform)| identity_stored_type(source, transform));
             let name = header

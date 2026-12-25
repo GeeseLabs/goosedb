@@ -33,6 +33,7 @@ mod remote;
 pub(crate) mod schema;
 pub(crate) mod snapshot;
 pub(crate) use snapshot::validate_staged_partition_map;
+pub(crate) use snapshot::validate_staged_partition_map_with_lookup;
 pub(crate) mod stats;
 
 use std::collections::HashMap;

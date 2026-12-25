@@ -37,7 +37,7 @@ use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::map_manifest_files;
 use crate::iceberg::manifest::read_manifest_list_at;
-use crate::iceberg::manifest::read_snapshot_manifest_at;
+use crate::iceberg::manifest::read_snapshot_manifest_at_with_schemas;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
@@ -244,7 +244,13 @@ fn merge_candidates(
     let mut existing = Vec::new();
     for m in manifests.extract_if(.., |m| eligible(m)).take(FAN_IN) {
         let key = resolve_iceberg_location(table_dir, Some(&metadata.location), &m.manifest_path);
-        let entries = read_snapshot_manifest_at(store, &key, &m, Some(m.manifest_length as usize))?;
+        let entries = read_snapshot_manifest_at_with_schemas(
+            store,
+            &key,
+            &m,
+            Some(m.manifest_length as usize),
+            &metadata.schemas,
+        )?;
         let key = crate::redact_uri(&key);
         if entries.len() as i64
             != i64::from(m.added_files_count) + i64::from(m.existing_files_count)

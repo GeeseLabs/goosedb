@@ -64,7 +64,7 @@ use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::manifest::read_manifest_list_at;
-use crate::iceberg::manifest::read_snapshot_manifest_at;
+use crate::iceberg::manifest::read_snapshot_manifest_at_with_schemas;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
@@ -1480,8 +1480,13 @@ impl IcebergTableSource {
         self.storage_credentials
             .location_policy()
             .check_read_path(&m_key)?;
-        let entries =
-            read_snapshot_manifest_at(self.store.as_ref(), &m_key, manifest, expected_bytes)?;
+        let entries = read_snapshot_manifest_at_with_schemas(
+            self.store.as_ref(),
+            &m_key,
+            manifest,
+            expected_bytes,
+            &self.all_schemas,
+        )?;
         self.build_parsed_manifest(manifest_idx, entries)
     }
 

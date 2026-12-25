@@ -32,7 +32,7 @@ use goose_vector::Vector;
 use crate::error::IoError;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::read_manifest_list_at;
-use crate::iceberg::manifest::read_snapshot_manifest_at;
+use crate::iceberg::manifest::read_snapshot_manifest_at_with_schemas;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
@@ -312,7 +312,13 @@ impl IcebergTableSource {
                 Some(self.table_location()),
                 &manifest.manifest_path,
             );
-            let entries = read_snapshot_manifest_at(self.object_store(), &m_key, manifest, None)?;
+            let entries = read_snapshot_manifest_at_with_schemas(
+                self.object_store(),
+                &m_key,
+                manifest,
+                None,
+                &metadata.schemas,
+            )?;
             for entry in entries {
                 if entry.status == 2 {
                     continue;
@@ -416,7 +422,13 @@ impl IcebergTableSource {
                 Some(self.table_location()),
                 &manifest.manifest_path,
             );
-            let entries = read_snapshot_manifest_at(self.object_store(), &m_key, manifest, None)?;
+            let entries = read_snapshot_manifest_at_with_schemas(
+                self.object_store(),
+                &m_key,
+                manifest,
+                None,
+                &metadata.schemas,
+            )?;
             for entry in entries {
                 if entry.status == 2 {
                     continue;

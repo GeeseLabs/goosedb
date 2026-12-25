@@ -538,3 +538,437 @@ fn garbage_collection_requires_readable_references_and_preserves_statistics() {
     assert!(!expired_staging.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn resolve_local_uri(table_dir: &std::path::Path, raw: &str) -> std::path::PathBuf {
+    let no_scheme = raw.strip_prefix("file://").unwrap_or(raw);
+    let trimmed = no_scheme
+        .strip_prefix(&format!("{}/", table_dir.to_string_lossy()))
+        .unwrap_or(no_scheme);
+    let p = std::path::Path::new(trimmed);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        table_dir.join(p)
+    }
+}
+
+fn validate_table_with_spec(table_dir: &std::path::Path) {
+    let hint = std::fs::read_to_string(table_dir.join("metadata/version-hint.text")).unwrap();
+    let ver = hint.trim();
+    let meta_path = table_dir.join(format!("metadata/v{ver}.metadata.json"));
+    let meta_bytes = std::fs::read(&meta_path).unwrap();
+    let table = goose_iceberg_spec::TableMetadata::parse(&meta_bytes).unwrap();
+    let snap = table.current().unwrap();
+    let ml_bytes = std::fs::read(resolve_local_uri(table_dir, &snap.manifest_list)).unwrap();
+    let mlist = goose_iceberg_spec::manifest::decode_list(snap, &ml_bytes).unwrap();
+    let manifest_bytes: std::collections::BTreeMap<String, Vec<u8>> = mlist
+        .iter()
+        .map(|m| {
+            let b = std::fs::read(resolve_local_uri(table_dir, &m.manifest_path)).unwrap();
+            (m.manifest_path.clone(), b)
+        })
+        .collect();
+    let decoded =
+        goose_iceberg_spec::manifest::decode(&table, snap, &ml_bytes, &manifest_bytes).unwrap();
+    assert!(!decoded.is_empty());
+}
+
+fn append_batch_with_partitions(
+    table_dir: &std::path::Path,
+    schema: &Arc<Schema>,
+    batch: &RowVector,
+    partitions: Vec<goose_ir::PartitionConfig>,
+    run: &str,
+) {
+    let mut cfg = SinkConfig::new(table_dir);
+    cfg.format = SinkFormat::Iceberg;
+    cfg.write_mode = SinkWriteMode::Append;
+    cfg.iceberg_partitions = partitions;
+    let staging = staging_dir_for(table_dir, run);
+    let mut w = DriverSinkWriter::new(cfg.clone(), (**schema).clone(), &staging, 0, 0).unwrap();
+    w.write_batch(batch).unwrap();
+    let out = w.finish().unwrap();
+    commit_sink(&cfg, schema, vec![out]).unwrap();
+}
+
+fn append_batch_with_spec(
+    table_dir: &std::path::Path,
+    schema: &Arc<Schema>,
+    batch: &RowVector,
+    run: &str,
+) {
+    append_batch_with_partitions(table_dir, schema, batch, Vec::new(), run);
+}
+
+fn upgrade_v2_table_to_v3(table_dir: &std::path::Path) {
+    let hint = std::fs::read_to_string(table_dir.join("metadata/version-hint.text")).unwrap();
+    let ver = hint.trim();
+    let meta_path = table_dir.join(format!("metadata/v{ver}.metadata.json"));
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    doc["format-version"] = json!(3);
+    doc["next-row-id"] = json!(0);
+    std::fs::write(&meta_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+}
+
+fn create_v2_two_file_table(table_dir: &std::path::Path) -> Arc<Schema> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("region", DataType::Utf8, false),
+        Field::new("amount", DataType::Float64, false),
+    ]));
+    IcebergTableWriter::create_empty_table_location(
+        table_dir.to_str().unwrap(),
+        &schema,
+        &[],
+        2,
+        false,
+        &goose_io::credentials::StorageCredentials::default(),
+    )
+    .unwrap();
+    for (i, (start, count)) in [(1, 3), (10, 4)].into_iter().enumerate() {
+        append_batch_with_spec(
+            table_dir,
+            &schema,
+            &make_sales_batch(&schema, start, count),
+            &format!("v2_init_{i}"),
+        );
+    }
+    schema
+}
+
+#[test]
+fn v2_to_v3_upgrade_row_lineage_no_collision_across_rewrite_dml_and_optimize() {
+    // 1. `rewrite_manifests` on an upgraded v2->v3 table spanning 2 partition specs (3 manifests ->
+    //    2 manifests).
+    let dir_rw = TestDir::new("v2_v3_rewrite");
+    let tbl_rw = dir_rw.path().join("tbl");
+    let schema = create_v2_two_file_table(&tbl_rw);
+    goose_io::iceberg::writer::alter_table(
+        tbl_rw.to_str().unwrap(),
+        &goose_ir::TableChange::AddPartitionField {
+            column: goose_ir::ColumnName {
+                name: "region".into(),
+                quoted: false,
+            },
+            transform: goose_ir::PartitionTransform::Identity,
+            name: None,
+        },
+        &goose_ir::SinkOptions::default(),
+        &goose_io::credentials::StorageCredentials::default(),
+    )
+    .unwrap();
+    append_batch_with_partitions(
+        &tbl_rw,
+        &schema,
+        &make_sales_batch(&schema, 50, 5),
+        vec![goose_ir::PartitionConfig {
+            source_col: "region".into(),
+            partition_field_name: "region".into(),
+            transform: goose_ir::PartitionTransform::Identity,
+        }],
+        "v2_spec1",
+    );
+    upgrade_v2_table_to_v3(&tbl_rw);
+
+    let rw_report = goose_io::rewrite_manifests(&tbl_rw, 1 << 20).unwrap();
+    assert!(rw_report.committed);
+    assert_eq!(rw_report.manifests_after, 2);
+    let meta_rw = goose_io::IcebergTableMetadata::load_from_table_dir(&tbl_rw).unwrap();
+    assert_eq!(meta_rw.next_row_id, Some(12));
+    let snap_rw = meta_rw.resolve_snapshot(None).unwrap().unwrap();
+    assert_eq!(snap_rw.first_row_id, Some(0));
+    assert_eq!(snap_rw.added_rows, Some(12));
+    validate_table_with_spec(&tbl_rw);
+
+    // Subsequent append after rewrite_manifests must allocate starting at 12 without colliding.
+    append_batch_with_partitions(
+        &tbl_rw,
+        &schema,
+        &make_sales_batch(&schema, 100, 2),
+        vec![goose_ir::PartitionConfig {
+            source_col: "region".into(),
+            partition_field_name: "region".into(),
+            transform: goose_ir::PartitionTransform::Identity,
+        }],
+        "v3_post_rw",
+    );
+    let meta_rw2 = goose_io::IcebergTableMetadata::load_from_table_dir(&tbl_rw).unwrap();
+    assert_eq!(meta_rw2.next_row_id, Some(14));
+    validate_table_with_spec(&tbl_rw);
+
+    // 2. Puffin DV row-level DML directly on an upgraded v2->v3 table + subsequent append.
+    let dir_dml = TestDir::new("v2_v3_dml");
+    let tbl_dml = dir_dml.path().join("tbl");
+    let _ = create_v2_two_file_table(&tbl_dml);
+    upgrade_v2_table_to_v3(&tbl_dml);
+    let meta_pre = goose_io::IcebergTableMetadata::load_from_table_dir(&tbl_dml).unwrap();
+    let base_snap = meta_pre.current_snapshot_id.unwrap();
+    let snap_pre = meta_pre.resolve_snapshot(Some(base_snap)).unwrap().unwrap();
+    let ml_pre = goose_io::iceberg::manifest::read_manifest_list(&resolve_local_uri(
+        &tbl_dml,
+        &snap_pre.manifest_list,
+    ))
+    .unwrap();
+    let entries_pre = goose_io::iceberg::manifest::read_manifest_file(&resolve_local_uri(
+        &tbl_dml,
+        &ml_pre[0].manifest_path,
+    ))
+    .unwrap();
+    let target_fp = entries_pre[0].data_file.file_path.clone();
+    let mut req = goose_io::iceberg::IcebergDmlRequest::new(base_snap);
+    req.policy.cow_rewrite_ratio = 1.0; // Force sparse Puffin DV so all 7 v2 rows stay EXISTING.
+    req.deleted_positions.insert(target_fp.clone(), vec![0]);
+    let dml_report = goose_io::iceberg::commit_iceberg_dml_location(
+        tbl_dml.to_str().unwrap(),
+        req,
+        &goose_io::credentials::StorageCredentials::default(),
+    )
+    .unwrap();
+    assert!(
+        dml_report.committed
+            && dml_report.deleted_rows == 1
+            && dml_report.dv_files_written == 1
+            && dml_report.cow_files_rewritten == 0
+    );
+    let meta_dml = goose_io::IcebergTableMetadata::load_from_table_dir(&tbl_dml).unwrap();
+    assert_eq!(meta_dml.next_row_id, Some(7));
+    validate_table_with_spec(&tbl_dml);
+
+    append_batch_with_spec(
+        &tbl_dml,
+        &schema,
+        &make_sales_batch(&schema, 200, 2),
+        "v3_post_dml",
+    );
+    let meta_dml2 = goose_io::IcebergTableMetadata::load_from_table_dir(&tbl_dml).unwrap();
+    assert_eq!(meta_dml2.next_row_id, Some(9));
+    validate_table_with_spec(&tbl_dml);
+
+    // 2b. CoW Parquet rewrite DML directly on an upgraded v2->v3 table (1/3 = 33% >= 20%):
+    // 4 untouched EXISTING rows + 2 new CoW ADDED rows = 6 allocated row IDs.
+    let dir_cow = TestDir::new("v2_v3_dml_cow");
+    let tbl_cow = dir_cow.path().join("tbl");
+    let _ = create_v2_two_file_table(&tbl_cow);
+    upgrade_v2_table_to_v3(&tbl_cow);
+    let meta_cow_pre = goose_io::IcebergTableMetadata::load_from_table_dir(&tbl_cow).unwrap();
+    let base_cow = meta_cow_pre.current_snapshot_id.unwrap();
+    let snap_cow = meta_cow_pre
+        .resolve_snapshot(Some(base_cow))
+        .unwrap()
+        .unwrap();
+    let ml_cow = goose_io::iceberg::manifest::read_manifest_list(&resolve_local_uri(
+        &tbl_cow,
+        &snap_cow.manifest_list,
+    ))
+    .unwrap();
+    let entries_cow = goose_io::iceberg::manifest::read_manifest_file(&resolve_local_uri(
+        &tbl_cow,
+        &ml_cow[0].manifest_path,
+    ))
+    .unwrap();
+    let mut cow_req = goose_io::iceberg::IcebergDmlRequest::new(base_cow);
+    cow_req
+        .deleted_positions
+        .insert(entries_cow[0].data_file.file_path.clone(), vec![0]);
+    let cow_report = goose_io::iceberg::commit_iceberg_dml_location(
+        tbl_cow.to_str().unwrap(),
+        cow_req,
+        &goose_io::credentials::StorageCredentials::default(),
+    )
+    .unwrap();
+    assert!(cow_report.committed && cow_report.cow_files_rewritten == 1);
+    let meta_cow = goose_io::IcebergTableMetadata::load_from_table_dir(&tbl_cow).unwrap();
+    assert_eq!(meta_cow.next_row_id, Some(6));
+    validate_table_with_spec(&tbl_cow);
+
+    // 3. `OPTIMIZE` on an upgraded v2->v3 table with both untouched EXISTING and compacted ADDED
+    //    files.
+    let dir_opt = TestDir::new("v2_v3_optimize");
+    let tbl_opt = dir_opt.path().join("tbl");
+    let _ = create_v2_two_file_table(&tbl_opt);
+    // Add one larger file (200 rows) that remains untouched while the two tiny files compact.
+    append_batch_with_spec(
+        &tbl_opt,
+        &schema,
+        &make_sales_batch(&schema, 1000, 200),
+        "v2_big",
+    );
+    upgrade_v2_table_to_v3(&tbl_opt);
+
+    let cfg = DataCompactionConfig {
+        min_file_size_bytes: 2_000,
+        target_file_size_bytes: 1 << 20,
+        min_input_files: 2,
+        ..Default::default()
+    };
+    let plan = plan_data_compaction(&tbl_opt, &cfg).unwrap();
+    assert_eq!(plan.groups.len(), 1);
+    let opt_report = compact(&plan, &cfg);
+    assert!(opt_report.committed);
+    let meta_opt = goose_io::IcebergTableMetadata::load_from_table_dir(&tbl_opt).unwrap();
+    assert_eq!(meta_opt.next_row_id, Some(207));
+    validate_table_with_spec(&tbl_opt);
+}
+
+#[test]
+fn partition_evolution_drop_column_allows_rewrite_compaction_and_dml() {
+    let dir = TestDir::new("part_evol_drop_col");
+    let tbl = dir.path().join("tbl");
+    let creds = goose_io::credentials::StorageCredentials::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("region-code", DataType::Utf8, true),
+        Field::new("ts", DataType::TimestampMicros, true),
+    ]));
+    IcebergTableWriter::create_empty_table_location(
+        tbl.to_str().unwrap(),
+        &schema,
+        &["region-code".to_owned()],
+        3,
+        false,
+        &creds,
+    )
+    .unwrap();
+    goose_io::iceberg::writer::alter_table(
+        tbl.to_str().unwrap(),
+        &goose_ir::TableChange::AddPartitionField {
+            column: goose_ir::ColumnName {
+                name: "ts".into(),
+                quoted: false,
+            },
+            transform: goose_ir::PartitionTransform::Day,
+            name: None,
+        },
+        &goose_ir::SinkOptions::default(),
+        &creds,
+    )
+    .unwrap();
+
+    let batch = |start: i32| {
+        RowVector::new(
+            Arc::clone(&schema),
+            vec![
+                Vector::from_scalars(
+                    &DataType::Int32,
+                    &[ScalarValue::Int32(start), ScalarValue::Int32(start + 1)],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Utf8,
+                    &[
+                        ScalarValue::Utf8("us-east".into()),
+                        ScalarValue::Utf8("us-east".into()),
+                    ],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::TimestampMicros,
+                    &[
+                        ScalarValue::TimestampMicros(1_700_000_000_000_000),
+                        ScalarValue::TimestampMicros(1_700_000_000_000_000),
+                    ],
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+    let initial_partitions = vec![
+        goose_ir::PartitionConfig {
+            source_col: "region-code".into(),
+            partition_field_name: "region-code".into(),
+            transform: goose_ir::PartitionTransform::Identity,
+        },
+        goose_ir::PartitionConfig {
+            source_col: "ts".into(),
+            partition_field_name: "ts_day".into(),
+            transform: goose_ir::PartitionTransform::Day,
+        },
+    ];
+    for (i, start) in [1, 10].into_iter().enumerate() {
+        append_batch_with_partitions(
+            &tbl,
+            &schema,
+            &batch(start),
+            initial_partitions.clone(),
+            &format!("part_init_{i}"),
+        );
+    }
+
+    // Evolve partition spec to unpartitioned and DROP both historical partition columns.
+    for change in [
+        goose_ir::TableChange::DropPartitionField(goose_ir::ColumnName {
+            name: "region-code".into(),
+            quoted: false,
+        }),
+        goose_ir::TableChange::DropPartitionField(goose_ir::ColumnName {
+            name: "ts_day".into(),
+            quoted: false,
+        }),
+        goose_ir::TableChange::DropColumn {
+            name: goose_ir::ColumnName {
+                name: "region-code".into(),
+                quoted: false,
+            },
+            if_exists: false,
+        },
+        goose_ir::TableChange::DropColumn {
+            name: goose_ir::ColumnName {
+                name: "ts".into(),
+                quoted: false,
+            },
+            if_exists: false,
+        },
+    ] {
+        assert!(
+            goose_io::iceberg::writer::alter_table(
+                tbl.to_str().unwrap(),
+                &change,
+                &goose_ir::SinkOptions::default(),
+                &creds,
+            )
+            .unwrap()
+        );
+    }
+
+    // 1. REWRITE MANIFESTS must succeed on old-spec files whose source columns were dropped.
+    let rw = goose_io::rewrite_manifests(&tbl, 1 << 20).unwrap();
+    assert!(rw.committed);
+    validate_table_with_spec(&tbl);
+
+    // 2. Puffin DV row-level DELETE must succeed on old-spec files after DROP COLUMN.
+    let meta = goose_io::IcebergTableMetadata::load_from_table_dir(&tbl).unwrap();
+    let snap_id = meta.current_snapshot_id.unwrap();
+    let snap = meta.resolve_snapshot(Some(snap_id)).unwrap().unwrap();
+    let ml = goose_io::iceberg::manifest::read_manifest_list(&resolve_local_uri(
+        &tbl,
+        &snap.manifest_list,
+    ))
+    .unwrap();
+    let entries = goose_io::iceberg::manifest::read_manifest_file(&resolve_local_uri(
+        &tbl,
+        &ml[0].manifest_path,
+    ))
+    .unwrap();
+    let mut req = goose_io::iceberg::IcebergDmlRequest::new(snap_id);
+    req.deleted_positions
+        .insert(entries[0].data_file.file_path.clone(), vec![0]);
+    let dml =
+        goose_io::iceberg::commit_iceberg_dml_location(tbl.to_str().unwrap(), req, &creds).unwrap();
+    assert!(dml.committed && dml.deleted_rows == 1);
+    validate_table_with_spec(&tbl);
+
+    // 3. OPTIMIZE (compaction) must succeed on old-spec files after DROP COLUMN + DV delete.
+    let cfg = DataCompactionConfig {
+        min_file_size_bytes: 1 << 20,
+        target_file_size_bytes: 1 << 20,
+        min_input_files: 2,
+        ..Default::default()
+    };
+    let plan = plan_data_compaction(&tbl, &cfg).unwrap();
+    assert_eq!(plan.groups.len(), 1);
+    let rep = compact(&plan, &cfg);
+    assert!(rep.committed);
+    validate_table_with_spec(&tbl);
+}
