@@ -65,6 +65,25 @@ pub struct DmlStagingMetadata {
     partition_spec: Option<PartitionSpec>,
 }
 
+fn check_dml_location_write_policy(
+    location: &str,
+    credentials: &StorageCredentials,
+) -> exn::Result<(), IoError> {
+    if crate::is_remote_uri(location) {
+        let canonical = crate::canonicalize_remote_uri(location)?;
+        credentials.location_policy().check_write_path(&canonical)?;
+    } else {
+        let local = crate::opendal_store::local_path_from_location(location)?;
+        credentials
+            .location_policy()
+            .check_concrete_read_path(&local.to_string_lossy())?;
+        credentials
+            .location_policy()
+            .check_write_path(&local.join("metadata").to_string_lossy())?;
+    }
+    Ok(())
+}
+
 impl DmlStagingMetadata {
     /// Constructs staging metadata from loaded [`IcebergTableMetadata`].
     pub fn from_metadata(meta: &IcebergTableMetadata) -> exn::Result<Self, IoError> {
@@ -93,15 +112,11 @@ impl DmlStagingMetadata {
         credentials: &StorageCredentials,
         write_origin: &WriteOriginWire,
     ) -> exn::Result<Self, IoError> {
+        check_dml_location_write_policy(location, credentials)?;
         let backend = if crate::is_remote_uri(location) {
             let canonical = crate::canonicalize_remote_uri(location)?;
-            credentials.location_policy().check_write_path(&canonical)?;
             CompactBackend::from_location(&canonical, credentials)?
         } else {
-            let local = crate::opendal_store::local_path_from_location(location)?;
-            credentials
-                .location_policy()
-                .check_write_path(&local.to_string_lossy())?;
             CompactBackend::from_location(location, credentials)?
         };
         let loaded = backend.load_for_write("No Iceberg table found", write_origin)?;
@@ -116,7 +131,7 @@ impl DmlStagingMetadata {
         credentials: &StorageCredentials,
         write_origin: &WriteOriginWire,
     ) -> exn::Result<Self, IoError> {
-        credentials.location_policy().check_write_path(location)?;
+        check_dml_location_write_policy(location, credentials)?;
         let backend = CompactBackend::from_catalog(location, target.into(), credentials)?;
         let loaded = backend.load_for_write("No Iceberg table found", write_origin)?;
         Self::from_metadata(&loaded.metadata)
@@ -135,11 +150,35 @@ impl DmlStagingMetadata {
     }
 }
 
+/// Ownership handle for a temporary DML staging directory, cleaning up automatically on drop.
+#[derive(Debug)]
+enum StagingDirOwner {
+    Local(PathBuf),
+    Temp(tempfile::TempDir),
+}
+
+impl StagingDirOwner {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Local(dir) => dir,
+            Self::Temp(temp) => temp.path(),
+        }
+    }
+}
+
+impl Drop for StagingDirOwner {
+    fn drop(&mut self) {
+        if let Self::Local(dir) = self {
+            crate::sink::cleanup_staging_dir(dir);
+        }
+    }
+}
+
 /// RAII container owning temporary staged DML Parquet files and cleaning up their staging
 /// directory on drop.
 #[derive(Debug)]
 pub struct StagedDmlFiles {
-    staging_dir: Option<PathBuf>,
+    staging_dir: Option<StagingDirOwner>,
     files: Vec<IcebergStagedFile>,
 }
 
@@ -151,17 +190,9 @@ impl StagedDmlFiles {
     pub fn into_files_with_guard(mut self) -> (Vec<IcebergStagedFile>, StagedDmlGuard) {
         let files = std::mem::take(&mut self.files);
         let guard = StagedDmlGuard {
-            staging_dir: self.staging_dir.take(),
+            _staging_dir: self.staging_dir.take(),
         };
         (files, guard)
-    }
-}
-
-impl Drop for StagedDmlFiles {
-    fn drop(&mut self) {
-        if let Some(dir) = self.staging_dir.take() {
-            crate::sink::cleanup_staging_dir(&dir);
-        }
     }
 }
 
@@ -169,15 +200,7 @@ impl Drop for StagedDmlFiles {
 /// [`crate::iceberg::IcebergDmlRequest`].
 #[derive(Debug)]
 pub struct StagedDmlGuard {
-    staging_dir: Option<PathBuf>,
-}
-
-impl Drop for StagedDmlGuard {
-    fn drop(&mut self) {
-        if let Some(dir) = self.staging_dir.take() {
-            crate::sink::cleanup_staging_dir(&dir);
-        }
-    }
+    _staging_dir: Option<StagingDirOwner>,
 }
 
 fn append_partition_key_bytes(out: &mut Vec<u8>, value: Option<&ScalarValue>) {
@@ -307,9 +330,19 @@ pub fn stage_dml_batches_to_parquet(
     target_location: &str,
     credentials: &StorageCredentials,
 ) -> exn::Result<StagedDmlFiles, IoError> {
-    credentials
-        .location_policy()
-        .check_write_path(target_location)?;
+    if crate::is_remote_uri(target_location) {
+        credentials
+            .location_policy()
+            .check_write_path(target_location)?;
+    } else {
+        let local_table = crate::opendal_store::local_path_from_location(target_location)?;
+        credentials
+            .location_policy()
+            .check_concrete_read_path(&local_table.to_string_lossy())?;
+        credentials
+            .location_policy()
+            .check_write_path(&local_table.join("metadata").to_string_lossy())?;
+    }
     let schema = &meta.schema;
     if meta.field_ids.len() != schema.len() || meta.ice_fields.len() != schema.len() {
         exn::bail!(IoError::internal(
@@ -347,11 +380,29 @@ pub fn stage_dml_batches_to_parquet(
         _ => None,
     };
 
-    let run_id = crate::sink::new_run_id();
-    let stage_dir = crate::sink::staging_dir_for_location(target_location, &run_id);
-    std::fs::create_dir_all(&stage_dir).map_err(|e| crate::local_access_error(&stage_dir, e))?;
+    let owner = if crate::is_remote_uri(target_location) {
+        let temp = tempfile::Builder::new()
+            .prefix("goose-dml-")
+            .tempdir()
+            .map_err(|e| {
+                IoError::internal(format!("Failed to create remote DML staging dir: {e}"))
+            })?;
+        StagingDirOwner::Temp(temp)
+    } else {
+        let local_table = crate::opendal_store::local_path_from_location(target_location)?;
+        let run_id = crate::sink::new_run_id();
+        let dir = local_table
+            .join("metadata")
+            .join(format!(".goose-dml-{run_id}"));
+        credentials
+            .location_policy()
+            .check_write_path(&dir.to_string_lossy())?;
+        std::fs::create_dir_all(&dir).map_err(|e| crate::local_access_error(&dir, e))?;
+        StagingDirOwner::Local(dir)
+    };
+    let stage_dir = owner.path().to_path_buf();
     let mut staged_out = StagedDmlFiles {
-        staging_dir: Some(stage_dir.clone()),
+        staging_dir: Some(owner),
         files: Vec::new(),
     };
 

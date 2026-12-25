@@ -267,7 +267,9 @@ fn staging_enforces_not_null_empty_skip_raii_drop_and_location_policy() {
         &schema,
         &[vec![ScalarValue::Int64(3), ScalarValue::Int64(30)]],
     );
-    let staged = stage_dml_batches_to_parquet(&staging_meta, &[valid], loc, &creds).unwrap();
+    let staged =
+        stage_dml_batches_to_parquet(&staging_meta, std::slice::from_ref(&valid), loc, &creds)
+            .unwrap();
     let stage_dir = staged.files()[0]
         .staged_path
         .parent()
@@ -287,4 +289,53 @@ fn staging_enforces_not_null_empty_skip_raii_drop_and_location_policy() {
         DmlStagingMetadata::load_location(loc, &confined_creds, &WriteOriginWire::Adhoc)
             .unwrap_err();
     assert_eq!(policy_err.code, ErrorCode::AccessDenied);
+
+    // 5. Confining LocationPolicy strictly to `table_dir` still stages inside `table_dir`
+    // (never escaping into `table_dir.parent()`), and remote URIs stage in OS temp dir rather
+    // than creating a relative `./remote-staging/` directory in CWD.
+    let self_confined = StorageCredentials::default()
+        .with_location_policy(LocationPolicy::confined(vec![table_dir.clone()]));
+    let local_staged = stage_dml_batches_to_parquet(
+        &staging_meta,
+        std::slice::from_ref(&valid),
+        loc,
+        &self_confined,
+    )
+    .unwrap();
+    let local_stage_dir = local_staged.files()[0]
+        .staged_path
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert!(
+        local_stage_dir.starts_with(&table_dir),
+        "local staging dir {} must stay strictly inside table_dir {}",
+        local_stage_dir.display(),
+        table_dir.display()
+    );
+    drop(local_staged);
+    assert!(!local_stage_dir.exists());
+
+    let remote_staged = stage_dml_batches_to_parquet(
+        &staging_meta,
+        &[valid],
+        "s3://example-bucket/warehouse/neg_tbl",
+        &creds,
+    )
+    .unwrap();
+    let remote_stage_dir = remote_staged.files()[0]
+        .staged_path
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert!(remote_stage_dir.is_absolute());
+    assert!(
+        !remote_stage_dir
+            .to_string_lossy()
+            .contains("remote-staging"),
+        "remote staging must use OS temp dir, got {}",
+        remote_stage_dir.display()
+    );
+    drop(remote_staged);
+    assert!(!remote_stage_dir.exists());
 }
