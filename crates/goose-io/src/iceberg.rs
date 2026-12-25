@@ -15,6 +15,7 @@
 mod catalog_commit;
 pub mod compact;
 pub mod deletion_vector;
+pub mod dml;
 pub mod local_fs_cas_store;
 pub mod manifest;
 pub mod metadata;
@@ -72,6 +73,10 @@ pub use deletion_vector::encode_deletion_vector_v1;
 pub use deletion_vector::encode_puffin_deletion_vectors_to_bytes;
 pub use deletion_vector::read_puffin_deletion_vector;
 pub use deletion_vector::write_puffin_deletion_vectors;
+pub use dml::IcebergDmlReport;
+pub use dml::IcebergDmlRequest;
+pub use dml::commit_iceberg_dml_catalog;
+pub use dml::commit_iceberg_dml_location;
 // Share the catalog's view request and metadata types with SQL execution.
 pub use goose_iceberg_catalog::CreateViewRequest;
 pub use goose_iceberg_catalog::ReplaceViewRequest;

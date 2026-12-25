@@ -530,7 +530,7 @@ pub(super) fn validate_compaction_staging(table: &Path, dir: &Path) -> exn::Resu
     Ok(true)
 }
 
-pub(super) fn validate_maintenance_layout(table: &Path) -> exn::Result<(), IoError> {
+pub(crate) fn validate_maintenance_layout(table: &Path) -> exn::Result<(), IoError> {
     for path in [table.to_owned(), table.join("metadata"), table.join("data")] {
         match path.symlink_metadata() {
             Ok(meta) if meta.is_dir() => {}
@@ -546,22 +546,22 @@ pub(super) fn validate_maintenance_layout(table: &Path) -> exn::Result<(), IoErr
     Ok(())
 }
 
-pub(super) struct LoadedSnapshotEntries {
-    pub(super) data: Vec<TrackedManifestEntry>,
-    pub(super) deletes: Vec<TrackedManifestEntry>,
-    pub(super) manifest_count: usize,
+pub(crate) struct LoadedSnapshotEntries {
+    pub(crate) data: Vec<TrackedManifestEntry>,
+    pub(crate) deletes: Vec<TrackedManifestEntry>,
+    pub(crate) manifest_count: usize,
 }
 
 #[derive(Clone)]
-pub(super) struct TrackedManifestEntry {
-    pub(super) entry: ManifestEntry,
-    pub(super) spec_id: i32,
-    pub(super) effective_seq: i64,
-    pub(super) legacy_mixed_manifest: bool,
+pub(crate) struct TrackedManifestEntry {
+    pub(crate) entry: ManifestEntry,
+    pub(crate) spec_id: i32,
+    pub(crate) effective_seq: i64,
+    pub(crate) legacy_mixed_manifest: bool,
 }
 
 impl TrackedManifestEntry {
-    pub(super) fn as_tracked_file(&self) -> TrackedFile {
+    pub(crate) fn as_tracked_file(&self) -> TrackedFile {
         TrackedFile {
             file: self.entry.data_file.clone(),
             spec_id: self.spec_id,
@@ -572,7 +572,7 @@ impl TrackedManifestEntry {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) enum FileRefKey {
+pub(crate) enum FileRefKey {
     Local(PathBuf),
     Remote(String),
 }
@@ -597,7 +597,7 @@ impl From<&S3CasTableTarget> for CatalogTableTarget {
 }
 
 /// The catalog revision a maintenance action loaded and its commit replaces.
-pub(super) enum CatalogBase {
+pub(crate) enum CatalogBase {
     S3Cas {
         target: S3CasTableTarget,
         credentials: StorageCredentials,
@@ -607,7 +607,7 @@ pub(super) enum CatalogBase {
 }
 
 /// Result of a maintenance commit against the revision it was built on.
-pub(super) enum Attempt<T> {
+pub(crate) enum Attempt<T> {
     Done(T),
     /// Another writer committed to the table first and nothing was published. The action
     /// can run again on the current table.
@@ -630,7 +630,7 @@ pub(super) fn retry_overtaken<T>(
     }
 }
 
-pub(super) enum CompactBackend {
+pub(crate) enum CompactBackend {
     Local(PathBuf),
     Remote {
         base_uri: String,
@@ -640,12 +640,12 @@ pub(super) enum CompactBackend {
     },
 }
 
-pub(super) struct LoadedTable {
-    pub(super) prev_ver: u64,
-    pub(super) prev_meta_uri: String,
-    pub(super) prev_meta_ts: i64,
-    pub(super) metadata: IcebergTableMetadata,
-    pub(super) catalog_base: Option<CatalogBase>,
+pub(crate) struct LoadedTable {
+    pub(crate) prev_ver: u64,
+    pub(crate) prev_meta_uri: String,
+    pub(crate) prev_meta_ts: i64,
+    pub(crate) metadata: IcebergTableMetadata,
+    pub(crate) catalog_base: Option<CatalogBase>,
 }
 
 fn validate_maintenance_version(metadata: &IcebergTableMetadata) -> exn::Result<(), IoError> {
@@ -660,7 +660,7 @@ fn validate_maintenance_version(metadata: &IcebergTableMetadata) -> exn::Result<
 impl CompactBackend {
     /// Resolve unrecorded lengths before grouping files or publishing a replacement
     /// snapshot. Untouched entries carry the resolved size into the new manifest.
-    fn data_file_bytes(
+    pub(crate) fn data_file_bytes(
         &self,
         table_location: &str,
         files: &mut [TrackedManifestEntry],
@@ -686,7 +686,7 @@ impl CompactBackend {
         Ok(total)
     }
 
-    pub(super) fn from_location(
+    pub(crate) fn from_location(
         location: &str,
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
@@ -707,7 +707,7 @@ impl CompactBackend {
         })
     }
 
-    pub(super) fn from_catalog(
+    pub(crate) fn from_catalog(
         location: &str,
         target: CatalogTableTarget,
         credentials: &StorageCredentials,
@@ -726,7 +726,7 @@ impl CompactBackend {
         })
     }
 
-    pub(super) fn store_ref(&self) -> Option<&Arc<dyn ObjectStore>> {
+    pub(crate) fn store_ref(&self) -> Option<&Arc<dyn ObjectStore>> {
         match self {
             Self::Local(_) => None,
             Self::Remote { obj_store, .. } => Some(obj_store),
@@ -817,7 +817,7 @@ impl CompactBackend {
 
     /// Loads the table a maintenance action changes and rejects the action when the table is
     /// owned by a writer other than `origin`.
-    pub(super) fn load_for_write(
+    pub(crate) fn load_for_write(
         &self,
         missing_prefix: &str,
         origin: &WriteOriginWire,
@@ -888,7 +888,7 @@ impl CompactBackend {
         )
     }
 
-    pub(super) fn normalize_local_location(
+    pub(crate) fn normalize_local_location(
         &self,
         metadata: &mut IcebergTableMetadata,
     ) -> exn::Result<(), IoError> {
@@ -900,7 +900,7 @@ impl CompactBackend {
         Ok(())
     }
 
-    pub(super) fn resolve_key(
+    pub(crate) fn resolve_key(
         &self,
         table_location: &str,
         raw: &str,
@@ -920,7 +920,7 @@ impl CompactBackend {
         }
     }
 
-    pub(super) fn file_key(&self, table_location: &str, raw: &str) -> FileRefKey {
+    pub(crate) fn file_key(&self, table_location: &str, raw: &str) -> FileRefKey {
         match self {
             Self::Local(table_dir) => {
                 FileRefKey::Local(data_file_key(table_dir, Some(table_location), raw))
@@ -933,7 +933,7 @@ impl CompactBackend {
         }
     }
 
-    pub(super) fn load_snapshot_entries(
+    pub(crate) fn load_snapshot_entries(
         &self,
         metadata: &IcebergTableMetadata,
         snapshot: &IcebergSnapshot,
@@ -1094,7 +1094,7 @@ pub(super) fn canonical_partition_key(
     part.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-pub(super) fn partition_specs_map(metadata: &IcebergTableMetadata) -> HashMap<i32, PartitionSpec> {
+pub(crate) fn partition_specs_map(metadata: &IcebergTableMetadata) -> HashMap<i32, PartitionSpec> {
     metadata
         .partition_specs
         .iter()
@@ -1103,17 +1103,17 @@ pub(super) fn partition_specs_map(metadata: &IcebergTableMetadata) -> HashMap<i3
         .collect()
 }
 
-pub(super) struct SnapshotVersionIds {
-    pub(super) next_snap: i64,
-    pub(super) next_seq: i64,
-    pub(super) next_ver: u64,
-    pub(super) eff_ver: u8,
-    pub(super) is_v3: bool,
-    pub(super) now_ms: i64,
+pub(crate) struct SnapshotVersionIds {
+    pub(crate) next_snap: i64,
+    pub(crate) next_seq: i64,
+    pub(crate) next_ver: u64,
+    pub(crate) eff_ver: u8,
+    pub(crate) is_v3: bool,
+    pub(crate) now_ms: i64,
 }
 
 impl SnapshotVersionIds {
-    pub(super) fn allocate(
+    pub(crate) fn allocate(
         metadata: &IcebergTableMetadata,
         prev_ver: u64,
     ) -> exn::Result<Self, IoError> {
@@ -1141,7 +1141,7 @@ impl SnapshotVersionIds {
 /// a non-null `first_row_id` in v3, and newly `ADDED` compacted files without explicit per-entry
 /// `first_row_id` inherit from the manifest and reserve `added_rows_count` IDs so later appends
 /// never collide).
-pub(super) fn assign_compaction_manifest_row_ids(
+pub(crate) fn assign_compaction_manifest_row_ids(
     manifests: &mut [ManifestListEntry],
     next_row_id: &mut Option<i64>,
     is_v3: bool,
@@ -1171,7 +1171,7 @@ pub(super) fn assign_compaction_manifest_row_ids(
     Ok(Some(cursor - start))
 }
 
-pub(super) enum ManifestWriteGuard<'a> {
+pub(crate) enum ManifestWriteGuard<'a> {
     Local {
         table_dir: &'a Path,
         artifacts: CommitArtifacts,
@@ -1184,14 +1184,14 @@ pub(super) enum ManifestWriteGuard<'a> {
 }
 
 impl<'a> ManifestWriteGuard<'a> {
-    pub(super) fn local(table_dir: &'a Path) -> Self {
+    pub(crate) fn local(table_dir: &'a Path) -> Self {
         Self::Local {
             table_dir,
             artifacts: CommitArtifacts::default(),
         }
     }
 
-    pub(super) fn remote(
+    pub(crate) fn remote(
         store: Arc<OpenDalObjectStore>,
         artifacts: RemoteCommitArtifacts,
         catalog: Option<CatalogBase>,
@@ -1203,13 +1203,13 @@ impl<'a> ManifestWriteGuard<'a> {
         }
     }
 
-    pub(super) fn track_remote_uri(&mut self, uri: String) {
+    pub(crate) fn track_remote_uri(&mut self, uri: String) {
         if let Self::Remote { artifacts, .. } = self {
             artifacts.push(uri);
         }
     }
 
-    pub(super) fn track_local_path(&mut self, path: PathBuf) {
+    pub(crate) fn track_local_path(&mut self, path: PathBuf) {
         if let Self::Local { artifacts, .. } = self {
             artifacts.paths.push(path);
         }
@@ -1270,7 +1270,7 @@ impl<'a> ManifestWriteGuard<'a> {
         Ok((manifest_uri, len))
     }
 
-    pub(super) fn write_manifest_list(
+    pub(crate) fn write_manifest_list(
         &mut self,
         base_uri: &str,
         rel_path: &str,
@@ -1314,7 +1314,7 @@ impl<'a> ManifestWriteGuard<'a> {
         Ok(ml_uri)
     }
 
-    pub(super) fn commit_metadata(
+    pub(crate) fn commit_metadata(
         mut self,
         metadata: &IcebergTableMetadata,
         next_ver: u64,
@@ -1414,22 +1414,22 @@ impl CatalogBase {
     }
 }
 
-pub(super) enum ManifestFileNaming {
+pub(crate) enum ManifestFileNaming {
     DataOrDeletes,
     IndexedRewrite,
 }
 
-pub(super) struct SnapshotManifestWriteCtx<'a> {
-    pub(super) base_uri: &'a str,
-    pub(super) active_schema: &'a IcebergSchema,
-    pub(super) all_schemas: &'a [IcebergSchema],
-    pub(super) partition_specs: &'a HashMap<i32, PartitionSpec>,
-    pub(super) next_snap: i64,
-    pub(super) next_seq: i64,
-    pub(super) commit_id: &'a str,
-    pub(super) eff_ver: u8,
-    pub(super) max_entries_per_manifest: Option<usize>,
-    pub(super) naming: ManifestFileNaming,
+pub(crate) struct SnapshotManifestWriteCtx<'a> {
+    pub(crate) base_uri: &'a str,
+    pub(crate) active_schema: &'a IcebergSchema,
+    pub(crate) all_schemas: &'a [IcebergSchema],
+    pub(crate) partition_specs: &'a HashMap<i32, PartitionSpec>,
+    pub(crate) next_snap: i64,
+    pub(crate) next_seq: i64,
+    pub(crate) commit_id: &'a str,
+    pub(crate) eff_ver: u8,
+    pub(crate) max_entries_per_manifest: Option<usize>,
+    pub(crate) naming: ManifestFileNaming,
 }
 
 fn partition_lookup_schema<'a>(
@@ -1458,7 +1458,7 @@ fn partition_lookup_schema<'a>(
     Cow::Owned(merged)
 }
 
-pub(super) fn write_snapshot_manifests(
+pub(crate) fn write_snapshot_manifests(
     ctx: &SnapshotManifestWriteCtx<'_>,
     data_items: &[TrackedManifestEntry],
     delete_items: &[TrackedManifestEntry],
