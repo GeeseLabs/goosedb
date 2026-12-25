@@ -37,6 +37,7 @@ pub(super) const MAX_FRAME_BYTES: usize = 16 << 20;
 const MAX_STARTUP_BYTES: usize = 10_000;
 const FLUSH_BYTES: usize = 64 << 10;
 const READ_BYTES: usize = 8 << 10;
+const MAX_LOOKAHEAD_BYTES: usize = 64 << 10;
 /// A client may pause while it works through a large result, but not indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Unread input discarded before closing, so that the final error is not lost to a reset.
@@ -303,12 +304,23 @@ impl Wire {
         Ok(Message(frame))
     }
 
-    /// Completes when the client closes its side. Pending input is the next request rather
-    /// than a disconnect, so this never completes while any is waiting.
-    pub async fn disconnected(&self) {
-        let mut probe = [0_u8; 1];
-        if matches!(self.stream.peek(&mut probe).await, Ok(n) if n > 0) {
-            std::future::pending::<()>().await;
+    /// Completes when the client sends `Terminate ('X')` or closes its write half (EOF).
+    /// Pipelined non-terminate requests are buffered into `self.input` without loss (up to
+    /// `MAX_LOOKAHEAD_BYTES`) so follow-up messages remain intact if the active query finishes.
+    pub async fn disconnected(&mut self) {
+        loop {
+            if input_has_terminate(&self.input) {
+                return;
+            }
+            if self.input.len() >= MAX_LOOKAHEAD_BYTES {
+                std::future::pending::<()>().await;
+            }
+            let room = MAX_LOOKAHEAD_BYTES - self.input.len();
+            self.input.reserve(room.min(READ_BYTES));
+            match self.stream.read_buf(&mut self.input).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
         }
     }
 
@@ -453,4 +465,36 @@ impl Formats {
             each => each.get(column).copied().unwrap_or(false),
         }
     }
+}
+
+/// Walks complete PGWire frames buffered in `buf`, returning true as soon as a
+/// `Terminate ('X')` message is encountered.
+fn input_has_terminate(buf: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while buf.len().saturating_sub(offset) >= 5 {
+        let kind = buf[offset];
+        let len = i32::from_be_bytes([
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+            buf[offset + 4],
+        ]);
+        if kind == b'X' && len == 4 {
+            return true;
+        }
+        let Ok(len) = usize::try_from(len) else {
+            return false;
+        };
+        if len < 4 {
+            return false;
+        }
+        let Some(next) = offset.checked_add(1).and_then(|o| o.checked_add(len)) else {
+            return false;
+        };
+        if next > buf.len() {
+            return false;
+        }
+        offset = next;
+    }
+    false
 }

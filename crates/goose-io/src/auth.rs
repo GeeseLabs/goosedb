@@ -98,6 +98,7 @@ pub struct PrincipalQuota {
     #[serde(rename = "max_scan", deserialize_with = "deserialize_opt_byte_size")]
     pub max_scan_bytes: Option<u64>,
     pub max_concurrency: Option<u32>,
+    pub max_recursion_depth: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -327,6 +328,18 @@ pub struct CallerIdentity {
     pub(crate) jwt: std::sync::Arc<str>,
     pub(crate) subject: String,
     pub(crate) expires: u64,
+}
+
+impl CallerIdentity {
+    /// Returns true once the verified JWT `exp` claim has been reached, prompting the
+    /// session to re-run full token verification against the current server generation.
+    pub fn is_expired(&self) -> bool {
+        let now_secs = GlobalContext::current()
+            .now_system_time()
+            .duration_since(UNIX_EPOCH)
+            .map_or(u64::MAX, |d| d.as_secs());
+        now_secs >= self.expires
+    }
 }
 
 impl std::fmt::Debug for CallerIdentity {

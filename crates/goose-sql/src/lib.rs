@@ -43,6 +43,8 @@ pub use binder::load_sample_result_schema;
 pub use binder::mutates_temp_tables;
 pub use binder::parse_context_sql;
 pub use binder::prepare_remote_sql;
+pub use binder::row_count_parameters;
+pub use binder::sql_write_returns_rows;
 pub use binder::statement_sources;
 pub use binder::suggest_name;
 pub use binder::validate_read_only_sql;

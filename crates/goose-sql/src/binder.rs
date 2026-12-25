@@ -44,6 +44,8 @@ pub use catalog::parse_context_sql;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
+pub use guardrails::row_count_parameters;
+pub use guardrails::sql_write_returns_rows;
 pub use guardrails::validate_read_only_sql;
 pub use sample::load_sample_result_schema;
 pub use sample_options::SampleLoadSpec;

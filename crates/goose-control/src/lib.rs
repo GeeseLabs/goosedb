@@ -399,6 +399,7 @@ struct InstanceBaseline {
 
 #[derive(Clone, Default)]
 struct ServerGeneration {
+    version: u64,
     baseline: Arc<InstanceBaseline>,
     auth: Arc<AuthState>,
     access: Option<Arc<CatalogAccessPolicy>>,
@@ -687,7 +688,9 @@ impl ControlPlane {
 
     /// Installs or clears the server-owned catalog access policy on the current generation.
     pub fn set_access_policy(&self, policy: Option<CatalogAccessPolicy>) {
-        self.cluster.generation.write().access = policy.map(Arc::new);
+        let mut generation = self.cluster.generation.write();
+        generation.access = policy.map(Arc::new);
+        generation.version = generation.version.wrapping_add(1);
     }
 
     /// Pin credentials and workspace together before verifying a request, including
@@ -696,6 +699,14 @@ impl ControlPlane {
         let mut control = self.clone();
         control.request_generation = Some(self.cluster.generation.read().clone());
         control
+    }
+
+    pub(crate) fn is_generation_current(&self, cached: &ControlPlane) -> bool {
+        let live_version = self.cluster.generation.read().version;
+        cached
+            .request_generation
+            .as_ref()
+            .is_some_and(|g| g.version == live_version)
     }
 
     pub fn with_reloader(self, reload: Arc<Reloader>) -> Self {
@@ -904,6 +915,7 @@ impl ControlPlane {
         let (static_tokens, cluster_tokens) = {
             let mut generation = self.cluster.generation.write();
             generation.baseline = Arc::new(baseline);
+            generation.version = generation.version.wrapping_add(1);
             (
                 generation.auth.static_count(),
                 generation.auth.cluster_auth.count(),
@@ -960,6 +972,7 @@ impl ControlPlane {
         if let Some(access) = access {
             generation.access = access.map(Arc::new);
         }
+        generation.version = generation.version.wrapping_add(1);
         Ok(())
     }
 
@@ -970,7 +983,10 @@ impl ControlPlane {
         spec: Option<&goose_io::workspace::WorkspaceSpec>,
     ) -> exn::Result<(), ControlError> {
         let baseline = self.prepare_baseline(warehouse, spec)?;
-        self.cluster.generation.write().baseline = Arc::new(baseline);
+        let mut generation = self.cluster.generation.write();
+        generation.baseline = Arc::new(baseline);
+        generation.version = generation.version.wrapping_add(1);
+        drop(generation);
         self.invalidate_adhoc_epoch();
         Ok(())
     }

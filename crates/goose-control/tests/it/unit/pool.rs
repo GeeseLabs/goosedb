@@ -596,3 +596,47 @@ fn static_pool_zero_wait_local_partial_queue_and_drain() {
         t2.elapsed()
     );
 }
+
+#[test]
+fn wfq_targeted_wakeup_orders_many_waiters_deterministically() {
+    let cluster = Arc::new(ClusterState::new(0));
+    register(&cluster, "w1", "127.0.0.1:9101");
+    let cfg = PoolConfig {
+        slots_per_worker: 1,
+        ..Default::default()
+    };
+    let guard = cluster.start_pool(cfg).unwrap();
+    let pool = guard.pool_for_test();
+    let blocker = pool
+        .acquire(&cluster, "blocker", 1, 1, None, |_| Ok(()))
+        .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sizes = [500u64, 100, 400, 50, 300, 200, 25, 600];
+    std::thread::scope(|scope| {
+        for (idx, &bytes) in sizes.iter().enumerate() {
+            let tx = tx.clone();
+            let c_ref = &*cluster;
+            scope.spawn(move || {
+                let id = format!("q_{idx:02}");
+                let _lease = pool
+                    .acquire(c_ref, &id, 1, bytes, None, |_| Ok(()))
+                    .unwrap();
+                tx.send(bytes).unwrap();
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pool.metrics().queued != sizes.len() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(blocker);
+        let mut admitted = Vec::with_capacity(sizes.len());
+        for _ in 0..sizes.len() {
+            admitted.push(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        let mut expected = sizes.to_vec();
+        expected.sort_unstable();
+        assert_eq!(admitted, expected);
+    });
+}

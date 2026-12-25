@@ -1345,3 +1345,122 @@ async fn malformed_and_oversized_frames_close_only_their_connection() {
         [["1"]]
     );
 }
+
+#[tokio::test]
+async fn pgwire_liveness_flush_reload_quotas_lexer_params_and_explain_dml() {
+    // 1. Lexer-based row_count_parameters ignores SQL comments/strings and preserves explicit
+    // non-integer OIDs (e.g. TEXT `"00123"` stays `"00123"`).
+    assert_eq!(
+        goose_sql::row_count_parameters(
+            "SELECT $1 AS code -- LIMIT $1\n/* OFFSET $1 */ FROM (SELECT 'LIMIT $1' AS s) LIMIT $2 OFFSET $3"
+        ),
+        vec![2, 3]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let table_loc = dir.path().join("events_iceberg");
+    let options = JobOptions {
+        authenticator: Some(tokens(vec![
+            ("ro", principal("ro", &["query:read"])),
+            ("rw", principal("rw", &["query:read", "query:write"])),
+        ])),
+        ..Default::default()
+    };
+    let control = plane(
+        ControlPlaneConfig {
+            allow_local_paths: true,
+            ..Default::default()
+        },
+        options,
+    );
+    let _source = register_paced_source(&control);
+    let server = Server::start(control.clone()).await;
+
+    // Extended query with `-- LIMIT $1` comment and explicit TEXT OID (25) must keep `"00123"`.
+    let mut rw = server.login("rw").await;
+    let commented_sql = "SELECT $1 AS code -- LIMIT $1";
+    let replies = rw
+        .batch(&[
+            parse("", commented_sql, &[25]),
+            bind("", &[Some(b"00123")], false),
+            describe('P', ""),
+            execute(0),
+            sync(),
+        ])
+        .await;
+    assert_eq!(rows(&replies), [["00123"]], "{replies:?}");
+
+    // 2. Non-ANALYZE EXPLAIN <DML> is allowed in read-only sessions and returns result rows
+    // via PGWire, while OPTIMIZE returns summary rows in read-write sessions.
+    let create_sql = format!(
+        "CREATE TABLE ev USING ICEBERG LOCATION '{}' AS SELECT 1 AS id",
+        table_loc.display()
+    );
+    control.execute_sql(&create_sql, None).unwrap();
+
+    let mut ro = server.login("ro").await;
+    let explain_del = ro.query("EXPLAIN DELETE FROM ev WHERE id = 1").await;
+    assert!(
+        !rows(&explain_del).is_empty(),
+        "read-only EXPLAIN DELETE must return plan rows via PGWire: {explain_del:?}"
+    );
+    let explain_analyze = ro
+        .query("EXPLAIN ANALYZE DELETE FROM ev WHERE id = 1")
+        .await;
+    assert_eq!(
+        sqlstate(&explain_analyze),
+        "42501",
+        "read-only EXPLAIN ANALYZE DELETE must still be denied: {explain_analyze:?}"
+    );
+
+    let opt_replies = rw.query("OPTIMIZE TABLE ev").await;
+    assert!(
+        !rows(&opt_replies).is_empty(),
+        "OPTIMIZE TABLE must return summary rows via PGWire: {opt_replies:?}"
+    );
+
+    // 3. Monotonic recursion depth clamp: restricted/read-only client cannot disable recursion
+    // limit via `SET max_recursion_depth = 0`.
+    ro.query("SET max_recursion_depth = 0").await;
+    let infinite = ro
+        .query(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT MAX(n) FROM r",
+        )
+        .await;
+    assert!(
+        infinite.iter().any(|r| r.kind == 'E'),
+        "restricted session with SET max_recursion_depth = 0 must still hit recursion ceiling: {infinite:?}"
+    );
+
+    // 4. Sending PGWire `Terminate ('X')` while a slow query is running cancels the job
+    // promptly instead of sleeping forever in `Wire::disconnected()`.
+    let mut victim = server.login("ro").await;
+    victim.send(&frame('Q', &cstr("SELECT n FROM paced"))).await;
+    active_jobs(&control, 1).await;
+    victim.send(&frame('X', &[])).await;
+    active_jobs(&control, 0).await;
+
+    // 5. Pipelined `Flush ('H')` without `Sync ('S')` must still observe server drain /
+    // generation updates rather than pinning the initial `ControlPlane` forever.
+    let mut flusher = server.login("ro").await;
+    let flush = frame('H', &[]);
+    let mut first = Vec::new();
+    first.extend_from_slice(&parse("s1", "SELECT 1", &[]));
+    first.extend_from_slice(&bind("s1", &[], false));
+    first.extend_from_slice(&execute(0));
+    first.extend_from_slice(&flush);
+    flusher.send(&first).await;
+    loop {
+        let reply = flusher.reply().await.expect("expected Flush reply");
+        if reply.kind == 'C' {
+            break;
+        }
+    }
+    control.begin_drain();
+    let mut second = Vec::new();
+    second.extend_from_slice(&bind("s1", &[], false));
+    second.extend_from_slice(&execute(0));
+    second.extend_from_slice(&flush);
+    flusher.send(&second).await;
+    flusher.closed_with("57P01").await;
+}

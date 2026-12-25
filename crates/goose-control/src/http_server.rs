@@ -153,6 +153,13 @@ impl ControlPlane {
                 .chain(limits.max_scan_bytes)
                 .min();
         }
+        if options.default_max_recursion_depth.is_none() {
+            quota.max_recursion_depth = quota
+                .max_recursion_depth
+                .into_iter()
+                .chain(limits.max_recursion_depth.filter(|&d| d > 0))
+                .min();
+        }
     }
 }
 
