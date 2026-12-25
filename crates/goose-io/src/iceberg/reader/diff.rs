@@ -65,7 +65,6 @@ use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSnapshot;
-use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::parquet_reader::parquet_supports_exact_filter;
 use crate::parquet_reader::parquet_supports_exact_runtime_filter;
 use crate::prefetch::ObjectStoreScanOptions;
@@ -372,11 +371,7 @@ impl IcebergDiffTableSource {
             }
 
             let df = &task.tracked.file;
-            let resolved_key = resolve_iceberg_location(
-                &self.to_source.table_dir,
-                Some(&self.to_source.table_location),
-                &df.file_path,
-            );
+            let resolved_key = self.to_source.resolve_checked_location(&df.file_path)?;
             let (delete_positions, keep_positions) = match &task.row_filter {
                 RowFilterMode::Exclude(del) => (del.clone(), None),
                 RowFilterMode::Include(keep) => (None, Some(Arc::clone(keep))),

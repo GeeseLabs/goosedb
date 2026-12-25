@@ -36,7 +36,6 @@ use super::morsel;
 use super::morsel::IcebergAdaptedMorsel;
 use crate::error::IoError;
 use crate::iceberg::metadata::IcebergDataFormat;
-use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::parquet_reader::bloom;
 use crate::parquet_reader::extract_rg_stats_with_metadata;
 use crate::parquet_reader::page_index::IndexFile;
@@ -101,11 +100,7 @@ impl IcebergTableSource {
             if IcebergDataFormat::of_manifest(&df.file_format) == Some(IcebergDataFormat::Goose) {
                 continue;
             }
-            let resolved_key = resolve_iceberg_location(
-                &self.table_dir,
-                Some(&self.table_location),
-                &df.file_path,
-            );
+            let resolved_key = self.resolve_checked_location(&df.file_path)?;
             let known_len = (df.file_size_in_bytes > 0).then_some(df.file_size_in_bytes as u64);
             let footer = self.load_footer_cached(&resolved_key, known_len)?;
             let meta = footer.metadata.as_ref();
@@ -291,11 +286,7 @@ impl IcebergTableSource {
         {
             let df = &tracked.file;
             let part_spec = self.partition_specs.get(&tracked.spec_id);
-            let resolved_key = resolve_iceberg_location(
-                &self.table_dir,
-                Some(&self.table_location),
-                &df.file_path,
-            );
+            let resolved_key = self.resolve_checked_location(&df.file_path)?;
             let resolved_key_arc: Arc<str> = Arc::from(resolved_key.as_str());
 
             let delete_positions = pos_deletes.get(&file_key).cloned();

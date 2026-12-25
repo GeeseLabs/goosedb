@@ -823,9 +823,7 @@ impl SessionContext {
                         meta_kind.as_str()
                     ))
                 })?;
-            return Ok(Arc::new(
-                source.open_metadata_table(canonical_name, meta_kind)?,
-            ));
+            return source.open_metadata_table(canonical_name, meta_kind);
         }
         if kind == "iceberg_diff" {
             let named = match self.registered_source(&params.uri) {

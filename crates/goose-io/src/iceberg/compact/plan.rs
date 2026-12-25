@@ -62,6 +62,9 @@ pub fn plan_data_compaction_location(
 ) -> exn::Result<DataCompactionPlan, IoError> {
     if !is_remote_uri(location) {
         let local = local_path_from_location(location)?;
+        credentials
+            .location_policy()
+            .check_concrete_read_path(&local.to_string_lossy())?;
         let mut plan = plan_data_compaction(&local, config)?;
         plan.table_location = Some(location.to_owned());
         return Ok(plan);

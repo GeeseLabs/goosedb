@@ -455,7 +455,10 @@ impl WorkerStorageProvider for IoStorageProvider {
             self.credentials
                 .location_policy()
                 .check_write_path(&task.staging_dir.to_string_lossy())?;
-            crate::iceberg::compact::execute_managed_compaction_group(&task)?
+            let creds = self.worker_credentials(task.storage_credentials.clone())?;
+            crate::iceberg::compact::execute_managed_compaction_group_with_credentials(
+                &task, &creds,
+            )?
         };
         encode_compaction_outcome_json(&outcome)
     }

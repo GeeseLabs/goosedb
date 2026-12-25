@@ -74,6 +74,7 @@ use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
 use crate::iceberg::metadata::local_iceberg_path;
+use crate::iceberg::metadata::resolve_checked_iceberg_location;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::metadata::resolve_iceberg_path_with_location;
 use crate::iceberg::stored_type::StoredType;
@@ -360,6 +361,10 @@ impl IcebergTableSource {
         (!self.storage_credentials.is_empty()).then_some(&self.storage_credentials)
     }
 
+    pub(crate) fn storage_credentials_policy(&self) -> &crate::LocationPolicy {
+        self.storage_credentials.location_policy()
+    }
+
     pub(crate) fn from_stage_scan(
         name: &str,
         schema: Schema,
@@ -367,12 +372,13 @@ impl IcebergTableSource {
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         let check_file = |raw: &str| {
-            let location = resolve_iceberg_location(
+            resolve_checked_iceberg_location(
                 Path::new(&scan.table_dir),
                 Some(&scan.table_location),
                 raw,
-            );
-            credentials.location_policy().check_read_path(&location)
+                credentials.location_policy(),
+            )
+            .map(|_| ())
         };
         credentials
             .location_policy()
@@ -722,11 +728,35 @@ impl IcebergTableSource {
             );
         }
         let local_path = crate::absolute_local_path(location)?;
-        policy.local.check_path(&local_path)?;
+        policy.check_concrete_read_path(&local_path.to_string_lossy())?;
         if policy.local == crate::LocalPathPolicy::Unrestricted {
-            return Ok(
-                Self::open_at(name, &local_path, selector)?.with_storage_credentials(credentials)
-            );
+            let metadata_path = if local_path.is_file() {
+                local_path.clone()
+            } else {
+                super::metadata::find_latest_metadata_file_with_version(
+                    &local_path.join("metadata"),
+                )?
+                .1
+            };
+            policy.check_concrete_read_path(&metadata_path.to_string_lossy())?;
+            let metadata = IcebergTableMetadata::load_from_file(&metadata_path)?;
+            let table_dir = if local_path.is_file() {
+                derive_local_table_dir(&metadata_path, &metadata.location)
+            } else {
+                local_path
+            };
+            let mut table = Self::from_metadata_filtered(IcebergOpenContext {
+                name: name.into(),
+                table_dir,
+                metadata,
+                selector,
+                allowed_keys: None,
+                for_compaction: false,
+                store: None,
+                storage_credentials: credentials,
+            })?;
+            table.metadata_location = Some(metadata_path.to_string_lossy().into_owned());
+            return Ok(table);
         }
         let metadata_path = if local_path.is_file() {
             local_path
@@ -759,14 +789,25 @@ impl IcebergTableSource {
     ) -> exn::Result<Self, IoError> {
         if !crate::is_remote_uri(location) {
             let local_path = crate::absolute_local_path(location)?;
+            let policy = credentials.location_policy();
+            policy.check_concrete_read_path(&local_path.to_string_lossy())?;
             let allowed_paths: HashSet<PathBuf> = allowed_keys.iter().map(PathBuf::from).collect();
-            let metadata = IcebergTableMetadata::load_from_table_dir(&local_path)?;
+            let (_, meta_path) = super::metadata::discover_local_metadata_checked(
+                &local_path.join("metadata"),
+                &policy.local,
+            )?
+            .ok_or_else(|| {
+                IoError::table_not_found("No Iceberg metadata at the requested location")
+            })?;
+            policy.check_concrete_read_path(&meta_path.to_string_lossy())?;
+            let metadata = IcebergTableMetadata::load_from_file(&meta_path)?;
             return Self::open_for_compaction(
                 name,
                 &local_path,
                 metadata,
                 snapshot_id,
                 &allowed_paths,
+                credentials,
             );
         }
         let opendal = Arc::new(crate::OpenDalObjectStore::from_uri(
@@ -790,6 +831,11 @@ impl IcebergTableSource {
             };
             metadata
         };
+        if !crate::is_remote_uri(&metadata.location) {
+            exn::bail!(IoError::access_denied(
+                "Remote Iceberg table metadata cannot point to a local location"
+            ));
+        }
         Self::from_metadata_filtered(IcebergOpenContext {
             name,
             table_dir: PathBuf::new(),
@@ -846,6 +892,11 @@ impl IcebergTableSource {
         metadata: IcebergTableMetadata,
     ) -> exn::Result<Self, IoError> {
         let table_dir = if crate::is_remote_uri(metadata_location) {
+            if !crate::is_remote_uri(&metadata.location) && !metadata.snapshots.is_empty() {
+                exn::bail!(IoError::access_denied(
+                    "Remote Iceberg table metadata cannot point to a local location"
+                ));
+            }
             PathBuf::new()
         } else {
             derive_local_table_dir(&local_iceberg_path(metadata_location), &metadata.location)
@@ -870,6 +921,7 @@ impl IcebergTableSource {
         metadata: IcebergTableMetadata,
         snapshot_id: i64,
         allowed_keys: &HashSet<PathBuf>,
+        storage_credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         let allowed: HashSet<String> = allowed_keys
             .iter()
@@ -883,7 +935,7 @@ impl IcebergTableSource {
             allowed_keys: Some(allowed),
             for_compaction: true,
             store: None,
-            storage_credentials: Default::default(),
+            storage_credentials,
         })
     }
 
@@ -985,11 +1037,12 @@ impl IcebergTableSource {
         // Read ONLY the manifest list during open() — individual manifest Avro files and
         // delete files are loaded lazily after partition pruning in plan_morsels().
         let manifest_list = if let Some(snapshot) = snapshot {
-            let ml_key = resolve_iceberg_location(
+            let ml_key = resolve_checked_iceberg_location(
                 &table_dir,
                 Some(&table_location),
                 &snapshot.manifest_list,
-            );
+                storage_credentials.location_policy(),
+            )?;
             read_manifest_list_at(store.as_ref(), &ml_key)?
         } else {
             Vec::new()
@@ -1298,14 +1351,24 @@ impl IcebergTableSource {
         }
     }
 
+    /// Resolves any Iceberg child location (metadata, manifest, data, or delete file) under this
+    /// table's [`LocationPolicy`] and remote-to-local containment invariant.
+    pub(crate) fn resolve_checked_location(&self, raw: &str) -> exn::Result<String, IoError> {
+        resolve_checked_iceberg_location(
+            &self.table_dir,
+            Some(&self.table_location),
+            raw,
+            self.storage_credentials.location_policy(),
+        )
+    }
+
     /// Loads (or returns cached) Parquet metadata for `file_key` — avoiding repeat footer I/O
     /// and Thrift parsing across queries.
     pub fn load_cached_parquet_metadata(
         &self,
         raw_file_path: &str,
     ) -> exn::Result<(u64, Arc<ParquetMetaData>), IoError> {
-        let resolved =
-            resolve_iceberg_location(&self.table_dir, Some(&self.table_location), raw_file_path);
+        let resolved = self.resolve_checked_location(raw_file_path)?;
         let footer = self.load_footer_cached(&resolved, None)?;
         Ok((footer.file_len, Arc::clone(&footer.metadata)))
     }
@@ -1359,11 +1422,7 @@ impl IcebergTableSource {
                 Ok(pq_meta.num_row_groups())
             }
             Some(crate::iceberg::metadata::IcebergDataFormat::Goose) => {
-                let resolved = resolve_iceberg_location(
-                    &self.table_dir,
-                    Some(&self.table_location),
-                    &df.file_path,
-                );
+                let resolved = self.resolve_checked_location(&df.file_path)?;
                 let known_len = u64::try_from(df.file_size_in_bytes)
                     .ok()
                     .filter(|&len| len > 0);
@@ -1472,14 +1531,7 @@ impl IcebergTableSource {
             }
         }
         let manifest = &self.manifest_list[manifest_idx];
-        let m_key = resolve_iceberg_location(
-            &self.table_dir,
-            Some(&self.table_location),
-            &manifest.manifest_path,
-        );
-        self.storage_credentials
-            .location_policy()
-            .check_read_path(&m_key)?;
+        let m_key = self.resolve_checked_location(&manifest.manifest_path)?;
         let entries = read_snapshot_manifest_at_with_schemas(
             self.store.as_ref(),
             &m_key,
@@ -2152,12 +2204,14 @@ impl TableSource for IcebergTableSource {
                     data_index.any_pos_delete_applies(delete, None)
                 };
                 if applies {
+                    self.resolve_checked_location(&delete.file.file_path)?;
                     applicable_pos_deletes.push(WireTrackedFile::from(delete));
                 }
             }
 
             for delete in &candidate_eq {
                 if data_index.any_eq_delete_applies(delete, &self.partition_specs) {
+                    self.resolve_checked_location(&delete.file.file_path)?;
                     applicable_eq_deletes.push(WireTrackedFile::from(delete));
                 }
             }
@@ -2177,14 +2231,15 @@ impl TableSource for IcebergTableSource {
             .collect();
         partition_specs.sort_by_key(|(k, _)| *k);
 
-        let wire_data = surviving_data
-            .iter()
-            .map(|entry| IcebergStageDataEntry {
+        let mut wire_data = Vec::with_capacity(surviving_data.len());
+        for entry in &surviving_data {
+            self.resolve_checked_location(&entry.tracked.file.file_path)?;
+            wire_data.push(IcebergStageDataEntry {
                 tracked: WireTrackedFile::from(entry.tracked),
                 first_row_id: entry.lineage.0,
                 sequence_number: entry.lineage.1,
-            })
-            .collect();
+            });
+        }
 
         let scan = IcebergStageScan {
             table_dir: self.table_dir.to_string_lossy().into_owned(),
