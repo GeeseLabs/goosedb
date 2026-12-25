@@ -848,6 +848,9 @@ impl SessionContext {
                         if entry.is_dir && self.is_active_namespace_root(mount, &entry.uri)? {
                             continue;
                         }
+                        if self.location_policy().check_read_path(&entry.uri).is_err() {
+                            continue;
+                        }
                         if let Some(name) = entry.uri.trim_end_matches('/').rsplit('/').next() {
                             add(name, entry.is_dir);
                         }
@@ -859,14 +862,19 @@ impl SessionContext {
                     for entry in entries {
                         let entry =
                             entry.map_err(|err| goose_io::local_access_error(&path, err))?;
-                        self.location_policy()
-                            .check_read_path(&entry.path().to_string_lossy())?;
-                        let file_type = entry
-                            .file_type()
-                            .map_err(|err| goose_io::local_access_error(&path, err))?;
                         if entry.file_name().to_string_lossy().starts_with(['.', '_']) {
                             continue;
                         }
+                        if self
+                            .location_policy()
+                            .check_read_path(&entry.path().to_string_lossy())
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let file_type = entry
+                            .file_type()
+                            .map_err(|err| goose_io::local_access_error(&path, err))?;
                         if file_type.is_dir()
                             && (self
                                 .is_active_namespace_root(mount, &entry.path().to_string_lossy())?

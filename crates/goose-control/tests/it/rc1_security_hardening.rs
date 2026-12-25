@@ -421,3 +421,202 @@ async fn http_responses_always_include_security_headers() {
 
     server.stop().await;
 }
+
+#[test]
+fn session_overlay_filters_local_roots_by_rbac_and_denies_internal_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let public_dir = dir.path().join("public_mount");
+    let secret_dir = dir.path().join("secret_mount");
+    let internal_state = public_dir.join("_goose_state");
+    std::fs::create_dir_all(&internal_state).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+
+    let ws_toml = format!(
+        r#"
+[catalogs.pub_cat]
+type = "directory"
+uri = "{}"
+
+[catalogs.sec_cat]
+type = "directory"
+uri = "{}"
+"#,
+        public_dir.display(),
+        secret_dir.display()
+    );
+    let spec = goose_io::workspace::WorkspaceSpec::parse(&ws_toml).unwrap();
+
+    let mut rules = std::collections::BTreeMap::new();
+    rules.insert(
+        "pub_cat".to_owned(),
+        goose_control::CatalogAccessRule {
+            public: false,
+            allow_roles: vec!["analyst".to_owned()],
+            write_roles: vec![],
+        },
+    );
+    rules.insert(
+        "sec_cat".to_owned(),
+        goose_control::CatalogAccessRule {
+            public: false,
+            allow_roles: vec!["finance".to_owned()],
+            write_roles: vec![],
+        },
+    );
+    let access_policy = goose_control::CatalogAccessPolicy::deny_by_default(rules);
+
+    let control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        num_threads: 1,
+        allow_local_paths: false,
+        warehouse_dir: Some(secret_dir.clone()),
+        remote_spill_uri: Some("s3://bucket/_goose_spill".into()),
+        ..Default::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(16)),
+        JobOptions {
+            state_uri: Some("s3://bucket/_goose_state".into()),
+            scratch_dir: Some(internal_state.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    control.reload_workspace(None, Some(&spec)).unwrap();
+    control.set_access_policy(Some(access_policy));
+
+    let mut analyst_ctrl = control.clone();
+    let mut principal = (*analyst_ctrl.principal_mut_for_test()).as_ref().clone();
+    principal.roles = vec!["analyst".into()];
+    principal.scopes.clear();
+    principal.scopes.insert("query:read".into());
+    *analyst_ctrl.principal_mut_for_test() = Arc::new(principal);
+    let overlay = analyst_ctrl.session_overlay();
+    let loc_policy = overlay.catalog.location_policy();
+
+    // Permitted mount root is readable; unauthorized mount & warehouse_dir are excluded (P1-2).
+    assert!(
+        loc_policy
+            .check_read_path(&public_dir.join("ok.parquet").to_string_lossy())
+            .is_ok()
+    );
+    assert!(
+        loc_policy
+            .check_read_path(&secret_dir.join("secret.parquet").to_string_lossy())
+            .is_err(),
+        "unauthorized mount and warehouse_dir must not be granted to session_overlay"
+    );
+    // Coordinator internal local scratch_dir nested under an authorized mount AND remote
+    // state_uri/remote_spill_uri are denied at the LocationPolicy boundary (P1-1), while
+    // SHOW TABLES on the parent public mount still succeeds without AccessDenied (P1-5).
+    assert!(
+        loc_policy
+            .check_read_path(&internal_state.join("results/job.parquet").to_string_lossy())
+            .is_err(),
+        "coordinator internal scratch_dir must be denied even inside an authorized mount"
+    );
+    assert!(
+        loc_policy
+            .check_read_path("s3://bucket/_goose_state/results/job.parquet")
+            .is_err(),
+        "coordinator internal remote state_uri must be denied"
+    );
+    assert!(
+        loc_policy
+            .check_read_path("s3a://bucket/%5fgoose_spill/run0.bin")
+            .is_err(),
+        "coordinator remote_spill_uri must be denied across scheme aliases & percent-encoding"
+    );
+    let show_res = overlay.execute_sql("SHOW TABLES", None);
+    assert!(
+        show_res.is_ok(),
+        "SHOW TABLES on public mount containing denied _goose_state subdir must succeed: {show_res:?}"
+    );
+
+    // P1-1: A durable sink query (`COPY TO`) on a coordinator with a configured `spill_dir`
+    // must open internal spill via the operator-level runtime rather than self-denying, while
+    // writing directly into the denied `spill_dir` remains rejected.
+    let spill_dir = dir.path().join("internal_spill");
+    std::fs::create_dir_all(&spill_dir).unwrap();
+    let spill_control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        num_threads: 1,
+        allow_local_paths: true,
+        spill_dir: Some(spill_dir.clone()),
+        ..Default::default()
+    });
+    let spill_overlay = spill_control.session_overlay();
+    let copy_ok_path = public_dir.join("out.parquet");
+    let copy_ok = spill_overlay.execute_sql(
+        &format!("COPY (SELECT 1 AS a) TO '{}'", copy_ok_path.display()),
+        None,
+    );
+    assert!(
+        copy_ok.is_ok(),
+        "durable COPY TO authorized mount must not self-deny internal spill: {copy_ok:?}"
+    );
+    let copy_denied_path = spill_dir.join("escape.parquet");
+    let copy_denied = spill_overlay.execute_sql(
+        &format!("COPY (SELECT 1 AS a) TO '{}'", copy_denied_path.display()),
+        None,
+    );
+    assert!(
+        copy_denied.is_err(),
+        "COPY TO coordinator internal spill_dir must be denied"
+    );
+
+    // P0-1: A RemoteUntrusted workspace overlay must still inherit coordinator internal storage
+    // denials even when `set_location_policy` is applied after workspace binding.
+    let mut remote_session = goose_dataframe::SessionContext::new();
+    remote_session
+        .apply_workspace(
+            &goose_io::workspace::WorkspaceSpec::default(),
+            goose_io::workspace::TrustPosture::RemoteUntrusted,
+        )
+        .unwrap();
+    remote_session.set_location_policy(
+        goose_io::LocationPolicy::default()
+            .with_denied_local_roots(vec![internal_state.clone()])
+            .with_denied_remote_prefixes(vec![
+                "https://internal.example.com/_goose_state".into(),
+                "abfss://cont@myacct.dfs.core.windows.net/_goose_state".into(),
+                "s3://bucket/dir%252f_secret".into(),
+            ]),
+    );
+    let remote_pol = remote_session.location_policy();
+    assert!(
+        remote_pol
+            .check_read_path("https://internal.example.com/_goose_state/job.parquet")
+            .is_err(),
+        "RemoteUntrusted workspace must not mask coordinator remote denials"
+    );
+    // P1-2: Trailing dot FQDN on HTTP(S) host must not bypass denied remote prefix.
+    assert!(
+        remote_pol
+            .check_read_path("https://internal.example.com./_goose_state/job.parquet")
+            .is_err(),
+        "HTTP(S) trailing-dot FQDN must not bypass denied remote prefix"
+    );
+    // P1-3: Azure accountless `az://cont/...` must fail-closed against `abfss://cont@acct...`.
+    assert!(
+        remote_pol
+            .check_read_path("az://cont/_goose_state/job.parquet")
+            .is_err(),
+        "accountless az:// URI must not bypass abfss://...@acct denial"
+    );
+    let rev_az = goose_io::LocationPolicy::default()
+        .with_denied_remote_prefixes(vec!["az://cont/_goose_state".into()]);
+    assert!(
+        rev_az
+            .check_read_path("abfss://cont@myacct.dfs.core.windows.net/_goose_state/job.parquet")
+            .is_err(),
+        "abfss://...@acct URI must not bypass accountless az:// denial"
+    );
+    // P2: Pre-normalized `%25` literal must not double-decode into a `/` false match.
+    assert!(
+        remote_pol
+            .check_read_path("s3://bucket/dir/_secret/file.parquet")
+            .is_ok(),
+        "percent-encoded %252f denied prefix must not double-decode to match /"
+    );
+}

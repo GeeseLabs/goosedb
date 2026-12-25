@@ -1220,3 +1220,79 @@ sigv4_region = "us-west-2"
     let error = parse_str(&invalid, Toml).unwrap().validate(TrustedHost);
     assert!(error.unwrap_err().message.contains("sigv4_service"));
 }
+
+#[test]
+fn untrusted_project_downgrades_omitted_read_only_and_policy_blocks_denied_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let file = root.join("Goosefile.toml");
+    // Deliberately omit `defaults.read_only` (`None` before downgrade).
+    fs::write(
+        &file,
+        r#"
+[catalogs.lake]
+type = "directory"
+uri = "./data"
+"#,
+    )
+    .unwrap();
+    let loaded = load_from_path(&file, None, UntrustedProject { root: root.clone() }).unwrap();
+    assert_eq!(
+        loaded.spec.defaults.read_only,
+        Some(true),
+        "UntrustedProject must unconditionally set defaults.read_only = Some(true)"
+    );
+    assert!(loaded.spec.catalogs["lake"].is_read_only());
+
+    // LocationPolicy denied local/remote internal prefixes block reads and writes even inside
+    // an otherwise-allowed mount root or via `..` path traversal.
+    let mount = root.join("mount");
+    let internal = mount.join("_goose_state");
+    fs::create_dir_all(&internal).unwrap();
+    let canon_mount = goose_io::LocalPathPolicy::resolve_path(&mount).unwrap();
+    let canon_internal = goose_io::LocalPathPolicy::resolve_path(&internal).unwrap();
+    let policy = goose_io::LocationPolicy::confined(vec![canon_mount])
+        .with_denied_local_roots(vec![canon_internal])
+        .with_denied_remote_prefixes(vec!["s3://bucket/_goose_state".into()]);
+
+    assert!(
+        policy
+            .check_read_path(&mount.join("ok.parquet").to_string_lossy())
+            .is_ok()
+    );
+    assert!(
+        policy
+            .check_read_path(&internal.join("results/job.parquet").to_string_lossy())
+            .is_err()
+    );
+    assert!(
+        policy
+            .check_write_path(&internal.join("results/job.parquet").to_string_lossy())
+            .is_err()
+    );
+    assert!(
+        policy
+            .check_read_path("s3://bucket/public/a.parquet")
+            .is_ok()
+    );
+    assert!(
+        policy
+            .check_read_path("s3://bucket/_goose_state2/a.parquet")
+            .is_ok()
+    );
+    assert!(
+        policy
+            .check_read_path("s3://bucket/_goose_state/results/j.parquet")
+            .is_err()
+    );
+    assert!(
+        policy
+            .check_read_path("S3://BUCKET/public/../_goose_state/results/j.parquet")
+            .is_err()
+    );
+    assert!(
+        policy
+            .check_write_path("s3://bucket/_goose_state/x.parquet")
+            .is_err()
+    );
+}

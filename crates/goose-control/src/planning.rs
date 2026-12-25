@@ -735,9 +735,11 @@ impl ControlPlane {
         for root in [
             shuffle.as_deref(),
             opts.state_uri.as_deref(),
+            self.remote_spill_uri.as_deref(),
             opts.scratch_dir.as_deref().and_then(Path::to_str),
             opts.history_dir.as_deref().and_then(Path::to_str),
             opts.notebooks_dir.as_deref().and_then(Path::to_str),
+            self.spill_dir.as_deref().and_then(Path::to_str),
         ]
         .into_iter()
         .flatten()
@@ -1158,6 +1160,8 @@ impl ControlPlane {
             && options.scratch_dir.is_none()
             && options.history_dir.is_none()
             && options.notebooks_dir.is_none()
+            && self.spill_dir.is_none()
+            && self.remote_spill_uri.is_none()
             && self.cluster.shuffle_uri().is_none()
         {
             return Ok(());

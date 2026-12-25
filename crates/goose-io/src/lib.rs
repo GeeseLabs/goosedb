@@ -271,6 +271,7 @@ pub use storage_provider::IoStorageProvider;
 pub use storage_provider::ensure_wire_chunk_compression;
 pub use storage_provider::io_sink_runtime;
 pub use storage_provider::io_storage_provider;
+pub use storage_provider::io_storage_provider_with_policy;
 pub use storage_provider::io_storage_provider_with_spill;
 pub use storage_provider::io_storage_provider_with_spill_dir;
 pub use table_source::CustomMorsel;

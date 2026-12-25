@@ -1376,6 +1376,24 @@ fn hash_location_policy(h: &mut blake3::Hasher, policy: &goose_io::LocationPolic
         }
     }
     hash_str(h, &format!("{:?}", policy.http));
+    let mut denied_local: Vec<String> = policy
+        .denied_local_roots()
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    denied_local.sort();
+    denied_local.dedup();
+    h.update(&(denied_local.len() as u64).to_le_bytes());
+    for root in denied_local {
+        hash_str(h, &root);
+    }
+    let mut denied_remote = policy.denied_remote_prefixes().to_vec();
+    denied_remote.sort();
+    denied_remote.dedup();
+    h.update(&(denied_remote.len() as u64).to_le_bytes());
+    for prefix in denied_remote {
+        hash_str(h, &prefix);
+    }
 }
 
 fn hash_access_policy(h: &mut blake3::Hasher, policy: Option<&crate::CatalogAccessPolicy>) {

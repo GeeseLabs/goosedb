@@ -2861,8 +2861,12 @@ impl goose_io::FormatDriver for FixtureReader {
         ctx: &goose_io::FormatOpenContext<'_>,
     ) -> exn::Result<Arc<dyn goose_io::TableSource>, goose_io::IoError> {
         assert_eq!(
-            ctx.location_policy(),
-            &goose_io::LocationPolicy::confined(vec![])
+            ctx.location_policy().local,
+            goose_io::LocalPathPolicy::Confined { roots: vec![] }
+        );
+        assert_eq!(
+            ctx.location_policy().http,
+            goose_io::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback
         );
         assert_eq!(ctx.location, "https://data.example/events.fixture");
         assert!(ctx.storage_credentials_wire().is_empty());

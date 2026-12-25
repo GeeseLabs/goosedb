@@ -393,7 +393,7 @@ impl QueryExecutionResponse {
 #[derive(Default)]
 struct InstanceBaseline {
     runtime: Arc<goose_dataframe::internal::RuntimeContext>,
-    local_roots: Vec<PathBuf>,
+    local_roots: Vec<(String, PathBuf)>,
     tables: Option<SessionContext>,
 }
 
@@ -1003,7 +1003,12 @@ impl ControlPlane {
             .read_session()
             .fork()
             .with_runtime_context(Arc::default());
-        session.set_location_policy(goose_io::LocationPolicy::default());
+        let (denied_local, denied_remote) = self.internal_storage_denials();
+        session.set_location_policy(
+            goose_io::LocationPolicy::default()
+                .with_denied_local_roots(denied_local)
+                .with_denied_remote_prefixes(denied_remote),
+        );
         use goose_io::mounts::MountKind;
         use goose_io::workspace::CatalogSpec;
         use goose_io::workspace::TrustPosture;
@@ -1043,10 +1048,11 @@ impl ControlPlane {
             {
                 let path = goose_io::local_path_from_location(&mount.source)
                     .map_err(ControlError::from_io)?;
-                local_roots.push(
+                local_roots.push((
+                    mount.alias.clone(),
                     goose_io::LocalPathPolicy::resolve_path(&path)
                         .map_err(ControlError::from_io)?,
-                );
+                ));
             }
         }
         Ok(InstanceBaseline {
@@ -1082,15 +1088,115 @@ impl ControlPlane {
         self.result_cache.clear();
     }
 
+    fn internal_storage_denials(&self) -> (Vec<PathBuf>, Vec<String>) {
+        let mut denied_local = Vec::new();
+        let mut denied_remote = Vec::new();
+        let mut push_uri = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if goose_io::is_remote_uri(trimmed) {
+                denied_remote.push(trimmed.to_owned());
+            } else if let Ok(path) = goose_io::local_path_from_location(trimmed)
+                && let Ok(resolved) = goose_io::LocalPathPolicy::resolve_path(&path)
+            {
+                denied_local.push(resolved);
+            }
+        };
+        if let Some(shuffle) = self.cluster.shuffle_uri() {
+            push_uri(&shuffle);
+        }
+        let opts = &self.jobs.options;
+        if let Some(state_uri) = opts.state_uri.as_deref() {
+            push_uri(state_uri);
+        }
+        if let Some(remote_spill) = self.remote_spill_uri.as_deref() {
+            push_uri(remote_spill);
+        }
+        for dir in [
+            opts.scratch_dir.as_deref(),
+            opts.history_dir.as_deref(),
+            opts.notebooks_dir.as_deref(),
+            self.spill_dir.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(resolved) = goose_io::LocalPathPolicy::resolve_path(dir) {
+                denied_local.push(resolved);
+            }
+        }
+        denied_local.sort();
+        denied_local.dedup();
+        denied_remote.sort();
+        denied_remote.dedup();
+        (denied_local, denied_remote)
+    }
+
     /// Creates an isolated SQL session using the current operator baseline.
     pub fn session_overlay(&self) -> Self {
         let baseline = self.baseline();
         let mut overlay = self.clone();
         overlay.overlay = true;
         overlay.operator_runtime = Some(Arc::clone(&baseline.runtime));
+        let mut excluded_local_roots = Vec::new();
+        let permitted_local_roots: Vec<PathBuf> = if overlay.has_table_policy() {
+            let policy = overlay.table_policy();
+            if let Some(warehouse_dir) = self.warehouse_dir.as_deref() {
+                let resolved = goose_io::LocalPathPolicy::resolve_path(warehouse_dir)
+                    .unwrap_or_else(|_| warehouse_dir.to_path_buf());
+                let wh_str = resolved.to_string_lossy();
+                if policy
+                    .authorize(
+                        &self.principal,
+                        TableAccess::Select,
+                        &TableResource {
+                            table_name: "*",
+                            mount_alias: Some("main"),
+                            location: Some(wh_str.as_ref()),
+                        },
+                    )
+                    .is_err()
+                {
+                    excluded_local_roots.push(resolved);
+                }
+            }
+            baseline
+                .local_roots
+                .iter()
+                .filter(|(alias, root)| {
+                    let root_str = root.to_string_lossy();
+                    policy
+                        .authorize(
+                            &self.principal,
+                            TableAccess::Select,
+                            &TableResource {
+                                table_name: "*",
+                                mount_alias: Some(alias.as_str()),
+                                location: Some(root_str.as_ref()),
+                            },
+                        )
+                        .is_ok()
+                })
+                .map(|(_, root)| root.clone())
+                .collect()
+        } else {
+            baseline
+                .local_roots
+                .iter()
+                .map(|(_, root)| root.clone())
+                .collect()
+        };
+        let (denied_local, denied_remote) = self.internal_storage_denials();
         overlay.catalog = self.catalog.fork_for_session(
             baseline.runtime.clone(),
-            &baseline.local_roots,
+            catalog::SessionPolicyOverlay {
+                local_roots: &permitted_local_roots,
+                excluded_local_roots: &excluded_local_roots,
+                denied_local_roots: &denied_local,
+                denied_remote_prefixes: &denied_remote,
+            },
             baseline.tables.as_ref(),
             !matches!(self.mode.as_str(), "cli" | "sql"),
         );

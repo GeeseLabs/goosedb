@@ -1391,6 +1391,9 @@ impl SessionContext {
     }
 
     pub fn set_location_policy(&mut self, policy: goose_io::LocationPolicy) {
+        if self.runtime.workspace_policy().is_some() {
+            Arc::make_mut(&mut self.runtime).sync_workspace_denials(&policy);
+        }
         self.location_policy = policy;
         self.clear_adhoc_sources();
     }

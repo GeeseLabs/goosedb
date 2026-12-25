@@ -149,6 +149,12 @@ impl RuntimeContext {
             .filter(|w| w.posture != TrustPosture::TrustedHost)
             .map(|w| &w.policy)
     }
+
+    pub(in crate::context) fn sync_workspace_denials(&mut self, source: &LocationPolicy) {
+        if let Some(bound) = self.bound.as_mut() {
+            Arc::make_mut(bound).policy.inherit_denied_locations(source);
+        }
+    }
 }
 
 fn location(uri: &str, posture: &TrustPosture) -> exn::Result<String, IoError> {
@@ -215,9 +221,10 @@ impl Binding<'_> {
             auth,
         )?;
         let remote = *self.posture == TrustPosture::RemoteUntrusted;
-        let confined;
+        let mut confined;
         let policy = if remote {
             confined = LocationPolicy::confined(Vec::new());
+            confined.inherit_denied_locations(self.policy);
             &confined
         } else {
             self.policy
@@ -519,7 +526,7 @@ impl SessionContext {
         posture: &TrustPosture,
         limits: WorkspaceLimits,
     ) -> exn::Result<RuntimeContext, IoError> {
-        let policy = match posture {
+        let mut policy = match posture {
             // Embedded databases may have explicitly allowed roots. Remote
             // table and view declarations always bind without local access.
             TrustPosture::RemoteUntrusted
@@ -541,6 +548,7 @@ impl SessionContext {
                 LocationPolicy::confined(vec![root])
             }
         };
+        policy.inherit_denied_locations(self.location_policy());
         let mut runtime = match posture {
             TrustPosture::UntrustedProject { .. } => RuntimeContext::default(),
             _ => self
