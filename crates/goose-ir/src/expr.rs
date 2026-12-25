@@ -14,12 +14,17 @@
 
 pub mod decimal;
 mod ops;
+pub mod properties;
 mod walk;
 
 use std::hash::Hash;
 use std::hash::Hasher;
 
 pub use ops::*;
+pub use properties::ExprEffects;
+pub use properties::ExprProperties;
+pub use properties::Fallibility;
+pub use properties::Volatility;
 use stacksafe::stacksafe;
 pub(crate) use walk::DropWorklist;
 pub(crate) use walk::expr_children;
@@ -31,7 +36,6 @@ use crate::types::DataType;
 use crate::types::Field;
 use crate::types::ScalarValue;
 use crate::types::Schema;
-use crate::types::TemporalUnit;
 
 #[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(
@@ -314,7 +318,7 @@ impl Default for Expr {
 
 // LIKE has no implicit escape. With a single explicit escape character, only
 // an unpaired escape at the very end of the pattern can make matching fail.
-fn like_pattern_is_total(args: &[Expr]) -> bool {
+pub(super) fn like_pattern_is_total(args: &[Expr]) -> bool {
     match args {
         [_, _] => true,
         [_, pattern, Expr::Literal(ScalarValue::Utf8(escape))] => {
@@ -438,24 +442,14 @@ impl Expr {
     /// Whether this expression contains no non-deterministic scalar functions (such as
     /// `RANDOM()`, `UUID()`, or `UUID_V7()`), even inside aggregates or window expressions.
     pub fn is_deterministic(&self) -> bool {
-        !self.any_expr(&mut |expr| {
-            matches!(expr, Expr::ScalarFunction { func, .. } if !func.is_deterministic())
-        })
+        self.intrinsic_properties().is_deterministic()
     }
 
     /// Whether this expression is a pure deterministic scalar function of its input columns
     /// (excluding subqueries, outer references, aggregates, window functions, set-returning
     /// calls, and non-deterministic functions).
     pub fn is_deterministic_scalar(&self) -> bool {
-        !self.any_expr(&mut |expr| match expr {
-            Expr::ScalarFunction { func, .. } => !func.is_deterministic(),
-            Expr::OuterColumn { .. }
-            | Expr::ScalarSubquery(_)
-            | Expr::Exists { .. }
-            | Expr::InSubquery { .. }
-            | Expr::Aggregate { .. } => true,
-            _ => false,
-        })
+        self.intrinsic_properties().is_deterministic_scalar()
     }
 
     /// Whether this bound expression can safely be evaluated on additional rows.
@@ -472,7 +466,6 @@ impl Expr {
     /// Proves totality of a bound expression. The input schema supplies column types when
     /// available. Set `outer_in_scope` only when evaluation preserves the enclosing query
     /// bindings. Pass `bounds` to discharge bounded integer/decimal arithmetic.
-    #[stacksafe]
     pub fn is_infallible_with(
         &self,
         schema: Option<&Schema>,
@@ -480,280 +473,8 @@ impl Expr {
         scalar_is_total: &impl Fn(ScalarFunc) -> bool,
         bounds: Option<(bool, Option<crate::properties::ColBound<'_>>)>,
     ) -> bool {
-        let safe = |e: &Expr| e.is_infallible_with(schema, outer_in_scope, scalar_is_total, bounds);
-        let bounded = || {
-            schema.zip(bounds).is_some_and(|(s, (dec, cb))| {
-                crate::properties::expr_numeric_bound(self, s, dec, &|i| cb.and_then(|f| f(i)))
-                    .is_some()
-            })
-        };
-        let ty = |expr: &Expr| {
-            let t = expr.get_type();
-            if let Some(s) = schema
-                && (t == DataType::Null || matches!(expr, Self::Column { .. }))
-            {
-                return expr.data_type(s).unwrap_or(DataType::Null);
-            }
-            t
-        };
-        let cast_is_total = |expr: &Expr, dest: &DataType| {
-            let src = ty(expr);
-            use DataType::*;
-            // Null is also the placeholder for an unresolved column. Only trust
-            // it when the input schema confirms the type or the value is literal.
-            src.widens_to(dest)
-                || (src == Null && schema.is_some_and(|s| matches!(expr.data_type(s), Ok(Null))))
-                || matches!(
-                    (&src, dest),
-                    (TimestampMicros, Date32 | Int64)
-                        | (Date32, Int32 | Int64)
-                        | (Int32, Date32)
-                        | (Int64, TimestampMicros)
-                        | (Boolean, Float32 | Float64)
-                )
-                || (src == Boolean && dest.is_integer())
-                || (*dest == Utf8
-                    && (src.is_numeric() || matches!(src, Boolean | Date32 | TimestampMicros)))
-                || (src.is_numeric() && *dest == DataType::Float64)
-                || matches!(expr, Self::Literal(v) if v.is_null()
-                    || (src.is_numeric() && dest.is_numeric() && v.cast_to(dest).is_ok()))
-        };
-        match self {
-            Self::Column { .. } | Self::Literal(_) => true,
-            Self::OuterColumn { .. } => outer_in_scope,
-            Self::Try(expr) => !expr.any_expr(&mut |node| {
-                matches!(
-                    node,
-                    Self::ScalarSubquery(_) | Self::Exists { .. } | Self::InSubquery { .. }
-                ) || (!outer_in_scope && matches!(node, Self::OuterColumn { .. }))
-            }),
-            Self::IsNull(expr)
-            | Self::IsNotNull(expr)
-            | Self::TryCast { expr, .. }
-            | Self::UnaryExpr {
-                op: UnaryOp::Not | UnaryOp::BitNot,
-                expr,
-                ..
-            } => safe(expr),
-            Self::Cast { expr, data_type } => {
-                (cast_is_total(expr, data_type) && safe(expr)) || bounded()
-            }
-            Self::BinaryExpr {
-                left,
-                op,
-                right,
-                data_type,
-            } => {
-                if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) && bounded() {
-                    return true;
-                }
-                let a = ty(left);
-                let b = ty(right);
-                let untyped_null =
-                    |expr: &Expr| matches!(expr, Self::Literal(ScalarValue::Null(DataType::Null)));
-                let total = if op.is_comparison() || op.is_distinct_comparison() {
-                    a == b
-                        || (a.is_numeric() && b.is_numeric())
-                        || untyped_null(left)
-                        || untyped_null(right)
-                } else if op.is_logical() {
-                    (a == DataType::Boolean || untyped_null(left))
-                        && (b == DataType::Boolean || untyped_null(right))
-                } else {
-                    let native = crate::decimal::arithmetic_type(&a, *op, &b);
-                    let output_matches =
-                        *data_type == DataType::Null || Some(data_type) == native.as_ref();
-                    output_matches
-                        && match op {
-                            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => matches!(
-                                native,
-                                Some(
-                                    DataType::Float32
-                                        | DataType::Float64
-                                        | DataType::Decimal(1..=37, _)
-                                )
-                            ),
-                            BinaryOp::IntDiv if matches!(native, Some(DataType::Decimal(..))) => {
-                                match (crate::decimal::parts(&a), &native, right.as_ref()) {
-                                    (
-                                        Some((p @ 1..=38, sx)),
-                                        Some(DataType::Decimal(q, s)),
-                                        Self::Literal(v),
-                                    ) => {
-                                        // For a fixed divisor the largest input magnitude also
-                                        // gives the largest output magnitude.
-                                        let limit = 10_i128.pow(u32::from(p)) - 1;
-                                        crate::decimal::coefficient(v).is_some_and(|denominator| {
-                                            crate::decimal::fixed_arithmetic(
-                                                (limit, sx),
-                                                *op,
-                                                denominator,
-                                                *q,
-                                                *s,
-                                            )
-                                            .is_ok()
-                                        })
-                                    }
-                                    _ => false,
-                                }
-                            }
-                            BinaryOp::Div if native == Some(DataType::Float64) => {
-                                matches!(right.as_ref(), Self::Literal(v) if matches!(
-                                    v.cast_to(&DataType::Float64),
-                                    Ok(ScalarValue::Float64(n)) if n.is_finite() && n != 0.0
-                                ))
-                            }
-                            BinaryOp::IntDiv | BinaryOp::Mod
-                                if native.as_ref().is_some_and(DataType::is_integer) =>
-                            {
-                                matches!(right.as_ref(), Self::Literal(v) if v.as_integer().is_some_and(|x| x != 0 && x != -1))
-                            }
-                            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
-                                a.is_integer() && a == b
-                            }
-                            _ => false,
-                        }
-                };
-                total && safe(left) && safe(right)
-            }
-            Self::Between {
-                expr, low, high, ..
-            } => {
-                // BETWEEN evaluates two ordered comparisons; mixed numeric operands
-                // use the same exact comparison path as >= and <=.
-                let value = ty(expr);
-                [low, high].into_iter().all(|bound| {
-                    let bound_ty = ty(bound);
-                    (bound_ty == value || (bound_ty.is_numeric() && value.is_numeric()))
-                        && safe(bound)
-                }) && safe(expr)
-            }
-            Self::InList { expr, list, .. } => {
-                let value = ty(expr);
-                safe(expr)
-                    && list.iter().all(|item| {
-                        let t = ty(item);
-                        safe(item)
-                            && (t == value
-                                || t == DataType::Null
-                                || (t.is_numeric() && value.is_numeric()))
-                    })
-            }
-            Self::Case {
-                operand,
-                when_then,
-                else_expr,
-                ..
-            } => {
-                let when_type = operand.as_deref().map_or(DataType::Boolean, ty);
-                let output = ty(self);
-                let safe_result = |e: &Expr| safe(e) && cast_is_total(e, &output);
-                operand.as_deref().is_none_or(safe)
-                    && when_then
-                        .iter()
-                        .all(|(w, t)| safe(w) && ty(w) == when_type && safe_result(t))
-                    && else_expr.as_deref().is_none_or(safe_result)
-            }
-            Self::ScalarFunction { func, args, .. } => {
-                let total = scalar_is_total(*func)
-                    && (*func != ScalarFunc::Coalesce || {
-                        let output = ty(self);
-                        args.iter().all(|arg| cast_is_total(arg, &output))
-                    });
-                let literal_total = match (func, args.as_slice()) {
-                    (ScalarFunc::DatePart, [Self::Literal(ScalarValue::Utf8(unit)), date])
-                        if ty(date) == DataType::Date32 =>
-                    {
-                        TemporalUnit::parse(unit).is_some()
-                            || ["isodow", "dow", "dayofweek", "doy", "dayofyear"]
-                                .iter()
-                                .any(|p| unit.trim().eq_ignore_ascii_case(p))
-                    }
-                    (ScalarFunc::DateTrunc, [Self::Literal(ScalarValue::Utf8(unit)), date])
-                        if ty(date) == DataType::Date32 && ty(self) == DataType::Date32 =>
-                    {
-                        // Earlier calendar boundaries can precede Date32::MIN.
-                        // A timestamp converted to days has ample headroom.
-                        TemporalUnit::parse(unit).is_some_and(|u| u == TemporalUnit::Day ||
-                            (u.is_calendar() && matches!(date, Self::Cast { expr, .. } if ty(expr) == DataType::TimestampMicros)))
-                    }
-                    (
-                        ScalarFunc::JsonExtractScalar,
-                        [value, Self::Literal(ScalarValue::Utf8(path))],
-                    ) if ty(value) == DataType::Variant => {
-                        crate::VariantPath::parse_strict_json_path(path).is_ok()
-                    }
-                    _ => false,
-                };
-                (total
-                    || literal_total
-                    || (matches!(func, ScalarFunc::Length | ScalarFunc::OctetLength)
-                        && matches!(args.as_slice(), [Self::Literal(v)] if match v {
-                            ScalarValue::Binary(bytes) => i32::try_from(bytes.len()).is_ok(),
-                            ScalarValue::Utf8(text) => i32::try_from(text.len()).is_ok(),
-                            ScalarValue::Null(_) => true,
-                            _ => false,
-                        }))
-                    || (*func == ScalarFunc::Like
-                        && like_pattern_is_total(args)
-                        && args.iter().all(|arg| ty(arg) == DataType::Utf8))
-                    || (matches!(
-                        func,
-                        ScalarFunc::ArrayElement
-                            | ScalarFunc::ArraySlice
-                            | ScalarFunc::VariantGetField
-                            | ScalarFunc::VariantGetFieldStr
-                    ) && args
-                        .first()
-                        .is_some_and(|arg| matches!(ty(arg), DataType::Variant | DataType::Null)))
-                    || (matches!(
-                        func,
-                        ScalarFunc::VariantGet
-                            | ScalarFunc::VariantGetStr
-                            | ScalarFunc::JsonExtract
-                            | ScalarFunc::JsonExtractString
-                    ) && args
-                        .first()
-                        .is_some_and(|arg| matches!(ty(arg), DataType::Variant | DataType::Null))
-                        && args.get(1).is_some_and(|key| match key {
-                            Self::Literal(ScalarValue::Utf8(path)) => {
-                                crate::VariantPath::parse(path).is_ok()
-                            }
-                            _ => ty(key).is_integer() || ty(key) == DataType::Null,
-                        })))
-                    && args.iter().all(safe)
-            }
-            Self::Aggregate {
-                func,
-                args,
-                order_by,
-                data_type,
-                filter,
-                ..
-            } => {
-                let total = match func {
-                    AggFunc::Count | AggFunc::Min | AggFunc::Max => true,
-                    AggFunc::Sum => *data_type == DataType::Float64,
-                    AggFunc::Avg | AggFunc::StddevSamp => args.first().is_some_and(|arg| {
-                        matches!(
-                            ty(arg),
-                            DataType::Int32
-                                | DataType::Int64
-                                | DataType::Float32
-                                | DataType::Float64
-                        )
-                    }),
-                    _ => false,
-                };
-                total
-                    && args
-                        .iter()
-                        .chain(filter.as_deref())
-                        .chain(order_by.iter().map(|s| &s.expr))
-                        .all(safe)
-            }
-            _ => false,
-        }
+        self.properties_with(schema, outer_in_scope, scalar_is_total, bounds)
+            .is_infallible()
     }
 
     #[stacksafe]
