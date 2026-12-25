@@ -21,15 +21,15 @@ import { defaultPalette, paletteInitScript, themeColors } from './theme/palette'
 import { SITE, applySummaryDescription, seoHead, sitemapItems, writeBlogMarkdownMirrors, writeLlmsTxt } from './seo'
 
 const DESCRIPTION_EN =
-  'Open-source analytical SQL engine in Rust — query Parquet, Iceberg, CSV, and JSON in-process, from the CLI, or across stateless workers'
+  'GooseDB by GeeseLabs — open-source analytical SQL engine in Rust to query Parquet, Iceberg, CSV, and JSON in-process, from the CLI, or across stateless workers'
 const DESCRIPTION_ZH =
-  '开源分析型 SQL 引擎（Rust）——原地查询 Parquet、Iceberg、CSV 与 JSON，支持进程内嵌入、命令行与无状态集群'
+  'GooseDB by GeeseLabs — 开源分析型 SQL 引擎（Rust），原地查询 Parquet、Iceberg、CSV 与 JSON，支持进程内嵌入、命令行与无状态集群'
 
 // Set by the first transformHead call; the sitemap is generated after all pages render.
 let siteConfigRef: SiteConfig | undefined
 
 export default defineConfig({
-  title: 'GooseDB',
+  title: 'GooseDB by GeeseLabs',
   description: DESCRIPTION_EN,
   cleanUrls: true,
   lastUpdated: false,
@@ -57,7 +57,7 @@ export default defineConfig({
     ['link', { rel: 'apple-touch-icon', sizes: '180x180', href: '/brand/apple-touch-icon-180.png' }],
     ['link', { rel: 'alternate', type: 'application/rss+xml', title: 'GooseDB Blog', href: '/feed.xml' }],
     ['link', { rel: 'alternate', type: 'application/rss+xml', title: 'GooseDB 博客', href: '/zh/feed.xml' }],
-    ['meta', { property: 'og:site_name', content: 'GooseDB' }],
+    ['meta', { property: 'og:site_name', content: 'GooseDB by GeeseLabs' }],
   ],
   markdown: {
     theme: { light: 'github-light', dark: 'github-dark' },
@@ -66,7 +66,7 @@ export default defineConfig({
     root: {
       label: 'English',
       lang: 'en-US',
-      title: 'GooseDB',
+      title: 'GooseDB by GeeseLabs',
       description: DESCRIPTION_EN,
       themeConfig: {
         nav: navEn,
@@ -84,7 +84,7 @@ export default defineConfig({
       label: '简体中文',
       lang: 'zh-CN',
       link: '/zh/',
-      title: 'GooseDB',
+      title: 'GooseDB by GeeseLabs',
       description: DESCRIPTION_ZH,
       themeConfig: {
         nav: navZh,

@@ -766,7 +766,11 @@ fn bare_command_and_timing_work_without_a_terminal() {
     let help = command(&fixture.0).arg("--help").output().unwrap();
     assert!(help.status.success());
     let help_text = String::from_utf8(help.stdout).unwrap();
-    assert!(help_text.contains("goose sql") && help_text.contains("perf"));
+    assert!(
+        help_text.contains("GooseDB by GeeseLabs")
+            && help_text.contains("goose sql")
+            && help_text.contains("perf")
+    );
     std::fs::create_dir(fixture.0.join("events")).unwrap();
     let directory = command(&fixture.0).arg("./events").output().unwrap();
     assert!(!directory.status.success());

@@ -73,7 +73,7 @@ impl LogFormatArg {
 #[command(
     name = "goose",
     version = goose_control::BUILD_VERSION,
-    about = "Analytical SQL engine: run queries in-process or on a coordinator/worker cluster",
+    about = "GooseDB by GeeseLabs — analytical SQL engine: run queries in-process or on a coordinator/worker cluster",
     propagate_version = true,
     after_help = r#"Examples:
   goose
