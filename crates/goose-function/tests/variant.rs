@@ -13,10 +13,7 @@
 // limitations under the License.
 
 use goose_function::FuncRegistry;
-use goose_function::variant::eval_array_length;
-use goose_function::variant::eval_is_null_value;
-use goose_function::variant::eval_json_extract_scalar;
-use goose_function::variant::eval_parse_json;
+use goose_function::variant::eval_variant_field_path;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarFunc;
@@ -37,7 +34,16 @@ fn json_escape_buffer_does_not_leak_across_rows_or_errors() {
         r#"{"k":"x"}"#,
     ];
     let input = Vector::from_scalars(&DataType::Utf8, &rows.map(ScalarValue::from)).unwrap();
-    let values = eval_parse_json(&input, None, false).unwrap();
+    let reg = FuncRegistry::get();
+    let values = reg
+        .eval_scalar(
+            ScalarFunc::TryParseJson,
+            &[&input],
+            None,
+            &DataType::Variant,
+            input.len(),
+        )
+        .unwrap();
     assert!(values.is_null(1));
     for (row, expected) in [(0, "long\nvalue"), (2, "雪"), (3, "x")] {
         assert_eq!(
@@ -45,7 +51,16 @@ fn json_escape_buffer_does_not_leak_across_rows_or_errors() {
             Some(VariantRef::String(expected))
         );
     }
-    assert!(eval_parse_json(&input, None, true).is_err());
+    assert!(
+        reg.eval_scalar(
+            ScalarFunc::ParseJson,
+            &[&input],
+            None,
+            &DataType::Variant,
+            input.len(),
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -62,8 +77,25 @@ fn variant_masks_keep_sql_null_and_json_null_distinct_across_bitmap_words() {
     let mut mask = MutableBitmap::new_all_set(rows.len());
     mask.unset(127);
     let active = SelectivityVector::from_bitmap(mask.freeze());
-    let lengths = eval_array_length(&input, Some(&active)).unwrap();
-    let nulls = eval_is_null_value(&input, Some(&active)).unwrap();
+    let reg = FuncRegistry::get();
+    let lengths = reg
+        .eval_scalar(
+            ScalarFunc::ArrayLength,
+            &[&input],
+            Some(&active),
+            &DataType::Int64,
+            rows.len(),
+        )
+        .unwrap();
+    let nulls = reg
+        .eval_scalar(
+            ScalarFunc::IsNullValue,
+            &[&input],
+            Some(&active),
+            &DataType::Boolean,
+            rows.len(),
+        )
+        .unwrap();
     for i in 0..rows.len() {
         if matches!(i, 64..=66 | 127) {
             assert!(lengths.is_null(i));
@@ -84,11 +116,29 @@ fn masked_scalar_extraction_preserves_lanes_and_skips_invalid_input() {
         Vector::from_scalars(&DataType::Utf8, &[r#"{"x":17}"#.into(), "malformed".into()]).unwrap();
     let path = Vector::new_constant("$.x".into(), 2);
     let selected = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false]));
+    let reg = FuncRegistry::get();
     let args = [&json, &path];
-    let output = eval_json_extract_scalar(&args, Some(&selected), &DataType::Utf8, 2).unwrap();
+    let output = reg
+        .eval_scalar(
+            ScalarFunc::JsonExtractScalar,
+            &args,
+            Some(&selected),
+            &DataType::Utf8,
+            2,
+        )
+        .unwrap();
     assert_eq!(output.get_scalar(0), "17".into());
     assert!(output.is_null(1));
-    assert!(eval_json_extract_scalar(&args, None, &DataType::Utf8, 2).is_err());
+    assert!(
+        reg.eval_scalar(
+            ScalarFunc::JsonExtractScalar,
+            &args,
+            None,
+            &DataType::Utf8,
+            2
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -219,12 +269,6 @@ fn series_steps_cover_empty_negative_and_boundary_ranges() {
 
 #[test]
 fn variant_json_array_map_and_path_matrix_snapshot() {
-    use goose_function::variant::eval_object_keys;
-    use goose_function::variant::eval_to_json;
-    use goose_function::variant::eval_variant_field_path;
-    use goose_function::variant::eval_variant_get;
-    use goose_function::variant::eval_variant_typeof;
-
     let reg = FuncRegistry::get();
     let mut report = String::new();
 
@@ -264,7 +308,10 @@ fn variant_json_array_map_and_path_matrix_snapshot() {
     ];
     for (label, val) in to_json_inputs {
         let v = Vector::new_constant(val.clone(), 1);
-        let out = eval_to_json(&v, None).unwrap().get_scalar(0);
+        let out = reg
+            .eval_scalar(ScalarFunc::ToJson, &[&v], None, &DataType::Utf8, 1)
+            .unwrap()
+            .get_scalar(0);
         report.push_str(&format!("TO_JSON({label}) => {out}\n"));
     }
 
@@ -279,7 +326,15 @@ fn variant_json_array_map_and_path_matrix_snapshot() {
     )
     .unwrap();
     let mask = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, true, false]));
-    let flat_json = eval_to_json(&flat_ints, Some(&mask)).unwrap();
+    let flat_json = reg
+        .eval_scalar(
+            ScalarFunc::ToJson,
+            &[&flat_ints],
+            Some(&mask),
+            &DataType::Utf8,
+            3,
+        )
+        .unwrap();
     assert_eq!(flat_json.get_scalar(0), ScalarValue::Utf8("1".into()));
     assert!(flat_json.is_null(1) && flat_json.is_null(2));
 
@@ -295,10 +350,43 @@ fn variant_json_array_map_and_path_matrix_snapshot() {
         ScalarValue::Null(DataType::Variant),
     ];
     let doc_vec = Vector::from_scalars(&DataType::Variant, &docs).unwrap();
-    let typeof_out = eval_variant_typeof(&doc_vec, None).unwrap();
-    let len_out = eval_array_length(&doc_vec, None).unwrap();
-    let keys_out = eval_object_keys(&doc_vec, None).unwrap();
-    let is_null_out = eval_is_null_value(&doc_vec, None).unwrap();
+    let n_docs = docs.len();
+    let typeof_out = reg
+        .eval_scalar(
+            ScalarFunc::VariantTypeof,
+            &[&doc_vec],
+            None,
+            &DataType::Utf8,
+            n_docs,
+        )
+        .unwrap();
+    let len_out = reg
+        .eval_scalar(
+            ScalarFunc::ArrayLength,
+            &[&doc_vec],
+            None,
+            &DataType::Int64,
+            n_docs,
+        )
+        .unwrap();
+    let keys_out = reg
+        .eval_scalar(
+            ScalarFunc::ObjectKeys,
+            &[&doc_vec],
+            None,
+            &DataType::Variant,
+            n_docs,
+        )
+        .unwrap();
+    let is_null_out = reg
+        .eval_scalar(
+            ScalarFunc::IsNullValue,
+            &[&doc_vec],
+            None,
+            &DataType::Boolean,
+            n_docs,
+        )
+        .unwrap();
     for i in 0..docs.len() {
         report.push_str(&format!(
             "doc[{i}]: typeof={:?} array_len={:?} keys={:?} is_null_val={:?}\n",
@@ -331,13 +419,45 @@ fn variant_json_array_map_and_path_matrix_snapshot() {
         ],
     )
     .unwrap();
-    let vg_const_str = eval_variant_get(&[&nested, &key_a], None, false, false, 3).unwrap();
-    let vg_const_idx = eval_variant_get(&[&nested, &key_idx], None, true, false, 3).unwrap();
-    let vg_dyn = eval_variant_get(&[&nested, &dyn_keys], None, true, true, 3).unwrap();
+    let vg_const_str = reg
+        .eval_scalar(
+            ScalarFunc::VariantGet,
+            &[&nested, &key_a],
+            None,
+            &DataType::Variant,
+            3,
+        )
+        .unwrap();
+    let vg_const_idx = reg
+        .eval_scalar(
+            ScalarFunc::VariantGetStr,
+            &[&nested, &key_idx],
+            None,
+            &DataType::Utf8,
+            3,
+        )
+        .unwrap();
+    let vg_dyn = reg
+        .eval_scalar(
+            ScalarFunc::VariantGetFieldStr,
+            &[&nested, &dyn_keys],
+            None,
+            &DataType::Utf8,
+            3,
+        )
+        .unwrap();
     let vfp =
         eval_variant_field_path(&nested, &["a".to_owned(), "b".to_owned()], true, None).unwrap();
     let path_vec = Vector::new_constant(ScalarValue::Utf8("$.a.b[1]".into()), 3);
-    let jes = eval_json_extract_scalar(&[&nested, &path_vec], None, &DataType::Utf8, 3).unwrap();
+    let jes = reg
+        .eval_scalar(
+            ScalarFunc::JsonExtractScalar,
+            &[&nested, &path_vec],
+            None,
+            &DataType::Utf8,
+            3,
+        )
+        .unwrap();
     for i in 0..3 {
         report.push_str(&format!(
             "extract[{i}]: get_a={:?} get_1_str={:?} dyn={:?} field_path={:?} scalar={:?}\n",
@@ -479,13 +599,52 @@ fn variant_json_array_map_and_path_matrix_snapshot() {
 fn variant_kernels_cover_constant_dictionary_null_and_utf8_inputs() {
     use std::sync::Arc;
 
-    use goose_function::variant::eval_object_keys;
-    use goose_function::variant::eval_to_json;
-    use goose_function::variant::eval_variant_field_path;
-    use goose_function::variant::eval_variant_get;
-    use goose_function::variant::eval_variant_typeof;
     use goose_vector::AlignedBuffer;
     use goose_vector::DictionaryVector;
+
+    let reg = FuncRegistry::get();
+    let eval_variant_typeof = |v: &Vector, m: Option<&SelectivityVector>| {
+        reg.eval_scalar(ScalarFunc::VariantTypeof, &[v], m, &DataType::Utf8, v.len())
+    };
+    let eval_array_length = |v: &Vector, m: Option<&SelectivityVector>| {
+        reg.eval_scalar(ScalarFunc::ArrayLength, &[v], m, &DataType::Int64, v.len())
+    };
+    let eval_object_keys = |v: &Vector, m: Option<&SelectivityVector>| {
+        reg.eval_scalar(ScalarFunc::ObjectKeys, &[v], m, &DataType::Variant, v.len())
+    };
+    let eval_is_null_value = |v: &Vector, m: Option<&SelectivityVector>| {
+        reg.eval_scalar(
+            ScalarFunc::IsNullValue,
+            &[v],
+            m,
+            &DataType::Boolean,
+            v.len(),
+        )
+    };
+    let eval_parse_json = |v: &Vector, m: Option<&SelectivityVector>, strict: bool| {
+        let f = if strict {
+            ScalarFunc::ParseJson
+        } else {
+            ScalarFunc::TryParseJson
+        };
+        reg.eval_scalar(f, &[v], m, &DataType::Variant, v.len())
+    };
+    let eval_to_json = |v: &Vector, m: Option<&SelectivityVector>| {
+        reg.eval_scalar(ScalarFunc::ToJson, &[v], m, &DataType::Utf8, v.len())
+    };
+    let eval_variant_get = |args: &[&Vector],
+                            m: Option<&SelectivityVector>,
+                            as_text: bool,
+                            field_only: bool,
+                            len: usize| {
+        let (f, dt) = match (as_text, field_only) {
+            (false, false) => (ScalarFunc::VariantGet, DataType::Variant),
+            (true, false) => (ScalarFunc::VariantGetStr, DataType::Utf8),
+            (false, true) => (ScalarFunc::VariantGetField, DataType::Variant),
+            (true, true) => (ScalarFunc::VariantGetFieldStr, DataType::Utf8),
+        };
+        reg.eval_scalar(f, args, m, &dt, len)
+    };
 
     let doc = parse_json(r#"{"a":{"b":1},"c":[10,20]}"#).unwrap();
     let const_var = Vector::new_constant(ScalarValue::Variant(doc.clone()), 3);

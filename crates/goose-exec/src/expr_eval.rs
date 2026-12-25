@@ -295,7 +295,7 @@ pub(crate) fn filter_with<'a>(
         } if op.is_distinct_comparison() => {
             let lv = value(left, active)?;
             let rv = value(right, active)?;
-            goose_function::cmp::eval_distinct_selection(*op, &lv, &rv, active)
+            goose_function::eval_distinct_selection(*op, &lv, &rv, active)
                 .map_err(ExecError::from_function)
         }
         Expr::BinaryExpr {

@@ -211,3 +211,16 @@ fn unknown_sql_functions_suggest_close_matches_with_source_spans() {
         assert!(formatted.contains('^'), "{sql}:\n{formatted}");
     }
 }
+
+#[test]
+fn unaliased_window_expressions_format_display_names_from_ast() {
+    let plan = bind(
+        "SELECT SUM(a) OVER (PARTITION BY b ORDER BY a DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w",
+    );
+    assert_eq!(
+        plan.schema().field(0).name,
+        "SUM(a) OVER (PARTITION BY b ORDER BY a DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+    );
+    let named = bind("SELECT ROW_NUMBER() OVER win FROM w WINDOW win AS (ORDER BY a)");
+    assert_eq!(named.schema().field(0).name, "ROW_NUMBER() OVER win");
+}

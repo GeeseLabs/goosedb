@@ -23,10 +23,9 @@ use goose_vector::DataRange;
 use goose_vector::NullRange;
 use stacksafe::stacksafe;
 
-use crate::interval::eval_range_and;
-use crate::interval::eval_range_distinct;
-use crate::interval::eval_range_or;
 use crate::registry::FuncRegistry;
+use crate::temporal::interval::eval_range_and;
+use crate::temporal::interval::eval_range_or;
 
 /// Sound range propagation for an arbitrary filter/value expression over per-column [`DataRange`]s.
 ///
@@ -100,11 +99,7 @@ pub fn eval_expr_range_with(
         } => {
             let lr = eval_expr_range_with(left, schema, column_range)?;
             let rr = eval_expr_range_with(right, schema, column_range)?;
-            if op.is_distinct_comparison() {
-                eval_range_distinct(*op, &lr, &rr)
-            } else {
-                reg.eval_range_binary(*op, &lr, &rr, data_type)
-            }
+            reg.eval_range_binary(*op, &lr, &rr, data_type)
         }
         Expr::IsNull(inner) => {
             let r = eval_expr_range_with(inner, schema, column_range)?;

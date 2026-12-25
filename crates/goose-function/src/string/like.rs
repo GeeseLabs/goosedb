@@ -14,6 +14,7 @@
 
 //! SQL wildcards and literal searches over UTF-8 views and storage slabs.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use goose_ir::DataType;
@@ -28,11 +29,11 @@ use goose_vector::Utf8Type;
 use goose_vector::Vector;
 use goose_vector::VectorView;
 
+use super::find_literal;
+use super::find_literal_bytes;
+use super::match_text;
+use super::valid_rows;
 use crate::error::FunctionError;
-use crate::string::find_literal;
-use crate::string::find_literal_bytes;
-use crate::string::match_text;
-use crate::string::valid_rows;
 
 #[derive(Clone, Copy)]
 pub(crate) enum LiteralPattern<'a> {
@@ -70,7 +71,35 @@ impl<'a> LiteralPattern<'a> {
         input: VectorView<'_, Utf8Type>,
         active: Option<&SelectivityVector>,
     ) -> exn::Result<Vector, FunctionError> {
-        LiteralLikeMatcher::build(Pattern::Literal(self), input.len()).eval(input, false, active)
+        let (source, kind) = match self {
+            Self::Exact(s) => (s, PatternKind::Exact(0, s.len())),
+            Self::Prefix(s) => (s, PatternKind::Prefix(0, s.len())),
+            Self::Suffix(s) => (s, PatternKind::Suffix(0, s.len())),
+            Self::Contains(s) => (s, PatternKind::Contains(0, s.len())),
+        };
+        LiteralLikeMatcher::build(Cow::Borrowed(source), kind, input.len())
+            .eval_ref(input, false, active)
+    }
+
+    fn into_kind(self, source: &str) -> PatternKind {
+        match self {
+            Self::Exact(s) => {
+                let (a, b) = span(source, s);
+                PatternKind::Exact(a, b)
+            }
+            Self::Prefix(s) => {
+                let (a, b) = span(source, s);
+                PatternKind::Prefix(a, b)
+            }
+            Self::Suffix(s) => {
+                let (a, b) = span(source, s);
+                PatternKind::Suffix(a, b)
+            }
+            Self::Contains(s) => {
+                let (a, b) = span(source, s);
+                PatternKind::Contains(a, b)
+            }
+        }
     }
 }
 
@@ -287,47 +316,52 @@ impl MultiLiteralSpec {
     }
 }
 
-enum Pattern<'a> {
-    Literal(LiteralPattern<'a>),
-    MultiLiteral(&'a str, MultiLiteralSpec),
-    Compiled(&'a str, Arc<[Step]>),
-    Streaming(&'a str, Option<char>),
+#[derive(Debug, Clone)]
+enum PatternKind {
+    Exact(usize, usize),
+    Prefix(usize, usize),
+    Suffix(usize, usize),
+    Contains(usize, usize),
+    MultiLiteral(MultiLiteralSpec),
+    Compiled(Arc<[Step]>),
+    Streaming(Option<char>),
 }
 
-impl<'a> Pattern<'a> {
-    fn parse(pattern: &'a str, escape: Option<char>) -> Self {
+impl PatternKind {
+    fn parse(pattern: &str, escape: Option<char>) -> Self {
         if escape.is_none_or(|c| !pattern.contains(c)) {
             if let Some(literal) = LiteralPattern::parse(pattern) {
-                return Self::Literal(literal);
+                return literal.into_kind(pattern);
             }
             if let Some(multi) = MultiLiteralSpec::try_parse(pattern, escape) {
-                return Self::MultiLiteral(pattern, multi);
+                return Self::MultiLiteral(multi);
             }
         }
-        Self::Streaming(pattern, escape)
+        Self::Streaming(escape)
     }
 
-    fn matches(&self, text: &str) -> bool {
+    fn matches(&self, source: &str, text: &str) -> bool {
         match self {
-            Self::Literal(literal) => literal.matches(text),
-            Self::MultiLiteral(source, spec) => spec.matches_bytes(source, text.as_bytes()),
-            Self::Compiled(source, steps) => {
+            Self::Exact(a, b) => text == &source[*a..*b],
+            Self::Prefix(a, b) => text.starts_with(&source[*a..*b]),
+            Self::Suffix(a, b) => text.ends_with(&source[*a..*b]),
+            Self::Contains(a, b) => find_literal(text, &source[*a..*b]).is_some(),
+            Self::MultiLiteral(spec) => spec.matches_bytes(source, text.as_bytes()),
+            Self::Compiled(steps) => {
                 wildcard_match(text, steps.iter().map(|s| s.token(source)), None)
             }
-            Self::Streaming(pattern, escape) => {
-                wildcard_match(text, tokens(pattern, *escape), None)
-            }
+            Self::Streaming(escape) => wildcard_match(text, tokens(source, *escape), None),
         }
     }
 
     // The slab search already located the first literal after the leading '%'.
-    fn confirm(&self, text: &str, start: usize) -> bool {
+    fn confirm(&self, source: &str, text: &str, start: usize) -> bool {
         match self {
-            Self::Literal(LiteralPattern::Contains(_)) => true,
-            Self::MultiLiteral(source, spec) => {
+            Self::Contains(..) => true,
+            Self::MultiLiteral(spec) => {
                 spec.confirm_after_first_middle(source, text.as_bytes(), start)
             }
-            Self::Compiled(source, steps) => {
+            Self::Compiled(steps) => {
                 wildcard_match(text, steps.iter().map(|s| s.token(source)), Some(start))
             }
             _ => unreachable!("only leading substring searches use slab hits"),
@@ -335,7 +369,7 @@ impl<'a> Pattern<'a> {
     }
 }
 
-pub(crate) fn like_escape(escape: &str) -> exn::Result<Option<char>, FunctionError> {
+pub(super) fn like_escape(escape: &str) -> exn::Result<Option<char>, FunctionError> {
     let mut chars = escape.chars();
     let first = chars.next();
     if chars.next().is_some() {
@@ -360,19 +394,21 @@ fn validate_escape(pattern: &str, escape: Option<char>) -> exn::Result<(), Funct
     Ok(())
 }
 
-pub(crate) fn eval_like_pattern(
+pub(super) fn eval_like_pattern(
     text: &str,
     pattern: &str,
     escape: Option<char>,
 ) -> exn::Result<bool, FunctionError> {
     validate_escape(pattern, escape)?;
-    Ok(Pattern::parse(pattern, escape).matches(text))
+    Ok(PatternKind::parse(pattern, escape).matches(pattern, text))
 }
 
 /// A literal SQL pattern compiled once for a vector or a storage dictionary.
+#[derive(Debug, Clone)]
 pub struct LiteralLikeMatcher<'a> {
-    pattern: Pattern<'a>,
-    substring: Option<std::sync::Arc<regex::bytes::Regex>>,
+    source: Cow<'a, str>,
+    kind: PatternKind,
+    substring: Option<Arc<regex::bytes::Regex>>,
 }
 
 fn slab_hits<'s>(
@@ -396,9 +432,9 @@ fn slab_hits<'s>(
 // SQL literals repeat across batches, dictionaries, and multi-LIKE filters.
 // Keep a bounded multi-slot LRU cache per worker so sibling LIKE predicates
 // do not evict each other and trigger repeated regex compilation.
-fn literal_search(needle: &str) -> Option<std::sync::Arc<regex::bytes::Regex>> {
+fn literal_search(needle: &str) -> Option<Arc<regex::bytes::Regex>> {
     const CACHE_CAP: usize = 16;
-    type Entry = (String, std::sync::Arc<regex::bytes::Regex>);
+    type Entry = (String, Arc<regex::bytes::Regex>);
     thread_local! {
         static CACHE: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -409,7 +445,7 @@ fn literal_search(needle: &str) -> Option<std::sync::Arc<regex::bytes::Regex>> {
             entries.insert(0, entry);
             return Some(re);
         }
-        let re = std::sync::Arc::new(regex::bytes::Regex::new(&regex::escape(needle)).ok()?);
+        let re = Arc::new(regex::bytes::Regex::new(&regex::escape(needle)).ok()?);
         if entries.len() >= CACHE_CAP {
             entries.pop();
         }
@@ -451,23 +487,25 @@ fn match_prefix(
 
 impl<'a> LiteralLikeMatcher<'a> {
     pub fn new(pattern: &'a str, rows: usize) -> Self {
-        Self::build(Pattern::parse(pattern, None), rows)
+        let kind = PatternKind::parse(pattern, None);
+        Self::build(Cow::Borrowed(pattern), kind, rows)
     }
 
-    fn build(mut pattern: Pattern<'a>, rows: usize) -> Self {
+    fn build(source: Cow<'a, str>, mut kind: PatternKind, rows: usize) -> Self {
         // Limit token storage even when a pattern comes from a very large SQL value.
         // Longer patterns use the same matcher over the original string.
         const MAX_TOKENS: usize = 256;
-        if let Pattern::Streaming(source, escape) = pattern
+        if let PatternKind::Streaming(escape) = kind
             && rows > 1
         {
-            let mut iter = tokens(source, escape);
+            let src = source.as_ref();
+            let mut iter = tokens(src, escape);
             let steps: Vec<_> = iter
                 .by_ref()
                 .take(MAX_TOKENS)
                 .map(|t| match t {
                     Token::Literal(s) => {
-                        let (a, b) = span(source, s);
+                        let (a, b) = span(src, s);
                         Step::Literal(a, b)
                     }
                     Token::One => Step::One,
@@ -475,19 +513,20 @@ impl<'a> LiteralLikeMatcher<'a> {
                 })
                 .collect();
             if iter.next().is_none() {
-                pattern = Pattern::Compiled(source, steps.into());
+                kind = PatternKind::Compiled(steps.into());
             }
         }
-        let needle = match &pattern {
-            Pattern::Literal(LiteralPattern::Contains(lit)) => Some(*lit),
-            Pattern::MultiLiteral(source, spec)
+        let src = source.as_ref();
+        let needle = match &kind {
+            PatternKind::Contains(a, b) => Some(&src[*a..*b]),
+            PatternKind::MultiLiteral(spec)
                 if spec.prefix.is_none() && !spec.middles.is_empty() =>
             {
                 let (a, b) = spec.middles[0];
-                Some(&source[a..b])
+                Some(&src[a..b])
             }
-            Pattern::Compiled(source, steps) => match steps.as_ref() {
-                [Step::Many, Step::Literal(a, b), ..] => Some(&source[*a..*b]),
+            PatternKind::Compiled(steps) => match steps.as_ref() {
+                [Step::Many, Step::Literal(a, b), ..] => Some(&src[*a..*b]),
                 _ => None,
             },
             _ => None,
@@ -495,7 +534,11 @@ impl<'a> LiteralLikeMatcher<'a> {
         let substring = needle
             .filter(|s| rows >= 64 && (2..=256).contains(&s.len()))
             .and_then(literal_search);
-        Self { pattern, substring }
+        Self {
+            source,
+            kind,
+            substring,
+        }
     }
 
     /// Match successive non-overlapping strings in one slab. Each text must be the
@@ -505,32 +548,39 @@ impl<'a> LiteralLikeMatcher<'a> {
         slab: &'s [u8],
     ) -> impl FnMut(usize, &str) -> exn::Result<bool, FunctionError> + 's + use<'s, 'a> {
         let mut hits = self.substring.as_ref().map(|s| slab_hits(s, slab));
-        let pattern = &self.pattern;
+        let source = self.source.as_ref();
+        let kind = &self.kind;
         move |start, text| match &mut hits {
             Some(hit) => {
                 let end = start + text.len();
-                Ok(hit(start, end)
-                    .is_some_and(|m| m.end() <= end && pattern.confirm(text, m.start() - start)))
+                Ok(hit(start, end).is_some_and(|m| {
+                    m.end() <= end && kind.confirm(source, text, m.start() - start)
+                }))
             }
-            None => Ok(pattern.matches(text)),
+            None => Ok(kind.matches(source, text)),
         }
     }
 
     fn match_flat(&self, flat: Utf8FlatView<'_>) -> Option<Vector> {
         let len = flat.views.len();
-        let values = match &self.pattern {
-            Pattern::Literal(LiteralPattern::Contains("")) => flat
+        let source = self.source.as_ref();
+        let values = match &self.kind {
+            PatternKind::Contains(a, b) if a == b => flat
                 .nulls
                 .cloned()
                 .unwrap_or_else(|| Bitmap::new_all_set(len)),
-            Pattern::Literal(LiteralPattern::Suffix(s)) => match_views(flat, |view| {
-                view.as_bytes(flat.buffers).ends_with(s.as_bytes())
-            }),
-            Pattern::Literal(LiteralPattern::Prefix(s)) => match_prefix(flat, s, |_| true),
-            Pattern::Literal(LiteralPattern::Exact(s)) => {
+            PatternKind::Suffix(a, b) => {
+                let s = &source[*a..*b];
+                match_views(flat, |view| {
+                    view.as_bytes(flat.buffers).ends_with(s.as_bytes())
+                })
+            }
+            PatternKind::Prefix(a, b) => match_prefix(flat, &source[*a..*b], |_| true),
+            PatternKind::Exact(a, b) => {
+                let s = &source[*a..*b];
                 match_prefix(flat, s, |view| view.len as usize == s.len())
             }
-            Pattern::MultiLiteral(source, spec) if let Some((a, b)) = spec.prefix => {
+            PatternKind::MultiLiteral(spec) if let Some((a, b)) = spec.prefix => {
                 let first = &source[a..b];
                 let src = source.as_bytes();
                 match_prefix(flat, first, |view| {
@@ -556,7 +606,7 @@ impl<'a> LiteralLikeMatcher<'a> {
                     true
                 })
             }
-            Pattern::MultiLiteral(source, spec) if let Some((sa, sb)) = spec.suffix => {
+            PatternKind::MultiLiteral(spec) if let Some((sa, sb)) = spec.suffix => {
                 let src = source.as_bytes();
                 let suf = &src[sa..sb];
                 match_views(flat, |view| {
@@ -577,7 +627,7 @@ impl<'a> LiteralLikeMatcher<'a> {
                     true
                 })
             }
-            Pattern::Compiled(source, steps)
+            PatternKind::Compiled(steps)
                 if let [Step::Literal(a, b), rest @ ..] = steps.as_ref() =>
             {
                 let first = &source[*a..*b];
@@ -592,7 +642,9 @@ impl<'a> LiteralLikeMatcher<'a> {
             }
             _ => match &self.substring {
                 Some(search) => self.match_slabs(flat, search)?,
-                None => match_views(flat, |view| self.pattern.matches(view.as_str(flat.buffers))),
+                None => match_views(flat, |view| {
+                    self.kind.matches(source, view.as_str(flat.buffers))
+                }),
             },
         };
         Some(Vector::Flat(FlatVector::Boolean {
@@ -603,9 +655,10 @@ impl<'a> LiteralLikeMatcher<'a> {
 
     fn match_slabs(&self, flat: Utf8FlatView<'_>, search: &regex::bytes::Regex) -> Option<Bitmap> {
         let views = flat.views;
+        let source = self.source.as_ref();
         let mut bits = MutableBitmap::new_all_unset(views.len());
         // A complete literal hit needs no UTF-8 decoding or wildcard confirmation.
-        let contains = matches!(self.pattern, Pattern::Literal(LiteralPattern::Contains(_)));
+        let contains = matches!(self.kind, PatternKind::Contains(..));
         let mut first = 0;
         while first < views.len() {
             let view = &views[first];
@@ -618,9 +671,10 @@ impl<'a> LiteralLikeMatcher<'a> {
                 if contains {
                     return search.is_match(view.as_bytes(flat.buffers));
                 }
-                search
-                    .find(view.as_bytes(flat.buffers))
-                    .is_some_and(|m| self.pattern.confirm(view.as_str(flat.buffers), m.start()))
+                search.find(view.as_bytes(flat.buffers)).is_some_and(|m| {
+                    self.kind
+                        .confirm(source, view.as_str(flat.buffers), m.start())
+                })
             };
             if view.is_inline() {
                 if scalar(first) {
@@ -664,9 +718,11 @@ impl<'a> LiteralLikeMatcher<'a> {
                         Some(m)
                             if m.end() <= stop
                                 && (contains
-                                    || self
-                                        .pattern
-                                        .confirm(view.as_str(flat.buffers), m.start() - start)) =>
+                                    || self.kind.confirm(
+                                        source,
+                                        view.as_str(flat.buffers),
+                                        m.start() - start,
+                                    )) =>
                         {
                             bits.set(row)
                         }
@@ -680,105 +736,106 @@ impl<'a> LiteralLikeMatcher<'a> {
         Some(bits.freeze())
     }
 
-    pub fn matches(&mut self, text: &str) -> exn::Result<bool, FunctionError> {
+    fn matches_ref(&self, text: &str) -> bool {
+        let source = self.source.as_ref();
         if let Some(search) = &self.substring {
-            return Ok(search
+            return search
                 .find(text.as_bytes())
-                .is_some_and(|m| self.pattern.confirm(text, m.start())));
+                .is_some_and(|m| self.kind.confirm(source, text, m.start()));
         }
-        Ok(self.pattern.matches(text))
+        self.kind.matches(source, text)
+    }
+
+    pub fn matches(&mut self, text: &str) -> exn::Result<bool, FunctionError> {
+        Ok(self.matches_ref(text))
+    }
+
+    fn eval_ref(
+        &self,
+        input: VectorView<'_, Utf8Type>,
+        lowercase: bool,
+        active: Option<&SelectivityVector>,
+    ) -> exn::Result<Vector, FunctionError> {
+        if !lowercase
+            && active.is_none_or(|v| v.active_count() >= input.len().div_ceil(2))
+            && let VectorView::Flat(flat) = input
+        {
+            let masked_nulls;
+            let flat = if active.and_then(SelectivityVector::bitmap).is_some() {
+                masked_nulls = valid_rows(flat.nulls, active);
+                Utf8FlatView {
+                    nulls: masked_nulls.as_ref(),
+                    ..flat
+                }
+            } else {
+                flat
+            };
+            if let Some(result) = self.match_flat(flat) {
+                return Ok(result);
+            }
+        }
+        let mut text_buffer = String::new();
+        match_text(input, active, |s| {
+            if lowercase {
+                crate::kernels::write_string_case(s, false, &mut text_buffer)
+                    .map_err(FunctionError::from_vector)?;
+                Ok(self.matches_ref(&text_buffer))
+            } else {
+                Ok(self.matches_ref(s))
+            }
+        })
     }
 }
 
-#[derive(Debug, Clone)]
-enum OwnedPattern {
-    Exact(usize, usize),
-    Prefix(usize, usize),
-    Suffix(usize, usize),
-    Contains(usize, usize),
-    MultiLiteral(MultiLiteralSpec),
-    Compiled(Arc<[Step]>),
-    Streaming(Option<char>),
-}
-
-/// A reusable matcher. Every literal range refers to the owned pattern.
+/// A reusable compiled LIKE matcher owning its parsed pattern and optional slab search index.
 #[derive(Debug, Clone)]
 pub struct CompiledLikeMatcher {
-    pattern: String,
+    matcher: LiteralLikeMatcher<'static>,
     lowercase: bool,
-    parsed: OwnedPattern,
-    substring: Option<Arc<regex::bytes::Regex>>,
 }
 
 impl CompiledLikeMatcher {
     pub fn approx_memory_bytes(&self) -> usize {
-        self.pattern.capacity()
-            + self.substring.as_ref().map_or(0, |r| r.as_str().len())
-            + match &self.parsed {
-                OwnedPattern::Compiled(steps) => std::mem::size_of_val(steps.as_ref()),
-                _ => 0,
-            }
+        let source_bytes = match &self.matcher.source {
+            Cow::Owned(s) => s.capacity(),
+            Cow::Borrowed(_) => 0,
+        };
+        let kind_bytes = match &self.matcher.kind {
+            PatternKind::Compiled(steps) => std::mem::size_of_val(steps.as_ref()),
+            PatternKind::MultiLiteral(spec) => std::mem::size_of_val(spec.middles.as_ref()),
+            _ => 0,
+        };
+        source_bytes
+            + self
+                .matcher
+                .substring
+                .as_ref()
+                .map_or(0, |r| r.as_str().len())
+            + kind_bytes
     }
 
     pub fn try_new(pattern: &str, escape: Option<&str>, lowercase: bool) -> Option<Self> {
         let escape = escape.map(like_escape).transpose().ok()?.flatten();
         validate_escape(pattern, escape).ok()?;
-        Some(Self::build(
-            pattern,
-            Pattern::parse(pattern, escape),
-            lowercase,
-        ))
+        let kind = PatternKind::parse(pattern, escape);
+        Some(Self::from_kind(pattern, kind, lowercase))
     }
 
-    pub(crate) fn literal(pattern: &str, literal: LiteralPattern<'_>) -> Self {
-        Self::build(pattern, Pattern::Literal(literal), false)
+    pub(super) fn literal(pattern: &str, literal: LiteralPattern<'_>) -> Self {
+        let kind = literal.into_kind(pattern);
+        Self::from_kind(pattern, kind, false)
     }
 
-    fn build(pattern: &str, parsed: Pattern<'_>, lowercase: bool) -> Self {
+    fn from_kind(pattern: &str, kind: PatternKind, lowercase: bool) -> Self {
         // Tokenize, but skip the optional thread-local slab regex under a pool.
         let rows = if goose_vector::eval_memory::is_active() {
             2
         } else {
             usize::MAX
         };
-        let matcher = LiteralLikeMatcher::build(parsed, rows);
-        let parsed = match matcher.pattern {
-            Pattern::Literal(lit) => {
-                let (s, make): (&str, fn(usize, usize) -> OwnedPattern) = match lit {
-                    LiteralPattern::Exact(s) => (s, OwnedPattern::Exact),
-                    LiteralPattern::Prefix(s) => (s, OwnedPattern::Prefix),
-                    LiteralPattern::Suffix(s) => (s, OwnedPattern::Suffix),
-                    LiteralPattern::Contains(s) => (s, OwnedPattern::Contains),
-                };
-                let (a, b) = span(pattern, s);
-                make(a, b)
-            }
-            Pattern::MultiLiteral(_, spec) => OwnedPattern::MultiLiteral(spec),
-            Pattern::Compiled(_, steps) => OwnedPattern::Compiled(steps),
-            Pattern::Streaming(_, escape) => OwnedPattern::Streaming(escape),
-        };
         Self {
-            pattern: pattern.to_owned(),
-            parsed,
+            matcher: LiteralLikeMatcher::build(Cow::Owned(pattern.to_owned()), kind, rows),
             lowercase,
-            substring: matcher.substring,
-        }
-    }
-
-    fn matcher(&self) -> LiteralLikeMatcher<'_> {
-        let s = &self.pattern;
-        let pattern = match &self.parsed {
-            OwnedPattern::Exact(a, b) => Pattern::Literal(LiteralPattern::Exact(&s[*a..*b])),
-            OwnedPattern::Prefix(a, b) => Pattern::Literal(LiteralPattern::Prefix(&s[*a..*b])),
-            OwnedPattern::Suffix(a, b) => Pattern::Literal(LiteralPattern::Suffix(&s[*a..*b])),
-            OwnedPattern::Contains(a, b) => Pattern::Literal(LiteralPattern::Contains(&s[*a..*b])),
-            OwnedPattern::MultiLiteral(spec) => Pattern::MultiLiteral(s, spec.clone()),
-            OwnedPattern::Compiled(steps) => Pattern::Compiled(s, steps.clone()),
-            OwnedPattern::Streaming(escape) => Pattern::Streaming(s, *escape),
-        };
-        LiteralLikeMatcher {
-            pattern,
-            substring: self.substring.clone(),
         }
     }
 
@@ -818,7 +875,7 @@ impl CompiledLikeMatcher {
             } else {
                 s
             };
-            return Vector::new_constant(ScalarValue::Boolean(self.matcher().matches(text)?), len)
+            return Vector::new_constant(ScalarValue::Boolean(self.matcher.matches_ref(text)), len)
                 .with_active_rows(mask)
                 .map_err(FunctionError::from_vector);
         }
@@ -834,7 +891,7 @@ impl CompiledLikeMatcher {
         let text = input
             .view::<Utf8Type>()
             .ok_or_else(|| FunctionError::type_mismatch("Expected LIKE input text"))?;
-        self.matcher().eval(text, self.lowercase, active)
+        self.matcher.eval_ref(text, self.lowercase, active)
     }
 }
 
@@ -844,10 +901,10 @@ pub fn match_literal_like(
     lowercase: bool,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {
-    LiteralLikeMatcher::new(pattern, input.len()).eval(input, lowercase, active)
+    LiteralLikeMatcher::new(pattern, input.len()).eval_ref(input, lowercase, active)
 }
 
-pub(crate) fn match_escaped_like(
+pub(super) fn match_escaped_like(
     input: VectorView<'_, Utf8Type>,
     pattern: &str,
     escape: &str,
@@ -859,48 +916,13 @@ pub(crate) fn match_escaped_like(
         Ok(c)
     });
     match parsed {
-        Ok(c) => LiteralLikeMatcher::build(Pattern::parse(pattern, c), input.len())
-            .eval(input, false, active),
+        Ok(c) => {
+            let kind = PatternKind::parse(pattern, c);
+            LiteralLikeMatcher::build(Cow::Borrowed(pattern), kind, input.len())
+                .eval_ref(input, false, active)
+        }
         Err(_) => match_text(input, active, |s| {
             eval_like_pattern(s, pattern, like_escape(escape)?)
         }),
-    }
-}
-
-impl LiteralLikeMatcher<'_> {
-    fn eval(
-        mut self,
-        input: VectorView<'_, Utf8Type>,
-        lowercase: bool,
-        active: Option<&SelectivityVector>,
-    ) -> exn::Result<Vector, FunctionError> {
-        if !lowercase
-            && active.is_none_or(|v| v.active_count() >= input.len().div_ceil(2))
-            && let VectorView::Flat(flat) = input
-        {
-            let masked_nulls;
-            let flat = if active.and_then(SelectivityVector::bitmap).is_some() {
-                masked_nulls = valid_rows(flat.nulls, active);
-                Utf8FlatView {
-                    nulls: masked_nulls.as_ref(),
-                    ..flat
-                }
-            } else {
-                flat
-            };
-            if let Some(result) = self.match_flat(flat) {
-                return Ok(result);
-            }
-        }
-        let mut text_buffer = String::new();
-        match_text(input, active, |s| {
-            if lowercase {
-                crate::kernels::write_string_case(s, false, &mut text_buffer)
-                    .map_err(FunctionError::from_vector)?;
-                self.matches(&text_buffer)
-            } else {
-                self.matches(s)
-            }
-        })
     }
 }

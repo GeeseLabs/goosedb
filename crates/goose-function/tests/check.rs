@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_function::overload;
+use goose_function::test_utils::resolve_overload;
 use goose_function::type_check;
 use goose_function::type_check_window;
 use goose_ir::AggFunc;
@@ -636,18 +636,18 @@ fn overload_resolution_uses_all_argument_costs_and_is_order_independent() {
         // Both parameters widen on both routes. The second route takes
         // three steps, versus four for the first.
         assert_eq!(
-            overload::resolve("f", &[Int8, Int8], &candidates, a).unwrap(),
+            resolve_overload("f", &[Int8, Int8], &candidates, a).unwrap(),
             b
         );
-        assert_eq!(overload::resolve("f", a, &candidates, a).unwrap(), a);
+        assert_eq!(resolve_overload("f", a, &candidates, a).unwrap(), a);
         assert_eq!(
-            overload::resolve("f", &[DataType::Null, DataType::Null], &candidates, a).unwrap(),
+            resolve_overload("f", &[DataType::Null, DataType::Null], &candidates, a).unwrap(),
             a
         );
         let same_cost = [&[Int16, Int32][..], &[Int32, Int16][..]];
-        let tied = overload::resolve("f", &[Int8, Int8], &same_cost, same_cost[0]).unwrap_err();
+        let tied = resolve_overload("f", &[Int8, Int8], &same_cost, same_cost[0]).unwrap_err();
         assert_eq!(tied.diagnostic, Some(TypeDiagnostic::AmbiguousSignature));
-        let rejected = overload::resolve("f", &[UInt64, Int8], &candidates, a).unwrap_err();
+        let rejected = resolve_overload("f", &[UInt64, Int8], &candidates, a).unwrap_err();
         assert_eq!(
             rejected.diagnostic,
             Some(TypeDiagnostic::NoMatchingSignature)
@@ -997,7 +997,7 @@ fn common_type_and_coerce_literal_matrix_snapshot() {
 
 #[test]
 fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
-    use goose_function::check::validate_try_operand;
+    use goose_function::test_utils::validate_try_operand;
     use goose_ir::LogicalPlan;
     use goose_ir::SourceSpan;
     use goose_ir::TableScanSpec;

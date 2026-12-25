@@ -332,55 +332,6 @@ where
     ))
 }
 
-pub fn vectorize_3<A, B, C, O, F>(
-    a: VectorView<'_, A>,
-    b: VectorView<'_, B>,
-    c: VectorView<'_, C>,
-    active: Option<&SelectivityVector>,
-    out_meta: O::Meta,
-    mut f: F,
-) -> Vector
-where
-    A: ConcreteType,
-    B: ConcreteType,
-    C: ConcreteType,
-    O: ConcreteType,
-    O::Builder: InfallibleFlatVectorBuilder,
-    F: FnMut(A::DatumRef<'_>, B::DatumRef<'_>, C::DatumRef<'_>) -> O::Datum,
-{
-    let len = a.len();
-    if has_no_active_rows(len, active) {
-        return empty_null_vector::<O>(len, out_meta);
-    }
-    if let (
-        VectorView::Const { value: av, .. },
-        VectorView::Const { value: bv, .. },
-        VectorView::Const { value: cv, .. },
-    ) = (a, b, c)
-    {
-        let out_val = match (av, bv, cv) {
-            (Some(av), Some(bv), Some(cv)) => Some(f(av, bv, cv)),
-            _ => None,
-        };
-        return folded_constant::<O>(out_val, len, out_meta, active);
-    }
-    let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
-    for i in 0..len {
-        if !lane_active(active, i) {
-            builder.append_null();
-            continue;
-        }
-        match (a.get(i), b.get(i), c.get(i)) {
-            (Some(av), Some(bv), Some(cv)) => {
-                let out = f(av, bv, cv);
-                builder.append(out.as_ref());
-            }
-            _ => builder.append_null(),
-        }
-    }
-    Vector::Flat(builder.finish())
-}
-
 pub fn vectorize_3_fallible<A, B, C, O, F>(
     a: VectorView<'_, A>,
     b: VectorView<'_, B>,

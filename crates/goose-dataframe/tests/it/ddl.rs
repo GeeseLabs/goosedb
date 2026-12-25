@@ -189,8 +189,7 @@ read_only=true"#,
         format: SinkFormat::Iceberg,
         format_version: 3,
         options: Default::default(),
-        or_replace: false,
-        if_not_exists: false,
+        conflict: goose_sql::CreateConflict::Error,
     };
     let mut spec = SinkSpec::new(
         location,

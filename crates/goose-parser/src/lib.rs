@@ -15,24 +15,25 @@
 //! Standalone SQL lexer, AST, Pratt/statement parser, script splitter, and source diagnostics.
 
 pub mod ast;
-pub mod catalog;
-pub mod ddl;
-pub mod diagnostic;
-pub mod error;
-pub mod exploratory;
-pub mod lexer;
-pub mod parser;
-pub mod sample;
-pub mod span;
-pub mod split;
+mod diagnostic;
+mod error;
+mod lexer;
+mod parser;
+mod split;
 
+pub use ast::CatalogCommand;
+pub use ast::CatalogStatement;
+pub use ast::ContextTarget;
+pub use ast::CreateConflict;
 pub use ast::ExplainFormat;
 pub use ast::ExplainOptions;
+pub use ast::OptimizeKind;
 pub use diagnostic::did_you_mean;
 pub use diagnostic::edit_distance;
 pub use diagnostic::render_span_snippet;
 pub use diagnostic::suggest_similar;
 pub use error::ParseError;
+pub use error::SourceSpan;
 pub use lexer::Kind;
 pub use lexer::Token;
 pub use lexer::lex;
@@ -40,7 +41,6 @@ pub use lexer::quoted_location;
 pub use parser::catalog_command;
 pub use parser::parse;
 pub use parser::parse_data_type;
-pub use span::SourceSpan;
 pub use split::split_sql_prefix;
 pub use split::split_sql_statement_ranges;
 pub use split::split_sql_statements;

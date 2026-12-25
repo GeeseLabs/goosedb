@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_function::AggregateDescriptor;
 use goose_function::FuncRegistry;
-use goose_function::WindowDescriptor;
+use goose_function::aggr::AggregateDescriptor;
+use goose_function::aggr::WindowDescriptor;
 use goose_function::aggr::approx_distinct_precision;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
@@ -464,4 +464,79 @@ fn approximate_distinct_error_maps_to_the_smallest_sufficient_precision() {
     ] {
         assert_eq!(approx_distinct_precision(error), None, "{error}");
     }
+}
+
+#[test]
+fn window_descriptor_delegates_aggregates_and_validates_ntile_and_nth_value() {
+    let agg_backed = [
+        WindowFunc::Count,
+        WindowFunc::Sum,
+        WindowFunc::Avg,
+        WindowFunc::StddevSamp,
+        WindowFunc::SkewnessSamp,
+        WindowFunc::SkewnessPop,
+        WindowFunc::KurtosisSamp,
+        WindowFunc::KurtosisPop,
+        WindowFunc::Min,
+        WindowFunc::Max,
+    ];
+    let probe_args = [
+        vec![],
+        vec![DataType::Int64],
+        vec![DataType::Decimal(10, 2)],
+        vec![DataType::Utf8],
+        vec![DataType::Null],
+        vec![DataType::Int64, DataType::Int64],
+    ];
+    for wf in agg_backed {
+        let agg = wf.aggregate().expect("aggregate-backed window");
+        for args in &probe_args {
+            assert_eq!(
+                window_type(wf, args),
+                agg_type(agg, args),
+                "window {wf:?} diverged from aggregate {agg:?} on {args:?}"
+            );
+        }
+    }
+    // STDDEV_SAMP over non-numeric reports TypeMismatch on both aggregate and window.
+    assert_eq!(
+        window_type(WindowFunc::StddevSamp, &[DataType::Utf8]),
+        Err(ErrorCode::TypeMismatch)
+    );
+
+    // NTILE and NTH_VALUE validate integer arguments and arity via WindowDescriptor.
+    for int_ty in [
+        DataType::Int8,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::UInt64,
+        DataType::Null,
+    ] {
+        assert_eq!(
+            window_type(WindowFunc::Ntile, std::slice::from_ref(&int_ty)),
+            Ok(DataType::Int64)
+        );
+        assert_eq!(
+            window_type(WindowFunc::NthValue, &[DataType::Utf8, int_ty]),
+            Ok(DataType::Utf8)
+        );
+    }
+    for bad_ty in [DataType::Utf8, DataType::Float64, DataType::Boolean] {
+        assert_eq!(
+            window_type(WindowFunc::Ntile, std::slice::from_ref(&bad_ty)),
+            Err(ErrorCode::TypeMismatch)
+        );
+        assert_eq!(
+            window_type(WindowFunc::NthValue, &[DataType::Int64, bad_ty]),
+            Err(ErrorCode::TypeMismatch)
+        );
+    }
+    assert_eq!(
+        window_type(WindowFunc::Ntile, &[]),
+        Err(ErrorCode::InvalidSql)
+    );
+    assert_eq!(
+        window_type(WindowFunc::NthValue, &[DataType::Int64]),
+        Err(ErrorCode::InvalidSql)
+    );
 }

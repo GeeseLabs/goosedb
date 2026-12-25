@@ -12,28 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use input::*;
 use nom::Parser;
 use nom_rule::rule;
 
 use crate::ParseError;
 use crate::SourceSpan;
+use crate::ast::CatalogCommand;
+use crate::ast::DataType;
+use crate::ast::Expr;
+use crate::ast::Ident;
+use crate::ast::ObjectName;
 use crate::ast::Statement;
-use crate::ast::*;
 use crate::lexer::Kind;
 use crate::lexer::Token;
 
 mod alter;
 mod catalog;
 mod exploratory;
+mod expression;
 mod input;
 mod pratt;
-mod storage;
-use pratt::Precedence;
-mod expression;
 mod query;
 mod relation;
 mod statement;
+mod storage;
+
+use input::Grammar;
+use input::Parsed;
+use input::SyntaxError;
+use input::complete;
+use input::match_text;
+use input::production;
+use input::token_if;
 
 type ParseResult<T> = exn::Result<T, ParseError>;
 type Result<T> = std::result::Result<T, SyntaxError>;
@@ -52,7 +62,7 @@ pub fn parse_data_type(sql: &str) -> ParseResult<DataType> {
     complete(sql, &tokens, expression::ty)
 }
 
-pub fn catalog_command(sql: &str) -> ParseResult<Option<crate::catalog::CatalogCommand>> {
+pub fn catalog_command(sql: &str) -> ParseResult<Option<CatalogCommand>> {
     let tokens = crate::lexer::grammar_tokens(sql)?;
     input::optional_complete(sql, &tokens, catalog::command)
 }

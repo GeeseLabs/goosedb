@@ -13,36 +13,62 @@
 // limitations under the License.
 
 mod arith;
+mod between;
 mod cast;
 mod cmp;
+mod cmp_words;
+mod decimal_arith;
 mod hash;
 
-pub use arith::decimal_magnitude_bound;
+use std::fmt;
+
+#[cfg(feature = "test-utils")]
 pub use arith::eval_abs;
+pub(crate) use arith::eval_abs_active;
+#[cfg(feature = "test-utils")]
 pub use arith::eval_binary;
+pub(crate) use arith::eval_binary_arith;
+#[cfg(feature = "test-utils")]
 pub use arith::eval_bit_not;
+pub(crate) use arith::eval_bit_not_active;
 pub use arith::eval_dictionary_broadcast;
+#[cfg(feature = "test-utils")]
 pub use arith::eval_unary_neg;
-pub use arith::try_adjusted_decimal_product;
-pub use arith::try_adjusted_decimal_product_selected;
+pub(crate) use arith::eval_unary_neg_active;
+pub(crate) use arith::mask_vector;
+pub use between::constant_matches_between;
+pub use between::eval_between_selection;
 pub use cast::cast_vector;
-pub use cast::cast_vector_with_active;
+pub(crate) use cast::cast_vector_with_active;
+pub use cast::eval_cast;
+pub use cast::eval_try_cast;
+#[cfg(feature = "test-utils")]
 pub use cast::try_cast_vector;
-pub use cmp::constant_matches_between;
-pub use cmp::eval_between_selection;
+pub(crate) use cmp::eval_cmp_or_logic;
+#[cfg(feature = "test-utils")]
 pub use cmp::eval_cmp_selection;
 pub use cmp::eval_cmp_selection_with_active;
 pub use cmp::eval_comparison;
+#[cfg(feature = "test-utils")]
 pub use cmp::eval_comparison_with_active;
+pub use cmp::eval_distinct;
+pub use cmp::eval_distinct_selection;
 pub use cmp::eval_is_null;
+pub(crate) use cmp::eval_not;
 pub use cmp::select_boolean;
+pub use decimal_arith::decimal_magnitude_bound;
+#[cfg(feature = "test-utils")]
+pub use decimal_arith::try_adjusted_decimal_product;
+pub use decimal_arith::try_adjusted_decimal_product_selected;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_ir::VariantRef;
 use goose_vector::bitmap::Bitmap;
 use goose_vector::bitmap::MutableBitmap;
 use goose_vector::bitmap::combine_nulls;
 use goose_vector::buffer::MutableBuffer;
 use goose_vector::error::VectorError;
+use goose_vector::eval_memory::EvalScratchGuard;
 use goose_vector::vector::FlatVector;
 use goose_vector::vector::StringViewBuilder;
 use goose_vector::vector::Vector;
@@ -52,7 +78,53 @@ pub use hash::hash_vector;
 
 pub const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
 
-pub fn eval_unary_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
+pub(crate) struct ByteCounter(pub(crate) usize);
+
+impl fmt::Write for ByteCounter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0 = self.0.saturating_add(s.len());
+        Ok(())
+    }
+}
+
+pub(crate) fn push_hex_bytes(bytes: &[u8], uppercase: bool, out: &mut String) {
+    let table = if uppercase {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    out.reserve(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        out.push(table[(byte >> 4) as usize] as char);
+        out.push(table[(byte & 0x0f) as usize] as char);
+    }
+}
+
+pub(crate) fn variant_json_bytes(value: VariantRef<'_>) -> usize {
+    let mut counter = ByteCounter(0);
+    goose_ir::variant::json::write_variant_json_to(value, &mut counter)
+        .expect("counting bytes cannot fail");
+    counter.0
+}
+
+pub(crate) fn variant_scratch_bytes(value: VariantRef<'_>) -> usize {
+    match value {
+        VariantRef::JsonNull | VariantRef::String(_) => 0,
+        VariantRef::Binary(bytes) => bytes.len().saturating_mul(2),
+        VariantRef::Array(_) | VariantRef::Object(_) => variant_json_bytes(value),
+        // Includes the sign and leading fractional zeros of a subnormal f64.
+        _ => 352,
+    }
+}
+
+pub(crate) fn variant_display_bytes(value: VariantRef<'_>) -> usize {
+    match value {
+        VariantRef::String(text) => text.len(),
+        other => variant_scratch_bytes(other),
+    }
+}
+
+pub(crate) fn eval_unary_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
     if let Vector::Constant(c) = vec {
         if c.value().is_null() {
             // An untyped NULL operand still produces a BOOLEAN result.
@@ -78,57 +150,10 @@ pub fn eval_unary_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
     }))
 }
 
-pub fn eval_extract_year(vec: &Vector) -> exn::Result<Vector, VectorError> {
-    if let Vector::Constant(c) = vec {
-        if c.value().is_null() {
-            return Ok(Vector::new_null(DataType::Int32, c.len));
-        }
-        let year = match c.value() {
-            ScalarValue::Date32(days) => goose_ir::civil_from_days(*days).0,
-            ScalarValue::TimestampMicros(us) => {
-                let days = us.div_euclid(86_400_000_000) as i32;
-                goose_ir::civil_from_days(days).0
-            }
-            other => exn::bail!(VectorError::type_mismatch(format!(
-                "EXTRACT(YEAR) not supported on {other}"
-            ))),
-        };
-        return Ok(Vector::new_constant(ScalarValue::Int32(year), c.len));
-    }
-    let out = match vec.to_flat() {
-        FlatVector::Date32 { values, nulls } => {
-            let mut out = MutableBuffer::with_capacity(values.len());
-            for &d in values.as_slice() {
-                out.push(goose_ir::civil_from_days(d).0);
-            }
-            FlatVector::Int32 {
-                values: out.freeze(),
-                nulls,
-            }
-        }
-        FlatVector::TimestampMicros { values, nulls } => {
-            let mut out = MutableBuffer::with_capacity(values.len());
-            for &us in values.as_slice() {
-                let d = us.div_euclid(86_400_000_000) as i32;
-                out.push(goose_ir::civil_from_days(d).0);
-            }
-            FlatVector::Int32 {
-                values: out.freeze(),
-                nulls,
-            }
-        }
-        other => exn::bail!(VectorError::type_mismatch(format!(
-            "EXTRACT(YEAR) not supported on {:?}",
-            other.data_type()
-        ))),
-    };
-    Ok(Vector::Flat(out))
-}
-
-fn reserve_string_scratch(
+pub(crate) fn reserve_string_scratch(
     out: &mut String,
     needed: usize,
-    guard: &mut goose_vector::eval_memory::EvalScratchGuard,
+    guard: &mut EvalScratchGuard,
 ) -> exn::Result<(), VectorError> {
     if needed <= out.capacity() {
         return Ok(());
@@ -151,12 +176,12 @@ fn reserve_string_scratch(
 }
 
 #[inline]
-pub fn write_string_case(
+pub(crate) fn write_string_case(
     input: &str,
     upper: bool,
     out: &mut String,
 ) -> exn::Result<(), VectorError> {
-    let mut guard = goose_vector::eval_memory::EvalScratchGuard::default();
+    let mut guard = EvalScratchGuard::default();
     write_string_case_guarded(input, upper, out, &mut guard)
 }
 
@@ -165,7 +190,7 @@ fn write_string_case_guarded(
     input: &str,
     upper: bool,
     out: &mut String,
-    guard: &mut goose_vector::eval_memory::EvalScratchGuard,
+    guard: &mut EvalScratchGuard,
 ) -> exn::Result<(), VectorError> {
     out.clear();
     if input.is_ascii() {
@@ -179,7 +204,7 @@ fn append_ascii_case(
     input: &str,
     upper: bool,
     out: &mut String,
-    guard: &mut goose_vector::eval_memory::EvalScratchGuard,
+    guard: &mut EvalScratchGuard,
 ) -> exn::Result<(), VectorError> {
     let overflow = || VectorError::overflow("String result exceeds 16 MiB");
     let start = out.len();
@@ -202,7 +227,7 @@ fn write_unicode_case(
     input: &str,
     upper: bool,
     out: &mut String,
-    guard: &mut goose_vector::eval_memory::EvalScratchGuard,
+    guard: &mut EvalScratchGuard,
 ) -> exn::Result<(), VectorError> {
     let overflow = || VectorError::overflow("String result exceeds 16 MiB");
     if !upper && input.contains('Σ') {
@@ -215,7 +240,7 @@ fn write_unicode_case(
         if bytes > MAX_STRING_BYTES {
             exn::bail!(overflow());
         }
-        let mut temp_guard = goose_vector::eval_memory::EvalScratchGuard::default();
+        let mut temp_guard = EvalScratchGuard::default();
         temp_guard.try_reserve_total(bytes)?;
         let lowercase = input.to_lowercase();
         reserve_string_scratch(out, out.len().saturating_add(lowercase.len()), guard)?;
@@ -262,17 +287,19 @@ fn write_unicode_case(
     Ok(())
 }
 
+#[cfg(feature = "test-utils")]
 pub fn convert_string_case(input: &str, upper: bool) -> exn::Result<String, VectorError> {
     let mut out = String::new();
     write_string_case(input, upper, &mut out)?;
     Ok(out)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn eval_string_upper_lower(vec: &Vector, upper: bool) -> exn::Result<Vector, VectorError> {
     eval_string_upper_lower_with_active(vec, upper, None)
 }
 
-pub fn eval_string_upper_lower_with_active(
+pub(crate) fn eval_string_upper_lower_with_active(
     vec: &Vector,
     upper: bool,
     active: Option<&Bitmap>,
@@ -289,7 +316,7 @@ pub fn eval_string_upper_lower_with_active(
             exn::bail!(VectorError::type_mismatch("Expected Utf8"));
         };
         let mut converted = String::new();
-        let mut guard = goose_vector::eval_memory::EvalScratchGuard::default();
+        let mut guard = EvalScratchGuard::default();
         write_string_case_guarded(s, upper, &mut converted, &mut guard)?;
         guard.transfer_to_scope();
         let constant = Vector::new_constant(ScalarValue::Utf8(converted), len);
@@ -300,7 +327,7 @@ pub fn eval_string_upper_lower_with_active(
     }
     let mut builder = StringViewBuilder::try_with_capacity(len)?;
     let mut scratch = String::new();
-    let mut scratch_guard = goose_vector::eval_memory::EvalScratchGuard::default();
+    let mut scratch_guard = EvalScratchGuard::default();
     for row in 0..len {
         if active.is_some_and(|mask| !mask.is_set(row)) {
             builder.append_null();
@@ -334,18 +361,19 @@ fn char_count(bytes: &[u8]) -> usize {
     }
 }
 
+#[cfg(feature = "test-utils")]
 pub fn eval_string_length(vec: &Vector) -> exn::Result<Vector, VectorError> {
     eval_string_length_with_active(vec, None)
 }
 
-pub fn eval_string_length_with_active(
+pub(crate) fn eval_string_length_with_active(
     vec: &Vector,
     active: Option<&Bitmap>,
 ) -> exn::Result<Vector, VectorError> {
     eval_byte_length(vec, active, false)
 }
 
-pub fn eval_octet_length(
+pub(crate) fn eval_octet_length(
     vec: &Vector,
     active: Option<&Bitmap>,
 ) -> exn::Result<Vector, VectorError> {
@@ -388,7 +416,7 @@ fn eval_byte_length(
         let mut valid = None;
         for (row, dst) in out.iter_mut().enumerate() {
             if active.is_none_or(|mask| mask.is_set(row))
-                && let Some(bytes) = cmp::byte_lane(vec, row)
+                && let Some(bytes) = cmp_words::byte_lane(vec, row)
             {
                 let n = if octets {
                     bytes.len()

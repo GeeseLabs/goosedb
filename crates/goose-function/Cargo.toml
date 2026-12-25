@@ -39,8 +39,12 @@ macroweave = { workspace = true }
 regex = { workspace = true }
 stacksafe = { workspace = true }
 
+[features]
+test-utils = []
+
 [dev-dependencies]
 divan = { workspace = true }
+goose-function = { workspace = true, features = ["test-utils"] }
 insta = { workspace = true }
 
 [[bench]]

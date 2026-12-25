@@ -40,11 +40,11 @@ use super::query::allocate_cte_id;
 use super::scope::BindScope;
 use crate::ExplainOptions;
 use crate::SqlError;
+use crate::syntax::ast;
+use crate::syntax::ast::Exploratory;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::ExprWithAlias;
-use crate::syntax::ast::{self};
-use crate::syntax::exploratory::Exploratory;
 
 const PIVOT_MAX_VALUES: usize = 1024;
 #[derive(Debug, Clone)]
@@ -92,12 +92,10 @@ impl DynamicPivot {
         let explain = self.explain;
         let plan = self.plan(values)?;
         Ok(match explain {
-            Some(opts) => SqlStatement::Explain {
+            Some(options) => SqlStatement::Explain {
                 plan,
                 sink: None,
-                analyze: opts.analyze,
-                verbose: opts.verbose,
-                format: opts.format,
+                options,
             },
             None => SqlStatement::Query(plan),
         })
@@ -346,12 +344,12 @@ impl SqlBinder<'_> {
         else {
             exn::bail!(SqlError::invalid_sql("Expected PIVOT"));
         };
-        let ([aggregate], [on]) = (aggregate_functions.as_slice(), value_column.as_slice()) else {
+        let [aggregate] = aggregate_functions.as_slice() else {
             exn::bail!(SqlError::invalid_sql(
                 "PIVOT requires one pivot expression and one aggregate"
             ));
         };
-        let pivot = self.pivot(input, scope, on, &aggregate.expr, None)?;
+        let pivot = self.pivot(input, scope, value_column, &aggregate.expr, None)?;
         let mut values = match value_source {
             ast::PivotValueSource::List(values) => self.pivot_values(values)?,
             ast::PivotValueSource::Any(order) if order.is_empty() && self.explain_only => {

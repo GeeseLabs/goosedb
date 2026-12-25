@@ -21,11 +21,13 @@
 
 use std::collections::HashSet;
 
+use goose_function::DictPolicy;
 use goose_function::FuncRegistry;
 use goose_function::FunctionError;
 use goose_function::expr_is_infallible;
 use goose_function::scalar_is_total;
 use goose_function::type_check_expr;
+use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -35,8 +37,15 @@ use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
+use goose_ir::WindowFunc;
 use goose_ir::col;
 use goose_ir::days_from_civil;
+use goose_vector::AlignedBuffer;
+use goose_vector::Bitmap;
+use goose_vector::DataRange;
+use goose_vector::DictionaryVector;
+use goose_vector::NullRange;
+use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 type Eval = exn::Result<Vector, FunctionError>;
@@ -687,4 +696,331 @@ fn try_cast_and_decimal_roundtrip_identities() {
             }
         }
     }
+}
+
+#[test]
+fn registry_sql_metadata_invariants() {
+    let r = reg();
+    let internal: HashSet<ScalarFunc> = [
+        ScalarFunc::ExtractYear,
+        ScalarFunc::ExtractMonth,
+        ScalarFunc::ExtractDay,
+        ScalarFunc::ExtractEpoch,
+        ScalarFunc::SamplePriority,
+        ScalarFunc::MakeArray,
+        ScalarFunc::ConcatStrict,
+        ScalarFunc::Like,
+        ScalarFunc::TimeBucket,
+        ScalarFunc::DateParse,
+        ScalarFunc::VariantGet,
+        ScalarFunc::VariantGetStr,
+        ScalarFunc::VariantGetField,
+        ScalarFunc::VariantGetFieldStr,
+        ScalarFunc::IsNullValue,
+        ScalarFunc::JsonExtractString,
+        ScalarFunc::JsonExtractScalar,
+    ]
+    .into_iter()
+    .collect();
+
+    let mut expected_sql_order = Vec::new();
+    for &func in ScalarFunc::ALL {
+        let entry = r
+            .scalar(func)
+            .unwrap_or_else(|| panic!("missing scalar {func:?}"));
+        let is_internal = internal.contains(&func);
+        assert_eq!(entry.sql_callable, !is_internal, "{func:?} sql_callable");
+        if is_internal {
+            assert!(
+                r.lookup_sql_scalar(entry.sig.name).is_none(),
+                "internal {func:?} leaked into lookup_sql_scalar"
+            );
+        } else {
+            expected_sql_order.push(func);
+            assert_eq!(
+                r.lookup_sql_scalar(entry.sig.name).map(|e| e.func),
+                Some(func)
+            );
+            assert_eq!(
+                r.lookup_sql_scalar(&entry.sig.name.to_ascii_lowercase())
+                    .map(|e| e.func),
+                Some(func)
+            );
+            for &alias in entry.aliases {
+                assert_eq!(r.lookup_sql_scalar(alias).map(|e| e.func), Some(func));
+                assert_eq!(
+                    r.lookup_sql_scalar(&alias.to_ascii_lowercase())
+                        .map(|e| e.func),
+                    Some(func)
+                );
+            }
+        }
+    }
+
+    let actual_sql_order: Vec<ScalarFunc> = r.sql_scalars().map(|e| e.func).collect();
+    assert_eq!(actual_sql_order, expected_sql_order);
+
+    for (alias, expected) in [
+        ("CHAR_LENGTH", ScalarFunc::Length),
+        ("INSTR", ScalarFunc::Strpos),
+        ("REGEXP_LIKE", ScalarFunc::RegexpMatches),
+        ("CEILING", ScalarFunc::Ceil),
+        ("POW", ScalarFunc::Power),
+        ("SUBSTR", ScalarFunc::Substring),
+    ] {
+        assert_eq!(
+            r.lookup_sql_scalar(alias).map(|e| e.func),
+            Some(expected),
+            "scalar alias {alias}"
+        );
+    }
+
+    let repeat = r.scalar(ScalarFunc::Repeat).unwrap();
+    assert_eq!(repeat.sig.fixed_arity(), Some(2));
+    assert!(repeat.sig.accepts_arity(2));
+    assert!(!repeat.sig.accepts_arity(1));
+    assert!(!repeat.sig.accepts_arity(3));
+
+    let coalesce = r.scalar(ScalarFunc::Coalesce).unwrap();
+    assert_eq!(coalesce.sig.fixed_arity(), None);
+    assert!(!coalesce.sig.accepts_arity(0));
+    assert!(coalesce.sig.accepts_arity(1));
+    assert!(coalesce.sig.accepts_arity(8));
+
+    // Aggregate SQL lookups and internal exclusion.
+    assert_eq!(
+        r.lookup_sql_aggregate("stddev_samp").map(|d| d.func),
+        Some(AggFunc::StddevSamp)
+    );
+    assert!(
+        !r.sql_aggregates()
+            .any(|d| d.func == AggFunc::StddevSampCentered)
+    );
+    for (alias, expected) in [
+        ("VARIANCE", AggFunc::VarSamp),
+        ("SKEWNESS", AggFunc::SkewnessSamp),
+        ("KURTOSIS", AggFunc::KurtosisSamp),
+        ("STDDEV", AggFunc::StddevSamp),
+        ("EVERY", AggFunc::BoolAnd),
+        ("MAX_BY", AggFunc::ArgMax),
+        ("MIN_BY", AggFunc::ArgMin),
+        ("LISTAGG", AggFunc::StringAgg),
+        ("JSON_ARRAYAGG", AggFunc::ArrayAgg),
+    ] {
+        assert_eq!(
+            r.lookup_sql_aggregate(alias).map(|d| d.func),
+            Some(expected),
+            "agg alias {alias}"
+        );
+        assert_eq!(
+            r.lookup_sql_aggregate(&alias.to_ascii_lowercase())
+                .map(|d| d.func),
+            Some(expected)
+        );
+    }
+
+    // Window SQL lookups and aliases.
+    for (alias, expected) in [
+        ("STDDEV", WindowFunc::StddevSamp),
+        ("SKEWNESS", WindowFunc::SkewnessSamp),
+        ("KURTOSIS", WindowFunc::KurtosisSamp),
+        ("ROW_NUMBER", WindowFunc::RowNumber),
+        ("ntile", WindowFunc::Ntile),
+    ] {
+        assert_eq!(
+            r.lookup_sql_window(alias).map(|d| d.func),
+            Some(expected),
+            "window {alias}"
+        );
+    }
+
+    let names: HashSet<&'static str> = r.sql_function_names().collect();
+    assert!(names.contains("SUBSTR"));
+    assert!(names.contains("VARIANCE"));
+    assert!(names.contains("ROW_NUMBER"));
+    for hidden in [
+        "EXTRACT_YEAR",
+        "SAMPLE_PRIORITY",
+        "||",
+        "TIME_BUCKET",
+        "VARIANT_GET",
+        "IS_NULL_VALUE",
+        "JSON_EXTRACT_SCALAR",
+    ] {
+        assert!(!names.contains(hidden), "internal name {hidden} leaked");
+    }
+}
+
+#[test]
+fn concat_ws_dictionary_execution_matches_flat_across_nulls_and_selection() {
+    let r = reg();
+    assert_eq!(
+        r.scalar(ScalarFunc::ConcatWs).unwrap().dict_policy,
+        DictPolicy::Strict
+    );
+    let dict_vals = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("-".into()),
+            ScalarValue::Utf8("::".into()),
+            ScalarValue::Null(DataType::Utf8),
+        ],
+    )
+    .unwrap();
+    let len = 10;
+    let dict_sep = Vector::Dictionary(DictionaryVector {
+        values: std::sync::Arc::new(dict_vals.to_flat()),
+        indices: AlignedBuffer::from_slice(&[0, 1, 2, 0, 1, 0, 2, 1, 0, 1]),
+        nulls: Some(Bitmap::from_bools(&[
+            true, true, true, false, true, true, true, false, true, true,
+        ])),
+    });
+    let flat_sep = Vector::Flat(dict_sep.to_flat());
+    let arg_a = Vector::new_constant(ScalarValue::Utf8("alpha".into()), len);
+    let arg_b = Vector::new_constant(ScalarValue::Utf8("beta".into()), len);
+    let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&[
+        true, true, true, true, false, true, true, true, true, false,
+    ]));
+
+    // Multi-arg with active mask: preserves Dictionary encoding and matches flat row-for-row.
+    let dict_out = r
+        .eval_scalar(
+            ScalarFunc::ConcatWs,
+            &[&dict_sep, &arg_a, &arg_b],
+            Some(&active),
+            &DataType::Utf8,
+            len,
+        )
+        .unwrap();
+    assert!(
+        matches!(dict_out, Vector::Dictionary(_)),
+        "expected dictionary output for CONCAT_WS"
+    );
+    let flat_out = r
+        .eval_scalar(
+            ScalarFunc::ConcatWs,
+            &[&flat_sep, &arg_a, &arg_b],
+            Some(&active),
+            &DataType::Utf8,
+            len,
+        )
+        .unwrap();
+    for row in 0..len {
+        assert_eq!(
+            dict_out.get_scalar(row),
+            flat_out.get_scalar(row),
+            "row {row}"
+        );
+    }
+
+    // Single-arg CONCAT_WS(dict_sep): separator only yields "" when non-null and NULL when null.
+    let single_dict = r
+        .eval_scalar(
+            ScalarFunc::ConcatWs,
+            &[&dict_sep],
+            None,
+            &DataType::Utf8,
+            len,
+        )
+        .unwrap();
+    assert!(matches!(single_dict, Vector::Dictionary(_)));
+    let single_flat = r
+        .eval_scalar(
+            ScalarFunc::ConcatWs,
+            &[&flat_sep],
+            None,
+            &DataType::Utf8,
+            len,
+        )
+        .unwrap();
+    for row in 0..len {
+        assert_eq!(
+            single_dict.get_scalar(row),
+            single_flat.get_scalar(row),
+            "single-arg row {row}"
+        );
+    }
+
+    // Null constant in remaining arguments falls back cleanly and matches flat.
+    let null_arg = Vector::new_null(DataType::Utf8, len);
+    let with_null_dict = r
+        .eval_scalar(
+            ScalarFunc::ConcatWs,
+            &[&dict_sep, &arg_a, &null_arg, &arg_b],
+            None,
+            &DataType::Utf8,
+            len,
+        )
+        .unwrap();
+    let with_null_flat = r
+        .eval_scalar(
+            ScalarFunc::ConcatWs,
+            &[&flat_sep, &arg_a, &null_arg, &arg_b],
+            None,
+            &DataType::Utf8,
+            len,
+        )
+        .unwrap();
+    for row in 0..len {
+        assert_eq!(
+            with_null_dict.get_scalar(row),
+            with_null_flat.get_scalar(row),
+            "null-rest row {row}"
+        );
+    }
+}
+
+#[test]
+fn eval_range_distinct_routes_through_registry() {
+    let r = reg();
+    let low = DataRange::Int64(NullRange::non_null((1, 5)));
+    let high = DataRange::Int64(NullRange::non_null((10, 20)));
+    let single_five = DataRange::Int64(NullRange::non_null((5, 5)));
+    let all_null = DataRange::Int64(NullRange::all_null());
+
+    // Disjoint non-null ranges: IS DISTINCT FROM is always true; IS NOT DISTINCT FROM is always
+    // false.
+    let disjoint_dist = r
+        .eval_range_binary(BinaryOp::IsDistinctFrom, &low, &high, &DataType::Boolean)
+        .expect("IsDistinctFrom registered in BinaryOpEntry");
+    assert_eq!(
+        disjoint_dist,
+        DataRange::Boolean(NullRange::non_null((true, true)))
+    );
+    let disjoint_ndist = r
+        .eval_range_binary(BinaryOp::IsNotDistinctFrom, &low, &high, &DataType::Boolean)
+        .expect("IsNotDistinctFrom registered in BinaryOpEntry");
+    assert_eq!(
+        disjoint_ndist,
+        DataRange::Boolean(NullRange::non_null((false, false)))
+    );
+
+    // Identical non-null singletons and all-null pairs are never distinct.
+    assert_eq!(
+        r.eval_range_binary(
+            BinaryOp::IsDistinctFrom,
+            &single_five,
+            &single_five,
+            &DataType::Boolean
+        ),
+        Some(DataRange::Boolean(NullRange::non_null((false, false))))
+    );
+    assert_eq!(
+        r.eval_range_binary(
+            BinaryOp::IsNotDistinctFrom,
+            &all_null,
+            &all_null,
+            &DataType::Boolean
+        ),
+        Some(DataRange::Boolean(NullRange::non_null((true, true))))
+    );
+    assert_eq!(
+        r.eval_range_binary(
+            BinaryOp::IsDistinctFrom,
+            &low,
+            &all_null,
+            &DataType::Boolean
+        ),
+        Some(DataRange::Boolean(NullRange::non_null((true, true))))
+    );
 }

@@ -938,7 +938,7 @@ impl SessionContext {
         &self,
         statement: &ContextStatement,
     ) -> exn::Result<SqlOutput, DataFrameError> {
-        let schema = statement.result_schema();
+        let schema = goose_sql::context_statement_result_schema(statement);
         let rows = match statement {
             ContextStatement::ShowRecursionDepth => {
                 vec![vec![ScalarValue::UInt64(
@@ -1128,7 +1128,7 @@ impl SessionContext {
         if self.is_read_only() && !statement.allowed_read_only() {
             exn::bail!(DataFrameError::invalid_sql("Read-only SQL session"));
         }
-        let schema = statement.result_schema();
+        let schema = goose_sql::context_statement_result_schema(&statement);
         match statement {
             ContextStatement::SetRecursionDepth(limit) => {
                 self.set_max_recursion_depth(

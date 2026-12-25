@@ -31,6 +31,7 @@ pub struct SqlError {
     /// Half-open byte range in the submitted UTF-8 SQL.
     pub span: Option<crate::SourceSpan>,
     pub related_span: Option<crate::SourceSpan>,
+    pub(crate) column_not_found: bool,
     display_location: String,
 }
 
@@ -71,6 +72,7 @@ impl SqlError {
             conflicting_types: None,
             span: None,
             related_span: None,
+            column_not_found: false,
             display_location: String::new(),
         }
     }
@@ -114,6 +116,12 @@ impl SqlError {
 
     pub fn invalid_sql(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidSql, message)
+    }
+
+    pub(crate) fn column_not_found(message: impl Into<String>) -> Self {
+        let mut error = Self::invalid_sql(message);
+        error.column_not_found = true;
+        error
     }
 
     pub fn table_not_found(message: impl Into<String>) -> Self {

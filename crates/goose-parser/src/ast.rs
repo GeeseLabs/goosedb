@@ -12,10 +12,106 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod command;
+mod ddl;
 mod expr;
 mod query;
-pub use expr::*;
-pub use query::*;
+
+pub use command::CatalogCommand;
+pub use command::CatalogStatement;
+pub use command::ContextTarget;
+pub use command::Exploratory;
+pub use command::OptimizeKind;
+pub use command::ParsedExploratory;
+pub use command::SampleArgument;
+pub use command::SampleCall;
+pub use command::SampleProcedure;
+pub use ddl::AlterAction;
+pub use ddl::ColumnAction;
+pub use ddl::ColumnOverride;
+pub use ddl::ColumnSetting;
+pub use ddl::CopySource;
+pub use ddl::CreateConflict;
+pub use ddl::CreateSource;
+pub use ddl::OptionAtom;
+pub use ddl::OptionValue;
+pub use ddl::ParsedAlterTable;
+pub use ddl::ParsedCopy;
+pub use ddl::ParsedCopyFrom;
+pub use ddl::ParsedCreate;
+pub use ddl::ParsedCreateView;
+pub use ddl::PartitionExpr;
+pub use ddl::PartitionTransform;
+pub use ddl::SqlOption;
+pub use ddl::StringSource;
+pub use expr::BinaryOperator;
+pub use expr::CaseWhen;
+pub use expr::CastKind;
+pub use expr::ColumnDef;
+pub use expr::DataType;
+pub use expr::DateTimeField;
+pub use expr::DuplicateTreatment;
+pub use expr::Expr;
+pub use expr::ExprKind;
+pub use expr::ExprWithAlias;
+pub use expr::Function;
+pub use expr::FunctionArg;
+pub use expr::FunctionArgExpr;
+pub use expr::FunctionArgOperator;
+pub use expr::FunctionArgumentClause;
+pub use expr::FunctionArgumentList;
+pub use expr::FunctionArguments;
+pub use expr::Ident;
+pub use expr::InTarget;
+pub use expr::Interval;
+pub use expr::NullTreatment;
+pub use expr::ObjectName;
+pub use expr::Subscript;
+pub use expr::TrimWhereField;
+pub use expr::TypedString;
+pub use expr::UnaryOperator;
+pub use expr::Value;
+pub use expr::ValueWithSpan;
+pub use expr::WindowFrame;
+pub use expr::WindowFrameBound;
+pub use expr::WindowFrameUnits;
+pub use expr::WindowSpec;
+pub use expr::WindowType;
+pub use query::Cte;
+pub use query::Distinct;
+pub use query::FetchClause;
+pub use query::GroupByExpr;
+pub use query::IdentWithAlias;
+pub use query::Join;
+pub use query::JoinConstraint;
+pub use query::JoinKind;
+pub use query::JoinOperator;
+pub use query::LimitClause;
+pub use query::NamedWindowDefinition;
+pub use query::NullInclusion;
+pub use query::OrderBy;
+pub use query::OrderByExpr;
+pub use query::OrderByOptions;
+pub use query::OrderBySort;
+pub use query::PivotValueSource;
+pub use query::Query;
+pub use query::QueryModifiers;
+pub use query::ReplaceSelectElement;
+pub use query::Select;
+pub use query::SelectItem;
+pub use query::SetExpr;
+pub use query::SetOperator;
+pub use query::SetQuantifier;
+pub use query::TableAlias;
+pub use query::TableFactor;
+pub use query::TableSample;
+pub use query::TableSampleMethod;
+pub use query::TableSampleQuantity;
+pub use query::TableSampleUnit;
+pub use query::TableVersion;
+pub use query::TableWithJoins;
+pub use query::WildcardAdditionalOptions;
+pub use query::With;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExplainFormat {
@@ -34,20 +130,20 @@ pub struct ExplainOptions {
 #[derive(Debug)]
 pub enum Statement {
     Query(Box<Query>),
-    Sample(super::sample::SampleCall),
-    Catalog(Box<super::catalog::CatalogCommand>),
+    Sample(SampleCall),
+    Catalog(Box<CatalogCommand>),
     DescribeLocation((String, crate::SourceSpan)),
-    Exploratory(Box<super::exploratory::ParsedExploratory>),
-    Copy(Box<super::ddl::ParsedCopy>),
-    CopyFrom(Box<super::ddl::ParsedCopyFrom>),
-    Create(Box<super::ddl::ParsedCreate>),
+    Exploratory(Box<ParsedExploratory>),
+    Copy(Box<ParsedCopy>),
+    CopyFrom(Box<ParsedCopyFrom>),
+    Create(Box<ParsedCreate>),
     Explain {
         keyword: crate::SourceSpan,
         statement: Box<Statement>,
         options: ExplainOptions,
     },
     Insert {
-        options: Vec<super::ddl::SqlOption>,
+        options: Vec<SqlOption>,
         table: ObjectName,
         columns: Vec<ObjectName>,
         by_name: bool,
@@ -66,7 +162,7 @@ pub enum Statement {
         purge: bool,
     },
     ShowViews,
-    CreateView(Box<super::ddl::ParsedCreateView>),
+    CreateView(Box<ParsedCreateView>),
     DropView {
         name: ObjectName,
         if_exists: bool,
@@ -81,7 +177,7 @@ pub enum Statement {
         if_exists: bool,
         cascade: bool,
     },
-    AlterTable(Box<super::ddl::ParsedAlterTable>),
+    AlterTable(Box<ParsedAlterTable>),
     ShowTables,
     Describe(ObjectName),
     Unsupported(&'static str),

@@ -12,7 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::expr::*;
+use super::expr::Expr;
+use super::expr::ExprWithAlias;
+use super::expr::FunctionArg;
+use super::expr::Ident;
+use super::expr::ObjectName;
+use super::expr::ValueWithSpan;
+use super::expr::WindowType;
+use crate::SourceSpan;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
     pub with: Option<With>,
@@ -78,14 +86,10 @@ pub enum SetOperator {
     Except,
     Intersect,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SetQuantifier {
-    All,
-    Distinct,
-    None,
-    AllByName,
-    DistinctByName,
-    ByName,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetQuantifier {
+    pub all: bool,
+    pub by_name: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Select {
@@ -120,14 +124,14 @@ pub enum SelectItem {
 }
 #[derive(Clone, Debug, Default)]
 pub struct WildcardAdditionalOptions {
-    pub span: Option<crate::SourceSpan>,
+    pub span: Option<SourceSpan>,
     /// Regular expression from `COLUMNS('pattern')`, which selects matching column names.
     pub columns_pattern: Option<String>,
-    pub opt_ilike: Option<IlikeSelectItem>,
-    pub opt_exclude: Option<ExcludeSelectItem>,
-    pub opt_except: Option<ExceptSelectItem>,
-    pub opt_replace: Option<ReplaceSelectItem>,
-    pub opt_rename: Option<RenameSelectItem>,
+    pub opt_ilike: Option<String>,
+    pub opt_exclude: Vec<ObjectName>,
+    pub opt_except: Vec<Ident>,
+    pub opt_replace: Vec<ReplaceSelectElement>,
+    pub opt_rename: Vec<IdentWithAlias>,
 }
 impl PartialEq for WildcardAdditionalOptions {
     fn eq(&self, rhs: &Self) -> bool {
@@ -140,32 +144,9 @@ impl PartialEq for WildcardAdditionalOptions {
     }
 }
 #[derive(Clone, Debug, PartialEq)]
-pub struct IlikeSelectItem {
-    pub pattern: String,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum ExcludeSelectItem {
-    Single(ObjectName),
-    Multiple(Vec<ObjectName>),
-}
-#[derive(Clone, Debug, PartialEq)]
-pub struct ExceptSelectItem {
-    pub first_element: Ident,
-    pub additional_elements: Vec<Ident>,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub struct ReplaceSelectItem {
-    pub items: Vec<ReplaceSelectElement>,
-}
-#[derive(Clone, Debug, PartialEq)]
 pub struct ReplaceSelectElement {
     pub expr: Expr,
     pub column_name: Ident,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum RenameSelectItem {
-    Single(IdentWithAlias),
-    Multiple(Vec<IdentWithAlias>),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct IdentWithAlias {
@@ -173,11 +154,7 @@ pub struct IdentWithAlias {
     pub alias: Ident,
 }
 #[derive(Clone, Debug, PartialEq)]
-pub struct OrderBy {
-    pub kind: OrderByKind,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum OrderByKind {
+pub enum OrderBy {
     All(OrderByOptions),
     Expressions(Vec<OrderByExpr>),
 }
@@ -204,11 +181,7 @@ pub struct LimitClause {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableAlias {
     pub name: Ident,
-    pub columns: Vec<TableAliasColumnDef>,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub struct TableAliasColumnDef {
-    pub name: Ident,
+    pub columns: Vec<Ident>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableWithJoins {
@@ -220,55 +193,33 @@ pub struct Join {
     pub relation: TableFactor,
     pub join_operator: JoinOperator,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinKind {
+    Inner,
+    LeftOuter,
+    RightOuter,
+    FullOuter,
+    LeftSemi,
+    LeftAnti,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum JoinConstraint {
-    None,
     Natural,
     On(Expr),
     Using(Vec<ObjectName>),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum JoinOperator {
-    Join(JoinConstraint),
-    Inner(JoinConstraint),
-    Left(JoinConstraint),
-    LeftOuter(JoinConstraint),
-    LeftSemi(JoinConstraint),
-    LeftAnti(JoinConstraint),
-    Right(JoinConstraint),
-    RightOuter(JoinConstraint),
-    FullOuter(JoinConstraint),
-    CrossJoin(JoinConstraint),
-    Semi(JoinConstraint),
-    Anti(JoinConstraint),
-    AsOf {
-        match_condition: Expr,
+    Cross,
+    Regular {
+        kind: JoinKind,
         constraint: JoinConstraint,
     },
-}
-impl JoinOperator {
-    pub fn validate_constraint(&self) -> Result<(), &'static str> {
-        match self {
-            Self::CrossJoin(JoinConstraint::None) | Self::AsOf { .. } => Ok(()),
-            Self::CrossJoin(_) => Err("CROSS JOIN does not accept NATURAL, ON or USING"),
-            Self::Join(c)
-            | Self::Inner(c)
-            | Self::Left(c)
-            | Self::LeftOuter(c)
-            | Self::Right(c)
-            | Self::RightOuter(c)
-            | Self::FullOuter(c)
-            | Self::Semi(c)
-            | Self::LeftSemi(c)
-            | Self::Anti(c)
-            | Self::LeftAnti(c) => {
-                if matches!(c, JoinConstraint::None) {
-                    return Err("JOIN requires ON or USING");
-                }
-                Ok(())
-            }
-        }
-    }
+    AsOf {
+        left: bool,
+        match_condition: Option<Expr>,
+        on: Option<Expr>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -291,7 +242,7 @@ impl TableVersion {
 pub enum TableFactor {
     Table {
         name: ObjectName,
-        args: Option<TableFunctionArgs>,
+        args: Option<Vec<FunctionArg>>,
         version: Option<TableVersion>,
         alias: Option<TableAlias>,
         sample: Option<Box<TableSample>>,
@@ -319,7 +270,7 @@ pub enum TableFactor {
     Pivot {
         table: Box<TableFactor>,
         aggregate_functions: Vec<ExprWithAlias>,
-        value_column: Vec<Expr>,
+        value_column: Box<Expr>,
         value_source: PivotValueSource,
         alias: Option<TableAlias>,
     },
@@ -342,10 +293,6 @@ pub enum PivotValueSource {
 pub enum NullInclusion {
     IncludeNulls,
     ExcludeNulls,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub struct TableFunctionArgs {
-    pub args: Vec<FunctionArg>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableSample {

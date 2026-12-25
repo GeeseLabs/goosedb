@@ -12,11 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use goose_parser::ast;
-pub(crate) use goose_parser::catalog;
-pub(crate) use goose_parser::ddl;
-pub(crate) use goose_parser::exploratory;
-pub(crate) use goose_parser::sample;
+pub(crate) use goose_parser::ast;
 
 use crate::SqlError;
 
@@ -58,18 +54,16 @@ pub(crate) fn to_parser_span(span: goose_ir::SourceSpan) -> goose_parser::Source
 
 #[inline]
 pub(crate) fn from_parser_partition_transform(
-    transform: goose_parser::ddl::PartitionTransform,
+    transform: ast::PartitionTransform,
 ) -> goose_ir::PartitionTransform {
     match transform {
-        goose_parser::ddl::PartitionTransform::Identity => goose_ir::PartitionTransform::Identity,
-        goose_parser::ddl::PartitionTransform::Year => goose_ir::PartitionTransform::Year,
-        goose_parser::ddl::PartitionTransform::Month => goose_ir::PartitionTransform::Month,
-        goose_parser::ddl::PartitionTransform::Day => goose_ir::PartitionTransform::Day,
-        goose_parser::ddl::PartitionTransform::Hour => goose_ir::PartitionTransform::Hour,
-        goose_parser::ddl::PartitionTransform::Bucket(n) => goose_ir::PartitionTransform::Bucket(n),
-        goose_parser::ddl::PartitionTransform::Truncate(n) => {
-            goose_ir::PartitionTransform::Truncate(n)
-        }
+        ast::PartitionTransform::Identity => goose_ir::PartitionTransform::Identity,
+        ast::PartitionTransform::Year => goose_ir::PartitionTransform::Year,
+        ast::PartitionTransform::Month => goose_ir::PartitionTransform::Month,
+        ast::PartitionTransform::Day => goose_ir::PartitionTransform::Day,
+        ast::PartitionTransform::Hour => goose_ir::PartitionTransform::Hour,
+        ast::PartitionTransform::Bucket(n) => goose_ir::PartitionTransform::Bucket(n),
+        ast::PartitionTransform::Truncate(n) => goose_ir::PartitionTransform::Truncate(n),
     }
 }
 
@@ -77,16 +71,10 @@ pub(crate) fn quoted_location(name: &str) -> exn::Result<String, SqlError> {
     goose_parser::quoted_location(name).map_err(SqlError::from_parse)
 }
 
-pub(crate) mod parser {
-    use crate::SqlError;
+pub(crate) fn parse(sql: &str) -> exn::Result<ast::Statement, SqlError> {
+    goose_parser::parse(sql).map_err(SqlError::from_parse)
+}
 
-    pub(crate) fn parse(sql: &str) -> exn::Result<goose_parser::ast::Statement, SqlError> {
-        goose_parser::parse(sql).map_err(SqlError::from_parse)
-    }
-
-    pub(crate) fn catalog_command(
-        sql: &str,
-    ) -> exn::Result<Option<goose_parser::catalog::CatalogCommand>, SqlError> {
-        goose_parser::catalog_command(sql).map_err(SqlError::from_parse)
-    }
+pub(crate) fn catalog_command(sql: &str) -> exn::Result<Option<ast::CatalogCommand>, SqlError> {
+    goose_parser::catalog_command(sql).map_err(SqlError::from_parse)
 }

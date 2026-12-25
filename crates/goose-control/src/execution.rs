@@ -157,16 +157,14 @@ impl ControlPlane {
             } if *format != SinkFormat::Memory => Some((Some(name.as_str()), location.as_str())),
             SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
-                analyze: true,
+                options: goose_sql::ExplainOptions { analyze: true, .. },
                 sink: Some(spec),
                 ..
             } if spec.format != SinkFormat::Memory => {
                 Some((spec.table_name.as_deref(), spec.target_path.as_str()))
             }
-            SqlStatement::LoadSample(spec)
-                if !spec.temporary && spec.format != Some(SinkFormat::Memory) =>
-            {
-                spec.location.as_deref().map(|path| (None, path.trim()))
+            SqlStatement::LoadSample(spec) => {
+                spec.destination.location().map(|path| (None, path.trim()))
             }
             SqlStatement::Context(statement) => match statement.as_ref() {
                 goose_sql::ContextStatement::RegisterTable { location, .. } => {

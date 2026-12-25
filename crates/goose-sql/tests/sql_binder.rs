@@ -402,13 +402,13 @@ fn dialect_modifiers_keep_their_grammar_and_source_offsets() {
         "SELECT * FROM (VALUES (1)) t(x) TABLESAMPLE BLOCK (10) REPEATABLE (1)",
         "SELECT COALESCE(NULL, 1,), [1,2,] FROM (VALUES (1,)) t(x)",
     ] {
-        binder::validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     for sql in [
         "SELECT CAST(1 AS BOOLEAN(10,5))",
         "CREATE TEMP TABLE x (a BOOLEAN(10,5))",
     ] {
-        assert!(binder::validate_sql_syntax(sql).is_err(), "{sql}");
+        assert!(validate_sql_syntax(sql).is_err(), "{sql}");
     }
     let sql = "CREATE TEMP TABLE t (\n a INT,\n b)";
     let e = sql_to_plan(sql, &catalog).unwrap_err();
@@ -814,17 +814,11 @@ fn test_bind_cte_explain_analyze() {
                    ORDER BY cnt DESC
                    LIMIT 10";
     let stmt = sql_to_plan(sql, &cat).unwrap();
-    let SqlStatement::Explain {
-        plan,
-        analyze,
-        verbose,
-        ..
-    } = stmt
-    else {
+    let SqlStatement::Explain { plan, options, .. } = stmt else {
         panic!("Expected Explain")
     };
-    assert!(analyze);
-    assert!(!verbose);
+    assert!(options.analyze);
+    assert!(!options.verbose);
     let tree = plan.display_tree();
     assert!(tree.contains("Limit: skip=0, fetch=Some(10)"));
     assert!(tree.contains("Join (Inner)"));
@@ -1272,6 +1266,56 @@ fn copy_and_create_promote_options_only_for_custom_formats() {
 }
 
 #[test]
+fn empty_create_table_reconciles_conflict_with_overwrite_option() {
+    let mut catalog = custom_catalog();
+    let SqlStatement::CreateTable { conflict, .. } = sql_to_plan(
+        "CREATE TABLE fresh (n BIGINT) USING ICEBERG LOCATION '/tmp/fresh' WITH (overwrite = true)",
+        &catalog,
+    )
+    .unwrap() else {
+        panic!("expected CreateTable");
+    };
+    assert_eq!(conflict, CreateConflict::Replace);
+
+    let SqlStatement::CreateTable { conflict, .. } = sql_to_plan(
+        "CREATE OR REPLACE TABLE fresh (n BIGINT) USING ICEBERG LOCATION '/tmp/fresh' WITH (overwrite = false)",
+        &catalog,
+    )
+    .unwrap() else {
+        panic!("expected CreateTable");
+    };
+    assert_eq!(conflict, CreateConflict::Error);
+
+    let err = sql_to_plan(
+        "CREATE TABLE IF NOT EXISTS fresh (n BIGINT) USING ICEBERG LOCATION '/tmp/fresh' WITH (overwrite = true)",
+        &catalog,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql);
+    assert!(err.message.contains("IF NOT EXISTS"));
+
+    catalog.tables.insert(
+        "existing".into(),
+        Schema::new(vec![Field::new("n", DataType::Int64, true)]),
+    );
+    let SqlStatement::CreateTable { conflict, .. } = sql_to_plan(
+        "CREATE TABLE existing (n BIGINT) USING ICEBERG LOCATION '/tmp/existing' WITH (overwrite = true)",
+        &catalog,
+    )
+    .unwrap() else {
+        panic!("expected CreateTable");
+    };
+    assert_eq!(conflict, CreateConflict::Replace);
+    assert!(
+        sql_to_plan(
+            "CREATE OR REPLACE TABLE existing (n BIGINT) USING ICEBERG LOCATION '/tmp/existing' WITH (overwrite = false)",
+            &catalog,
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn fallback_create_uses_explicit_format_options_over_the_warehouse_default() {
     let mut catalog = custom_catalog();
     catalog.default_format = Some(SinkFormat::Goose);
@@ -1548,7 +1592,7 @@ fn test_bind_copy_ctas_and_insert_etl_statements() {
     // EXPLAIN COPY works too
     let SqlStatement::Explain {
         sink: Some(_),
-        analyze,
+        options,
         ..
     } = sql_to_plan(
         "EXPLAIN ANALYZE COPY (SELECT c_custkey FROM customer) TO '/tmp/c.parquet'",
@@ -1558,7 +1602,7 @@ fn test_bind_copy_ctas_and_insert_etl_statements() {
     else {
         panic!("Expected Explain(Sink)");
     };
-    assert!(analyze);
+    assert!(options.analyze);
 
     // 2. CTAS with LOCATION + WITH
     let ctas_sql = "CREATE OR REPLACE TABLE cust_copy
@@ -2004,6 +2048,17 @@ fn unnamed_projections_preserve_user_ast_names_and_temp_view_local_policy() {
         ]
     );
 
+    let win_plan = match sql_to_plan(
+        "SELECT \"row_number() OVER ()\" FROM (SELECT row_number() /* trivia */ over ()) t",
+        &catalog,
+    )
+    .unwrap()
+    {
+        SqlStatement::Query(plan) => plan,
+        other => panic!("expected query plan, got {other:?}"),
+    };
+    assert_eq!(win_plan.schema().field(0).name, "row_number() OVER ()");
+
     struct LocalViewCatalog {
         allow_local: bool,
     }
@@ -2018,8 +2073,15 @@ fn unnamed_projections_preserve_user_ast_names_and_temp_view_local_policy() {
     }
     let allowed = LocalViewCatalog { allow_local: true };
     assert!(matches!(
-        sql_to_plan("CREATE TEMP VIEW tv AS SELECT * FROM './local.parquet'", &allowed).unwrap(),
-        SqlStatement::CreateView { view, .. } if view.temporary
+        sql_to_plan(
+            "CREATE TEMP VIEW tv AS SELECT * FROM './local.parquet'",
+            &allowed
+        )
+        .unwrap(),
+        SqlStatement::CreateView {
+            temporary: true,
+            ..
+        }
     ));
     let non_temp_err =
         sql_to_plan("CREATE VIEW v AS SELECT * FROM './local.parquet'", &allowed).unwrap_err();
@@ -2219,6 +2281,25 @@ fn copy_from_pushes_column_types_and_read_csv_supports_columns_option() {
             "unexpected leaked CSV hint at {idx}: {options:?}"
         );
     }
+    drop(specs);
+
+    // Escaped and dollar-quoted string literals work uniformly in file table-function options.
+    sql_to_plan(
+        "SELECT * FROM read_csv(E'./a.csv', delimiter => $$|$$)",
+        &catalog,
+    )
+    .unwrap();
+    let specs = catalog.captured.borrow();
+    assert!(matches!(
+        specs.last(),
+        Some(TableFunctionSpec::File {
+            format: ScanFileFormat::Csv,
+            location,
+            options,
+            ..
+        }) if location == "./a.csv" && options.contains(&("delimiter".into(), "|".into()))
+    ));
+    drop(specs);
 
     // Validation: duplicate columns/types, duplicate keys, non-map, and invalid SQL type fail.
     for bad in [

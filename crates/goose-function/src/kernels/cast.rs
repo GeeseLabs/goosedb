@@ -26,6 +26,7 @@ use goose_ir::types::rounded_integer;
 use goose_ir::types::write_date32;
 use goose_vector::bitmap::Bitmap;
 use goose_vector::bitmap::MutableBitmap;
+use goose_vector::bitmap::SelectivityVector;
 use goose_vector::buffer::MutableBuffer;
 use goose_vector::error::VectorError;
 use goose_vector::eval_memory::EvalScratchGuard;
@@ -35,7 +36,11 @@ use goose_vector::vector::StringViewBuilder;
 use goose_vector::vector::VariantVectorBuilder;
 use goose_vector::vector::Vector;
 
-const MICROS_PER_DAY: i64 = 86_400_000_000;
+use crate::error::FunctionError;
+use crate::kernels::decimal_arith::decimal_magnitude_bound;
+use crate::kernels::push_hex_bytes;
+use crate::kernels::variant_scratch_bytes;
+use crate::temporal::MICROS_PER_DAY;
 
 #[derive(Clone, Copy)]
 enum CastValue<'a> {
@@ -214,37 +219,12 @@ fn format_value(value: CastValue<'_>, scratch: &mut String) {
         CastValue::TimestampMicros(value) => goose_ir::write_timestamp_micros(value, scratch),
         CastValue::Binary(bytes) => {
             scratch.push_str("\\x");
-            for byte in bytes {
-                write!(scratch, "{byte:02x}").expect("write to String");
-            }
+            push_hex_bytes(bytes, false, scratch);
             Ok(())
         }
         _ => unreachable!("formatted primitive cast input"),
     };
     formatted.expect("write to String");
-}
-
-fn variant_display_workspace(value: VariantRef<'_>) -> usize {
-    match value {
-        VariantRef::JsonNull | VariantRef::String(_) => 0,
-        VariantRef::Binary(bytes) => bytes.len().saturating_mul(2),
-        VariantRef::Array(_) | VariantRef::Object(_) => {
-            // Count the actual escaped JSON, including nested binary values.
-            struct Length(usize);
-            impl std::fmt::Write for Length {
-                fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                    self.0 = self.0.saturating_add(s.len());
-                    Ok(())
-                }
-            }
-            let mut bytes = Length(0);
-            goose_ir::variant::json::write_variant_json_to(value, &mut bytes)
-                .expect("counting bytes cannot fail");
-            bytes.0
-        }
-        // Includes the sign and leading fractional zeros of a subnormal f64.
-        _ => 352,
-    }
 }
 
 /// Casts selected lanes, producing SQL NULL for inactive lanes and for failed TRY_CAST lanes.
@@ -357,7 +337,7 @@ pub fn cast_vector_with_active(
             DataType::Float64,
         ) => {
             let slice = values.as_slice();
-            let mag = super::arith::decimal_magnitude_bound(slice);
+            let mag = decimal_magnitude_bound(slice);
             let out = if *scale == 0 {
                 if mag <= i64::MAX as u128 {
                     let _phase = goose_ir::timeline::phase("decimal cast i64->f64");
@@ -577,7 +557,7 @@ pub fn cast_vector_with_active(
                     match value {
                         CastValue::Variant(value) => {
                             if goose_vector::eval_memory::is_active() {
-                                let bytes = variant_display_workspace(value);
+                                let bytes = variant_scratch_bytes(value);
                                 format_guard.try_reserve_total(bytes)?;
                                 scratch.clear();
                                 scratch.reserve_exact(bytes);
@@ -652,8 +632,39 @@ pub fn cast_vector(vec: &Vector, target: &DataType) -> exn::Result<Vector, Vecto
 }
 
 /// Fault-tolerant TRY_CAST with SQL NULL for individual conversion errors.
+#[cfg(feature = "test-utils")]
 pub fn try_cast_vector(vec: &Vector, target: &DataType) -> exn::Result<Vector, VectorError> {
     cast_vector_with_active(vec, None, target, true)
+}
+
+/// Evaluates `CAST(arg AS target)` respecting active lanes.
+pub fn eval_cast(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+    target: &DataType,
+) -> exn::Result<Vector, FunctionError> {
+    cast_vector_with_active(
+        arg,
+        active.and_then(SelectivityVector::bitmap),
+        target,
+        false,
+    )
+    .map_err(FunctionError::from_vector)
+}
+
+/// Evaluates `TRY_CAST(arg AS target)` respecting active lanes.
+pub fn eval_try_cast(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+    target: &DataType,
+) -> exn::Result<Vector, FunctionError> {
+    cast_vector_with_active(
+        arg,
+        active.and_then(SelectivityVector::bitmap),
+        target,
+        true,
+    )
+    .map_err(FunctionError::from_vector)
 }
 
 fn cast_flat_to_variant(flat: &FlatVector) -> exn::Result<Vector, VectorError> {

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 
 use goose_ir::Field;
 use goose_ir::ParquetEncoderProfile;
@@ -25,17 +26,33 @@ use goose_ir::SinkWriteMode;
 use goose_ir::plan::IcebergTemporalType;
 use goose_parser::SourceSpan;
 
-use super::scope::IdentRef;
 use crate::SqlError;
+use crate::binder::PropertyNullHandling;
+use crate::binder::is_null_option;
+use crate::binder::parse_scalar_properties;
+use crate::binder::scope::IdentRef;
 use crate::syntax::ast;
-use crate::syntax::ddl::ColumnOverride;
-use crate::syntax::ddl::ColumnSetting;
-use crate::syntax::ddl::OptionAtom;
-use crate::syntax::ddl::OptionValue;
-use crate::syntax::ddl::PartitionExpr;
-use crate::syntax::ddl::SqlOption;
+use crate::syntax::ast::ColumnOverride;
+use crate::syntax::ast::ColumnSetting;
+use crate::syntax::ast::OptionAtom;
+use crate::syntax::ast::OptionValue;
+use crate::syntax::ast::PartitionExpr;
+use crate::syntax::ast::SqlOption;
 use crate::syntax::from_parser_partition_transform;
 use crate::syntax::from_parser_span;
+
+#[derive(Debug)]
+pub(super) struct EtlOptionBuilder {
+    pub(super) column_overrides: Vec<ColumnOverride>,
+    pub(super) format: SinkFormat,
+    pub(super) format_explicit: bool,
+    pub(super) write_mode: SinkWriteMode,
+    pub(super) location: Option<String>,
+    pub(super) partition_by: Vec<PartitionExpr>,
+    pub(super) partition_span: Option<SourceSpan>,
+    pub(super) options: SinkOptions,
+    unknown_options: BTreeMap<String, (String, SourceSpan)>,
+}
 
 impl EtlOptionBuilder {
     pub(super) fn new(
@@ -55,7 +72,8 @@ impl EtlOptionBuilder {
             unknown_options: BTreeMap::new(),
         }
     }
-    pub(crate) fn resolve_columns(&mut self, schema: &Schema) -> exn::Result<(), SqlError> {
+
+    pub(super) fn resolve_columns(&mut self, schema: &Schema) -> exn::Result<(), SqlError> {
         if !self.column_overrides.is_empty() && !self.format.supports_column_options() {
             exn::bail!(SqlError::invalid_sql(format!(
                 "{} does not support column ENCODING/COMPRESSION",
@@ -77,7 +95,7 @@ impl EtlOptionBuilder {
                 .filter(|field| name.matches(&field.name));
             let field = matches.next().ok_or_else(|| {
                 let mut message = format!("Unknown column '{}' in write options", name.value);
-                if let Some(candidate) = super::scope::suggest_name(
+                if let Some(candidate) = goose_parser::suggest_similar(
                     name.value,
                     schema.fields.iter().map(|field| field.name.as_str()),
                 ) {
@@ -112,76 +130,7 @@ impl EtlOptionBuilder {
         }
         Ok(())
     }
-}
 
-fn partition_identifier(value: OptionAtom) -> exn::Result<PartitionExpr, SqlError> {
-    match value {
-        OptionAtom::Identifier(id) => Ok(id.into()),
-        OptionAtom::String(name, source) => Ok(ast::Ident {
-            span: Some(source.span),
-            ..ast::Ident::new(name)
-        }
-        .into()),
-        OptionAtom::Number(_) => {
-            Err(SqlError::invalid_sql("Expected a column name in PARTITION_BY").into())
-        }
-    }
-}
-
-pub(super) fn resolve_partition_col(
-    name: IdentRef<'_>,
-    fields: &[Field],
-) -> exn::Result<Option<usize>, SqlError> {
-    let mut matches = fields
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| name.matches(&field.name));
-    let matched = matches.next().map(|(index, _)| index);
-    if matches.next().is_some() {
-        exn::bail!(SqlError::ambiguous_column(format!(
-            "Ambiguous PARTITION_BY column '{}'",
-            name.value
-        )));
-    }
-    Ok(matched)
-}
-
-pub(super) fn partition_source<'s>(
-    name: IdentRef<'_>,
-    schema: &'s Schema,
-    has_query: bool,
-) -> exn::Result<&'s Field, SqlError> {
-    let index = resolve_partition_col(name, &schema.fields)?.ok_or_else(|| {
-        let avail: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
-        let source = if has_query { "query output" } else { "table" };
-        let mut message = format!(
-            "PARTITION_BY column '{}' not found in {source} schema [{}]",
-            name.value,
-            avail.join(", ")
-        );
-        if let Some(candidate) = super::scope::suggest_name(name.value, avail.iter().copied()) {
-            message.push_str(&format!(". Did you mean '{candidate}'?"));
-        }
-        SqlError::invalid_sql(message)
-    })?;
-    Ok(&schema.fields[index])
-}
-
-pub(crate) fn normalize_partition_cols<'a>(
-    raw: impl IntoIterator<Item = IdentRef<'a>>,
-    schema: &Schema,
-) -> exn::Result<Vec<String>, SqlError> {
-    let mut out = Vec::new();
-    for name in raw {
-        let matched = partition_source(name, schema, true)?;
-        if !out.contains(&matched.name) {
-            out.push(matched.name.clone());
-        }
-    }
-    Ok(out)
-}
-
-impl EtlOptionBuilder {
     pub(super) fn bind_partitions(
         &mut self,
         schema: &Schema,
@@ -266,101 +215,8 @@ impl EtlOptionBuilder {
         }
         Ok(names)
     }
-}
 
-pub(super) fn is_null(value: &OptionValue) -> bool {
-    matches!(value, OptionValue::Scalar(OptionAtom::Identifier(id))
-        if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("null"))
-}
-
-fn column_setting(name: &str) -> Option<ColumnSetting> {
-    if name.eq_ignore_ascii_case("encoding") {
-        Some(ColumnSetting::Encoding)
-    } else if name.eq_ignore_ascii_case("compression") {
-        Some(ColumnSetting::Compression)
-    } else {
-        None
-    }
-}
-#[derive(Debug)]
-pub(crate) struct EtlOptionBuilder {
-    pub(crate) column_overrides: Vec<ColumnOverride>,
-    pub(crate) format: SinkFormat,
-    pub(crate) format_explicit: bool,
-    pub(crate) write_mode: SinkWriteMode,
-    pub(crate) location: Option<String>,
-    pub(crate) partition_by: Vec<PartitionExpr>,
-    pub(crate) partition_span: Option<SourceSpan>,
-    pub(crate) options: SinkOptions,
-    unknown_options: BTreeMap<String, (String, SourceSpan)>,
-}
-
-/// Names the setting a table-level option assigns, so spellings that share a
-/// setting count as one option.
-fn option_slot(key: &str) -> Option<&'static str> {
-    Some(match key.to_ascii_lowercase().as_str() {
-        "format" => "format",
-        "table" => "table",
-        "profile" | "encoder_profile" => "profile",
-        "overwrite" => "overwrite",
-        "location" | "path" => "location",
-        "row_group_size" => "row_group_size",
-        "target_column_chunk_bytes" => "target_column_chunk_bytes",
-        "max_file_size" => "max_file_size",
-        "row_group_rows" => "row_group_rows",
-        "page_rows" => "page_rows",
-        "compression" => "compression",
-        "format_version" => "format_version",
-        "write.format.default" | "data_format" | "iceberg_data_format" => "write.format.default",
-        "expected_snapshot_id" => "expected_snapshot_id",
-        "partition_by" | "partition" => "partition_by",
-        "delimiter" => "delimiter",
-        "header" => "header",
-        "quote" => "quote",
-        _ => return None,
-    })
-}
-
-fn removed_legacy_option_replacement(key: &str) -> Option<&'static str> {
-    Some(match key.to_ascii_lowercase().as_str() {
-        "iceberg_format_version" | "iceberg_version" => "format_version",
-        "max_file_bytes" | "max_file_size_bytes" => "max_file_size",
-        "target_row_group_bytes" | "target_stripe_bytes" => "row_group_size",
-        "stripe_rows" => "row_group_rows",
-        "mode" | "write_mode" => "overwrite",
-        "delim" | "sep" => "delimiter",
-        _ => return None,
-    })
-}
-
-fn parse_positive_u64_str(raw: &str, opt_name: &str) -> exn::Result<u64, SqlError> {
-    let val = raw.trim().parse::<u64>().map_err(|e| {
-        SqlError::invalid_sql(format!(
-            "Invalid integer for option '{opt_name}': '{raw}' ({e})"
-        ))
-    })?;
-    if val == 0 {
-        exn::bail!(SqlError::invalid_sql(format!(
-            "Option '{opt_name}' must be > 0"
-        )));
-    }
-    Ok(val)
-}
-
-fn parse_positive_byte_size_str(raw: &str, opt_name: &str) -> exn::Result<u64, SqlError> {
-    let val = goose_ir::parse_byte_size(raw).map_err(|e| {
-        SqlError::invalid_sql(format!("Invalid byte size for option '{opt_name}': {e}"))
-    })?;
-    if val == 0 {
-        exn::bail!(SqlError::invalid_sql(format!(
-            "Option '{opt_name}' must be > 0"
-        )));
-    }
-    Ok(val)
-}
-
-impl EtlOptionBuilder {
-    pub(crate) fn set_format(&mut self, format: &str) -> exn::Result<(), SqlError> {
+    fn set_format(&mut self, format: &str) -> exn::Result<(), SqlError> {
         self.format = SinkFormat::from_str_or_custom(format).map_err(SqlError::from)?;
         self.format_explicit = true;
         Ok(())
@@ -556,7 +412,7 @@ impl EtlOptionBuilder {
         Ok(())
     }
 
-    pub(crate) fn finish_format_options(&mut self, context: &str) -> exn::Result<(), SqlError> {
+    pub(super) fn finish_format_options(&mut self, context: &str) -> exn::Result<(), SqlError> {
         if self.format.custom_driver().is_some() {
             self.options.format_options.extend(
                 std::mem::take(&mut self.unknown_options)
@@ -594,7 +450,7 @@ impl EtlOptionBuilder {
 
     pub(super) fn is_sink_option(prop: &SqlOption) -> bool {
         let key = prop.key_text();
-        if key == "write.format.default" && is_null(&prop.value) {
+        if key == "write.format.default" && is_null_option(&prop.value) {
             return false;
         }
         option_slot(&key).is_some()
@@ -606,27 +462,14 @@ impl EtlOptionBuilder {
     }
 
     pub(super) fn table_properties(&mut self, props: Vec<SqlOption>) -> exn::Result<(), SqlError> {
-        for prop in props {
-            let key = prop.key_text().into_owned();
+        let parsed = parse_scalar_properties(props, "table", PropertyNullHandling::Remove)?;
+        for (key, value) in parsed {
             if self.options.iceberg_table_properties.contains_key(&key) {
-                exn::bail!(
-                    SqlError::invalid_sql(format!("Duplicate table property '{key}'"))
-                        .with_span(prop.span)
-                );
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "Duplicate table property '{key}'"
+                )));
             }
-            if is_null(&prop.value) {
-                self.options.iceberg_table_properties.insert(key, None);
-                continue;
-            }
-            let OptionValue::Scalar(value) = prop.value else {
-                exn::bail!(
-                    SqlError::invalid_sql("Table property requires a scalar value")
-                        .with_span(prop.span)
-                )
-            };
-            self.options
-                .iceberg_table_properties
-                .insert(key, Some(value.into_text()));
+            self.options.iceberg_table_properties.insert(key, value);
         }
         Ok(())
     }
@@ -636,7 +479,7 @@ impl EtlOptionBuilder {
         options: Vec<SqlOption>,
         statement: &str,
     ) -> exn::Result<(), SqlError> {
-        let mut assigned = std::collections::HashSet::new();
+        let mut assigned = HashSet::new();
         // A format fixed by the statement itself counts as already assigned.
         if self.format_explicit {
             assigned.insert("format");
@@ -744,4 +587,145 @@ impl EtlOptionBuilder {
         }
         Ok(())
     }
+}
+
+fn partition_identifier(value: OptionAtom) -> exn::Result<PartitionExpr, SqlError> {
+    match value {
+        OptionAtom::Identifier(id) => Ok(id.into()),
+        OptionAtom::String(name, source) => Ok(ast::Ident {
+            span: Some(source.span),
+            ..ast::Ident::new(name)
+        }
+        .into()),
+        OptionAtom::Number(_) => {
+            Err(SqlError::invalid_sql("Expected a column name in PARTITION_BY").into())
+        }
+    }
+}
+
+pub(super) fn resolve_partition_col(
+    name: IdentRef<'_>,
+    fields: &[Field],
+) -> exn::Result<Option<usize>, SqlError> {
+    let mut matches = fields
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| name.matches(&field.name));
+    let matched = matches.next().map(|(index, _)| index);
+    if matches.next().is_some() {
+        exn::bail!(SqlError::ambiguous_column(format!(
+            "Ambiguous PARTITION_BY column '{}'",
+            name.value
+        )));
+    }
+    Ok(matched)
+}
+
+pub(super) fn partition_source<'s>(
+    name: IdentRef<'_>,
+    schema: &'s Schema,
+    has_query: bool,
+) -> exn::Result<&'s Field, SqlError> {
+    let index = resolve_partition_col(name, &schema.fields)?.ok_or_else(|| {
+        let avail: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+        let source = if has_query { "query output" } else { "table" };
+        let mut message = format!(
+            "PARTITION_BY column '{}' not found in {source} schema [{}]",
+            name.value,
+            avail.join(", ")
+        );
+        if let Some(candidate) = goose_parser::suggest_similar(name.value, avail.iter().copied()) {
+            message.push_str(&format!(". Did you mean '{candidate}'?"));
+        }
+        SqlError::invalid_sql(message)
+    })?;
+    Ok(&schema.fields[index])
+}
+
+pub(super) fn normalize_partition_cols<'a>(
+    raw: impl IntoIterator<Item = IdentRef<'a>>,
+    schema: &Schema,
+) -> exn::Result<Vec<String>, SqlError> {
+    let mut out = Vec::new();
+    for name in raw {
+        let matched = partition_source(name, schema, true)?;
+        if !out.contains(&matched.name) {
+            out.push(matched.name.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn column_setting(name: &str) -> Option<ColumnSetting> {
+    if name.eq_ignore_ascii_case("encoding") {
+        Some(ColumnSetting::Encoding)
+    } else if name.eq_ignore_ascii_case("compression") {
+        Some(ColumnSetting::Compression)
+    } else {
+        None
+    }
+}
+
+/// Names the setting a table-level option assigns, so spellings that share a
+/// setting count as one option.
+fn option_slot(key: &str) -> Option<&'static str> {
+    Some(match key.to_ascii_lowercase().as_str() {
+        "format" => "format",
+        "table" => "table",
+        "profile" | "encoder_profile" => "profile",
+        "overwrite" => "overwrite",
+        "location" | "path" => "location",
+        "row_group_size" => "row_group_size",
+        "target_column_chunk_bytes" => "target_column_chunk_bytes",
+        "max_file_size" => "max_file_size",
+        "row_group_rows" => "row_group_rows",
+        "page_rows" => "page_rows",
+        "compression" => "compression",
+        "format_version" => "format_version",
+        "write.format.default" | "data_format" | "iceberg_data_format" => "write.format.default",
+        "expected_snapshot_id" => "expected_snapshot_id",
+        "partition_by" | "partition" => "partition_by",
+        "delimiter" => "delimiter",
+        "header" => "header",
+        "quote" => "quote",
+        _ => return None,
+    })
+}
+
+fn removed_legacy_option_replacement(key: &str) -> Option<&'static str> {
+    Some(match key.to_ascii_lowercase().as_str() {
+        "iceberg_format_version" | "iceberg_version" => "format_version",
+        "max_file_bytes" | "max_file_size_bytes" => "max_file_size",
+        "target_row_group_bytes" | "target_stripe_bytes" => "row_group_size",
+        "stripe_rows" => "row_group_rows",
+        "mode" | "write_mode" => "overwrite",
+        "delim" | "sep" => "delimiter",
+        _ => return None,
+    })
+}
+
+fn parse_positive_u64_str(raw: &str, opt_name: &str) -> exn::Result<u64, SqlError> {
+    let val = raw.trim().parse::<u64>().map_err(|e| {
+        SqlError::invalid_sql(format!(
+            "Invalid integer for option '{opt_name}': '{raw}' ({e})"
+        ))
+    })?;
+    if val == 0 {
+        exn::bail!(SqlError::invalid_sql(format!(
+            "Option '{opt_name}' must be > 0"
+        )));
+    }
+    Ok(val)
+}
+
+fn parse_positive_byte_size_str(raw: &str, opt_name: &str) -> exn::Result<u64, SqlError> {
+    let val = goose_ir::parse_byte_size(raw).map_err(|e| {
+        SqlError::invalid_sql(format!("Invalid byte size for option '{opt_name}': {e}"))
+    })?;
+    if val == 0 {
+        exn::bail!(SqlError::invalid_sql(format!(
+            "Option '{opt_name}' must be > 0"
+        )));
+    }
+    Ok(val)
 }

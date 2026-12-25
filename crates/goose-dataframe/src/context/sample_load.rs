@@ -27,6 +27,7 @@ use goose_ir::TableScanSpec;
 use goose_sample::DEFAULT_SAMPLE_SEED;
 use goose_sample::SampleDataset;
 use goose_sample::SampleTableSource;
+use goose_sql::CreateConflict;
 use goose_sql::SampleLoadSpec;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
@@ -91,37 +92,18 @@ impl SessionContext {
     ) -> exn::Result<Vec<SampleLoadTable>, DataFrameError> {
         let _context = self.enter_context();
         self.ensure_writable()?;
-        if spec.overwrite && spec.if_not_exists {
-            exn::bail!(DataFrameError::invalid_sql(
-                "OVERWRITE and IF_NOT_EXISTS conflict"
-            ));
-        }
+        let overwrite = spec.conflict == CreateConflict::Replace;
+        let if_not_exists = spec.conflict == CreateConflict::Ignore;
         let dataset = SampleDataset::parse(&spec.dataset).map_err(DataFrameError::from_io)?;
         let sf = spec.scale_factor.unwrap_or_else(|| dataset.default_sf());
         goose_sample::validate_scale_factor(sf).map_err(DataFrameError::from_io)?;
         let sf = if sf == 0.0 { 0.0 } else { sf };
         let seed = spec.seed.unwrap_or(DEFAULT_SAMPLE_SEED);
         let selected = selected_tables(dataset, spec.tables.as_deref())?;
-        let temporary = spec.temporary || spec.format == Some(SinkFormat::Memory);
-        if temporary && spec.location.is_some() {
-            exn::bail!(DataFrameError::invalid_sql(
-                "TEMP sample load cannot specify a location"
-            ));
-        }
-
-        if spec.temporary
-            && spec
-                .format
-                .as_ref()
-                .is_some_and(|format| *format != SinkFormat::Memory)
-        {
-            exn::bail!(DataFrameError::invalid_sql(
-                "TEMP sample load requires a memory format"
-            ));
-        }
+        let temporary = spec.destination.is_temporary();
         if spec
-            .location
-            .as_deref()
+            .destination
+            .location()
             .is_some_and(|location| location.trim().is_empty())
         {
             exn::bail!(DataFrameError::invalid_sql(
@@ -155,7 +137,7 @@ impl SessionContext {
                 spec.suffix.as_deref().unwrap_or_default(),
             );
             let name = sample_target_name(catalog, schema, &leaf)?;
-            if spec.if_not_exists
+            if if_not_exists
                 && provider
                     .catalog_table_exists(&name)
                     .map_err(DataFrameError::from_sql)?
@@ -175,7 +157,7 @@ impl SessionContext {
                         .and_then(|source| {
                             SinkFormat::from_str_name(goose_io::source_format_name(source)).ok()
                         })
-                        .or_else(|| spec.format.clone())
+                        .or_else(|| spec.destination.format().cloned())
                         .or_else(|| provider.default_table_format_for(&name))
                         .unwrap_or(SinkFormat::Memory)
                 };
@@ -195,7 +177,7 @@ impl SessionContext {
             let sink = self.sample_sink(spec, provider, &name, &leaf, single)?;
             let sample = SampleTableSource::new(&name, dataset, table, sf, seed)
                 .map_err(DataFrameError::from_io)?;
-            if spec.overwrite {
+            if overwrite {
                 self.validate_sink_write(&sink, sample.schema())?;
                 for column in &sink.partition_by {
                     if sample.schema().field_by_name(column).is_none() {
@@ -213,18 +195,18 @@ impl SessionContext {
                 self.sample_sink_exists(&sink, &name)?
             };
             let exists = path_exists
-                || (!spec.if_not_exists
+                || (!if_not_exists
                     && provider
                         .catalog_table_exists(&name)
                         .map_err(DataFrameError::from_sql)?);
 
             if exists {
-                if !spec.overwrite && !spec.if_not_exists {
+                if spec.conflict == CreateConflict::Error {
                     exn::bail!(DataFrameError::invalid_sql(format!(
                         "Table '{name}' already exists"
                     )));
                 }
-                if spec.overwrite
+                if overwrite
                     && sink.format == SinkFormat::Memory
                     && provider
                         .sink_target_checked(&name)
@@ -236,7 +218,7 @@ impl SessionContext {
                     )));
                 }
             }
-            let skipped = exists && spec.if_not_exists;
+            let skipped = exists && if_not_exists;
             if !skipped {
                 self.preflight_sample_write(&sink, &sample)?;
                 Self::reserve_sample_destination(&mut destinations, &name, &sink)?;
@@ -307,9 +289,12 @@ impl SessionContext {
         leaf: &str,
         single: bool,
     ) -> exn::Result<SinkSpec, DataFrameError> {
-        let temporary = spec.temporary || spec.format == Some(SinkFormat::Memory);
+        let overwrite = spec.conflict == CreateConflict::Replace;
+        let temporary = spec.destination.is_temporary();
+        let requested_format = spec.destination.format();
+        let requested_location = spec.destination.location();
         let mut options = goose_ir::SinkOptions {
-            explicit_location: spec.location.is_some(),
+            explicit_location: requested_location.is_some(),
             ..Default::default()
         };
         let mut partition_by = Vec::new();
@@ -318,17 +303,17 @@ impl SessionContext {
             .is_some_and(|(mount, _, _)| mount.is_iceberg_catalog());
         let (location, format) = if temporary {
             (format!("memory://{name}"), SinkFormat::Memory)
-        } else if (spec.location.is_none() || catalog_destination)
-            && (spec.overwrite || self.registered_source(name).is_some())
+        } else if (requested_location.is_none() || catalog_destination)
+            && (overwrite || self.registered_source(name).is_some())
             && let Some(target) = provider
                 .resolve_write_target(name)
                 .and_then(|resolved| resolved.implicit_target(name))
                 .map_err(DataFrameError::from_sql)?
         {
-            require_compatible_format(spec.format.as_ref(), &target.format)?;
+            require_compatible_format(requested_format, &target.format)?;
             // Keep the physical table and the catalog revision together with its write settings.
             options = target.options;
-            if let Some(root) = spec.location.as_deref() {
+            if let Some(root) = requested_location {
                 let requested = sample_child(root.trim(), leaf, &target.format)?;
                 if !goose_io::same_storage_location(&requested, &target.path) {
                     exn::bail!(DataFrameError::invalid_sql(format!(
@@ -337,7 +322,7 @@ impl SessionContext {
                 }
                 options.explicit_location = true;
             }
-            if spec.overwrite {
+            if overwrite {
                 // Sample overwrite replaces the table schema and layout rather than inheriting
                 // the prior table's bound Iceberg spec or temporal column map.
                 options.iceberg_base_spec = None;
@@ -347,17 +332,17 @@ impl SessionContext {
                 partition_by = target.partition_by;
             }
             (target.path, target.format)
-        } else if let Some(location) = spec.location.as_deref().map(str::trim) {
-            if let Some(inferred) = self.sample_file_format(location, spec.format.as_ref()) {
+        } else if let Some(location) = requested_location.map(str::trim) {
+            if let Some(inferred) = self.sample_file_format(location, requested_format) {
                 if !single {
                     exn::bail!(DataFrameError::invalid_sql(
                         "Sample location is a single file but multiple tables were selected"
                     ));
                 }
-                require_compatible_format(spec.format.as_ref(), &inferred)?;
+                require_compatible_format(requested_format, &inferred)?;
                 (location.to_owned(), inferred)
             } else {
-                let format = spec.format.clone().unwrap_or(SinkFormat::Iceberg);
+                let format = requested_format.cloned().unwrap_or(SinkFormat::Iceberg);
                 (sample_child(location, leaf, &format)?, format)
             }
         } else if let Some(location) = provider
@@ -365,10 +350,10 @@ impl SessionContext {
             .map_err(DataFrameError::from_sql)?
         {
             if let Some(default) = provider.default_table_format_for(name) {
-                require_compatible_format(spec.format.as_ref(), &default)?;
+                require_compatible_format(requested_format, &default)?;
                 (location, default)
             } else {
-                let format = spec.format.clone().unwrap_or(SinkFormat::Iceberg);
+                let format = requested_format.cloned().unwrap_or(SinkFormat::Iceberg);
                 (location, format)
             }
         } else {
@@ -377,11 +362,7 @@ impl SessionContext {
                     "Sample destination mount has no writable default location"
                 ));
             }
-            if spec
-                .format
-                .as_ref()
-                .is_some_and(|format| *format != SinkFormat::Memory)
-            {
+            if requested_format.is_some_and(|format| *format != SinkFormat::Memory) {
                 exn::bail!(DataFrameError::invalid_sql(
                     "Durable sample format requires a destination location"
                 ));
@@ -391,7 +372,7 @@ impl SessionContext {
         let mut sink = SinkSpec::new(
             location,
             format,
-            if spec.overwrite {
+            if overwrite {
                 SinkWriteMode::Overwrite
             } else {
                 SinkWriteMode::ErrorIfExists
@@ -401,7 +382,7 @@ impl SessionContext {
         sink.options = options;
         sink.partition_by = partition_by;
         if sink.format == SinkFormat::Goose && sink.options.goose_table.is_none() {
-            if spec.overwrite {
+            if overwrite {
                 sink.options.goose_table = provider
                     .goose_table_for_overwrite(name, &sink.target_path)
                     .map_err(DataFrameError::from_sql)?;
@@ -413,7 +394,7 @@ impl SessionContext {
         if !temporary && sink.format != SinkFormat::Memory && sink.options.iceberg_catalog.is_none()
         {
             sink.options.iceberg_catalog = provider
-                .iceberg_catalog_for_create(name, &sink.target_path, &sink.format, spec.overwrite)
+                .iceberg_catalog_for_create(name, &sink.target_path, &sink.format, overwrite)
                 .map_err(DataFrameError::from_sql)?
                 .map(Box::new);
         }

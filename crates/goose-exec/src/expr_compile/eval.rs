@@ -976,9 +976,9 @@ impl DagNode {
             Op::Literal(v) => literal_vector(v, n)?,
             Op::Cast(try_cast) => {
                 let cast = if *try_cast {
-                    goose_function::cast::eval_try_cast
+                    goose_function::eval_try_cast
                 } else {
-                    goose_function::cast::eval_cast
+                    goose_function::eval_cast
                 };
                 cast(&args[0], active, ty).map_err(ExecError::from_function)?
             }

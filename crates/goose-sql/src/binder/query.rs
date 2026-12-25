@@ -49,7 +49,6 @@ use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
-use crate::syntax::ast::JoinConstraint;
 use crate::syntax::ast::LimitClause;
 use crate::syntax::ast::Query;
 use crate::syntax::ast::Select;
@@ -79,6 +78,13 @@ impl OutputSite {
         Self {
             span: source.span.map(crate::syntax::from_parser_span),
             literal,
+        }
+    }
+
+    fn to_type_input(&self, data_type: &DataType) -> TypeInput<'_> {
+        match &self.literal {
+            Some(value) => TypeInput::literal(value, self.span),
+            None => TypeInput::typed(data_type.clone(), self.span),
         }
     }
 }
@@ -415,7 +421,7 @@ impl SqlBinder<'_> {
             &self.specials.borrow(),
         )?;
 
-        let has_agg = grouping.sets.is_some()
+        let has_agg = grouping.is_extended()
             || !grouping.exprs.is_empty()
             || proj_exprs.iter().any(|p| self.contains_aggregate(&p.expr))
             || bound_having
@@ -513,14 +519,8 @@ impl SqlBinder<'_> {
             } else {
                 self.bind_table_with_joins(next_twj)?
             };
-            (acc_plan, acc_scope) = self.apply_join(
-                acc_plan,
-                acc_scope,
-                r_plan,
-                r_scope,
-                JoinType::Cross,
-                &JoinConstraint::None,
-            )?;
+            (acc_plan, acc_scope) =
+                self.apply_join(acc_plan, acc_scope, r_plan, r_scope, JoinType::Cross, None)?;
         }
         Ok((acc_plan, acc_scope))
     }
@@ -782,7 +782,7 @@ fn validate_select_clauses(
         }) {
             exn::bail!(SqlError::invalid_sql("Window functions cannot be nested").with_span(span));
         }
-        if specials.contains_grouping(expr) && grouping.exprs.is_empty() && grouping.sets.is_none()
+        if specials.contains_grouping(expr) && grouping.exprs.is_empty() && !grouping.is_extended()
         {
             exn::bail!(SqlError::invalid_sql("GROUPING requires GROUP BY").with_span(span));
         }

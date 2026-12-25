@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_function::FuncRegistry;
 use goose_function::eval_comparison;
 use goose_function::hash_key_column;
 use goose_function::hash_key_row;
-use goose_function::temporal::eval_date_part;
-use goose_function::temporal::eval_date_trunc;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue as S;
 use goose_ir::ScalarValue::*;
 use goose_vector::Vector;
@@ -160,45 +160,80 @@ fn negative_timestamp_buckets() {
             .collect::<Vec<_>>(),
     )
     .unwrap();
+    let reg = FuncRegistry::get();
     for (unit, width) in [
         ("millisecond", 1000),
         ("hour", 3_600_000_000),
         ("day", 86_400_000_000),
     ] {
         let name = Vector::new_constant(Utf8(unit.into()), times.len());
-        let out = eval_date_trunc(
-            &[&name, &input],
-            None,
-            &DataType::TimestampMicros,
-            times.len(),
-        )
-        .unwrap();
+        let out = reg
+            .eval_scalar(
+                ScalarFunc::DateTrunc,
+                &[&name, &input],
+                None,
+                &DataType::TimestampMicros,
+                times.len(),
+            )
+            .unwrap();
         for (i, t) in times.iter().enumerate() {
             assert_eq!(out.get_scalar(i), TimestampMicros(t - t.rem_euclid(width)));
         }
     }
     for (unit, value) in [("year", 1969), ("month", 12), ("day", 31), ("hour", 23)] {
         let name = Vector::new_constant(Utf8(unit.into()), times.len());
-        let out = eval_date_part(&[&name, &input], None, &DataType::Int64, times.len()).unwrap();
+        let out = reg
+            .eval_scalar(
+                ScalarFunc::DatePart,
+                &[&name, &input],
+                None,
+                &DataType::Int64,
+                times.len(),
+            )
+            .unwrap();
         assert_eq!(out.get_scalar(0), Int64(value));
     }
 }
 
 #[test]
 fn parse_json_respects_partial_selectivity_on_variant_and_constant() {
-    use goose_function::variant::eval_parse_json;
     use goose_vector::Bitmap;
     use goose_vector::SelectivityVector;
 
+    let reg = FuncRegistry::get();
     let mask = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false, true]));
     let const_utf8 = Vector::new_constant(Utf8("{\"k\":1}".into()), 3);
-    let parsed = eval_parse_json(&const_utf8, Some(&mask), true).unwrap();
+    let parsed = reg
+        .eval_scalar(
+            ScalarFunc::ParseJson,
+            &[&const_utf8],
+            Some(&mask),
+            &DataType::Variant,
+            3,
+        )
+        .unwrap();
     assert!(!parsed.get_scalar(0).is_null());
     assert!(parsed.get_scalar(1).is_null());
     assert!(!parsed.get_scalar(2).is_null());
 
-    let var_vec = eval_parse_json(&const_utf8, None, true).unwrap();
-    let masked_var = eval_parse_json(&var_vec, Some(&mask), true).unwrap();
+    let var_vec = reg
+        .eval_scalar(
+            ScalarFunc::ParseJson,
+            &[&const_utf8],
+            None,
+            &DataType::Variant,
+            3,
+        )
+        .unwrap();
+    let masked_var = reg
+        .eval_scalar(
+            ScalarFunc::ParseJson,
+            &[&var_vec],
+            Some(&mask),
+            &DataType::Variant,
+            3,
+        )
+        .unwrap();
     assert!(!masked_var.get_scalar(0).is_null());
     assert!(masked_var.get_scalar(1).is_null());
     assert!(!masked_var.get_scalar(2).is_null());

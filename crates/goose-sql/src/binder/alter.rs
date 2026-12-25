@@ -22,19 +22,19 @@ use goose_ir::ColumnName;
 use goose_ir::ColumnType;
 use goose_ir::TableChange;
 
+use super::PropertyNullHandling;
 use super::SqlBinder;
 use super::SqlStatement;
 use super::declared_name;
 use super::etl::bind_column_type;
-use super::etl_options::is_null;
+use super::parse_scalar_properties;
 use crate::error::SqlError;
+use crate::syntax::ast::AlterAction;
+use crate::syntax::ast::ColumnAction;
 use crate::syntax::ast::Ident;
 use crate::syntax::ast::ObjectName;
-use crate::syntax::ddl::AlterAction;
-use crate::syntax::ddl::ColumnAction;
-use crate::syntax::ddl::OptionValue;
-use crate::syntax::ddl::ParsedAlterTable;
-use crate::syntax::ddl::SqlOption;
+use crate::syntax::ast::ParsedAlterTable;
+use crate::syntax::ast::SqlOption;
 use crate::syntax::from_parser_partition_transform;
 
 impl SqlBinder<'_> {
@@ -149,28 +149,14 @@ fn column_type(ty: &crate::syntax::ast::DataType) -> exn::Result<ColumnType, Sql
 }
 
 fn properties(options: Vec<SqlOption>) -> exn::Result<BTreeMap<String, String>, SqlError> {
-    let mut entries = BTreeMap::new();
-    for option in options {
-        let key = option.key_text().into_owned();
-        if is_null(&option.value) {
-            exn::bail!(
-                SqlError::invalid_sql("Use UNSET TBLPROPERTIES to remove a table property")
-                    .with_span(option.span)
-            );
-        }
-        let OptionValue::Scalar(value) = option.value else {
-            exn::bail!(
-                SqlError::invalid_sql("Table property requires a scalar value")
-                    .with_span(option.span)
-            );
-        };
-        if entries.insert(key.clone(), value.into_text()).is_some() {
-            exn::bail!(
-                SqlError::invalid_sql(format!("Duplicate table property '{key}'"))
-                    .with_span(option.span)
-            );
-        }
-    }
+    let entries: BTreeMap<String, String> = parse_scalar_properties(
+        options,
+        "table",
+        PropertyNullHandling::Reject("Use UNSET TBLPROPERTIES to remove a table property"),
+    )?
+    .into_iter()
+    .map(|(k, v)| (k, v.unwrap_or_default()))
+    .collect();
     if entries.is_empty() {
         exn::bail!(SqlError::invalid_sql(
             "SET TBLPROPERTIES requires at least one property"

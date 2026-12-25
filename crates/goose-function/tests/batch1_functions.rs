@@ -429,7 +429,7 @@ fn xxhash64_normalizes_equal_decimals_and_constant_fast_paths_respect_active_mas
     );
     assert_eq!(z1, z2);
 
-    // Direct kernel calls with constant inputs must still null inactive rows.
+    // Constant inputs must still null inactive rows.
     let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false, true]));
     let assert_masked = |vec: Vector| {
         assert!(!vec.get_scalar(0).is_null());
@@ -439,21 +439,59 @@ fn xxhash64_normalizes_equal_decimals_and_constant_fast_paths_respect_active_mas
 
     let c_utf8 = Vector::new_constant(ScalarValue::Utf8("aGVsbG8=".into()), 3);
     assert_masked(
-        goose_function::crypto::eval_xxhash64(&[&c_utf8], Some(&active), &DataType::Int64, 3)
+        reg()
+            .eval_scalar(
+                ScalarFunc::Xxhash64,
+                &[&c_utf8],
+                Some(&active),
+                &DataType::Int64,
+                3,
+            )
             .unwrap(),
     );
     assert_masked(
-        goose_function::crypto::eval_md5(&[&c_utf8], Some(&active), &DataType::Utf8, 3).unwrap(),
-    );
-    assert_masked(
-        goose_function::crypto::eval_sha256(&[&c_utf8], Some(&active), &DataType::Utf8, 3).unwrap(),
-    );
-    assert_masked(
-        goose_function::crypto::eval_base64_encode(&[&c_utf8], Some(&active), &DataType::Utf8, 3)
+        reg()
+            .eval_scalar(
+                ScalarFunc::Md5,
+                &[&c_utf8],
+                Some(&active),
+                &DataType::Utf8,
+                3,
+            )
             .unwrap(),
     );
     assert_masked(
-        goose_function::crypto::eval_base64_decode(&[&c_utf8], Some(&active), 3, false).unwrap(),
+        reg()
+            .eval_scalar(
+                ScalarFunc::Sha256,
+                &[&c_utf8],
+                Some(&active),
+                &DataType::Utf8,
+                3,
+            )
+            .unwrap(),
+    );
+    assert_masked(
+        reg()
+            .eval_scalar(
+                ScalarFunc::Base64Encode,
+                &[&c_utf8],
+                Some(&active),
+                &DataType::Utf8,
+                3,
+            )
+            .unwrap(),
+    );
+    assert_masked(
+        reg()
+            .eval_scalar(
+                ScalarFunc::Base64Decode,
+                &[&c_utf8],
+                Some(&active),
+                &DataType::Binary,
+                3,
+            )
+            .unwrap(),
     );
 
     let c_null = Vector::new_null(DataType::Null, 3);

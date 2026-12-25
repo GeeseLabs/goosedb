@@ -1934,20 +1934,18 @@ impl SessionContext {
             SqlStatement::Explain {
                 plan,
                 sink,
-                verbose,
-                analyze,
-                format,
+                options,
             } => {
                 let sink = sink.map(|spec| *spec);
-                let result = if analyze {
-                    self.explain_analyze_with_trace(plan, sink, verbose, format)
+                let result = if options.analyze {
+                    self.explain_analyze_with_trace(plan, sink, options.verbose, options.format)
                 } else {
                     PlannedQuery {
                         ctx: self,
                         plan,
                         sink,
                     }
-                    .explain(verbose, format)
+                    .explain(options.verbose, options.format)
                 };
                 self.flush_pending_tables();
                 result.map(SqlOutput::Explain)

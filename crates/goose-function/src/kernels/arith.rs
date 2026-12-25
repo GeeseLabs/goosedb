@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Vectorized binary and unary arithmetic kernels with active-lane masking.
+
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_vector::SelectivityVector;
 use goose_vector::bitmap::Bitmap;
 use goose_vector::bitmap::combine_nulls;
 use goose_vector::buffer::MutableBuffer;
@@ -26,10 +29,14 @@ use goose_vector::vector::DictionaryVector;
 use goose_vector::vector::FlatVector;
 use goose_vector::vector::Vector;
 
+use crate::error::FunctionError;
 use crate::kernels::cast::cast_vector;
-use crate::kernels::cmp::FloatValues;
+use crate::kernels::cast::eval_cast;
 use crate::kernels::cmp::eval_comparison;
 use crate::kernels::cmp::eval_logical;
+use crate::kernels::decimal_arith::Coefficients;
+use crate::kernels::decimal_arith::eval_decimal_binary;
+use crate::kernels::decimal_arith::eval_fixed_decimal;
 
 pub(super) fn flatten_dictionary(input: &Vector) -> exn::Result<Cow<'_, Vector>, VectorError> {
     if matches!(input, Vector::Dictionary(_)) {
@@ -37,133 +44,6 @@ pub(super) fn flatten_dictionary(input: &Vector) -> exn::Result<Cow<'_, Vector>,
     } else {
         Ok(Cow::Borrowed(input))
     }
-}
-
-// Read native coefficients without constructing a scalar for every operand.
-#[derive(Clone, Copy)]
-pub(super) enum Coefficients<'a> {
-    Decimal(&'a [i128]),
-    I8(&'a [i8]),
-    I16(&'a [i16]),
-    I32(&'a [i32]),
-    I64(&'a [i64]),
-    U8(&'a [u8]),
-    U16(&'a [u16]),
-    U32(&'a [u32]),
-    U64(&'a [u64]),
-    Constant(i128),
-    /// Dictionary codes into decimal coefficients. Every code is in range.
-    DictDecimal {
-        indices: &'a [u32],
-        values: &'a [i128],
-    },
-    /// Dictionary codes into 64-bit coefficients. Every code is in range.
-    DictI64 {
-        indices: &'a [u32],
-        values: &'a [i64],
-    },
-}
-
-/// A NULL dictionary row may hold any code. Borrowing the codes requires all of
-/// them to address an entry, so that reading a masked lane cannot go out of bounds.
-fn codes_in_range(indices: &[u32], len: usize) -> bool {
-    let max = indices.iter().fold(0u32, |max, &code| max.max(code));
-    indices.is_empty() || (max as usize) < len
-}
-
-impl<'a> Coefficients<'a> {
-    pub(super) fn from_vector(v: &'a Vector) -> Option<(Self, i8)> {
-        Some(match v {
-            Vector::Flat(FlatVector::Decimal128 { values, scale, .. }) => {
-                (Self::Decimal(values.as_slice()), *scale)
-            }
-            Vector::Flat(FlatVector::Int8 { values, .. }) => (Self::I8(values.as_slice()), 0),
-            Vector::Flat(FlatVector::Int16 { values, .. }) => (Self::I16(values.as_slice()), 0),
-            Vector::Flat(FlatVector::Int32 { values, .. }) => (Self::I32(values.as_slice()), 0),
-            Vector::Flat(FlatVector::Int64 { values, .. }) => (Self::I64(values.as_slice()), 0),
-            Vector::Flat(FlatVector::UInt8 { values, .. }) => (Self::U8(values.as_slice()), 0),
-            Vector::Flat(FlatVector::UInt16 { values, .. }) => (Self::U16(values.as_slice()), 0),
-            Vector::Flat(FlatVector::UInt32 { values, .. }) => (Self::U32(values.as_slice()), 0),
-            Vector::Flat(FlatVector::UInt64 { values, .. }) => (Self::U64(values.as_slice()), 0),
-            Vector::Constant(c) => {
-                let (v, s) = goose_ir::decimal::coefficient(c.value())?;
-                (Self::Constant(v), s)
-            }
-            // Inner NULL entries are reported by the vector's null bitmap, which
-            // callers combine before reading any lane.
-            Vector::Dictionary(d) => {
-                let indices = d.indices.as_slice();
-                match d.values.as_ref() {
-                    FlatVector::Decimal128 { values, scale, .. }
-                        if codes_in_range(indices, values.len()) =>
-                    {
-                        (
-                            Self::DictDecimal {
-                                indices,
-                                values: values.as_slice(),
-                            },
-                            *scale,
-                        )
-                    }
-                    FlatVector::Int64 { values, .. } if codes_in_range(indices, values.len()) => (
-                        Self::DictI64 {
-                            indices,
-                            values: values.as_slice(),
-                        },
-                        0,
-                    ),
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        })
-    }
-
-    #[inline(always)]
-    pub(super) fn get(&self, i: usize) -> i128 {
-        match self {
-            Self::Decimal(v) => v[i],
-            Self::I8(v) => i128::from(v[i]),
-            Self::I16(v) => i128::from(v[i]),
-            Self::I32(v) => i128::from(v[i]),
-            Self::I64(v) => i128::from(v[i]),
-            Self::U8(v) => i128::from(v[i]),
-            Self::U16(v) => i128::from(v[i]),
-            Self::U32(v) => i128::from(v[i]),
-            Self::U64(v) => i128::from(v[i]),
-            Self::Constant(v) => *v,
-            Self::DictDecimal { indices, values } => values[indices[i] as usize],
-            Self::DictI64 { indices, values } => i128::from(values[indices[i] as usize]),
-        }
-    }
-
-    /// Upper bound on every physical decimal coefficient, including unreferenced
-    /// dictionary entries and masked lanes.
-    fn decimal_bound(&self) -> Option<u128> {
-        match self {
-            Self::Decimal(v) | Self::DictDecimal { values: v, .. } => {
-                Some(decimal_magnitude_bound(v))
-            }
-            Self::Constant(v) => Some(v.unsigned_abs()),
-            _ => None,
-        }
-    }
-}
-
-/// Read a fixed-point operand, borrowing dictionary codes when their entries can be
-/// read directly and otherwise materializing the dictionary.
-fn decimal_coefficients<'a>(
-    v: &'a Vector,
-    holder: &'a mut Option<Vector>,
-) -> exn::Result<Option<(Coefficients<'a>, i8)>, VectorError> {
-    if let Some(found) = Coefficients::from_vector(v) {
-        return Ok(Some(found));
-    }
-    if !matches!(v, Vector::Dictionary(_)) {
-        return Ok(None);
-    }
-    let flat: &'a Vector = holder.insert(Vector::Flat(v.try_to_flat()?));
-    Ok(Coefficients::from_vector(flat))
 }
 
 /// Evaluate a dictionary-encoded binary arithmetic operation directly on the smaller
@@ -233,584 +113,7 @@ pub fn eval_dictionary_broadcast(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> Op
     }))
 }
 
-fn decimal_lanes(
-    left: Coefficients<'_>,
-    right: Coefficients<'_>,
-    len: usize,
-    nulls: Option<&Bitmap>,
-    limit: u128,
-    op: impl Fn(i128, i128) -> Option<i128>,
-) -> Option<goose_vector::AlignedBuffer<i128>> {
-    fn fill(
-        pairs: impl ExactSizeIterator<Item = (i128, i128)>,
-        nulls: Option<&Bitmap>,
-        checked: impl Fn(i128, i128) -> Option<i128>,
-    ) -> Option<goose_vector::AlignedBuffer<i128>> {
-        let mut out = MutableBuffer::zeroed(pairs.len());
-        for (i, (dst, (a, b))) in out.iter_mut().zip(pairs).enumerate() {
-            if nulls.is_none_or(|valid| valid.is_set(i)) {
-                *dst = checked(a, b)?;
-            }
-        }
-        Some(out.freeze())
-    }
-
-    let checked = |a, b| op(a, b).filter(|v| v.unsigned_abs() < limit);
-    // Expose plain slice iterators and broadcast constants to the optimizer.
-    // Other physical integer widths still use the same checked operation.
-    match (left, right) {
-        (Coefficients::Decimal(a), Coefficients::Decimal(b)) => {
-            fill(a.iter().copied().zip(b.iter().copied()), nulls, checked)
-        }
-        (Coefficients::Decimal(a), Coefficients::Constant(b)) => {
-            fill(a.iter().copied().map(|v| (v, b)), nulls, checked)
-        }
-        (Coefficients::Constant(a), Coefficients::Decimal(b)) => {
-            fill(b.iter().copied().map(|v| (a, v)), nulls, checked)
-        }
-        _ => fill(
-            (0..len).map(|i| (left.get(i), right.get(i))),
-            nulls,
-            checked,
-        ),
-    }
-}
-
-#[inline]
-fn checked_decimal_product(a: i128, b: i128) -> Option<i128> {
-    match (i64::try_from(a), i64::try_from(b)) {
-        (Ok(a), Ok(b)) => Some(i128::from(a) * i128::from(b)),
-        _ => a.checked_mul(b),
-    }
-}
-
-/// Upper bound on absolute coefficients. Sign normalization maps a negative
-/// coefficient to its magnitude minus one, including at the signed minimum.
-pub fn decimal_magnitude_bound(values: &[i128]) -> u128 {
-    let mut lo0 = 0u64;
-    let mut hi0 = 0u64;
-    let mut lo1 = 0u64;
-    let mut hi1 = 0u64;
-    let (chunks, rem) = values.as_chunks::<2>();
-    for &[x0, x1] in chunks {
-        let h0 = (x0 >> 64) as i64;
-        let s0 = (h0 >> 63) as u64;
-        lo0 |= (x0 as u64) ^ s0;
-        hi0 |= (h0 as u64) ^ s0;
-
-        let h1 = (x1 >> 64) as i64;
-        let s1 = (h1 >> 63) as u64;
-        lo1 |= (x1 as u64) ^ s1;
-        hi1 |= (h1 as u64) ^ s1;
-    }
-    for &x in rem {
-        let h = (x >> 64) as i64;
-        let s = (h >> 63) as u64;
-        lo0 |= (x as u64) ^ s;
-        hi0 |= (h as u64) ^ s;
-    }
-    (u128::from(lo0 | lo1) | (u128::from(hi0 | hi1) << 64)).saturating_add(1)
-}
-
-/// Evaluate a dense exact product with a literal addition or subtraction on one
-/// operand. The boolean in `adjustment` identifies a left-hand literal. Any
-/// unsupported scale or failed check returns to the ordinary two kernels,
-/// preserving their error ordering and wide-intermediate semantics.
-pub fn try_adjusted_decimal_product(
-    factor: &Vector,
-    input: &Vector,
-    literal: &goose_ir::ScalarValue,
-    adjustment: (BinaryOp, bool),
-    intermediate: &DataType,
-    output: &DataType,
-) -> Option<Vector> {
-    try_adjusted_decimal_product_selected(
-        factor,
-        input,
-        literal,
-        adjustment,
-        intermediate,
-        output,
-        None,
-    )
-}
-
-/// One operand of an adjusted product. Dictionary codes are all in range and
-/// the entries have no NULLs.
-#[derive(Clone, Copy)]
-enum ProductOperand<'a> {
-    Flat(&'a [i128]),
-    Dict {
-        indices: &'a [u32],
-        values: &'a [i128],
-    },
-    Constant {
-        value: i128,
-        len: usize,
-    },
-}
-
-impl ProductOperand<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Flat(values) => values.len(),
-            Self::Dict { indices, .. } => indices.len(),
-            Self::Constant { len, .. } => *len,
-        }
-    }
-
-    #[inline(always)]
-    fn get(&self, i: usize) -> i128 {
-        match self {
-            Self::Flat(values) => values[i],
-            Self::Dict { indices, values } => values[indices[i] as usize],
-            Self::Constant { value, .. } => *value,
-        }
-    }
-}
-
-/// The physical lanes of one side of a narrow product. Flat rows prove their
-/// magnitude during the multiply; entries and broadcasts are proved once.
-enum NarrowSide<'a> {
-    Rows(&'a [i128]),
-    Codes(&'a [u32], Vec<i64>),
-    Broadcast(i64),
-}
-
-#[inline(always)]
-fn narrow_coefficient(v: i128) -> Option<i64> {
-    i64::try_from(v).ok().filter(|&v| v != i64::MIN)
-}
-
-#[inline(always)]
-fn track_magnitude(bits: &mut [u64; 2], v: i128) -> i64 {
-    let h = (v >> 64) as i64;
-    let s = (h >> 63) as u64;
-    bits[0] |= (v as u64) ^ s;
-    bits[1] |= (h as u64) ^ s;
-    v as i64
-}
-
-#[inline]
-fn tracked_bound(bits: [u64; 2]) -> u128 {
-    (u128::from(bits[0]) | (u128::from(bits[1]) << 64)).saturating_add(1)
-}
-
-/// Narrow product for operands where at least one side is a dictionary or a
-/// broadcast. Each dictionary entry is adjusted and checked once. `None` means
-/// some lane or entry may not fit and the caller must use the checked path.
-fn try_narrow_encoded_products(
-    factor: ProductOperand<'_>,
-    input: ProductOperand<'_>,
-    constant_abs: u128,
-    inner_limit: u128,
-    limit: u128,
-    adjust: impl Fn(i64) -> i64,
-    checked_adjust: impl Fn(i128) -> Option<i128>,
-) -> Option<goose_vector::AlignedBuffer<i128>> {
-    let len = input.len();
-    let max_abs = |entries: &[i64]| -> u128 {
-        u128::from(
-            entries
-                .iter()
-                .fold(0u64, |max, v| max.max(v.unsigned_abs())),
-        )
-    };
-    let (factor_side, factor_entry_bound): (NarrowSide<'_>, u128) = match factor {
-        ProductOperand::Flat(values) => (NarrowSide::Rows(values), 0),
-        ProductOperand::Dict { indices, values } => {
-            let entries = values
-                .iter()
-                .map(|&v| narrow_coefficient(v))
-                .collect::<Option<Vec<_>>>()?;
-            let bound = max_abs(&entries);
-            (NarrowSide::Codes(indices, entries), bound)
-        }
-        ProductOperand::Constant { value, .. } => {
-            let value = narrow_coefficient(value)?;
-            (
-                NarrowSide::Broadcast(value),
-                u128::from(value.unsigned_abs()),
-            )
-        }
-    };
-    let adjust_entry = |x: i128| {
-        checked_adjust(x)
-            .filter(|a| a.unsigned_abs() < inner_limit)
-            .and_then(narrow_coefficient)
-    };
-    let (input_side, input_entry_bound): (NarrowSide<'_>, u128) = match input {
-        ProductOperand::Flat(values) => (NarrowSide::Rows(values), 0),
-        ProductOperand::Dict { indices, values } => {
-            let entries = values
-                .iter()
-                .map(|&x| adjust_entry(x))
-                .collect::<Option<Vec<_>>>()?;
-            let bound = max_abs(&entries);
-            (NarrowSide::Codes(indices, entries), bound)
-        }
-        ProductOperand::Constant { value, .. } => {
-            let value = adjust_entry(value)?;
-            (
-                NarrowSide::Broadcast(value),
-                u128::from(value.unsigned_abs()),
-            )
-        }
-    };
-    let mut f_bits = [0u64; 2];
-    let mut x_bits = [0u64; 2];
-    let product = |f: i64, a: i64| i128::from(f.wrapping_mul(a));
-    let out = match (&factor_side, &input_side) {
-        // Both flat operands use the dedicated single-pass loop.
-        (NarrowSide::Rows(_), NarrowSide::Rows(_)) => return None,
-        (NarrowSide::Rows(f), NarrowSide::Codes(codes, adjusted)) => {
-            goose_vector::AlignedBuffer::from_fn(len, |i| {
-                product(
-                    track_magnitude(&mut f_bits, f[i]),
-                    adjusted[codes[i] as usize],
-                )
-            })
-        }
-        (NarrowSide::Rows(f), &NarrowSide::Broadcast(a)) => {
-            goose_vector::AlignedBuffer::from_fn(len, |i| {
-                product(track_magnitude(&mut f_bits, f[i]), a)
-            })
-        }
-        (NarrowSide::Codes(codes, factors), NarrowSide::Rows(x)) => {
-            goose_vector::AlignedBuffer::from_fn(len, |i| {
-                product(
-                    factors[codes[i] as usize],
-                    adjust(track_magnitude(&mut x_bits, x[i])),
-                )
-            })
-        }
-        (NarrowSide::Codes(f_codes, factors), NarrowSide::Codes(a_codes, adjusted)) => {
-            goose_vector::AlignedBuffer::from_fn(len, |i| {
-                product(factors[f_codes[i] as usize], adjusted[a_codes[i] as usize])
-            })
-        }
-        (NarrowSide::Codes(codes, factors), &NarrowSide::Broadcast(a)) => {
-            goose_vector::AlignedBuffer::from_fn(len, |i| product(factors[codes[i] as usize], a))
-        }
-        (&NarrowSide::Broadcast(f), NarrowSide::Rows(x)) => {
-            goose_vector::AlignedBuffer::from_fn(len, |i| {
-                product(f, adjust(track_magnitude(&mut x_bits, x[i])))
-            })
-        }
-        (&NarrowSide::Broadcast(f), NarrowSide::Codes(codes, adjusted)) => {
-            goose_vector::AlignedBuffer::from_fn(len, |i| product(f, adjusted[codes[i] as usize]))
-        }
-        (&NarrowSide::Broadcast(f), &NarrowSide::Broadcast(a)) => {
-            goose_vector::AlignedBuffer::new_filled(product(f, a), len)
-        }
-    };
-    let f_bound = match factor_side {
-        NarrowSide::Rows(_) => tracked_bound(f_bits),
-        _ => factor_entry_bound,
-    };
-    let adj_bound = match input_side {
-        NarrowSide::Rows(_) => tracked_bound(x_bits).saturating_add(constant_abs),
-        _ => input_entry_bound,
-    };
-    let ok = f_bound <= i64::MAX as u128
-        && adj_bound <= i64::MAX as u128
-        && adj_bound < inner_limit
-        && f_bound.saturating_mul(adj_bound) <= i64::MAX as u128
-        && f_bound.saturating_mul(adj_bound) < limit;
-    ok.then_some(out)
-}
-
-pub fn try_adjusted_decimal_product_selected(
-    factor: &Vector,
-    input: &Vector,
-    literal: &goose_ir::ScalarValue,
-    adjustment: (BinaryOp, bool),
-    intermediate: &DataType,
-    output: &DataType,
-    active: Option<&Bitmap>,
-) -> Option<Vector> {
-    fn decimal(v: &Vector) -> Option<(&[i128], i8, Option<&Bitmap>)> {
-        match v {
-            Vector::Flat(FlatVector::Decimal128 {
-                values,
-                precision: p @ 1..=38,
-                scale,
-                nulls,
-            }) if (0..=(*p as i8)).contains(scale) => {
-                Some((values.as_slice(), *scale, nulls.as_ref()))
-            }
-            _ => None,
-        }
-    }
-    // A NULL row must be exactly an inactive row; the output reports `active`.
-    fn operand<'a>(v: &'a Vector, active: Option<&Bitmap>) -> Option<(ProductOperand<'a>, i8)> {
-        let masked = |nulls: Option<&Bitmap>| nulls.is_none() || nulls == active;
-        match v {
-            Vector::Flat(_) => {
-                let (values, scale, nulls) = decimal(v)?;
-                masked(nulls).then_some((ProductOperand::Flat(values), scale))
-            }
-            Vector::Dictionary(d) => {
-                let (values, scale, inner) = match d.values.as_ref() {
-                    FlatVector::Decimal128 {
-                        values,
-                        scale,
-                        nulls,
-                        ..
-                    } => (values.as_slice(), *scale, nulls.as_ref()),
-                    _ => return None,
-                };
-                let indices = d.indices.as_slice();
-                (inner.is_none()
-                    && masked(d.nulls.as_ref())
-                    && codes_in_range(indices, values.len()))
-                .then_some((ProductOperand::Dict { indices, values }, scale))
-            }
-            Vector::Constant(c) => match c.value() {
-                ScalarValue::Decimal128(value, p @ 1..=38, scale)
-                    if (0..=(*p as i8)).contains(scale) =>
-                {
-                    Some((
-                        ProductOperand::Constant {
-                            value: *value,
-                            len: c.len,
-                        },
-                        *scale,
-                    ))
-                }
-                _ => None,
-            },
-        }
-    }
-    let (factor, factor_scale) = operand(factor, active)?;
-    let (input, input_scale) = operand(input, active)?;
-    let (DataType::Decimal(ip @ 1..=38, is), DataType::Decimal(p @ 1..=38, s)) =
-        (intermediate, output)
-    else {
-        return None;
-    };
-    let (constant, cs) = goose_ir::decimal::coefficient(literal)?;
-    if !(0..=(*ip as i8)).contains(is)
-        || !(0..=(*p as i8)).contains(s)
-        || cs < 0
-        || input_scale != *is
-        || cs > *is
-        || i16::from(factor_scale) + i16::from(*is) != i16::from(*s)
-        || input.len() != factor.len()
-        || active.is_some_and(|mask| mask.len() != input.len())
-        || !matches!(adjustment.0, BinaryOp::Add | BinaryOp::Sub)
-    {
-        return None;
-    }
-    let len = input.len();
-    let constant = goose_ir::decimal::rescale(constant, cs, *is).ok()?;
-    let inner_limit = 10u128.pow((*ip).into());
-    let limit = 10u128.pow((*p).into());
-    let checked_adjust = |x: i128| match adjustment {
-        (BinaryOp::Add, _) => x.checked_add(constant),
-        (BinaryOp::Sub, false) => x.checked_sub(constant),
-        (BinaryOp::Sub, true) => constant.checked_sub(x),
-        _ => None,
-    };
-    // Single-pass optimistic narrow i64 multiply + exact magnitude proof: avoids two
-    // extra full-array scans of `factor` and `input` before the multiply loop.
-    fn try_narrow_products_single_pass(
-        factor: &[i128],
-        input: &[i128],
-        constant_abs: u128,
-        inner_limit: u128,
-        limit: u128,
-        adjust: impl Fn(i64) -> i64,
-    ) -> Option<goose_vector::AlignedBuffer<i128>> {
-        let mut f_lo = 0u64;
-        let mut f_hi = 0u64;
-        let mut x_lo = 0u64;
-        let mut x_hi = 0u64;
-        let out = goose_vector::AlignedBuffer::from_fn(input.len(), |i| {
-            let f = factor[i];
-            let fh = (f >> 64) as i64;
-            let fs = (fh >> 63) as u64;
-            f_lo |= (f as u64) ^ fs;
-            f_hi |= (fh as u64) ^ fs;
-
-            let x = input[i];
-            let xh = (x >> 64) as i64;
-            let xs = (xh >> 63) as u64;
-            x_lo |= (x as u64) ^ xs;
-            x_hi |= (xh as u64) ^ xs;
-
-            i128::from((f as i64).wrapping_mul(adjust(x as i64)))
-        });
-        let f_bound = (u128::from(f_lo) | (u128::from(f_hi) << 64)).saturating_add(1);
-        let adj_bound = (u128::from(x_lo) | (u128::from(x_hi) << 64))
-            .saturating_add(1)
-            .saturating_add(constant_abs);
-        let ok = f_bound <= i64::MAX as u128
-            && adj_bound <= i64::MAX as u128
-            && adj_bound < inner_limit
-            && f_bound.saturating_mul(adj_bound) <= i64::MAX as u128
-            && f_bound.saturating_mul(adj_bound) < limit;
-        ok.then_some(out)
-    }
-    let cabs = constant.unsigned_abs();
-    // Monomorphize each adjustment so the flat loop keeps a single inlined body.
-    macro_rules! narrow {
-        ($adjust:expr) => {
-            match (factor, input) {
-                (ProductOperand::Flat(f), ProductOperand::Flat(x)) => {
-                    try_narrow_products_single_pass(f, x, cabs, inner_limit, limit, $adjust)
-                }
-                _ => try_narrow_encoded_products(
-                    factor,
-                    input,
-                    cabs,
-                    inner_limit,
-                    limit,
-                    $adjust,
-                    checked_adjust,
-                ),
-            }
-        };
-    }
-    let fast = if len >= 32 {
-        i64::try_from(constant).ok().and_then(|k| match adjustment {
-            (BinaryOp::Add, _) => narrow!(|x: i64| x.wrapping_add(k)),
-            (BinaryOp::Sub, false) => narrow!(|x: i64| x.wrapping_sub(k)),
-            (BinaryOp::Sub, true) => narrow!(|x: i64| k.wrapping_sub(x)),
-            _ => None,
-        })
-    } else {
-        None
-    };
-    let values = match fast {
-        Some(out) => out,
-        None => goose_vector::AlignedBuffer::try_from_fn(len, |i| {
-            if active.is_some_and(|mask| !mask.is_set(i)) {
-                return Some(0);
-            }
-            let adjusted =
-                checked_adjust(input.get(i)).filter(|x| x.unsigned_abs() < inner_limit)?;
-            checked_decimal_product(factor.get(i), adjusted).filter(|x| x.unsigned_abs() < limit)
-        })?,
-    };
-    Some(Vector::Flat(FlatVector::Decimal128 {
-        values,
-        precision: *p,
-        scale: *s,
-        nulls: active.cloned(),
-    }))
-}
-
-fn unscaled_arithmetic(
-    left: &Coefficients<'_>,
-    right: &Coefficients<'_>,
-    scales: (i8, i8),
-    op: BinaryOp,
-    output: (u8, i8),
-    len: usize,
-    nulls: &Option<Bitmap>,
-) -> Option<exn::Result<Vector, VectorError>> {
-    let (precision, scale) = output;
-    // Align a broadcast addend once per batch. If scaling does not fit i128,
-    // leave it to fixed_arithmetic, which supports wide intermediate cancellation.
-    let align = |operand, from| match operand {
-        Coefficients::Constant(value)
-            if from != scale && matches!(op, BinaryOp::Add | BinaryOp::Sub) =>
-        {
-            goose_ir::decimal::rescale(value, from, scale)
-                .map_or((operand, from), |v| (Coefficients::Constant(v), scale))
-        }
-        _ => (operand, from),
-    };
-    let (left, sx) = align(*left, scales.0);
-    let (right, sy) = align(*right, scales.1);
-    let limit = 10u128.pow(precision.into());
-    let fast_add_sub = |is_add: bool| -> Option<goose_vector::AlignedBuffer<i128>> {
-        // `decimal_magnitude_bound(s)` satisfies `|s[i]| <= bound` (equality holds for negative
-        // values like `-(10^38 - 1)` whose complement + 1 equals `|x|`). Strict `< limit`
-        // guarantees `|a[i] ± b[i]| <= bound(a) + bound(b) < limit` on every lane.
-        // A dictionary bound covers every entry, so it also covers each referenced row.
-        let can_wrap = match (left.decimal_bound(), right.decimal_bound()) {
-            (Some(a), Some(b))
-                if !matches!(
-                    (left, right),
-                    (Coefficients::Constant(_), Coefficients::Constant(_))
-                ) =>
-            {
-                a.saturating_add(b) < limit
-            }
-            _ => false,
-        };
-        if !can_wrap {
-            return None;
-        }
-        let _phase = goose_ir::timeline::phase("decimal fast add/sub");
-        Some(match (left, right, is_add) {
-            (Coefficients::Decimal(a), Coefficients::Decimal(b), true) => {
-                goose_vector::AlignedBuffer::from_fn(len, |i| a[i].wrapping_add(b[i]))
-            }
-            (Coefficients::Decimal(a), Coefficients::Decimal(b), false) => {
-                goose_vector::AlignedBuffer::from_fn(len, |i| a[i].wrapping_sub(b[i]))
-            }
-            (Coefficients::Decimal(a), Coefficients::Constant(b), true) => {
-                goose_vector::AlignedBuffer::from_fn(len, |i| a[i].wrapping_add(b))
-            }
-            (Coefficients::Decimal(a), Coefficients::Constant(b), false) => {
-                goose_vector::AlignedBuffer::from_fn(len, |i| a[i].wrapping_sub(b))
-            }
-            (Coefficients::Constant(a), Coefficients::Decimal(b), true) => {
-                goose_vector::AlignedBuffer::from_fn(len, |i| a.wrapping_add(b[i]))
-            }
-            (Coefficients::Constant(a), Coefficients::Decimal(b), false) => {
-                goose_vector::AlignedBuffer::from_fn(len, |i| a.wrapping_sub(b[i]))
-            }
-            (_, _, true) => goose_vector::AlignedBuffer::from_fn(len, |i| {
-                left.get(i).wrapping_add(right.get(i))
-            }),
-            (_, _, false) => goose_vector::AlignedBuffer::from_fn(len, |i| {
-                left.get(i).wrapping_sub(right.get(i))
-            }),
-        })
-    };
-    let values = match op {
-        BinaryOp::Add if sx == scale && sy == scale => fast_add_sub(true)
-            .or_else(|| decimal_lanes(left, right, len, nulls.as_ref(), limit, i128::checked_add)),
-        BinaryOp::Sub if sx == scale && sy == scale => fast_add_sub(false)
-            .or_else(|| decimal_lanes(left, right, len, nulls.as_ref(), limit, i128::checked_sub)),
-        BinaryOp::Mul if i16::from(sx) + i16::from(sy) == i16::from(scale) => {
-            // Two signed machine words always have an exact i128 product. The
-            // first pair selects a loop; every later pair still checks its width.
-            if len > 0 && i64::try_from(left.get(0)).is_ok() && i64::try_from(right.get(0)).is_ok()
-            {
-                decimal_lanes(
-                    left,
-                    right,
-                    len,
-                    nulls.as_ref(),
-                    limit,
-                    checked_decimal_product,
-                )
-            } else {
-                decimal_lanes(left, right, len, nulls.as_ref(), limit, i128::checked_mul)
-            }
-        }
-        _ => return None,
-    };
-    let Some(values) = values else {
-        return Some(Err(VectorError::overflow(format!(
-            "DECIMAL({precision},{scale}) overflow"
-        ))
-        .into()));
-    };
-    Some(Ok(Vector::Flat(FlatVector::Decimal128 {
-        values,
-        precision,
-        scale,
-        nulls: nulls.clone(),
-    })))
-}
-
-/// Vectorized binary arithmetic and comparison kernels.
+/// Checked integer arithmetic/bitwise operator shared by dense, scalar, and sparse kernels.
 macro_rules! checked_integer_op {
     ($op:expr, $a:expr, $b:expr) => {{
         let a = $a;
@@ -845,6 +148,349 @@ macro_rules! checked_integer_op {
             })
         })?
     }};
+}
+
+trait ArithInt: Copy + Default + Send + Sync + 'static {
+    const ZERO: Self;
+    const SIGN_BIT: Self;
+    fn bit_or(self, other: Self) -> Self;
+    fn has_sign_bit(self) -> bool;
+    fn wrapping_add_sub<const IS_ADD: bool>(self, rhs: Self) -> Self;
+    fn overflow_mask<const IS_ADD: bool>(self, rhs: Self, sum: Self) -> Self;
+    fn overflowing_add_sub<const IS_ADD: bool>(self, rhs: Self) -> (Self, bool);
+    fn overflowing_mul_val(self, rhs: Self) -> (Self, bool);
+}
+
+macro_rules! impl_arith_int {
+    ($($ty:ty => $signed:expr),+ $(,)?) => {
+        $(
+            impl ArithInt for $ty {
+                const ZERO: Self = 0;
+                const SIGN_BIT: Self = if $signed {
+                    Self::MIN
+                } else {
+                    (1 as Self) << (Self::BITS - 1)
+                };
+
+                #[inline(always)]
+                fn bit_or(self, other: Self) -> Self {
+                    self | other
+                }
+
+                #[inline(always)]
+                fn has_sign_bit(self) -> bool {
+                    (self & Self::SIGN_BIT) != 0
+                }
+
+                #[inline(always)]
+                fn wrapping_add_sub<const IS_ADD: bool>(self, rhs: Self) -> Self {
+                    if IS_ADD {
+                        self.wrapping_add(rhs)
+                    } else {
+                        self.wrapping_sub(rhs)
+                    }
+                }
+
+                #[inline(always)]
+                fn overflow_mask<const IS_ADD: bool>(self, rhs: Self, sum: Self) -> Self {
+                    if $signed {
+                        if IS_ADD {
+                            (sum ^ self) & (sum ^ rhs)
+                        } else {
+                            (self ^ rhs) & (self ^ sum)
+                        }
+                    } else if IS_ADD {
+                        (self & rhs) | ((self | rhs) & !sum)
+                    } else {
+                        (!self & rhs) | ((!self | rhs) & sum)
+                    }
+                }
+
+                #[inline(always)]
+                fn overflowing_add_sub<const IS_ADD: bool>(self, rhs: Self) -> (Self, bool) {
+                    if IS_ADD {
+                        self.overflowing_add(rhs)
+                    } else {
+                        self.overflowing_sub(rhs)
+                    }
+                }
+
+                #[inline(always)]
+                fn overflowing_mul_val(self, rhs: Self) -> (Self, bool) {
+                    self.overflowing_mul(rhs)
+                }
+            }
+        )+
+    };
+}
+
+impl_arith_int!(
+    i8 => true,
+    i16 => true,
+    i32 => true,
+    i64 => true,
+    u8 => false,
+    u16 => false,
+    u32 => false,
+    u64 => false,
+);
+
+trait PairChunk<T: Copy>: Copy {
+    fn pair(self, i: usize) -> (T, T);
+}
+
+impl<T: Copy> PairChunk<T> for (&[T; 64], &[T; 64]) {
+    #[inline(always)]
+    fn pair(self, i: usize) -> (T, T) {
+        (self.0[i], self.1[i])
+    }
+}
+
+impl<T: Copy> PairChunk<T> for (&[T; 64], T) {
+    #[inline(always)]
+    fn pair(self, i: usize) -> (T, T) {
+        (self.0[i], self.1)
+    }
+}
+
+impl<T: Copy> PairChunk<T> for (T, &[T; 64]) {
+    #[inline(always)]
+    fn pair(self, i: usize) -> (T, T) {
+        (self.0, self.1[i])
+    }
+}
+
+// 64-lane SIMD-vectorizable two's-complement bitmask overflow accumulation for integer
+// Add/Sub (avoids scalar `overflowing_add`/`overflowing_sub` `seto` lowering so LLVM
+// emits full-width vector `vpadd*`/`vpsub*`). Nullable tiles run the identical branchless
+// hot loop and only inspect `valid` in the cold path when any lane overflowed.
+#[inline(always)]
+fn simd_add_sub_chunk<T: ArithInt, const IS_ADD: bool>(
+    src: impl PairChunk<T>,
+    dd: &mut [T; 64],
+    nulls: Option<&Bitmap>,
+    chunk: usize,
+) -> exn::Result<(), VectorError> {
+    let mut ov_acc = T::ZERO;
+    for (i, dst) in dd.iter_mut().enumerate() {
+        let (lhs_v, rhs_v) = src.pair(i);
+        let s = lhs_v.wrapping_add_sub::<IS_ADD>(rhs_v);
+        *dst = s;
+        ov_acc = ov_acc.bit_or(lhs_v.overflow_mask::<IS_ADD>(rhs_v, s));
+    }
+    if ov_acc.has_sign_bit() {
+        if let Some(valid) = nulls {
+            let word = valid.get_word(chunk);
+            for lane in 0..64 {
+                if ((word >> lane) & 1) != 0 {
+                    let (lhs_v, rhs_v) = src.pair(lane);
+                    if lhs_v.overflowing_add_sub::<IS_ADD>(rhs_v).1 {
+                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                    }
+                }
+            }
+        } else {
+            exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn checked_add_sub_rem<T: ArithInt, const IS_ADD: bool>(
+    pairs: impl Iterator<Item = (T, T)>,
+    d_rem: &mut [T],
+    base: usize,
+    nulls: Option<&Bitmap>,
+) -> exn::Result<(), VectorError> {
+    if let Some(valid) = nulls {
+        for (offset, ((a, b), d)) in pairs.zip(d_rem.iter_mut()).enumerate() {
+            if valid.is_set(base + offset) {
+                let (v, ov) = a.overflowing_add_sub::<IS_ADD>(b);
+                if ov {
+                    exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                }
+                *d = v;
+            }
+        }
+    } else {
+        for ((a, b), d) in pairs.zip(d_rem.iter_mut()) {
+            let (v, ov) = a.overflowing_add_sub::<IS_ADD>(b);
+            if ov {
+                exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+            }
+            *d = v;
+        }
+    }
+    Ok(())
+}
+
+fn simd_int_add_sub_ss<T: ArithInt, const IS_ADD: bool>(
+    a_s: &[T],
+    b_s: &[T],
+    nulls: Option<&Bitmap>,
+    out: &mut MutableBuffer<T>,
+) -> exn::Result<(), VectorError> {
+    out.resize(a_s.len(), T::ZERO);
+    let dst = out.as_mut_slice();
+    let (a_chunks, a_rem) = a_s.as_chunks::<64>();
+    let (b_chunks, b_rem) = b_s.as_chunks::<64>();
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<64>();
+    let full = a_chunks.len();
+    for (chunk, ((aa, bb), dd)) in a_chunks.iter().zip(b_chunks).zip(d_chunks).enumerate() {
+        simd_add_sub_chunk::<T, IS_ADD>((aa, bb), dd, nulls, chunk)?;
+    }
+    checked_add_sub_rem::<T, IS_ADD>(
+        a_rem.iter().copied().zip(b_rem.iter().copied()),
+        d_rem,
+        full * 64,
+        nulls,
+    )
+}
+
+fn simd_int_add_sub_sc<T: ArithInt, const IS_ADD: bool, const CONST_LEFT: bool>(
+    a_s: &[T],
+    c_val: T,
+    nulls: Option<&Bitmap>,
+    out: &mut MutableBuffer<T>,
+) -> exn::Result<(), VectorError> {
+    out.resize(a_s.len(), T::ZERO);
+    let dst = out.as_mut_slice();
+    let (a_chunks, a_rem) = a_s.as_chunks::<64>();
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<64>();
+    let full = a_chunks.len();
+    for (chunk, (aa, dd)) in a_chunks.iter().zip(d_chunks).enumerate() {
+        if CONST_LEFT {
+            simd_add_sub_chunk::<T, IS_ADD>((c_val, aa), dd, nulls, chunk)?;
+        } else {
+            simd_add_sub_chunk::<T, IS_ADD>((aa, c_val), dd, nulls, chunk)?;
+        }
+    }
+    checked_add_sub_rem::<T, IS_ADD>(
+        a_rem
+            .iter()
+            .copied()
+            .map(|a| if CONST_LEFT { (c_val, a) } else { (a, c_val) }),
+        d_rem,
+        full * 64,
+        nulls,
+    )
+}
+
+// 64-lane branchless overflow-flag accumulation for integer Mul.
+#[inline(always)]
+fn branchless_mul_chunk<T: ArithInt>(
+    src: impl PairChunk<T>,
+    dd: &mut [T; 64],
+    nulls: Option<&Bitmap>,
+    chunk: usize,
+) -> exn::Result<(), VectorError> {
+    if let Some(valid) = nulls {
+        let word = valid.get_word(chunk);
+        let mut ov_bits = 0u64;
+        for (i, dst) in dd.iter_mut().enumerate() {
+            let (a, b) = src.pair(i);
+            let (v, ov) = a.overflowing_mul_val(b);
+            *dst = v;
+            ov_bits |= u64::from(ov) << i;
+        }
+        if (ov_bits & word) != 0 {
+            exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+        }
+    } else {
+        let mut any_ov = 0u8;
+        for (i, dst) in dd.iter_mut().enumerate() {
+            let (a, b) = src.pair(i);
+            let (v, ov) = a.overflowing_mul_val(b);
+            *dst = v;
+            any_ov |= u8::from(ov);
+        }
+        if any_ov != 0 {
+            exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn checked_mul_rem<T: ArithInt>(
+    pairs: impl Iterator<Item = (T, T)>,
+    d_rem: &mut [T],
+    base: usize,
+    nulls: Option<&Bitmap>,
+) -> exn::Result<(), VectorError> {
+    if let Some(valid) = nulls {
+        for (offset, ((a, b), d)) in pairs.zip(d_rem.iter_mut()).enumerate() {
+            if valid.is_set(base + offset) {
+                let (v, ov) = a.overflowing_mul_val(b);
+                if ov {
+                    exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                }
+                *d = v;
+            }
+        }
+    } else {
+        for ((a, b), d) in pairs.zip(d_rem.iter_mut()) {
+            let (v, ov) = a.overflowing_mul_val(b);
+            if ov {
+                exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+            }
+            *d = v;
+        }
+    }
+    Ok(())
+}
+
+fn branchless_int_mul_ss<T: ArithInt>(
+    a_s: &[T],
+    b_s: &[T],
+    nulls: Option<&Bitmap>,
+    out: &mut MutableBuffer<T>,
+) -> exn::Result<(), VectorError> {
+    out.resize(a_s.len(), T::ZERO);
+    let dst = out.as_mut_slice();
+    let (a_chunks, a_rem) = a_s.as_chunks::<64>();
+    let (b_chunks, b_rem) = b_s.as_chunks::<64>();
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<64>();
+    let full = a_chunks.len();
+    for (chunk, ((aa, bb), dd)) in a_chunks.iter().zip(b_chunks).zip(d_chunks).enumerate() {
+        branchless_mul_chunk((aa, bb), dd, nulls, chunk)?;
+    }
+    checked_mul_rem(
+        a_rem.iter().copied().zip(b_rem.iter().copied()),
+        d_rem,
+        full * 64,
+        nulls,
+    )
+}
+
+fn branchless_int_mul_sc<T: ArithInt, const CONST_LEFT: bool>(
+    a_s: &[T],
+    c_val: T,
+    nulls: Option<&Bitmap>,
+    out: &mut MutableBuffer<T>,
+) -> exn::Result<(), VectorError> {
+    out.resize(a_s.len(), T::ZERO);
+    let dst = out.as_mut_slice();
+    let (a_chunks, a_rem) = a_s.as_chunks::<64>();
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<64>();
+    let full = a_chunks.len();
+    for (chunk, (aa, dd)) in a_chunks.iter().zip(d_chunks).enumerate() {
+        if CONST_LEFT {
+            branchless_mul_chunk((c_val, aa), dd, nulls, chunk)?;
+        } else {
+            branchless_mul_chunk((aa, c_val), dd, nulls, chunk)?;
+        }
+    }
+    checked_mul_rem(
+        a_rem
+            .iter()
+            .copied()
+            .map(|a| if CONST_LEFT { (c_val, a) } else { (a, c_val) }),
+        d_rem,
+        full * 64,
+        nulls,
+    )
 }
 
 /// Integer inputs use true division with a checked divisor. Preserve the input
@@ -925,160 +571,11 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
             "Bitwise operations require integer operands"
         ));
     }
-    if matches!(lhs.data_type(), DataType::Decimal(..))
-        || matches!(rhs.data_type(), DataType::Decimal(..))
+    if matches!(lt, DataType::Decimal(..))
+        || matches!(rt, DataType::Decimal(..))
         || matches!(common, Some(DataType::Decimal(..)))
     {
-        let dt = goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type())
-            .ok_or_else(|| VectorError::type_mismatch("Incompatible decimal operands"))?;
-        if len == 0 {
-            return Ok(Vector::new_null(dt, 0));
-        }
-        if let (Vector::Constant(a), Vector::Constant(b)) = (lhs, rhs) {
-            return Ok(Vector::new_constant(
-                goose_ir::decimal::arithmetic(a.value(), op, b.value())
-                    .map_err(VectorError::from)?,
-                len,
-            ));
-        }
-        let nulls = combine_nulls(lhs.null_bitmap().as_ref(), rhs.null_bitmap().as_ref());
-        if dt == DataType::Float64 {
-            if let Vector::Constant(rhs_const) = rhs {
-                let ScalarValue::Float64(y) = rhs_const
-                    .value()
-                    .cast_to(&DataType::Float64)
-                    .map_err(VectorError::from)?
-                else {
-                    return Ok(Vector::new_null(dt, len));
-                };
-                if op == BinaryOp::Div && !lt.is_float() && !rt.is_float() && y == 0.0 {
-                    if nulls.as_ref().is_none_or(Bitmap::any_set) {
-                        exn::bail!(VectorError::division_by_zero("Division by zero"));
-                    }
-                    return Ok(Vector::new_null(dt, len));
-                }
-                // Fused single-pass Decimal128 / constant -> Float64 (avoids intermediate
-                // Float64 cast buffer, Constant expansion, and software i128->f64).
-                // Restricted to exact-in-f64 operands (`scale == 0` or `|v| <= 2^53` with
-                // `0 <= scale <= 22`) so the decimal->f64 conversion stays single-rounded and
-                // bit-identical to `cast_vector(lhs, Float64) / y`.
-                if op == BinaryOp::Div
-                    && let Vector::Flat(FlatVector::Decimal128 { values, scale, .. }) = lhs
-                {
-                    let slice = values.as_slice();
-                    let mag = decimal_magnitude_bound(slice);
-                    if (*scale == 0 && mag <= i64::MAX as u128)
-                        || ((0..=22).contains(scale) && mag <= (1u128 << 53))
-                    {
-                        let _phase = goose_ir::timeline::phase("decimal fused div const");
-                        let d = 10f64.powi(i32::from(*scale));
-                        let exact_pow2 = y.is_finite()
-                                && y != 0.0
-                                && (y.to_bits() & ((1u64 << 52) - 1)) == 0
-                                && (0..=18).contains(scale)
-                                && y.abs() >= f64::from_bits(0x39B0_0000_0000_0000) // 2^-100
-                                && y.abs() <= f64::from_bits(0x4630_0000_0000_0000); // 2^100
-                        let out = if exact_pow2 {
-                            let denom = d * y;
-                            goose_vector::AlignedBuffer::from_fn(len, |i| {
-                                (slice[i] as i64) as f64 / denom
-                            })
-                        } else if *scale == 0 {
-                            goose_vector::AlignedBuffer::from_fn(len, |i| {
-                                (slice[i] as i64) as f64 / y
-                            })
-                        } else {
-                            goose_vector::AlignedBuffer::from_fn(len, |i| {
-                                ((slice[i] as i64) as f64 / d) / y
-                            })
-                        };
-                        return Ok(Vector::Flat(FlatVector::Float64 { values: out, nulls }));
-                    }
-                }
-                let left = cast_vector(lhs, &dt)?.to_flat();
-                let FlatVector::Float64 { values: a, .. } = &left else {
-                    unreachable!()
-                };
-                let slice = a.as_slice();
-                let out = match op {
-                    BinaryOp::Add => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] + y),
-                    BinaryOp::Sub => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] - y),
-                    BinaryOp::Mul => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] * y),
-                    BinaryOp::Div => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] / y),
-                    BinaryOp::Mod => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] % y),
-                    _ => unreachable!(),
-                };
-                return Ok(Vector::Flat(FlatVector::Float64 { values: out, nulls }));
-            }
-            let left = cast_vector(lhs, &dt)?;
-            let left = flatten_dictionary(&left)?;
-            let Some(a) = FloatValues::new(&left) else {
-                return Ok(Vector::new_null(dt, len));
-            };
-            let right = cast_vector(rhs, &dt)?.to_flat();
-            let FlatVector::Float64 { values: b, .. } = &right else {
-                unreachable!()
-            };
-            let mut out = MutableBuffer::with_capacity(len);
-            for (i, &y) in b.as_slice().iter().enumerate() {
-                let x = a.get(i);
-                let valid = nulls.as_ref().is_none_or(|n| n.is_set(i));
-                let v = if !valid {
-                    0.0
-                } else {
-                    match op {
-                        BinaryOp::Add => x + y,
-                        BinaryOp::Sub => x - y,
-                        BinaryOp::Mul => x * y,
-                        BinaryOp::Div if !lt.is_float() && !rt.is_float() && y == 0.0 => {
-                            exn::bail!(VectorError::division_by_zero("Division by zero"));
-                        }
-                        BinaryOp::Div => x / y,
-                        BinaryOp::Mod => x % y,
-                        _ => unreachable!(),
-                    }
-                };
-                out.push(v);
-            }
-            return Ok(Vector::Flat(FlatVector::Float64 {
-                values: out.freeze(),
-                nulls,
-            }));
-        }
-        let DataType::Decimal(precision, scale) = dt else {
-            unreachable!()
-        };
-        if nulls.as_ref().is_some_and(|n| !n.any_set()) {
-            return Ok(Vector::new_null(dt, len));
-        }
-        let mismatch = || VectorError::type_mismatch("Expected fixed-point operand");
-        let (mut lhs_flat, mut rhs_flat) = (None, None);
-        let (left, sx) = decimal_coefficients(lhs, &mut lhs_flat)?.ok_or_else(mismatch)?;
-        let (right, sy) = decimal_coefficients(rhs, &mut rhs_flat)?.ok_or_else(mismatch)?;
-        if let Some(result) =
-            unscaled_arithmetic(&left, &right, (sx, sy), op, (precision, scale), len, &nulls)
-        {
-            return result;
-        }
-        let mut out = MutableBuffer::with_capacity(len);
-        for i in 0..len {
-            if nulls.as_ref().is_some_and(|valid| !valid.is_set(i)) {
-                out.push(0);
-                continue;
-            }
-            let a = (left.get(i), sx);
-            let b = (right.get(i), sy);
-            out.push(
-                goose_ir::decimal::fixed_arithmetic(a, op, b, precision, scale)
-                    .map_err(VectorError::from)?,
-            );
-        }
-        return Ok(Vector::Flat(FlatVector::Decimal128 {
-            values: out.freeze(),
-            precision,
-            scale,
-            nulls,
-        }));
+        return eval_decimal_binary(lhs, op, rhs);
     }
     let target_dt = common.ok_or_else(|| {
         VectorError::type_mismatch(format!(
@@ -1114,331 +611,8 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         }};
     }
 
-    // 64-lane SIMD-vectorizable two's-complement bitmask overflow accumulation for integer
-    // Add/Sub (avoids scalar `overflowing_add`/`overflowing_sub` `seto` lowering so LLVM
-    // emits full-width vector `vpadd*`/`vpsub*`). Nullable tiles run the identical branchless
-    // hot loop and only inspect `valid` in the cold path when any lane overflowed.
-    macro_rules! simd_int_add_sub_ss {
-        ($a:expr, $b:expr, $nulls:expr, $out:expr, $ty:ty, $signed:expr, $is_add:expr) => {{
-            const SIGN_BIT: $ty = if $signed {
-                <$ty>::MIN
-            } else {
-                (1 as $ty) << (<$ty>::BITS - 1)
-            };
-            let a_s = $a;
-            let b_s = $b;
-            $out.resize(len, 0);
-            let dst = $out.as_mut_slice();
-            let (a_chunks, a_rem) = a_s.as_chunks::<64>();
-            let (b_chunks, b_rem) = b_s.as_chunks::<64>();
-            let (d_chunks, d_rem) = dst.as_chunks_mut::<64>();
-            let full = a_chunks.len();
-            for (chunk, ((aa, bb), dd)) in a_chunks.iter().zip(b_chunks).zip(d_chunks).enumerate() {
-                let mut ov_acc: $ty = 0;
-                for i in 0..64 {
-                    let a = aa[i];
-                    let b = bb[i];
-                    let s = if $is_add {
-                        a.wrapping_add(b)
-                    } else {
-                        a.wrapping_sub(b)
-                    };
-                    dd[i] = s;
-                    ov_acc |= if $signed {
-                        if $is_add {
-                            (s ^ a) & (s ^ b)
-                        } else {
-                            (a ^ b) & (a ^ s)
-                        }
-                    } else if $is_add {
-                        (a & b) | ((a | b) & !s)
-                    } else {
-                        (!a & b) | ((!a | b) & s)
-                    };
-                }
-                if (ov_acc & SIGN_BIT) != 0 {
-                    if let Some(valid) = $nulls {
-                        let word = valid.get_word(chunk);
-                        for (lane, (&a, &b)) in aa.iter().zip(bb).enumerate() {
-                            if ((word >> lane) & 1) != 0 {
-                                let ov = if $is_add {
-                                    a.overflowing_add(b).1
-                                } else {
-                                    a.overflowing_sub(b).1
-                                };
-                                if ov {
-                                    exn::bail!(VectorError::overflow(
-                                        "Integer arithmetic overflow"
-                                    ));
-                                }
-                            }
-                        }
-                    } else {
-                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                    }
-                }
-            }
-            let base = full * 64;
-            if let Some(valid) = $nulls {
-                for (offset, ((&a, &b), d)) in
-                    a_rem.iter().zip(b_rem).zip(d_rem.iter_mut()).enumerate()
-                {
-                    if valid.is_set(base + offset) {
-                        let (v, ov) = if $is_add {
-                            a.overflowing_add(b)
-                        } else {
-                            a.overflowing_sub(b)
-                        };
-                        if ov {
-                            exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                        }
-                        *d = v;
-                    }
-                }
-            } else {
-                for ((&a, &b), d) in a_rem.iter().zip(b_rem).zip(d_rem.iter_mut()) {
-                    let (v, ov) = if $is_add {
-                        a.overflowing_add(b)
-                    } else {
-                        a.overflowing_sub(b)
-                    };
-                    if ov {
-                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                    }
-                    *d = v;
-                }
-            }
-        }};
-    }
-
-    macro_rules! simd_int_add_sub_sc {
-        ($a:expr, $c:expr, $nulls:expr, $out:expr, $ty:ty, $signed:expr, $is_add:expr, $const_left:expr) => {{
-            const SIGN_BIT: $ty = if $signed {
-                <$ty>::MIN
-            } else {
-                (1 as $ty) << (<$ty>::BITS - 1)
-            };
-            let a_s = $a;
-            let c_val = $c;
-            $out.resize(len, 0);
-            let dst = $out.as_mut_slice();
-            let (a_chunks, a_rem) = a_s.as_chunks::<64>();
-            let (d_chunks, d_rem) = dst.as_chunks_mut::<64>();
-            let full = a_chunks.len();
-            for (chunk, (aa, dd)) in a_chunks.iter().zip(d_chunks).enumerate() {
-                let mut ov_acc: $ty = 0;
-                for i in 0..64 {
-                    let a = aa[i];
-                    let (lhs_v, rhs_v) = if $const_left { (c_val, a) } else { (a, c_val) };
-                    let s = if $is_add {
-                        lhs_v.wrapping_add(rhs_v)
-                    } else {
-                        lhs_v.wrapping_sub(rhs_v)
-                    };
-                    dd[i] = s;
-                    ov_acc |= if $signed {
-                        if $is_add {
-                            (s ^ lhs_v) & (s ^ rhs_v)
-                        } else {
-                            (lhs_v ^ rhs_v) & (lhs_v ^ s)
-                        }
-                    } else if $is_add {
-                        (lhs_v & rhs_v) | ((lhs_v | rhs_v) & !s)
-                    } else {
-                        (!lhs_v & rhs_v) | ((!lhs_v | rhs_v) & s)
-                    };
-                }
-                if (ov_acc & SIGN_BIT) != 0 {
-                    if let Some(valid) = $nulls {
-                        let word = valid.get_word(chunk);
-                        for (lane, &a) in aa.iter().enumerate() {
-                            if ((word >> lane) & 1) != 0 {
-                                let (lhs_v, rhs_v) =
-                                    if $const_left { (c_val, a) } else { (a, c_val) };
-                                let ov = if $is_add {
-                                    lhs_v.overflowing_add(rhs_v).1
-                                } else {
-                                    lhs_v.overflowing_sub(rhs_v).1
-                                };
-                                if ov {
-                                    exn::bail!(VectorError::overflow(
-                                        "Integer arithmetic overflow"
-                                    ));
-                                }
-                            }
-                        }
-                    } else {
-                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                    }
-                }
-            }
-            let base = full * 64;
-            if let Some(valid) = $nulls {
-                for (offset, (&a, d)) in a_rem.iter().zip(d_rem.iter_mut()).enumerate() {
-                    if valid.is_set(base + offset) {
-                        let (lhs_v, rhs_v) = if $const_left { (c_val, a) } else { (a, c_val) };
-                        let (v, ov) = if $is_add {
-                            lhs_v.overflowing_add(rhs_v)
-                        } else {
-                            lhs_v.overflowing_sub(rhs_v)
-                        };
-                        if ov {
-                            exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                        }
-                        *d = v;
-                    }
-                }
-            } else {
-                for (&a, d) in a_rem.iter().zip(d_rem.iter_mut()) {
-                    let (lhs_v, rhs_v) = if $const_left { (c_val, a) } else { (a, c_val) };
-                    let (v, ov) = if $is_add {
-                        lhs_v.overflowing_add(rhs_v)
-                    } else {
-                        lhs_v.overflowing_sub(rhs_v)
-                    };
-                    if ov {
-                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                    }
-                    *d = v;
-                }
-            }
-        }};
-    }
-
-    // 64-lane branchless overflow-flag accumulation for integer Mul.
-    macro_rules! branchless_int_64_ss {
-        ($a:expr, $b:expr, $nulls:expr, $out:expr, $method:ident) => {{
-            let a_s = $a;
-            let b_s = $b;
-            $out.resize(len, 0);
-            let dst = $out.as_mut_slice();
-            let (a_chunks, a_rem) = a_s.as_chunks::<64>();
-            let (b_chunks, b_rem) = b_s.as_chunks::<64>();
-            let (d_chunks, d_rem) = dst.as_chunks_mut::<64>();
-            let full = a_chunks.len();
-            if let Some(valid) = $nulls {
-                for (chunk, ((aa, bb), dd)) in
-                    a_chunks.iter().zip(b_chunks).zip(d_chunks).enumerate()
-                {
-                    let word = valid.get_word(chunk);
-                    let mut ov_bits = 0u64;
-                    for i in 0..64 {
-                        let (v, ov) = aa[i].$method(bb[i]);
-                        dd[i] = v;
-                        ov_bits |= u64::from(ov) << i;
-                    }
-                    if (ov_bits & word) != 0 {
-                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                    }
-                }
-                let base = full * 64;
-                for (offset, ((&a, &b), d)) in
-                    a_rem.iter().zip(b_rem).zip(d_rem.iter_mut()).enumerate()
-                {
-                    if valid.is_set(base + offset) {
-                        let (v, ov) = a.$method(b);
-                        if ov {
-                            exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                        }
-                        *d = v;
-                    }
-                }
-            } else {
-                for ((aa, bb), dd) in a_chunks.iter().zip(b_chunks).zip(d_chunks) {
-                    let mut any_ov = 0u8;
-                    for i in 0..64 {
-                        let (v, ov) = aa[i].$method(bb[i]);
-                        dd[i] = v;
-                        any_ov |= u8::from(ov);
-                    }
-                    if any_ov != 0 {
-                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                    }
-                }
-                for ((&a, &b), d) in a_rem.iter().zip(b_rem).zip(d_rem.iter_mut()) {
-                    let (v, ov) = a.$method(b);
-                    if ov {
-                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                    }
-                    *d = v;
-                }
-            }
-        }};
-    }
-
-    macro_rules! branchless_int_64_sc {
-        ($a:expr, $c:expr, $nulls:expr, $out:expr, $method:ident, $const_left:expr) => {{
-            let a_s = $a;
-            let c_val = $c;
-            $out.resize(len, 0);
-            let dst = $out.as_mut_slice();
-            let (a_chunks, a_rem) = a_s.as_chunks::<64>();
-            let (d_chunks, d_rem) = dst.as_chunks_mut::<64>();
-            let full = a_chunks.len();
-            if let Some(valid) = $nulls {
-                for (chunk, (aa, dd)) in a_chunks.iter().zip(d_chunks).enumerate() {
-                    let word = valid.get_word(chunk);
-                    let mut ov_bits = 0u64;
-                    for i in 0..64 {
-                        let (v, ov) = if $const_left {
-                            c_val.$method(aa[i])
-                        } else {
-                            aa[i].$method(c_val)
-                        };
-                        dd[i] = v;
-                        ov_bits |= u64::from(ov) << i;
-                    }
-                    if (ov_bits & word) != 0 {
-                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                    }
-                }
-                let base = full * 64;
-                for (offset, (&a, d)) in a_rem.iter().zip(d_rem.iter_mut()).enumerate() {
-                    if valid.is_set(base + offset) {
-                        let (v, ov) = if $const_left {
-                            c_val.$method(a)
-                        } else {
-                            a.$method(c_val)
-                        };
-                        if ov {
-                            exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                        }
-                        *d = v;
-                    }
-                }
-            } else {
-                for (aa, dd) in a_chunks.iter().zip(d_chunks) {
-                    let mut any_ov = 0u8;
-                    for i in 0..64 {
-                        let (v, ov) = if $const_left {
-                            c_val.$method(aa[i])
-                        } else {
-                            aa[i].$method(c_val)
-                        };
-                        dd[i] = v;
-                        any_ov |= u8::from(ov);
-                    }
-                    if any_ov != 0 {
-                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                    }
-                }
-                for (&a, d) in a_rem.iter().zip(d_rem.iter_mut()) {
-                    let (v, ov) = if $const_left {
-                        c_val.$method(a)
-                    } else {
-                        a.$method(c_val)
-                    };
-                    if ov {
-                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
-                    }
-                    *d = v;
-                }
-            }
-        }};
-    }
-
     macro_rules! integer_arith_lanes {
-        ($kind:ident, $ty:ty, $signed:expr) => {{
+        ($kind:ident, $ty:ty) => {{
             let mut out = MutableBuffer::<$ty>::with_capacity(len);
             let nulls = match (lhs_cast, rhs_cast) {
                 (Vector::Constant(c), _) => {
@@ -1448,34 +622,30 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                     let (right, nulls) = flat_prim_pair!($kind, rhs_cast);
                     let r_slice = right.as_slice();
                     match op {
-                        BinaryOp::Add => simd_int_add_sub_sc!(
-                            r_slice,
-                            left,
-                            nulls.as_ref(),
-                            out,
-                            $ty,
-                            $signed,
-                            true,
-                            true
-                        ),
-                        BinaryOp::Sub => simd_int_add_sub_sc!(
-                            r_slice,
-                            left,
-                            nulls.as_ref(),
-                            out,
-                            $ty,
-                            $signed,
-                            false,
-                            true
-                        ),
-                        BinaryOp::Mul => branchless_int_64_sc!(
-                            r_slice,
-                            left,
-                            nulls.as_ref(),
-                            out,
-                            overflowing_mul,
-                            true
-                        ),
+                        BinaryOp::Add => {
+                            simd_int_add_sub_sc::<$ty, true, true>(
+                                r_slice,
+                                left,
+                                nulls.as_ref(),
+                                &mut out,
+                            )?;
+                        }
+                        BinaryOp::Sub => {
+                            simd_int_add_sub_sc::<$ty, false, true>(
+                                r_slice,
+                                left,
+                                nulls.as_ref(),
+                                &mut out,
+                            )?;
+                        }
+                        BinaryOp::Mul => {
+                            branchless_int_mul_sc::<$ty, true>(
+                                r_slice,
+                                left,
+                                nulls.as_ref(),
+                                &mut out,
+                            )?;
+                        }
                         BinaryOp::BitAnd => out.extend_exact(r_slice.iter().map(|&r| left & r)),
                         BinaryOp::BitOr => out.extend_exact(r_slice.iter().map(|&r| left | r)),
                         BinaryOp::BitXor => out.extend_exact(r_slice.iter().map(|&r| left ^ r)),
@@ -1498,34 +668,30 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                     let (left, nulls) = flat_prim_pair!($kind, lhs_cast);
                     let l_slice = left.as_slice();
                     match op {
-                        BinaryOp::Add => simd_int_add_sub_sc!(
-                            l_slice,
-                            right,
-                            nulls.as_ref(),
-                            out,
-                            $ty,
-                            $signed,
-                            true,
-                            false
-                        ),
-                        BinaryOp::Sub => simd_int_add_sub_sc!(
-                            l_slice,
-                            right,
-                            nulls.as_ref(),
-                            out,
-                            $ty,
-                            $signed,
-                            false,
-                            false
-                        ),
-                        BinaryOp::Mul => branchless_int_64_sc!(
-                            l_slice,
-                            right,
-                            nulls.as_ref(),
-                            out,
-                            overflowing_mul,
-                            false
-                        ),
+                        BinaryOp::Add => {
+                            simd_int_add_sub_sc::<$ty, true, false>(
+                                l_slice,
+                                right,
+                                nulls.as_ref(),
+                                &mut out,
+                            )?;
+                        }
+                        BinaryOp::Sub => {
+                            simd_int_add_sub_sc::<$ty, false, false>(
+                                l_slice,
+                                right,
+                                nulls.as_ref(),
+                                &mut out,
+                            )?;
+                        }
+                        BinaryOp::Mul => {
+                            branchless_int_mul_sc::<$ty, false>(
+                                l_slice,
+                                right,
+                                nulls.as_ref(),
+                                &mut out,
+                            )?;
+                        }
                         BinaryOp::BitAnd => out.extend_exact(l_slice.iter().map(|&l| l & right)),
                         BinaryOp::BitOr => out.extend_exact(l_slice.iter().map(|&l| l | right)),
                         BinaryOp::BitXor => out.extend_exact(l_slice.iter().map(|&l| l ^ right)),
@@ -1548,31 +714,30 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                     let l_slice = left.as_slice();
                     let r_slice = right.as_slice();
                     match op {
-                        BinaryOp::Add => simd_int_add_sub_ss!(
-                            l_slice,
-                            r_slice,
-                            nulls.as_ref(),
-                            out,
-                            $ty,
-                            $signed,
-                            true
-                        ),
-                        BinaryOp::Sub => simd_int_add_sub_ss!(
-                            l_slice,
-                            r_slice,
-                            nulls.as_ref(),
-                            out,
-                            $ty,
-                            $signed,
-                            false
-                        ),
-                        BinaryOp::Mul => branchless_int_64_ss!(
-                            l_slice,
-                            r_slice,
-                            nulls.as_ref(),
-                            out,
-                            overflowing_mul
-                        ),
+                        BinaryOp::Add => {
+                            simd_int_add_sub_ss::<$ty, true>(
+                                l_slice,
+                                r_slice,
+                                nulls.as_ref(),
+                                &mut out,
+                            )?;
+                        }
+                        BinaryOp::Sub => {
+                            simd_int_add_sub_ss::<$ty, false>(
+                                l_slice,
+                                r_slice,
+                                nulls.as_ref(),
+                                &mut out,
+                            )?;
+                        }
+                        BinaryOp::Mul => {
+                            branchless_int_mul_ss::<$ty>(
+                                l_slice,
+                                r_slice,
+                                nulls.as_ref(),
+                                &mut out,
+                            )?;
+                        }
                         BinaryOp::BitAnd => {
                             out.extend_exact(l_slice.iter().zip(r_slice).map(|(&l, &r)| l & r))
                         }
@@ -1678,14 +843,14 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
     }
 
     let out = match target_dt {
-        DataType::Int8 => integer_arith_lanes!(Int8, i8, true),
-        DataType::Int16 => integer_arith_lanes!(Int16, i16, true),
-        DataType::Int32 => integer_arith_lanes!(Int32, i32, true),
-        DataType::Int64 => integer_arith_lanes!(Int64, i64, true),
-        DataType::UInt8 => integer_arith_lanes!(UInt8, u8, false),
-        DataType::UInt16 => integer_arith_lanes!(UInt16, u16, false),
-        DataType::UInt32 => integer_arith_lanes!(UInt32, u32, false),
-        DataType::UInt64 => integer_arith_lanes!(UInt64, u64, false),
+        DataType::Int8 => integer_arith_lanes!(Int8, i8),
+        DataType::Int16 => integer_arith_lanes!(Int16, i16),
+        DataType::Int32 => integer_arith_lanes!(Int32, i32),
+        DataType::Int64 => integer_arith_lanes!(Int64, i64),
+        DataType::UInt8 => integer_arith_lanes!(UInt8, u8),
+        DataType::UInt16 => integer_arith_lanes!(UInt16, u16),
+        DataType::UInt32 => integer_arith_lanes!(UInt32, u32),
+        DataType::UInt64 => integer_arith_lanes!(UInt64, u64),
         DataType::Float32 => arithmetic_lanes!(Float32, f32, float_lanes),
         DataType::Float64 => arithmetic_lanes!(Float64, f64, float_lanes),
         DataType::Null => Vector::new_null(DataType::Null, len),
@@ -1756,6 +921,29 @@ fn eval_checked_int_slice<T: Copy + Default + Send + Sync + 'static>(
         }
     }
     Ok(out.freeze())
+}
+
+fn eval_dict_unary(
+    vec: &Vector,
+    eval: fn(&Vector) -> exn::Result<Vector, VectorError>,
+) -> Option<Vector> {
+    let Vector::Dictionary(d) = vec else {
+        return None;
+    };
+    if d.values.len() >= d.indices.len() {
+        return None;
+    }
+    let Ok(Vector::Flat(flat)) = eval(&d.values.to_vector()) else {
+        return None;
+    };
+    if flat.len() != d.values.len() {
+        return None;
+    }
+    Some(Vector::Dictionary(DictionaryVector {
+        indices: d.indices.clone(),
+        values: Arc::new(flat),
+        nulls: d.nulls.clone(),
+    }))
 }
 
 macro_rules! eval_signed_unary {
@@ -1896,16 +1084,8 @@ macro_rules! eval_signed_unary {
 }
 
 pub fn eval_unary_neg(vec: &Vector) -> exn::Result<Vector, VectorError> {
-    if let Vector::Dictionary(d) = vec
-        && d.values.len() < d.indices.len()
-        && let Ok(Vector::Flat(flat)) = eval_unary_neg(&d.values.to_vector())
-        && flat.len() == d.values.len()
-    {
-        return Ok(Vector::Dictionary(DictionaryVector {
-            indices: d.indices.clone(),
-            values: Arc::new(flat),
-            nulls: d.nulls.clone(),
-        }));
+    if let Some(dict) = eval_dict_unary(vec, eval_unary_neg) {
+        return Ok(dict);
     }
     eval_signed_unary!(
         vec,
@@ -1922,16 +1102,8 @@ pub fn eval_abs(vec: &Vector) -> exn::Result<Vector, VectorError> {
     if vec.data_type().is_unsigned_integer() {
         return Ok(vec.clone());
     }
-    if let Vector::Dictionary(d) = vec
-        && d.values.len() < d.indices.len()
-        && let Ok(Vector::Flat(flat)) = eval_abs(&d.values.to_vector())
-        && flat.len() == d.values.len()
-    {
-        return Ok(Vector::Dictionary(DictionaryVector {
-            indices: d.indices.clone(),
-            values: Arc::new(flat),
-            nulls: d.nulls.clone(),
-        }));
+    if let Some(dict) = eval_dict_unary(vec, eval_abs) {
+        return Ok(dict);
     }
     eval_signed_unary!(
         vec,
@@ -1948,16 +1120,8 @@ pub fn eval_bit_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
     if vec.data_type() == DataType::Null {
         return Ok(vec.clone());
     }
-    if let Vector::Dictionary(d) = vec
-        && d.values.len() < d.indices.len()
-        && let Ok(Vector::Flat(flat)) = eval_bit_not(&d.values.to_vector())
-        && flat.len() == d.values.len()
-    {
-        return Ok(Vector::Dictionary(DictionaryVector {
-            indices: d.indices.clone(),
-            values: Arc::new(flat),
-            nulls: d.nulls.clone(),
-        }));
+    if let Some(dict) = eval_dict_unary(vec, eval_bit_not) {
+        return Ok(dict);
     }
     macroweave::splice!(
         Var in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64] {{
@@ -1978,4 +1142,337 @@ pub fn eval_bit_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
             }
         }}
     )
+}
+
+/// Evaluates binary arithmetic (`+`, `-`, `*`, `/`, `%`) respecting `active` lanes.
+///
+/// When `active` is `None` (all lanes active) and both operands already match `out_type` for
+/// non-decimal primitives, delegates directly to contiguous slice fast paths.
+/// When `active` is `Some(sel)`, unselected lanes NEVER execute division/modulo/decimal overflow
+/// checks.
+pub(crate) fn eval_binary_arith(
+    op: BinaryOp,
+    lhs: &Vector,
+    rhs: &Vector,
+    active: Option<&SelectivityVector>,
+    out_type: &DataType,
+) -> exn::Result<Vector, FunctionError> {
+    let len = lhs.len();
+    let selected = active.map_or(len, SelectivityVector::active_count);
+    if selected == 0 {
+        let dt = if *out_type != DataType::Null {
+            out_type.clone()
+        } else {
+            goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type())
+                .unwrap_or(DataType::Null)
+        };
+        return Ok(Vector::new_null(dt, len));
+    }
+
+    let target_dt = if *out_type != DataType::Null {
+        out_type.clone()
+    } else {
+        goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type()).ok_or_else(
+            || {
+                FunctionError::type_mismatch(format!(
+                    "Cannot apply {op} to {:?} and {:?}",
+                    lhs.data_type(),
+                    rhs.data_type()
+                ))
+            },
+        )?
+    };
+
+    if lhs.data_type() == DataType::Null || rhs.data_type() == DataType::Null {
+        return Ok(Vector::new_null(target_dt, len));
+    }
+
+    // The dense kernels derive their output type from the operands. Preserve a
+    // caller's explicit decimal scale, a wider numeric output, and the masked
+    // evaluator's coercions.
+    let native = goose_ir::decimal::arithmetic_type(&lhs.data_type(), op, &rhs.data_type());
+    let native_type = || native.as_ref() == Some(&target_dt);
+    let widened = native
+        .as_ref()
+        .is_some_and(|n| *n != target_dt && n.is_numeric() && target_dt.is_numeric());
+    if selected == len
+        && (active.is_none() && !widened && !matches!(target_dt, DataType::Decimal(..))
+            || native_type())
+    {
+        return eval_binary(lhs, op, rhs).map_err(FunctionError::from_vector);
+    }
+    if matches!(lhs, Vector::Constant(_)) && matches!(rhs, Vector::Constant(_)) && native_type() {
+        let scalar = eval_binary(lhs, op, rhs).map_err(FunctionError::from_vector)?;
+        return mask_vector(&scalar, active);
+    }
+
+    // Preserve dictionary encoding on masked `Dict op Const`, `Const op Dict`, and
+    // same-codes `Dict op Dict` when native types match: evaluate once on the smaller
+    // dictionary entries and apply `active` only to the outer validity bitmap.
+    if native_type()
+        && let Some(dict_out) = eval_dictionary_broadcast(lhs, op, rhs)
+    {
+        return mask_vector(&dict_out, active);
+    }
+
+    if matches!(op, BinaryOp::Div | BinaryOp::IntDiv)
+        && goose_ir::decimal::parts(&lhs.data_type()).is_some()
+        && goose_ir::decimal::parts(&rhs.data_type()).is_some()
+    {
+        let masked = if matches!(lhs, Vector::Constant(_)) && !matches!(rhs, Vector::Constant(_)) {
+            eval_binary(lhs, op, &mask_vector(rhs, active)?)
+        } else {
+            eval_binary(&mask_vector(lhs, active)?, op, rhs)
+        };
+        return masked.map_err(FunctionError::from_vector);
+    }
+    if let DataType::Decimal(p, s) = target_dt {
+        // In a mostly selected batch the contiguous coefficient loop is cheaper
+        // than a scalar builder. Mark inactive rows NULL on one operand so the
+        // binary kernel skips their arithmetic, including any overflow checks.
+        if selected >= len.div_ceil(2) && native_type() {
+            let masked = match (lhs, rhs) {
+                (Vector::Flat(_), Vector::Flat(_) | Vector::Constant(_)) => {
+                    eval_binary(&mask_vector(lhs, active)?, op, rhs)
+                }
+                (Vector::Constant(_), Vector::Flat(_)) => {
+                    eval_binary(lhs, op, &mask_vector(rhs, active)?)
+                }
+                _ => return eval_fixed_decimal(lhs, op, rhs, active, p, s),
+            };
+            return masked.map_err(FunctionError::from_vector);
+        }
+        return eval_fixed_decimal(lhs, op, rhs, active, p, s);
+    }
+    // Cast operands lazily on active lanes only if types differ.
+    let l_ref = if lhs.data_type() == target_dt {
+        lhs
+    } else {
+        &eval_cast(lhs, active, &target_dt)?
+    };
+    let r_ref = if rhs.data_type() == target_dt {
+        rhs
+    } else {
+        &eval_cast(rhs, active, &target_dt)?
+    };
+
+    // Evaluate constant-pair arithmetic once as a scalar and mask only the result.
+    if matches!(l_ref, Vector::Constant(_)) && matches!(r_ref, Vector::Constant(_)) {
+        let scalar = eval_binary(l_ref, op, r_ref).map_err(FunctionError::from_vector)?;
+        return mask_vector(&scalar, active);
+    }
+    // Dictionary fast path after type coercion (e.g. `Dict(Int32) + Int64` -> `Dict(Int64) +
+    // Int64`).
+    if let Some(dict_out) = eval_dictionary_broadcast(l_ref, op, r_ref) {
+        return mask_vector(&dict_out, active);
+    }
+    // Sparse active-lane fast path: when <= 25% of rows are active, evaluate ONLY
+    // selected non-null rows instead of scanning the full `0..len` physical batch.
+    if let Some(sel) = active
+        && selected.saturating_mul(4) <= len
+        && let Some(sparse_out) = eval_sparse_primitive_arith(op, l_ref, r_ref, sel, &target_dt)
+    {
+        return sparse_out.map_err(FunctionError::from_vector);
+    }
+    // One masked operand supplies the result validity for all primitive operations.
+    // Preserve a constant right operand for the scalar-broadcast kernels.
+    let masked = if matches!(l_ref, Vector::Constant(_)) && !matches!(r_ref, Vector::Constant(_)) {
+        eval_binary(l_ref, op, &mask_vector(r_ref, active)?)
+    } else {
+        eval_binary(&mask_vector(l_ref, active)?, op, r_ref)
+    };
+    masked.map_err(FunctionError::from_vector)
+}
+
+enum SparseSrc<'a, T: Copy> {
+    Flat(&'a [T]),
+    Const(T),
+    Dict(&'a [u32], &'a [T]),
+}
+
+impl<T: Copy> SparseSrc<'_, T> {
+    #[inline(always)]
+    fn get(&self, i: usize) -> T {
+        match self {
+            Self::Flat(sl) => sl[i],
+            Self::Const(c) => *c,
+            Self::Dict(idx, vals) => vals[idx[i] as usize],
+        }
+    }
+}
+
+/// Evaluates primitive binary arithmetic/bitwise operations strictly on active non-null
+/// indices when `active` is sparse (`<= 25%` of `len`), avoiding full-batch scans and
+/// unnecessary dictionary flattening.
+fn eval_sparse_primitive_arith(
+    op: BinaryOp,
+    lhs: &Vector,
+    rhs: &Vector,
+    active: &SelectivityVector,
+    target_dt: &DataType,
+) -> Option<exn::Result<Vector, VectorError>> {
+    let len = lhs.len();
+    let act_bm = active.bitmap()?;
+    let l_nulls = lhs.null_bitmap();
+    let r_nulls = rhs.null_bitmap();
+    let op_nulls = combine_nulls(l_nulls.as_ref(), r_nulls.as_ref());
+    let valid = combine_nulls(Some(act_bm), op_nulls.as_ref())?;
+    if !valid.any_set() {
+        return Some(Ok(Vector::new_null(target_dt.clone(), len)));
+    }
+
+    macro_rules! sparse_src {
+        ($kind:ident, $vec:expr) => {
+            match $vec {
+                Vector::Flat(FlatVector::$kind { values, .. }) => {
+                    Some(SparseSrc::Flat(values.as_slice()))
+                }
+                Vector::Constant(c) => match *c.value() {
+                    ScalarValue::$kind(x) => Some(SparseSrc::Const(x)),
+                    _ => None,
+                },
+                Vector::Dictionary(d) => match d.values.as_ref() {
+                    FlatVector::$kind { values, .. } => {
+                        Some(SparseSrc::Dict(d.indices.as_slice(), values.as_slice()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+    }
+
+    macro_rules! sparse_int_kind {
+        ($kind:ident, $ty:ty) => {{
+            let ls = sparse_src!($kind, lhs)?;
+            let rs = sparse_src!($kind, rhs)?;
+            if !matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::IntDiv
+                    | BinaryOp::Mod
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::ShiftLeft
+                    | BinaryOp::ShiftRight
+            ) {
+                return None;
+            }
+            let eval = || -> exn::Result<Vector, VectorError> {
+                let mut out = MutableBuffer::<$ty>::zeroed(len);
+                let dst = out.as_mut_slice();
+                for i in valid.iter_set_bits() {
+                    dst[i] = checked_integer_op!(op, ls.get(i), rs.get(i));
+                }
+                Ok(Vector::Flat(FlatVector::$kind {
+                    values: out.freeze(),
+                    nulls: Some(valid),
+                }))
+            };
+            Some(eval())
+        }};
+    }
+
+    macro_rules! sparse_float_kind {
+        ($kind:ident, $ty:ty) => {{
+            let ls = sparse_src!($kind, lhs)?;
+            let rs = sparse_src!($kind, rhs)?;
+            let mut out = MutableBuffer::<$ty>::zeroed(len);
+            let dst = out.as_mut_slice();
+            for i in valid.iter_set_bits() {
+                let a = ls.get(i);
+                let b = rs.get(i);
+                dst[i] = match op {
+                    BinaryOp::Add => a + b,
+                    BinaryOp::Sub => a - b,
+                    BinaryOp::Mul => a * b,
+                    BinaryOp::Div => a / b,
+                    BinaryOp::Mod => a % b,
+                    _ => return None,
+                };
+            }
+            Some(Ok(Vector::Flat(FlatVector::$kind {
+                values: out.freeze(),
+                nulls: Some(valid),
+            })))
+        }};
+    }
+
+    match target_dt {
+        DataType::Int8 => sparse_int_kind!(Int8, i8),
+        DataType::Int16 => sparse_int_kind!(Int16, i16),
+        DataType::Int32 => sparse_int_kind!(Int32, i32),
+        DataType::Int64 => sparse_int_kind!(Int64, i64),
+        DataType::UInt8 => sparse_int_kind!(UInt8, u8),
+        DataType::UInt16 => sparse_int_kind!(UInt16, u16),
+        DataType::UInt32 => sparse_int_kind!(UInt32, u32),
+        DataType::UInt64 => sparse_int_kind!(UInt64, u64),
+        DataType::Float32 => sparse_float_kind!(Float32, f32),
+        DataType::Float64 => sparse_float_kind!(Float64, f64),
+        _ => None,
+    }
+}
+
+pub(crate) fn mask_vector(
+    vector: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<Vector, FunctionError> {
+    vector
+        .clone()
+        .with_active_rows(active.and_then(SelectivityVector::bitmap))
+        .map_err(FunctionError::from_vector)
+}
+
+pub(crate) fn eval_bit_not_active(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<Vector, FunctionError> {
+    if active.is_some_and(SelectivityVector::is_empty_selection) {
+        return Ok(Vector::new_null(arg.data_type(), arg.len()));
+    }
+    if matches!(arg, Vector::Constant(_)) {
+        let scalar = eval_bit_not(arg).map_err(FunctionError::from_vector)?;
+        return mask_vector(&scalar, active);
+    }
+    eval_bit_not(&mask_vector(arg, active)?).map_err(FunctionError::from_vector)
+}
+
+fn masked_signed_unary(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+    eval: fn(&Vector) -> exn::Result<Vector, VectorError>,
+) -> exn::Result<Vector, FunctionError> {
+    if arg.data_type() == DataType::Null
+        || arg.is_empty()
+        || active.is_some_and(SelectivityVector::is_empty_selection)
+    {
+        return Ok(Vector::new_null(arg.data_type(), arg.len()));
+    }
+    if active.is_none() {
+        return eval(arg).map_err(FunctionError::from_vector);
+    }
+    if matches!(arg, Vector::Constant(_)) {
+        let scalar = eval(arg).map_err(FunctionError::from_vector)?;
+        return mask_vector(&scalar, active);
+    }
+    eval(&mask_vector(arg, active)?).map_err(FunctionError::from_vector)
+}
+
+/// Evaluates unary negation on selected lanes.
+pub(crate) fn eval_unary_neg_active(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<Vector, FunctionError> {
+    masked_signed_unary(arg, active, eval_unary_neg)
+}
+
+/// Evaluates absolute value on selected lanes.
+pub(crate) fn eval_abs_active(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<Vector, FunctionError> {
+    masked_signed_unary(arg, active, eval_abs)
 }

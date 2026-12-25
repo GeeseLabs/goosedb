@@ -1675,6 +1675,7 @@ dependencies = [
  "base64",
  "divan",
  "exn",
+ "goose-function",
  "goose-ir",
  "goose-vector",
  "hashcrew",

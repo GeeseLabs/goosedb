@@ -14,15 +14,20 @@
 
 //! Active-lane-aware calendar and timestamp scalar functions.
 
+mod format;
+pub(crate) mod interval;
+
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
+use goose_ir::ScalarValue;
 use goose_ir::civil_from_days;
-use goose_ir::types::TemporalUnit;
+pub use goose_ir::types::TemporalUnit;
 use goose_ir::types::days_from_civil_wide;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::ConcreteType;
 use goose_vector::Date32;
 use goose_vector::Date32Type;
+use goose_vector::FlatVector;
 use goose_vector::Float64;
 use goose_vector::Float64Type;
 use goose_vector::InfallibleFlatVectorBuilder;
@@ -30,6 +35,7 @@ use goose_vector::Int32;
 use goose_vector::Int32Type;
 use goose_vector::Int64;
 use goose_vector::Int64Type;
+use goose_vector::MutableBuffer;
 use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::TimestampMicros;
@@ -38,17 +44,83 @@ use goose_vector::Utf8Type;
 use goose_vector::Vector;
 use goose_vector::VectorView;
 
-use crate::cast::eval_cast;
+use self::format::FormatStyle;
 use crate::error::FunctionError;
-use crate::eval_extract_year as vec_eval_extract_year;
-use crate::temporal_format::FormatStyle;
+use crate::kernels::eval_cast;
 use crate::vectorize::vectorize_1;
 use crate::vectorize::vectorize_1_fallible;
 use crate::vectorize::vectorize_2_fallible;
 use crate::vectorize::vectorize_2_nullable;
 use crate::vectorize::vectorize_3_fallible;
 
-pub fn eval_extract_part(
+pub const MICROS_PER_DAY: i64 = goose_ir::types::MICROS_PER_DAY_I64;
+pub(super) const DAY: i128 = MICROS_PER_DAY as i128;
+const WEEK: i128 = 7 * DAY;
+const MONDAY_OFFSET: i128 = 3 * DAY;
+
+/// Returns the exact microsecond width of a fixed-duration temporal unit,
+/// or `None` for variable-length calendar units (`Month`, `Quarter`, `Year`).
+pub const fn fixed_unit_micros(unit: TemporalUnit) -> Option<i64> {
+    match unit {
+        TemporalUnit::Microsecond => Some(1),
+        TemporalUnit::Millisecond => Some(1_000),
+        TemporalUnit::Second => Some(1_000_000),
+        TemporalUnit::Minute => Some(60_000_000),
+        TemporalUnit::Hour => Some(3_600_000_000),
+        TemporalUnit::Day => Some(MICROS_PER_DAY),
+        TemporalUnit::Week => Some(7 * MICROS_PER_DAY),
+        TemporalUnit::Month | TemporalUnit::Quarter | TemporalUnit::Year => None,
+    }
+}
+
+pub(crate) fn eval_extract_year_dense(vec: &Vector) -> exn::Result<Vector, FunctionError> {
+    if let Vector::Constant(c) = vec {
+        if c.value().is_null() {
+            return Ok(Vector::new_null(DataType::Int32, c.len));
+        }
+        let year = match c.value() {
+            ScalarValue::Date32(days) => civil_from_days(*days).0,
+            ScalarValue::TimestampMicros(us) => {
+                let days = us.div_euclid(MICROS_PER_DAY) as i32;
+                civil_from_days(days).0
+            }
+            other => exn::bail!(FunctionError::type_mismatch(format!(
+                "EXTRACT(YEAR) not supported on {other}"
+            ))),
+        };
+        return Ok(Vector::new_constant(ScalarValue::Int32(year), c.len));
+    }
+    let out = match vec.to_flat() {
+        FlatVector::Date32 { values, nulls } => {
+            let mut out = MutableBuffer::with_capacity(values.len());
+            for &d in values.as_slice() {
+                out.push(civil_from_days(d).0);
+            }
+            FlatVector::Int32 {
+                values: out.freeze(),
+                nulls,
+            }
+        }
+        FlatVector::TimestampMicros { values, nulls } => {
+            let mut out = MutableBuffer::with_capacity(values.len());
+            for &us in values.as_slice() {
+                let d = us.div_euclid(MICROS_PER_DAY) as i32;
+                out.push(civil_from_days(d).0);
+            }
+            FlatVector::Int32 {
+                values: out.freeze(),
+                nulls,
+            }
+        }
+        other => exn::bail!(FunctionError::type_mismatch(format!(
+            "EXTRACT(YEAR) not supported on {:?}",
+            other.data_type()
+        ))),
+    };
+    Ok(Vector::Flat(out))
+}
+
+pub(crate) fn eval_extract_part(
     func: ScalarFunc,
     arg: &Vector,
     active: Option<&SelectivityVector>,
@@ -60,7 +132,7 @@ pub fn eval_extract_part(
         return Ok(Vector::new_null(DataType::Int32, arg.len()));
     }
     if func == ScalarFunc::ExtractYear && active.is_none() && arg.data_type() == DataType::Date32 {
-        return vec_eval_extract_year(arg).map_err(FunctionError::from_vector);
+        return eval_extract_year_dense(arg);
     }
     let date_vec;
     let date_ref = if arg.data_type() == DataType::Date32 {
@@ -88,12 +160,7 @@ pub fn eval_extract_part(
     ))
 }
 
-pub const MICROS_PER_DAY: i64 = 86_400_000_000;
-pub(crate) const DAY: i128 = MICROS_PER_DAY as i128;
-const WEEK: i128 = 7 * DAY;
-const MONDAY_OFFSET: i128 = 3 * DAY;
-
-pub(crate) fn checked_day(year: i32, month: u32, day: u32) -> Option<i32> {
+pub(super) fn checked_day(year: i32, month: u32, day: u32) -> Option<i32> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
@@ -127,7 +194,7 @@ fn date_overflow() -> FunctionError {
     FunctionError::overflow("Date or timestamp overflow")
 }
 
-pub(crate) fn day_of(micros: i128) -> exn::Result<i32, FunctionError> {
+pub(super) fn day_of(micros: i128) -> exn::Result<i32, FunctionError> {
     i32::try_from(micros.div_euclid(DAY)).map_err(|_| date_overflow().into())
 }
 
@@ -136,17 +203,7 @@ fn calendar_parts(micros: i128) -> exn::Result<(i32, u32, u32), FunctionError> {
 }
 
 fn fixed_width(unit: TemporalUnit) -> Option<i128> {
-    use TemporalUnit::*;
-    Some(match unit {
-        Microsecond => 1,
-        Millisecond => 1_000,
-        Second => 1_000_000,
-        Minute => 60_000_000,
-        Hour => 3_600_000_000,
-        Day => DAY,
-        Week => WEEK,
-        Month | Quarter | Year => return None,
-    })
+    fixed_unit_micros(unit).map(i128::from)
 }
 
 fn month_width(unit: TemporalUnit) -> i128 {
@@ -210,29 +267,30 @@ fn date_trunc(unit: TemporalUnit, micros: i128) -> exn::Result<i128, FunctionErr
     Ok(i128::from(days) * DAY)
 }
 
-pub(crate) fn timestamp(micros: i128) -> exn::Result<TimestampMicros, FunctionError> {
+pub(super) fn timestamp(micros: i128) -> exn::Result<TimestampMicros, FunctionError> {
     i64::try_from(micros)
         .map(TimestampMicros)
         .map_err(|_| date_overflow().into())
 }
 
-pub(crate) fn iso_weekday(days: i64) -> i64 {
+pub(super) fn iso_weekday(days: i64) -> i64 {
     (days + 3).rem_euclid(7) + 1
+}
+
+pub(super) fn iso_year_start(year: i32) -> i64 {
+    let jan4 = days_from_civil_wide(year, 1, 4);
+    jan4 - iso_weekday(jan4) + 1
 }
 
 fn iso_week(days: i32) -> i64 {
     let year = civil_from_days(days).0;
     let days = i64::from(days);
-    let monday = |year| {
-        let jan4 = days_from_civil_wide(year, 1, 4);
-        jan4 - iso_weekday(jan4) + 1
-    };
-    let start = if days < monday(year) {
-        monday(year - 1)
-    } else if days >= monday(year + 1) {
-        monday(year + 1)
+    let start = if days < iso_year_start(year) {
+        iso_year_start(year - 1)
+    } else if days >= iso_year_start(year + 1) {
+        iso_year_start(year + 1)
     } else {
-        monday(year)
+        iso_year_start(year)
     };
     (days - start) / 7 + 1
 }
@@ -262,18 +320,17 @@ fn date_part(
     {
         days - days_from_civil_wide(year, 1, 1) + 1
     } else {
-        use TemporalUnit::*;
         match unit.map_or_else(|| parse_unit(part), Ok)? {
-            Year => i64::from(year),
-            Quarter => i64::from((month - 1) / 3 + 1),
-            Month => i64::from(month),
-            Week => iso_week(date),
-            Day => i64::from(day),
-            Hour => time / 3_600_000_000,
-            Minute => time / 60_000_000 % 60,
-            Second => time / 1_000_000 % 60,
-            Millisecond => time / 1_000 % 60_000,
-            Microsecond => time % 60_000_000,
+            TemporalUnit::Year => i64::from(year),
+            TemporalUnit::Quarter => i64::from((month - 1) / 3 + 1),
+            TemporalUnit::Month => i64::from(month),
+            TemporalUnit::Week => iso_week(date),
+            TemporalUnit::Day => i64::from(day),
+            TemporalUnit::Hour => time / 3_600_000_000,
+            TemporalUnit::Minute => time / 60_000_000 % 60,
+            TemporalUnit::Second => time / 1_000_000 % 60,
+            TemporalUnit::Millisecond => time / 1_000 % 60_000,
+            TemporalUnit::Microsecond => time % 60_000_000,
         }
     };
     Ok(Int64(value))
@@ -327,7 +384,7 @@ fn null_input(args: &[&Vector], active: Option<&SelectivityVector>, len: usize) 
         || args.iter().any(|v| v.data_type() == DataType::Null)
 }
 
-pub fn eval_date_add(
+pub(crate) fn eval_date_add(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -520,9 +577,9 @@ pub(crate) fn eval_bucket(
             return Ok(Vector::new_null(out.clone(), len));
         };
         let value = if *out == DataType::Date32 {
-            goose_ir::ScalarValue::Date32(day_of(bucket)?)
+            ScalarValue::Date32(day_of(bucket)?)
         } else {
-            goose_ir::ScalarValue::TimestampMicros(timestamp(bucket)?.0)
+            ScalarValue::TimestampMicros(timestamp(bucket)?.0)
         };
         return Vector::new_constant(value, len)
             .with_active_rows(active.and_then(SelectivityVector::bitmap))
@@ -544,7 +601,7 @@ pub(crate) fn eval_bucket(
     })
 }
 
-pub fn eval_date_trunc(
+pub(crate) fn eval_date_trunc(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -594,7 +651,7 @@ pub fn eval_date_trunc(
     })
 }
 
-pub fn eval_date_diff(
+pub(crate) fn eval_date_diff(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -624,7 +681,7 @@ pub fn eval_date_diff(
     })
 }
 
-pub fn eval_date_part(
+pub(crate) fn eval_date_part(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -642,7 +699,7 @@ pub fn eval_date_part(
     })
 }
 
-pub fn eval_epoch(
+pub(crate) fn eval_epoch(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -661,7 +718,7 @@ pub fn eval_epoch(
     })
 }
 
-pub fn eval_strftime(
+pub(crate) fn eval_strftime(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -677,8 +734,8 @@ pub fn eval_strftime(
         let Some((value, format)) = input.micros(0).zip(fmt.get(0)) else {
             return Ok(Vector::new_null(out.clone(), len));
         };
-        crate::temporal_format::format_into(value, format, &mut scratch)?;
-        return Vector::new_constant(goose_ir::ScalarValue::Utf8(scratch), len)
+        self::format::format_into(value, format, &mut scratch)?;
+        return Vector::new_constant(ScalarValue::Utf8(scratch), len)
             .with_active_rows(active.and_then(SelectivityVector::bitmap))
             .map_err(FunctionError::from_vector);
     }
@@ -688,7 +745,7 @@ pub fn eval_strftime(
         if active.is_none_or(|s| s.is_selected(row))
             && let Some((value, format)) = input.micros(row).zip(fmt.get(row))
         {
-            crate::temporal_format::format_into(value, format, &mut scratch)?;
+            self::format::format_into(value, format, &mut scratch)?;
             output
                 .try_append_str(&scratch)
                 .map_err(FunctionError::from_vector)?;
@@ -699,7 +756,7 @@ pub fn eval_strftime(
     Ok(Vector::Flat(output.finish()))
 }
 
-pub fn eval_strptime(
+pub(crate) fn eval_strptime(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -708,7 +765,7 @@ pub fn eval_strptime(
     parse_timestamps(args, active, out, len, FormatStyle::Posix)
 }
 
-pub fn eval_date_parse(
+pub(crate) fn eval_date_parse(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -735,7 +792,7 @@ fn parse_timestamps(
         active,
         (),
         |text, fmt| {
-            crate::temporal_format::parse(text, fmt, style).ok_or_else(|| {
+            self::format::parse(text, fmt, style).ok_or_else(|| {
                 FunctionError::invalid_sql(match style {
                     FormatStyle::Posix => "STRPTIME could not parse input with the supplied format",
                     FormatStyle::DateParse => {
@@ -757,7 +814,7 @@ fn float_unix_micros(seconds: f64) -> exn::Result<TimestampMicros, FunctionError
     Ok(TimestampMicros(micros as i64))
 }
 
-pub fn eval_from_unixtime(
+pub(crate) fn eval_from_unixtime(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -801,7 +858,7 @@ pub fn eval_from_unixtime(
     }
 }
 
-pub fn eval_try_strptime(
+pub(crate) fn eval_try_strptime(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -818,7 +875,7 @@ pub fn eval_try_strptime(
         TimestampMicrosType,
         _,
     >(text, fmt, active, (), |text, fmt| {
-        crate::temporal_format::parse(text?, fmt?, crate::temporal_format::FormatStyle::Posix)
+        self::format::parse(text?, fmt?, FormatStyle::Posix)
     }))
 }
 
@@ -1000,7 +1057,7 @@ fn date_trunc_in_tz(
     timestamp(i128::from(utc_inst.as_microsecond()))
 }
 
-pub fn eval_convert_timezone(
+pub(crate) fn eval_convert_timezone(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -1046,7 +1103,7 @@ pub fn eval_convert_timezone(
     }
 }
 
-pub fn eval_to_date(
+pub(crate) fn eval_to_date(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -1071,19 +1128,15 @@ pub fn eval_to_date(
     } else {
         let fmt = typed::<Utf8Type>(args[1])?;
         vectorize_2_fallible::<Utf8Type, Utf8Type, Date32Type, _>(text, fmt, active, (), |s, f| {
-            let ts =
-                crate::temporal_format::parse(s, f, crate::temporal_format::FormatStyle::Posix)
-                    .ok_or_else(|| {
-                        FunctionError::invalid_sql(
-                            "TO_DATE could not parse input with the supplied format",
-                        )
-                    })?;
+            let ts = self::format::parse(s, f, FormatStyle::Posix).ok_or_else(|| {
+                FunctionError::invalid_sql("TO_DATE could not parse input with the supplied format")
+            })?;
             day_of(i128::from(ts.0)).map(Date32)
         })
     }
 }
 
-pub fn eval_to_timestamp(
+pub(crate) fn eval_to_timestamp(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -1127,7 +1180,7 @@ pub fn eval_to_timestamp(
     }
 }
 
-pub fn eval_epoch_ms(
+pub(crate) fn eval_epoch_ms(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -1161,7 +1214,7 @@ pub fn eval_epoch_ms(
     }
 }
 
-pub fn eval_make_date(
+pub(crate) fn eval_make_date(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -1204,7 +1257,7 @@ pub fn eval_make_date(
     )
 }
 
-pub fn eval_make_timestamp(
+pub(crate) fn eval_make_timestamp(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,
@@ -1288,7 +1341,7 @@ pub fn eval_make_timestamp(
             return Ok(Vector::new_null(out.clone(), len));
         };
         let ts = build_one(y.0, m.0, d.0, h.0, min.0, s.0)?;
-        return Vector::new_constant(goose_ir::ScalarValue::TimestampMicros(ts.0), len)
+        return Vector::new_constant(ScalarValue::TimestampMicros(ts.0), len)
             .with_active_rows(active.and_then(SelectivityVector::bitmap))
             .map_err(FunctionError::from_vector);
     }
@@ -1315,29 +1368,27 @@ pub fn eval_make_timestamp(
 }
 
 fn last_day_of(days: i32, unit: &str) -> exn::Result<Date32, FunctionError> {
-    let trimmed = unit.trim();
     let (year, month, _) = civil_from_days(days);
-    let result = if trimmed.eq_ignore_ascii_case("month") || trimmed.eq_ignore_ascii_case("months")
-    {
-        month_date(month_index(year, month), 31)?
-    } else if trimmed.eq_ignore_ascii_case("year") || trimmed.eq_ignore_ascii_case("years") {
-        checked_day(year, 12, 31).ok_or_else(date_overflow)?
-    } else if trimmed.eq_ignore_ascii_case("quarter") || trimmed.eq_ignore_ascii_case("quarters") {
-        let end_month = ((month - 1) / 3 + 1) * 3;
-        month_date(month_index(year, end_month), 31)?
-    } else if trimmed.eq_ignore_ascii_case("week") || trimmed.eq_ignore_ascii_case("weeks") {
-        let d = i64::from(days);
-        let sunday = d + (7 - iso_weekday(d));
-        i32::try_from(sunday).map_err(|_| date_overflow())?
-    } else {
-        exn::bail!(FunctionError::invalid_sql(format!(
+    let result = match TemporalUnit::parse(unit) {
+        Some(TemporalUnit::Month) => month_date(month_index(year, month), 31)?,
+        Some(TemporalUnit::Year) => checked_day(year, 12, 31).ok_or_else(date_overflow)?,
+        Some(TemporalUnit::Quarter) => {
+            let end_month = ((month - 1) / 3 + 1) * 3;
+            month_date(month_index(year, end_month), 31)?
+        }
+        Some(TemporalUnit::Week) => {
+            let d = i64::from(days);
+            let sunday = d + (7 - iso_weekday(d));
+            i32::try_from(sunday).map_err(|_| date_overflow())?
+        }
+        _ => exn::bail!(FunctionError::invalid_sql(format!(
             "Unsupported LAST_DAY unit '{unit}'"
-        )));
+        ))),
     };
     Ok(Date32(result))
 }
 
-pub fn eval_last_day(
+pub(crate) fn eval_last_day(
     args: &[&Vector],
     active: Option<&SelectivityVector>,
     out: &DataType,

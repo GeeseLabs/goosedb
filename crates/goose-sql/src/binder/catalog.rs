@@ -13,102 +13,52 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
 
 use crate::SqlError;
-use crate::syntax::catalog::CatalogCommand;
-pub use crate::syntax::catalog::ContextTarget;
-pub use crate::syntax::catalog::OptimizeKind;
-use crate::syntax::ddl::OptionValue;
+use crate::syntax::ast::CatalogCommand;
+use crate::syntax::ast::CatalogStatement;
+pub use crate::syntax::ast::ContextTarget;
+pub use crate::syntax::ast::OptimizeKind;
+use crate::syntax::ast::OptionValue;
 
 pub type ContextOptions = BTreeMap<String, String>;
 
-#[derive(Clone)]
-pub enum ContextStatement {
-    Use {
-        database: String,
-        namespace: Option<String>,
-    },
-    SetRecursionDepth(Option<u64>),
-    ShowRecursionDepth,
-    ShowDatabases,
-    ShowSchemas {
-        database: Option<String>,
-    },
-    ShowTablesFrom {
-        database: String,
-        namespace: Option<String>,
-    },
-    ShowViewsFrom {
-        database: String,
-        namespace: Option<String>,
-    },
-    RegisterTable {
-        name: Vec<String>,
-        location: String,
-    },
-    Optimize {
-        kind: OptimizeKind,
-        target: Option<ContextTarget<String>>,
-        options: ContextOptions,
-    },
-}
+pub type ContextStatement = CatalogStatement<ContextOptions, String, u64>;
 
-impl ContextStatement {
-    pub fn allowed_read_only(&self) -> bool {
-        matches!(
-            self,
-            Self::Use { .. }
-                | Self::SetRecursionDepth(_)
-                | Self::ShowRecursionDepth
-                | Self::ShowDatabases
-                | Self::ShowSchemas { .. }
-                | Self::ShowTablesFrom { .. }
-                | Self::ShowViewsFrom { .. }
-        )
-    }
-
-    pub fn result_schema(&self) -> Schema {
-        let text = |name| Field::new(name, DataType::Utf8, false);
-        let flag = |name| Field::new(name, DataType::Boolean, false);
-        let size = |name| Field::new(name, DataType::Int64, false);
-        Schema::new(match self {
-            Self::Use { .. } => vec![text("catalog"), text("schema")],
-            Self::SetRecursionDepth(_) | Self::ShowRecursionDepth => {
-                vec![Field::new("max_recursion_depth", DataType::UInt64, false)]
-            }
-            Self::ShowDatabases => vec![
-                text("name"),
-                text("kind"),
-                text("source"),
-                flag("read_only"),
-                flag("is_default"),
-            ],
-            Self::ShowSchemas { .. } => vec![text("catalog_name"), text("schema_name")],
-            Self::ShowViewsFrom { .. } => vec![text("view_name"), text("schema_name")],
-            Self::ShowTablesFrom { .. } => vec![text("table_name"), text("schema_name")],
-            Self::RegisterTable { .. } => vec![text("table_name"), text("table_uuid")],
-            Self::Optimize { .. } => vec![
-                text("target"),
-                text("kind"),
-                size("files_before"),
-                size("files_after"),
-                size("bytes_before"),
-                size("bytes_after"),
-                flag("dry_run"),
-            ],
-        })
-    }
-}
-
-impl fmt::Debug for ContextStatement {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ContextStatement([redacted])")
-    }
+pub fn context_statement_result_schema(statement: &ContextStatement) -> Schema {
+    let text = |name| Field::new(name, DataType::Utf8, false);
+    let flag = |name| Field::new(name, DataType::Boolean, false);
+    let size = |name| Field::new(name, DataType::Int64, false);
+    Schema::new(match statement {
+        ContextStatement::Use { .. } => vec![text("catalog"), text("schema")],
+        ContextStatement::SetRecursionDepth(_) | ContextStatement::ShowRecursionDepth => {
+            vec![Field::new("max_recursion_depth", DataType::UInt64, false)]
+        }
+        ContextStatement::ShowDatabases => vec![
+            text("name"),
+            text("kind"),
+            text("source"),
+            flag("read_only"),
+            flag("is_default"),
+        ],
+        ContextStatement::ShowSchemas { .. } => vec![text("catalog_name"), text("schema_name")],
+        ContextStatement::ShowViewsFrom { .. } => vec![text("view_name"), text("schema_name")],
+        ContextStatement::ShowTablesFrom { .. } => vec![text("table_name"), text("schema_name")],
+        ContextStatement::RegisterTable { .. } => vec![text("table_name"), text("table_uuid")],
+        ContextStatement::Optimize { .. } => vec![
+            text("target"),
+            text("kind"),
+            size("files_before"),
+            size("files_after"),
+            size("bytes_before"),
+            size("bytes_after"),
+            flag("dry_run"),
+        ],
+    })
 }
 
 fn catalog_name(id: crate::syntax::ast::Ident) -> exn::Result<String, SqlError> {
@@ -129,18 +79,18 @@ pub(crate) fn bind_catalog_command(
             database: catalog_name(database)?,
             namespace: namespace.map(catalog_name).transpose()?,
         },
-        CatalogCommand::SetRecursionDepth(value) => {
-            ContextStatement::SetRecursionDepth(
-                value
-                    .map(|s| {
-                        s.parse().map_err(|_| SqlError::new(
-                goose_ir::ErrorCode::InvalidRequest,
-                "Invalid max_recursion_depth: expected a nonnegative 64-bit integer",
-            ))
+        CatalogCommand::SetRecursionDepth(value) => ContextStatement::SetRecursionDepth(
+            value
+                .map(|s| {
+                    s.parse().map_err(|_| {
+                        SqlError::new(
+                            goose_ir::ErrorCode::InvalidRequest,
+                            "Invalid max_recursion_depth: expected a nonnegative 64-bit integer",
+                        )
                     })
-                    .transpose()?,
-            )
-        }
+                })
+                .transpose()?,
+        ),
         CatalogCommand::ShowRecursionDepth => ContextStatement::ShowRecursionDepth,
         CatalogCommand::ShowDatabases => ContextStatement::ShowDatabases,
         CatalogCommand::ShowSchemas { database } => ContextStatement::ShowSchemas {
@@ -210,7 +160,7 @@ pub(crate) fn bind_catalog_command(
 
 /// Compatibility API for callers that only inspect catalog statements.
 pub fn parse_context_sql(sql: &str) -> exn::Result<Option<ContextStatement>, SqlError> {
-    crate::syntax::parser::catalog_command(sql)?
+    crate::syntax::catalog_command(sql)?
         .map(bind_catalog_command)
         .transpose()
         .map_err(|e| super::locate_error(sql, e))

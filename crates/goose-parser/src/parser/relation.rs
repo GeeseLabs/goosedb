@@ -12,20 +12,52 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use nom::Parser;
+use nom_rule::rule;
+
+use super::NameRole;
+use super::expr;
+use super::expression;
+use super::ident;
+use super::input::Grammar;
+use super::input::Parsed;
+use super::input::comma1;
+use super::input::enclosed_list;
+use super::input::match_text;
+use super::input::production;
+use super::input::token_if;
+use super::name;
+use super::name_token;
+use super::pratt::Precedence;
 use super::query::expressions;
 use super::query::modifiers;
 use super::query::order;
 use super::query::query;
 use super::query::set_tail;
-use super::*;
+use super::query_start;
+use crate::ast::ExprWithAlias;
+use crate::ast::Ident;
+use crate::ast::Join;
+use crate::ast::JoinConstraint;
+use crate::ast::JoinKind;
+use crate::ast::JoinOperator;
+use crate::ast::NullInclusion;
+use crate::ast::PivotValueSource;
+use crate::ast::Query;
+use crate::ast::SetExpr;
+use crate::ast::TableAlias;
+use crate::ast::TableFactor;
+use crate::ast::TableSample;
+use crate::ast::TableSampleMethod;
+use crate::ast::TableSampleQuantity;
+use crate::ast::TableSampleUnit;
+use crate::ast::TableVersion;
+use crate::ast::TableWithJoins;
+use crate::lexer::Kind;
 
-fn alias_columns(i: Grammar<'_>) -> Parsed<'_, Vec<TableAliasColumnDef>> {
+fn alias_columns(i: Grammar<'_>) -> Parsed<'_, Vec<Ident>> {
     rule! {"(" ~ ^#comma1(ident,true) ~ ^")"}
-        .map(|(_, v, _)| {
-            v.into_iter()
-                .map(|name| TableAliasColumnDef { name })
-                .collect()
-        })
+        .map(|(_, v, _)| v)
         .parse(i)
 }
 pub(super) fn table_alias(i: Grammar<'_>) -> Parsed<'_, TableAlias> {
@@ -94,8 +126,7 @@ fn named_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
         "Expected a quoted path",
     )
     .map(|t| Ident::with_quote('\'', t.value()).into());
-    let args = enclosed_list("(", ")", expression::function_argument, true)
-        .map(|args| TableFunctionArgs { args });
+    let args = enclosed_list("(", ")", expression::function_argument, true);
     let version_keyword = || rule! {"VERSION" | "SYSTEM_VERSION"};
     let timestamp_keyword = || rule! {"TIMESTAMP" | "SYSTEM_TIME"};
     let for_version = rule! {"FOR" ~ #version_keyword() ~ ^"AS" ~ ^"OF" ~ ^#expr}
@@ -185,7 +216,7 @@ fn pivot_suffix(i: Grammar<'_>) -> Parsed<'_, RelationSuffix> {
         Box::new(move |table| TableFactor::Pivot {
             table: Box::new(table),
             aggregate_functions,
-            value_column: vec![value],
+            value_column: Box::new(value),
             value_source,
             alias,
         }),
@@ -249,86 +280,71 @@ fn asof(i: Grammar<'_>) -> Parsed<'_, Join> {
     let post = rule! {"ASOF" ~ (#left() | #inner)?}.map(|(_, side)| side);
     let cond = rule! {"MATCH_CONDITION" ~ ^"(" ~ ^#expr ~ ^")"}.map(|(_, _, v, _)| v);
     let on = rule! {"ON" ~ ^#expr}.map(|(_, v)| v);
-    let (rest, (side, _, relation, cond, on)) =
+    let (rest, (side, _, relation, match_condition, on)) =
         rule! {(#pre | #post) ~ ^"JOIN" ~ ^#relation ~ #cond? ~ #on?}.parse(i)?;
-    let (match_condition, constraint) = match (side, cond, on) {
-        (None, Some(c), on) => (c, on.map_or(JoinConstraint::None, JoinConstraint::On)),
-        (side, cond, on) => {
-            let expr = match (cond, on) {
-                (Some(c), Some(o)) => ExprKind::BinaryOp {
-                    left: Box::new(c),
-                    op: BinaryOperator::And,
-                    right: Box::new(o),
-                }
-                .into(),
-                (Some(e), None) | (None, Some(e)) => e,
-                _ => {
-                    return Err(nom::Err::Failure(
-                        rest.error("ASOF requires a match condition"),
-                    ));
-                }
-            };
-            (
-                ExprKind::Value(Value::Boolean(side.unwrap_or(false)).into()).into(),
-                JoinConstraint::On(expr),
-            )
-        }
-    };
+    if match_condition.is_none() && on.is_none() {
+        return Err(nom::Err::Failure(
+            rest.error("ASOF requires a match condition"),
+        ));
+    }
+    let left = side.unwrap_or(match_condition.is_some());
     Ok((
         rest,
         Join {
             relation,
             join_operator: JoinOperator::AsOf {
+                left,
                 match_condition,
-                constraint,
+                on,
             },
         },
     ))
 }
 fn join(i: Grammar<'_>) -> Parsed<'_, Join> {
-    type JoinKind = fn(JoinConstraint) -> JoinOperator;
-    let left = rule! {"LEFT" ~ ("SEMI"|"ANTI"|"OUTER")?}.map(|(_, mode)| match mode {
-        Some(t) if t.word("SEMI") => JoinOperator::LeftSemi as JoinKind,
-        Some(t) if t.word("ANTI") => JoinOperator::LeftAnti,
-        Some(_) => JoinOperator::LeftOuter,
-        None => JoinOperator::Left,
+    let left = rule! {"LEFT" ~ ("SEMI"|"ANTI"|"OUTER")?}.map(|(_, mode)| {
+        Some(match mode {
+            Some(t) if t.word("SEMI") => JoinKind::LeftSemi,
+            Some(t) if t.word("ANTI") => JoinKind::LeftAnti,
+            _ => JoinKind::LeftOuter,
+        })
     });
-    let right = rule! {"RIGHT" ~ "OUTER"?}.map(|(_, outer)| {
-        if outer.is_some() {
-            JoinOperator::RightOuter as JoinKind
-        } else {
-            JoinOperator::Right
-        }
-    });
-    let full = rule! {"FULL" ~ "OUTER"?}.map(|_| JoinOperator::FullOuter as JoinKind);
+    let right = rule! {"RIGHT" ~ "OUTER"?}.map(|_| Some(JoinKind::RightOuter));
+    let full = rule! {"FULL" ~ "OUTER"?}.map(|_| Some(JoinKind::FullOuter));
     let simple = rule! {"INNER"|"CROSS"|"SEMI"|"ANTI"}.map(|t| {
-        if t.word("INNER") {
-            JoinOperator::Inner as JoinKind
-        } else if t.word("CROSS") {
-            JoinOperator::CrossJoin
+        if t.word("CROSS") {
+            None
+        } else if t.word("INNER") {
+            Some(JoinKind::Inner)
         } else if t.word("SEMI") {
-            JoinOperator::Semi
+            Some(JoinKind::LeftSemi)
         } else {
-            JoinOperator::Anti
+            Some(JoinKind::LeftAnti)
         }
     });
-    let plain = rule! {&"JOIN"}.map(|_| JoinOperator::Join as JoinKind);
+    let plain = rule! {&"JOIN"}.map(|_| Some(JoinKind::Inner));
     let kind = rule! {#left | #right | #full | #simple | #plain};
     let on = rule! {"ON" ~ ^#expr}.map(|(_, v)| JoinConstraint::On(v));
     let using = rule! {"USING" ~ ^"(" ~ ^#comma1(name,true) ~ ^")"}
         .map(|(_, _, v, _)| JoinConstraint::Using(v));
-    let (rest, (natural, make, _, relation)) =
+    let (rest, (natural, kind, _, relation)) =
         rule! {"NATURAL"? ~ #kind ~ ^"JOIN" ~ ^#relation}.parse(i)?;
     let (rest, constraint) = if natural.is_some() {
-        (rest, JoinConstraint::Natural)
+        (rest, Some(JoinConstraint::Natural))
     } else {
-        let (rest, constraint) = rule! {(#on | #using)?}.parse(rest)?;
-        (rest, constraint.unwrap_or(JoinConstraint::None))
+        rule! {(#on | #using)?}.parse(rest)?
     };
-    let join_operator = make(constraint);
-    if let Err(message) = join_operator.validate_constraint() {
-        return Err(nom::Err::Failure(rest.error(message)));
-    }
+    let join_operator = match (kind, constraint) {
+        (None, None) => JoinOperator::Cross,
+        (None, Some(_)) => {
+            return Err(nom::Err::Failure(
+                rest.error("CROSS JOIN does not accept NATURAL, ON or USING"),
+            ));
+        }
+        (Some(kind), Some(constraint)) => JoinOperator::Regular { kind, constraint },
+        (Some(_), None) => {
+            return Err(nom::Err::Failure(rest.error("JOIN requires ON or USING")));
+        }
+    };
     Ok((
         rest,
         Join {

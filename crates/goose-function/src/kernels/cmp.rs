@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cmp::Ordering;
+//! Comparison, logical, DISTINCT, and NULL predicate evaluation kernels.
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -24,14 +24,30 @@ use goose_vector::bitmap::combine_nulls;
 use goose_vector::buffer::MutableBuffer;
 use goose_vector::error::VectorError;
 use goose_vector::eval_memory::EvalScratchGuard;
-use goose_vector::vector::DictionaryVector;
 use goose_vector::vector::FlatVector;
 use goose_vector::vector::StringView;
 use goose_vector::vector::Vector;
 
-use crate::kernels::arith::Coefficients;
+use crate::error::FunctionError;
+use crate::kernels::arith::eval_binary;
 use crate::kernels::arith::flatten_dictionary;
 use crate::kernels::cast::cast_vector_with_active;
+use crate::kernels::cmp_words::FloatValues;
+use crate::kernels::cmp_words::byte_lane;
+use crate::kernels::cmp_words::combine_three_nulls;
+use crate::kernels::cmp_words::compare_constants;
+use crate::kernels::cmp_words::comparison_codes;
+use crate::kernels::cmp_words::eval_encoded_order;
+use crate::kernels::cmp_words::eval_masked_words;
+use crate::kernels::cmp_words::eval_order_words;
+use crate::kernels::cmp_words::eval_prim_pair_words;
+use crate::kernels::cmp_words::eval_prim_slice_words;
+use crate::kernels::cmp_words::eval_sparse_mask_bits;
+use crate::kernels::cmp_words::map_dictionary_bits;
+use crate::kernels::cmp_words::map_dictionary_selection;
+use crate::kernels::cmp_words::op_matches_ord;
+use crate::kernels::decimal_arith::Coefficients;
+use crate::kernels::eval_unary_not;
 
 /// Selects active rows that equal `expected`; SQL NULL matches neither truth value.
 pub fn select_boolean(
@@ -92,19 +108,6 @@ pub fn select_boolean(
             }
             Ok(SelectivityVector::from_bitmap(matches.freeze()))
         }
-    }
-}
-
-#[inline]
-fn op_matches_ord(op: BinaryOp, ord: Ordering) -> bool {
-    match op {
-        BinaryOp::Eq => ord.is_eq(),
-        BinaryOp::NotEq => ord.is_ne(),
-        BinaryOp::Lt => ord.is_lt(),
-        BinaryOp::LtEq => ord.is_le(),
-        BinaryOp::Gt => ord.is_gt(),
-        BinaryOp::GtEq => ord.is_ge(),
-        _ => false,
     }
 }
 
@@ -205,19 +208,6 @@ pub(super) fn eval_logical(
     Ok(Vector::Flat(FlatVector::Boolean { values, nulls }))
 }
 
-fn compare_constants(
-    lhs: &ScalarValue,
-    op: BinaryOp,
-    rhs: &ScalarValue,
-) -> Result<bool, VectorError> {
-    if let Some(order) = lhs.sql_partial_cmp(rhs) {
-        return Ok(op_matches_ord(op, order));
-    }
-    Err(VectorError::type_mismatch(format!(
-        "Cannot compare {lhs:?} and {rhs:?}"
-    )))
-}
-
 pub fn eval_comparison(
     lhs: &Vector,
     op: BinaryOp,
@@ -252,6 +242,7 @@ pub fn eval_comparison_with_active(
 }
 
 /// Evaluates comparison directly into a `SelectivityVector` without allocating a Boolean Vector.
+#[cfg(feature = "test-utils")]
 pub fn eval_cmp_selection(
     lhs: &Vector,
     op: BinaryOp,
@@ -321,557 +312,6 @@ pub fn eval_cmp_selection_with_active(
         (None, _) => bm,
     };
     Ok(SelectivityVector::from_bitmap(selected))
-}
-
-fn map_dictionary_bits(d: &DictionaryVector, active: Option<&Bitmap>, bits: &Bitmap) -> Bitmap {
-    let indices = d.indices.as_slice();
-    eval_masked_words(
-        indices.len(),
-        active,
-        d.nulls.as_ref(),
-        None,
-        |start, _, mask| {
-            eval_sparse_mask_bits(mask, |bit| bits.is_set(indices[start + bit] as usize))
-        },
-    )
-}
-
-fn map_dictionary_selection(
-    d: &DictionaryVector,
-    active: Option<&Bitmap>,
-    selected: &SelectivityVector,
-) -> SelectivityVector {
-    let len = d.indices.len();
-    if selected.is_empty_selection() {
-        return SelectivityVector::empty(len);
-    }
-    match selected.bitmap() {
-        None => combine_nulls(active, d.nulls.as_ref()).map_or_else(
-            || SelectivityVector::all(len),
-            SelectivityVector::from_bitmap,
-        ),
-        Some(bits) => SelectivityVector::from_bitmap(map_dictionary_bits(d, active, bits)),
-    }
-}
-
-// Fixed-point and wide integer/float comparisons read the original operands directly.
-fn comparison_codes(
-    d: &DictionaryVector,
-    active: Option<&Bitmap>,
-    target: &DataType,
-    exact_float_mix: bool,
-) -> Option<Bitmap> {
-    if exact_float_mix
-        || matches!(target, DataType::Decimal(..))
-        || d.values.data_type().widens_to(target)
-    {
-        None
-    } else {
-        Some(d.active_codes(active).1)
-    }
-}
-
-/// Evaluate a scalar BETWEEN predicate before allocating a filter selection.
-pub fn constant_matches_between(
-    c: &goose_vector::ConstantVector,
-    low: &ScalarValue,
-    high: &ScalarValue,
-) -> exn::Result<bool, VectorError> {
-    if c.value().is_null() || low.is_null() || high.is_null() {
-        return Ok(false);
-    }
-    let ge = compare_constants(c.value(), BinaryOp::GtEq, low)?;
-    let le = compare_constants(c.value(), BinaryOp::LtEq, high)?;
-    Ok(ge && le)
-}
-
-fn between_entries(bytes: usize) -> exn::Result<Option<EvalScratchGuard>, VectorError> {
-    let mut entries = EvalScratchGuard::default();
-    match entries.try_reserve_total(bytes) {
-        Ok(()) => Ok(Some(entries)),
-        Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-/// Fused single-pass `vec BETWEEN low AND high` selection evaluation using 64-bit word loops
-/// and active-word short-circuiting.
-pub fn eval_between_selection(
-    vec: &Vector,
-    low: &ScalarValue,
-    high: &ScalarValue,
-    active: Option<&SelectivityVector>,
-) -> exn::Result<SelectivityVector, VectorError> {
-    let len = vec.len();
-    if len == 0 {
-        return Ok(SelectivityVector::all(0));
-    }
-    if let Some(act) = active {
-        assert_eq!(act.len(), len);
-        if act.is_empty_selection() {
-            return Ok(SelectivityVector::empty(len));
-        }
-    }
-    if low.is_null() || high.is_null() {
-        return Ok(SelectivityVector::empty(len));
-    }
-
-    if let Vector::Constant(c) = vec {
-        return if !constant_matches_between(c, low, high)? {
-            Ok(SelectivityVector::empty(len))
-        } else if let Some(act) = active {
-            Ok(act.clone())
-        } else {
-            Ok(SelectivityVector::all(len))
-        };
-    }
-
-    // Compare in the stored coefficient domain only if both bounds are exactly representable.
-    if let Vector::Flat(FlatVector::Decimal128 { values, nulls, .. }) = vec {
-        let bound = |v: &ScalarValue| {
-            goose_ir::decimal::coefficient(v)?;
-            let cast = v.cast_to(&vec.data_type()).ok()?;
-            if v.sql_partial_cmp(&cast)? != Ordering::Equal {
-                return None;
-            }
-            if let ScalarValue::Decimal128(x, ..) = cast {
-                Some(x)
-            } else {
-                None
-            }
-        };
-        if let (Some(lo), Some(hi)) = (bound(low), bound(high)) {
-            let mask = eval_prim_slice_words(
-                values.as_slice(),
-                active.and_then(|s| s.bitmap()),
-                nulls.as_ref(),
-                true,
-                |v| v >= lo && v <= hi,
-            );
-            return Ok(SelectivityVector::from_bitmap(mask));
-        }
-    }
-
-    let norm_i32 = |v: &ScalarValue| match (vec.data_type(), v) {
-        (DataType::Int32, ScalarValue::Int64(x)) => i32::try_from(*x).ok().map(ScalarValue::Int32),
-        _ => None,
-    };
-    let (lo, hi) = (norm_i32(low), norm_i32(high));
-    let (lo_norm, hi_norm) = (lo.as_ref().unwrap_or(low), hi.as_ref().unwrap_or(high));
-
-    let dt1 = DataType::super_type(&vec.data_type(), &lo_norm.data_type()).ok_or_else(|| {
-        VectorError::type_mismatch(format!(
-            "Cannot compare {:?} and {:?}",
-            vec.data_type(),
-            lo_norm.data_type()
-        ))
-    })?;
-    let dt = DataType::super_type(&dt1, &hi_norm.data_type()).ok_or_else(|| {
-        VectorError::type_mismatch(format!(
-            "Cannot compare {:?} and {:?}",
-            dt1,
-            hi_norm.data_type()
-        ))
-    })?;
-
-    let is_fast_prim = !crate::common_type::needs_exact_bounds(
-        &dt,
-        [&vec.data_type(), &lo_norm.data_type(), &hi_norm.data_type()],
-    ) && matches!(
-        dt,
-        DataType::Int32
-            | DataType::Date32
-            | DataType::Int64
-            | DataType::TimestampMicros
-            | DataType::Float32
-            | DataType::Float64
-    );
-
-    if !is_fast_prim {
-        if let Vector::Dictionary(d) = vec
-            && d.values.data_type() == dt
-            && low.data_type() == dt
-            && high.data_type() == dt
-        {
-            let mask = active.and_then(SelectivityVector::bitmap);
-            if !d.values.is_empty()
-                && d.values.len() <= active.map_or(len, SelectivityVector::active_count)
-                && let Some(_entries) =
-                    between_entries(d.values.len().div_ceil(64) * size_of::<u64>())?
-                && let Ok(selected) = eval_between_selection(&d.values.to_vector(), low, high, None)
-            {
-                return Ok(map_dictionary_selection(d, mask, &selected));
-            }
-            // Same-type lanes need no coercion. Check both bounds while the
-            // lane is borrowed so a second full selection is unnecessary.
-            let in_range =
-                |row| match (low, high) {
-                    (ScalarValue::Utf8(lo), ScalarValue::Utf8(hi)) => byte_lane(vec, row)
-                        .is_some_and(|v| lo.as_bytes() <= v && v <= hi.as_bytes()),
-                    (ScalarValue::Binary(lo), ScalarValue::Binary(hi)) => byte_lane(vec, row)
-                        .is_some_and(|v| lo.as_slice() <= v && v <= hi.as_slice()),
-                    (ScalarValue::Variant(lo), ScalarValue::Variant(hi)) => vec
-                        .variant_at(row)
-                        .is_some_and(|v| lo.as_ref() <= v && v <= hi.as_ref()),
-                    _ => {
-                        let value = vec.get_scalar(row);
-                        value.sql_partial_cmp(low).is_some_and(Ordering::is_ge)
-                            && value.sql_partial_cmp(high).is_some_and(Ordering::is_le)
-                    }
-                };
-            let hits = eval_masked_words(len, mask, None, None, |start, _, bits| {
-                eval_sparse_mask_bits(bits, |bit| in_range(start + bit))
-            });
-            return Ok(SelectivityVector::from_bitmap(hits));
-        }
-        // The lower selection stays live while the upper predicate runs.
-        let mut scratch = EvalScratchGuard::default();
-        scratch.try_reserve_total(len.div_ceil(64) * size_of::<u64>())?;
-        let s1 = eval_cmp_selection_with_active(
-            vec,
-            BinaryOp::GtEq,
-            &Vector::new_constant(low.clone(), len),
-            active,
-        )?;
-        if s1.active_count() == 0 {
-            return Ok(s1);
-        }
-        return eval_cmp_selection_with_active(
-            vec,
-            BinaryOp::LtEq,
-            &Vector::new_constant(high.clone(), len),
-            Some(&s1),
-        );
-    }
-
-    let lo_cast = lo_norm.cast_to(&dt).map_err(VectorError::from)?;
-    let hi_cast = hi_norm.cast_to(&dt).map_err(VectorError::from)?;
-    if let Vector::Dictionary(d) = vec
-        && !d.values.is_empty()
-        && d.values.len() <= active.map_or(len, SelectivityVector::active_count)
-    {
-        let mask = active.and_then(SelectivityVector::bitmap);
-        let entry_bits = d.values.len().div_ceil(64) * size_of::<u64>();
-        let needs_codes = !d.values.data_type().widens_to(&dt);
-        let mut bytes = entry_bits * (1 + usize::from(needs_codes));
-        if needs_codes && d.nulls.is_some() && mask.is_some() {
-            bytes = bytes.saturating_add(len.div_ceil(64) * size_of::<u64>());
-        }
-        if let Some(_entries) = between_entries(bytes)? {
-            let codes = comparison_codes(d, mask, &dt, false).map(SelectivityVector::from_bitmap);
-            let values_vec = d.values.to_vector();
-            if let Ok(selected) =
-                eval_between_selection(&values_vec, &lo_cast, &hi_cast, codes.as_ref())
-            {
-                return Ok(map_dictionary_selection(d, mask, &selected));
-            }
-        }
-        // Borrow lanes if the entry masks did not fit, or retry a failed
-        // conversion in row order to report the first failing input.
-    }
-    let active_bm = active.and_then(SelectivityVector::bitmap);
-    let mut cast_scratch = EvalScratchGuard::default();
-    let casted;
-    let input = if vec.data_type() == dt {
-        vec
-    } else {
-        cast_scratch.try_reserve_total(vec.cast_workspace(&dt, active_bm.is_some()))?;
-        casted = cast_vector_with_active(vec, active_bm, &dt, false)?;
-        &casted
-    };
-    let (v_flat, dictionary) = match input {
-        Vector::Flat(f) => (f, None),
-        Vector::Dictionary(d) => (d.values.as_ref(), Some(d)),
-        Vector::Constant(c) if c.value().is_null() => return Ok(SelectivityVector::empty(len)),
-        Vector::Constant(_) => unreachable!("non-null broadcast handled before coercion"),
-    };
-    macro_rules! between_prim {
-        ($vals:expr, $nulls:expr, $ty:ty, $lo:expr, $hi:expr, $key:path) => {{
-            let lo: $ty = $lo;
-            let hi: $ty = $hi;
-            let (lo, hi) = ($key(lo), $key(hi));
-            if lo > hi {
-                return Ok(SelectivityVector::empty(len));
-            }
-            let in_range = |v| {
-                let value = $key(v);
-                value >= lo && value <= hi
-            };
-            let bm = if let Some(d) = dictionary {
-                eval_masked_words(len, active_bm, d.nulls.as_ref(), None, |start, _, mask| {
-                    eval_sparse_mask_bits(mask, |bit| {
-                        let code = d.indices[start + bit] as usize;
-                        $nulls.as_ref().is_none_or(|valid| valid.is_set(code))
-                            && in_range($vals[code])
-                    })
-                })
-            } else {
-                eval_prim_slice_words($vals.as_slice(), active_bm, $nulls.as_ref(), true, in_range)
-            };
-            Ok(SelectivityVector::from_bitmap(bm))
-        }};
-    }
-
-    macroweave::splice!(
-        (Variant, Prim, Key) in [
-            (Int32, i32, std::convert::identity),
-            (Date32, i32, std::convert::identity),
-            (Int64, i64, std::convert::identity),
-            (TimestampMicros, i64, std::convert::identity),
-            (Float32, f32, goose_vector::OrderedF32),
-            (Float64, f64, goose_vector::OrderedF64),
-        ] {
-            match (v_flat, &lo_cast, &hi_cast) {
-                #(
-                    (
-                        FlatVector::Variant { values, nulls },
-                        ScalarValue::Variant(lo),
-                        ScalarValue::Variant(hi),
-                    ) => between_prim!(values, nulls, Prim, *lo, *hi, Key),
-                )*
-                _ => unreachable!(),
-            }
-        }
-    )
-}
-
-#[inline]
-fn eval_masked_words(
-    len: usize,
-    active_bm: Option<&Bitmap>,
-    left: Option<&Bitmap>,
-    right: Option<&Bitmap>,
-    mut eval_chunk: impl FnMut(usize, usize, u64) -> u64,
-) -> Bitmap {
-    let num_words = len.div_ceil(64);
-    let mut words = MutableBuffer::<u64>::with_capacity(num_words);
-    for w_idx in 0..num_words {
-        let start = w_idx * 64;
-        let end = (start + 64).min(len);
-        let bits = end - start;
-        let full_mask = if bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
-        let base_mask = full_mask
-            & active_bm.map_or(u64::MAX, |m| m.get_word(w_idx))
-            & left.map_or(u64::MAX, |m| m.get_word(w_idx))
-            & right.map_or(u64::MAX, |m| m.get_word(w_idx));
-        if base_mask == 0 {
-            words.push(0);
-            continue;
-        }
-        words.push(eval_chunk(start, end, base_mask) & base_mask);
-    }
-    Bitmap::from_raw_words(words.freeze(), len)
-}
-
-#[inline]
-fn eval_sparse_mask_bits(mut mask: u64, mut pred: impl FnMut(usize) -> bool) -> u64 {
-    let mut out = 0u64;
-    while mask != 0 {
-        let bit = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        out |= u64::from(pred(bit)) << bit;
-    }
-    out
-}
-
-/// Packs 64 `{0, 1}` bytes into a 64-bit word (lane `i` -> bit `i`) without branches or
-/// variable shifts, allowing LLVM to auto-vectorize the upstream 64-lane comparison loop.
-#[inline(always)]
-fn pack_bool64(flags: &[u8; 64]) -> u64 {
-    const PACK_MUL: u64 = 0x0102_0408_1020_4080;
-    let chunks = flags.as_chunks::<8>().0;
-    let b0 = u64::from_le_bytes(chunks[0]).wrapping_mul(PACK_MUL) >> 56;
-    let b1 = u64::from_le_bytes(chunks[1]).wrapping_mul(PACK_MUL) >> 56;
-    let b2 = u64::from_le_bytes(chunks[2]).wrapping_mul(PACK_MUL) >> 56;
-    let b3 = u64::from_le_bytes(chunks[3]).wrapping_mul(PACK_MUL) >> 56;
-    let b4 = u64::from_le_bytes(chunks[4]).wrapping_mul(PACK_MUL) >> 56;
-    let b5 = u64::from_le_bytes(chunks[5]).wrapping_mul(PACK_MUL) >> 56;
-    let b6 = u64::from_le_bytes(chunks[6]).wrapping_mul(PACK_MUL) >> 56;
-    let b7 = u64::from_le_bytes(chunks[7]).wrapping_mul(PACK_MUL) >> 56;
-    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
-}
-
-#[inline]
-fn eval_prim_slice_words<T: Copy>(
-    vals: &[T],
-    active_bm: Option<&Bitmap>,
-    nulls_bm: Option<&Bitmap>,
-    fuse_nulls: bool,
-    mut pred: impl FnMut(T) -> bool,
-) -> Bitmap {
-    eval_masked_words(
-        vals.len(),
-        active_bm,
-        if fuse_nulls { nulls_bm } else { None },
-        None,
-        |start, end, _| {
-            let slice = &vals[start..end];
-            if let Ok(chunk) = <&[T; 64]>::try_from(slice) {
-                let mut flags = [0u8; 64];
-                for i in 0..64 {
-                    flags[i] = u8::from(pred(chunk[i]));
-                }
-                return pack_bool64(&flags);
-            }
-            let mut word = 0u64;
-            for (bit, &v) in slice.iter().enumerate() {
-                word |= u64::from(pred(v)) << bit;
-            }
-            word
-        },
-    )
-}
-
-#[inline]
-fn eval_prim_pair_words<T: Copy>(
-    l_vals: &[T],
-    r_vals: &[T],
-    active_bm: Option<&Bitmap>,
-    left: Option<&Bitmap>,
-    right: Option<&Bitmap>,
-    mut pred: impl FnMut(T, T) -> bool,
-) -> Bitmap {
-    eval_masked_words(l_vals.len(), active_bm, left, right, |start, end, _| {
-        let ls = &l_vals[start..end];
-        let rs = &r_vals[start..end];
-        if let (Ok(lc), Ok(rc)) = (<&[T; 64]>::try_from(ls), <&[T; 64]>::try_from(rs)) {
-            let mut flags = [0u8; 64];
-            for i in 0..64 {
-                flags[i] = u8::from(pred(lc[i], rc[i]));
-            }
-            return pack_bool64(&flags);
-        }
-        let mut word = 0u64;
-        for (bit, (&lv, &rv)) in ls.iter().zip(rs.iter()).enumerate() {
-            word |= u64::from(pred(lv, rv)) << bit;
-        }
-        word
-    })
-}
-
-pub(super) enum FloatValues<'a> {
-    Float32(&'a [f32]),
-    Float64(&'a [f64]),
-    Constant(f64),
-}
-
-impl<'a> FloatValues<'a> {
-    pub(super) fn new(vector: &'a Vector) -> Option<Self> {
-        match vector {
-            Vector::Flat(FlatVector::Float32 { values, .. }) => {
-                Some(Self::Float32(values.as_slice()))
-            }
-            Vector::Flat(FlatVector::Float64 { values, .. }) => {
-                Some(Self::Float64(values.as_slice()))
-            }
-            Vector::Constant(c) => match *c.value() {
-                ScalarValue::Float32(v) => Some(Self::Constant(f64::from(v))),
-                ScalarValue::Float64(v) => Some(Self::Constant(v)),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    pub(super) fn get(&self, row: usize) -> f64 {
-        match self {
-            Self::Float32(values) => f64::from(values[row]),
-            Self::Float64(values) => values[row],
-            Self::Constant(value) => *value,
-        }
-    }
-}
-
-fn eval_order_words(
-    len: usize,
-    active: Option<&Bitmap>,
-    left: Option<&Bitmap>,
-    right: Option<&Bitmap>,
-    op: BinaryOp,
-    mut compare: impl FnMut(usize) -> Option<Ordering>,
-) -> Bitmap {
-    eval_masked_words(len, active, left, right, |start, _, mask| {
-        eval_sparse_mask_bits(mask, |i| {
-            compare(start + i).is_some_and(|o| op_matches_ord(op, o))
-        })
-    })
-}
-
-pub(super) fn byte_lane(input: &Vector, row: usize) -> Option<&[u8]> {
-    Some(match input.decoded_row(row)? {
-        goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i) => {
-            views[i].as_bytes(buffers)
-        }
-        goose_vector::DecodedRow::Flat(FlatVector::Binary { views, buffers, .. }, i) => {
-            views[i].0.as_bytes(buffers)
-        }
-        goose_vector::DecodedRow::Constant(ScalarValue::Utf8(s)) => s.as_bytes(),
-        goose_vector::DecodedRow::Constant(ScalarValue::Binary(b)) => b.as_slice(),
-        _ => unreachable!(),
-    })
-}
-
-// Only a projected Boolean needs a separate validity bitmap. Selection
-// loops intersect the active and operand words directly in eval_masked_words.
-fn combine_three_nulls(
-    a: Option<&Bitmap>,
-    b: Option<&Bitmap>,
-    c: Option<&Bitmap>,
-) -> Option<Bitmap> {
-    match (a, b, c) {
-        (None, None, None) => None,
-        (Some(x), None, None) | (None, Some(x), None) | (None, None, Some(x)) => Some(x.clone()),
-        (Some(x), Some(y), None) | (Some(x), None, Some(y)) | (None, Some(x), Some(y)) => {
-            Some(x.bitwise_and(y))
-        }
-        (Some(x), Some(y), Some(z)) => {
-            let len = x.len();
-            let nw = x.num_words();
-            let mut words = MutableBuffer::<u64>::with_capacity(nw);
-            for i in 0..nw {
-                words.push(x.get_word(i) & y.get_word(i) & z.get_word(i));
-            }
-            Some(Bitmap::from_raw_words(words.freeze(), len))
-        }
-    }
-}
-
-fn eval_encoded_order(
-    lhs: &Vector,
-    op: BinaryOp,
-    rhs: &Vector,
-    active: Option<&Bitmap>,
-    fuse_nulls_and_active: bool,
-    compare: impl FnMut(usize) -> Option<Ordering>,
-) -> (Bitmap, Option<Bitmap>) {
-    let len = lhs.len();
-    let bits = eval_order_words(len, active, None, None, op, compare);
-    let valid = if fuse_nulls_and_active {
-        None
-    } else if !lhs.may_have_nulls() && !rhs.may_have_nulls() {
-        active.cloned()
-    } else {
-        // Construct combined validity (including active selection) in a single bitmap
-        // directly from borrowed lanes so encoded operands never allocate extra bitmaps
-        // alongside `bits` and the combined result.
-        let mut out = MutableBitmap::with_capacity(len);
-        let mut any_null = false;
-        for row in 0..len {
-            let v = active.is_none_or(|mask| mask.is_set(row))
-                && lhs.decoded_row(row).is_some()
-                && rhs.decoded_row(row).is_some();
-            if !v {
-                any_null = true;
-            }
-            out.push(v);
-        }
-        any_null.then(|| out.freeze())
-    };
-    (bits, valid)
 }
 
 fn eval_cmp_bitmaps_inner(
@@ -951,7 +391,7 @@ fn eval_cmp_bitmaps_inner(
                 );
                 let entry_scratch =
                     entry_bits.saturating_mul(1 + usize::from(needs_codes) + entry_nulls);
-                let mut payload = goose_vector::eval_memory::EvalScratchGuard::default();
+                let mut payload = EvalScratchGuard::default();
                 let admitted = payload
                     .try_reserve_total(scalar_payload.saturating_add(entry_scratch))
                     .is_ok();
@@ -1746,4 +1186,221 @@ pub fn eval_is_null(vec: &Vector, negated: bool) -> Vector {
             })
         }
     }
+}
+
+/// Evaluates comparison (`=`, `!=`, `<`, `<=`, `>`, `>=`) and logical (`AND`, `OR`) ops.
+///
+/// Comparisons and boolean logic are infallible across concrete types and preserve
+/// word-level/SIMD fast paths; when `active` is empty we short-circuit in O(1).
+pub(crate) fn eval_cmp_or_logic(
+    op: BinaryOp,
+    lhs: &Vector,
+    rhs: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<Vector, FunctionError> {
+    if lhs.is_empty() || active.is_some_and(|s| s.active_count() == 0) {
+        return Ok(Vector::new_null(DataType::Boolean, lhs.len()));
+    }
+    let mask = active.and_then(SelectivityVector::bitmap);
+    if op.is_comparison() {
+        return eval_comparison_with_active(lhs, op, rhs, mask).map_err(FunctionError::from_vector);
+    }
+    eval_binary(lhs, op, rhs)
+        .and_then(|v| v.with_active_rows(mask))
+        .map_err(FunctionError::from_vector)
+}
+
+/// Evaluates unary boolean `NOT`.
+pub(crate) fn eval_not(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<Vector, FunctionError> {
+    if arg.is_empty() || active.is_some_and(|s| s.active_count() == 0) {
+        return Ok(Vector::new_null(DataType::Boolean, arg.len()));
+    }
+    eval_unary_not(arg)
+        .and_then(|v| v.with_active_rows(active.and_then(SelectivityVector::bitmap)))
+        .map_err(FunctionError::from_vector)
+}
+
+fn constant_not_distinct(
+    left: &ScalarValue,
+    right: &ScalarValue,
+) -> exn::Result<bool, FunctionError> {
+    if left.is_null() || right.is_null() {
+        return Ok(left.is_null() && right.is_null());
+    }
+    Ok(left
+        .sql_partial_cmp(right)
+        .ok_or_else(|| FunctionError::type_mismatch("Incomparable DISTINCT operands"))?
+        .is_eq())
+}
+
+/// Evaluates a two-valued DISTINCT comparison, retaining only active rows in the result.
+pub fn eval_distinct_selection(
+    op: BinaryOp,
+    lhs: &Vector,
+    rhs: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<SelectivityVector, FunctionError> {
+    let len = lhs.len();
+    if len != rhs.len() {
+        exn::bail!(FunctionError::invalid_sql(
+            "DISTINCT operand lengths differ"
+        ));
+    }
+    if len == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
+        return Ok(SelectivityVector::empty(len));
+    }
+    let negated = op == BinaryOp::IsDistinctFrom;
+    if let (Vector::Constant(left), Vector::Constant(right)) = (lhs, rhs) {
+        let equal = constant_not_distinct(left.value(), right.value())?;
+        return Ok(if equal != negated {
+            active
+                .cloned()
+                .unwrap_or_else(|| SelectivityVector::all(len))
+        } else {
+            SelectivityVector::empty(len)
+        });
+    }
+    let null_constant = |v: &Vector| matches!(v, Vector::Constant(c) if c.value().is_null());
+    let single_null = if null_constant(lhs) {
+        Some(rhs)
+    } else if null_constant(rhs) {
+        Some(lhs)
+    } else {
+        None
+    };
+    if let Some(other) = single_null {
+        let selection = match eval_is_null(other, negated) {
+            Vector::Constant(c) if matches!(c.value(), ScalarValue::Boolean(true)) => {
+                SelectivityVector::all(len)
+            }
+            Vector::Constant(_) => SelectivityVector::empty(len),
+            Vector::Flat(FlatVector::Boolean { values, .. }) => {
+                SelectivityVector::from_bitmap(values)
+            }
+            _ => unreachable!("IS NULL is Boolean"),
+        };
+        return Ok(if let Some(act) = active {
+            selection.intersect(act)
+        } else {
+            selection
+        });
+    }
+
+    let equal = eval_cmp_selection_with_active(lhs, BinaryOp::Eq, rhs, active)
+        .map_err(FunctionError::from_vector)?;
+    let both_nullable = lhs.may_have_nulls() && rhs.may_have_nulls();
+    if !both_nullable && !negated {
+        return Ok(equal);
+    }
+    let active_bm = active.and_then(SelectivityVector::bitmap);
+    if !both_nullable && negated {
+        if equal.is_all_selected() {
+            return Ok(SelectivityVector::empty(len));
+        }
+        if equal.is_empty_selection() {
+            return Ok(active
+                .cloned()
+                .unwrap_or_else(|| SelectivityVector::all(len)));
+        }
+    }
+    let validity_word = |vec: &Vector, word_idx: usize| -> u64 {
+        match vec {
+            Vector::Flat(f) => f.nulls().map_or(u64::MAX, |bm| bm.get_word(word_idx)),
+            Vector::Constant(c) => {
+                if c.value().is_null() {
+                    0
+                } else {
+                    u64::MAX
+                }
+            }
+            Vector::Dictionary(_) => {
+                let start = word_idx * 64;
+                let end = (start + 64).min(len);
+                let mut w = 0u64;
+                for row in start..end {
+                    if vec.decoded_row(row).is_some() {
+                        w |= 1u64 << (row - start);
+                    }
+                }
+                w
+            }
+        }
+    };
+    let eq_bm = equal.bitmap();
+    let eq_all = equal.is_all_selected();
+    let nw = len.div_ceil(64);
+    let mut words = MutableBuffer::<u64>::with_capacity(nw);
+    for w_idx in 0..nw {
+        let mut mask = active_bm.map_or(u64::MAX, |bm| bm.get_word(w_idx));
+        if w_idx + 1 == nw {
+            let rem = len % 64;
+            if rem != 0 {
+                mask &= (1u64 << rem) - 1;
+            }
+        }
+        if mask == 0 {
+            words.push(0);
+            continue;
+        }
+        let eq_word = match eq_bm {
+            Some(bm) => bm.get_word(w_idx),
+            None if eq_all => u64::MAX,
+            None => 0,
+        };
+        let both_null = if both_nullable {
+            !validity_word(lhs, w_idx) & !validity_word(rhs, w_idx)
+        } else {
+            0
+        };
+        let not_distinct = eq_word | both_null;
+        let out_word = if negated { !not_distinct } else { not_distinct };
+        words.push(out_word & mask);
+    }
+    drop(equal);
+    Ok(SelectivityVector::from_bitmap(Bitmap::from_raw_words(
+        words.freeze(),
+        len,
+    )))
+}
+
+pub fn eval_distinct(
+    op: BinaryOp,
+    lhs: &Vector,
+    rhs: &Vector,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<Vector, FunctionError> {
+    if let (Vector::Constant(left), Vector::Constant(right)) = (lhs, rhs)
+        && lhs.len() == rhs.len()
+        && active.is_none_or(SelectivityVector::is_all_selected)
+    {
+        let equal = constant_not_distinct(left.value(), right.value())?;
+        return Ok(Vector::new_constant(
+            ScalarValue::Boolean(equal == (op == BinaryOp::IsNotDistinctFrom)),
+            lhs.len(),
+        ));
+    }
+    let selected = eval_distinct_selection(op, lhs, rhs, active)?;
+    let len = selected.len();
+    let active = active.and_then(SelectivityVector::bitmap);
+    if selected.is_all_selected() || selected.is_empty_selection() {
+        let uniform = selected.is_all_selected();
+        if let Some(mask) = active {
+            return Ok(Vector::Flat(FlatVector::Boolean {
+                values: if uniform {
+                    Bitmap::new_all_set(len)
+                } else {
+                    Bitmap::new_all_unset(len)
+                },
+                nulls: Some(mask.clone()),
+            }));
+        }
+        return Ok(Vector::new_constant(ScalarValue::Boolean(uniform), len));
+    }
+    Ok(Vector::Flat(FlatVector::Boolean {
+        values: selected.into_bitmap(),
+        nulls: active.cloned(),
+    }))
 }

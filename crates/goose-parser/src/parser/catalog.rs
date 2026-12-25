@@ -12,10 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
-use crate::catalog::CatalogCommand;
-use crate::catalog::ContextTarget;
-use crate::catalog::OptimizeKind;
+use nom::Parser;
+use nom_rule::rule;
+
+use super::ident;
+use super::input::Grammar;
+use super::input::Parsed;
+use super::input::match_text;
+use super::input::token_if;
+use super::name;
+use super::storage;
+use crate::ast::CatalogCommand;
+use crate::ast::ContextTarget;
+use crate::ast::OptimizeKind;
+use crate::lexer::Kind;
 
 pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
     let number = token_if(|t| t.kind == Kind::Number, "Expected a nonnegative integer");
@@ -54,7 +64,7 @@ pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
             namespace: ns.map(|(_, n)| n),
         },
     );
-    let table_name = super::name;
+    let table_name = name;
     let path = storage::string;
     let register = rule! { "REGISTER" ~ ^"TABLE" ~ ^#table_name ~ ^"USING" ~ ^"ICEBERG" ~ ^"LOCATION" ~ ^#path }
         .map(|(_, _, name, _, _, _, location)| CatalogCommand::RegisterTable { name: name.0, location });

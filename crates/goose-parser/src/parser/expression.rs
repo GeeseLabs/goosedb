@@ -12,7 +12,54 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use nom::Parser;
+use nom_rule::rule;
+
+use super::NameRole;
+use super::expr;
+use super::ident;
+use super::input::Grammar;
+use super::input::Parsed;
+use super::input::comma1;
+use super::input::enclosed_list;
+use super::input::match_text;
+use super::input::production;
+use super::input::token_if;
+use super::input::token_map;
+use super::name;
+use super::name_token;
+use super::pratt::Precedence;
+use super::query;
+use crate::ast::CaseWhen;
+use crate::ast::CastKind;
+use crate::ast::DataType;
+use crate::ast::DateTimeField;
+use crate::ast::DuplicateTreatment;
+use crate::ast::Expr;
+use crate::ast::ExprKind;
+use crate::ast::Function;
+use crate::ast::FunctionArg;
+use crate::ast::FunctionArgExpr;
+use crate::ast::FunctionArgOperator;
+use crate::ast::FunctionArgumentClause;
+use crate::ast::FunctionArgumentList;
+use crate::ast::FunctionArguments;
+use crate::ast::Interval;
+use crate::ast::NullTreatment;
+use crate::ast::OrderByExpr;
+use crate::ast::Subscript;
+use crate::ast::TrimWhereField;
+use crate::ast::TypedString;
+use crate::ast::UnaryOperator;
+use crate::ast::Value;
+use crate::ast::ValueWithSpan;
+use crate::ast::WindowFrame;
+use crate::ast::WindowFrameBound;
+use crate::ast::WindowFrameUnits;
+use crate::ast::WindowSpec;
+use crate::ast::WindowType;
+use crate::lexer::Kind;
+use crate::lexer::Token;
 
 fn case_expr(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     let arm = rule! { "WHEN" ~ ^#expr ~ ^"THEN" ~ ^#expr }
@@ -122,8 +169,7 @@ fn special_function(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     );
     let unit = rule! {"TO" ~ ^#date_field}.map(|(_, v)| v);
     let round =
-        rule! {("FLOOR"|"CEIL") ~ "(" ~ ^#boxed ~ #unit? ~ ^")"}.map(|(t, _, expr, unit, _)| {
-            let field = unit.unwrap_or(DateTimeField::NoDateTime);
+        rule! {("FLOOR"|"CEIL") ~ "(" ~ ^#boxed ~ #unit? ~ ^")"}.map(|(t, _, expr, field, _)| {
             if t.word("FLOOR") {
                 ExprKind::Floor { expr, field }
             } else {
@@ -144,6 +190,10 @@ fn special_function(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     rule! {#position | #round | #extract | #substring | #trim_function}.parse(i)
 }
 fn trim_function(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    enum PlainTail {
+        From(Box<Expr>),
+        Comma(Box<Expr>),
+    }
     let side = rule! {"BOTH"|"LEADING"|"TRAILING"}.map(|t| {
         if t.word("BOTH") {
             TrimWhereField::Both
@@ -154,21 +204,29 @@ fn trim_function(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
         }
     });
     let from = || rule! {"FROM" ~ ^#boxed}.map(|(_, v)| v);
-    let plain = rule! {#boxed ~ #from()?}.map(|(first, second)| match second {
+    let sided_from = from().map(|expr| (None, expr));
+    let sided_expr = rule! {#boxed ~ #from()?}.map(|(first, target)| match target {
         Some(expr) => (Some(first), expr),
         None => (None, first),
     });
-    let from_only = from().map(|expr| (None, expr));
-    let chars = rule! {"," ~ ^#comma1(expr,true)}.map(|(_, v)| v);
-    rule! {"TRIM" ~ "(" ~ #side? ~ ^(#from_only | #plain) ~ #chars? ~ ^")"}
-        .map(
-            |(_, _, trim_where, (trim_what, expr), trim_characters, _)| ExprKind::Trim {
-                expr,
-                trim_where,
-                trim_what,
-                trim_characters,
-            },
-        )
+    let sided = rule! {#side ~ ^(#sided_from | #sided_expr)}
+        .map(|(trim_where, (characters, expr))| (Some(trim_where), characters, expr));
+    let plain_from = from().map(|expr| (None, None, expr));
+    let plain_from_tail = from().map(PlainTail::From);
+    let plain_comma_tail = rule! {"," ~ ^#boxed}.map(|(_, chars)| PlainTail::Comma(chars));
+    let plain_tail = rule! {#plain_from_tail | #plain_comma_tail};
+    let plain_expr = rule! {#boxed ~ #plain_tail?}.map(|(first, tail)| match tail {
+        Some(PlainTail::From(expr)) => (None, Some(first), expr),
+        Some(PlainTail::Comma(chars)) => (None, Some(chars), first),
+        None => (None, None, first),
+    });
+    let plain = rule! {#plain_from | #plain_expr};
+    rule! {"TRIM" ~ "(" ~ ^(#sided | #plain) ~ ^")"}
+        .map(|(_, _, (trim_where, characters, expr), _)| ExprKind::Trim {
+            expr,
+            trim_where,
+            characters,
+        })
         .parse(i)
 }
 fn interval(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
@@ -250,10 +308,6 @@ fn named_expression(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     let (rest, call) =
         rule! {(#function_arguments ~ #within? ~ #filter? ~ #nulls? ~ #over?)?}.parse(rest)?;
     if let Some((args, within, filter, null_treatment, over)) = call {
-        let window_name = over
-            .as_ref()
-            .map(|_| window_output_name(&i.tokens[i.pos..rest.pos]))
-            .unwrap_or_default();
         return Ok((
             rest,
             ExprKind::Function(Box::new(Function {
@@ -263,7 +317,6 @@ fn named_expression(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
                 filter,
                 null_treatment,
                 over,
-                window_name,
             })),
         ));
     }
@@ -290,7 +343,6 @@ fn named_expression(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
                 filter: None,
                 null_treatment: None,
                 over: None,
-                window_name: String::new(),
             }))
         }
         [_] => ExprKind::Identifier(names.into_iter().next().unwrap()),
@@ -424,27 +476,22 @@ pub(super) fn subscript(i: Grammar<'_>) -> Parsed<'_, Subscript> {
 
 fn date_field(i: Grammar<'_>) -> Parsed<'_, DateTimeField> {
     let (rest, id) = ident(i)?;
-    use DateTimeField as D;
     let field = match id.value.to_ascii_uppercase().as_str() {
-        "YEAR" => D::Year,
-        "MONTH" => D::Month,
-        "DAY" => D::Day,
-        "WEEK" => D::Week,
-        "HOUR" => D::Hour,
-        "MINUTE" => D::Minute,
-        "SECOND" => D::Second,
-        "QUARTER" => D::Quarter,
-        "ISOWEEK" => D::IsoWeek,
-        "DAYOFYEAR" => D::DayOfYear,
-        "DAYOFWEEK" => D::DayOfWeek,
-        "MILLISECONDS" => D::Milliseconds,
-        "MICROSECONDS" => D::Microseconds,
-        "DOW" => D::Dow,
-        "ISODOW" => D::Isodow,
-        "MILLISECOND" => D::Millisecond,
-        "MICROSECOND" => D::Microsecond,
-        "DOY" => D::Doy,
-        "EPOCH" => D::Epoch,
+        "YEAR" => DateTimeField::Year,
+        "MONTH" => DateTimeField::Month,
+        "DAY" => DateTimeField::Day,
+        "WEEK" => DateTimeField::Week,
+        "HOUR" => DateTimeField::Hour,
+        "MINUTE" => DateTimeField::Minute,
+        "SECOND" => DateTimeField::Second,
+        "QUARTER" => DateTimeField::Quarter,
+        "ISOWEEK" => DateTimeField::IsoWeek,
+        "DOY" | "DAYOFYEAR" => DateTimeField::Doy,
+        "DOW" | "DAYOFWEEK" => DateTimeField::Dow,
+        "ISODOW" => DateTimeField::Isodow,
+        "MILLISECOND" | "MILLISECONDS" => DateTimeField::Millisecond,
+        "MICROSECOND" | "MICROSECONDS" => DateTimeField::Microsecond,
+        "EPOCH" => DateTimeField::Epoch,
         _ => return Err(nom::Err::Error(i.error("Expected a date or time field"))),
     };
     Ok((rest, field))
@@ -466,13 +513,13 @@ pub(super) fn literal(i: Grammar<'_>) -> Parsed<'_, ValueWithSpan> {
         |t| {
             Some(match t.kind {
                 Kind::Hex => Value::HexStringLiteral(t.text[2..].to_owned()),
-                Kind::NationalString => Value::SingleQuotedString(t.value()),
-                Kind::EscapedString => Value::EscapedStringLiteral(t.value()),
+                Kind::NationalString | Kind::EscapedString => Value::String(t.value()),
                 Kind::Parameter => Value::Placeholder(t.text.to_owned()),
                 Kind::Symbol if t.text == "?" => Value::Placeholder(t.text.to_owned()),
-                Kind::String if t.text.starts_with('$') => Value::DollarQuotedString(t.value()),
+                Kind::String if t.text.starts_with('$') || t.text.starts_with('\'') => {
+                    Value::String(t.value())
+                }
                 Kind::Number => Value::Number(t.text.to_owned()),
-                Kind::String if t.text.starts_with('\'') => Value::SingleQuotedString(t.value()),
                 Kind::Word if t.word("NULL") => Value::Null,
                 Kind::Word if t.word("TRUE") || t.word("FALSE") => Value::Boolean(t.word("TRUE")),
                 _ => return None,
@@ -556,27 +603,4 @@ pub(super) fn ty(i: Grammar<'_>) -> Parsed<'_, DataType> {
             span: rest.span_from(i.pos),
         },
     ))
-}
-
-/// The default window output name is part of a query's result schema. Format
-/// grammar keywords and punctuation consistently while retaining identifiers and literals.
-fn window_output_name(tokens: &[Token<'_>]) -> String {
-    const KEYWORDS: &str = "OVER PARTITION BY ORDER ASC DESC NULLS FIRST LAST ROWS RANGE GROUPS BETWEEN AND OR NOT CURRENT ROW PRECEDING FOLLOWING UNBOUNDED DISTINCT FILTER WHERE IGNORE RESPECT WITHIN GROUP CASE WHEN THEN ELSE END IS TRUE FALSE NULL AS";
-    let mut out = String::new();
-    let mut previous = "";
-    for token in tokens {
-        let word = KEYWORDS
-            .split_ascii_whitespace()
-            .find(|kw| token.word(kw))
-            .unwrap_or(token.text);
-        let attached = matches!(word, "," | ")" | "]" | "." | "::" | "[")
-            || matches!(previous, "" | "(" | "[" | "." | "::")
-            || (word == "(" && !matches!(previous, "OVER" | "FILTER" | "GROUP" | "BY" | "AS"));
-        if !attached {
-            out.push(' ');
-        }
-        out.push_str(word);
-        previous = word;
-    }
-    out
 }

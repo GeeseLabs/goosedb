@@ -490,26 +490,10 @@ fn functions(search: &str, offset: usize, limit: usize) -> HttpOut {
             matches.entry((name, kind)).or_default().insert(signature);
         }
     };
-    for &func in ScalarFunc::ALL {
-        let Some(entry) = registry.scalar(func) else {
-            continue;
-        };
+    for entry in registry.sql_scalars() {
         let sig = &entry.sig;
-        match func {
-            // Operators and internal calls have no corresponding SQL function.
-            ScalarFunc::ConcatStrict
-            | ScalarFunc::Like
-            | ScalarFunc::SamplePriority
-            | ScalarFunc::MakeArray
-            | ScalarFunc::ExtractYear
-            | ScalarFunc::ExtractMonth
-            | ScalarFunc::ExtractDay
-            | ScalarFunc::ExtractEpoch
-            | ScalarFunc::JsonExtractString
-            | ScalarFunc::JsonExtractScalar => continue,
-            ScalarFunc::DateBin | ScalarFunc::TimeBucket => {
-                add(sig.name, "scalar", "(interval, timestamp[, origin])")
-            }
+        match entry.func {
+            ScalarFunc::DateBin => add(sig.name, "scalar", "(interval, timestamp[, origin])"),
             ScalarFunc::JsonObject => add(sig.name, "scalar", "([key, value, ...])"),
             ScalarFunc::JsonSet => add(
                 sig.name,
@@ -530,7 +514,7 @@ fn functions(search: &str, offset: usize, limit: usize) -> HttpOut {
             }
         }
     }
-    for entry in registry.aggregates() {
+    for entry in registry.sql_aggregates() {
         let call = match entry.func {
             AggFunc::PercentileCont | AggFunc::PercentileDisc => {
                 "(quantile) WITHIN GROUP (ORDER BY value)"

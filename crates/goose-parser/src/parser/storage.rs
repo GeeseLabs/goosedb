@@ -12,20 +12,49 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
-use crate::ddl::ColumnOverride;
-use crate::ddl::ColumnSetting;
-use crate::ddl::CopySource;
-use crate::ddl::CreateSource;
-use crate::ddl::OptionAtom;
-use crate::ddl::OptionValue;
-use crate::ddl::ParsedCopy;
-use crate::ddl::ParsedCopyFrom;
-use crate::ddl::ParsedCreate;
-use crate::ddl::PartitionExpr;
-use crate::ddl::PartitionTransform;
-use crate::ddl::SqlOption;
-use crate::sample::SampleArgument;
+use nom::Parser;
+use nom_rule::rule;
+
+use super::expr;
+use super::expression;
+use super::ident;
+use super::input::Grammar;
+use super::input::Parsed;
+use super::input::SyntaxError;
+use super::input::comma1;
+use super::input::enclosed_list;
+use super::input::match_text;
+use super::input::spanned;
+use super::input::token_if;
+use super::name;
+use super::query;
+use super::word;
+use crate::SourceSpan;
+use crate::ast::ColumnDef;
+use crate::ast::ColumnOverride;
+use crate::ast::ColumnSetting;
+use crate::ast::CopySource;
+use crate::ast::CreateConflict;
+use crate::ast::CreateSource;
+use crate::ast::ExprKind;
+use crate::ast::Ident;
+use crate::ast::OptionAtom;
+use crate::ast::OptionValue;
+use crate::ast::OrderByExpr;
+use crate::ast::ParsedCopy;
+use crate::ast::ParsedCopyFrom;
+use crate::ast::ParsedCreate;
+use crate::ast::PartitionExpr;
+use crate::ast::PartitionTransform;
+use crate::ast::SampleArgument;
+use crate::ast::SampleCall;
+use crate::ast::SampleProcedure;
+use crate::ast::SqlOption;
+use crate::ast::Statement;
+use crate::ast::Value;
+use crate::ast::ValueWithSpan;
+use crate::lexer::Kind;
+use crate::lexer::Token;
 
 fn number(i: Grammar<'_>) -> Parsed<'_, Token<'_>> {
     token_if(|t| t.kind == Kind::Number, "Expected a number")(i)
@@ -70,10 +99,8 @@ fn sample_argument(i: Grammar<'_>) -> Parsed<'_, SampleArgument> {
         .parse(i)
 }
 pub(super) fn call(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    use crate::sample::SampleCall;
-    use crate::sample::SampleProcedure::*;
-    let load = rule! {"LOAD_SAMPLE"}.map(|_| LoadSample);
-    let query = rule! {"SAMPLE_QUERY"}.map(|_| SampleQuery);
+    let load = rule! {"LOAD_SAMPLE"}.map(|_| SampleProcedure::LoadSample);
+    let query = rule! {"SAMPLE_QUERY"}.map(|_| SampleProcedure::SampleQuery);
     let args = spanned(enclosed_list("(", ")", sample_argument, false));
     rule! {"CALL" ~ ^(#load | #query) ~ ^#args : "CALL"}
         .map(|(_, procedure, (arguments, arguments_span))| {
@@ -186,7 +213,7 @@ fn column(i: Grammar<'_>) -> Parsed<'_, Column> {
     ))
 }
 enum StorageClause {
-    OrderBy(Vec<crate::ast::OrderByExpr>),
+    OrderBy(Vec<OrderByExpr>),
     Options(Vec<SqlOption>),
     Named(SqlOption),
     Partition(Vec<PartitionExpr>, Vec<Column>, SourceSpan),
@@ -310,6 +337,17 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
         ~ "TABLE" ~ ("IF" ~ ^"NOT" ~ ^"EXISTS")?
     }
     .parse(i)?;
+    let conflict = match (replace.is_some(), if_absent.as_ref()) {
+        (true, Some((token, _, _))) => {
+            return Err(nom::Err::Failure(SyntaxError::at_span(
+                token.span,
+                "CREATE TABLE cannot combine OR REPLACE and IF NOT EXISTS",
+            )));
+        }
+        (true, None) => CreateConflict::Replace,
+        (false, Some(_)) => CreateConflict::Ignore,
+        (false, None) => CreateConflict::Error,
+    };
     if let Some(token) = storage.filter(|t| t.word("EXTERNAL")) {
         return Err(nom::Err::Failure(SyntaxError::at_span(
             token.span,
@@ -382,8 +420,7 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
             options,
             iceberg: storage.is_some(),
             column_overrides,
-            or_replace: replace.is_some(),
-            if_not_exists: if_absent.is_some(),
+            conflict,
         })),
     ))
 }

@@ -19,15 +19,17 @@ use goose_ir::civil_from_days;
 use goose_ir::types::days_from_civil_wide;
 use goose_vector::TimestampMicros;
 
+use super::DAY;
+use super::checked_day;
+use super::day_of;
+use super::iso_weekday;
+use super::iso_year_start;
+use super::timestamp;
+use crate::MAX_STRING_BYTES;
 use crate::error::FunctionError;
-use crate::temporal::DAY;
-use crate::temporal::checked_day;
-use crate::temporal::day_of;
-use crate::temporal::iso_weekday;
-use crate::temporal::timestamp;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FormatStyle {
+pub(super) enum FormatStyle {
     Posix,
     DateParse,
 }
@@ -116,13 +118,11 @@ fn two_digits(out: &mut String, value: i64) -> std::fmt::Result {
     Ok(())
 }
 
-pub(crate) fn format_into(
+pub(super) fn format_into(
     micros: i128,
     fmt: &str,
     out: &mut String,
 ) -> exn::Result<(), FunctionError> {
-    // Bound the per-value allocation even when a format repeats expanding directives.
-    const MAX_FORMATTED_BYTES: usize = 16 * 1024 * 1024;
     let day = day_of(micros)?;
     let (year, month, month_day) = civil_from_days(day);
     let time = micros.rem_euclid(DAY) as i64;
@@ -167,7 +167,7 @@ pub(crate) fn format_into(
             },
         };
         result.map_err(|_| FunctionError::overflow("Could not format timestamp"))?;
-        if out.len() > MAX_FORMATTED_BYTES {
+        if out.len() > MAX_STRING_BYTES {
             exn::bail!(FunctionError::overflow("STRFTIME result exceeds 16 MiB"));
         }
     }
@@ -253,11 +253,6 @@ impl Parts {
     }
 }
 
-fn iso_year_start(year: i32) -> i64 {
-    let jan4 = days_from_civil_wide(year, 1, 4);
-    jan4 - iso_weekday(jan4) + 1
-}
-
 fn name(text: &mut &str, choices: &[&str]) -> Option<u32> {
     for (index, choice) in choices.iter().enumerate() {
         if text
@@ -298,7 +293,7 @@ fn set<T: Copy + Eq>(slot: &mut Option<T>, value: T) -> Option<()> {
     Some(())
 }
 
-pub(crate) fn parse(mut text: &str, fmt: &str, style: FormatStyle) -> Option<TimestampMicros> {
+pub(super) fn parse(mut text: &str, fmt: &str, style: FormatStyle) -> Option<TimestampMicros> {
     let mut fmt = Format::new(fmt, style);
     let mut parts = Parts::default();
     while let Some(token) = fmt.token() {

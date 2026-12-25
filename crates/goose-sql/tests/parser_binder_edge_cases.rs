@@ -1540,7 +1540,7 @@ fn truncated_and_token_deleted_statements_never_panic() {
             let _ = strip_leading_sql_comments(sql);
             let _ = max_positional_parameter(sql);
             let _ = bind_positional_literals(sql, |i| Ok(i.to_string()));
-            let _ = bind_named_literals(sql, |name| Ok(format!("'{name}'")));
+            let _ = bind_named_literals_mapped(sql, |name| Ok(format!("'{name}'")));
         }));
         if outcome.is_err() {
             failures.push(sql.to_owned());
@@ -1572,12 +1572,12 @@ fn explain_formats_and_option_spans() {
         ("format json", ExplainFormat::Json),
         ("ANALYZE VERBOSE FORMAT JSON", ExplainFormat::Json),
     ] {
-        let SqlStatement::Explain { format, .. } =
+        let SqlStatement::Explain { options, .. } =
             bind(&format!("EXPLAIN {options} SELECT 1")).unwrap()
         else {
             panic!("expected an explanation");
         };
-        assert_eq!(format, expected);
+        assert_eq!(options.format, expected);
     }
     for (sql, token) in [
         ("EXPLAIN FORMAT XML SELECT 1", "XML"),

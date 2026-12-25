@@ -15,9 +15,8 @@
 use std::sync::Arc;
 
 use goose_function::FuncRegistry;
-use goose_function::arith::eval_binary_arith;
-use goose_function::cmp::eval_distinct_selection;
-use goose_function::vectorize::vectorize_3_fallible;
+use goose_function::eval_distinct_selection;
+use goose_function::test_utils::vectorize_3_fallible;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
@@ -97,7 +96,9 @@ fn round_keeps_non_finite_values_at_any_precision() {
 fn dense_arithmetic_honors_a_wider_output_type() {
     let lhs = Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(i32::MAX)]).unwrap();
     let rhs = Vector::new_constant(ScalarValue::Int32(1), 1);
-    let sum = eval_binary_arith(BinaryOp::Add, &lhs, &rhs, None, &DataType::Int64).unwrap();
+    let sum = FuncRegistry::get()
+        .eval_binary(BinaryOp::Add, &lhs, &rhs, None, &DataType::Int64)
+        .unwrap();
     assert_eq!(sum.data_type(), DataType::Int64);
     assert_eq!(
         sum.get_scalar(0),
@@ -112,7 +113,7 @@ fn dense_decimal_agrees_with_masked_arithmetic_and_respects_bound_precision() {
     let rhs = Vector::new_constant(dec(1), 3);
     let add = |values, active: Option<&SelectivityVector>, output: &DataType| {
         let lhs = Vector::from_scalars(&dt, values).unwrap();
-        eval_binary_arith(BinaryOp::Add, &lhs, &rhs, active, output)
+        FuncRegistry::get().eval_binary(BinaryOp::Add, &lhs, &rhs, active, output)
     };
     let rows = [dec(1), ScalarValue::Null(dt.clone()), dec(-1)];
     for mask in [None, Some(&SelectivityVector::all(3))] {
@@ -128,7 +129,9 @@ fn dense_decimal_agrees_with_masked_arithmetic_and_respects_bound_precision() {
         indices: AlignedBuffer::from_slice(&[2, 1, 0]),
         nulls: Some(Bitmap::from_bools(&[true, true, false])),
     });
-    let result = eval_binary_arith(BinaryOp::Add, &dictionary, &rhs, None, &dt).unwrap();
+    let result = FuncRegistry::get()
+        .eval_binary(BinaryOp::Add, &dictionary, &rhs, None, &dt)
+        .unwrap();
     assert_eq!(result.get_scalar(0), dec(0));
     assert!(result.is_null(1) && result.is_null(2));
     let overflow = [dec(1), dec(10_i128.pow(38) - 1), dec(-1)];
@@ -139,7 +142,9 @@ fn dense_decimal_agrees_with_masked_arithmetic_and_respects_bound_precision() {
     assert_eq!(result.get_scalar(2), dec(0));
     let rhs = Vector::from_scalars(&dt, &[dec(3), dec(1 - 10_i128.pow(38)), dec(0)]).unwrap();
     let left = Vector::new_constant(dec(1), 3);
-    let diff = eval_binary_arith(BinaryOp::Sub, &left, &rhs, Some(&active), &dt).unwrap();
+    let diff = FuncRegistry::get()
+        .eval_binary(BinaryOp::Sub, &left, &rhs, Some(&active), &dt)
+        .unwrap();
     assert_eq!(diff.get_scalar(0), dec(-2));
     assert!(diff.is_null(1));
     assert_eq!(diff.get_scalar(2), dec(1));
@@ -434,15 +439,14 @@ fn vectorize_fallible_skips_unselected_lanes_for_div_zero_and_min_overflow() {
 #[test]
 fn vectorize_combinators_cover_all_encodings_masks_and_errors() {
     use goose_function::FunctionError;
-    use goose_function::vectorize::vectorize_1;
-    use goose_function::vectorize::vectorize_1_fallible;
-    use goose_function::vectorize::vectorize_1_nullable;
-    use goose_function::vectorize::vectorize_1_nullable_fallible;
-    use goose_function::vectorize::vectorize_2;
-    use goose_function::vectorize::vectorize_2_fallible;
-    use goose_function::vectorize::vectorize_2_nullable;
-    use goose_function::vectorize::vectorize_2_nullable_fallible;
-    use goose_function::vectorize::vectorize_3;
+    use goose_function::test_utils::vectorize_1;
+    use goose_function::test_utils::vectorize_1_fallible;
+    use goose_function::test_utils::vectorize_1_nullable;
+    use goose_function::test_utils::vectorize_1_nullable_fallible;
+    use goose_function::test_utils::vectorize_2;
+    use goose_function::test_utils::vectorize_2_fallible;
+    use goose_function::test_utils::vectorize_2_nullable;
+    use goose_function::test_utils::vectorize_2_nullable_fallible;
     use goose_vector::Int64;
 
     let flat = Vector::from_scalars(
@@ -604,46 +608,38 @@ fn vectorize_combinators_cover_all_encodings_masks_and_errors() {
         .is_null(0)
     );
 
-    // vectorize_3 & vectorize_3_fallible (all-const, 2-const+1-flat fast path, all-flat, empty)
-    let v3_const = vectorize_3::<Int64Type, Int64Type, Int64Type, Int64Type, _>(
+    // vectorize_3_fallible (all-const, 2-const+1-flat fast path, all-flat, empty)
+    let v3f_const = vectorize_3_fallible::<Int64Type, Int64Type, Int64Type, Int64Type, _>(
         cv,
         cv,
         cv,
         Some(&mask),
         (),
-        |a, b, c| Int64(a.0 + b.0 + c.0),
-    );
-    assert_eq!(v3_const.get_scalar(0), ScalarValue::Int64(15));
-    assert!(v3_const.is_null(2));
-    let v3_const_null = vectorize_3::<Int64Type, Int64Type, Int64Type, Int64Type, _>(
+        |a, b, c| Ok(Int64(a.0 + b.0 + c.0)),
+    )
+    .unwrap();
+    assert_eq!(v3f_const.get_scalar(0), ScalarValue::Int64(15));
+    assert!(v3f_const.is_null(2));
+    let v3f_const_null = vectorize_3_fallible::<Int64Type, Int64Type, Int64Type, Int64Type, _>(
         cv,
         cnv,
         cv,
         None,
         (),
-        |a, b, c| Int64(a.0 + b.0 + c.0),
-    );
-    assert!(v3_const_null.is_null(0));
-    let v3_flat = vectorize_3::<Int64Type, Int64Type, Int64Type, Int64Type, _>(
-        fv,
-        dv,
-        cv,
-        Some(&mask),
-        (),
-        |a, b, c| Int64(a.0 + b.0 + c.0),
-    );
-    assert_eq!(v3_flat.get_scalar(0), ScalarValue::Int64(17));
-    assert!(v3_flat.is_null(1) && v3_flat.is_null(2));
-    assert_eq!(v3_flat.get_scalar(3), ScalarValue::Int64(37));
+        |a, b, c| Ok(Int64(a.0 + b.0 + c.0)),
+    )
+    .unwrap();
+    assert!(v3f_const_null.is_null(0));
     assert!(
-        vectorize_3::<Int64Type, Int64Type, Int64Type, Int64Type, _>(
+        vectorize_3_fallible::<Int64Type, Int64Type, Int64Type, Int64Type, _>(
             fv,
             dv,
             cv,
             Some(&empty_mask),
             (),
-            |a, b, c| Int64(a.0 + b.0 + c.0)
+            |a, b, c| Ok(Int64(a.0 + b.0 + c.0))
         )
+        .unwrap()
         .is_null(0)
     );
     // Two constant args + one flat arg hits the unary specialization in vectorize_3_fallible
@@ -678,13 +674,7 @@ fn vectorize_combinators_cover_all_encodings_masks_and_errors() {
 
 #[test]
 fn arith_and_cmp_boundary_matrix_snapshot() {
-    use goose_function::arith::eval_abs;
-    use goose_function::arith::eval_bit_not;
-    use goose_function::arith::eval_round;
-    use goose_function::arith::eval_unary_neg;
-    use goose_function::cmp::eval_cmp_or_logic;
-    use goose_function::cmp::eval_distinct;
-    use goose_function::cmp::eval_not;
+    use goose_function::eval_distinct;
     use goose_ir::UnaryOp;
 
     let reg = FuncRegistry::get();
@@ -704,14 +694,18 @@ fn arith_and_cmp_boundary_matrix_snapshot() {
         ("f64_neginf", ScalarValue::Float64(f64::NEG_INFINITY)),
         ("dec_neg", ScalarValue::Decimal128(-1234, 10, 2)),
     ] {
-        let v = Vector::new_constant(val.clone(), 1);
-        let neg = eval_unary_neg(&v, None)
+        let dt = val.data_type();
+        let v = Vector::new_constant(val, 1);
+        let neg = reg
+            .eval_unary(UnaryOp::Neg, &v, None, &dt)
             .map(|x| format!("Ok({})", x.get_scalar(0)))
             .unwrap_or_else(|e| format!("Err({:?})", e.code));
-        let abs = eval_abs(&v, None)
+        let abs = reg
+            .eval_scalar(ScalarFunc::Abs, &[&v], None, &dt, 1)
             .map(|x| format!("Ok({})", x.get_scalar(0)))
             .unwrap_or_else(|e| format!("Err({:?})", e.code));
-        let bnot = eval_bit_not(&v, None)
+        let bnot = reg
+            .eval_unary(UnaryOp::BitNot, &v, None, &dt)
             .map(|x| format!("Ok({})", x.get_scalar(0)))
             .unwrap_or_else(|e| format!("Err({:?})", e.code));
         report.push_str(&format!(
@@ -810,13 +804,19 @@ fn arith_and_cmp_boundary_matrix_snapshot() {
     let round_arg = Vector::new_constant(ScalarValue::Float64(12.3456), 1);
     let round_p = Vector::new_constant(ScalarValue::Int64(2), 1);
     assert_eq!(
-        eval_round(&[&round_arg, &round_p], None, &DataType::Float64, 1)
-            .unwrap()
-            .get_scalar(0),
+        reg.eval_scalar(
+            ScalarFunc::Round,
+            &[&round_arg, &round_p],
+            None,
+            &DataType::Float64,
+            1,
+        )
+        .unwrap()
+        .get_scalar(0),
         ScalarValue::Float64(12.35)
     );
 
-    // 3. eval_cmp_or_logic, eval_not, eval_distinct, eval_unary(UnaryOp::Not)
+    // 3. eval_binary(And/Or), eval_unary(Not), eval_distinct
     let b_l = Vector::from_scalars(
         &DataType::Boolean,
         &[
@@ -835,13 +835,15 @@ fn arith_and_cmp_boundary_matrix_snapshot() {
         ],
     )
     .unwrap();
-    let and_out = eval_cmp_or_logic(BinaryOp::And, &b_l, &b_r, None).unwrap();
-    let or_out = eval_cmp_or_logic(BinaryOp::Or, &b_l, &b_r, None).unwrap();
-    let not_out = eval_not(&b_l, None).unwrap();
-    let reg_not = reg
+    let and_out = reg
+        .eval_binary(BinaryOp::And, &b_l, &b_r, None, &DataType::Boolean)
+        .unwrap();
+    let or_out = reg
+        .eval_binary(BinaryOp::Or, &b_l, &b_r, None, &DataType::Boolean)
+        .unwrap();
+    let not_out = reg
         .eval_unary(UnaryOp::Not, &b_l, None, &DataType::Boolean)
         .unwrap();
-    assert_eq!(not_out.get_scalar(0), reg_not.get_scalar(0));
     let dist_out = eval_distinct(BinaryOp::IsDistinctFrom, &b_l, &b_r, None).unwrap();
     let ndist_out = eval_distinct(BinaryOp::IsNotDistinctFrom, &b_l, &b_r, None).unwrap();
     for i in 0..3 {

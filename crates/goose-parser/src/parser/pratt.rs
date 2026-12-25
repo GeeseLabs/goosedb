@@ -14,7 +14,24 @@
 
 //! Pratt expression parser. A left-associative operator consumes a right operand
 //! with strictly higher precedence. Parentheses start a fresh expression.
-use super::*;
+
+use nom::Parser;
+use nom_rule::rule;
+
+use super::Result;
+use super::expr;
+use super::expression;
+use super::input::Grammar;
+use super::input::comma1;
+use super::input::match_text;
+use super::input::production;
+use super::query;
+use super::query_start;
+use crate::ast::BinaryOperator;
+use crate::ast::CastKind;
+use crate::ast::Expr;
+use crate::ast::ExprKind;
+use crate::ast::InTarget;
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Precedence {
@@ -196,7 +213,7 @@ impl Grammar<'_> {
             },
             Operator::Access => {
                 let subscript = expression::subscript;
-                let index = rule! {"[" ~ ^#subscript}.map(|(_, v)| AccessExpr::Subscript(v));
+                let index = rule! {"[" ~ ^#subscript}.map(|(_, v)| v);
                 let access_chain = self.accept(rule! {#index+})?;
                 ExprKind::CompoundFieldAccess {
                     root: left,
@@ -269,33 +286,31 @@ impl Grammar<'_> {
 }
 
 fn binary(t: &str) -> Option<(Precedence, BinaryOperator)> {
-    use BinaryOperator as B;
-    use Precedence::*;
     Some(match t {
-        _ if t.eq_ignore_ascii_case("OR") => (Or, B::Or),
-        _ if t.eq_ignore_ascii_case("AND") => (And, B::And),
-        "=" => (Comparison, B::Eq),
-        "<>" | "!=" => (Comparison, B::NotEq),
-        "<" => (Comparison, B::Lt),
-        "<=" => (Comparison, B::LtEq),
-        ">" => (Comparison, B::Gt),
-        ">=" => (Comparison, B::GtEq),
-        "~" => (Comparison, B::PGRegexMatch),
-        "~*" => (Comparison, B::PGRegexIMatch),
-        "!~" => (Comparison, B::PGRegexNotMatch),
-        "!~*" => (Comparison, B::PGRegexNotIMatch),
-        "|" => (BitOr, B::BitwiseOr),
-        "^" | "#" => (BitXor, B::BitwiseXor),
-        "&" => (BitAnd, B::BitwiseAnd),
-        "<<" => (BitXor, B::PGBitwiseShiftLeft),
-        ">>" => (BitXor, B::PGBitwiseShiftRight),
-        "+" => (Sum, B::Plus),
-        "-" => (Sum, B::Minus),
-        "*" => (Product, B::Multiply),
-        "/" => (Product, B::Divide),
-        _ if t.eq_ignore_ascii_case("DIV") => (Product, B::IntegerDivide),
-        "%" => (Product, B::Modulo),
-        "||" => (Product, B::StringConcat),
+        _ if t.eq_ignore_ascii_case("OR") => (Precedence::Or, BinaryOperator::Or),
+        _ if t.eq_ignore_ascii_case("AND") => (Precedence::And, BinaryOperator::And),
+        "=" => (Precedence::Comparison, BinaryOperator::Eq),
+        "<>" | "!=" => (Precedence::Comparison, BinaryOperator::NotEq),
+        "<" => (Precedence::Comparison, BinaryOperator::Lt),
+        "<=" => (Precedence::Comparison, BinaryOperator::LtEq),
+        ">" => (Precedence::Comparison, BinaryOperator::Gt),
+        ">=" => (Precedence::Comparison, BinaryOperator::GtEq),
+        "~" => (Precedence::Comparison, BinaryOperator::PGRegexMatch),
+        "~*" => (Precedence::Comparison, BinaryOperator::PGRegexIMatch),
+        "!~" => (Precedence::Comparison, BinaryOperator::PGRegexNotMatch),
+        "!~*" => (Precedence::Comparison, BinaryOperator::PGRegexNotIMatch),
+        "|" => (Precedence::BitOr, BinaryOperator::BitwiseOr),
+        "^" | "#" => (Precedence::BitXor, BinaryOperator::BitwiseXor),
+        "&" => (Precedence::BitAnd, BinaryOperator::BitwiseAnd),
+        "<<" => (Precedence::BitXor, BinaryOperator::PGBitwiseShiftLeft),
+        ">>" => (Precedence::BitXor, BinaryOperator::PGBitwiseShiftRight),
+        "+" => (Precedence::Sum, BinaryOperator::Plus),
+        "-" => (Precedence::Sum, BinaryOperator::Minus),
+        "*" => (Precedence::Product, BinaryOperator::Multiply),
+        "/" => (Precedence::Product, BinaryOperator::Divide),
+        _ if t.eq_ignore_ascii_case("DIV") => (Precedence::Product, BinaryOperator::IntegerDivide),
+        "%" => (Precedence::Product, BinaryOperator::Modulo),
+        "||" => (Precedence::Product, BinaryOperator::StringConcat),
         _ => return None,
     })
 }

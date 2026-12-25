@@ -42,20 +42,10 @@ use crate::error::SqlError;
 use crate::syntax::ast::QueryModifiers;
 use crate::syntax::ast::SetExpr;
 use crate::syntax::ast::SetOperator;
-use crate::syntax::ast::SetQuantifier;
 
 enum Step<'a> {
     Input(&'a SetExpr),
     Combine(SetOperator, bool),
-}
-
-pub(super) fn quantifier_parts(q: SetQuantifier) -> (bool, bool) {
-    match q {
-        SetQuantifier::All => (true, false),
-        SetQuantifier::Distinct | SetQuantifier::None => (false, false),
-        SetQuantifier::AllByName => (true, true),
-        SetQuantifier::DistinctByName | SetQuantifier::ByName => (false, true),
-    }
 }
 
 #[stacksafe::stacksafe]
@@ -72,11 +62,12 @@ fn collect_steps<'a>(
             op,
             set_quantifier,
         } => {
-            let (all, by_name) = quantifier_parts(*set_quantifier);
-            if by_name == expected_by_name && (!union_only || *op == SetOperator::Union) {
+            if set_quantifier.by_name == expected_by_name
+                && (!union_only || *op == SetOperator::Union)
+            {
                 collect_steps(left, expected_by_name, union_only, out);
                 collect_steps(right, expected_by_name, union_only, out);
-                out.push(Step::Combine(*op, all));
+                out.push(Step::Combine(*op, set_quantifier.all));
             } else {
                 out.push(Step::Input(tree));
             }
@@ -117,8 +108,7 @@ impl SqlBinder<'_> {
         else {
             unreachable!("bind_set_operation expects SetOperation");
         };
-        let (_, by_name) = quantifier_parts(*set_quantifier);
-        if !by_name {
+        if !set_quantifier.by_name {
             return self.bind_positional_set_operation(tree, output_sites);
         }
         if *op == SetOperator::Union {
@@ -225,16 +215,7 @@ impl SqlBinder<'_> {
                     .iter()
                     .zip(&branch_maps)
                     .map(|((_, schema, sites), map)| match map.get(&key) {
-                        Some(&idx) => {
-                            let site = &sites[idx];
-                            match &site.literal {
-                                Some(value) => TypeInput::literal(value, site.span),
-                                None => TypeInput::typed(
-                                    schema.fields[idx].data_type.clone(),
-                                    site.span,
-                                ),
-                            }
-                        }
+                        Some(&idx) => sites[idx].to_type_input(&schema.fields[idx].data_type),
                         None => TypeInput::typed(DataType::Null, None),
                     })
                     .collect::<Vec<_>>();
@@ -277,7 +258,7 @@ impl SqlBinder<'_> {
         else {
             unreachable!("bind_binary_by_name expects SetOperation");
         };
-        let (all, _) = quantifier_parts(*set_quantifier);
+        let all = set_quantifier.all;
         let op_label = match op {
             SetOperator::Intersect => "INTERSECT",
             SetOperator::Except => "EXCEPT",
@@ -323,20 +304,8 @@ impl SqlBinder<'_> {
             .enumerate()
             .map(|(l_idx, name)| {
                 let r_idx = right_map[&name.to_ascii_lowercase()];
-                let l_site = &left_sites[l_idx];
-                let r_site = &right_sites[r_idx];
-                let l_in = match &l_site.literal {
-                    Some(v) => TypeInput::literal(v, l_site.span),
-                    None => {
-                        TypeInput::typed(left_schema.fields[l_idx].data_type.clone(), l_site.span)
-                    }
-                };
-                let r_in = match &r_site.literal {
-                    Some(v) => TypeInput::literal(v, r_site.span),
-                    None => {
-                        TypeInput::typed(right_schema.fields[r_idx].data_type.clone(), r_site.span)
-                    }
-                };
+                let l_in = left_sites[l_idx].to_type_input(&left_schema.fields[l_idx].data_type);
+                let r_in = right_sites[r_idx].to_type_input(&right_schema.fields[r_idx].data_type);
                 common_type(&[l_in, r_in], &format!("{op_label} BY NAME"))
                     .map_err(SqlError::from_function)
             })
@@ -362,6 +331,20 @@ impl SqlBinder<'_> {
     }
 }
 
+fn coerce_branch_col(field: &Field, ty: &DataType, site: &OutputSite) -> Expr {
+    if field.data_type == *ty {
+        col_ref(field)
+    } else if let Some(value) = site
+        .literal
+        .as_ref()
+        .and_then(|v| goose_function::common_type::coerce_literal(v, ty))
+    {
+        Expr::Literal(value)
+    } else {
+        goose_function::coerce_to(col_ref(field), ty)
+    }
+}
+
 fn align_by_name(
     plan: LogicalPlan,
     schema: &Schema,
@@ -380,18 +363,7 @@ fn align_by_name(
             if src_idx != out_idx || field.data_type != *ty || field.name != *name {
                 identity = false;
             }
-            let expr = if field.data_type == *ty {
-                col_ref(field)
-            } else if let Some(value) = sites[src_idx]
-                .literal
-                .as_ref()
-                .and_then(|v| goose_function::common_type::coerce_literal(v, ty))
-            {
-                Expr::Literal(value)
-            } else {
-                goose_function::coerce_to(col_ref(field), ty)
-            };
-            exprs.push(expr);
+            exprs.push(coerce_branch_col(field, ty, &sites[src_idx]));
             fields.push(
                 Field::new(name.clone(), ty.clone(), field.nullable).with_id(next_column_id()),
             );
@@ -420,10 +392,7 @@ pub(super) fn common_types<'a>(
         .map(|i| {
             let inputs = branches
                 .clone()
-                .map(|(schema, sites)| match &sites[i].literal {
-                    Some(value) => TypeInput::literal(value, sites[i].span),
-                    None => TypeInput::typed(schema.fields[i].data_type.clone(), sites[i].span),
-                })
+                .map(|(schema, sites)| sites[i].to_type_input(&schema.fields[i].data_type))
                 .collect::<Vec<_>>();
             common_type(&inputs, "set operation").map_err(SqlError::from_function)
         })
@@ -449,19 +418,7 @@ pub(super) fn align(
         .iter()
         .zip(types)
         .enumerate()
-        .map(|(i, (field, ty))| {
-            if field.data_type == *ty {
-                col_ref(field)
-            } else if let Some(value) = sites[i]
-                .literal
-                .as_ref()
-                .and_then(|v| goose_function::common_type::coerce_literal(v, ty))
-            {
-                Expr::Literal(value)
-            } else {
-                goose_function::coerce_to(col_ref(field), ty)
-            }
-        })
+        .map(|(i, (field, ty))| coerce_branch_col(field, ty, &sites[i]))
         .collect();
     let fields = schema
         .fields

@@ -33,7 +33,9 @@ impl SessionContext {
     ) -> exn::Result<Schema, DataFrameError> {
         let _context = self.enter_context();
         Ok(match statement {
-            SqlStatement::Context(statement) => statement.result_schema(),
+            SqlStatement::Context(statement) => {
+                goose_sql::context_statement_result_schema(statement)
+            }
             SqlStatement::Query(plan) => plan.schema(),
             SqlStatement::Sink { .. } => goose_ir::SinkSpec::output_schema(),
             SqlStatement::LoadSample(_) => goose_sql::load_sample_result_schema(),
@@ -113,7 +115,7 @@ impl SessionContext {
             },
         ) = self.current_mount_tables()
         {
-            let schema = statement.result_schema();
+            let schema = goose_sql::context_statement_result_schema(statement);
             if views_only {
                 let super::SqlOutput::Rows {
                     batches, schema, ..

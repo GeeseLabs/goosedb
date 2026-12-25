@@ -43,7 +43,7 @@ use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
-use crate::syntax::ast::OrderByKind;
+use crate::syntax::ast::OrderBy;
 use crate::syntax::ast::SelectItem;
 use crate::syntax::ast::Value;
 
@@ -139,11 +139,7 @@ impl SqlBinder<'_> {
             });
         }
 
-        let Some(ast::OrderBy {
-            kind: OrderByKind::Expressions(order_exprs),
-            ..
-        }) = order_by
-        else {
+        let Some(OrderBy::Expressions(order_exprs)) = order_by else {
             return Ok(OrderPlan {
                 keys,
                 prospective_slot_by_id,
@@ -151,12 +147,7 @@ impl SqlBinder<'_> {
             });
         };
 
-        let has_star = projection_ast.iter().any(|item| {
-            matches!(
-                item,
-                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
-            )
-        });
+        let has_star = has_wildcard(projection_ast);
         let prospective_out_scope = build_prospective_scope(
             proj_exprs,
             from_scope,
@@ -166,69 +157,29 @@ impl SqlBinder<'_> {
 
         for oe in order_exprs {
             let (asc, nulls_first) = parse_sort_options(&oe.options);
-
-            // 1. Positional ordinal (`ORDER BY 1`, `ORDER BY 2`, ...)
-            if let Some(pos) = parse_order_ordinal(&oe.expr, visible_len)? {
-                keys.push((PlannedOrderKey::Slot(pos), asc, nulls_first));
-                continue;
-            }
-
-            // 2. Unambiguous bare SELECT output alias/column name takes precedence over pre-alias
-            //    input expressions (e.g. `SELECT a AS x, -a AS a ORDER BY a`).
-            if matches!(&oe.expr.kind, ExprKind::Identifier(_))
-                && let Some(bound) =
-                    self.bind_order_output(&oe.expr, (&prospective_out_scope, from_scope))?
-                && !self.contains_aggregate(&bound)
-                && !self.contains_window(&bound)
-                && !self.contains_grouping(&bound)
-            {
-                keys.push((PlannedOrderKey::OutExpr(bound), asc, nulls_first));
-                continue;
-            }
-
-            // 3. Exact AST match to a visible SELECT item
-            let projected = if has_star || matches!(&oe.expr.kind, ExprKind::Value(_)) {
-                None
-            } else {
-                projection_ast.iter().position(|item| match item {
-                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                        *e == oe.expr
-                    }
-                    _ => false,
-                })
-            };
-            if let Some(idx) = projected {
-                keys.push((PlannedOrderKey::Slot(idx), asc, nulls_first));
-                continue;
-            }
-
-            // 4. General expression over visible SELECT outputs (including aliases)
-            if let Some(bound) =
-                self.bind_order_output(&oe.expr, (&prospective_out_scope, from_scope))?
-                && !self.contains_aggregate(&bound)
-                && !self.contains_window(&bound)
-                && !self.contains_grouping(&bound)
-                && !self.specials.borrow().contains_unnest(&bound)
-            {
-                keys.push((PlannedOrderKey::OutExpr(bound), asc, nulls_first));
-                continue;
-            }
-
-            // 5. Hidden ORDER BY key (only allowed without SELECT DISTINCT)
-            if !distinct {
+            let key = if let Some(key) = self.resolve_visible_select_key(
+                &oe.expr,
+                visible_len,
+                has_star,
+                projection_ast,
+                (&prospective_out_scope, from_scope),
+            )? {
+                key
+            } else if !distinct {
                 let hidden = self.bind_expr_with_aliases(&oe.expr, from_scope, aliases)?;
                 reject_unnest(&hidden, "ORDER BY")?;
                 let alias = self.next_unique_col("order");
                 let slot = proj_exprs.len();
                 proj_exprs.push(NamedExpr::aliased(hidden, alias).at(oe.expr.span));
-                keys.push((PlannedOrderKey::Slot(slot), asc, nulls_first));
+                PlannedOrderKey::Slot(slot)
             } else {
                 let ir = self.bind_expr(&oe.expr, &prospective_out_scope)?;
                 check_order_expr(ir, &self.specials.borrow())?;
                 exn::bail!(SqlError::invalid_sql(
                     "Could not resolve ORDER BY expression"
                 ));
-            }
+            };
+            keys.push((key, asc, nulls_first));
         }
 
         Ok(OrderPlan {
@@ -248,12 +199,7 @@ impl SqlBinder<'_> {
         proj_exprs: &mut Vec<NamedExpr>,
     ) -> exn::Result<DistinctOnPlan, SqlError> {
         let visible_len = order.visible_len;
-        let has_star = projection_ast.iter().any(|item| {
-            matches!(
-                item,
-                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
-            )
-        });
+        let has_star = has_wildcard(projection_ast);
         let mut prospective_slot_by_id = HashMap::new();
         let prospective_out_scope = build_prospective_scope(
             &proj_exprs[..visible_len],
@@ -266,35 +212,14 @@ impl SqlBinder<'_> {
         let mut canonical_distinct = Vec::with_capacity(distinct_on.len());
 
         for expr in distinct_on {
-            let key = if let Some(pos) = parse_order_ordinal(expr, visible_len)? {
-                PlannedOrderKey::Slot(pos)
-            } else if matches!(&expr.kind, ExprKind::Identifier(_))
-                && let Some(bound) =
-                    self.bind_order_output(expr, (&prospective_out_scope, from_scope))?
-                && !self.contains_aggregate(&bound)
-                && !self.contains_window(&bound)
-                && !self.contains_grouping(&bound)
-            {
-                PlannedOrderKey::OutExpr(bound)
-            } else if let Some(idx) = if has_star || matches!(&expr.kind, ExprKind::Value(_)) {
-                None
-            } else {
-                projection_ast.iter().position(|item| match item {
-                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                        *e == *expr
-                    }
-                    _ => false,
-                })
-            } {
-                PlannedOrderKey::Slot(idx)
-            } else if let Some(bound) =
-                self.bind_order_output(expr, (&prospective_out_scope, from_scope))?
-                && !self.contains_aggregate(&bound)
-                && !self.contains_window(&bound)
-                && !self.contains_grouping(&bound)
-                && !self.specials.borrow().contains_unnest(&bound)
-            {
-                PlannedOrderKey::OutExpr(bound)
+            let key = if let Some(key) = self.resolve_visible_select_key(
+                expr,
+                visible_len,
+                has_star,
+                projection_ast,
+                (&prospective_out_scope, from_scope),
+            )? {
+                key
             } else {
                 let hidden = self.bind_expr_with_aliases(expr, from_scope, aliases)?;
                 reject_unnest(&hidden, "DISTINCT ON")?;
@@ -475,7 +400,7 @@ impl SqlBinder<'_> {
                 exprs,
             });
         }
-        let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
+        let OrderBy::Expressions(order_exprs) = order_by else {
             unreachable!("handled ORDER BY ALL above");
         };
 
@@ -501,6 +426,55 @@ impl SqlBinder<'_> {
         })
     }
 
+    /// Resolves a key in ORDER BY / DISTINCT ON against visible SELECT outputs:
+    /// 1. Positional ordinal (`1`, `2`, ...)
+    /// 2. Unambiguous bare SELECT output alias/column name
+    /// 3. Exact AST match to a visible SELECT item
+    /// 4. General expression over visible SELECT outputs
+    ///
+    /// Returns `None` when the key must be bound as a hidden expression over FROM.
+    fn resolve_visible_select_key(
+        &mut self,
+        expr: &SqlExpr,
+        visible_len: usize,
+        has_star: bool,
+        projection_ast: &[SelectItem],
+        (prospective_out_scope, from_scope): (&BindScope, &BindScope),
+    ) -> exn::Result<Option<PlannedOrderKey>, SqlError> {
+        if let Some(pos) = parse_order_ordinal(expr, visible_len)? {
+            return Ok(Some(PlannedOrderKey::Slot(pos)));
+        }
+        if matches!(&expr.kind, ExprKind::Identifier(_))
+            && let Some(bound) =
+                self.bind_order_output(expr, (prospective_out_scope, from_scope))?
+            && !self.contains_aggregate(&bound)
+            && !self.contains_window(&bound)
+            && !self.contains_grouping(&bound)
+        {
+            return Ok(Some(PlannedOrderKey::OutExpr(bound)));
+        }
+        if !has_star
+            && !matches!(&expr.kind, ExprKind::Value(_))
+            && let Some(idx) = projection_ast.iter().position(|item| match item {
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                    *e == *expr
+                }
+                _ => false,
+            })
+        {
+            return Ok(Some(PlannedOrderKey::Slot(idx)));
+        }
+        if let Some(bound) = self.bind_order_output(expr, (prospective_out_scope, from_scope))?
+            && !self.contains_aggregate(&bound)
+            && !self.contains_window(&bound)
+            && !self.contains_grouping(&bound)
+            && !self.specials.borrow().contains_unnest(&bound)
+        {
+            return Ok(Some(PlannedOrderKey::OutExpr(bound)));
+        }
+        Ok(None)
+    }
+
     /// Binds `expr` over the SELECT outputs. A name resolves to an output first, then to
     /// a FROM column and then to an enclosing query. Returns `None` when the expression
     /// reads a FROM column, which the caller binds as a hidden key instead.
@@ -517,16 +491,25 @@ impl SqlBinder<'_> {
             match shadowed {
                 Ok(bound) if reads_enclosing_scope(&bound, 1) => return Ok(None),
                 Ok(_) => {}
-                Err(error) if missing_order_column(&error) => return Ok(None),
+                Err(error) if error.column_not_found => return Ok(None),
                 Err(error) => return Err(error),
             }
         }
         match self.bind_expr(expr, out_scope) {
             Ok(bound) => Ok(Some(bound)),
-            Err(error) if missing_order_column(&error) => Ok(None),
+            Err(error) if error.column_not_found => Ok(None),
             Err(error) => Err(error),
         }
     }
+}
+
+fn has_wildcard(projection_ast: &[SelectItem]) -> bool {
+    projection_ast.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    })
 }
 
 fn reads_enclosing_scope(expr: &Expr, depth: usize) -> bool {
@@ -632,16 +615,10 @@ fn parse_order_ordinal(expr: &SqlExpr, len: usize) -> exn::Result<Option<usize>,
     Ok(Some(pos))
 }
 
-fn missing_order_column(error: &SqlError) -> bool {
-    error.code == goose_ir::ErrorCode::InvalidSql
-        && error.message.starts_with("Column '")
-        && error.message.contains(" not found in scope [")
-}
-
-fn order_all_options(order: &ast::OrderBy) -> Option<(bool, bool)> {
-    match &order.kind {
-        OrderByKind::All(options) => Some(parse_sort_options(options)),
-        OrderByKind::Expressions(_) => None,
+fn order_all_options(order: &OrderBy) -> Option<(bool, bool)> {
+    match order {
+        OrderBy::All(options) => Some(parse_sort_options(options)),
+        OrderBy::Expressions(_) => None,
     }
 }
 

@@ -611,43 +611,20 @@ impl SessionContext {
         let mut properties = std::collections::BTreeMap::new();
         let (name, temp, conditional, replace, create) = match statement {
             SqlStatement::CreateView {
-                view,
-                query_sql,
+                name,
+                columns,
+                temporary,
+                conflict,
                 properties: options,
+                query_sql,
                 ..
-            } => {
-                let name = view
-                    .name
-                    .0
-                    .iter()
-                    .map(|id| {
-                        if id.quote_style.is_none() {
-                            id.value.to_ascii_lowercase()
-                        } else {
-                            id.value.clone()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(".");
-                let cols = view.columns.map(|cols| {
-                    cols.into_iter()
-                        .map(|id| {
-                            if id.quote_style.is_none() {
-                                id.value.to_ascii_lowercase()
-                            } else {
-                                id.value
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                });
-                (
-                    name,
-                    view.temporary,
-                    view.if_not_exists,
-                    view.or_replace,
-                    Some((query_sql, cols, options)),
-                )
-            }
+            } => (
+                name,
+                temporary,
+                conflict == goose_sql::CreateConflict::Ignore,
+                conflict == goose_sql::CreateConflict::Replace,
+                Some((query_sql, columns, options)),
+            ),
             SqlStatement::DropView {
                 name,
                 temporary,
