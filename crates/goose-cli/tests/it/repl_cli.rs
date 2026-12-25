@@ -505,6 +505,7 @@ fn real_terminal_switches_backend_continues_blocks_and_erases_progress() {
                     &endpoint,
                     "--id",
                     id,
+                    "--allow-local-paths",
                     "--threads",
                     "2",
                     "--direct-bind",

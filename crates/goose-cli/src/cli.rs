@@ -1372,6 +1372,10 @@ pub struct WorkerArgs {
     /// Coordinator HTTP(S) URL for worker registration (env: GOOSE_COORDINATOR_URL)
     #[arg(help_heading = "Network & Auth", long, value_name = "URL")]
     pub join: Option<String>,
+    /// Permit worker stages to read/write host local filesystem paths (env:
+    /// GOOSE_ALLOW_LOCAL_PATHS).
+    #[arg(help_heading = "Network & Auth", long)]
+    pub allow_local_paths: bool,
     /// Worker control-plane transport: direct (inbound TCP) or tunnel (outbound WebSocket, no
     /// inbound port required; env: GOOSE_WORKER_TRANSPORT)
     #[arg(help_heading = "Network & Auth", long, value_enum)]

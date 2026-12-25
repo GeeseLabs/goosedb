@@ -469,6 +469,8 @@ uri = "{}"
         mode: "serve".into(),
         num_threads: 1,
         allow_local_paths: false,
+        warehouse_dir: Some(secret_dir.clone()),
+        remote_spill_uri: Some("s3://bucket/_goose_spill".into()),
         ..Default::default()
     })
     .with_job_store(
@@ -492,7 +494,7 @@ uri = "{}"
     let overlay = analyst_ctrl.session_overlay();
     let loc_policy = overlay.catalog.location_policy();
 
-    // Permitted mount root is readable; unauthorized mount root is excluded from local_roots.
+    // Permitted mount root is readable; unauthorized mount & warehouse_dir are excluded (P1-2).
     assert!(
         loc_policy
             .check_read_path(&public_dir.join("ok.parquet").to_string_lossy())
@@ -502,10 +504,11 @@ uri = "{}"
         loc_policy
             .check_read_path(&secret_dir.join("secret.parquet").to_string_lossy())
             .is_err(),
-        "unauthorized mount local root must not be granted to session_overlay"
+        "unauthorized mount and warehouse_dir must not be granted to session_overlay"
     );
-    // Coordinator internal local scratch_dir nested under an authorized mount AND remote state_uri
-    // are both denied at the LocationPolicy boundary.
+    // Coordinator internal local scratch_dir nested under an authorized mount AND remote
+    // state_uri/remote_spill_uri are denied at the LocationPolicy boundary (P1-1), while
+    // SHOW TABLES on the parent public mount still succeeds without AccessDenied (P1-5).
     assert!(
         loc_policy
             .check_read_path(&internal_state.join("results/job.parquet").to_string_lossy())
@@ -517,5 +520,16 @@ uri = "{}"
             .check_read_path("s3://bucket/_goose_state/results/job.parquet")
             .is_err(),
         "coordinator internal remote state_uri must be denied"
+    );
+    assert!(
+        loc_policy
+            .check_read_path("s3a://bucket/%5fgoose_spill/run0.bin")
+            .is_err(),
+        "coordinator remote_spill_uri must be denied across scheme aliases & percent-encoding"
+    );
+    let show_res = overlay.execute_sql("SHOW TABLES", None);
+    assert!(
+        show_res.is_ok(),
+        "SHOW TABLES on public mount containing denied _goose_state subdir must succeed: {show_res:?}"
     );
 }

@@ -667,6 +667,13 @@ fn reject_stdin(location: &str) -> exn::Result<(), ControlError> {
 
 /// Thread-safe live catalog wrapping `SessionContext` plus rich metadata for
 /// Parquet, Apache Iceberg v2/v3, Iceberg REST, and in-memory tables.
+pub(crate) struct SessionPolicyOverlay<'a> {
+    pub(crate) local_roots: &'a [PathBuf],
+    pub(crate) excluded_local_roots: &'a [PathBuf],
+    pub(crate) denied_local_roots: &'a [PathBuf],
+    pub(crate) denied_remote_prefixes: &'a [String],
+}
+
 #[derive(Clone)]
 pub struct ControlCatalog {
     state: Arc<RwLock<CatalogState>>,
@@ -703,21 +710,29 @@ impl ControlCatalog {
     pub(crate) fn fork_for_session(
         &self,
         baseline: Arc<goose_dataframe::internal::RuntimeContext>,
-        local_roots: &[PathBuf],
-        denied_local_roots: &[PathBuf],
-        denied_remote_prefixes: &[String],
+        overlay_policy: SessionPolicyOverlay<'_>,
         bootstrap: Option<&SessionContext>,
         server_session: bool,
     ) -> Self {
         let state = self.state.read();
         let mut policy = state.session.location_policy().clone();
         let restricted = if let goose_io::LocalPathPolicy::Confined { roots } = &mut policy.local {
-            roots.extend_from_slice(local_roots);
+            if !overlay_policy.excluded_local_roots.is_empty() {
+                roots.retain(|root| {
+                    let resolved = goose_io::LocalPathPolicy::resolve_path(root)
+                        .unwrap_or_else(|_| root.clone());
+                    !overlay_policy.excluded_local_roots.contains(&resolved)
+                });
+            }
+            roots.extend_from_slice(overlay_policy.local_roots);
             true
         } else {
             false
         };
-        policy.extend_denied_locations(denied_local_roots, denied_remote_prefixes);
+        policy.extend_denied_locations(
+            overlay_policy.denied_local_roots,
+            overlay_policy.denied_remote_prefixes,
+        );
         let mut session = state
             .session
             .fork()

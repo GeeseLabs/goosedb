@@ -368,19 +368,23 @@ pub async fn run(args: Inspect) -> exn::Result<(), CliError> {
             false,
             false,
         )?;
+        let posture = crate::sql::local_workspace_posture(
+            settings.workspace.is_some(),
+            settings.workspace_explicit,
+        )?;
         let spec = if settings.workspace.is_some() {
             Some(
                 crate::workspace::load_with_profile(
                     settings.workspace.as_deref(),
                     args.profile.as_deref(),
-                    crate::sql::local_workspace_posture(true, settings.workspace_explicit)?,
+                    posture.clone(),
                 )
                 .await?,
             )
         } else {
             None
         };
-        let mut opts = DatabaseOptions::default();
+        let mut opts = DatabaseOptions::default().with_trust_posture(posture);
         opts.workspace = spec;
         let db = Database::open(":memory:", opts).map_err(CliError::from_dataframe)?;
         let source = if is_remote {

@@ -264,7 +264,13 @@ impl LocationPolicy {
     #[doc(hidden)]
     pub fn with_denied_local_roots(mut self, roots: Vec<PathBuf>) -> Self {
         if !roots.is_empty() {
-            self.denied.get_or_insert_with(Default::default).local_roots = roots;
+            let mut normalized: Vec<PathBuf> = roots
+                .into_iter()
+                .map(|r| LocalPathPolicy::resolve_path(&r).unwrap_or(r))
+                .collect();
+            normalized.sort();
+            normalized.dedup();
+            self.denied.get_or_insert_with(Default::default).local_roots = normalized;
         }
         self
     }
@@ -272,9 +278,16 @@ impl LocationPolicy {
     #[doc(hidden)]
     pub fn with_denied_remote_prefixes(mut self, prefixes: Vec<String>) -> Self {
         if !prefixes.is_empty() {
+            let mut normalized: Vec<String> = prefixes
+                .into_iter()
+                .map(|p| normalize_remote_prefix(&p).unwrap_or_else(|_| p.trim().to_owned()))
+                .filter(|p| !p.is_empty())
+                .collect();
+            normalized.sort();
+            normalized.dedup();
             self.denied
                 .get_or_insert_with(Default::default)
-                .remote_prefixes = prefixes;
+                .remote_prefixes = normalized;
         }
         self
     }
@@ -285,8 +298,21 @@ impl LocationPolicy {
             return;
         }
         let denied = self.denied.get_or_insert_with(Default::default);
-        denied.local_roots.extend_from_slice(local_roots);
-        denied.remote_prefixes.extend_from_slice(remote_prefixes);
+        denied.local_roots.extend(
+            local_roots
+                .iter()
+                .map(|r| LocalPathPolicy::resolve_path(r).unwrap_or_else(|_| r.clone())),
+        );
+        denied.local_roots.sort();
+        denied.local_roots.dedup();
+        denied.remote_prefixes.extend(
+            remote_prefixes
+                .iter()
+                .map(|p| normalize_remote_prefix(p).unwrap_or_else(|_| p.trim().to_owned()))
+                .filter(|p| !p.is_empty()),
+        );
+        denied.remote_prefixes.sort();
+        denied.remote_prefixes.dedup();
     }
 
     #[doc(hidden)]
@@ -330,9 +356,9 @@ impl LocationPolicy {
         if denied.is_empty() {
             return Ok(());
         }
-        let loc = normalize_remote_prefix(location);
+        let loc = normalize_remote_prefix(location)?;
         for prefix in denied {
-            let root = normalize_remote_prefix(prefix);
+            let root = normalize_remote_prefix(prefix)?;
             if remote_uri_within(&root, &loc) {
                 exn::bail!(IoError::access_denied(
                     "Access to coordinator internal storage is denied"
@@ -440,29 +466,89 @@ pub(crate) fn absolute_write_path(path: &Path) -> exn::Result<PathBuf, IoError> 
         .map_err(|_| IoError::access_denied("Cannot resolve local write path safely").into())
 }
 
-fn normalize_remote_prefix(uri: &str) -> String {
-    let trimmed = uri.trim().split(['?', '#']).next().unwrap_or("").trim();
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return trimmed.trim_end_matches('/').to_owned();
-    };
-    let mut parts = rest.split('/');
-    let authority = parts.next().unwrap_or("").to_ascii_lowercase();
+fn normalize_remote_path_segments(raw_path: &str) -> exn::Result<Vec<String>, IoError> {
     let mut normalized = Vec::new();
-    for seg in parts {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                normalized.pop();
+    for raw_seg in raw_path.split('/') {
+        let decoded = crate::percent::decode_strict(raw_seg, &[0, b'\\'])
+            .map_err(|_| IoError::access_denied("Invalid or unsafe remote URI path segment"))?;
+        for seg in decoded.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    normalized.pop();
+                }
+                other => normalized.push(other.to_owned()),
             }
-            other => normalized.push(other),
         }
     }
-    let scheme_lc = scheme.to_ascii_lowercase();
-    if normalized.is_empty() {
-        format!("{scheme_lc}://{authority}")
-    } else {
-        format!("{scheme_lc}://{authority}/{}", normalized.join("/"))
+    Ok(normalized)
+}
+
+fn normalize_remote_prefix(uri: &str) -> exn::Result<String, IoError> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
     }
+    if crate::opendal_store::uri::is_http_uri(trimmed) {
+        let url = Url::parse(trimmed)
+            .map_err(|_| IoError::access_denied("Invalid HTTP URI in denied-prefix check"))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| IoError::access_denied("HTTP URI missing host"))?
+            .to_ascii_lowercase();
+        let authority = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host,
+        };
+        let normalized = normalize_remote_path_segments(url.path().trim_start_matches('/'))?;
+        let scheme = url.scheme().to_ascii_lowercase();
+        return Ok(if normalized.is_empty() {
+            format!("{scheme}://{authority}")
+        } else {
+            format!("{scheme}://{authority}/{}", normalized.join("/"))
+        });
+    }
+    if trimmed.contains(['?', '#', '\\', '\0']) {
+        exn::bail!(IoError::access_denied(
+            "Remote URI contains disallowed characters"
+        ));
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Ok(trimmed.trim_end_matches('/').to_owned());
+    };
+    let (raw_authority, raw_path) = match rest.split_once('/') {
+        Some((a, p)) => (a, p),
+        None => (rest, ""),
+    };
+    let scheme_lc = scheme.to_ascii_lowercase();
+    let (canon_scheme, authority) = match scheme_lc.as_str() {
+        "s3" | "s3a" | "s3n" => ("s3", raw_authority.to_ascii_lowercase()),
+        "gs" | "gcs" => ("gs", raw_authority.to_owned()),
+        "az" | "azblob" | "abfs" | "abfss" => {
+            let norm_auth = if let Some((container, host)) = raw_authority.split_once('@') {
+                let acct = host.split('.').next().unwrap_or("");
+                if acct.is_empty() {
+                    container.to_ascii_lowercase()
+                } else {
+                    format!(
+                        "{}@{}",
+                        container.to_ascii_lowercase(),
+                        acct.to_ascii_lowercase()
+                    )
+                }
+            } else {
+                raw_authority.to_ascii_lowercase()
+            };
+            ("az", norm_auth)
+        }
+        other => (other, raw_authority.to_ascii_lowercase()),
+    };
+    let normalized = normalize_remote_path_segments(raw_path)?;
+    Ok(if normalized.is_empty() {
+        format!("{canon_scheme}://{authority}")
+    } else {
+        format!("{canon_scheme}://{authority}/{}", normalized.join("/"))
+    })
 }
 
 fn remote_uri_within(root: &str, candidate: &str) -> bool {

@@ -662,6 +662,7 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
                 &endpoint,
                 "--id",
                 "project-worker",
+                "--allow-local-paths",
                 "--threads",
                 "2",
             ])
@@ -825,6 +826,7 @@ quota = { max_memory = "640MiB" }
                 &endpoint,
                 "--cluster-token-file",
                 key.to_str().unwrap(),
+                "--allow-local-paths",
                 "--threads",
                 "1",
                 "--id",

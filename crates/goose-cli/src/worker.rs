@@ -181,8 +181,10 @@ pub fn resolve_worker_config(
     });
     let idle_exit = resolve_idle_exit(args.idle_exit, file.server.idle_exit)?;
     let drain_timeout = resolve_drain_timeout(args.drain_timeout, file.server.drain_timeout)?;
-    let allow_local_paths =
-        config::resolve_allow_local_paths(false, file.server.allow_local_paths.unwrap_or(false))?;
+    let allow_local_paths = config::resolve_allow_local_paths(
+        args.allow_local_paths,
+        file.server.allow_local_paths.unwrap_or(false),
+    )?;
 
     Ok(ResolvedWorkerConfig {
         scratch_dir,

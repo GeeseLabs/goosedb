@@ -1051,7 +1051,7 @@ impl LocalSql {
             &self.session.workspace(),
             &self.baseline,
             &mut layers,
-            WorkspacePosture::TrustedHost,
+            self.posture.clone(),
             out,
             |spec| {
                 self.session

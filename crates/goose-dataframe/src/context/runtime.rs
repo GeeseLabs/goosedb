@@ -859,14 +859,19 @@ impl SessionContext {
                     for entry in entries {
                         let entry =
                             entry.map_err(|err| goose_io::local_access_error(&path, err))?;
-                        self.location_policy()
-                            .check_read_path(&entry.path().to_string_lossy())?;
-                        let file_type = entry
-                            .file_type()
-                            .map_err(|err| goose_io::local_access_error(&path, err))?;
                         if entry.file_name().to_string_lossy().starts_with(['.', '_']) {
                             continue;
                         }
+                        if self
+                            .location_policy()
+                            .check_read_path(&entry.path().to_string_lossy())
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let file_type = entry
+                            .file_type()
+                            .map_err(|err| goose_io::local_access_error(&path, err))?;
                         if file_type.is_dir()
                             && (self
                                 .is_active_namespace_root(mount, &entry.path().to_string_lossy())?

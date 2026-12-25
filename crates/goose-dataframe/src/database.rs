@@ -283,12 +283,12 @@ impl Database {
         restricted |= policy != LocationPolicy::default();
         let mut ctx = SessionContext::with_config(config).with_location_policy(policy);
         let mut workspace = opts.workspace.unwrap_or_default();
-        if matches!(posture, TrustPosture::UntrustedProject { .. }) {
-            workspace.downgrade_untrusted_writes();
-        }
         if let Some(dsl) = opts.workspace_dsl {
             workspace =
                 WorkspaceSpec::parse_embedded(&dsl, &posture).map_err(DataFrameError::from_io)?;
+        }
+        if matches!(posture, TrustPosture::UntrustedProject { .. }) {
+            workspace.downgrade_untrusted_writes();
         }
         if !matches!(uri_or_path, "" | ":memory:") {
             if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -301,7 +301,10 @@ impl Database {
                     ctx.location_policy(),
                 )
                 .map_err(DataFrameError::from_io)?;
-                if restricted && !goose_io::is_remote_uri(uri_or_path) {
+                if matches!(posture, TrustPosture::RemoteUntrusted)
+                    && restricted
+                    && !goose_io::is_remote_uri(uri_or_path)
+                {
                     // The host supplied this path and MountSpec checked its allowed roots.
                     ctx.install_database_mount(mount.with_restricted(true));
                 } else {

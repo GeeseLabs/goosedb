@@ -210,9 +210,13 @@ impl Binding<'_> {
             auth,
         )?;
         let remote = *self.posture == TrustPosture::RemoteUntrusted;
-        let confined;
+        let mut confined;
         let policy = if remote {
             confined = LocationPolicy::confined(Vec::new());
+            confined.extend_denied_locations(
+                self.policy.denied_local_roots(),
+                self.policy.denied_remote_prefixes(),
+            );
             &confined
         } else {
             self.policy
@@ -514,7 +518,7 @@ impl SessionContext {
         posture: &TrustPosture,
         limits: WorkspaceLimits,
     ) -> exn::Result<RuntimeContext, IoError> {
-        let policy = match posture {
+        let mut policy = match posture {
             // Embedded databases may have explicitly allowed roots. Remote
             // table and view declarations always bind without local access.
             TrustPosture::RemoteUntrusted
@@ -536,6 +540,10 @@ impl SessionContext {
                 LocationPolicy::confined(vec![root])
             }
         };
+        policy.extend_denied_locations(
+            self.location_policy.denied_local_roots(),
+            self.location_policy.denied_remote_prefixes(),
+        );
         let mut runtime = match posture {
             TrustPosture::UntrustedProject { .. } => RuntimeContext::default(),
             _ => self

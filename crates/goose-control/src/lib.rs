@@ -1090,6 +1090,9 @@ impl ControlPlane {
         if let Some(state_uri) = opts.state_uri.as_deref() {
             push_uri(state_uri);
         }
+        if let Some(remote_spill) = self.remote_spill_uri.as_deref() {
+            push_uri(remote_spill);
+        }
         for dir in [
             opts.scratch_dir.as_deref(),
             opts.history_dir.as_deref(),
@@ -1116,8 +1119,28 @@ impl ControlPlane {
         let mut overlay = self.clone();
         overlay.overlay = true;
         overlay.operator_runtime = Some(Arc::clone(&baseline.runtime));
+        let mut excluded_local_roots = Vec::new();
         let permitted_local_roots: Vec<PathBuf> = if overlay.has_table_policy() {
             let policy = overlay.table_policy();
+            if let Some(warehouse_dir) = self.warehouse_dir.as_deref() {
+                let resolved = goose_io::LocalPathPolicy::resolve_path(warehouse_dir)
+                    .unwrap_or_else(|_| warehouse_dir.to_path_buf());
+                let wh_str = resolved.to_string_lossy();
+                if policy
+                    .authorize(
+                        &self.principal,
+                        TableAccess::Select,
+                        &TableResource {
+                            table_name: "*",
+                            mount_alias: Some("main"),
+                            location: Some(wh_str.as_ref()),
+                        },
+                    )
+                    .is_err()
+                {
+                    excluded_local_roots.push(resolved);
+                }
+            }
             baseline
                 .local_roots
                 .iter()
@@ -1147,9 +1170,12 @@ impl ControlPlane {
         let (denied_local, denied_remote) = self.internal_storage_denials();
         overlay.catalog = self.catalog.fork_for_session(
             baseline.runtime.clone(),
-            &permitted_local_roots,
-            &denied_local,
-            &denied_remote,
+            catalog::SessionPolicyOverlay {
+                local_roots: &permitted_local_roots,
+                excluded_local_roots: &excluded_local_roots,
+                denied_local_roots: &denied_local,
+                denied_remote_prefixes: &denied_remote,
+            },
             baseline.tables.as_ref(),
             !matches!(self.mode.as_str(), "cli" | "sql"),
         );

@@ -1384,4 +1384,103 @@ uri = "./inside.csv"
         .expect("UntrustedProject must deny writes even when defaults.read_only was omitted");
     assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
     assert!(!out_file.exists());
+
+    // Opening a local database directory inside the untrusted project root mounts `main`
+    // cleanly in read-only mode (P1-4) and skips hidden/denied internal subdirs in SHOW TABLES
+    // without failing the directory listing (P1-5).
+    let wh_dir = project.join("warehouse");
+    std::fs::create_dir_all(wh_dir.join("_goose_state")).unwrap();
+    let db_wh = Database::open(
+        wh_dir.to_str().unwrap(),
+        DatabaseOptions::new().with_trust_posture(
+            goose_io::workspace::TrustPosture::UntrustedProject {
+                root: project.clone(),
+            },
+        ),
+    )
+    .unwrap();
+    let wh_session = db_wh.session(SessionOptions::default()).unwrap();
+    assert!(
+        wh_session.query("SHOW TABLES", &[]).is_ok(),
+        "SHOW TABLES must succeed in UntrustedProject local warehouse"
+    );
+    let err = wh_session
+        .query("CREATE TABLE should_fail (id BIGINT)", &[])
+        .err()
+        .expect("UntrustedProject local warehouse must be read-only");
+    assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
+}
+
+#[test]
+fn location_policy_remote_denials_survive_aliases_percent_encoding_and_workspace_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let denied_local = dir.path().join("_goose_state");
+    std::fs::create_dir_all(&denied_local).unwrap();
+
+    let policy = goose_io::LocationPolicy::default()
+        .with_denied_local_roots(vec![denied_local.clone()])
+        .with_denied_remote_prefixes(vec![
+            "s3://bucket/_goose_state".into(),
+            "gs://gcs-bucket/_goose_state".into(),
+            "az://cont@acct/_goose_state".into(),
+            "https://internal.example.com/_goose_state".into(),
+        ]);
+
+    // Scheme aliases, percent-encoding, invalid escapes, HTTP default port & userinfo must
+    // all fail-closed against denied remote prefixes (P0-2).
+    for blocked in [
+        "s3://bucket/_goose_state/job.parquet",
+        "s3a://bucket/_goose_state/job.parquet",
+        "s3n://bucket/%5fgoose_state/job.parquet",
+        "s3://bucket/sub/..%2f_goose_state/job.parquet",
+        "s3://bucket/%zz/bad.parquet",
+        "gcs://gcs-bucket/_goose_state/x.parquet",
+        "abfss://cont@acct.dfs.core.windows.net/_goose_state/x.parquet",
+        "https://user:pass@internal.example.com:443/_goose_state/x.parquet?sig=1",
+    ] {
+        assert!(
+            policy.check_read_path(blocked).is_err(),
+            "expected denied remote URI to be blocked: {blocked}"
+        );
+    }
+    assert!(
+        policy
+            .check_read_path("s3a://bucket/public/ok.parquet")
+            .is_ok()
+    );
+    assert!(
+        policy
+            .check_read_path("https://internal.example.com/public/ok.parquet?sig=1")
+            .is_ok()
+    );
+
+    // Applying a RemoteUntrusted workspace override (e.g. `[views.v]`) must preserve all
+    // inherited coordinator denied local roots and remote prefixes (P0-1).
+    let mut ctx = goose_dataframe::SessionContext::new()
+        .with_location_policy(policy)
+        .with_restricted_runtime(true);
+    let override_spec = goose_io::workspace::WorkspaceSpec::parse(
+        r#"
+[views.v]
+sql = "SELECT 1 AS a"
+"#,
+    )
+    .unwrap();
+    ctx.apply_workspace(
+        &override_spec,
+        goose_io::workspace::TrustPosture::RemoteUntrusted,
+    )
+    .unwrap();
+    assert!(
+        ctx.location_policy()
+            .check_read_path(&denied_local.join("secret.parquet").to_string_lossy())
+            .is_err(),
+        "RemoteUntrusted workspace override must preserve denied_local_roots"
+    );
+    assert!(
+        ctx.location_policy()
+            .check_read_path("s3a://bucket/%5fgoose_state/secret.parquet")
+            .is_err(),
+        "RemoteUntrusted workspace override must preserve denied_remote_prefixes"
+    );
 }
