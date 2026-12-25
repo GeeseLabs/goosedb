@@ -338,6 +338,10 @@ impl SessionContext {
     /// Returns the canonical registered table key in `self.catalog` / `self.pending_tables`,
     /// resolving `memory.default.<leaf>` and `default.<leaf>` to `<leaf>` when `<leaf>` is a
     /// table belonging to the built-in `memory` catalog.
+    pub fn canonical_registered_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        self.resolve_registered_key(name)
+    }
+
     pub(super) fn resolve_registered_key<'a>(&self, name: &'a str) -> Option<&'a str> {
         if self.registered_source_direct(name).is_some() {
             return Some(name);

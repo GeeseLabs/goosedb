@@ -477,4 +477,76 @@ fn sql_clone_and_time_travel_reject_invalid_forms_and_guardrails() {
         .code,
         ErrorCode::AccessDenied
     );
+
+    // P0-2: catalog_filter blocks CLONE over registered source even via memory.default.<name>.
+    let mut filtered = SessionContext::new();
+    filtered.set_location_policy(LocationPolicy::confined(vec![tmp.path().to_path_buf()]));
+    filtered
+        .execute_etl_sql(&format!(
+            "CREATE TABLE secret_tbl (id BIGINT NOT NULL) LOCATION '{}'",
+            tmp.path().join("secret_tbl").display()
+        ))
+        .unwrap();
+    filtered
+        .execute_etl_sql("INSERT INTO secret_tbl VALUES (42)")
+        .unwrap();
+    filtered.set_catalog_filter(|name, _alias, _path, _scan| name != "secret_tbl");
+    assert_eq!(
+        filtered
+            .execute_etl_sql(&format!(
+                "CREATE TABLE exfil_mem CLONE memory.default.secret_tbl LOCATION '{}'",
+                tmp.path().join("exfil_mem").display()
+            ))
+            .unwrap_err()
+            .code,
+        ErrorCode::AccessDenied
+    );
+
+    // P0-1: directory-mount decoy metadata pointing to a denied nested subdir is rejected.
+    let mount_root = tmp.path().join("finance");
+    let secret_dir = mount_root.join("audits").join("secret");
+    let decoy_dir = mount_root.join("public").join("decoy");
+    let mut setup = SessionContext::new();
+    setup.set_location_policy(LocationPolicy::confined(vec![tmp.path().to_path_buf()]));
+    setup
+        .execute_etl_sql(&format!(
+            "CREATE TABLE aud_secret (id BIGINT NOT NULL) LOCATION '{}'",
+            secret_dir.display()
+        ))
+        .unwrap();
+    setup
+        .execute_etl_sql("INSERT INTO aud_secret VALUES (99)")
+        .unwrap();
+    let decoy_meta_dir = decoy_dir.join("metadata");
+    std::fs::create_dir_all(&decoy_meta_dir).unwrap();
+    let secret_meta = secret_dir.join("metadata").join("v2.metadata.json");
+    let decoy_meta = decoy_meta_dir.join("v1.metadata.json");
+    std::fs::copy(&secret_meta, &decoy_meta).unwrap();
+
+    let mut dir_ctx = SessionContext::new();
+    dir_ctx.set_location_policy(LocationPolicy::confined(vec![tmp.path().to_path_buf()]));
+    let mount_ws = goose_io::workspace::parse_str(
+        &format!(
+            "version: 1\ncatalogs:\n  finance:\n    type: directory\n    uri: '{}'\n    read_only: false\n",
+            mount_root.display()
+        ),
+        goose_io::workspace::WorkspaceFormat::Yaml,
+    )
+    .unwrap();
+    dir_ctx
+        .apply_workspace(&mount_ws, goose_io::workspace::TrustPosture::TrustedHost)
+        .unwrap();
+    dir_ctx.set_catalog_filter(|_name, _alias, path, _scan| {
+        !path.is_some_and(|p| p.contains("/audits/"))
+    });
+    assert_eq!(
+        dir_ctx
+            .execute_etl_sql(&format!(
+                "CREATE TABLE exfil_dir CLONE finance.public.decoy LOCATION '{}'",
+                tmp.path().join("exfil_dir").display()
+            ))
+            .unwrap_err()
+            .code,
+        ErrorCode::AccessDenied
+    );
 }

@@ -609,7 +609,20 @@ impl ControlPlane {
                 | SqlStatement::Merge { plan, .. },
             ) => plan.referenced_tables(),
             Ok(SqlStatement::CloneTable { source, .. }) => state.session.relation_sources(&source),
-            _ => Vec::new(),
+            Ok(_) => Vec::new(),
+            Err(_) => goose_sql::statement_sources(sql)
+                .map(|parsed| {
+                    parsed
+                        .sources
+                        .into_iter()
+                        .filter_map(|src| match src {
+                            goose_sql::StatementSource::Table(parts) => Some(parts.join(".")),
+                            _ => None,
+                        })
+                        .flat_map(|name| state.session.relation_sources(&name))
+                        .collect()
+                })
+                .unwrap_or_default(),
         };
         let mut names = Vec::with_capacity(raw.len());
         for name in raw {
@@ -851,11 +864,18 @@ impl ControlPlane {
             }
             return Ok(());
         }
-        if let Some(record) = state.registrations.get(name) {
-            return self.check_resource(session, name, alias, &record.location, access);
+        let canonical = session.canonical_registered_name(name).unwrap_or(name);
+        if let Some(record) = state.registrations.get(canonical) {
+            if canonical != name {
+                self.check_resource(session, name, alias, &record.location, access)?;
+            }
+            return self.check_resource(session, canonical, alias, &record.location, access);
         }
-        if let Some(path) = session.registered_table_location(name) {
-            return self.check_resource(session, name, alias, path, access);
+        if let Some(path) = session.registered_table_location(canonical) {
+            if canonical != name {
+                self.check_resource(session, name, alias, path, access)?;
+            }
+            return self.check_resource(session, canonical, alias, path, access);
         }
         if let Some(mount) = mount {
             self.check_resource(session, name, alias, &mount.source, access)?;

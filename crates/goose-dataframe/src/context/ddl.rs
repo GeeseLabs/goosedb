@@ -718,6 +718,16 @@ impl SessionContext {
                 .metadata_location()
                 .unwrap_or_else(|| iceberg.table_location())
                 .to_owned();
+            if let Some(filter) = &self.catalog_filter {
+                let canonical = self.resolve_registered_key(source);
+                for candidate in std::iter::once(source).chain(canonical) {
+                    if !filter(candidate, None, Some(&location), true)
+                        || !filter(candidate, None, Some(iceberg.table_location()), true)
+                    {
+                        exn::bail!(DataFrameError::access_denied("Table access denied"));
+                    }
+                }
+            }
             let pinned_snapshot_id = iceberg.active_snapshot_id().filter(|_| {
                 iceberg.metadata_location().is_none()
                     || iceberg.active_snapshot_id() != iceberg.current_snapshot_id()
@@ -857,17 +867,29 @@ impl SessionContext {
                     )));
                 };
                 let table_loc = iceberg.table_location().to_owned();
-                if !location_within_directory(&mount.source, &table_loc) {
+                let meta_loc = iceberg
+                    .metadata_location()
+                    .unwrap_or(iceberg.table_location())
+                    .to_owned();
+                check_filter(&meta_loc)?;
+                check_filter(&table_loc)?;
+                if !location_within_directory(&mount.source, &meta_loc)
+                    || !location_within_directory(&mount.source, &table_loc)
+                {
                     exn::bail!(DataFrameError::access_denied(
                         "Source table location is outside its directory mount"
                     ));
                 }
-                let credentials = self.mount_credentials(mount, &table_loc).map_err(io)?;
+                let credentials = self.mount_credentials(mount, &meta_loc).map_err(io)?;
+                credentials
+                    .location_policy()
+                    .check_read_path(&meta_loc)
+                    .map_err(io)?;
                 credentials
                     .location_policy()
                     .check_read_path(&table_loc)
                     .map_err(io)?;
-                return Ok((table_loc, None, credentials, None));
+                return Ok((meta_loc, None, credentials, None));
             }
         }
 

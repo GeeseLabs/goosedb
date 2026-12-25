@@ -427,9 +427,9 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
         (Some(q), cols, None) => CreateSource::Query(q, cols),
         (None, Some(cols), None) => CreateSource::Columns(cols),
         (None, None, None) => {
-            return Err(nom::Err::Failure(
-                rest.error("CREATE TABLE expects columns, AS query, or CLONE source"),
-            ));
+            return Err(nom::Err::Failure(rest.error(
+                "CREATE TABLE expects columns or AS query (or CLONE source)",
+            )));
         }
     };
     Ok((
