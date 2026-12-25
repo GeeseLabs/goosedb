@@ -14,49 +14,100 @@
 
 mod alter;
 mod catalog;
+mod dependencies;
 mod etl;
-mod etl_options;
 mod exploratory;
-pub use exploratory::DynamicPivot;
 mod expr;
 mod grouping;
 mod guardrails;
-mod sources;
-pub use sources::PreparedRemoteSql;
-pub use sources::RemoteRewriteContext;
-pub use sources::StatementSource;
-pub use sources::StatementSources;
-pub use sources::prepare_remote_sql;
-pub use sources::statement_sources;
 mod join;
 mod query;
 mod sample;
-mod sample_options;
 mod scan;
 mod scope;
-mod table_source;
 
 pub use catalog::ContextOptions;
 pub use catalog::ContextStatement;
 pub use catalog::ContextTarget;
 pub use catalog::OptimizeKind;
+pub use catalog::context_statement_result_schema;
 pub use catalog::parse_context_sql;
+pub use dependencies::PreparedRemoteSql;
+pub use dependencies::RemoteRewriteContext;
+pub use dependencies::StatementSource;
+pub use dependencies::StatementSources;
+pub use dependencies::prepare_remote_sql;
+pub use dependencies::statement_sources;
+pub use exploratory::DynamicPivot;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
+use goose_parser::CreateConflict;
 pub use guardrails::row_count_parameters;
 pub use guardrails::sql_write_returns_rows;
 pub use guardrails::validate_read_only_sql;
+pub use sample::SampleDestination;
+pub use sample::SampleLoadSpec;
 pub use sample::load_sample_result_schema;
-pub use sample_options::SampleLoadSpec;
+pub use scan::IcebergMetadataTable;
+pub use scan::ResolvedTableSource;
+pub use scan::SampleCatalogKind;
+pub use scan::ScanFileFormat;
+pub use scan::TableFunctionSpec;
+pub use scan::TimeTravel;
 use scope::BindScope;
-pub use scope::suggest_name;
-pub use table_source::ResolvedTableSource;
-pub use table_source::SampleCatalogKind;
-pub use table_source::TableFunctionSpec;
 
 use crate::error::SqlError;
 use crate::syntax::ast::Statement;
+
+pub(super) enum PropertyNullHandling {
+    AsText,
+    Remove,
+    Reject(&'static str),
+}
+
+pub(super) fn parse_scalar_properties(
+    options: Vec<crate::syntax::ast::SqlOption>,
+    kind: &str,
+    null_handling: PropertyNullHandling,
+) -> exn::Result<std::collections::BTreeMap<String, Option<String>>, SqlError> {
+    let mut entries = std::collections::BTreeMap::new();
+    for option in options {
+        let key = option.key_text().into_owned();
+        if entries.contains_key(&key) {
+            exn::bail!(
+                SqlError::invalid_sql(format!("Duplicate {kind} property '{key}'"))
+                    .with_span(option.span)
+            );
+        }
+        let is_null = matches!(
+            &option.value,
+            crate::syntax::ast::OptionValue::Scalar(crate::syntax::ast::OptionAtom::Identifier(id))
+                if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("null")
+        );
+        if is_null {
+            match null_handling {
+                PropertyNullHandling::Remove => {
+                    entries.insert(key, None);
+                    continue;
+                }
+                PropertyNullHandling::Reject(msg) => {
+                    exn::bail!(SqlError::invalid_sql(msg).with_span(option.span));
+                }
+                PropertyNullHandling::AsText => {}
+            }
+        }
+        let crate::syntax::ast::OptionValue::Scalar(value) = option.value else {
+            let cap = format!("{}{}", kind[..1].to_ascii_uppercase(), &kind[1..]);
+            exn::bail!(
+                SqlError::invalid_sql(format!("{cap} property requires a scalar value"))
+                    .with_span(option.span)
+            );
+        };
+        entries.insert(key, Some(value.into_text()));
+    }
+    Ok(entries)
+}
 
 type BoundSelect = (LogicalPlan, BindScope);
 
@@ -146,7 +197,9 @@ pub trait SchemaProvider {
         if name.len() <= 128 && !name.contains(['/', '\\', ':']) {
             let parts: Vec<_> = name.split('.').map(str::to_owned).collect();
             let names = self.candidate_table_names(&parts);
-            if let Some(candidate) = scope::suggest_name(name, names.iter().map(String::as_str)) {
+            if let Some(candidate) =
+                goose_parser::suggest_similar(name, names.iter().map(String::as_str))
+            {
                 message.push_str(&format!(". Did you mean '{candidate}'?"));
             }
         }
@@ -338,15 +391,16 @@ pub enum SqlStatement {
     Explain {
         plan: LogicalPlan,
         sink: Option<Box<goose_ir::SinkSpec>>,
-        verbose: bool,
-        analyze: bool,
-        format: crate::ExplainFormat,
+        options: crate::ExplainOptions,
     },
     ShowViews,
     CreateView {
+        name: String,
+        columns: Option<Vec<String>>,
+        temporary: bool,
+        conflict: CreateConflict,
         properties: std::collections::BTreeMap<String, String>,
         query_sql: String,
-        view: Box<crate::syntax::ddl::ParsedCreateView>,
         input: LogicalPlan,
     },
     DropView {
@@ -367,8 +421,7 @@ pub enum SqlStatement {
         format: SinkFormat,
         format_version: u8,
         options: Box<goose_ir::SinkOptions>,
-        or_replace: bool,
-        if_not_exists: bool,
+        conflict: CreateConflict,
     },
     DropTable {
         name: String,
@@ -493,7 +546,7 @@ impl<'a> SqlBinder<'a> {
     }
 
     fn bind_sql(&mut self, sql: &str) -> exn::Result<SqlStatement, SqlError> {
-        self.bind_statement_inner(crate::syntax::parser::parse(sql)?, false, sql)
+        self.bind_statement_inner(crate::syntax::parse(sql)?, false, sql)
             .map_err(|error| locate_error(sql, error))
     }
 
@@ -568,30 +621,21 @@ impl<'a> SqlBinder<'a> {
                 if_exists,
                 temporary,
             }),
-            Statement::CreateView(mut view) => {
-                let mut properties = std::collections::BTreeMap::new();
-                for opt in std::mem::take(&mut view.options) {
-                    if view.temporary {
-                        exn::bail!(
-                            SqlError::invalid_sql("TEMP VIEW cannot persist properties")
-                                .with_span(opt.span)
-                        );
-                    }
-                    let key = opt.key_text().into_owned();
-                    let crate::syntax::ddl::OptionValue::Scalar(value) = opt.value else {
-                        exn::bail!(
-                            SqlError::invalid_sql("View property requires a scalar value")
-                                .with_span(opt.span)
-                        );
-                    };
-                    if properties.insert(key.clone(), value.into_text()).is_some() {
-                        exn::bail!(
-                            SqlError::invalid_sql(format!("Duplicate view property '{key}'"))
-                                .with_span(opt.span)
-                        );
-                    }
+            Statement::CreateView(view) => {
+                if view.temporary
+                    && let Some(opt) = view.options.first()
+                {
+                    exn::bail!(
+                        SqlError::invalid_sql("TEMP VIEW cannot persist properties")
+                            .with_span(opt.span)
+                    );
                 }
-                sources::validate_view_query(
+                let properties =
+                    parse_scalar_properties(view.options, "view", PropertyNullHandling::AsText)?
+                        .into_iter()
+                        .map(|(k, v)| (k, v.unwrap_or_default()))
+                        .collect();
+                dependencies::validate_view_query(
                     &view.query,
                     view.temporary,
                     self.provider.allow_temp_view_local_sources(),
@@ -605,6 +649,9 @@ impl<'a> SqlBinder<'a> {
                     .map(declared_name)
                     .collect::<Vec<_>>()
                     .join(".");
+                let columns = view
+                    .columns
+                    .map(|cols| cols.iter().map(declared_name).collect::<Vec<_>>());
                 let input = if !view.temporary
                     && let Some(plan) = self.provider.bind_catalog_definition(&name, &query_sql)?
                 {
@@ -612,8 +659,7 @@ impl<'a> SqlBinder<'a> {
                 } else {
                     self.bind_query(&view.query)?
                 };
-                if view
-                    .columns
+                if columns
                     .as_ref()
                     .is_some_and(|cols| cols.len() != input.schema().len())
                 {
@@ -622,8 +668,11 @@ impl<'a> SqlBinder<'a> {
                     ));
                 }
                 Ok(SqlStatement::CreateView {
+                    name,
+                    columns,
+                    temporary: view.temporary,
+                    conflict: view.conflict,
                     properties,
-                    view,
                     input,
                     query_sql,
                 })
@@ -671,7 +720,7 @@ impl<'a> SqlBinder<'a> {
                             .with_span(keyword)
                     ),
                     Statement::Create(c)
-                        if matches!(c.source, crate::syntax::ddl::CreateSource::Columns(_)) =>
+                        if matches!(c.source, crate::syntax::ast::CreateSource::Columns(_)) =>
                     {
                         exn::bail!(
                             SqlError::invalid_sql(
@@ -690,16 +739,12 @@ impl<'a> SqlBinder<'a> {
                     SqlStatement::Query(plan) => Ok(SqlStatement::Explain {
                         plan,
                         sink: None,
-                        verbose: options.verbose,
-                        format: options.format,
-                        analyze: options.analyze,
+                        options,
                     }),
                     SqlStatement::Sink { input, spec } => Ok(SqlStatement::Explain {
                         plan: input,
                         sink: Some(spec),
-                        verbose: options.verbose,
-                        format: options.format,
-                        analyze: options.analyze,
+                        options,
                     }),
                     SqlStatement::Delete {
                         table,
@@ -753,15 +798,18 @@ pub fn validate_sql_syntax(sql: &str) -> exn::Result<(), SqlError> {
     if crate::strip_leading_sql_comments(sql).trim().is_empty() {
         return Ok(());
     }
-    crate::syntax::parser::parse(sql).map(drop)
+    crate::syntax::parse(sql).map(drop)
 }
 
 /// Returns whether execution would mutate session-local temporary tables or views.
 /// Classification only. The binder reports invalid options when the statement is submitted.
 pub fn mutates_temp_tables(sql: &str) -> bool {
-    match crate::syntax::parser::parse(sql) {
+    match crate::syntax::parse(sql) {
         Ok(Statement::Sample(call)) => {
-            matches!(sample_options::bind_sample_call(&call), Ok(sample_options::BoundSampleCall::Load(spec)) if spec.temporary || spec.format == Some(SinkFormat::Memory))
+            matches!(
+                sample::parse_sample_call(&call),
+                Ok(sample::BoundSampleCall::Load(spec)) if spec.destination.is_temporary()
+            )
         }
         Ok(Statement::Create(create)) => create.temporary,
         Ok(Statement::Drop { temporary, .. }) => temporary,

@@ -142,6 +142,33 @@ impl SelectSpecials {
         })
     }
 
+    pub(in crate::binder) fn try_map_window_exprs<E>(
+        &mut self,
+        id: ColumnId,
+        mut map_expr: impl FnMut(&mut Self, Expr) -> Result<Expr, E>,
+    ) -> Result<(), E> {
+        let Some((name, mut w)) = self.windows.remove(&id) else {
+            return Ok(());
+        };
+        let res = (|| -> Result<(), E> {
+            for arg in &mut w.args {
+                *arg = map_expr(self, arg.take())?;
+            }
+            for p in &mut w.partition_by {
+                *p = map_expr(self, p.take())?;
+            }
+            for s in &mut w.order_by {
+                s.expr = map_expr(self, s.expr.take())?;
+            }
+            if let Some(f) = &mut w.filter {
+                **f = map_expr(self, f.take())?;
+            }
+            Ok(())
+        })();
+        self.windows.insert(id, (name, w));
+        res
+    }
+
     pub(in crate::binder) fn contains_unnest(&self, expr: &Expr) -> bool {
         expr.any_expr(&mut |e| match e {
             Expr::ScalarFunction {
@@ -281,23 +308,17 @@ impl SqlBinder<'_> {
             ExprKind::Trim {
                 expr,
                 trim_where,
-                trim_what,
-                trim_characters,
+                characters,
             } => {
                 let func = match trim_where {
                     Some(ast::TrimWhereField::Leading) => ScalarFunc::Ltrim,
                     Some(ast::TrimWhereField::Trailing) => ScalarFunc::Rtrim,
                     Some(ast::TrimWhereField::Both) | None => ScalarFunc::Trim,
                 };
-                let value = self.lower_expr(expr, scope, aliases)?;
-                let trim_args = trim_what
-                    .iter()
-                    .map(Box::as_ref)
-                    .chain(trim_characters.iter().flatten())
-                    .map(|e| self.lower_expr(e, scope, aliases));
-                let args = std::iter::once(Ok(value))
-                    .chain(trim_args)
-                    .collect::<Result<_, _>>()?;
+                let mut args = vec![self.lower_expr(expr, scope, aliases)?];
+                if let Some(chars) = characters {
+                    args.push(self.lower_expr(chars, scope, aliases)?);
+                }
                 Ok(UntypedExpr::ScalarFunction { func, args })
             }
             ExprKind::Position { expr, r#in } => Ok(UntypedExpr::ScalarFunction {
@@ -309,11 +330,11 @@ impl SqlBinder<'_> {
             }),
             ExprKind::Floor {
                 expr: inner,
-                field: DateTimeField::NoDateTime,
+                field: None,
             }
             | ExprKind::Ceil {
                 expr: inner,
-                field: DateTimeField::NoDateTime,
+                field: None,
             } => {
                 let func = if matches!(&expr.kind, ExprKind::Floor { .. }) {
                     ScalarFunc::Floor
@@ -629,8 +650,6 @@ impl SqlBinder<'_> {
                 let l = self.lower_type_operand(left, scope, aliases)?;
                 let r = self.lower_type_operand(right, scope, aliases)?;
                 let bop = match op {
-                    BinaryOperator::Plus => BinaryOp::Add,
-                    BinaryOperator::Minus => BinaryOp::Sub,
                     BinaryOperator::Multiply => BinaryOp::Mul,
                     BinaryOperator::Divide => BinaryOp::Div,
                     BinaryOperator::IntegerDivide => BinaryOp::IntDiv,
@@ -666,14 +685,14 @@ impl SqlBinder<'_> {
     fn lower_compound_field_access(
         &self,
         root: &SqlExpr,
-        access_chain: &[ast::AccessExpr],
+        access_chain: &[ast::Subscript],
         scope: &BindScope,
         aliases: &SelectAliases,
     ) -> exn::Result<UntypedExpr, SqlError> {
         let mut cur = self.lower_expr(root, scope, aliases)?;
         for access in access_chain {
             match access {
-                ast::AccessExpr::Subscript(ast::Subscript::Index { index }) => {
+                ast::Subscript::Index { index } => {
                     let idx_expr = self.lower_expr(index, scope, aliases)?;
                     let func = match &idx_expr {
                         UntypedExpr::Literal(ScalarValue::Utf8(_)) => ScalarFunc::VariantGetField,
@@ -684,11 +703,11 @@ impl SqlBinder<'_> {
                         args: vec![cur, idx_expr],
                     };
                 }
-                ast::AccessExpr::Subscript(ast::Subscript::Slice {
+                ast::Subscript::Slice {
                     lower_bound,
                     upper_bound,
                     stride: None,
-                }) => {
+                } => {
                     let bound = |e: &Option<Box<SqlExpr>>, default| {
                         e.as_ref()
                             .map(|e| self.lower_expr(e, scope, aliases))
@@ -700,7 +719,9 @@ impl SqlBinder<'_> {
                         args: vec![cur, bound(lower_bound, 1)?, bound(upper_bound, i64::MAX)?],
                     };
                 }
-                _ => {
+                ast::Subscript::Slice {
+                    stride: Some(_), ..
+                } => {
                     exn::bail!(SqlError::invalid_sql(
                         "Unsupported subscript/access expression"
                     ));
@@ -826,13 +847,12 @@ impl SqlBinder<'_> {
         scope: &BindScope,
         aliases: &SelectAliases,
     ) -> exn::Result<UntypedExpr, SqlError> {
-        use DateTimeField::*;
         let value = self.lower_expr(expr, scope, aliases)?;
         let special = match field {
-            Year => Some(ScalarFunc::ExtractYear),
-            Month => Some(ScalarFunc::ExtractMonth),
-            Day => Some(ScalarFunc::ExtractDay),
-            Epoch => Some(ScalarFunc::ExtractEpoch),
+            DateTimeField::Year => Some(ScalarFunc::ExtractYear),
+            DateTimeField::Month => Some(ScalarFunc::ExtractMonth),
+            DateTimeField::Day => Some(ScalarFunc::ExtractDay),
+            DateTimeField::Epoch => Some(ScalarFunc::ExtractEpoch),
             _ => None,
         };
         if let Some(func) = special {
@@ -842,19 +862,20 @@ impl SqlBinder<'_> {
             });
         }
         let part = match field {
-            Quarter => "quarter",
-            Week | IsoWeek => "week",
-            Doy | DayOfYear => "doy",
-            Dow | DayOfWeek => "dow",
-            Isodow => "isodow",
-            Hour => "hour",
-            Minute => "minute",
-            Second => "second",
-            Millisecond | Milliseconds => "millisecond",
-            Microsecond | Microseconds => "microsecond",
-            _ => exn::bail!(SqlError::invalid_sql(format!(
-                "Unsupported EXTRACT field: {field}"
-            ))),
+            DateTimeField::Quarter => "quarter",
+            DateTimeField::Week | DateTimeField::IsoWeek => "week",
+            DateTimeField::Doy => "doy",
+            DateTimeField::Dow => "dow",
+            DateTimeField::Isodow => "isodow",
+            DateTimeField::Hour => "hour",
+            DateTimeField::Minute => "minute",
+            DateTimeField::Second => "second",
+            DateTimeField::Millisecond => "millisecond",
+            DateTimeField::Microsecond => "microsecond",
+            DateTimeField::Year
+            | DateTimeField::Month
+            | DateTimeField::Day
+            | DateTimeField::Epoch => unreachable!("handled above"),
         };
         Ok(UntypedExpr::ScalarFunction {
             func: ScalarFunc::DatePart,
@@ -1084,15 +1105,13 @@ fn bind_value_untyped(val: &Value) -> exn::Result<UntypedExpr, SqlError> {
                 Ok(UntypedExpr::Literal(ScalarValue::Int64(v)))
             }
         }
-        Value::SingleQuotedString(s)
-        | Value::EscapedStringLiteral(s)
-        | Value::DollarQuotedString(s) => Ok(UntypedExpr::Literal(ScalarValue::Utf8(s.clone()))),
+        Value::String(s) => Ok(UntypedExpr::Literal(ScalarValue::Utf8(s.clone()))),
         Value::HexStringLiteral(s) => Ok(UntypedExpr::Literal(ScalarValue::Binary(
             goose_ir::types::decode_hex(s).map_err(|e| SqlError::invalid_sql(e.to_string()))?,
         ))),
         Value::Boolean(b) => Ok(UntypedExpr::Literal(ScalarValue::Boolean(*b))),
         Value::Null => Ok(UntypedExpr::Literal(ScalarValue::Null(DataType::Null))),
-        other => Err(exn::Exn::new(SqlError::invalid_sql(format!(
+        Value::Placeholder(other) => Err(exn::Exn::new(SqlError::invalid_sql(format!(
             "Unsupported SQL literal value: {other}"
         )))),
     }
@@ -1111,13 +1130,12 @@ fn bind_timestamp_type(dt: &ast::DataType) -> exn::Result<DataType, SqlError> {
 }
 
 pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlError> {
-    use DataType as D;
     let name = dt.name.as_str();
     let signed = match name {
-        "TINYINT" | "INT1" => Some((D::Int8, D::UInt8)),
-        "SMALLINT" | "INT2" | "INT16" => Some((D::Int16, D::UInt16)),
-        "INT" | "INTEGER" | "INT4" | "INT32" => Some((D::Int32, D::UInt32)),
-        "BIGINT" | "INT8" | "INT64" => Some((D::Int64, D::UInt64)),
+        "TINYINT" | "INT1" => Some((DataType::Int8, DataType::UInt8)),
+        "SMALLINT" | "INT2" | "INT16" => Some((DataType::Int16, DataType::UInt16)),
+        "INT" | "INTEGER" | "INT4" | "INT32" => Some((DataType::Int32, DataType::UInt32)),
+        "BIGINT" | "INT8" | "INT64" => Some((DataType::Int64, DataType::UInt64)),
         _ => None,
     };
     if let Some((signed, unsigned)) = signed {
@@ -1127,15 +1145,15 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
         return Err(SqlError::invalid_sql(format!("Unsupported SQL type {dt}")).into());
     }
     Ok(match name {
-        "BOOL" | "BOOLEAN" => D::Boolean,
-        "UTINYINT" | "UINT8" => D::UInt8,
-        "USMALLINT" | "UINT16" => D::UInt16,
-        "UINT" | "UINTEGER" | "UINT32" => D::UInt32,
-        "UBIGINT" | "UINT64" => D::UInt64,
-        "BINARY" | "VARBINARY" | "BYTEA" | "BLOB" => D::Binary,
+        "BOOL" | "BOOLEAN" => DataType::Boolean,
+        "UTINYINT" | "UINT8" => DataType::UInt8,
+        "USMALLINT" | "UINT16" => DataType::UInt16,
+        "UINT" | "UINTEGER" | "UINT32" => DataType::UInt32,
+        "UBIGINT" | "UINT64" => DataType::UInt64,
+        "BINARY" | "VARBINARY" | "BYTEA" | "BLOB" => DataType::Binary,
         "FLOAT" => match dt.precision {
-            Some(1..=24) => D::Float32,
-            None | Some(25..=53) => D::Float64,
+            Some(1..=24) => DataType::Float32,
+            None | Some(25..=53) => DataType::Float64,
             Some(p) => {
                 return Err(SqlError::invalid_sql(format!(
                     "FLOAT precision must be between 1 and 53 bits, got {p}"
@@ -1144,8 +1162,8 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
                 .into());
             }
         },
-        "REAL" | "FLOAT4" | "FLOAT32" => D::Float32,
-        "DOUBLE" | "DOUBLE PRECISION" | "FLOAT64" | "FLOAT8" => D::Float64,
+        "REAL" | "FLOAT4" | "FLOAT32" => DataType::Float32,
+        "DOUBLE" | "DOUBLE PRECISION" | "FLOAT64" | "FLOAT8" => DataType::Float64,
         "DEC" | "DECIMAL" | "NUMERIC" => {
             let p = match dt.precision {
                 Some(precision) => precision.try_into().map_err(|_| {
@@ -1160,10 +1178,12 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
             goose_ir::decimal::decimal_type(p, s)
                 .map_err(|err| SqlError::from(err).with_span(dt.span))?
         }
-        "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "TEXT" | "STRING" => D::Utf8,
-        "DATE" => D::Date32,
+        "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "TEXT" | "STRING" => {
+            DataType::Utf8
+        }
+        "DATE" => DataType::Date32,
         "TIMESTAMP" | "TIMESTAMPTZ" => bind_timestamp_type(dt)?,
-        "VARIANT" | "JSON" | "JSONB" => D::Variant,
+        "VARIANT" | "JSON" | "JSONB" => DataType::Variant,
         _ => return Err(SqlError::invalid_sql(format!("Unsupported SQL type: {dt}")).into()),
     })
 }

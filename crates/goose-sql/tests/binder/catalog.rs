@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use goose_sql::ContextStatement;
+use goose_sql::context_statement_result_schema;
 use goose_sql::parse_context_sql;
 use goose_sql::validate_read_only_sql;
 use goose_sql::validate_sql_syntax;
@@ -123,4 +124,13 @@ fn workspace_changes_are_rejected_as_sql() {
     assert!(parse_context_sql("DROP SECRET s; SELECT 1").is_err());
     assert!(validate_read_only_sql("SHOW SECRETS").is_err());
     assert!(validate_read_only_sql("ATTACH '/tmp/example'").is_err());
+
+    let show_dbs = parse_context_sql("SHOW CATALOGS").unwrap().unwrap();
+    assert!(show_dbs.allowed_read_only());
+    assert_eq!(context_statement_result_schema(&show_dbs).len(), 5);
+    let register = parse_context_sql("REGISTER TABLE t USING ICEBERG LOCATION 's3://bucket/t'")
+        .unwrap()
+        .unwrap();
+    assert!(!register.allowed_read_only());
+    assert_eq!(context_statement_result_schema(&register).len(), 2);
 }

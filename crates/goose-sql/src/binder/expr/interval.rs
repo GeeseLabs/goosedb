@@ -24,11 +24,11 @@ use super::BindScope;
 use super::SelectAliases;
 use super::SqlBinder;
 use super::SqlError;
+use crate::syntax::ast;
 use crate::syntax::ast::BinaryOperator;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::UnaryOperator;
-use crate::syntax::ast::{self};
 
 pub(in crate::binder) struct Width {
     calendar: Option<Component>,
@@ -36,8 +36,23 @@ pub(in crate::binder) struct Width {
 }
 
 struct Component {
-    unit: String,
+    unit: TemporalUnit,
     count: UntypedExpr,
+}
+
+fn unit_name(unit: TemporalUnit) -> &'static str {
+    match unit {
+        TemporalUnit::Microsecond => "microsecond",
+        TemporalUnit::Millisecond => "millisecond",
+        TemporalUnit::Second => "second",
+        TemporalUnit::Minute => "minute",
+        TemporalUnit::Hour => "hour",
+        TemporalUnit::Day => "day",
+        TemporalUnit::Week => "week",
+        TemporalUnit::Month => "month",
+        TemporalUnit::Quarter => "quarter",
+        TemporalUnit::Year => "year",
+    }
 }
 
 fn number(n: i64) -> UntypedExpr {
@@ -53,27 +68,26 @@ fn binary(left: UntypedExpr, op: BinaryOp, right: UntypedExpr) -> UntypedExpr {
 
 impl Component {
     fn new(unit: &str, count: UntypedExpr) -> exn::Result<Self, SqlError> {
-        if TemporalUnit::parse(unit).is_none() {
-            exn::bail!(SqlError::invalid_sql(format!(
-                "Invalid interval unit '{unit}'"
-            )));
-        }
+        let parsed = TemporalUnit::parse(unit)
+            .ok_or_else(|| SqlError::invalid_sql(format!("Invalid interval unit '{unit}'")))?;
         Ok(Self {
-            unit: unit.to_ascii_lowercase(),
+            unit: parsed,
             count,
         })
     }
 
-    fn scale(&self) -> (&'static str, i64) {
-        let unit = TemporalUnit::parse(&self.unit).expect("validated temporal unit");
-        match unit {
-            TemporalUnit::Month => ("month", 1),
-            TemporalUnit::Quarter => ("month", 3),
-            TemporalUnit::Year => ("month", 12),
-            _ => (
-                "microsecond",
-                goose_function::temporal::date_add(unit, 1, 0).expect("single fixed unit") as i64,
-            ),
+    fn scale(&self) -> (TemporalUnit, i64) {
+        match self.unit {
+            TemporalUnit::Month => (TemporalUnit::Month, 1),
+            TemporalUnit::Quarter => (TemporalUnit::Month, 3),
+            TemporalUnit::Year => (TemporalUnit::Month, 12),
+            TemporalUnit::Microsecond => (TemporalUnit::Microsecond, 1),
+            TemporalUnit::Millisecond => (TemporalUnit::Microsecond, 1_000),
+            TemporalUnit::Second => (TemporalUnit::Microsecond, 1_000_000),
+            TemporalUnit::Minute => (TemporalUnit::Microsecond, 60_000_000),
+            TemporalUnit::Hour => (TemporalUnit::Microsecond, 3_600_000_000),
+            TemporalUnit::Day => (TemporalUnit::Microsecond, 86_400_000_000),
+            TemporalUnit::Week => (TemporalUnit::Microsecond, 7 * 86_400_000_000),
         }
     }
 
@@ -85,7 +99,7 @@ impl Component {
         } else if right % left == 0 {
             (self.unit, left)
         } else {
-            (base.into(), 1)
+            (base, 1)
         };
         let convert = |value, factor| {
             if factor == divisor {
@@ -113,7 +127,7 @@ impl Component {
         UntypedExpr::ScalarFunction {
             func: ScalarFunc::DateAdd,
             args: vec![
-                UntypedExpr::Literal(ScalarValue::Utf8(self.unit)),
+                UntypedExpr::Literal(ScalarValue::Utf8(unit_name(self.unit).to_owned())),
                 count,
                 value,
             ],
@@ -123,7 +137,7 @@ impl Component {
 
 impl Width {
     fn new(component: Component) -> Self {
-        if component.scale().0 == "month" {
+        if component.scale().0 == TemporalUnit::Month {
             Self {
                 calendar: Some(component),
                 fixed: None,
@@ -143,7 +157,7 @@ impl Width {
                 "A stride cannot mix calendar months with fixed durations"
             )),
         };
-        Ok((component.unit, component.count))
+        Ok((unit_name(component.unit).to_owned(), component.count))
     }
 
     fn negated(mut self) -> Self {
@@ -258,7 +272,10 @@ fn part(quantity: &str, unit: &str) -> exn::Result<Component, SqlError> {
         .and_then(|w| w.checked_add(fraction / denominator))
         .and_then(|v| i64::try_from(v * sign).ok())
         .ok_or_else(err)?;
-    Component::new(base, number(n))
+    Ok(Component {
+        unit: base,
+        count: number(n),
+    })
 }
 
 impl SqlBinder<'_> {

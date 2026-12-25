@@ -18,8 +18,11 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_sql::CreateConflict;
+use goose_sql::ExplainOptions;
 use goose_sql::ResolvedTableSource;
 use goose_sql::SampleCatalogKind;
+use goose_sql::SampleDestination;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlError;
 use goose_sql::SqlStatement;
@@ -121,13 +124,12 @@ fn sample_load_parses_keyword_options_and_aliases() {
         spec.tables.as_deref(),
         Some(&["events".to_owned(), "users".to_owned()][..])
     );
-    assert_eq!(spec.format.unwrap().as_str(), "sample_test");
-    assert_eq!(spec.location.as_deref(), Some("/data/samples"));
+    assert_eq!(spec.destination.format().unwrap().as_str(), "sample_test");
+    assert_eq!(spec.destination.location(), Some("/data/samples"));
     assert_eq!(spec.prefix.as_deref(), Some("test_"));
     assert_eq!(spec.suffix.as_deref(), Some("_v2"));
-    assert!(spec.overwrite);
-    assert!(!spec.if_not_exists);
-    assert!(!spec.temporary);
+    assert_eq!(spec.conflict, CreateConflict::Replace);
+    assert!(!spec.destination.is_temporary());
     assert!(!mutates_temp_tables(sql));
 
     let SqlStatement::LoadSample(spec) = sql_to_plan(
@@ -143,8 +145,8 @@ fn sample_load_parses_keyword_options_and_aliases() {
     assert_eq!(spec.catalog.as_deref(), Some("Demo"));
     assert_eq!(spec.schema.as_deref(), Some("Reporting"));
     assert_eq!(spec.tables.unwrap(), ["orders"]);
-    assert!(spec.if_not_exists);
-    assert!(spec.temporary);
+    assert_eq!(spec.conflict, CreateConflict::Ignore);
+    assert_eq!(spec.destination, SampleDestination::Temporary);
     assert!(mutates_temp_tables("CALL load_sample('tpch', temp = true)"));
     assert!(mutates_temp_tables(
         "CALL load_sample('tpch', format = 'temp')"
@@ -239,8 +241,12 @@ fn sample_calls_enforce_syntax_and_read_only_routes() {
             }
             SqlStatement::Explain {
                 plan,
-                analyze: true,
-                verbose: true,
+                options:
+                    ExplainOptions {
+                        analyze: true,
+                        verbose: true,
+                        ..
+                    },
                 ..
             } => {
                 assert!(sql.starts_with("EXPLAIN"));
@@ -320,6 +326,15 @@ fn sample_table_functions_pass_structured_specs_to_provider() {
                 table: "events".into(),
                 scale_factor: Some(0.0),
                 seed: Some(7),
+            },
+        ),
+        (
+            "sample(E'tpch', $$orders$$)",
+            TableFunctionSpec::Sample {
+                dataset: "tpch".into(),
+                table: "orders".into(),
+                scale_factor: None,
+                seed: None,
             },
         ),
     ] {

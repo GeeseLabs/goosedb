@@ -12,9 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use nom::Parser;
+use nom_rule::rule;
+
+use super::Result;
+use super::ident;
+use super::input::Grammar;
+use super::input::Parsed;
+use super::input::SyntaxError;
+use super::input::comma1;
+use super::input::match_text;
+use super::input::production;
+use super::input::spanned;
+use super::query;
 use super::query::with_clause;
-use super::*;
-use crate::exploratory::Exploratory;
+use super::query_start;
+use crate::ast::Exploratory;
+use crate::ast::ExprWithAlias;
+use crate::ast::Ident;
+use crate::ast::Query;
+use crate::ast::SelectItem;
+use crate::ast::Statement;
+use crate::lexer::Token;
 
 pub(super) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
     fn head(i: Grammar<'_>) -> Parsed<'_, Token<'_>> {

@@ -90,10 +90,10 @@ impl SessionContext {
                 format,
                 format_version,
                 options,
-                or_replace,
-                if_not_exists,
-                ..
+                conflict,
             } => {
+                let or_replace = conflict == goose_sql::CreateConflict::Replace;
+                let if_not_exists = conflict == goose_sql::CreateConflict::Ignore;
                 let mut options = *options;
                 let msg = if temporary {
                     let mode = if or_replace {
@@ -524,7 +524,7 @@ impl SessionContext {
             SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
                 sink: Some(spec),
-                analyze: true,
+                options: goose_sql::ExplainOptions { analyze: true, .. },
                 ..
             } => check(&spec.target_path)?,
             _ => {}

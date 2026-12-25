@@ -13,9 +13,6 @@
 // limitations under the License.
 
 use goose_parser::ast::*;
-use goose_parser::ddl::AlterAction;
-use goose_parser::ddl::ColumnAction;
-use goose_parser::ddl::CopySource;
 use goose_parser::*;
 
 fn assert_parser_snapshot(name: &str, value: impl AsRef<str>) {
@@ -522,7 +519,7 @@ fn all_keys_group_and_order_by_every_output() {
         };
         (s.as_ref().clone(), q.modifiers.order_by.clone())
     }
-    let options = |sort, nulls_first| OrderByKind::All(OrderByOptions { sort, nulls_first });
+    let options = |sort, nulls_first| OrderBy::All(OrderByOptions { sort, nulls_first });
     for (sql, order) in [
         ("SELECT a, COUNT(*) FROM t GROUP BY ALL", None),
         (
@@ -540,7 +537,7 @@ fn all_keys_group_and_order_by_every_output() {
     ] {
         let (s, order_by) = select(sql);
         assert_eq!(s.group_by, GroupByExpr::All, "{sql}");
-        assert_eq!(order_by.map(|o| o.kind), order, "{sql}");
+        assert_eq!(order_by, order, "{sql}");
     }
     // A quoted "all" names a column.
     let (s, order_by) = select(r#"SELECT "all" FROM t GROUP BY "all", b ORDER BY "all""#);
@@ -549,8 +546,8 @@ fn all_keys_group_and_order_by_every_output() {
         "{s:?}"
     );
     assert!(matches!(
-        order_by.map(|o| o.kind),
-        Some(OrderByKind::Expressions(keys)) if keys.len() == 1
+        order_by,
+        Some(OrderBy::Expressions(keys)) if keys.len() == 1
     ));
     // The other ALL keywords keep their meaning.
     let (s, _) = select("SELECT ALL a FROM t WHERE a = ALL (SELECT 1) LIMIT ALL");
@@ -670,7 +667,6 @@ fn standalone_span_and_partition_transform_syntax_types() {
     assert_eq!(span.line_column(sql), Some((2, 1)));
     assert_eq!(SourceSpan { start: 0, end: 999 }.line_column(sql), None);
 
-    use goose_parser::ddl::PartitionTransform;
     for (raw, expected) in [
         ("identity", PartitionTransform::Identity),
         ("YEAR", PartitionTransform::Year),
@@ -789,8 +785,21 @@ fn view_ddl_and_storage_order() {
     let Statement::CreateView(v) = parse(sql).unwrap() else {
         panic!()
     };
-    assert!(v.temporary && v.or_replace);
+    assert!(v.temporary && v.conflict == CreateConflict::Replace);
     assert_eq!(v.columns.unwrap().len(), 2);
+    assert!(
+        parse("CREATE OR REPLACE TABLE IF NOT EXISTS t (a INT)")
+            .unwrap_err()
+            .message
+            .contains("OR REPLACE and IF NOT EXISTS")
+    );
+    assert!(
+        parse("CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1")
+            .unwrap_err()
+            .message
+            .contains("OR REPLACE and IF NOT EXISTS")
+    );
+    assert!(parse("SELECT TRIM('a' FROM x, 'b')").is_err());
     assert_eq!(
         &sql[v.query_sql_span.start..v.query_sql_span.end],
         "SELECT 1, 2"

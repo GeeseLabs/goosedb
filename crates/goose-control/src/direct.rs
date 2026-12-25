@@ -39,7 +39,7 @@ impl ControlPlane {
             self.invalidate_adhoc_epoch();
             return Ok((output, 0, committed));
         };
-        let schema = statement.result_schema();
+        let schema = goose_sql::context_statement_result_schema(&statement);
         let (target, options) =
             Self::plan_optimize(&self.catalog.read_state(), kind, target.as_ref(), options)?;
         let counts = self.run_optimize(&target, &options, cancel)?;

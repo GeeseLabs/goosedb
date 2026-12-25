@@ -20,7 +20,6 @@ use std::fmt::Write;
 use stacksafe::stacksafe;
 
 use crate::syntax::ast;
-use crate::syntax::ast::AccessExpr;
 use crate::syntax::ast::BinaryOperator;
 use crate::syntax::ast::CastKind;
 use crate::syntax::ast::DateTimeField;
@@ -40,6 +39,9 @@ use crate::syntax::ast::OrderBySort;
 use crate::syntax::ast::Subscript;
 use crate::syntax::ast::TrimWhereField;
 use crate::syntax::ast::UnaryOperator;
+use crate::syntax::ast::WindowFrameBound;
+use crate::syntax::ast::WindowFrameUnits;
+use crate::syntax::ast::WindowType;
 
 /// Formats a raw SQL expression for use as an unaliased output column name.
 /// Returns `None` when the caller should fall back to the bound IR `output_name()`.
@@ -50,6 +52,15 @@ pub(in crate::binder) fn format_unnamed_expr(expr: &SqlExpr) -> Option<String> {
     let mut out = String::new();
     write_expr(&mut out, expr)?;
     Some(out)
+}
+
+pub(super) fn format_window_function(func: &Function) -> String {
+    let mut out = String::new();
+    if write_function(&mut out, func).is_some() {
+        out
+    } else {
+        func.name.to_string()
+    }
 }
 
 #[stacksafe]
@@ -235,16 +246,16 @@ fn write_expr(out: &mut String, expr: &SqlExpr) -> Option<()> {
             write_expr(out, root)?;
             for access in access_chain {
                 match access {
-                    AccessExpr::Subscript(Subscript::Index { index }) => {
+                    Subscript::Index { index } => {
                         out.push('[');
                         write_expr(out, index)?;
                         out.push(']');
                     }
-                    AccessExpr::Subscript(Subscript::Slice {
+                    Subscript::Slice {
                         lower_bound,
                         upper_bound,
                         stride,
-                    }) => {
+                    } => {
                         out.push('[');
                         if let Some(lo) = lower_bound {
                             write_expr(out, lo)?;
@@ -302,18 +313,18 @@ fn write_expr(out: &mut String, expr: &SqlExpr) -> Option<()> {
         ExprKind::Floor { expr, field } => {
             out.push_str("FLOOR(");
             write_expr(out, expr)?;
-            if *field != DateTimeField::NoDateTime {
+            if let Some(unit) = field {
                 out.push_str(" TO ");
-                out.push_str(datetime_field_str(*field));
+                out.push_str(datetime_field_str(*unit));
             }
             out.push(')');
         }
         ExprKind::Ceil { expr, field } => {
             out.push_str("CEIL(");
             write_expr(out, expr)?;
-            if *field != DateTimeField::NoDateTime {
+            if let Some(unit) = field {
                 out.push_str(" TO ");
-                out.push_str(datetime_field_str(*field));
+                out.push_str(datetime_field_str(*unit));
             }
             out.push(')');
         }
@@ -327,32 +338,27 @@ fn write_expr(out: &mut String, expr: &SqlExpr) -> Option<()> {
         ExprKind::Trim {
             expr,
             trim_where,
-            trim_what,
-            trim_characters,
+            characters,
         } => {
             out.push_str("TRIM(");
-            if trim_where.is_some() || trim_what.is_some() {
-                if let Some(where_field) = trim_where {
-                    out.push_str(match where_field {
-                        TrimWhereField::Both => "BOTH",
-                        TrimWhereField::Leading => "LEADING",
-                        TrimWhereField::Trailing => "TRAILING",
-                    });
-                    out.push(' ');
-                }
-                if let Some(what) = trim_what {
-                    write_expr(out, what)?;
+            if let Some(where_field) = trim_where {
+                out.push_str(match where_field {
+                    TrimWhereField::Both => "BOTH",
+                    TrimWhereField::Leading => "LEADING",
+                    TrimWhereField::Trailing => "TRAILING",
+                });
+                out.push(' ');
+                if let Some(chars) = characters {
+                    write_expr(out, chars)?;
                     out.push(' ');
                 }
                 out.push_str("FROM ");
                 write_expr(out, expr)?;
             } else {
                 write_expr(out, expr)?;
-                if let Some(chars) = trim_characters {
-                    for ch in chars {
-                        out.push_str(", ");
-                        write_expr(out, ch)?;
-                    }
+                if let Some(chars) = characters {
+                    out.push_str(", ");
+                    write_expr(out, chars)?;
                 }
             }
             out.push(')');
@@ -421,10 +427,6 @@ fn write_like(
 }
 
 fn write_function(out: &mut String, func: &Function) -> Option<()> {
-    if func.over.is_some() {
-        out.push_str(&func.window_name);
-        return Some(());
-    }
     match func.name.0.as_slice() {
         [id] if id.quote_style.is_none() => out.push_str(&id.value.to_ascii_uppercase()),
         _ => {
@@ -480,6 +482,78 @@ fn write_function(out: &mut String, func: &Function) -> Option<()> {
         write_expr(out, filter)?;
         out.push(')');
     }
+    if let Some(over) = &func.over {
+        write_window_type(out, over)?;
+    }
+    Some(())
+}
+
+fn write_window_type(out: &mut String, over: &WindowType) -> Option<()> {
+    match over {
+        WindowType::NamedWindow(name) => {
+            let _ = write!(out, " OVER {name}");
+        }
+        WindowType::WindowSpec(spec) => {
+            out.push_str(" OVER (");
+            let mut need_space = false;
+            if let Some(name) = &spec.window_name {
+                let _ = write!(out, "{name}");
+                need_space = true;
+            }
+            if !spec.partition_by.is_empty() {
+                if need_space {
+                    out.push(' ');
+                }
+                out.push_str("PARTITION BY ");
+                write_expr_list(out, &spec.partition_by)?;
+                need_space = true;
+            }
+            if !spec.order_by.is_empty() {
+                if need_space {
+                    out.push(' ');
+                }
+                out.push_str("ORDER BY ");
+                write_order_by(out, &spec.order_by)?;
+                need_space = true;
+            }
+            if let Some(frame) = &spec.window_frame {
+                if need_space {
+                    out.push(' ');
+                }
+                out.push_str(match frame.units {
+                    WindowFrameUnits::Rows => "ROWS ",
+                    WindowFrameUnits::Range => "RANGE ",
+                    WindowFrameUnits::Groups => "GROUPS ",
+                });
+                if let Some(end) = &frame.end_bound {
+                    out.push_str("BETWEEN ");
+                    write_window_frame_bound(out, &frame.start_bound)?;
+                    out.push_str(" AND ");
+                    write_window_frame_bound(out, end)?;
+                } else {
+                    write_window_frame_bound(out, &frame.start_bound)?;
+                }
+            }
+            out.push(')');
+        }
+    }
+    Some(())
+}
+
+fn write_window_frame_bound(out: &mut String, bound: &WindowFrameBound) -> Option<()> {
+    match bound {
+        WindowFrameBound::CurrentRow => out.push_str("CURRENT ROW"),
+        WindowFrameBound::Preceding(None) => out.push_str("UNBOUNDED PRECEDING"),
+        WindowFrameBound::Following(None) => out.push_str("UNBOUNDED FOLLOWING"),
+        WindowFrameBound::Preceding(Some(expr)) => {
+            write_expr(out, expr)?;
+            out.push_str(" PRECEDING");
+        }
+        WindowFrameBound::Following(Some(expr)) => {
+            write_expr(out, expr)?;
+            out.push_str(" FOLLOWING");
+        }
+    }
     Some(())
 }
 
@@ -493,7 +567,6 @@ fn write_function_arg(out: &mut String, arg: &FunctionArg) -> Option<()> {
         } => {
             let _ = write!(out, "{name}");
             out.push_str(match operator {
-                FunctionArgOperator::Equals => " = ",
                 FunctionArgOperator::RightArrow => " => ",
                 FunctionArgOperator::Assignment => " := ",
             });
@@ -599,10 +672,5 @@ fn datetime_field_str(field: DateTimeField) -> &'static str {
         DateTimeField::Epoch => "EPOCH",
         DateTimeField::Millisecond => "MILLISECOND",
         DateTimeField::Microsecond => "MICROSECOND",
-        DateTimeField::NoDateTime => "",
-        DateTimeField::DayOfYear => "DAYOFYEAR",
-        DateTimeField::DayOfWeek => "DAYOFWEEK",
-        DateTimeField::Milliseconds => "MILLISECONDS",
-        DateTimeField::Microseconds => "MICROSECONDS",
     }
 }

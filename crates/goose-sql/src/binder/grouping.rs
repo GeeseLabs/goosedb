@@ -42,11 +42,22 @@ type GroupingPlan = (Vec<GroupingSet>, Vec<Vec<ScalarValue>>, Option<Field>);
 const MAX_SETS: usize = 4096;
 type Sets = Vec<Vec<usize>>;
 
+struct ExtendedGrouping {
+    sets: Sets,
+    id_col: ColumnId,
+    id_name: String,
+}
+
 pub(super) struct Grouping {
     pub exprs: Vec<Expr>,
     // None denotes an ordinary GROUP BY without grouping-set expansion.
-    pub sets: Option<Sets>,
-    set_id: Option<(ColumnId, String)>,
+    extended: Option<ExtendedGrouping>,
+}
+
+impl Grouping {
+    pub(super) fn is_extended(&self) -> bool {
+        self.extended.is_some()
+    }
 }
 
 fn checked_count(count: usize) -> exn::Result<(), SqlError> {
@@ -256,8 +267,7 @@ impl Grouping {
             }
             return Ok(Self {
                 exprs,
-                sets: None,
-                set_id: None,
+                extended: None,
             });
         };
         let mut builder = SetBuilder {
@@ -275,8 +285,7 @@ impl Grouping {
         if !extended {
             return Ok(Self {
                 exprs,
-                sets: None,
-                set_id: None,
+                extended: None,
             });
         }
         let mut fresh = |base| loop {
@@ -287,13 +296,16 @@ impl Grouping {
         };
         Ok(Self {
             exprs,
-            sets: Some(sets),
-            set_id: Some((next_column_id(), fresh("grouping_set_id"))),
+            extended: Some(ExtendedGrouping {
+                sets,
+                id_col: next_column_id(),
+                id_name: fresh("grouping_set_id"),
+            }),
         })
     }
 
     pub(super) fn plan_sets(&self, schema: &Schema) -> exn::Result<GroupingPlan, SqlError> {
-        let (Some(sets), Some((set_col_id, id))) = (&self.sets, &self.set_id) else {
+        let Some(ext) = &self.extended else {
             return Ok((Vec::new(), Vec::new(), None));
         };
         let nulls = self
@@ -306,8 +318,8 @@ impl Grouping {
             })
             .collect::<exn::Result<Vec<_>, SqlError>>()?;
         let mut defaults = Vec::new();
-        let mut grouping_sets = Vec::with_capacity(sets.len());
-        for (index, set) in sets.iter().enumerate() {
+        let mut grouping_sets = Vec::with_capacity(ext.sets.len());
+        for (index, set) in ext.sets.iter().enumerate() {
             let id_val = index as i64;
             let mut keys = set.clone();
             keys.sort_unstable();
@@ -319,12 +331,12 @@ impl Grouping {
             }
             grouping_sets.push(GroupingSet { id: id_val, keys });
         }
-        let set_id_field = Field::new(id, DataType::Int64, false).with_id(*set_col_id);
+        let set_id_field = Field::new(&ext.id_name, DataType::Int64, false).with_id(ext.id_col);
         Ok((grouping_sets, defaults, Some(set_id_field)))
     }
 
     fn mask(&self, args: &[Expr], group_ids: &[ColumnId]) -> exn::Result<Expr, SqlError> {
-        if self.exprs.is_empty() && self.sets.is_none() {
+        if self.exprs.is_empty() && !self.is_extended() {
             exn::bail!(SqlError::invalid_sql("GROUPING requires GROUP BY"));
         }
         let ids = args
@@ -337,10 +349,11 @@ impl Grouping {
                 })
             })
             .collect::<exn::Result<Vec<_>, SqlError>>()?;
-        let (Some(sets), Some((set_col_id, id))) = (&self.sets, &self.set_id) else {
+        let Some(ext) = &self.extended else {
             return Ok(lit(0_i64));
         };
-        let masks: Vec<_> = sets
+        let masks: Vec<_> = ext
+            .sets
             .iter()
             .map(|set| {
                 ids.iter()
@@ -362,9 +375,14 @@ impl Grouping {
         let agg_set_id = group_ids
             .get(self.exprs.len())
             .copied()
-            .unwrap_or(*set_col_id);
+            .unwrap_or(ext.id_col);
         Ok(Expr::Case {
-            operand: Some(Box::new(col_with_id(agg_set_id, None, id, DataType::Int64))),
+            operand: Some(Box::new(col_with_id(
+                agg_set_id,
+                None,
+                &ext.id_name,
+                DataType::Int64,
+            ))),
             when_then,
             else_expr: Some(Box::new(lit(default))),
             data_type: DataType::Int64,
@@ -382,27 +400,10 @@ impl Grouping {
             if let Some(args) = specials.groupings.get(id).cloned() {
                 return self.mask(&args, group_ids);
             }
-            if resolved_windows.insert(*id)
-                && let Some((name, mut w)) = specials.windows.remove(id)
-            {
-                let res = (|| -> exn::Result<(), SqlError> {
-                    for arg in &mut w.args {
-                        *arg = self.resolve(arg.take(), group_ids, specials, resolved_windows)?;
-                    }
-                    for p in &mut w.partition_by {
-                        *p = self.resolve(p.take(), group_ids, specials, resolved_windows)?;
-                    }
-                    for s in &mut w.order_by {
-                        s.expr =
-                            self.resolve(s.expr.take(), group_ids, specials, resolved_windows)?;
-                    }
-                    if let Some(f) = &mut w.filter {
-                        **f = self.resolve(f.take(), group_ids, specials, resolved_windows)?;
-                    }
-                    Ok(())
-                })();
-                specials.windows.insert(*id, (name, w));
-                res?;
+            if specials.windows.contains_key(id) && resolved_windows.insert(*id) {
+                specials.try_map_window_exprs(*id, |specials, child| {
+                    self.resolve(child, group_ids, specials, resolved_windows)
+                })?;
                 return Ok(expr);
             }
         }

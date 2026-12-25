@@ -41,6 +41,23 @@ use crate::syntax::ast::FunctionArgExpr;
 use crate::syntax::ast::FunctionArguments;
 use crate::syntax::ast::Value;
 
+struct CallInput<'a> {
+    args: &'a [FunctionArg],
+    distinct: bool,
+    ignore_nulls: bool,
+}
+
+struct AggregateModifiers<'a> {
+    limit: Option<u64>,
+    order_by: Option<&'a [ast::OrderByExpr]>,
+}
+
+#[derive(Clone, Copy)]
+struct BindContext<'a> {
+    scope: &'a BindScope,
+    aliases: &'a SelectAliases,
+}
+
 impl SqlBinder<'_> {
     pub(super) fn lower_function(
         &self,
@@ -223,33 +240,32 @@ impl SqlBinder<'_> {
                 name: display,
             });
         }
+        let ctx = BindContext { scope, aliases };
+        let input = CallInput {
+            args: args_list,
+            distinct,
+            ignore_nulls,
+        };
         if count_if {
-            return self.lower_count_if(func, (args_list, distinct), (scope, aliases));
+            return self.lower_count_if(func, input, ctx);
         }
         if let Some(over) = &func.over {
-            return self.lower_window_function(
-                func,
-                &fname,
-                (args_list, distinct),
-                over,
-                None,
-                ignore_nulls,
-                (scope, aliases),
-            );
+            return self.lower_window_function(func, &fname, input, over, None, ctx);
         }
         if let Some(kind) = aggregate {
             return self.lower_aggregate_function(
                 func,
                 &fname,
                 kind,
-                (args_list, distinct),
-                ignore_nulls,
-                limit,
-                clause_order_by,
-                (scope, aliases),
+                input,
+                AggregateModifiers {
+                    limit,
+                    order_by: clause_order_by,
+                },
+                ctx,
             );
         }
-        self.lower_scalar_function(&fname, args_list, (scope, aliases))
+        self.lower_scalar_function(&fname, args_list, ctx)
     }
 
     /// `COUNT_IF(p)` is `COUNT(*) FILTER (WHERE p)`: it counts the rows where `p` is true.
@@ -258,19 +274,19 @@ impl SqlBinder<'_> {
     fn lower_count_if(
         &self,
         func: &Function,
-        (args_list, distinct): (&[FunctionArg], bool),
-        (scope, aliases): (&BindScope, &SelectAliases),
+        input: CallInput<'_>,
+        ctx: BindContext<'_>,
     ) -> exn::Result<UntypedExpr, SqlError> {
-        let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = args_list else {
+        let [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] = input.args else {
             exn::bail!(SqlError::invalid_sql(
                 "COUNT_IF expects one Boolean argument"
             ));
         };
-        if distinct {
+        if input.distinct {
             exn::bail!(SqlError::invalid_sql("COUNT_IF does not accept DISTINCT"));
         }
-        let predicate = Self::locate_operand(self.lower_expr(arg, scope, aliases)?, arg);
-        let schema = self.schema_with_specials(&scope.schema());
+        let predicate = Self::locate_operand(self.lower_expr(arg, ctx.scope, ctx.aliases)?, arg);
+        let schema = self.schema_with_specials(&ctx.scope.schema());
         let checked = goose_function::type_check(predicate.clone(), &schema)
             .map_err(SqlError::from_function)?;
         let found = checked.get_type();
@@ -288,26 +304,31 @@ impl SqlBinder<'_> {
             ));
         }
         let star = [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)];
+        let count_input = CallInput {
+            args: &star,
+            distinct: false,
+            ignore_nulls: false,
+        };
         if let Some(over) = &func.over {
             return self.lower_window_function(
                 func,
                 "COUNT",
-                (&star, false),
+                count_input,
                 over,
                 Some((predicate, checked.is_infallible())),
-                false,
-                (scope, aliases),
+                ctx,
             );
         }
         let mut count = self.lower_aggregate_function(
             func,
             "COUNT",
             AggFunc::Count,
-            (&star, false),
-            false,
-            None,
-            None,
-            (scope, aliases),
+            count_input,
+            AggregateModifiers {
+                limit: None,
+                order_by: None,
+            },
+            ctx,
         )?;
         let UntypedExpr::Aggregate { filter, .. } = &mut count else {
             unreachable!("COUNT lowers to an aggregate");
@@ -320,21 +341,16 @@ impl SqlBinder<'_> {
         Ok(count)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Window lowering bundles AST node, parsed modifiers, optional COUNT_IF filter, and binding scope"
-    )]
     fn lower_window_function(
         &self,
         func: &Function,
         fname: &str,
-        (args_list, distinct): (&[FunctionArg], bool),
+        input: CallInput<'_>,
         over: &ast::WindowType,
         extra_filter: Option<(UntypedExpr, bool)>,
-        ignore_nulls: bool,
-        (scope, aliases): (&BindScope, &SelectAliases),
+        ctx: BindContext<'_>,
     ) -> exn::Result<UntypedExpr, SqlError> {
-        if distinct {
+        if input.distinct {
             exn::bail!(SqlError::invalid_sql(
                 "DISTINCT inside a window is not supported"
             ));
@@ -351,11 +367,13 @@ impl SqlBinder<'_> {
         let kind = window_func_kind(fname)
             .ok_or_else(|| SqlError::invalid_sql(format!("Unsupported window function {fname}")))?;
         let args = if kind == WindowFunc::Count
-            && matches!(args_list, [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)])
-        {
+            && matches!(
+                input.args,
+                [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
+            ) {
             Vec::new()
         } else {
-            let args = self.lower_fn_args(args_list, scope, aliases)?;
+            let args = self.lower_fn_args(input.args, ctx.scope, ctx.aliases)?;
             if kind == WindowFunc::Ntile {
                 ensure_arity_untyped(fname, &args, 1)?;
             } else if !kind.is_value() {
@@ -366,12 +384,12 @@ impl SqlBinder<'_> {
         let partition_by = spec
             .partition_by
             .iter()
-            .map(|e| self.lower_expr(e, scope, aliases))
+            .map(|e| self.lower_expr(e, ctx.scope, ctx.aliases))
             .collect::<Result<Vec<_>, _>>()?;
         let mut order_by = Vec::with_capacity(spec.order_by.len());
         for s in &spec.order_by {
             order_by.push(UntypedSortExpr {
-                expr: self.lower_expr(&s.expr, scope, aliases)?,
+                expr: self.lower_expr(&s.expr, ctx.scope, ctx.aliases)?,
                 asc: !matches!(s.options.sort, Some(ast::OrderBySort::Desc)),
                 nulls_first: s.options.nulls_first.unwrap_or(false),
             });
@@ -384,7 +402,7 @@ impl SqlBinder<'_> {
         let mut filter = func
             .filter
             .as_ref()
-            .map(|p| self.lower_expr(p, scope, aliases).map(Box::new))
+            .map(|p| self.lower_expr(p, ctx.scope, ctx.aliases).map(Box::new))
             .transpose()?;
         if let Some((predicate, infallible)) = extra_filter {
             filter = Some(Box::new(combine_count_if_filter(
@@ -398,7 +416,7 @@ impl SqlBinder<'_> {
             order_by,
             frame,
             filter,
-            ignore_nulls,
+            ignore_nulls: input.ignore_nulls,
         };
         {
             let specials = self.specials.borrow();
@@ -421,11 +439,11 @@ impl SqlBinder<'_> {
                 ));
             }
         }
-        let schema = self.schema_with_specials(&scope.schema());
+        let schema = self.schema_with_specials(&ctx.scope.schema());
         let typed =
             goose_function::type_check_window(w, &schema).map_err(SqlError::from_function)?;
         let wid = goose_ir::next_column_id();
-        let display = func.window_name.clone();
+        let display = super::display::format_window_function(func);
         self.specials
             .borrow_mut()
             .windows
@@ -437,31 +455,27 @@ impl SqlBinder<'_> {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Aggregate lowering bundles AST node, parsed modifiers (ignore_nulls/limit/order_by), and binding scope"
-    )]
     fn lower_aggregate_function(
         &self,
         func: &Function,
         fname: &str,
         kind: AggFunc,
-        (args_list, distinct): (&[FunctionArg], bool),
-        ignore_nulls: bool,
-        limit: Option<u64>,
-        clause_order_by: Option<&[ast::OrderByExpr]>,
-        (scope, aliases): (&BindScope, &SelectAliases),
+        input: CallInput<'_>,
+        mods: AggregateModifiers<'_>,
+        ctx: BindContext<'_>,
     ) -> exn::Result<UntypedExpr, SqlError> {
-        if kind == AggFunc::Count && args_list.is_empty() {
+        if kind == AggFunc::Count && input.args.is_empty() {
             exn::bail!(SqlError::invalid_sql("COUNT expects one argument or *"));
         }
         let mut args = if kind == AggFunc::Count
-            && !distinct
-            && matches!(args_list, [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)])
-        {
+            && !input.distinct
+            && matches!(
+                input.args,
+                [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
+            ) {
             Vec::new()
         } else {
-            self.lower_fn_args(args_list, scope, aliases)?
+            self.lower_fn_args(input.args, ctx.scope, ctx.aliases)?
         };
         let mut order_by = Vec::new();
         if matches!(fname, "PERCENTILE_CONT" | "PERCENTILE_DISC" | "MODE") {
@@ -470,7 +484,7 @@ impl SqlBinder<'_> {
                     "{fname} requires a single WITHIN GROUP order key"
                 )));
             };
-            let key = self.lower_expr(&sort.expr, scope, aliases)?;
+            let key = self.lower_expr(&sort.expr, ctx.scope, ctx.aliases)?;
             let desc = matches!(sort.options.sort, Some(ast::OrderBySort::Desc));
             if fname != "PERCENTILE_CONT" {
                 order_by.push(UntypedSortExpr {
@@ -501,12 +515,12 @@ impl SqlBinder<'_> {
         let filter = func
             .filter
             .as_ref()
-            .map(|p| self.lower_expr(p, scope, aliases).map(Box::new))
+            .map(|p| self.lower_expr(p, ctx.scope, ctx.aliases).map(Box::new))
             .transpose()?;
-        if let Some(keys) = clause_order_by {
+        if let Some(keys) = mods.order_by {
             for key in keys {
                 order_by.push(UntypedSortExpr {
-                    expr: self.lower_expr(&key.expr, scope, aliases)?,
+                    expr: self.lower_expr(&key.expr, ctx.scope, ctx.aliases)?,
                     asc: !matches!(key.options.sort, Some(ast::OrderBySort::Desc)),
                     nulls_first: key.options.nulls_first.unwrap_or(false),
                 });
@@ -535,9 +549,9 @@ impl SqlBinder<'_> {
             func: kind,
             order_by,
             args,
-            distinct,
-            ignore_nulls,
-            limit,
+            distinct: input.distinct,
+            ignore_nulls: input.ignore_nulls,
+            limit: mods.limit,
             filter,
         })
     }
@@ -546,8 +560,9 @@ impl SqlBinder<'_> {
         &self,
         fname: &str,
         args_list: &[FunctionArg],
-        (scope, aliases): (&BindScope, &SelectAliases),
+        ctx: BindContext<'_>,
     ) -> exn::Result<UntypedExpr, SqlError> {
+        let (scope, aliases) = (ctx.scope, ctx.aliases);
         if matches!(fname, "NOW" | "CURRENT_TIMESTAMP" | "CURRENT_DATE") {
             ensure_arity_untyped(fname, &self.lower_fn_args(args_list, scope, aliases)?, 0)?;
             let time = self.statement_time_micros()?;
@@ -775,35 +790,36 @@ fn aggregate_func_kind(name: &str) -> Option<AggFunc> {
 }
 
 fn window_func_kind(name: &str) -> Option<WindowFunc> {
-    Some(match name {
-        "RANK" => WindowFunc::Rank,
-        "DENSE_RANK" => WindowFunc::DenseRank,
-        "ROW_NUMBER" => WindowFunc::RowNumber,
-        "NTILE" => WindowFunc::Ntile,
-        "PERCENT_RANK" => WindowFunc::PercentRank,
-        "CUME_DIST" => WindowFunc::CumeDist,
-        "LAG" => WindowFunc::Lag,
-        "LEAD" => WindowFunc::Lead,
-        "FIRST_VALUE" => WindowFunc::FirstValue,
-        "LAST_VALUE" => WindowFunc::LastValue,
-        "NTH_VALUE" => WindowFunc::NthValue,
-        "COUNT" => WindowFunc::Count,
-        "SUM" => WindowFunc::Sum,
-        "AVG" => WindowFunc::Avg,
-        "STDDEV" | "STDDEV_SAMP" => WindowFunc::StddevSamp,
-        "SKEWNESS" | "SKEWNESS_SAMP" => WindowFunc::SkewnessSamp,
-        "SKEWNESS_POP" => WindowFunc::SkewnessPop,
-        "KURTOSIS" | "KURTOSIS_SAMP" => WindowFunc::KurtosisSamp,
-        "KURTOSIS_POP" => WindowFunc::KurtosisPop,
-        "MIN" => WindowFunc::Min,
-        "MAX" => WindowFunc::Max,
-        _ => return None,
+    let direct = match name {
+        "RANK" => Some(WindowFunc::Rank),
+        "DENSE_RANK" => Some(WindowFunc::DenseRank),
+        "ROW_NUMBER" => Some(WindowFunc::RowNumber),
+        "NTILE" => Some(WindowFunc::Ntile),
+        "PERCENT_RANK" => Some(WindowFunc::PercentRank),
+        "CUME_DIST" => Some(WindowFunc::CumeDist),
+        "LAG" => Some(WindowFunc::Lag),
+        "LEAD" => Some(WindowFunc::Lead),
+        "FIRST_VALUE" => Some(WindowFunc::FirstValue),
+        "LAST_VALUE" => Some(WindowFunc::LastValue),
+        "NTH_VALUE" => Some(WindowFunc::NthValue),
+        _ => None,
+    };
+    direct.or_else(|| match aggregate_func_kind(name)? {
+        AggFunc::Count => Some(WindowFunc::Count),
+        AggFunc::Sum => Some(WindowFunc::Sum),
+        AggFunc::Avg => Some(WindowFunc::Avg),
+        AggFunc::Min => Some(WindowFunc::Min),
+        AggFunc::Max => Some(WindowFunc::Max),
+        AggFunc::StddevSamp => Some(WindowFunc::StddevSamp),
+        AggFunc::SkewnessSamp => Some(WindowFunc::SkewnessSamp),
+        AggFunc::SkewnessPop => Some(WindowFunc::SkewnessPop),
+        AggFunc::KurtosisSamp => Some(WindowFunc::KurtosisSamp),
+        AggFunc::KurtosisPop => Some(WindowFunc::KurtosisPop),
+        _ => None,
     })
 }
 
 fn scalar_function_spec(name: &str) -> Option<(ScalarFunc, Option<usize>)> {
-    use ScalarFunc::*;
-
     let canonical = match name {
         "INSTR" => "STRPOS",
         "REGEXP_LIKE" => "REGEXP_MATCHES",
@@ -815,21 +831,80 @@ fn scalar_function_spec(name: &str) -> Option<(ScalarFunc, Option<usize>)> {
     let func = ScalarFunc::from_name(canonical)?;
     let arity = match func {
         // These are internal, removed from public SQL, or handled by dedicated syntax above.
-        ExtractYear | Substring | ConcatStrict | Like | Round | ExtractMonth | ExtractDay
-        | SamplePriority | MakeArray | DateBin | TimeBucket | ExtractEpoch | DateParse
-        | VariantGet | VariantGetStr | VariantGetField | VariantGetFieldStr | IsNullValue
-        | JsonExtractString | JsonExtractScalar => return None,
-        Pi | Random | Uuid | UuidV7 => Some(0),
-        FromUnixtime | Upper | Lower | Length | OctetLength | Hex | Unhex | Abs | ParseJson
-        | TryParseJson | ToJson | VariantTypeof | ArrayLength | ObjectKeys | StripNullValues
-        | JsonValid | ArrayCompact | ArrayDistinct | EpochMs | Md5 | Sha256 | Base64Encode
-        | Base64Decode | TryBase64Decode | ZeroIfNull | NullIfZero | Cbrt | Sin | Cos | Tan
-        | Asin | Acos | Atan | Degrees | Radians | IsNan | IsInf | Ascii | Chr => Some(1),
-        ArrayElement | MakeMap | NullIf | JsonExtract | ArrayContains | ArrayPosition
-        | ArrayToString | ArraysOverlap | Log | Div0 | Atan2 => Some(2),
-        ArraySlice | MakeDate => Some(3),
-        WidthBucket => Some(4),
-        MakeTimestamp => Some(6),
+        ScalarFunc::ExtractYear
+        | ScalarFunc::Substring
+        | ScalarFunc::ConcatStrict
+        | ScalarFunc::Like
+        | ScalarFunc::Round
+        | ScalarFunc::ExtractMonth
+        | ScalarFunc::ExtractDay
+        | ScalarFunc::SamplePriority
+        | ScalarFunc::MakeArray
+        | ScalarFunc::DateBin
+        | ScalarFunc::TimeBucket
+        | ScalarFunc::ExtractEpoch
+        | ScalarFunc::DateParse
+        | ScalarFunc::VariantGet
+        | ScalarFunc::VariantGetStr
+        | ScalarFunc::VariantGetField
+        | ScalarFunc::VariantGetFieldStr
+        | ScalarFunc::IsNullValue
+        | ScalarFunc::JsonExtractString
+        | ScalarFunc::JsonExtractScalar => return None,
+        ScalarFunc::Pi | ScalarFunc::Random | ScalarFunc::Uuid | ScalarFunc::UuidV7 => Some(0),
+        ScalarFunc::FromUnixtime
+        | ScalarFunc::Upper
+        | ScalarFunc::Lower
+        | ScalarFunc::Length
+        | ScalarFunc::OctetLength
+        | ScalarFunc::Hex
+        | ScalarFunc::Unhex
+        | ScalarFunc::Abs
+        | ScalarFunc::ParseJson
+        | ScalarFunc::TryParseJson
+        | ScalarFunc::ToJson
+        | ScalarFunc::VariantTypeof
+        | ScalarFunc::ArrayLength
+        | ScalarFunc::ObjectKeys
+        | ScalarFunc::StripNullValues
+        | ScalarFunc::JsonValid
+        | ScalarFunc::ArrayCompact
+        | ScalarFunc::ArrayDistinct
+        | ScalarFunc::EpochMs
+        | ScalarFunc::Md5
+        | ScalarFunc::Sha256
+        | ScalarFunc::Base64Encode
+        | ScalarFunc::Base64Decode
+        | ScalarFunc::TryBase64Decode
+        | ScalarFunc::ZeroIfNull
+        | ScalarFunc::NullIfZero
+        | ScalarFunc::Cbrt
+        | ScalarFunc::Sin
+        | ScalarFunc::Cos
+        | ScalarFunc::Tan
+        | ScalarFunc::Asin
+        | ScalarFunc::Acos
+        | ScalarFunc::Atan
+        | ScalarFunc::Degrees
+        | ScalarFunc::Radians
+        | ScalarFunc::IsNan
+        | ScalarFunc::IsInf
+        | ScalarFunc::Ascii
+        | ScalarFunc::Chr => Some(1),
+        ScalarFunc::ArrayElement
+        | ScalarFunc::MakeMap
+        | ScalarFunc::NullIf
+        | ScalarFunc::JsonExtract
+        | ScalarFunc::ArrayContains
+        | ScalarFunc::ArrayPosition
+        | ScalarFunc::ArrayToString
+        | ScalarFunc::ArraysOverlap
+        | ScalarFunc::Log
+        | ScalarFunc::Div0
+        | ScalarFunc::Atan2 => Some(2),
+        ScalarFunc::ArraySlice | ScalarFunc::MakeDate => Some(3),
+        ScalarFunc::WidthBucket => Some(4),
+        ScalarFunc::MakeTimestamp => Some(6),
         _ => None,
     };
     Some((func, arity))
@@ -952,7 +1027,7 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
             .then_some(candidate)
     });
-    crate::binder::scope::suggest_name(name, scalar.chain(EXTRA_SQL_FUNCTIONS.iter().copied()))
+    goose_parser::suggest_similar(name, scalar.chain(EXTRA_SQL_FUNCTIONS.iter().copied()))
 }
 
 fn combine_count_if_filter(

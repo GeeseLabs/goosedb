@@ -78,7 +78,7 @@ impl SqlBinder<'_> {
             }
         }
         if let Some(ilike) = &opts.opt_ilike {
-            let pattern = goose_ir::ScalarValue::Utf8(ilike.pattern.to_lowercase());
+            let pattern = goose_ir::ScalarValue::Utf8(ilike.to_lowercase());
             let mut matched = Vec::new();
             for col in candidates {
                 let value = goose_ir::ScalarValue::Utf8(col.orig_name.to_lowercase());
@@ -98,13 +98,8 @@ impl SqlBinder<'_> {
             }
             candidates = matched;
         }
-        let renames = match &opts.opt_rename {
-            Some(ast::RenameSelectItem::Single(r)) => std::slice::from_ref(r),
-            Some(ast::RenameSelectItem::Multiple(rs)) => rs.as_slice(),
-            None => &[],
-        };
         let mut names = std::collections::HashMap::new();
-        for rename in renames {
+        for rename in &opts.opt_rename {
             let name = IdentRef::from(&rename.ident);
             let mut cols = candidates.iter().filter(|c| name.matches(&c.orig_name));
             let col = cols.next().ok_or_else(|| {
@@ -211,10 +206,7 @@ impl SqlBinder<'_> {
         scope: &BindScope,
         opts: &'a ast::WildcardAdditionalOptions,
     ) -> exn::Result<Vec<(IdentRef<'a>, Expr)>, SqlError> {
-        let Some(rep) = &opts.opt_replace else {
-            return Ok(Vec::new());
-        };
-        rep.items
+        opts.opt_replace
             .iter()
             .map(|item| {
                 let name = IdentRef::from(&item.column_name);
@@ -469,16 +461,14 @@ pub(super) fn build_aggregate_plan(
                 &mut extracted_aggs,
                 specials,
                 &mut agg_extracted_windows,
-            )?,
+            ),
             ..pe
         });
     }
     let rewritten_having = bound_having
-        .map(|h| extract_aggregates(h, &mut extracted_aggs, specials, &mut agg_extracted_windows))
-        .transpose()?;
+        .map(|h| extract_aggregates(h, &mut extracted_aggs, specials, &mut agg_extracted_windows));
     let rewritten_qualify = bound_qualify
-        .map(|q| extract_aggregates(q, &mut extracted_aggs, specials, &mut agg_extracted_windows))
-        .transpose()?;
+        .map(|q| extract_aggregates(q, &mut extracted_aggs, specials, &mut agg_extracted_windows));
 
     let aggr_exprs: Vec<Expr> = extracted_aggs.iter().map(|(_, e)| e.clone()).collect();
     let input_schema = plan.schema();
@@ -577,21 +567,12 @@ fn matches_wildcard_column(path: &[IdentRef<'_>], column: &ScopeCol) -> bool {
 }
 
 fn collect_excluded_wildcard_cols(opts: &ast::WildcardAdditionalOptions) -> Vec<Vec<IdentRef<'_>>> {
-    let mut excluded = Vec::new();
-    if let Some(ex) = &opts.opt_exclude {
-        let names = match ex {
-            ast::ExcludeSelectItem::Single(n) => std::slice::from_ref(n),
-            ast::ExcludeSelectItem::Multiple(names) => names.as_slice(),
-        };
-        excluded.extend(names.iter().map(ident_parts));
-    }
-    if let Some(ex) = &opts.opt_except {
-        excluded.extend(
-            std::iter::once(&ex.first_element)
-                .chain(&ex.additional_elements)
-                .map(|name| vec![IdentRef::from(name)]),
-        );
-    }
+    let mut excluded: Vec<Vec<IdentRef<'_>>> = opts.opt_exclude.iter().map(ident_parts).collect();
+    excluded.extend(
+        opts.opt_except
+            .iter()
+            .map(|name| vec![IdentRef::from(name)]),
+    );
     excluded
 }
 
@@ -758,7 +739,7 @@ fn extract_aggregates(
     out_aggs: &mut Vec<(ColumnId, Expr)>,
     specials: &mut SelectSpecials,
     extracted_windows: &mut HashSet<ColumnId>,
-) -> exn::Result<Expr, SqlError> {
+) -> Expr {
     let res = transform_expr_up_infallible(expr, &mut |node| match node {
         agg @ Expr::Aggregate { .. } => {
             if !agg.any_child(|child| !child.is_deterministic_scalar())
@@ -777,30 +758,21 @@ fn extract_aggregates(
             out_aggs.push((agg_id, agg));
             Transformed::yes(col_with_id(agg_id, None, base_name, dt))
         }
-        Expr::Column { id, .. } if extracted_windows.insert(id) => {
-            if let Some((name, mut w)) = specials.windows.remove(&id) {
-                for arg in &mut w.args {
-                    *arg = extract_aggregates(arg.take(), out_aggs, specials, extracted_windows)
-                        .expect("extract_aggregates is infallible");
-                }
-                for p in &mut w.partition_by {
-                    *p = extract_aggregates(p.take(), out_aggs, specials, extracted_windows)
-                        .expect("extract_aggregates is infallible");
-                }
-                for s in &mut w.order_by {
-                    s.expr =
-                        extract_aggregates(s.expr.take(), out_aggs, specials, extracted_windows)
-                            .expect("extract_aggregates is infallible");
-                }
-                if let Some(f) = &mut w.filter {
-                    **f = extract_aggregates(f.take(), out_aggs, specials, extracted_windows)
-                        .expect("extract_aggregates is infallible");
-                }
-                specials.windows.insert(id, (name, w));
-            }
+        Expr::Column { id, .. }
+            if specials.windows.contains_key(&id) && extracted_windows.insert(id) =>
+        {
+            let Ok(()) =
+                specials.try_map_window_exprs::<std::convert::Infallible>(id, |specials, child| {
+                    Ok(extract_aggregates(
+                        child,
+                        out_aggs,
+                        specials,
+                        extracted_windows,
+                    ))
+                });
             Transformed::no(node)
         }
         other => Transformed::no(other),
     });
-    Ok(res.data)
+    res.data
 }

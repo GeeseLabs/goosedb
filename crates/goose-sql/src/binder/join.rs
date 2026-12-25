@@ -36,13 +36,13 @@ use super::scope::BindScope;
 use super::scope::ScopeCol;
 use super::scope::ident_parts;
 use crate::error::SqlError;
+use crate::syntax::ast;
 use crate::syntax::ast::Expr as SqlExpr;
 use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::JoinConstraint;
+use crate::syntax::ast::JoinKind;
 use crate::syntax::ast::JoinOperator;
 use crate::syntax::ast::TableFactor;
-use crate::syntax::ast::Value;
-use crate::syntax::ast::{self};
 
 impl SqlBinder<'_> {
     pub(super) fn bind_table_with_joins(
@@ -60,16 +60,17 @@ impl SqlBinder<'_> {
         joins: &[ast::Join],
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
         for join in joins {
-            join.join_operator
-                .validate_constraint()
-                .map_err(SqlError::invalid_sql)?;
             if is_unnest(&join.relation) || is_flatten(&join.relation) {
                 let lateral = match &join.join_operator {
-                    JoinOperator::CrossJoin(JoinConstraint::None) => Some((false, None)),
-                    JoinOperator::Join(JoinConstraint::On(expr))
-                    | JoinOperator::Inner(JoinConstraint::On(expr)) => Some((false, Some(expr))),
-                    JoinOperator::Left(JoinConstraint::On(expr))
-                    | JoinOperator::LeftOuter(JoinConstraint::On(expr)) => Some((true, Some(expr))),
+                    JoinOperator::Cross => Some((false, None)),
+                    JoinOperator::Regular {
+                        kind: JoinKind::Inner,
+                        constraint: JoinConstraint::On(expr),
+                    } => Some((false, Some(expr))),
+                    JoinOperator::Regular {
+                        kind: JoinKind::LeftOuter,
+                        constraint: JoinConstraint::On(expr),
+                    } => Some((true, Some(expr))),
                     _ => None,
                 };
                 if let Some((outer, on)) = lateral {
@@ -87,13 +88,19 @@ impl SqlBinder<'_> {
                 }
             }
             if let JoinOperator::AsOf {
+                left,
                 match_condition,
-                constraint,
+                on,
             } = &join.join_operator
             {
                 let right = self.bind_table_factor(&join.relation)?;
-                (left_plan, left_scope) =
-                    self.bind_asof((left_plan, left_scope), right, match_condition, constraint)?;
+                (left_plan, left_scope) = self.bind_asof(
+                    (left_plan, left_scope),
+                    right,
+                    *left,
+                    match_condition.as_ref(),
+                    on.as_ref(),
+                )?;
                 continue;
             }
             let lateral = is_lateral(&join.relation);
@@ -106,18 +113,19 @@ impl SqlBinder<'_> {
                 self.bind_table_factor(&join.relation)?
             };
             let (join_type, constraint) = match &join.join_operator {
-                JoinOperator::Join(c) | JoinOperator::Inner(c) => (JoinType::Inner, c),
-                JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => (JoinType::Left, c),
-                JoinOperator::FullOuter(c) => (JoinType::Full, c),
-                JoinOperator::Right(c) | JoinOperator::RightOuter(c) => (JoinType::Right, c),
-                JoinOperator::CrossJoin(c) => (JoinType::Cross, c),
-                JoinOperator::Semi(c) | JoinOperator::LeftSemi(c) => (JoinType::LeftSemi, c),
-                JoinOperator::Anti(c) | JoinOperator::LeftAnti(c) => (JoinType::LeftAnti, c),
-                other => {
-                    return Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                        "Unsupported join operator: {other:?}"
-                    ))));
+                JoinOperator::Cross => (JoinType::Cross, None),
+                JoinOperator::Regular { kind, constraint } => {
+                    let join_type = match kind {
+                        JoinKind::Inner => JoinType::Inner,
+                        JoinKind::LeftOuter => JoinType::Left,
+                        JoinKind::RightOuter => JoinType::Right,
+                        JoinKind::FullOuter => JoinType::Full,
+                        JoinKind::LeftSemi => JoinType::LeftSemi,
+                        JoinKind::LeftAnti => JoinType::LeftAnti,
+                    };
+                    (join_type, Some(constraint))
                 }
+                JoinOperator::AsOf { .. } => unreachable!("handled ASOF above"),
             };
 
             if lateral
@@ -141,7 +149,7 @@ impl SqlBinder<'_> {
                     constraint,
                 )
                 .map_err(|err| match constraint {
-                    JoinConstraint::On(expr) => SqlError::at_span(err, expr.span),
+                    Some(JoinConstraint::On(expr)) => SqlError::at_span(err, expr.span),
                     _ => err,
                 })?;
         }
@@ -153,40 +161,36 @@ impl SqlBinder<'_> {
         &mut self,
         (left, left_scope): (LogicalPlan, BindScope),
         (right, right_scope): (LogicalPlan, BindScope),
-        match_condition: &SqlExpr,
-        constraint: &JoinConstraint,
+        left_preserving: bool,
+        match_condition: Option<&SqlExpr>,
+        on: Option<&SqlExpr>,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
-        // The token normalizer uses a Boolean match condition for ON-clause ASOF syntax.
-        // Native ASOF has a separate time inequality and defaults to left preservation.
-        let (kind, constraint) = match &match_condition.kind {
-            ExprKind::Value(v) if matches!(v.value, Value::Boolean(_)) => {
-                let kind = if v.value == Value::Boolean(true) {
-                    JoinType::Left
-                } else {
-                    JoinType::Inner
-                };
-                if !matches!(constraint, JoinConstraint::On(_)) {
-                    exn::bail!(SqlError::invalid_sql("ASOF requires an ON expression"));
-                }
-                (kind, constraint.clone())
-            }
-            _ => {
-                let expr = match constraint {
-                    JoinConstraint::On(extra) => ExprKind::BinaryOp {
-                        left: Box::new(match_condition.clone()),
-                        op: ast::BinaryOperator::And,
-                        right: Box::new(extra.clone()),
-                    }
-                    .into(),
-                    JoinConstraint::None => match_condition.clone(),
-                    _ => exn::bail!(SqlError::invalid_sql("ASOF requires ON equality keys")),
-                };
-                (JoinType::Left, JoinConstraint::On(expr))
-            }
+        let kind = if left_preserving {
+            JoinType::Left
+        } else {
+            JoinType::Inner
         };
+        let combined = match (match_condition, on) {
+            (Some(mc), Some(extra)) => ExprKind::BinaryOp {
+                left: Box::new(mc.clone()),
+                op: ast::BinaryOperator::And,
+                right: Box::new(extra.clone()),
+            }
+            .into(),
+            (Some(mc), None) => mc.clone(),
+            (None, Some(extra)) => extra.clone(),
+            (None, None) => exn::bail!(SqlError::invalid_sql("ASOF requires an ON expression")),
+        };
+        let constraint = JoinConstraint::On(combined);
         // Reuse ordinary ON binding and its right-side ColumnId restamping.
-        let (mut joined, scope) =
-            self.apply_join(left, left_scope, right, right_scope, kind, &constraint)?;
+        let (mut joined, scope) = self.apply_join(
+            left,
+            left_scope,
+            right,
+            right_scope,
+            kind,
+            Some(&constraint),
+        )?;
         let LogicalPlan::Join {
             left,
             right,
@@ -265,7 +269,7 @@ impl SqlBinder<'_> {
         mut right_plan: LogicalPlan,
         mut right_scope: BindScope,
         join_type: JoinType,
-        constraint: &JoinConstraint,
+        constraint: Option<&JoinConstraint>,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
         // Re-stamp fresh ColumnIds ONLY if both join inputs share an identical ColumnId
         // (e.g., self-joining the same CTE twice). Ordinary table self-joins already have
@@ -315,7 +319,7 @@ impl SqlBinder<'_> {
         };
 
         let natural;
-        let constraint = if matches!(constraint, JoinConstraint::Natural) {
+        let constraint = if matches!(constraint, Some(JoinConstraint::Natural)) {
             let mut seen = HashSet::new();
             let visible = |column: &&ScopeCol| !column.qualified_only && !column.hidden;
             let right_names: HashSet<_> = right_scope
@@ -334,12 +338,12 @@ impl SqlBinder<'_> {
                     .map(|name| ast::ObjectName::from(vec![ast::Ident::with_quote('"', name)]))
                     .collect(),
             );
-            &natural
+            Some(&natural)
         } else {
             constraint
         };
         let join_type = if join_type == JoinType::Inner
-            && matches!(constraint, JoinConstraint::Using(columns) if columns.is_empty())
+            && matches!(constraint, Some(JoinConstraint::Using(columns)) if columns.is_empty())
         {
             JoinType::Cross
         } else {
@@ -350,8 +354,8 @@ impl SqlBinder<'_> {
         let mut using = Vec::new();
 
         match constraint {
-            JoinConstraint::None => {}
-            JoinConstraint::On(expr) => {
+            None => {}
+            Some(JoinConstraint::On(expr)) => {
                 let bound = self.bind_expr(expr, &combined_scope)?;
                 reject_unnest(&bound, "JOIN ON")?;
                 require_boolean(&bound, "JOIN ON")?;
@@ -370,7 +374,7 @@ impl SqlBinder<'_> {
                 }
                 condition = Some(bound);
             }
-            JoinConstraint::Using(cols) => {
+            Some(JoinConstraint::Using(cols)) => {
                 let mut seen = HashSet::new();
                 let mut on = Vec::new();
                 for obj_name in cols {
@@ -419,11 +423,7 @@ impl SqlBinder<'_> {
                 }
                 condition = goose_ir::join_condition(on, None);
             }
-            other => {
-                return Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                    "Unsupported join constraint: {other:?}"
-                ))));
-            }
+            Some(JoinConstraint::Natural) => unreachable!("expanded NATURAL above"),
         }
 
         let (plan, mut scope) = self.join_plans(

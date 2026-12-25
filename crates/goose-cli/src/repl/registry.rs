@@ -590,7 +590,7 @@ pub fn suggest_command(input: &str) -> Option<&'static str> {
     let mut best: Option<(usize, &'static str)> = None;
     for spec in COMMANDS {
         for candidate in std::iter::once(spec.name).chain(spec.aliases.iter().copied()) {
-            let dist = edit_distance(&needle, &candidate.to_ascii_lowercase());
+            let dist = goose_parser::edit_distance(&needle, candidate);
             if dist <= 2 && best.is_none_or(|(b, _)| dist < b) {
                 best = Some((dist, spec.name));
             }
@@ -1069,20 +1069,4 @@ pub fn table_matches(table: &str, pattern: &str) -> bool {
         }
     }
     matches[table.len()]
-}
-
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut curr = vec![0usize; b.len() + 1];
-    for (i, &ca) in a.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b.len()]
 }

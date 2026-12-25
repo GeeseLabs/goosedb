@@ -884,21 +884,8 @@ impl ControlPlane {
             SqlStatement::DescribeTable { table_name } => {
                 self.check_table_location(state, table_name, TableAccess::Select)?
             }
-            SqlStatement::CreateView { view, input, .. } => {
-                let name = view
-                    .name
-                    .0
-                    .iter()
-                    .map(|id| {
-                        if id.quote_style.is_none() {
-                            id.value.to_ascii_lowercase()
-                        } else {
-                            id.value.clone()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(".");
-                self.check_table_location(state, &name, TableAccess::Write)?;
+            SqlStatement::CreateView { name, input, .. } => {
+                self.check_table_location(state, name, TableAccess::Write)?;
                 for source in input.referenced_tables() {
                     self.check_table_location(state, &source, TableAccess::Select)?;
                 }
@@ -1057,15 +1044,19 @@ impl ControlPlane {
             }
             // The preview has its own session. Only TEMP view DDL is safe here:
             // subsequent statements can bind it without publishing catalog changes.
-            if matches!(&statement, SqlStatement::CreateView {view,..} if view.temporary)
-                || matches!(
-                    &statement,
-                    SqlStatement::DropView {
-                        temporary: true,
-                        ..
-                    }
-                )
-            {
+            if matches!(
+                &statement,
+                SqlStatement::CreateView {
+                    temporary: true,
+                    ..
+                }
+            ) || matches!(
+                &statement,
+                SqlStatement::DropView {
+                    temporary: true,
+                    ..
+                }
+            ) {
                 preview
                     .session
                     .execute_direct_ddl_or_metadata(statement, |_| None)
@@ -1084,10 +1075,10 @@ impl ControlPlane {
                     format,
                     options,
                     partition_by,
-                    if_not_exists,
+                    conflict,
                     ..
                 } => {
-                    if if_not_exists
+                    if conflict == goose_sql::CreateConflict::Ignore
                         && preview
                             .session
                             .catalog_table_exists(&name)
@@ -1258,18 +1249,8 @@ impl ControlPlane {
             SqlStatement::Explain {
                 plan,
                 sink,
-                verbose,
-                analyze,
-                format,
-            } => (
-                plan,
-                sink,
-                Some(ExplainOptions {
-                    verbose,
-                    analyze,
-                    format,
-                }),
-            ),
+                options,
+            } => (plan, sink, Some(options)),
             direct @ (SqlStatement::ShowViews
             | SqlStatement::CreateView { .. }
             | SqlStatement::DropView { .. }

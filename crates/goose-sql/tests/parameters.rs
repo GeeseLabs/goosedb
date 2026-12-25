@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_sql::bind_named_literals;
+use goose_sql::bind_named_literals_mapped;
 use goose_sql::bind_positional_literals;
 use goose_sql::max_positional_parameter;
 use goose_sql::split_sql_statements;
@@ -20,7 +20,10 @@ use goose_sql::split_sql_statements;
 #[test]
 fn dollar_named_parameters_bind_while_colon_syntax_is_ignored() {
     let sql = "SELECT [$a, $b][1:stop], v[:stop], arr[(f($c)):stop], $d, :legacy";
-    let bound = bind_named_literals(sql, |s| Ok(format!("bound_{s}"))).unwrap();
+    let bound = bind_named_literals_mapped(sql, |s| Ok(format!("bound_{s}")))
+        .unwrap()
+        .sql
+        .into_owned();
     assert_eq!(
         bound,
         "SELECT [ bound_a ,  bound_b ][1:stop], v[:stop], arr[(f( bound_c )):stop],  bound_d , :legacy"

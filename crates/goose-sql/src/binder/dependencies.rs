@@ -13,20 +13,45 @@
 // limitations under the License.
 
 //! Collect relation dependencies before binding. No catalog, credentials or file access.
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use super::declared_name;
-use super::guardrails::is_read_only_query;
 use super::scope::IdentRef;
 use super::scope::relation_candidates;
 use crate::SqlError;
-use crate::syntax::ast::*;
-use crate::syntax::catalog::CatalogStatement;
-use crate::syntax::catalog::ContextTarget;
-use crate::syntax::ddl::CopySource;
-use crate::syntax::ddl::CreateSource;
-use crate::syntax::exploratory::Exploratory;
+use crate::syntax::ast::CatalogStatement;
+use crate::syntax::ast::ContextTarget;
+use crate::syntax::ast::CopySource;
+use crate::syntax::ast::CreateSource;
+use crate::syntax::ast::Distinct;
+use crate::syntax::ast::Exploratory;
+use crate::syntax::ast::Expr;
+use crate::syntax::ast::ExprKind;
+use crate::syntax::ast::FunctionArg;
+use crate::syntax::ast::FunctionArgExpr;
+use crate::syntax::ast::FunctionArgumentClause;
+use crate::syntax::ast::FunctionArguments;
+use crate::syntax::ast::GroupByExpr;
+use crate::syntax::ast::Ident;
+use crate::syntax::ast::InTarget;
+use crate::syntax::ast::JoinConstraint;
+use crate::syntax::ast::JoinOperator;
+use crate::syntax::ast::ObjectName;
+use crate::syntax::ast::OrderBy;
+use crate::syntax::ast::OrderByExpr;
+use crate::syntax::ast::PivotValueSource;
+use crate::syntax::ast::Query;
+use crate::syntax::ast::QueryModifiers;
+use crate::syntax::ast::SelectItem;
+use crate::syntax::ast::SetExpr;
+use crate::syntax::ast::Statement;
+use crate::syntax::ast::Subscript;
+use crate::syntax::ast::TableFactor;
+use crate::syntax::ast::TableWithJoins;
+use crate::syntax::ast::WindowFrameBound;
+use crate::syntax::ast::WindowType;
 
 /// Inputs for rewriting a SQL statement before sending it to a remote coordinator.
 pub struct RemoteRewriteContext<'a> {
@@ -80,7 +105,7 @@ struct SourceCollector<'a> {
 
 /// Resolve CTE scopes without looking up any schemas, including in subqueries.
 pub fn statement_sources(sql: &str) -> exn::Result<StatementSources, SqlError> {
-    let statement = crate::syntax::parser::parse(sql)?;
+    let statement = crate::syntax::parse(sql)?;
     Ok(collect_sources(&statement, &|_| false))
 }
 
@@ -90,7 +115,7 @@ pub fn prepare_remote_sql(
     sql: &str,
     ctx: &RemoteRewriteContext<'_>,
 ) -> exn::Result<PreparedRemoteSql, SqlError> {
-    let statement = crate::syntax::parser::parse(sql)?;
+    let statement = crate::syntax::parse(sql)?;
     let mut collector = SourceCollector {
         sources: Vec::new(),
         ctes: Vec::new(),
@@ -145,19 +170,15 @@ fn trim_trailing_semicolon_end(sql: &str) -> usize {
 impl StatementSources {
     /// Resolve unqualified query dependencies against declared names, without a schema lookup.
     pub fn for_view(sql: &str, has_relation: impl Fn(&str) -> bool) -> exn::Result<Self, SqlError> {
-        let statement = crate::syntax::parser::parse(sql)?;
-        let query = match &statement {
-            Statement::Query(q) => is_read_only_query(q),
+        let statement = crate::syntax::parse(sql)?;
+        match &statement {
+            Statement::Query(_) | Statement::Exploratory(_) => {}
             Statement::Sample(_) => {
                 exn::bail!(SqlError::invalid_sql("Workspace views cannot use CALL"))
             }
-            Statement::Exploratory(p) => is_read_only_query(p.0.input()),
-            _ => false,
-        };
-        if !query {
-            exn::bail!(SqlError::invalid_sql(
+            _ => exn::bail!(SqlError::invalid_sql(
                 "Workspace views require a single read-only query"
-            ));
+            )),
         }
         let result = collect_sources(&statement, &has_relation);
         if result.dynamic_pivot {
@@ -174,11 +195,6 @@ pub(super) fn validate_view_query(
     temporary: bool,
     allow_local_sources: bool,
 ) -> exn::Result<(), SqlError> {
-    if !is_read_only_query(query) {
-        exn::bail!(SqlError::invalid_sql(
-            "CREATE VIEW requires a single read-only query"
-        ));
-    }
     let mut collector = SourceCollector {
         sources: Vec::new(),
         ctes: Vec::new(),
@@ -528,11 +544,9 @@ impl SourceCollector<'_> {
         self.modifiers(&q.modifiers);
         self.ctes.truncate(depth);
     }
+
     fn modifiers(&mut self, m: &QueryModifiers) {
-        if let Some(OrderBy {
-            kind: OrderByKind::Expressions(order),
-        }) = &m.order_by
-        {
+        if let Some(OrderBy::Expressions(order)) = &m.order_by {
             self.order(order);
         }
         if let Some(l) = &m.limit_clause {
@@ -540,6 +554,7 @@ impl SourceCollector<'_> {
             self.optional(&l.offset);
         }
     }
+
     #[stacksafe::stacksafe]
     fn set(&mut self, body: &SetExpr) {
         let s = match body {
@@ -560,10 +575,8 @@ impl SourceCollector<'_> {
                     self.expr(e)
                 }
                 SelectItem::Wildcard(w) | SelectItem::QualifiedWildcard(_, w) => {
-                    if let Some(r) = &w.opt_replace {
-                        for item in &r.items {
-                            self.expr(&item.expr);
-                        }
+                    for rep in &w.opt_replace {
+                        self.expr(&rep.expr);
                     }
                 }
             }
@@ -581,27 +594,30 @@ impl SourceCollector<'_> {
             self.window(&w.1);
         }
     }
+
     fn join(&mut self, t: &TableWithJoins) {
-        use JoinOperator::*;
         self.factor(&t.relation);
         for j in &t.joins {
             self.factor(&j.relation);
-            let c = match &j.join_operator {
-                Join(c) | Inner(c) | Left(c) | LeftOuter(c) | LeftSemi(c) | LeftAnti(c)
-                | Right(c) | RightOuter(c) | FullOuter(c) | CrossJoin(c) | Semi(c) | Anti(c) => c,
-                AsOf {
+            match &j.join_operator {
+                JoinOperator::Cross => {}
+                JoinOperator::Regular {
+                    constraint: JoinConstraint::On(e),
+                    ..
+                } => self.expr(e),
+                JoinOperator::Regular { .. } => {}
+                JoinOperator::AsOf {
                     match_condition,
-                    constraint,
+                    on,
+                    ..
                 } => {
-                    self.expr(match_condition);
-                    constraint
+                    self.optional(match_condition);
+                    self.optional(on);
                 }
-            };
-            if let JoinConstraint::On(e) = c {
-                self.expr(e);
             }
         }
     }
+
     #[stacksafe::stacksafe]
     fn factor(&mut self, t: &TableFactor) {
         match t {
@@ -621,7 +637,7 @@ impl SourceCollector<'_> {
                     if !is_generator {
                         self.sources.push(StatementSource::Local);
                     }
-                    self.args(&args.args);
+                    self.args(args);
                 } else {
                     self.table_parts(&name.0, true, alias.is_some());
                 }
@@ -656,7 +672,7 @@ impl SourceCollector<'_> {
                 for f in aggregate_functions {
                     self.expr(&f.expr);
                 }
-                self.exprs(value_column);
+                self.expr(value_column);
                 self.dynamic_pivot |= !matches!(value_source, PivotValueSource::List(_));
                 match value_source {
                     PivotValueSource::List(list) => {
@@ -682,6 +698,7 @@ impl SourceCollector<'_> {
             }
         }
     }
+
     fn window(&mut self, w: &WindowType) {
         if let WindowType::WindowSpec(w) = w {
             self.exprs(&w.partition_by);
@@ -695,6 +712,7 @@ impl SourceCollector<'_> {
             }
         }
     }
+
     fn args(&mut self, args: &[FunctionArg]) {
         for arg in args {
             let (FunctionArg::Named { arg, .. } | FunctionArg::Unnamed(arg)) = arg;
@@ -703,86 +721,94 @@ impl SourceCollector<'_> {
             }
         }
     }
+
     fn order(&mut self, order: &[OrderByExpr]) {
         for e in order {
             self.expr(&e.expr);
         }
     }
+
     fn rows(&mut self, rows: &[Vec<Expr>]) {
         for row in rows {
             self.exprs(row);
         }
     }
+
     fn exprs(&mut self, exprs: &[Expr]) {
         for e in exprs {
             self.expr(e);
         }
     }
+
     fn optional(&mut self, e: &Option<Expr>) {
         if let Some(e) = e {
             self.expr(e);
         }
     }
+
     fn boxed(&mut self, e: &Option<Box<Expr>>) {
         if let Some(e) = e {
             self.expr(e);
         }
     }
+
     #[stacksafe::stacksafe]
     fn expr(&mut self, e: &Expr) {
-        use ExprKind::*;
         match &e.kind {
-            Identifier(_) | CompoundIdentifier(_) | Value(_) | TypedString(_) => (),
-            Nested(e)
-            | IsNotNull(e)
-            | IsNull(e)
-            | UnaryOp { expr: e, .. }
-            | Cast { expr: e, .. }
-            | Extract { expr: e, .. }
-            | Floor { expr: e, .. }
-            | Ceil { expr: e, .. } => self.expr(e),
-            Tuple(v) | Array(v) => self.exprs(v),
-            Map(entries) => {
+            ExprKind::Identifier(_)
+            | ExprKind::CompoundIdentifier(_)
+            | ExprKind::Value(_)
+            | ExprKind::TypedString(_) => (),
+            ExprKind::Nested(e)
+            | ExprKind::IsNotNull(e)
+            | ExprKind::IsNull(e)
+            | ExprKind::UnaryOp { expr: e, .. }
+            | ExprKind::Cast { expr: e, .. }
+            | ExprKind::Extract { expr: e, .. }
+            | ExprKind::Floor { expr: e, .. }
+            | ExprKind::Ceil { expr: e, .. } => self.expr(e),
+            ExprKind::Tuple(v) | ExprKind::Array(v) => self.exprs(v),
+            ExprKind::Map(entries) => {
                 for (k, v) in entries {
                     self.expr(k);
                     self.expr(v);
                 }
             }
-            Subquery(q) | Exists { subquery: q, .. } => self.query(q),
-            Between {
+            ExprKind::Subquery(q) | ExprKind::Exists { subquery: q, .. } => self.query(q),
+            ExprKind::Between {
                 expr, low, high, ..
             } => {
                 for e in [expr, low, high] {
                     self.expr(e);
                 }
             }
-            In { expr, target, .. } => {
+            ExprKind::In { expr, target, .. } => {
                 self.expr(expr);
                 match target {
                     InTarget::List(v) => self.exprs(v),
                     InTarget::Subquery(q) | InTarget::Quantified(_, q) => self.query(q),
                 }
             }
-            IsDistinctFrom(l, r)
-            | IsNotDistinctFrom(l, r)
-            | BinaryOp {
+            ExprKind::IsDistinctFrom(l, r)
+            | ExprKind::IsNotDistinctFrom(l, r)
+            | ExprKind::BinaryOp {
                 left: l, right: r, ..
             }
-            | AtTimeZone {
+            | ExprKind::AtTimeZone {
                 timestamp: l,
                 time_zone: r,
             }
-            | Position { expr: l, r#in: r } => {
+            | ExprKind::Position { expr: l, r#in: r } => {
                 self.expr(l);
                 self.expr(r);
             }
-            Like {
+            ExprKind::Like {
                 expr,
                 pattern,
                 escape_char,
                 ..
             }
-            | ILike {
+            | ExprKind::ILike {
                 expr,
                 pattern,
                 escape_char,
@@ -792,16 +818,16 @@ impl SourceCollector<'_> {
                 self.expr(pattern);
                 self.boxed(escape_char);
             }
-            CompoundFieldAccess { root, access_chain } => {
+            ExprKind::CompoundFieldAccess { root, access_chain } => {
                 self.expr(root);
                 for a in access_chain {
                     match a {
-                        AccessExpr::Subscript(Subscript::Index { index: e }) => self.expr(e),
-                        AccessExpr::Subscript(Subscript::Slice {
+                        Subscript::Index { index: e } => self.expr(e),
+                        Subscript::Slice {
                             lower_bound,
                             upper_bound,
                             stride,
-                        }) => {
+                        } => {
                             for e in [lower_bound, upper_bound, stride] {
                                 self.boxed(e);
                             }
@@ -809,7 +835,7 @@ impl SourceCollector<'_> {
                     }
                 }
             }
-            Case {
+            ExprKind::Case {
                 operand,
                 conditions,
                 else_result,
@@ -821,20 +847,14 @@ impl SourceCollector<'_> {
                 }
                 self.boxed(else_result);
             }
-            Interval(i) => self.expr(&i.value),
-            Trim {
-                expr,
-                trim_what,
-                trim_characters,
-                ..
+            ExprKind::Interval(i) => self.expr(&i.value),
+            ExprKind::Trim {
+                expr, characters, ..
             } => {
                 self.expr(expr);
-                self.boxed(trim_what);
-                if let Some(v) = trim_characters {
-                    self.exprs(v);
-                }
+                self.boxed(characters);
             }
-            Substring {
+            ExprKind::Substring {
                 expr,
                 substring_from,
                 substring_for,
@@ -843,7 +863,7 @@ impl SourceCollector<'_> {
                 self.boxed(substring_from);
                 self.boxed(substring_for);
             }
-            Function(f) => {
+            ExprKind::Function(f) => {
                 if let FunctionArguments::List(list) = &f.args {
                     self.args(&list.args);
                     for clause in &list.clauses {
@@ -860,7 +880,7 @@ impl SourceCollector<'_> {
                     self.window(w);
                 }
             }
-            GroupingSets(v) | Cube(v) | Rollup(v) => self.rows(v),
+            ExprKind::GroupingSets(v) | ExprKind::Cube(v) | ExprKind::Rollup(v) => self.rows(v),
         }
     }
 }

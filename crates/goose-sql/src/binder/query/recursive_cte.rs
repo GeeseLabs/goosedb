@@ -27,7 +27,6 @@ use goose_ir::recursion::RecursiveCte;
 use super::allocate_cte_id;
 use super::set_operation::align;
 use super::set_operation::common_types;
-use super::set_operation::quantifier_parts;
 use crate::binder::SqlBinder;
 use crate::binder::scan::rename_table_columns;
 use crate::error::SqlError;
@@ -56,7 +55,7 @@ impl SqlBinder<'_> {
         else {
             return Ok(None);
         };
-        let (all, by_name) = quantifier_parts(*set_quantifier);
+        let (all, by_name) = (set_quantifier.all, set_quantifier.by_name);
         if by_name || query.with.is_some() {
             return Ok(None);
         }

@@ -115,7 +115,7 @@ pub(super) enum ResolveError {
 impl ResolveError {
     pub(super) fn into_sql_error(self) -> SqlError {
         match self {
-            Self::NotFound(m) => SqlError::invalid_sql(m),
+            Self::NotFound(m) => SqlError::column_not_found(m),
             Self::Ambiguous(m) => SqlError::ambiguous_column(m),
         }
     }
@@ -204,15 +204,25 @@ impl BindScope {
                 None => col.orig_name.clone(),
             };
             let avail = visible.iter().map(|c| label(c)).collect::<Vec<_>>();
-            let best = visible
+            let candidates: Vec<(&ScopeCol, String)> = visible
                 .iter()
                 .filter(|c| qualifier.is_none_or(|q| c.matches_qualifier(q)))
-                .filter_map(|c| {
-                    name_distance(name.value, &c.orig_name).map(|score| (score, label(c)))
-                })
-                .min();
-            let hint =
-                best.map_or_else(String::new, |(_, name)| format!(". Did you mean '{name}'?"));
+                .map(|c| (*c, label(c)))
+                .collect();
+            let hint = goose_parser::suggest_similar(
+                name.value,
+                candidates.iter().map(|(c, _)| c.orig_name.as_str()),
+            )
+            .and_then(|matched| {
+                candidates
+                    .iter()
+                    .filter(|(c, _)| c.orig_name == matched)
+                    .map(|(_, lbl)| lbl.as_str())
+                    .min()
+            })
+            .map_or_else(String::new, |suggestion| {
+                format!(". Did you mean '{suggestion}'?")
+            });
             return Err(ResolveError::NotFound(format!(
                 "Column '{full}' not found in scope [{}]{hint}",
                 avail.join(", ")
@@ -237,50 +247,6 @@ impl BindScope {
                 .collect(),
         )
     }
-}
-
-pub fn suggest_name<'a>(
-    target: &str,
-    candidates: impl IntoIterator<Item = &'a str>,
-) -> Option<&'a str> {
-    candidates
-        .into_iter()
-        .filter_map(|candidate| {
-            if target == candidate || candidate.contains(['/', '\\', ':']) {
-                return None;
-            }
-            if let Some(score) = name_distance(target, candidate) {
-                return Some((false, score, candidate));
-            }
-            let suffix = if target.contains('.') {
-                candidate.split_once('.')?.1
-            } else {
-                candidate.rsplit_once('.')?.1
-            };
-            let score = if target.eq_ignore_ascii_case(suffix) {
-                0
-            } else {
-                name_distance(target, suffix)?
-            };
-            Some((true, score, candidate))
-        })
-        .min()
-        .map(|(_, _, candidate)| candidate)
-}
-
-pub(super) fn name_distance(left: &str, right: &str) -> Option<usize> {
-    // Column suggestions are an error-path aid. Limit work for unusually long identifiers.
-    if left.len() > 128 || right.len() > 128 {
-        return None;
-    }
-    let left_len = left.chars().count();
-    let right_len = right.chars().count();
-    let limit = if left_len < 5 { 1 } else { 2 };
-    if left_len.abs_diff(right_len) > limit {
-        return None;
-    }
-    let score = goose_parser::edit_distance(left, right);
-    (score > 0 && score <= limit).then_some(score)
 }
 
 /// Stamps unique [`ColumnId`]s onto a projection's output fields, preserving input IDs on

@@ -382,27 +382,18 @@ pub(super) fn encode_table_function_uri(
                 dataset: Some(dataset),
             } => format!("goose_scan://sample_queries?dataset={dataset}"),
         }),
-        TableFunctionSpec::IcebergSnapshot {
-            table,
-            snapshot_id,
-            timestamp_ms,
-        } => {
+        TableFunctionSpec::IcebergSnapshot { table, time_travel } => {
             let mut out = format!(
                 "goose_scan://iceberg_snapshot?uri={}",
                 encode_sql_scan_param(table)
             );
-            match (snapshot_id, timestamp_ms) {
-                (Some(id), None) => {
+            match time_travel {
+                goose_sql::TimeTravel::SnapshotId(id) => {
                     write!(out, "&snapshot_id={id}").expect("writing to a string cannot fail");
                 }
-                (None, Some(ts)) => {
+                goose_sql::TimeTravel::TimestampMs(ts) => {
                     write!(out, "&as_of_timestamp_ms={ts}")
                         .expect("writing to a string cannot fail");
-                }
-                _ => {
-                    exn::bail!(goose_io::IoError::invalid_sql(
-                        "Iceberg time travel requires exactly one of snapshot_id or as_of_timestamp_ms"
-                    ));
                 }
             }
             Ok(out)
@@ -413,7 +404,7 @@ pub(super) fn encode_table_function_uri(
         } => Ok(format!(
             "goose_scan://iceberg_metadata?uri={}&metadata_table={}",
             encode_sql_scan_param(table),
-            encode_sql_scan_param(metadata_table),
+            encode_sql_scan_param(metadata_table.as_str()),
         )),
         TableFunctionSpec::IcebergDiff {
             location,
@@ -435,19 +426,22 @@ pub(super) fn encode_table_function_uri(
         TableFunctionSpec::File {
             format,
             location,
-            snapshot_id,
-            timestamp_ms,
+            time_travel,
             options,
         } => {
             let mut out = format!(
                 "goose_scan://{format}?uri={}",
                 encode_sql_scan_param(location)
             );
-            if let Some(id) = snapshot_id {
-                write!(out, "&snapshot_id={id}").expect("writing to a string cannot fail");
-            }
-            if let Some(ts) = timestamp_ms {
-                write!(out, "&as_of_timestamp_ms={ts}").expect("writing to a string cannot fail");
+            match time_travel {
+                Some(goose_sql::TimeTravel::SnapshotId(id)) => {
+                    write!(out, "&snapshot_id={id}").expect("writing to a string cannot fail");
+                }
+                Some(goose_sql::TimeTravel::TimestampMs(ts)) => {
+                    write!(out, "&as_of_timestamp_ms={ts}")
+                        .expect("writing to a string cannot fail");
+                }
+                None => {}
             }
             for (key, value) in options {
                 write!(out, "&{key}={}", encode_sql_scan_param(value))

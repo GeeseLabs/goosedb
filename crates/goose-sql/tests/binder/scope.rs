@@ -20,11 +20,11 @@ use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_parser::suggest_similar;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlError;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
-use goose_sql::suggest_name;
 
 use super::support::bind;
 use super::support::bind_error;
@@ -154,32 +154,38 @@ fn qualifier_suffixes_match_trailing_parts_on_multiparts() {
 }
 
 #[test]
-fn suggest_name_handles_distance_limits_and_direct_preference() {
-    assert_eq!(suggest_name("abc", ["abe"]), Some("abe"));
-    assert_eq!(suggest_name("abc", ["ab"]), Some("ab"));
+fn suggest_similar_handles_distance_limits_and_direct_preference() {
+    assert_eq!(suggest_similar("abc", ["abe"]), Some("abe"));
+    assert_eq!(suggest_similar("abc", ["ab"]), Some("ab"));
     // Identical names, ignoring case, are not suggestions.
-    assert_eq!(suggest_name("Price", ["PRICE"]), None);
-    assert_eq!(suggest_name("abc", ["axy"]), None);
+    assert_eq!(suggest_similar("Price", ["PRICE"]), None);
+    assert_eq!(suggest_similar("abc", ["axy"]), None);
     // An adjacent transposition costs one edit.
-    assert_eq!(suggest_name("vwxyz", ["vwyxz"]), Some("vwyxz"));
-    assert_eq!(suggest_name("vwxyzab", ["vxyzb"]), Some("vxyzb"));
-    assert_eq!(suggest_name("vwxyzab", ["vwab"]), None);
+    assert_eq!(suggest_similar("vwxyz", ["vwyxz"]), Some("vwyxz"));
+    assert_eq!(suggest_similar("vwxyzab", ["vxyzb"]), Some("vxyzb"));
+    assert_eq!(suggest_similar("vwxyzab", ["vwab"]), None);
     let long = "a".repeat(129);
-    assert_eq!(suggest_name(&long, [&long[1..]]), None);
+    assert_eq!(suggest_similar(&long, [&long[1..]]), None);
 
     assert_eq!(
-        suggest_name("kvstor", ["kvstore", "orders"]),
+        suggest_similar("kvstor", ["kvstore", "orders"]),
         Some("kvstore")
     );
-    assert_eq!(suggest_name("orders", ["orders"]), None);
+    assert_eq!(suggest_similar("orders", ["orders"]), None);
     assert_eq!(
-        suggest_name("data", ["s3://data", "dat/a", "C:\\data"]),
+        suggest_similar("data", ["s3://data", "dat/a", "C:\\data"]),
         None
     );
-    assert_eq!(suggest_name("Orders", ["db.orders"]), Some("db.orders"));
-    assert_eq!(suggest_name("vwyxz", ["sales.vwxyz"]), Some("sales.vwxyz"));
-    assert_eq!(suggest_name("vwyxz", ["sales.vwxyz", "vwxz"]), Some("vwxz"));
-    assert_eq!(suggest_name("zzz", ["sales.orders"]), None);
+    assert_eq!(suggest_similar("Orders", ["db.orders"]), Some("db.orders"));
+    assert_eq!(
+        suggest_similar("vwyxz", ["sales.vwxyz"]),
+        Some("sales.vwxyz")
+    );
+    assert_eq!(
+        suggest_similar("vwyxz", ["sales.vwxyz", "vwxz"]),
+        Some("vwxz")
+    );
+    assert_eq!(suggest_similar("zzz", ["sales.orders"]), None);
 }
 
 #[test]

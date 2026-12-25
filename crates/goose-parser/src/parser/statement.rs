@@ -12,8 +12,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use nom::Parser;
+use nom_rule::rule;
+
+use super::NameRole;
+use super::alter;
+use super::catalog;
+use super::exploratory;
+use super::expr;
+use super::ident;
+use super::input::Grammar;
+use super::input::Parsed;
+use super::input::SyntaxError;
+use super::input::comma1;
+use super::input::match_text;
+use super::input::spanned;
+use super::input::token_if;
+use super::name;
+use super::name_token;
 use super::query::query;
-use super::*;
+use super::query_start;
+use super::storage;
+use super::word;
+use crate::ExplainFormat;
+use crate::ExplainOptions;
+use crate::ast::CreateConflict;
+use crate::ast::Ident;
+use crate::ast::ObjectName;
+use crate::ast::ParsedCreateView;
+use crate::ast::Statement;
+use crate::lexer::Kind;
 
 const ROW_WRITE: &str = "Row-level DELETE, UPDATE and MERGE are not supported; rewrite partitions or tables with INSERT OVERWRITE or CREATE OR REPLACE TABLE";
 const TRANSACTION: &str =
@@ -40,9 +68,9 @@ fn explain(i: Grammar<'_>) -> Parsed<'_, Statement> {
             } else if i.eat("FORMAT") {
                 if !has_format {
                     options.format = if i.eat("TEXT") {
-                        crate::ExplainFormat::Text
+                        ExplainFormat::Text
                     } else if i.eat("JSON") {
-                        crate::ExplainFormat::Json
+                        ExplainFormat::Json
                     } else {
                         return Err(nom::Err::Failure(
                             i.error("Expected TEXT or JSON after FORMAT"),
@@ -94,25 +122,27 @@ fn create_view(i: Grammar<'_>) -> Parsed<'_, Statement> {
         ~ ("IF" ~ ^"NOT" ~ ^"EXISTS")? ~ ^#name ~ #aliases? ~ ("WITH" ~ ^#options)? ~ ^"AS" ~ ^#body
     }
     .parse(i)?;
-    if replace.is_some()
-        && let Some((token, _, _)) = absent.as_ref()
-    {
-        return Err(nom::Err::Failure(SyntaxError::at_span(
-            token.span,
-            "CREATE VIEW cannot combine OR REPLACE and IF NOT EXISTS",
-        )));
-    }
+    let conflict = match (replace.is_some(), absent.as_ref()) {
+        (true, Some((token, _, _))) => {
+            return Err(nom::Err::Failure(SyntaxError::at_span(
+                token.span,
+                "CREATE VIEW cannot combine OR REPLACE and IF NOT EXISTS",
+            )));
+        }
+        (true, None) => CreateConflict::Replace,
+        (false, Some(_)) => CreateConflict::Ignore,
+        (false, None) => CreateConflict::Error,
+    };
     Ok((
         rest,
-        Statement::CreateView(Box::new(crate::ddl::ParsedCreateView {
+        Statement::CreateView(Box::new(ParsedCreateView {
             options: props.map(|(_, opts)| opts).unwrap_or_default(),
             name,
             columns,
             query: Box::new(q),
             query_sql_span,
-            or_replace: replace.is_some(),
+            conflict,
             temporary: temp.is_some(),
-            if_not_exists: absent.is_some(),
         })),
     ))
 }

@@ -12,10 +12,53 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use nom::Parser;
+use nom_rule::rule;
+
+use super::Result;
+use super::expr;
+use super::expression;
+use super::ident;
+use super::input::Grammar;
+use super::input::Parsed;
+use super::input::SyntaxError;
+use super::input::clause_list;
+use super::input::comma1;
+use super::input::enclosed_list;
+use super::input::match_text;
+use super::input::production;
+use super::input::spanned;
+use super::input::token_if;
+use super::name;
 use super::relation::alias_intro;
 use super::relation::joined;
 use super::relation::table_alias;
-use super::*;
+use crate::ast::Cte;
+use crate::ast::Distinct;
+use crate::ast::Expr;
+use crate::ast::ExprKind;
+use crate::ast::FetchClause;
+use crate::ast::GroupByExpr;
+use crate::ast::Ident;
+use crate::ast::IdentWithAlias;
+use crate::ast::LimitClause;
+use crate::ast::NamedWindowDefinition;
+use crate::ast::OrderBy;
+use crate::ast::OrderByExpr;
+use crate::ast::OrderByOptions;
+use crate::ast::OrderBySort;
+use crate::ast::Query;
+use crate::ast::QueryModifiers;
+use crate::ast::ReplaceSelectElement;
+use crate::ast::Select;
+use crate::ast::SelectItem;
+use crate::ast::SetExpr;
+use crate::ast::SetOperator;
+use crate::ast::SetQuantifier;
+use crate::ast::TableWithJoins;
+use crate::ast::WildcardAdditionalOptions;
+use crate::ast::With;
+use crate::lexer::Kind;
 
 pub(super) fn expressions(i: Grammar<'_>) -> Parsed<'_, Vec<Expr>> {
     comma1(expr, true)(i)
@@ -78,9 +121,9 @@ fn ordering(i: Grammar<'_>) -> Parsed<'_, OrderBy> {
         .iter()
         .filter(|term| is_all_keyword(&term.expr))
         .count();
-    let kind = match (all, terms.len()) {
-        (0, _) => OrderByKind::Expressions(terms),
-        (1, 1) => OrderByKind::All(terms.pop().unwrap().options),
+    let order_by = match (all, terms.len()) {
+        (0, _) => OrderBy::Expressions(terms),
+        (1, 1) => OrderBy::All(terms.pop().unwrap().options),
         _ => {
             return Err(mixed_all(
                 i,
@@ -89,7 +132,7 @@ fn ordering(i: Grammar<'_>) -> Parsed<'_, OrderBy> {
             ));
         }
     };
-    Ok((rest, OrderBy { kind }))
+    Ok((rest, order_by))
 }
 
 fn fetch_clause(i: Grammar<'_>) -> Parsed<'_, FetchClause> {
@@ -237,15 +280,10 @@ fn qualify(i: Grammar<'_>) -> Parsed<'_, Expr> {
 }
 
 fn quantifier(i: Grammar<'_>) -> Parsed<'_, SetQuantifier> {
-    use SetQuantifier::*;
     rule! {("ALL" | "DISTINCT")? ~ ("BY" ~ ^"NAME")?}
-        .map(|(q, n)| match (q.map(|t| t.word("ALL")), n.is_some()) {
-            (Some(true), true) => AllByName,
-            (Some(false), true) => DistinctByName,
-            (Option::None, true) => ByName,
-            (Some(true), false) => All,
-            (Some(false), false) => Distinct,
-            (Option::None, false) => None,
+        .map(|(q, n)| SetQuantifier {
+            all: q.is_some_and(|t| t.word("ALL")),
+            by_name: n.is_some(),
         })
         .parse(i)
 }
@@ -355,30 +393,25 @@ pub(super) fn item(i: Grammar<'_>) -> Parsed<'_, SelectItem> {
 
 fn wildcard_options(i: Grammar<'_>) -> Parsed<'_, WildcardAdditionalOptions> {
     let pattern = token_if(|t| t.kind == Kind::String, "Expected ILIKE pattern");
-    let ilike = rule! {"ILIKE" ~ ^#pattern}.map(|(_, t)| IlikeSelectItem { pattern: t.value() });
-    let many =
-        rule! {"(" ~ ^#comma1(name,true) ~ ^")"}.map(|(_, ns, _)| ExcludeSelectItem::Multiple(ns));
-    let one = name.map(ExcludeSelectItem::Single);
+    let ilike = rule! {"ILIKE" ~ ^#pattern}.map(|(_, t)| t.value());
+    let many = rule! {"(" ~ ^#comma1(name,true) ~ ^")"}.map(|(_, ns, _)| ns);
+    let one = name.map(|n| vec![n]);
     let exclude = rule! {"EXCLUDE" ~ ^(#many | #one)}.map(|(_, v)| v);
     let extra = rule! {"," ~ ^#ident}.map(|(_, n)| n);
     let except =
         rule! {"EXCEPT" ~ "(" ~ !("SELECT"|"VALUES"|"WITH"|"("|"FROM") ~ ^#ident ~ #extra* ~ ^")"}
-            .map(
-                |(_, _, _, first_element, additional_elements, _)| ExceptSelectItem {
-                    first_element,
-                    additional_elements,
-                },
-            );
+            .map(|(_, _, _, first, additional, _)| {
+                std::iter::once(first).chain(additional).collect()
+            });
     let element = rule! {#expr ~ "AS"? ~ ^#ident}
         .map(|(expr, _, column_name)| ReplaceSelectElement { expr, column_name });
-    let replace = rule! {"REPLACE" ~ ^"(" ~ ^#comma1(element,true) ~ ^")"}
-        .map(|(_, _, items, _)| ReplaceSelectItem { items });
+    let replace =
+        rule! {"REPLACE" ~ ^"(" ~ ^#comma1(element,true) ~ ^")"}.map(|(_, _, items, _)| items);
     let pair = || {
         rule! {#ident ~ ^"AS" ~ ^#ident}.map(|(ident, _, alias)| IdentWithAlias { ident, alias })
     };
-    let names =
-        rule! {"(" ~ ^#comma1(pair(),true) ~ ^")"}.map(|(_, v, _)| RenameSelectItem::Multiple(v));
-    let single = pair().map(RenameSelectItem::Single);
+    let names = rule! {"(" ~ ^#comma1(pair(),true) ~ ^")"}.map(|(_, v, _)| v);
+    let single = pair().map(|p| vec![p]);
     let rename = rule! {"RENAME" ~ ^(#names | #single)}.map(|(_, v)| v);
     rule! {#ilike? ~ #exclude? ~ #except? ~ #replace? ~ #rename?}
         .map(
@@ -387,10 +420,10 @@ fn wildcard_options(i: Grammar<'_>) -> Parsed<'_, WildcardAdditionalOptions> {
                     span: None,
                     columns_pattern: None,
                     opt_ilike,
-                    opt_exclude,
-                    opt_except,
-                    opt_replace,
-                    opt_rename,
+                    opt_exclude: opt_exclude.unwrap_or_default(),
+                    opt_except: opt_except.unwrap_or_default(),
+                    opt_replace: opt_replace.unwrap_or_default(),
+                    opt_rename: opt_rename.unwrap_or_default(),
                 }
             },
         )

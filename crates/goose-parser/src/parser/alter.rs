@@ -14,10 +14,24 @@
 
 //! Schema (namespace) DDL and `ALTER TABLE`.
 
-use super::*;
-use crate::ddl::AlterAction;
-use crate::ddl::ColumnAction;
-use crate::ddl::ParsedAlterTable;
+use nom::Parser;
+use nom_rule::rule;
+
+use super::expression;
+use super::ident;
+use super::input::Grammar;
+use super::input::Parsed;
+use super::input::enclosed_list;
+use super::input::match_text;
+use super::input::spanned;
+use super::name;
+use super::storage;
+use crate::ast::AlterAction;
+use crate::ast::ColumnAction;
+use crate::ast::ColumnDef;
+use crate::ast::ParsedAlterTable;
+use crate::ast::PartitionExpr;
+use crate::ast::Statement;
 
 pub(super) fn create_schema(i: Grammar<'_>) -> Parsed<'_, Statement> {
     rule! {"CREATE" ~ "SCHEMA" ~ ("IF" ~ ^"NOT" ~ ^"EXISTS")? ~ ^#name}
@@ -53,7 +67,7 @@ fn action(i: Grammar<'_>) -> Parsed<'_, AlterAction> {
 
 fn add_partition(i: Grammar<'_>) -> Parsed<'_, AlterAction> {
     let transform = storage::partition_transform;
-    let column = ident.map(crate::ddl::PartitionExpr::from);
+    let column = ident.map(PartitionExpr::from);
     rule! {"ADD" ~ "PARTITION" ~ "FIELD" ~ ^(#transform | #column) ~ ("AS" ~ ^#ident)?}
         .map(|(_, _, _, field, name)| AlterAction::AddPartitionField {
             field,

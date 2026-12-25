@@ -51,7 +51,7 @@ pub fn bind_positional_literals(
     sql: &str,
     mut literal: impl FnMut(usize) -> exn::Result<String, SqlError>,
 ) -> exn::Result<String, SqlError> {
-    Ok(rewrite(sql, |token, _| {
+    Ok(rewrite(sql, |token| {
         Ok(match positional_index(token, sql)? {
             Some(index) => Some((token.span.end, literal(index)?)),
             None => None,
@@ -59,13 +59,6 @@ pub fn bind_positional_literals(
     })?
     .sql
     .into_owned())
-}
-
-pub fn bind_named_literals(
-    sql: &str,
-    literal: impl FnMut(&str) -> exn::Result<String, SqlError>,
-) -> exn::Result<String, SqlError> {
-    Ok(bind_named_literals_mapped(sql, literal)?.sql.into_owned())
 }
 
 #[derive(Debug)]
@@ -121,7 +114,7 @@ pub fn bind_named_literals_mapped(
     sql: &str,
     mut literal: impl FnMut(&str) -> exn::Result<String, SqlError>,
 ) -> exn::Result<BoundSql<'_>, SqlError> {
-    rewrite(sql, |t, _| {
+    rewrite(sql, |t| {
         if t.kind != Kind::Parameter {
             return Ok(None);
         }
@@ -146,20 +139,13 @@ pub fn bind_named_literals_mapped(
 
 fn rewrite<'a>(
     sql: &'a str,
-    mut replacement: impl FnMut(
-        Token<'a>,
-        &mut std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
-    ) -> exn::Result<Option<(usize, String)>, SqlError>,
+    mut replacement: impl FnMut(Token<'a>) -> exn::Result<Option<(usize, String)>, SqlError>,
 ) -> exn::Result<BoundSql<'a>, SqlError> {
     let mut edits = Vec::new();
     let mut output = String::new();
     let mut copied = 0;
-    let mut tokens = lex(sql)
-        .map_err(SqlError::from_parse)?
-        .into_iter()
-        .peekable();
-    while let Some(token) = tokens.next() {
-        if let Some((end, literal)) = replacement(token, &mut tokens)? {
+    for token in lex(sql).map_err(SqlError::from_parse)? {
+        if let Some((end, literal)) = replacement(token)? {
             output.push_str(&sql[copied..token.span.start]);
             let start = output.len();
             output.push(' ');

@@ -402,13 +402,13 @@ fn dialect_modifiers_keep_their_grammar_and_source_offsets() {
         "SELECT * FROM (VALUES (1)) t(x) TABLESAMPLE BLOCK (10) REPEATABLE (1)",
         "SELECT COALESCE(NULL, 1,), [1,2,] FROM (VALUES (1,)) t(x)",
     ] {
-        binder::validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     for sql in [
         "SELECT CAST(1 AS BOOLEAN(10,5))",
         "CREATE TEMP TABLE x (a BOOLEAN(10,5))",
     ] {
-        assert!(binder::validate_sql_syntax(sql).is_err(), "{sql}");
+        assert!(validate_sql_syntax(sql).is_err(), "{sql}");
     }
     let sql = "CREATE TEMP TABLE t (\n a INT,\n b)";
     let e = sql_to_plan(sql, &catalog).unwrap_err();
@@ -814,17 +814,11 @@ fn test_bind_cte_explain_analyze() {
                    ORDER BY cnt DESC
                    LIMIT 10";
     let stmt = sql_to_plan(sql, &cat).unwrap();
-    let SqlStatement::Explain {
-        plan,
-        analyze,
-        verbose,
-        ..
-    } = stmt
-    else {
+    let SqlStatement::Explain { plan, options, .. } = stmt else {
         panic!("Expected Explain")
     };
-    assert!(analyze);
-    assert!(!verbose);
+    assert!(options.analyze);
+    assert!(!options.verbose);
     let tree = plan.display_tree();
     assert!(tree.contains("Limit: skip=0, fetch=Some(10)"));
     assert!(tree.contains("Join (Inner)"));
@@ -1548,7 +1542,7 @@ fn test_bind_copy_ctas_and_insert_etl_statements() {
     // EXPLAIN COPY works too
     let SqlStatement::Explain {
         sink: Some(_),
-        analyze,
+        options,
         ..
     } = sql_to_plan(
         "EXPLAIN ANALYZE COPY (SELECT c_custkey FROM customer) TO '/tmp/c.parquet'",
@@ -1558,7 +1552,7 @@ fn test_bind_copy_ctas_and_insert_etl_statements() {
     else {
         panic!("Expected Explain(Sink)");
     };
-    assert!(analyze);
+    assert!(options.analyze);
 
     // 2. CTAS with LOCATION + WITH
     let ctas_sql = "CREATE OR REPLACE TABLE cust_copy
@@ -2018,8 +2012,15 @@ fn unnamed_projections_preserve_user_ast_names_and_temp_view_local_policy() {
     }
     let allowed = LocalViewCatalog { allow_local: true };
     assert!(matches!(
-        sql_to_plan("CREATE TEMP VIEW tv AS SELECT * FROM './local.parquet'", &allowed).unwrap(),
-        SqlStatement::CreateView { view, .. } if view.temporary
+        sql_to_plan(
+            "CREATE TEMP VIEW tv AS SELECT * FROM './local.parquet'",
+            &allowed
+        )
+        .unwrap(),
+        SqlStatement::CreateView {
+            temporary: true,
+            ..
+        }
     ));
     let non_temp_err =
         sql_to_plan("CREATE VIEW v AS SELECT * FROM './local.parquet'", &allowed).unwrap_err();
@@ -2219,6 +2220,25 @@ fn copy_from_pushes_column_types_and_read_csv_supports_columns_option() {
             "unexpected leaked CSV hint at {idx}: {options:?}"
         );
     }
+    drop(specs);
+
+    // Escaped and dollar-quoted string literals work uniformly in file table-function options.
+    sql_to_plan(
+        "SELECT * FROM read_csv(E'./a.csv', delimiter => $$|$$)",
+        &catalog,
+    )
+    .unwrap();
+    let specs = catalog.captured.borrow();
+    assert!(matches!(
+        specs.last(),
+        Some(TableFunctionSpec::File {
+            format: ScanFileFormat::Csv,
+            location,
+            options,
+            ..
+        }) if location == "./a.csv" && options.contains(&("delimiter".into(), "|".into()))
+    ));
+    drop(specs);
 
     // Validation: duplicate columns/types, duplicate keys, non-map, and invalid SQL type fail.
     for bad in [

@@ -142,51 +142,86 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// Returns the closest candidate to `input` within an adaptive edit-distance threshold.
-/// Returns `None` when `input` is empty, already matches a candidate case-insensitively,
-/// or no candidate is close enough to be a credible typo.
+/// Returns `None` when `input` is empty, overly long, already matches a candidate
+/// case-insensitively, or no candidate is close enough to be a credible typo.
+/// Also matches qualified dotted suffixes (preferring direct matches over suffix matches)
+/// while skipping path-like strings containing `/`, `\`, or `:`.
 pub fn suggest_similar<'a>(
     input: &str,
     candidates: impl IntoIterator<Item = &'a str>,
 ) -> Option<&'a str> {
+    if input.len() > 128 {
+        return None;
+    }
     let input_len = input.chars().count();
     if input_len < 2 {
         return None;
     }
     let max_distance = match input_len {
-        2..=3 => 1,
-        4..=7 => 2,
+        2..=4 => 1,
+        5..=7 => 2,
         _ => 3,
     };
-    let mut best: Option<(&'a str, usize)> = None;
-    for candidate in candidates {
-        let cand_len = candidate.chars().count();
-        if cand_len < 2 {
-            continue;
+    let score_pair = |candidate: &str, allow_exact: bool| -> Option<usize> {
+        if candidate.len() > 128 {
+            return None;
         }
-        if input_len.abs_diff(cand_len) > max_distance {
-            continue;
+        let cand_len = candidate.chars().count();
+        if cand_len == 0 || input_len.abs_diff(cand_len) > max_distance {
+            return None;
         }
         let dist = edit_distance(input, candidate);
         if dist == 0 {
+            return allow_exact.then_some(0);
+        }
+        if dist > max_distance || dist * 2 > input_len.min(cand_len) + 1 {
             return None;
         }
-        if dist > max_distance {
+        Some(dist)
+    };
+
+    let mut best: Option<(bool, usize, usize, &'a str)> = None;
+    for candidate in candidates {
+        if candidate.contains(['/', '\\', ':']) {
             continue;
         }
-        // Avoid noisy suggestions when more than half of the shorter token differs.
-        if dist * 2 > input_len.min(cand_len) + 1 {
-            continue;
+        if candidate.len() <= 128
+            && candidate.chars().count() == input_len
+            && edit_distance(input, candidate) == 0
+        {
+            return None;
         }
-        if best.is_none_or(|(prev, best_dist)| {
-            dist < best_dist
-                || (dist == best_dist
-                    && (cand_len.abs_diff(input_len), candidate)
-                        < (prev.chars().count().abs_diff(input_len), prev))
-        }) {
-            best = Some((candidate, dist));
+        let ranked = if let Some(dist) = score_pair(candidate, false) {
+            (
+                false,
+                dist,
+                candidate.chars().count().abs_diff(input_len),
+                candidate,
+            )
+        } else {
+            let suffix = if input.contains('.') {
+                candidate.split_once('.').map(|(_, s)| s)
+            } else {
+                candidate.rsplit_once('.').map(|(_, s)| s)
+            };
+            let Some(suffix) = suffix else {
+                continue;
+            };
+            let Some(dist) = score_pair(suffix, true) else {
+                continue;
+            };
+            (
+                true,
+                dist,
+                suffix.chars().count().abs_diff(input_len),
+                candidate,
+            )
+        };
+        if best.is_none_or(|prev| ranked < prev) {
+            best = Some(ranked);
         }
     }
-    best.map(|(candidate, _)| candidate)
+    best.map(|(_, _, _, candidate)| candidate)
 }
 
 /// Formats a `"did you mean '<candidate>'?"` hint when a close match exists.

@@ -14,8 +14,8 @@
 
 use std::fmt;
 
-use super::OrderByExpr;
-use super::Query;
+use super::query::OrderByExpr;
+use super::query::Query;
 use crate::SourceSpan;
 
 #[derive(Clone, Debug)]
@@ -79,13 +79,11 @@ impl fmt::Display for ObjectName {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Number(String),
-    SingleQuotedString(String),
-    EscapedStringLiteral(String),
+    String(String),
     HexStringLiteral(String),
     Boolean(bool),
     Null,
     Placeholder(String),
-    DollarQuotedString(String),
 }
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -93,9 +91,7 @@ impl fmt::Display for Value {
             Self::Number(s) | Self::Placeholder(s) => f.write_str(s),
             Self::Null => f.write_str("NULL"),
             Self::Boolean(b) => f.write_str(if *b { "true" } else { "false" }),
-            Self::SingleQuotedString(s)
-            | Self::EscapedStringLiteral(s)
-            | Self::DollarQuotedString(s) => write!(f, "'{}'", s.replace('\'', "''")),
+            Self::String(s) => write!(f, "'{}'", s.replace('\'', "''")),
             Self::HexStringLiteral(s) => write!(f, "X'{s}'"),
         }
     }
@@ -113,9 +109,7 @@ impl From<Value> for ValueWithSpan {
 impl ValueWithSpan {
     pub fn into_string(self) -> Option<String> {
         match self.value {
-            Value::SingleQuotedString(s)
-            | Value::EscapedStringLiteral(s)
-            | Value::DollarQuotedString(s) => Some(s),
+            Value::String(s) => Some(s),
             _ => None,
         }
     }
@@ -209,11 +203,6 @@ pub enum DateTimeField {
     Epoch,
     Millisecond,
     Microsecond,
-    NoDateTime,
-    DayOfYear,
-    DayOfWeek,
-    Milliseconds,
-    Microseconds,
 }
 impl fmt::Display for DateTimeField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -252,10 +241,6 @@ pub enum InTarget {
     Quantified(BinaryOperator, Box<Query>),
     List(Vec<Expr>),
     Subquery(Box<Query>),
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum AccessExpr {
-    Subscript(Subscript),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Subscript {
@@ -371,7 +356,7 @@ pub enum ExprKind {
     },
     CompoundFieldAccess {
         root: Box<Expr>,
-        access_chain: Vec<AccessExpr>,
+        access_chain: Vec<Subscript>,
     },
     Case {
         operand: Option<Box<Expr>>,
@@ -385,11 +370,11 @@ pub enum ExprKind {
     },
     Floor {
         expr: Box<Expr>,
-        field: DateTimeField,
+        field: Option<DateTimeField>,
     },
     Ceil {
         expr: Box<Expr>,
-        field: DateTimeField,
+        field: Option<DateTimeField>,
     },
     Position {
         expr: Box<Expr>,
@@ -398,8 +383,7 @@ pub enum ExprKind {
     Trim {
         expr: Box<Expr>,
         trim_where: Option<TrimWhereField>,
-        trim_what: Option<Box<Expr>>,
-        trim_characters: Option<Vec<Expr>>,
+        characters: Option<Box<Expr>>,
     },
     Substring {
         expr: Box<Expr>,
@@ -419,7 +403,6 @@ pub enum FunctionArgExpr {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FunctionArgOperator {
-    Equals,
     RightArrow,
     Assignment,
 }
@@ -454,7 +437,7 @@ pub enum FunctionArgumentClause {
     Limit(Expr),
     NullTreatment(NullTreatment),
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     pub name: ObjectName,
     pub args: FunctionArguments,
@@ -462,7 +445,6 @@ pub struct Function {
     pub filter: Option<Box<Expr>>,
     pub null_treatment: Option<NullTreatment>,
     pub over: Option<WindowType>,
-    pub window_name: String,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum NullTreatment {
@@ -522,14 +504,4 @@ impl PartialEq for DataType {
     }
 }
 
-impl PartialEq for Function {
-    fn eq(&self, rhs: &Self) -> bool {
-        self.name == rhs.name
-            && self.args == rhs.args
-            && self.within_group == rhs.within_group
-            && self.filter == rhs.filter
-            && self.null_treatment == rhs.null_treatment
-            && self.over == rhs.over
-    }
-}
 impl Eq for Ident {}

@@ -12,14 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! DDL, COPY, ALTER TABLE, and storage option AST nodes.
+
 use std::fmt;
 
-use super::ast::ColumnDef;
-use super::ast::Ident;
-use super::ast::Query;
+use super::expr::ColumnDef;
+use super::expr::DataType;
+use super::expr::Ident;
+use super::expr::ObjectName;
+use super::query::OrderByExpr;
+use super::query::Query;
 use crate::SourceSpan;
 use crate::lexer::Kind;
 use crate::lexer::Token;
+
+/// Conflict policy for `CREATE [OR REPLACE] ... [IF NOT EXISTS]` statements.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CreateConflict {
+    #[default]
+    Error,
+    Replace,
+    Ignore,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PartitionTransform {
@@ -178,7 +192,7 @@ pub struct ColumnOverride {
 #[derive(Debug)]
 pub enum CopySource {
     Query(Box<Query>),
-    Table(super::ast::ObjectName),
+    Table(ObjectName),
 }
 
 #[derive(Debug)]
@@ -190,7 +204,7 @@ pub struct ParsedCopy {
 
 #[derive(Debug)]
 pub struct ParsedCopyFrom {
-    pub name: super::ast::ObjectName,
+    pub name: ObjectName,
     pub location: (String, SourceSpan),
     pub options: Vec<SqlOption>,
 }
@@ -221,19 +235,19 @@ impl From<Ident> for PartitionExpr {
 #[derive(Debug, Clone)]
 pub struct ParsedCreateView {
     pub options: Vec<SqlOption>,
-    pub name: super::ast::ObjectName,
+    pub name: ObjectName,
     pub columns: Option<Vec<Ident>>,
     pub query: Box<Query>,
     pub query_sql_span: SourceSpan,
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    pub conflict: CreateConflict,
     pub temporary: bool,
 }
+
 #[derive(Debug)]
 pub struct ParsedCreate {
-    pub order_by: Vec<super::ast::OrderByExpr>,
+    pub order_by: Vec<OrderByExpr>,
     pub temporary: bool,
-    pub table_name: super::ast::ObjectName,
+    pub table_name: ObjectName,
     pub source: CreateSource,
     pub partition_fields: Vec<PartitionExpr>,
     pub partition_span: Option<SourceSpan>,
@@ -242,14 +256,13 @@ pub struct ParsedCreate {
     pub options: Vec<SqlOption>,
     pub iceberg: bool,
     pub column_overrides: Vec<ColumnOverride>,
-    pub or_replace: bool,
-    pub if_not_exists: bool,
+    pub conflict: CreateConflict,
 }
 
 /// One `ALTER TABLE` statement. Each statement carries a single change.
 #[derive(Debug)]
 pub struct ParsedAlterTable {
-    pub table: super::ast::ObjectName,
+    pub table: ObjectName,
     pub action: AlterAction,
 }
 
@@ -282,12 +295,12 @@ pub enum AlterAction {
         name: Option<Ident>,
     },
     DropPartitionField(Ident),
-    RenameTable(super::ast::ObjectName),
+    RenameTable(ObjectName),
 }
 
 #[derive(Debug)]
 pub enum ColumnAction {
-    Type(super::ast::DataType),
+    Type(DataType),
     DropNotNull,
     SetNotNull(SourceSpan),
     Comment(String),
