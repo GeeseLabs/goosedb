@@ -105,10 +105,10 @@ impl Drop for TempCatalogGuard<'_> {
 }
 
 /// Recursively rewrites the DML target `TableScan` (carrying both synthetic locator columns) to
-/// `target_alias` while capturing its bound visible schema, and rewrites any other scan targeting
-/// the same physical Iceberg table (including qualified aliases like `default.t` / `mount.t` and
-/// scans inside `ScalarSubquery`, `InSubquery`, `Exists`, and expanded views) to `subquery_alias`
-/// so every scan reads the exact same pinned snapshot.
+/// `target_alias` and rewrites any other unpinned scan targeting the same physical Iceberg table
+/// (including qualified aliases like `default.t` / `mount.t` and scans inside `ScalarSubquery`,
+/// `InSubquery`, `Exists`, and expanded views) to `subquery_alias` so every scan reads the exact
+/// same pinned snapshot. Captures the bound visible schema of every rebound scan for drift checks.
 #[expect(
     clippy::too_many_arguments,
     reason = "Recursive helper threads target/subquery aliases, matcher closure, and output accumulators"
@@ -123,7 +123,7 @@ fn rebind_dml_scans_inner<F>(
     is_same_target: &mut F,
     target_matches: &mut usize,
     self_ref_matches: &mut usize,
-    bound_visible: &mut Option<Vec<goose_ir::Field>>,
+    rebound_schemas: &mut Vec<Vec<goose_ir::Field>>,
 ) -> LogicalPlan
 where
     F: FnMut(&str) -> bool,
@@ -142,12 +142,13 @@ where
                     .filter(|f| f.name != file_col && f.name != pos_col)
                     .cloned()
                     .collect();
-                *bound_visible = Some(visible);
+                rebound_schemas.push(visible);
                 spec.table_name = target_alias.to_owned();
                 return Transformed::yes(node);
             }
             if is_same_target(&spec.table_name) {
                 *self_ref_matches += 1;
+                rebound_schemas.push(spec.schema.fields.clone());
                 spec.table_name = subquery_alias.to_owned();
                 return Transformed::yes(node);
             }
@@ -167,7 +168,7 @@ where
                         is_same_target,
                         target_matches,
                         self_ref_matches,
-                        bound_visible,
+                        rebound_schemas,
                     );
                     Transformed::yes(e)
                 }
@@ -186,13 +187,13 @@ fn rebind_dml_scans<F>(
     target_alias: &str,
     subquery_alias: &str,
     mut is_same_target: F,
-) -> exn::Result<(LogicalPlan, usize, Vec<goose_ir::Field>), DataFrameError>
+) -> exn::Result<(LogicalPlan, usize, Vec<Vec<goose_ir::Field>>), DataFrameError>
 where
     F: FnMut(&str) -> bool,
 {
     let mut target_matches = 0usize;
     let mut self_ref_matches = 0usize;
-    let mut bound_visible = None;
+    let mut rebound_schemas = Vec::new();
     let rewritten = rebind_dml_scans_inner(
         plan,
         table_name,
@@ -203,19 +204,14 @@ where
         &mut is_same_target,
         &mut target_matches,
         &mut self_ref_matches,
-        &mut bound_visible,
+        &mut rebound_schemas,
     );
     if target_matches != 1 {
         exn::bail!(DataFrameError::internal(format!(
             "Expected exactly 1 DML target scan for '{table_name}', found {target_matches}"
         )));
     }
-    let visible = bound_visible.ok_or_else(|| {
-        DataFrameError::internal(format!(
-            "Missing bound schema for DML target '{table_name}'"
-        ))
-    })?;
-    Ok((rewritten, self_ref_matches, visible))
+    Ok((rewritten, self_ref_matches, rebound_schemas))
 }
 
 fn borrow_utf8_row(col: &Vector, row: usize) -> Option<&str> {
@@ -509,7 +505,7 @@ impl SessionContext {
         let target_alias = self.next_temp_alias("__goose_dml_target", None);
         let subquery_alias = self.next_temp_alias("__goose_dml_self", Some(&target_alias));
         let target_loc_for_match = target.location.clone();
-        let (rewritten_plan, self_ref_matches, bound_visible) = rebind_dml_scans(
+        let (rewritten_plan, self_ref_matches, rebound_schemas) = rebind_dml_scans(
             plan,
             &table,
             &file_col,
@@ -517,6 +513,12 @@ impl SessionContext {
             &target_alias,
             &subquery_alias,
             |scan_name| {
+                // Never rebind explicit table-function / time-travel / metadata / adhoc URI scans.
+                if scan_name.starts_with("goose_scan://")
+                    || self.adhoc_sources.read().contains_key(scan_name)
+                {
+                    return false;
+                }
                 if scan_name == table {
                     return true;
                 }
@@ -532,25 +534,29 @@ impl SessionContext {
                                 )
                             });
                 }
-                self.resolve_iceberg_dml_target(scan_name, false)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|other| {
-                        goose_io::same_storage_location(&other.location, &target_loc_for_match)
-                    })
+                self.runtime_mount_for_table(scan_name).is_some()
+                    && self
+                        .resolve_iceberg_dml_target(scan_name, false)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|other| {
+                            goose_io::same_storage_location(&other.location, &target_loc_for_match)
+                        })
             },
         )?;
 
         let live_schema = goose_vector::TableSource::schema(&live_src);
-        if bound_visible.len() != live_schema.fields.len()
-            || bound_visible
-                .iter()
-                .zip(&live_schema.fields)
-                .any(|(b, l)| b.name != l.name || b.data_type != l.data_type)
-        {
-            exn::bail!(DataFrameError::invalid_sql(format!(
-                "Target table '{table}' schema changed since statement binding; retry statement"
-            )));
+        for bound_visible in &rebound_schemas {
+            if bound_visible.len() != live_schema.fields.len()
+                || bound_visible
+                    .iter()
+                    .zip(&live_schema.fields)
+                    .any(|(b, l)| b.name != l.name || b.data_type != l.data_type)
+            {
+                exn::bail!(DataFrameError::invalid_sql(format!(
+                    "Target table '{table}' schema changed since statement binding; retry statement"
+                )));
+            }
         }
 
         let self_ref_src = if self_ref_matches > 0 {

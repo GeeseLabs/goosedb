@@ -264,4 +264,75 @@ fn sql_delete_from_iceberg_sparse_dv_self_subquery_cow_drop_and_explain() {
         query_ids(&mut ext_alter, "SELECT val FROM drift_events"),
         vec![1, 100]
     );
+
+    // 8. Explicit time-travel subquery (`VERSION AS OF`) must NOT be rebound to latest snapshot!
+    let tt_loc = dir.path().join("tt_events");
+    let mut tt_ctx = SessionContext::new();
+    tt_ctx
+        .execute_etl_sql(&format!(
+            "CREATE TABLE tt_events (id BIGINT) USING ICEBERG LOCATION '{}'",
+            tt_loc.display()
+        ))
+        .unwrap();
+    tt_ctx
+        .execute_etl_sql("INSERT INTO tt_events VALUES (1), (2)")
+        .unwrap();
+    let s1 = goose_io::IcebergTableSource::open_location(
+        "tt_events",
+        &tt_loc.to_string_lossy(),
+        None,
+        Default::default(),
+    )
+    .unwrap()
+    .current_snapshot_id()
+    .unwrap();
+    tt_ctx
+        .execute_etl_sql("INSERT INTO tt_events VALUES (3)")
+        .unwrap();
+    assert_eq!(
+        ddl_status(
+            &mut tt_ctx,
+            &format!(
+                "DELETE FROM tt_events WHERE id IN (SELECT id FROM tt_events VERSION AS OF {s1})"
+            )
+        ),
+        "Deleted 2 rows"
+    );
+    assert_eq!(query_ids(&mut tt_ctx, "SELECT id FROM tt_events"), vec![3]);
+
+    // 9. Stale sibling alias pointing to same physical location fails closed on schema drift.
+    let sib_loc = dir.path().join("sib_events");
+    let mut sib_ctx = SessionContext::new();
+    sib_ctx
+        .execute_etl_sql(&format!(
+            "CREATE TABLE sib_a (id BIGINT, val BIGINT) USING ICEBERG LOCATION '{}'",
+            sib_loc.display()
+        ))
+        .unwrap();
+    sib_ctx
+        .execute_etl_sql(&format!(
+            "CREATE TABLE IF NOT EXISTS sib_b (id BIGINT, val BIGINT) USING ICEBERG LOCATION '{}'",
+            sib_loc.display()
+        ))
+        .unwrap();
+    sib_ctx
+        .execute_etl_sql("INSERT INTO sib_a VALUES (1, 10), (2, 20)")
+        .unwrap();
+    let mut sib_ext = SessionContext::new();
+    sib_ext
+        .execute_etl_sql(&format!(
+            "CREATE TABLE IF NOT EXISTS sib_a (id BIGINT, val BIGINT) USING ICEBERG LOCATION '{}'",
+            sib_loc.display()
+        ))
+        .unwrap();
+    sib_ext
+        .execute_etl_sql("ALTER TABLE sib_a ADD COLUMN extra BIGINT")
+        .unwrap();
+    // Refresh only `sib_a` while `sib_b` still caches the 2-column schema.
+    sib_ctx.register_iceberg("sib_a", &sib_loc, None).unwrap();
+    let sib_err = sib_ctx
+        .execute_etl_sql("DELETE FROM sib_a WHERE id IN (SELECT id FROM sib_b)")
+        .unwrap_err();
+    assert_eq!(sib_err.code, ErrorCode::InvalidSql);
+    assert!(sib_err.message.contains("schema changed"), "{sib_err}");
 }
