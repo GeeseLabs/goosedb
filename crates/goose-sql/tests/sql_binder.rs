@@ -2048,6 +2048,17 @@ fn unnamed_projections_preserve_user_ast_names_and_temp_view_local_policy() {
         ]
     );
 
+    let win_plan = match sql_to_plan(
+        "SELECT \"row_number() OVER ()\" FROM (SELECT row_number() /* trivia */ over ()) t",
+        &catalog,
+    )
+    .unwrap()
+    {
+        SqlStatement::Query(plan) => plan,
+        other => panic!("expected query plan, got {other:?}"),
+    };
+    assert_eq!(win_plan.schema().field(0).name, "row_number() OVER ()");
+
     struct LocalViewCatalog {
         allow_local: bool,
     }

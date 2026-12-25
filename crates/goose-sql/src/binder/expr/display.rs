@@ -428,7 +428,9 @@ fn write_like(
 
 fn write_function(out: &mut String, func: &Function) -> Option<()> {
     match func.name.0.as_slice() {
-        [id] if id.quote_style.is_none() => out.push_str(&id.value.to_ascii_uppercase()),
+        [id] if id.quote_style.is_none() && func.over.is_none() => {
+            out.push_str(&id.value.to_ascii_uppercase())
+        }
         _ => {
             let _ = write!(out, "{}", func.name);
         }
