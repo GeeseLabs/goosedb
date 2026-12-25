@@ -76,8 +76,8 @@ Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
 └─ Project: [id, fkey, qty]
    └─ Join (Inner): on=[fkey = fkey]
       ├─ TableScan: fact projection=[qty, fkey]
-      └─ Filter: (fkey = 0)
-         └─ TableScan: dim projection=[id, fkey], filters=[(fkey = 0)]
+      └─ Filter: (fkey = 0.0)
+         └─ TableScan: dim projection=[id, fkey], filters=[(fkey = 0.0)]
 
 
 == negative_left_join_nullable_side_constant_not_propagated_to_left

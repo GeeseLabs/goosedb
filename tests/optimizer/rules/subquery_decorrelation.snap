@@ -147,7 +147,7 @@ ORDER BY f.k, f.amt
 ---- optimized
 Sort: [k ASC NULLS LAST, amt ASC NULLS LAST]
 └─ Project: [k, amt]
-   └─ Filter: (CAST(amt AS Float64) > __subquery_0)
+   └─ Filter: (amt > __subquery_0)
       └─ Window: [AVG(amt) FILTER (WHERE (k IS NOT NULL)) OVER (PARTITION BY k) AS __subquery_0], partition_limit=None
          └─ TableScan: fact projection=[k, amt]
 
@@ -161,7 +161,7 @@ ORDER BY k NULLS LAST
 ---- optimized
 Sort: [k ASC NULLS LAST]
 └─ Project: [k, SUM(amt) AS grp_amt]
-   └─ Filter: (CAST(SUM(amt) AS Float64) > (__subquery_0 / 4))
+   └─ Filter: (SUM(amt) > (__subquery_0 / 4))
       └─ Window: [SUM(SUM(amt)) OVER () AS __subquery_0], partition_limit=None
          └─ Aggregate: groupBy=[[k]], aggr=[[SUM(amt)]]
             └─ TableScan: fact projection=[k, amt]
