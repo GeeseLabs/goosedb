@@ -116,7 +116,7 @@ fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_ke
         input: Box::new(LogicalPlan::Filter {
             input: Box::new(inner),
             predicate: col_ref(&k_field).eq(Expr::OuterColumn {
-                id: x_field.id.unwrap(),
+                id: x_field.id,
                 qualifier: None,
                 name: "x".into(),
                 data_type: DataType::Int64,
@@ -1179,12 +1179,7 @@ fn column_id_flip_join_agg_subquery_orderby_insert_dataframe() {
     let u = local
         .fixture_query("SELECT * FROM t1 UNION ALL SELECT * FROM t2")
         .unwrap();
-    assert!(
-        u.schema()
-            .field(0)
-            .id
-            .is_some_and(goose_ir::ColumnId::is_bound)
-    );
+    assert!(u.schema().field(0).id.is_bound());
     assert_eq!(
         u.collect()
             .unwrap()
@@ -1311,8 +1306,8 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
     let cat = ctx.effective_catalog();
     let planner = PhysicalPlanner::new(&exec_cfg, &cat);
     let phys = planner.plan(&win_opt).unwrap();
-    let find_window_ids = |p: &PhysicalPlan| -> Option<Vec<Option<ColumnId>>> {
-        fn walk(p: &PhysicalPlan) -> Option<Vec<Option<ColumnId>>> {
+    let find_window_ids = |p: &PhysicalPlan| -> Option<Vec<ColumnId>> {
+        fn walk(p: &PhysicalPlan) -> Option<Vec<ColumnId>> {
             match p {
                 PhysicalPlan::Window { schema, .. } => {
                     Some(schema.fields.iter().map(|f| f.id).collect())
@@ -1327,11 +1322,7 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
         walk(p)
     };
     let orig_window_ids = find_window_ids(&phys).expect("expected PhysicalPlan::Window");
-    assert!(
-        orig_window_ids
-            .iter()
-            .all(|id| id.is_some_and(ColumnId::is_bound))
-    );
+    assert!(orig_window_ids.iter().all(|id| id.is_bound()));
     let mut w = BufWriter::new();
     encode_physical_plan(&mut w, &phys);
     let mut r = BufReader::new(&w.buf);

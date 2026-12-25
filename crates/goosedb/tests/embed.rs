@@ -108,7 +108,7 @@ fn batch_registration_is_atomic_budgeted_and_session_local() -> Result<()> {
     // must be accepted by register.
     let mut unbound_fields = batch.schema.fields.clone();
     for field in &mut unbound_fields {
-        field.id = None;
+        field.id = Default::default();
     }
     let unbound_batch = RowVector::new(
         std::sync::Arc::new(Schema::new(unbound_fields)),

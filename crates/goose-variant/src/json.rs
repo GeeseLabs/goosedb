@@ -48,32 +48,45 @@ pub fn validate_json_with_scratch(input: &str, scratch: &mut String) -> bool {
     parser.parse_value::<false>(&mut unused).is_ok() && parser.end().is_ok()
 }
 
-/// Parses and validates every value, retaining only the requested immediate keys of a
-/// root object. Selected values (including containers) retain their complete contents.
-pub fn parse_json_fields_into(
-    input: &str,
-    builder: &mut VariantBuilder,
-    fields: Option<&[String]>,
-) -> Result<(), IrError> {
-    let projection =
-        fields.map(|names| FieldProjection::new(names.iter().map(std::slice::from_ref)));
-    parse_json_paths_into(input, builder, projection.as_ref())
-}
-
-/// Literal object-member paths compiled once per scan. A whole-object read
-/// dominates other paths sharing that prefix.
+/// Literal object-member paths compiled once per scan for pruning JSON into a [`VariantBuilder`].
+/// A whole-object read dominates other paths sharing that prefix.
 #[derive(Debug, Default)]
 pub struct FieldProjection {
     children: std::collections::HashMap<String, Self>,
     whole: bool,
+}
+
+impl FieldProjection {
+    pub fn new<'a>(paths: impl IntoIterator<Item = &'a [String]>) -> Self {
+        let mut projection = Self::default();
+        for path in paths {
+            let mut node = &mut projection;
+            for key in path {
+                if node.whole {
+                    break;
+                }
+                node = node.children.entry(key.clone()).or_default();
+            }
+            node.whole = true;
+            node.children.clear();
+        }
+        projection
+    }
+}
+
+/// Literal object-member paths compiled once per scan for slicing raw JSON byte ranges
+/// without materializing a [`VariantValue`].
+#[derive(Debug, Default)]
+pub struct LeafProjection {
+    children: std::collections::HashMap<String, Self>,
     outputs: Vec<usize>,
     descendants: Vec<usize>,
 }
 
-impl FieldProjection {
+impl LeafProjection {
     /// Compile simultaneous literal-path captures. A path can request both the
     /// Variant and text views of a member, including a whole parent object.
-    pub fn leaves<'a>(paths: impl Iterator<Item = &'a [String]>) -> Self {
+    pub fn new<'a>(paths: impl Iterator<Item = &'a [String]>) -> Self {
         let mut projection = Self::default();
         for (i, path) in paths.enumerate() {
             projection.descendants.push(i);
@@ -101,27 +114,17 @@ impl FieldProjection {
         let mut unused = VariantBuilder::new();
         parser.skip_ws();
         if parser.peek() == Some(b'{') {
-            parser.parse_object::<false>(&mut unused, Some(self), &[], Some(ranges))?;
+            parser.parse_object::<false>(
+                &mut unused,
+                ObjectMode::MultiLeaf {
+                    tree: self,
+                    ranges: ranges.as_mut_slice(),
+                },
+            )?;
         } else {
             parser.parse_value::<false>(&mut unused)?;
         }
         parser.end()
-    }
-
-    pub fn new<'a>(paths: impl IntoIterator<Item = &'a [String]>) -> Self {
-        let mut projection = Self::default();
-        for path in paths {
-            let mut node = &mut projection;
-            for key in path {
-                if node.whole {
-                    break;
-                }
-                node = node.children.entry(key.clone()).or_default();
-            }
-            node.whole = true;
-            node.children.clear();
-        }
-        projection
     }
 }
 
@@ -142,8 +145,10 @@ pub fn parse_json_paths_with_scratch(
 ) -> Result<(), IrError> {
     let mut parser = JsonParser::new(input, scratch);
     parser.skip_ws();
-    if fields.is_some_and(|f| !f.whole) && parser.peek() == Some(b'{') {
-        parser.parse_object::<true>(builder, fields, &[], None)?;
+    if let Some(fields) = fields.filter(|f| !f.whole)
+        && parser.peek() == Some(b'{')
+    {
+        parser.parse_object::<true>(builder, ObjectMode::Prune(fields))?;
     } else {
         parser.parse_value::<true>(builder)?;
     }
@@ -156,18 +161,38 @@ pub fn json_leaf<'a>(input: &'a str, path: &[String]) -> Result<Option<&'a str>,
     let mut scratch = String::new();
     let mut parser = JsonParser::new(input, &mut scratch);
     let mut unused = VariantBuilder::new();
+    let mut found = None;
     parser.skip_ws();
     if path.is_empty() {
         let start = parser.pos;
         parser.parse_value::<false>(&mut unused)?;
-        parser.found = Some(&input[start..parser.pos]);
+        found = Some(&input[start..parser.pos]);
     } else if parser.peek() == Some(b'{') {
-        parser.parse_object::<false>(&mut unused, None, path, None)?;
+        parser.parse_object::<false>(
+            &mut unused,
+            ObjectMode::SingleLeaf {
+                path,
+                found: &mut found,
+            },
+        )?;
     } else {
         parser.parse_value::<false>(&mut unused)?;
     }
     parser.end()?;
-    Ok(parser.found)
+    Ok(found)
+}
+
+enum ObjectMode<'a, 'p, 'r> {
+    Full,
+    Prune(&'p FieldProjection),
+    SingleLeaf {
+        path: &'p [String],
+        found: &'r mut Option<&'a str>,
+    },
+    MultiLeaf {
+        tree: &'p LeafProjection,
+        ranges: &'r mut [(usize, usize)],
+    },
 }
 
 struct JsonParser<'a, 's> {
@@ -175,7 +200,6 @@ struct JsonParser<'a, 's> {
     bytes: &'a [u8],
     pos: usize,
     scratch: &'s mut String,
-    found: Option<&'a str>,
 }
 
 impl<'a, 's> JsonParser<'a, 's> {
@@ -185,7 +209,6 @@ impl<'a, 's> JsonParser<'a, 's> {
             bytes: src.as_bytes(),
             pos: 0,
             scratch,
-            found: None,
         }
     }
 
@@ -275,7 +298,7 @@ impl<'a, 's> JsonParser<'a, 's> {
                 Ok(())
             }
             b'[' => self.parse_array::<EMIT>(builder),
-            b'{' => self.parse_object::<EMIT>(builder, None, &[], None),
+            b'{' => self.parse_object::<EMIT>(builder, ObjectMode::Full),
             b'-' | b'0'..=b'9' => self.parse_number::<EMIT>(builder),
             other => Err(IrError::invalid_sql(format!(
                 "Unexpected character '{}' in JSON at byte {}",
@@ -329,9 +352,7 @@ impl<'a, 's> JsonParser<'a, 's> {
     fn parse_object<const EMIT: bool>(
         &mut self,
         builder: &mut VariantBuilder,
-        fields: Option<&FieldProjection>,
-        path: &[String],
-        mut ranges: Option<&mut [(usize, usize)]>,
+        mut mode: ObjectMode<'a, '_, '_>,
     ) -> Result<(), IrError> {
         self.pos += 1; // '{'
         if EMIT {
@@ -354,12 +375,26 @@ impl<'a, 's> JsonParser<'a, 's> {
                 )));
             }
             let key = self.parse_string()?;
-            let follow = path.first().is_some_and(|field| field == key);
-            let selected = fields.and_then(|f| f.children.get(key));
-            let keep = EMIT && (fields.is_none() || selected.is_some());
+            let selected = match &mode {
+                ObjectMode::Prune(fields) => fields.children.get(key),
+                _ => None,
+            };
+            let keep = match &mode {
+                ObjectMode::Full => EMIT,
+                ObjectMode::Prune(_) => EMIT && selected.is_some(),
+                ObjectMode::SingleLeaf { .. } | ObjectMode::MultiLeaf { .. } => false,
+            };
             if keep {
                 builder.add_string(key)?;
             }
+            let leaf_child = match &mode {
+                ObjectMode::MultiLeaf { tree, .. } => tree.children.get(key),
+                _ => None,
+            };
+            let follow_single = matches!(
+                &mode,
+                ObjectMode::SingleLeaf { path, .. } if path.first().is_some_and(|field| field == key)
+            );
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(IrError::invalid_sql(format!(
@@ -369,41 +404,55 @@ impl<'a, 's> JsonParser<'a, 's> {
             }
             self.pos += 1;
             self.skip_ws();
-            if let (Some(child), Some(ranges)) = (selected, ranges.as_deref_mut()) {
-                // JSON object keys are last-wins. Replacing an ancestor also
-                // clears descendants omitted by its later occurrence.
-                for &i in &child.descendants {
-                    ranges[i] = (0, 0);
-                }
-                let start = self.pos;
-                if !child.children.is_empty() && self.peek() == Some(b'{') {
-                    self.parse_object::<false>(builder, Some(child), &[], Some(ranges))?;
-                } else {
-                    self.parse_value::<false>(builder)?;
-                }
-                for &i in &child.outputs {
-                    ranges[i] = (start, self.pos);
-                }
-            } else if follow {
-                self.found = None;
-                if path.len() > 1 && self.peek() == Some(b'{') {
-                    self.parse_object::<false>(builder, None, &path[1..], None)?;
-                } else {
+            match &mut mode {
+                ObjectMode::MultiLeaf { ranges, .. } if let Some(child) = leaf_child => {
+                    // JSON object keys are last-wins. Replacing an ancestor also
+                    // clears descendants omitted by its later occurrence.
+                    for &i in &child.descendants {
+                        ranges[i] = (0, 0);
+                    }
                     let start = self.pos;
-                    self.parse_value::<false>(builder)?;
-                    if path.len() == 1 {
-                        self.found = Some(&self.src[start..self.pos]);
+                    if !child.children.is_empty() && self.peek() == Some(b'{') {
+                        self.parse_object::<false>(
+                            builder,
+                            ObjectMode::MultiLeaf {
+                                tree: child,
+                                ranges,
+                            },
+                        )?;
+                    } else {
+                        self.parse_value::<false>(builder)?;
+                    }
+                    for &i in &child.outputs {
+                        ranges[i] = (start, self.pos);
                     }
                 }
-            } else if keep
-                && selected.is_some_and(|field| !field.whole)
-                && self.peek() == Some(b'{')
-            {
-                self.parse_object::<true>(builder, selected, &[], None)?;
-            } else if keep {
-                self.parse_value::<true>(builder)?;
-            } else {
-                self.parse_value::<false>(builder)?;
+                ObjectMode::SingleLeaf { path, found } if follow_single => {
+                    **found = None;
+                    if path.len() > 1 && self.peek() == Some(b'{') {
+                        self.parse_object::<false>(
+                            builder,
+                            ObjectMode::SingleLeaf {
+                                path: &path[1..],
+                                found,
+                            },
+                        )?;
+                    } else {
+                        let start = self.pos;
+                        self.parse_value::<false>(builder)?;
+                        if path.len() == 1 {
+                            **found = Some(&self.src[start..self.pos]);
+                        }
+                    }
+                }
+                ObjectMode::Prune(_)
+                    if let Some(child) = selected.filter(|field| keep && !field.whole)
+                        && self.peek() == Some(b'{') =>
+                {
+                    self.parse_object::<true>(builder, ObjectMode::Prune(child))?;
+                }
+                _ if keep => self.parse_value::<true>(builder)?,
+                _ => self.parse_value::<false>(builder)?,
             }
             self.skip_ws();
             match self.peek() {
@@ -478,37 +527,9 @@ impl<'a, 's> JsonParser<'a, 's> {
                     b'r' => self.scratch.push('\r'),
                     b't' => self.scratch.push('\t'),
                     b'u' => {
-                        let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            // High surrogate: must be followed by `\uXXXX` low surrogate.
-                            if !self.bytes[self.pos..].starts_with(b"\\u") {
-                                return Err(IrError::invalid_sql(format!(
-                                    "Unpaired UTF-16 high surrogate \\u{code:04X} in JSON string"
-                                )));
-                            }
-                            self.pos += 2;
-                            let low = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err(IrError::invalid_sql(format!(
-                                    "Invalid UTF-16 low surrogate \\u{low:04X} in JSON string"
-                                )));
-                            }
-                            let cp = 0x10000
-                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            let ch = char::from_u32(cp).ok_or_else(|| {
-                                IrError::invalid_sql("Invalid Unicode code point in JSON string")
-                            })?;
-                            self.scratch.push(ch);
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return Err(IrError::invalid_sql(format!(
-                                "Unpaired UTF-16 low surrogate \\u{code:04X} in JSON string"
-                            )));
-                        } else {
-                            let ch = char::from_u32(u32::from(code)).ok_or_else(|| {
-                                IrError::invalid_sql("Invalid Unicode code point in JSON string")
-                            })?;
-                            self.scratch.push(ch);
-                        }
+                        let (ch, consumed) = decode_unicode_escape(&self.bytes[self.pos..])?;
+                        self.pos += consumed;
+                        self.scratch.push(ch);
                     }
                     other => {
                         return Err(IrError::invalid_sql(format!(
@@ -536,29 +557,6 @@ impl<'a, 's> JsonParser<'a, 's> {
             }
         }
         Err(IrError::invalid_sql("Unterminated JSON string"))
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, IrError> {
-        let Some(slice) = self.bytes.get(self.pos..self.pos + 4) else {
-            return Err(IrError::invalid_sql("Truncated \\uXXXX escape in JSON"));
-        };
-        let mut val = 0u16;
-        for &b in slice {
-            let digit = match b {
-                b'0'..=b'9' => (b - b'0') as u16,
-                b'a'..=b'f' => (b - b'a' + 10) as u16,
-                b'A'..=b'F' => (b - b'A' + 10) as u16,
-                _ => {
-                    return Err(IrError::invalid_sql(format!(
-                        "Invalid hex digit '{}' in \\uXXXX escape",
-                        b as char
-                    )));
-                }
-            };
-            val = (val << 4) | digit;
-        }
-        self.pos += 4;
-        Ok(val)
     }
 
     fn parse_number<const EMIT: bool>(
@@ -656,6 +654,59 @@ impl<'a, 's> JsonParser<'a, 's> {
             builder.add_f64(f);
         }
         Ok(())
+    }
+}
+
+/// Decodes a `\uXXXX` (or UTF-16 surrogate pair `\uXXXX\uYYYY`) starting right after `\u`.
+/// Returns `(decoded_char, bytes_consumed)`.
+pub(crate) fn decode_unicode_escape(bytes: &[u8]) -> Result<(char, usize), IrError> {
+    fn parse_hex4(bytes: &[u8]) -> Result<u16, IrError> {
+        let Some(slice) = bytes.get(..4) else {
+            return Err(IrError::invalid_sql("Truncated \\uXXXX escape in JSON"));
+        };
+        let mut val = 0u16;
+        for &b in slice {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => {
+                    return Err(IrError::invalid_sql(format!(
+                        "Invalid hex digit '{}' in \\uXXXX escape",
+                        b as char
+                    )));
+                }
+            };
+            val = (val << 4) | digit;
+        }
+        Ok(val)
+    }
+
+    let code = parse_hex4(bytes)?;
+    if (0xD800..=0xDBFF).contains(&code) {
+        if !bytes[4..].starts_with(b"\\u") {
+            return Err(IrError::invalid_sql(format!(
+                "Unpaired UTF-16 high surrogate \\u{code:04X} in JSON string"
+            )));
+        }
+        let low = parse_hex4(&bytes[6..])?;
+        if !(0xDC00..=0xDFFF).contains(&low) {
+            return Err(IrError::invalid_sql(format!(
+                "Invalid UTF-16 low surrogate \\u{low:04X} in JSON string"
+            )));
+        }
+        let cp = 0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+        let ch = char::from_u32(cp)
+            .ok_or_else(|| IrError::invalid_sql("Invalid Unicode code point in JSON string"))?;
+        Ok((ch, 10))
+    } else if (0xDC00..=0xDFFF).contains(&code) {
+        Err(IrError::invalid_sql(format!(
+            "Unpaired UTF-16 low surrogate \\u{code:04X} in JSON string"
+        )))
+    } else {
+        let ch = char::from_u32(u32::from(code))
+            .ok_or_else(|| IrError::invalid_sql("Invalid Unicode code point in JSON string"))?;
+        Ok((ch, 4))
     }
 }
 

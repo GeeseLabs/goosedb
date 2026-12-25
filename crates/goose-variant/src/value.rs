@@ -17,11 +17,13 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::fmt::Write as _;
 use std::hash::Hash;
 use std::hash::Hasher;
 
 use goose_common::error::IrError;
 use goose_types::temporal::write_date32;
+use goose_types::types::cmp_integer_f64;
 use stacksafe::stacksafe;
 
 use super::builder::VariantBuilder;
@@ -441,7 +443,7 @@ impl<'a> VariantRef<'a> {
     }
 
     #[inline]
-    pub fn kind_rank(&self) -> u8 {
+    fn kind_rank(&self) -> u8 {
         match self {
             Self::JsonNull => 0,
             Self::Boolean(_) => 1,
@@ -588,7 +590,6 @@ impl<'a> VariantRef<'a> {
     }
 
     fn write_display(&self, out: &mut String) -> bool {
-        use std::fmt::Write;
         match *self {
             Self::JsonNull => return false,
             Self::String(s) => out.push_str(s),
@@ -611,14 +612,6 @@ impl<'a> VariantRef<'a> {
             Self::Array(_) | Self::Object(_) => self.write_json(out),
         }
         true
-    }
-
-    /// Formats scalar values as unquoted text and returns no text for null or containers.
-    pub fn to_scalar_string(&self) -> Option<String> {
-        match self {
-            Self::Array(_) | Self::Object(_) => None,
-            _ => self.to_display_string(),
-        }
     }
 
     fn as_canonical_num(&self) -> Option<CanonicalNum> {
@@ -1161,29 +1154,13 @@ impl Ord for CanonicalNum {
             (Int(a), Int(b)) => a.cmp(&b),
             (Float(a), Float(b)) => a.total_cmp(&b),
             (Decimal(a, s), Decimal(b, t)) => goose_types::decimal::compare(a, s, b, t),
-            (Int(a), Float(b)) => cmp_i128_f64(a, b),
-            (Float(a), Int(b)) => cmp_i128_f64(b, a).reverse(),
+            (Int(a), Float(b)) => cmp_integer_f64(a, b),
+            (Float(a), Int(b)) => cmp_integer_f64(b, a).reverse(),
             (Int(a), Decimal(b, s)) => goose_types::decimal::compare(a, 0, b, s),
             (Decimal(a, s), Int(b)) => goose_types::decimal::compare(a, s, b, 0),
             (Decimal(v, s), Float(f)) => cmp_decimal_f64(v, s, f),
             (Float(f), Decimal(v, s)) => cmp_decimal_f64(v, s, f).reverse(),
         }
-    }
-}
-
-fn cmp_i128_f64(a: i128, b: f64) -> Ordering {
-    const MIN_I128_F64: f64 = -170_141_183_460_469_231_731_687_303_715_884_105_728.0;
-    const TWO_127_F64: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
-    if b < MIN_I128_F64 {
-        return Ordering::Greater;
-    }
-    if b >= TWO_127_F64 {
-        return Ordering::Less;
-    }
-    let trunc = b.trunc() as i128;
-    match a.cmp(&trunc) {
-        Ordering::Equal => 0.0_f64.total_cmp(&b.fract()),
-        ord => ord,
     }
 }
 

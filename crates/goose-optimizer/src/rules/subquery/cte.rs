@@ -66,7 +66,7 @@ fn bind_consumers(
                             let column = rewrite.guard_slot(left, e.clone())?;
                             let field = column.to_field(&left.schema())?;
                             let slot = Expr::OuterColumn {
-                                id: field.id.unwrap_or_default(),
+                                id: field.id,
                                 qualifier: field.qualifier,
                                 name: field.name,
                                 data_type: field.data_type,

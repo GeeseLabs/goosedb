@@ -236,7 +236,7 @@ fn encode_schema(buf: &mut Vec<u8>, schema: &Schema) -> exn::Result<(), VectorEr
         write_str(buf, &field.name)?;
         encode_datatype(buf, &field.data_type);
         write_u8(buf, u8::from(field.nullable));
-        match field.id {
+        match field.id.bound() {
             Some(id) => {
                 write_u8(buf, 1);
                 write_u32(buf, id.0);

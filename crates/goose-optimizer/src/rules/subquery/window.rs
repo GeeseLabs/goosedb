@@ -71,7 +71,7 @@ impl Rewrite {
         )
         .ok()?;
         let field = schema.fields.last_mut()?;
-        field.id = Some(next_column_id());
+        field.id = next_column_id();
         let value = col_ref(field);
         *input = LogicalPlan::Window {
             input: Box::new(input.take()),
@@ -243,7 +243,7 @@ fn bound_column<'a>(c: &Expr, schema: &'a Schema) -> Option<&'a goose_ir::Field>
         return None;
     };
     let field = schema.fields.get(slot(c, schema)?)?;
-    (field.id == Some(*id)).then_some(field)
+    (id.is_bound() && field.id == *id).then_some(field)
 }
 
 fn row_window(
@@ -330,10 +330,10 @@ impl Rewrite {
             }
             let schema = outer_bag.inputs[i].schema();
             for (from, to) in source.schema().fields.iter().zip(&schema.fields) {
-                if from.id.is_none()
-                    || to.id.is_none()
+                if !from.id.is_bound()
+                    || !to.id.is_bound()
                     || from.data_type != to.data_type
-                    || mapping.insert(from.id?, col_ref(to)).is_some()
+                    || mapping.insert(from.id, col_ref(to)).is_some()
                 {
                     return None;
                 }
@@ -474,8 +474,8 @@ impl Rewrite {
                 schema,
                 ..
             } => {
-                let id = dim.fields.first()?.id?;
-                let branch = if left.schema().fields.iter().any(|f| f.id == Some(id)) {
+                let id = dim.fields.first()?.id.bound()?;
+                let branch = if left.schema().fields.iter().any(|f| f.id == id) {
                     &mut *left
                 } else {
                     &mut *right

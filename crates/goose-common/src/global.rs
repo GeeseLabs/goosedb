@@ -22,8 +22,10 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::future::Future;
+use std::hash::BuildHasher;
 use std::io;
 use std::io::Read;
+use std::io::Write;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -83,7 +85,6 @@ impl HostMode {
     }
 
     fn entropy(self, domain: EntropyDomain) -> u64 {
-        use std::hash::BuildHasher;
         std::hash::RandomState::new().hash_one(domain)
     }
 
@@ -286,7 +287,7 @@ fn parse_proc_cgroup_paths(raw: &str) -> (Option<String>, Option<String>, Option
 }
 
 /// Parses a Linux cgroup v2 `cpu.max` file (`"$MAX $PERIOD"`), rounding fractional cores up.
-pub fn parse_cgroup_v2_cpu_max(raw: &str) -> Option<usize> {
+fn parse_cgroup_v2_cpu_max(raw: &str) -> Option<usize> {
     let mut parts = raw.split_whitespace();
     let quota_str = parts.next()?;
     if quota_str.eq_ignore_ascii_case("max") {
@@ -302,7 +303,7 @@ pub fn parse_cgroup_v2_cpu_max(raw: &str) -> Option<usize> {
 }
 
 /// Parses Linux cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us`, rounding fractional cores up.
-pub fn parse_cgroup_v1_cpu_quota(quota_raw: &str, period_raw: &str) -> Option<usize> {
+fn parse_cgroup_v1_cpu_quota(quota_raw: &str, period_raw: &str) -> Option<usize> {
     let quota = quota_raw.trim().parse::<i64>().ok()?;
     let period = period_raw.trim().parse::<i64>().ok()?;
     if quota <= 0 || period <= 0 {
@@ -796,24 +797,31 @@ impl GlobalContext {
         }
     }
 
-    fn probe_cgroup_cpu_limit(&self) -> Option<usize> {
+    fn probe_cgroup_min(
+        &self,
+        select_v1_rel: fn(Option<String>, Option<String>) -> Option<String>,
+        select_v1_mounts: fn(&CgroupMounts) -> &[CgroupMount],
+        read_v2: impl Fn(&Path) -> Option<usize>,
+        read_v1: impl Fn(&Path) -> Option<usize>,
+    ) -> Option<usize> {
         let has_override = !self.files.is_empty();
         if !has_override && (matches!(self.host, HostMode::Hermetic) || !cfg!(target_os = "linux"))
         {
             return None;
         }
         let cgroup_raw = self.read_host_to_string("/proc/self/cgroup").ok()?;
-        let (v2_rel, _, v1_cpu_rel) = parse_proc_cgroup_paths(&cgroup_raw);
-        if v2_rel.is_none() && v1_cpu_rel.is_none() {
+        let (v2_rel, v1_mem_rel, v1_cpu_rel) = parse_proc_cgroup_paths(&cgroup_raw);
+        let v1_rel = select_v1_rel(v1_mem_rel, v1_cpu_rel);
+        if v2_rel.is_none() && v1_rel.is_none() {
             return None;
         }
         let mounts = self.resolve_cgroup_mounts();
         let pid_str = std::process::id().to_string();
 
-        let mut min_cores: Option<usize> = None;
+        let mut min_limit: Option<usize> = None;
         let mut observe = |limit: Option<usize>| {
             if let Some(v) = limit.filter(|&n| n > 0) {
-                min_cores = Some(min_cores.map_or(v, |prev| prev.min(v)));
+                min_limit = Some(min_limit.map_or(v, |prev| prev.min(v)));
             }
         };
 
@@ -824,84 +832,62 @@ impl GlobalContext {
                         continue;
                     }
                     for dir in &ancestors {
-                        if let Ok(raw) = self.read_host_to_string(dir.join("cpu.max")) {
-                            observe(parse_cgroup_v2_cpu_max(&raw));
-                        }
+                        observe(read_v2(dir));
                     }
                 }
             }
         }
-        if let Some(rel) = v1_cpu_rel.as_deref() {
-            for mount in &mounts.v1_cpu {
+        if let Some(rel) = v1_rel.as_deref() {
+            for mount in select_v1_mounts(&mounts) {
                 for ancestors in candidate_cgroup_ancestors(mount, rel) {
                     if !self.verify_v1_pid_membership(&ancestors, &pid_str) {
                         continue;
                     }
                     for dir in &ancestors {
-                        if let (Ok(q), Ok(p)) = (
-                            self.read_host_to_string(dir.join("cpu.cfs_quota_us")),
-                            self.read_host_to_string(dir.join("cpu.cfs_period_us")),
-                        ) {
-                            observe(parse_cgroup_v1_cpu_quota(&q, &p));
-                        }
+                        observe(read_v1(dir));
                     }
                 }
             }
         }
-        min_cores
+        min_limit
+    }
+
+    fn probe_cgroup_cpu_limit(&self) -> Option<usize> {
+        self.probe_cgroup_min(
+            |_, v1_cpu| v1_cpu,
+            |mounts| &mounts.v1_cpu,
+            |dir| {
+                self.read_host_to_string(dir.join("cpu.max"))
+                    .ok()
+                    .and_then(|raw| parse_cgroup_v2_cpu_max(&raw))
+            },
+            |dir| {
+                let quota = self
+                    .read_host_to_string(dir.join("cpu.cfs_quota_us"))
+                    .ok()?;
+                let period = self
+                    .read_host_to_string(dir.join("cpu.cfs_period_us"))
+                    .ok()?;
+                parse_cgroup_v1_cpu_quota(&quota, &period)
+            },
+        )
     }
 
     fn probe_cgroup_memory_limit(&self) -> Option<usize> {
-        let has_override = !self.files.is_empty();
-        if !has_override && (matches!(self.host, HostMode::Hermetic) || !cfg!(target_os = "linux"))
-        {
-            return None;
-        }
-        let cgroup_raw = self.read_host_to_string("/proc/self/cgroup").ok()?;
-        let (v2_rel, v1_mem_rel, _) = parse_proc_cgroup_paths(&cgroup_raw);
-        if v2_rel.is_none() && v1_mem_rel.is_none() {
-            return None;
-        }
-        let mounts = self.resolve_cgroup_mounts();
-        let pid_str = std::process::id().to_string();
-
-        let mut min_bytes: Option<usize> = None;
-        let mut observe = |limit: Option<usize>| {
-            if let Some(v) = limit {
-                min_bytes = Some(min_bytes.map_or(v, |prev| prev.min(v)));
-            }
-        };
-
-        if let Some(rel) = v2_rel.as_deref() {
-            for mount in &mounts.v2 {
-                for ancestors in candidate_cgroup_ancestors(mount, rel) {
-                    if !self.verify_v2_pid_membership(&ancestors, &pid_str) {
-                        continue;
-                    }
-                    for dir in &ancestors {
-                        if let Ok(raw) = self.read_host_to_string(dir.join("memory.max")) {
-                            observe(parse_cgroup_limit(&raw));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(rel) = v1_mem_rel.as_deref() {
-            for mount in &mounts.v1_memory {
-                for ancestors in candidate_cgroup_ancestors(mount, rel) {
-                    if !self.verify_v1_pid_membership(&ancestors, &pid_str) {
-                        continue;
-                    }
-                    for dir in &ancestors {
-                        if let Ok(raw) = self.read_host_to_string(dir.join("memory.limit_in_bytes"))
-                        {
-                            observe(parse_cgroup_limit(&raw));
-                        }
-                    }
-                }
-            }
-        }
-        min_bytes
+        self.probe_cgroup_min(
+            |v1_mem, _| v1_mem,
+            |mounts| &mounts.v1_memory,
+            |dir| {
+                self.read_host_to_string(dir.join("memory.max"))
+                    .ok()
+                    .and_then(|raw| parse_cgroup_limit(&raw))
+            },
+            |dir| {
+                self.read_host_to_string(dir.join("memory.limit_in_bytes"))
+                    .ok()
+                    .and_then(|raw| parse_cgroup_limit(&raw))
+            },
+        )
     }
 
     pub fn available_parallelism(&self) -> usize {
@@ -1164,7 +1150,6 @@ impl GlobalContext {
 
     /// Creates a new user-requested file without replacing an existing path.
     pub fn create_host_file(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
-        use std::io::Write;
         if matches!(self.host, HostMode::Hermetic) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1375,9 +1360,6 @@ impl GlobalContextBuilder {
 
 /// Deterministic counter-based sampling used by seeded SQL random values and generated data.
 /// The SplitMix64 permutation is part of the reproducible sample sequence.
-pub fn sample_bits(counter: u64) -> u64 {
-    let x = counter.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
+pub const fn sample_bits(counter: u64) -> u64 {
+    runtime::SplitMix64::mix(counter)
 }

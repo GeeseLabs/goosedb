@@ -17,6 +17,8 @@ use std::collections::HashSet;
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering as AtomicOrdering;
 
 use goose_common::IrError;
 
@@ -201,11 +203,6 @@ impl DataType {
             _ => None,
         }
     }
-
-    /// Coerce two data types for binary operations or comparisons.
-    pub fn coerce(lhs: &DataType, rhs: &DataType) -> Option<DataType> {
-        Self::super_type(lhs, rhs)
-    }
 }
 
 /// Unique logical column identifier scoped within a bound query plan.
@@ -236,6 +233,11 @@ impl ColumnId {
     pub const fn is_bound(self) -> bool {
         self.0 != 0
     }
+
+    #[inline]
+    pub const fn bound(self) -> Option<Self> {
+        if self.is_bound() { Some(self) } else { None }
+    }
 }
 
 impl fmt::Display for ColumnId {
@@ -244,55 +246,23 @@ impl fmt::Display for ColumnId {
     }
 }
 
-/// Monotonic generator for globally unique [`ColumnId`]s.
-///
-/// Backed by an atomic counter so independently constructed subqueries, CTEs, DataFrames, and
-/// optimizer rewrites never allocate colliding `ColumnId`s.
-#[derive(Debug)]
-pub struct ColumnIdGenerator {
-    next: std::sync::atomic::AtomicU32,
-}
-
-impl ColumnIdGenerator {
-    pub const fn new() -> Self {
-        Self::with_start(1)
-    }
-
-    pub const fn with_start(start: u32) -> Self {
-        Self {
-            next: std::sync::atomic::AtomicU32::new(if start == 0 { 1 } else { start }),
-        }
-    }
-
-    #[inline]
-    pub fn next_id(&self) -> ColumnId {
-        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ColumnId(if id == 0 {
-            self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        } else {
-            id
-        })
-    }
-}
-
-impl Default for ColumnIdGenerator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-static GLOBAL_COLUMN_ID_GEN: ColumnIdGenerator = ColumnIdGenerator::new();
+static NEXT_COLUMN_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Allocates a globally unique non-zero [`ColumnId`].
 #[inline]
 pub fn next_column_id() -> ColumnId {
-    GLOBAL_COLUMN_ID_GEN.next_id()
+    let id = NEXT_COLUMN_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    ColumnId(if id == 0 {
+        NEXT_COLUMN_ID.fetch_add(1, AtomicOrdering::Relaxed)
+    } else {
+        id
+    })
 }
 
 /// A column field inside a `Schema`.
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Field {
-    pub id: Option<ColumnId>,
+    pub id: ColumnId,
     pub qualifier: Option<String>,
     pub name: String,
     pub data_type: DataType,
@@ -322,7 +292,7 @@ impl Hash for Field {
 impl Field {
     pub fn new(name: impl Into<String>, data_type: DataType, nullable: bool) -> Self {
         Self {
-            id: None,
+            id: ColumnId::UNBOUND,
             qualifier: None,
             name: name.into(),
             data_type,
@@ -355,19 +325,14 @@ impl Field {
         self.nullable
     }
 
-    pub fn with_id(mut self, id: ColumnId) -> Self {
-        self.id = if id.is_bound() { Some(id) } else { None };
-        self
-    }
-
-    pub fn with_id_opt(mut self, id: Option<ColumnId>) -> Self {
-        self.id = id.filter(|id| id.is_bound());
+    pub const fn with_id(mut self, id: ColumnId) -> Self {
+        self.id = id;
         self
     }
 
     #[inline]
-    pub fn column_id(&self) -> ColumnId {
-        self.id.unwrap_or(ColumnId::UNBOUND)
+    pub const fn column_id(&self) -> ColumnId {
+        self.id
     }
 
     pub fn with_qualifier(mut self, qualifier: impl Into<String>) -> Self {
@@ -487,7 +452,7 @@ impl Schema {
         if !id.is_bound() {
             return None;
         }
-        self.fields.iter().position(|f| f.id == Some(id))
+        self.fields.iter().position(|f| f.id == id)
     }
 
     /// Resolves a bound reference by [`ColumnId`]. Fields supplied by Arrow and other
@@ -505,7 +470,7 @@ impl Schema {
             }
             return self
                 .index_of_column(qualifier, name)
-                .filter(|&idx| self.fields[idx].id.is_none());
+                .filter(|&idx| !self.fields[idx].id.is_bound());
         }
         self.index_of_column(qualifier, name)
     }
@@ -521,17 +486,6 @@ impl Schema {
             });
         }
         self.index_of(name)
-    }
-
-    /// Returns a copy of this schema where every field is stamped with a fresh [`ColumnId`] from
-    /// `generator`.
-    pub fn with_fresh_ids(&self, generator: &ColumnIdGenerator) -> Self {
-        Self::new(
-            self.fields
-                .iter()
-                .map(|f| f.clone().with_id(generator.next_id()))
-                .collect(),
-        )
     }
 
     /// Returns a copy of this schema where every field is stamped with a globally unique
@@ -664,41 +618,35 @@ impl_ordered_float!(
     "Canonical SQL-ordered `f64` wrapper (`-0.0 == +0.0`, `NaN == NaN` and sorts last)."
 );
 
+/// Exact SQL total comparison between an integer (`i128`) and an IEEE-754 `f64`
+/// (`-0.0 == 0`, `NaN` sorts last).
 #[inline]
-pub fn cmp_i64_f64(a: i64, b: f64) -> Option<Ordering> {
+pub fn cmp_integer_f64(a: i128, b: f64) -> Ordering {
     if b.is_nan() {
-        return Some(Ordering::Less);
+        return Ordering::Less;
     }
-    // i64::MIN == -2^63 is exactly representable in f64; 2^63 == 9223372036854775808.0 is exact
-    // and strictly greater than i64::MAX (2^63 - 1).
-    if b < -9_223_372_036_854_775_808.0 {
-        return Some(Ordering::Greater);
+    // `-2^127` (`i128::MIN`) and `2^127` are exact powers of 2 in IEEE-754 `f64`.
+    const MIN_I128_F64: f64 = -170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+    const TWO_127_F64: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+    if b < MIN_I128_F64 {
+        return Ordering::Greater;
     }
-    if b >= 9_223_372_036_854_775_808.0 {
-        return Some(Ordering::Less);
+    if b >= TWO_127_F64 {
+        return Ordering::Less;
     }
-    let trunc = b.trunc() as i64;
+    let trunc = b.trunc() as i128;
     match a.cmp(&trunc) {
-        Ordering::Equal => 0.0_f64.partial_cmp(&b.fract()),
-        ord => Some(ord),
-    }
-}
-
-#[inline]
-pub fn cmp_u64_f64(a: u64, b: f64) -> Option<Ordering> {
-    cmp_integer_f64(i128::from(a), b)
-}
-
-#[inline]
-pub fn cmp_integer_f64(a: i128, b: f64) -> Option<Ordering> {
-    if b.is_nan() {
-        return Some(Ordering::Less);
-    }
-    // Every accepted integer is representable in i128. Saturation of an out-of-range
-    // float is still far beyond the range of any signed or unsigned 64-bit operand.
-    match a.cmp(&(b.trunc() as i128)) {
-        Ordering::Equal => 0.0_f64.partial_cmp(&b.fract()),
-        ord => Some(ord),
+        Ordering::Equal => {
+            let frac = b.fract();
+            if frac == 0.0 {
+                Ordering::Equal
+            } else if frac > 0.0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        ord => ord,
     }
 }
 
@@ -732,35 +680,37 @@ impl DataType {
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DataType::Boolean => write!(f, "Boolean"),
-            DataType::Int32 => write!(f, "Int32"),
-            DataType::Int64 => write!(f, "Int64"),
-            DataType::Float32 => write!(f, "Float32"),
-            DataType::Decimal(p, s) => write!(f, "Decimal({p},{s})"),
-            DataType::Float64 => write!(f, "Float64"),
-            DataType::Utf8 => write!(f, "Utf8"),
-            DataType::Date32 => write!(f, "Date32"),
-            DataType::TimestampMicros => write!(f, "TimestampMicros"),
-            DataType::Variant => write!(f, "Variant"),
-            DataType::Null => write!(f, "Null"),
-            DataType::Int8 => f.write_str("Int8"),
-            DataType::Int16 => f.write_str("Int16"),
-            DataType::UInt8 => f.write_str("UInt8"),
-            DataType::UInt16 => f.write_str("UInt16"),
-            DataType::UInt32 => f.write_str("UInt32"),
-            DataType::UInt64 => f.write_str("UInt64"),
-            DataType::Binary => f.write_str("Binary"),
+            Self::Boolean => f.write_str("Boolean"),
+            Self::Int8 => f.write_str("Int8"),
+            Self::Int16 => f.write_str("Int16"),
+            Self::Int32 => f.write_str("Int32"),
+            Self::Int64 => f.write_str("Int64"),
+            Self::UInt8 => f.write_str("UInt8"),
+            Self::UInt16 => f.write_str("UInt16"),
+            Self::UInt32 => f.write_str("UInt32"),
+            Self::UInt64 => f.write_str("UInt64"),
+            Self::Float32 => f.write_str("Float32"),
+            Self::Float64 => f.write_str("Float64"),
+            Self::Decimal(p, s) => write!(f, "Decimal({p},{s})"),
+            Self::Utf8 => f.write_str("Utf8"),
+            Self::Binary => f.write_str("Binary"),
+            Self::Date32 => f.write_str("Date32"),
+            Self::TimestampMicros => f.write_str("TimestampMicros"),
+            Self::Variant => f.write_str("Variant"),
+            Self::Null => f.write_str("Null"),
         }
     }
 }
 
 impl fmt::Display for Schema {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let cols: Vec<String> = self
-            .fields
-            .iter()
-            .map(|c| format!("{}: {}", c.name, c.data_type))
-            .collect();
-        write!(f, "[{}]", cols.join(", "))
+        f.write_str("[")?;
+        for (i, col) in self.fields.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{}: {}", col.name, col.data_type)?;
+        }
+        f.write_str("]")
     }
 }

@@ -1772,7 +1772,7 @@ fn is_narrowing_identity_project(exprs: &[Expr], schema: &Schema, input_schema: 
         let id = field.column_id();
         id.is_bound()
             && matches!(expr, Expr::Column { id: cid, .. } if *cid == id)
-            && input_schema.fields.iter().any(|f| f.id == Some(id))
+            && input_schema.fields.iter().any(|f| f.id == id)
     })
 }
 

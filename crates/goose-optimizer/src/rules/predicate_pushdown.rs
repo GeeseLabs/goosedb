@@ -750,8 +750,8 @@ fn condition_may_have_pushable_conjunct(
             ambiguous = true;
             return true;
         }
-        let in_l = ls.fields.iter().any(|f| f.id == Some(*id));
-        let in_r = rs.fields.iter().any(|f| f.id == Some(*id));
+        let in_l = ls.fields.iter().any(|f| f.id == *id);
+        let in_r = rs.fields.iter().any(|f| f.id == *id);
         match (in_l, in_r) {
             (true, false) => saw_left = true,
             (false, true) => saw_right = true,
@@ -1276,17 +1276,12 @@ pub(super) fn schema_has_unique_legacy_keys(schema: &Schema) -> bool {
     let mut seen_ids = HashSet::with_capacity(schema.len());
     let mut seen_names = HashSet::with_capacity(schema.len());
     for field in &schema.fields {
-        match field.id {
-            Some(id) if id.is_bound() => {
-                if !seen_ids.insert(id) {
-                    return false;
-                }
+        if field.id.is_bound() {
+            if !seen_ids.insert(field.id) {
+                return false;
             }
-            _ => {
-                if seen_names.contains(field.name.as_str()) {
-                    return false;
-                }
-            }
+        } else if seen_names.contains(field.name.as_str()) {
+            return false;
         }
         seen_names.insert(field.name.as_str());
     }

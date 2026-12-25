@@ -19,20 +19,20 @@ use goose_common::IrError;
 
 use crate::DataType;
 
+/// Largest supported decimal precision and scale.
+const MAX_PRECISION: u8 = 38;
+
+/// Exclusive coefficient magnitude bound for a 38-digit decimal.
+const MAX_COEFFICIENT_EXCLUSIVE: u128 = 10u128.pow(MAX_PRECISION as u32);
+
 pub fn decimal_type(precision: i32, scale: i32) -> Result<DataType, IrError> {
-    if !(1..=38).contains(&precision) || !(0..=precision).contains(&scale) {
+    if !(1..=i32::from(MAX_PRECISION)).contains(&precision) || !(0..=precision).contains(&scale) {
         return Err(IrError::invalid_decimal(format!(
             "Invalid DECIMAL({precision},{scale})"
         )));
     }
     Ok(DataType::Decimal(precision as u8, scale as i8))
 }
-
-/// Largest supported decimal precision and scale.
-const MAX_PRECISION: u8 = 38;
-
-/// Exclusive coefficient magnitude bound for a 38-digit decimal.
-const MAX_COEFFICIENT_EXCLUSIVE: u128 = 10u128.pow(MAX_PRECISION as u32);
 
 /// Validates a self-describing decimal whose precision is not recorded, such as a
 /// `Variant` decimal: the scale lies in `0..=38` and the coefficient has at most 38 digits.

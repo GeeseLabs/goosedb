@@ -541,7 +541,7 @@ fn optimize_common_subplans(
             let mut fresh_source = source.clone();
             for f in &mut fresh_source.fields {
                 if f.column_id().is_bound() {
-                    f.id = Some(goose_ir::next_column_id());
+                    f.id = goose_ir::next_column_id();
                 }
             }
             let exprs = columns

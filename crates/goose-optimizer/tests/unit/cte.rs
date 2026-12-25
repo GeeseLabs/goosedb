@@ -93,7 +93,7 @@ fn fallible_producers_require_direct_key_and_slot_agreement() {
     let original = producer.schema();
     let mut renamed = original.clone();
     renamed.fields[0].name = "q".into();
-    renamed.fields[0].id = Some(goose_ir::next_column_id());
+    renamed.fields[0].id = goose_ir::next_column_id();
     let mut swapped = original.clone();
     swapped.fields.swap(0, 1);
     for (schema, key, eligible) in [

@@ -305,7 +305,7 @@ pub fn eval_cmp_selection_with_active(
     if let Some(other) = null_other {
         let lt = lhs.data_type();
         let rt = rhs.data_type();
-        let dt = DataType::coerce(&lt, &rt).ok_or_else(|| {
+        let dt = DataType::super_type(&lt, &rt).ok_or_else(|| {
             VectorError::type_mismatch(format!("Cannot compare {lt:?} and {rt:?}"))
         })?;
         let other_ty = other.data_type();
@@ -463,14 +463,14 @@ pub fn eval_between_selection(
     let (lo, hi) = (norm_i32(low), norm_i32(high));
     let (lo_norm, hi_norm) = (lo.as_ref().unwrap_or(low), hi.as_ref().unwrap_or(high));
 
-    let dt1 = DataType::coerce(&vec.data_type(), &lo_norm.data_type()).ok_or_else(|| {
+    let dt1 = DataType::super_type(&vec.data_type(), &lo_norm.data_type()).ok_or_else(|| {
         VectorError::type_mismatch(format!(
             "Cannot compare {:?} and {:?}",
             vec.data_type(),
             lo_norm.data_type()
         ))
     })?;
-    let dt = DataType::coerce(&dt1, &hi_norm.data_type()).ok_or_else(|| {
+    let dt = DataType::super_type(&dt1, &hi_norm.data_type()).ok_or_else(|| {
         VectorError::type_mismatch(format!(
             "Cannot compare {:?} and {:?}",
             dt1,
@@ -913,7 +913,7 @@ fn eval_cmp_bitmaps_inner(
         _ => rhs,
     };
 
-    let dt = DataType::coerce(&lhs.data_type(), &rhs_eff.data_type()).ok_or_else(|| {
+    let dt = DataType::super_type(&lhs.data_type(), &rhs_eff.data_type()).ok_or_else(|| {
         VectorError::type_mismatch(format!(
             "Cannot compare {:?} and {:?}",
             lhs.data_type(),
@@ -1064,28 +1064,31 @@ fn eval_cmp_bitmaps_inner(
                             goose_vector::DecodedRow::Constant(ScalarValue::Float64(x)) => *x,
                             _ => return None,
                         };
-                        let cmp = if is_signed {
-                            let value = match int_row {
+                        let value = if is_signed {
+                            match int_row {
                                 goose_vector::DecodedRow::Flat(
                                     FlatVector::Int64 { values, .. },
                                     ii,
-                                ) => values[ii],
-                                goose_vector::DecodedRow::Constant(ScalarValue::Int64(x)) => *x,
+                                ) => i128::from(values[ii]),
+                                goose_vector::DecodedRow::Constant(ScalarValue::Int64(x)) => {
+                                    i128::from(*x)
+                                }
                                 _ => return None,
-                            };
-                            goose_ir::types::cmp_i64_f64(value, float)
+                            }
                         } else {
-                            let value = match int_row {
+                            match int_row {
                                 goose_vector::DecodedRow::Flat(
                                     FlatVector::UInt64 { values, .. },
                                     ii,
-                                ) => values[ii],
-                                goose_vector::DecodedRow::Constant(ScalarValue::UInt64(x)) => *x,
+                                ) => i128::from(values[ii]),
+                                goose_vector::DecodedRow::Constant(ScalarValue::UInt64(x)) => {
+                                    i128::from(*x)
+                                }
                                 _ => return None,
-                            };
-                            goose_ir::types::cmp_u64_f64(value, float)
+                            }
                         };
-                        cmp.map(|ord| if reverse { ord.reverse() } else { ord })
+                        let ord = goose_ir::types::cmp_integer_f64(value, float);
+                        Some(if reverse { ord.reverse() } else { ord })
                     },
                 ));
             }
@@ -1171,22 +1174,16 @@ fn eval_cmp_bitmaps_inner(
         let left = lhs.null_bitmap();
         let right = rhs.null_bitmap();
         let bits = if exact_float_mix {
-            let (ints, floats, int_type, reverse) = if lhs_type.is_float() {
-                (&*rhs, &*lhs, &rhs_type, true)
+            let (ints, floats, reverse) = if lhs_type.is_float() {
+                (&*rhs, &*lhs, true)
             } else {
-                (&*lhs, &*rhs, &lhs_type, false)
+                (&*lhs, &*rhs, false)
             };
             let (ints, _) = Coefficients::from_vector(ints).expect("integer operands");
             let floats = FloatValues::new(floats).expect("float operands");
             eval_order_words(len, active_bm, left.as_ref(), right.as_ref(), op, |i| {
-                let value = ints.get(i);
-                let float = floats.get(i);
-                let cmp = if *int_type == DataType::Int64 {
-                    goose_ir::types::cmp_i64_f64(value as i64, float)
-                } else {
-                    goose_ir::types::cmp_u64_f64(value as u64, float)
-                };
-                cmp.map(|ord| if reverse { ord.reverse() } else { ord })
+                let ord = goose_ir::types::cmp_integer_f64(ints.get(i), floats.get(i));
+                Some(if reverse { ord.reverse() } else { ord })
             })
         } else {
             let (lhs, ls) = Coefficients::from_vector(&lhs)

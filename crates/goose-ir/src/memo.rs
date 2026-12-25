@@ -391,10 +391,8 @@ fn physical_field_eq(a: &Field, b: &Field) -> bool {
 
 #[inline]
 fn physical_field_hash<H: Hasher>(f: &Field, state: &mut H) {
-    if let Some(id) = f.id
-        && id.is_bound()
-    {
-        let packed = (u64::from(id.0) << 32)
+    if f.id.is_bound() {
+        let packed = (u64::from(f.id.0) << 32)
             | ((u64::from(f.nullable)) << 31)
             | ((f.name.len() as u64 & 0x7fff) << 16)
             | (f.qualifier.as_ref().map_or(0u64, |q| (q.len() as u64) + 1) & 0xffff);

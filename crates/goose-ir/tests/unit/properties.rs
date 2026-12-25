@@ -46,10 +46,10 @@ mod tests {
         let mut schema = integers(&["x", "x", "a.x", "a.b.x", "y", "y", "z"]);
         schema.fields[0].qualifier = Some("a".into());
         schema.fields[1].qualifier = Some("b".into());
-        schema.fields[1].id = Some(ColumnId::UNBOUND);
-        schema.fields[4].id = Some(ColumnId(7));
-        schema.fields[5].id = Some(ColumnId(7));
-        schema.fields[6].id = Some(ColumnId(8));
+        schema.fields[1].id = ColumnId::UNBOUND;
+        schema.fields[4].id = ColumnId(7);
+        schema.fields[5].id = ColumnId(7);
+        schema.fields[6].id = ColumnId(8);
         let index = SchemaSlotIndex::new(&schema);
         for id in [ColumnId::UNBOUND, ColumnId(7), ColumnId(8), ColumnId(99)] {
             for q in [None, Some("a"), Some("b"), Some("a.b")] {
@@ -172,7 +172,7 @@ mod tests {
             nulls_first: false,
         }];
         let mut consumer = producer.project(&[2, 0, 1]).unwrap();
-        consumer.fields[0].id = Some(goose_ir::ColumnId(17));
+        consumer.fields[0].id = goose_ir::ColumnId(17);
         let p = facts.for_cte_consumer(&consumer);
         assert!(p.infallible && p.ordering.is_empty());
         assert_eq!(p.constants.get(&1), Some(&ScalarValue::Int64(7)));

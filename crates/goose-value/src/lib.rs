@@ -37,6 +37,7 @@ use goose_types::types::canonical_f32_bits;
 use goose_types::types::canonical_f64_bits;
 use goose_types::types::cmp_integer_f64;
 use goose_variant::VariantBuilder;
+use goose_variant::VariantRef;
 
 /// Typed scalar literal value used in IR expressions, tests, and constants.
 #[non_exhaustive]
@@ -65,24 +66,24 @@ pub enum ScalarValue {
 impl ScalarValue {
     pub fn data_type(&self) -> DataType {
         match self {
-            ScalarValue::Decimal128(_, p, s) => DataType::Decimal(*p, *s),
-            ScalarValue::Boolean(_) => DataType::Boolean,
-            ScalarValue::Int32(_) => DataType::Int32,
-            ScalarValue::Int64(_) => DataType::Int64,
-            ScalarValue::Float32(_) => DataType::Float32,
-            ScalarValue::Float64(_) => DataType::Float64,
-            ScalarValue::Utf8(_) => DataType::Utf8,
-            ScalarValue::Date32(_) => DataType::Date32,
-            ScalarValue::TimestampMicros(_) => DataType::TimestampMicros,
-            ScalarValue::Variant(_) => DataType::Variant,
+            Self::Decimal128(_, p, s) => DataType::Decimal(*p, *s),
+            Self::Boolean(_) => DataType::Boolean,
             Self::Int8(_) => DataType::Int8,
             Self::Int16(_) => DataType::Int16,
+            Self::Int32(_) => DataType::Int32,
+            Self::Int64(_) => DataType::Int64,
             Self::UInt8(_) => DataType::UInt8,
             Self::UInt16(_) => DataType::UInt16,
             Self::UInt32(_) => DataType::UInt32,
             Self::UInt64(_) => DataType::UInt64,
+            Self::Float32(_) => DataType::Float32,
+            Self::Float64(_) => DataType::Float64,
+            Self::Utf8(_) => DataType::Utf8,
             Self::Binary(_) => DataType::Binary,
-            ScalarValue::Null(dt) => dt.clone(),
+            Self::Date32(_) => DataType::Date32,
+            Self::TimestampMicros(_) => DataType::TimestampMicros,
+            Self::Variant(_) => DataType::Variant,
+            Self::Null(dt) => dt.clone(),
         }
     }
 
@@ -119,22 +120,22 @@ impl ScalarValue {
     }
 
     pub fn is_null(&self) -> bool {
-        matches!(self, ScalarValue::Null(_))
+        matches!(self, Self::Null(_))
     }
 
     fn discriminant(&self) -> u8 {
         match self {
-            ScalarValue::Decimal128(..) => 9,
-            ScalarValue::Variant(_) => 10,
-            ScalarValue::Null(_) => 0,
-            ScalarValue::Boolean(_) => 1,
-            ScalarValue::Int32(_) => 2,
-            ScalarValue::Int64(_) => 3,
-            ScalarValue::Float32(_) => 4,
-            ScalarValue::Float64(_) => 5,
-            ScalarValue::Utf8(_) => 6,
-            ScalarValue::Date32(_) => 7,
-            ScalarValue::TimestampMicros(_) => 8,
+            Self::Null(_) => 0,
+            Self::Boolean(_) => 1,
+            Self::Int32(_) => 2,
+            Self::Int64(_) => 3,
+            Self::Float32(_) => 4,
+            Self::Float64(_) => 5,
+            Self::Utf8(_) => 6,
+            Self::Date32(_) => 7,
+            Self::TimestampMicros(_) => 8,
+            Self::Decimal128(..) => 9,
+            Self::Variant(_) => 10,
             Self::Int8(_) => 11,
             Self::Int16(_) => 12,
             Self::UInt8(_) => 13,
@@ -171,7 +172,7 @@ impl ScalarValue {
             };
         }
         match (self, other) {
-            (ScalarValue::Boolean(a), ScalarValue::Boolean(b)) => Some(a.cmp(b)),
+            (Self::Boolean(a), Self::Boolean(b)) => Some(a.cmp(b)),
             (Self::Float32(a), Self::Float32(b)) => Some(OrderedF32(*a).cmp(&OrderedF32(*b))),
             (Self::Float32(a), Self::Float64(b)) => {
                 Some(OrderedF64(f64::from(*a)).cmp(&OrderedF64(*b)))
@@ -180,29 +181,25 @@ impl ScalarValue {
                 Some(OrderedF64(*a).cmp(&OrderedF64(f64::from(*b))))
             }
             (Self::Float64(a), Self::Float64(b)) => Some(OrderedF64(*a).cmp(&OrderedF64(*b))),
-            (Self::Float64(a), b) => cmp_integer_f64(b.as_integer()?, *a).map(Ordering::reverse),
+            (Self::Float64(a), b) => Some(cmp_integer_f64(b.as_integer()?, *a).reverse()),
             (Self::Float32(a), b) => {
-                cmp_integer_f64(b.as_integer()?, f64::from(*a)).map(Ordering::reverse)
+                Some(cmp_integer_f64(b.as_integer()?, f64::from(*a)).reverse())
             }
-            (a, Self::Float64(b)) => cmp_integer_f64(a.as_integer()?, *b),
-            (a, Self::Float32(b)) => cmp_integer_f64(a.as_integer()?, f64::from(*b)),
+            (a, Self::Float64(b)) => Some(cmp_integer_f64(a.as_integer()?, *b)),
+            (a, Self::Float32(b)) => Some(cmp_integer_f64(a.as_integer()?, f64::from(*b))),
             (Self::Binary(a), Self::Binary(b)) => Some(a.cmp(b)),
-            (ScalarValue::Utf8(a), ScalarValue::Utf8(b)) => Some(a.cmp(b)),
-            (ScalarValue::Date32(days), ScalarValue::TimestampMicros(us)) => {
+            (Self::Utf8(a), Self::Utf8(b)) => Some(a.cmp(b)),
+            (Self::Date32(days), Self::TimestampMicros(us)) => {
                 Some((i128::from(*days) * MICROS_PER_DAY_I128).cmp(&i128::from(*us)))
             }
-            (ScalarValue::TimestampMicros(us), ScalarValue::Date32(days)) => {
+            (Self::TimestampMicros(us), Self::Date32(days)) => {
                 Some(i128::from(*us).cmp(&(i128::from(*days) * MICROS_PER_DAY_I128)))
             }
-            (ScalarValue::Date32(a), ScalarValue::Date32(b)) => Some(a.cmp(b)),
-            (ScalarValue::TimestampMicros(a), ScalarValue::TimestampMicros(b)) => Some(a.cmp(b)),
-            (ScalarValue::Date32(a), ScalarValue::Utf8(b)) => {
-                parse_date32(b).ok().map(|b_days| a.cmp(&b_days))
-            }
-            (ScalarValue::Utf8(a), ScalarValue::Date32(b)) => {
-                parse_date32(a).ok().map(|a_days| a_days.cmp(b))
-            }
-            (ScalarValue::Variant(a), ScalarValue::Variant(b)) => Some(a.cmp(b)),
+            (Self::Date32(a), Self::Date32(b)) => Some(a.cmp(b)),
+            (Self::TimestampMicros(a), Self::TimestampMicros(b)) => Some(a.cmp(b)),
+            (Self::Date32(a), Self::Utf8(b)) => parse_date32(b).ok().map(|b_days| a.cmp(&b_days)),
+            (Self::Utf8(a), Self::Date32(b)) => parse_date32(a).ok().map(|a_days| a_days.cmp(b)),
+            (Self::Variant(a), Self::Variant(b)) => Some(a.cmp(b)),
             (a, b) => Some(a.as_integer()?.cmp(&b.as_integer()?)),
         }
     }
@@ -237,35 +234,15 @@ impl ScalarValue {
             )));
         }
         if self.is_null() {
-            return Ok(ScalarValue::Null(target.clone()));
+            return Ok(Self::Null(target.clone()));
         }
-        if let ScalarValue::Variant(v) = self {
+        if let Self::Variant(v) = self {
             return cast_variant_ref(v.as_ref(), target);
         }
         if matches!(target, DataType::Variant) {
-            let v = match self {
-                ScalarValue::Boolean(b) => goose_variant::VariantValue::boolean(*b),
-                ScalarValue::Int32(i) => goose_variant::VariantValue::int(i64::from(*i)),
-                ScalarValue::Int64(i) => goose_variant::VariantValue::int(*i),
-                Self::Int8(n) => goose_variant::VariantValue::int(i64::from(*n)),
-                Self::Int16(n) => goose_variant::VariantValue::int(i64::from(*n)),
-                Self::UInt8(n) => goose_variant::VariantValue::uint(u64::from(*n)),
-                Self::UInt16(n) => goose_variant::VariantValue::uint(u64::from(*n)),
-                Self::UInt32(n) => goose_variant::VariantValue::uint(u64::from(*n)),
-                Self::UInt64(n) => goose_variant::VariantValue::uint(*n),
-                Self::Binary(b) => goose_variant::VariantValue::binary(b)?,
-                ScalarValue::Float32(f) => goose_variant::VariantValue::float(f64::from(*f)),
-                ScalarValue::Float64(f) => goose_variant::VariantValue::float(*f),
-                ScalarValue::Decimal128(d, _, s) => goose_variant::VariantValue::decimal128(*d, *s),
-                ScalarValue::Utf8(s) => goose_variant::VariantValue::string(s)?,
-                ScalarValue::Date32(d) => goose_variant::VariantValue::date32(*d),
-                ScalarValue::TimestampMicros(us) => {
-                    goose_variant::VariantValue::timestamp_micros(*us)
-                }
-                ScalarValue::Variant(v) => v.clone(),
-                ScalarValue::Null(_) => unreachable!(),
-            };
-            return Ok(ScalarValue::Variant(v));
+            let mut builder = VariantBuilder::with_capacity(16);
+            builder.add_scalar(self)?;
+            return builder.finish().map(Self::Variant);
         }
         match (self, target) {
             (val, DataType::Decimal(p, s)) => {
@@ -308,18 +285,15 @@ impl ScalarValue {
             (Self::Float32(v), dst) if dst.is_integer() => cast_float_integer(f64::from(*v), dst),
             (Self::Float64(v), dst) if dst.is_integer() => cast_float_integer(*v, dst),
             (Self::Utf8(s), dst) if dst.is_integer() => parse_integer(s, "Utf8", dst),
-            (v, dst) if dst.is_integer() && v.as_integer().is_some() => {
-                Self::from_integer(v.as_integer().unwrap(), dst)
+            (v, dst)
+                if let Some(n) = v.as_integer()
+                    && dst.is_integer() =>
+            {
+                Self::from_integer(n, dst)
             }
-            (v, DataType::Boolean) if v.as_integer().is_some() => {
-                Ok(Self::Boolean(v.as_integer().unwrap() != 0))
-            }
-            (v, DataType::Float32) if v.as_integer().is_some() => {
-                Ok(Self::Float32(v.as_integer().unwrap() as f32))
-            }
-            (v, DataType::Float64) if v.as_integer().is_some() => {
-                Ok(Self::Float64(v.as_integer().unwrap() as f64))
-            }
+            (v, DataType::Boolean) if let Some(n) = v.as_integer() => Ok(Self::Boolean(n != 0)),
+            (v, DataType::Float32) if let Some(n) = v.as_integer() => Ok(Self::Float32(n as f32)),
+            (v, DataType::Float64) if let Some(n) = v.as_integer() => Ok(Self::Float64(n as f64)),
             (Self::Boolean(v), DataType::Float32) => Ok(Self::Float32(f32::from(u8::from(*v)))),
             (Self::Boolean(v), DataType::Float64) => Ok(Self::Float64(f64::from(u8::from(*v)))),
             (Self::Float32(v), DataType::Boolean) => {
@@ -327,34 +301,32 @@ impl ScalarValue {
             }
             (Self::Float64(v), DataType::Boolean) => float_to_bool(*v).map(Self::Boolean),
             (Self::Decimal128(v, ..), DataType::Boolean) => Ok(Self::Boolean(*v != 0)),
-            (ScalarValue::Int32(v), DataType::Date32) => Ok(ScalarValue::Date32(*v)),
-            (ScalarValue::Int64(v), DataType::Date32) => i32::try_from(*v)
-                .map(ScalarValue::Date32)
+            (Self::Int32(v), DataType::Date32) => Ok(Self::Date32(*v)),
+            (Self::Int64(v), DataType::Date32) => i32::try_from(*v)
+                .map(Self::Date32)
                 .map_err(|_| IrError::overflow("Integer exceeds Date32 range")),
-            (ScalarValue::Int64(v), DataType::TimestampMicros) => {
-                Ok(ScalarValue::TimestampMicros(*v))
-            }
-            (ScalarValue::Float32(v), DataType::Float64) => Ok(ScalarValue::Float64(f64::from(*v))),
-            (ScalarValue::Float64(v), DataType::Float32) => Ok(ScalarValue::Float32(*v as f32)),
-            (ScalarValue::Date32(v), DataType::Int32) => Ok(ScalarValue::Int32(*v)),
-            (ScalarValue::Date32(v), DataType::Int64) => Ok(ScalarValue::Int64(i64::from(*v))),
-            (ScalarValue::Date32(v), DataType::TimestampMicros) => {
+            (Self::Int64(v), DataType::TimestampMicros) => Ok(Self::TimestampMicros(*v)),
+            (Self::Float32(v), DataType::Float64) => Ok(Self::Float64(f64::from(*v))),
+            (Self::Float64(v), DataType::Float32) => Ok(Self::Float32(*v as f32)),
+            (Self::Date32(v), DataType::Int32) => Ok(Self::Int32(*v)),
+            (Self::Date32(v), DataType::Int64) => Ok(Self::Int64(i64::from(*v))),
+            (Self::Date32(v), DataType::TimestampMicros) => {
                 date_to_timestamp_micros(*v, "Date exceeds timestamp range")
             }
-            (ScalarValue::TimestampMicros(v), DataType::Int64) => Ok(ScalarValue::Int64(*v)),
-            (ScalarValue::TimestampMicros(v), DataType::Date32) => {
+            (Self::TimestampMicros(v), DataType::Int64) => Ok(Self::Int64(*v)),
+            (Self::TimestampMicros(v), DataType::Date32) => {
                 timestamp_micros_to_date(*v, || format!("Timestamp {v} overflows Date32"))
             }
-            (ScalarValue::Utf8(s), DataType::Boolean) => parse_bool_str(s, "Utf8"),
-            (ScalarValue::Utf8(s), DataType::Float32) => {
-                parse_float_str::<f32>(s, "Utf8", "Float32", ScalarValue::Float32)
+            (Self::Utf8(s), DataType::Boolean) => parse_bool_str(s, "Utf8"),
+            (Self::Utf8(s), DataType::Float32) => {
+                parse_float_str::<f32>(s, "Utf8", "Float32", Self::Float32)
             }
-            (ScalarValue::Utf8(s), DataType::Float64) => {
-                parse_float_str::<f64>(s, "Utf8", "Float64", ScalarValue::Float64)
+            (Self::Utf8(s), DataType::Float64) => {
+                parse_float_str::<f64>(s, "Utf8", "Float64", Self::Float64)
             }
-            (ScalarValue::Utf8(s), DataType::Date32) => parse_date32(s).map(ScalarValue::Date32),
-            (ScalarValue::Utf8(s), DataType::TimestampMicros) => {
-                parse_iso_timestamp_micros(s).map(ScalarValue::TimestampMicros)
+            (Self::Utf8(s), DataType::Date32) => parse_date32(s).map(Self::Date32),
+            (Self::Utf8(s), DataType::TimestampMicros) => {
+                parse_iso_timestamp_micros(s).map(Self::TimestampMicros)
             }
             (src, dst) => Err(IrError::type_mismatch(format!(
                 "Unsupported cast from {:?} to {:?}",
@@ -371,27 +343,27 @@ impl PartialEq for ScalarValue {
             (Self::Decimal128(a, _, s), Self::Decimal128(b, _, t)) => {
                 goose_types::decimal::compare(*a, *s, *b, *t).is_eq()
             }
-            (ScalarValue::Null(a), ScalarValue::Null(b)) => a == b,
-            (ScalarValue::Boolean(a), ScalarValue::Boolean(b)) => a == b,
+            (Self::Null(a), Self::Null(b)) => a == b,
+            (Self::Boolean(a), Self::Boolean(b)) => a == b,
             (Self::Int8(a), Self::Int8(b)) => a == b,
             (Self::Int16(a), Self::Int16(b)) => a == b,
+            (Self::Int32(a), Self::Int32(b)) => a == b,
+            (Self::Int64(a), Self::Int64(b)) => a == b,
             (Self::UInt8(a), Self::UInt8(b)) => a == b,
             (Self::UInt16(a), Self::UInt16(b)) => a == b,
             (Self::UInt32(a), Self::UInt32(b)) => a == b,
             (Self::UInt64(a), Self::UInt64(b)) => a == b,
-            (Self::Binary(a), Self::Binary(b)) => a == b,
-            (ScalarValue::Int32(a), ScalarValue::Int32(b)) => a == b,
-            (ScalarValue::Int64(a), ScalarValue::Int64(b)) => a == b,
-            (ScalarValue::Float32(a), ScalarValue::Float32(b)) => {
+            (Self::Float32(a), Self::Float32(b)) => {
                 canonical_f32_bits(*a) == canonical_f32_bits(*b)
             }
-            (ScalarValue::Float64(a), ScalarValue::Float64(b)) => {
+            (Self::Float64(a), Self::Float64(b)) => {
                 canonical_f64_bits(*a) == canonical_f64_bits(*b)
             }
-            (ScalarValue::Utf8(a), ScalarValue::Utf8(b)) => a == b,
-            (ScalarValue::Date32(a), ScalarValue::Date32(b)) => a == b,
-            (ScalarValue::TimestampMicros(a), ScalarValue::TimestampMicros(b)) => a == b,
-            (ScalarValue::Variant(a), ScalarValue::Variant(b)) => a == b,
+            (Self::Utf8(a), Self::Utf8(b)) => a == b,
+            (Self::Binary(a), Self::Binary(b)) => a == b,
+            (Self::Date32(a), Self::Date32(b)) => a == b,
+            (Self::TimestampMicros(a), Self::TimestampMicros(b)) => a == b,
+            (Self::Variant(a), Self::Variant(b)) => a == b,
             _ => false,
         }
     }
@@ -404,23 +376,23 @@ impl Hash for ScalarValue {
         self.discriminant().hash(state);
         match self {
             Self::Decimal128(v, _, s) => goose_types::decimal::normalize(*v, *s).hash(state),
-            ScalarValue::Null(dt) => dt.hash(state),
-            ScalarValue::Boolean(v) => v.hash(state),
+            Self::Null(dt) => dt.hash(state),
+            Self::Boolean(v) => v.hash(state),
             Self::Int8(v) => v.hash(state),
             Self::Int16(v) => v.hash(state),
+            Self::Int32(v) => v.hash(state),
+            Self::Int64(v) => v.hash(state),
             Self::UInt8(v) => v.hash(state),
             Self::UInt16(v) => v.hash(state),
             Self::UInt32(v) => v.hash(state),
             Self::UInt64(v) => v.hash(state),
+            Self::Float32(v) => canonical_f32_bits(*v).hash(state),
+            Self::Float64(v) => canonical_f64_bits(*v).hash(state),
+            Self::Utf8(v) => v.hash(state),
             Self::Binary(v) => v.hash(state),
-            ScalarValue::Int32(v) => v.hash(state),
-            ScalarValue::Int64(v) => v.hash(state),
-            ScalarValue::Float32(v) => canonical_f32_bits(*v).hash(state),
-            ScalarValue::Float64(v) => canonical_f64_bits(*v).hash(state),
-            ScalarValue::Utf8(v) => v.hash(state),
-            ScalarValue::Date32(v) => v.hash(state),
-            ScalarValue::TimestampMicros(v) => v.hash(state),
-            ScalarValue::Variant(v) => v.hash(state),
+            Self::Date32(v) => v.hash(state),
+            Self::TimestampMicros(v) => v.hash(state),
+            Self::Variant(v) => v.hash(state),
         }
     }
 }
@@ -437,27 +409,23 @@ impl Ord for ScalarValue {
             (Self::Decimal128(a, _, s), Self::Decimal128(b, _, t)) => {
                 goose_types::decimal::compare(*a, *s, *b, *t)
             }
-            (ScalarValue::Null(a), ScalarValue::Null(b)) => a.cmp(b),
-            (ScalarValue::Boolean(a), ScalarValue::Boolean(b)) => a.cmp(b),
+            (Self::Null(a), Self::Null(b)) => a.cmp(b),
+            (Self::Boolean(a), Self::Boolean(b)) => a.cmp(b),
             (Self::Int8(a), Self::Int8(b)) => a.cmp(b),
             (Self::Int16(a), Self::Int16(b)) => a.cmp(b),
+            (Self::Int32(a), Self::Int32(b)) => a.cmp(b),
+            (Self::Int64(a), Self::Int64(b)) => a.cmp(b),
             (Self::UInt8(a), Self::UInt8(b)) => a.cmp(b),
             (Self::UInt16(a), Self::UInt16(b)) => a.cmp(b),
             (Self::UInt32(a), Self::UInt32(b)) => a.cmp(b),
             (Self::UInt64(a), Self::UInt64(b)) => a.cmp(b),
+            (Self::Float32(a), Self::Float32(b)) => OrderedF32(*a).cmp(&OrderedF32(*b)),
+            (Self::Float64(a), Self::Float64(b)) => OrderedF64(*a).cmp(&OrderedF64(*b)),
+            (Self::Utf8(a), Self::Utf8(b)) => a.cmp(b),
             (Self::Binary(a), Self::Binary(b)) => a.cmp(b),
-            (ScalarValue::Int32(a), ScalarValue::Int32(b)) => a.cmp(b),
-            (ScalarValue::Int64(a), ScalarValue::Int64(b)) => a.cmp(b),
-            (ScalarValue::Float32(a), ScalarValue::Float32(b)) => {
-                OrderedF32(*a).cmp(&OrderedF32(*b))
-            }
-            (ScalarValue::Float64(a), ScalarValue::Float64(b)) => {
-                OrderedF64(*a).cmp(&OrderedF64(*b))
-            }
-            (ScalarValue::Utf8(a), ScalarValue::Utf8(b)) => a.cmp(b),
-            (ScalarValue::Date32(a), ScalarValue::Date32(b)) => a.cmp(b),
-            (ScalarValue::TimestampMicros(a), ScalarValue::TimestampMicros(b)) => a.cmp(b),
-            (ScalarValue::Variant(a), ScalarValue::Variant(b)) => a.cmp(b),
+            (Self::Date32(a), Self::Date32(b)) => a.cmp(b),
+            (Self::TimestampMicros(a), Self::TimestampMicros(b)) => a.cmp(b),
+            (Self::Variant(a), Self::Variant(b)) => a.cmp(b),
             _ => self.discriminant().cmp(&other.discriminant()),
         }
     }
@@ -467,13 +435,18 @@ impl fmt::Display for ScalarValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Decimal128(v, _, s) => f.write_str(&goose_types::decimal::format(*v, *s)),
-            ScalarValue::Boolean(v) => v.fmt(f),
+            Self::Boolean(v) => v.fmt(f),
             Self::Int8(v) => v.fmt(f),
             Self::Int16(v) => v.fmt(f),
+            Self::Int32(v) => v.fmt(f),
+            Self::Int64(v) => v.fmt(f),
             Self::UInt8(v) => v.fmt(f),
             Self::UInt16(v) => v.fmt(f),
             Self::UInt32(v) => v.fmt(f),
             Self::UInt64(v) => v.fmt(f),
+            Self::Float32(v) => v.fmt(f),
+            Self::Float64(v) => v.fmt(f),
+            Self::Utf8(v) => f.write_str(v),
             Self::Binary(bytes) => {
                 f.write_str("\\x")?;
                 for byte in bytes {
@@ -481,15 +454,10 @@ impl fmt::Display for ScalarValue {
                 }
                 Ok(())
             }
-            ScalarValue::Int32(v) => v.fmt(f),
-            ScalarValue::Int64(v) => v.fmt(f),
-            ScalarValue::Float32(v) => v.fmt(f),
-            ScalarValue::Float64(v) => v.fmt(f),
-            ScalarValue::Utf8(v) => f.write_str(v),
-            ScalarValue::Date32(days) => f.write_str(&format_date32(*days)),
-            ScalarValue::TimestampMicros(us) => write_timestamp_micros(*us, f),
-            ScalarValue::Variant(v) => v.fmt(f),
-            ScalarValue::Null(_) => f.write_str("NULL"),
+            Self::Date32(days) => f.write_str(&format_date32(*days)),
+            Self::TimestampMicros(us) => write_timestamp_micros(*us, f),
+            Self::Variant(v) => v.fmt(f),
+            Self::Null(_) => f.write_str("NULL"),
         }
     }
 }
@@ -730,11 +698,7 @@ pub fn is_cast_supported(source: &DataType, target: &DataType) -> bool {
 
 /// Casts a [`goose_variant::VariantRef`] to a target Goose [`DataType`].
 /// `JsonNull` maps to SQL `NULL` (`ScalarValue::Null(target.clone())`).
-pub fn cast_variant_ref(
-    value: goose_variant::VariantRef<'_>,
-    target: &DataType,
-) -> Result<ScalarValue, IrError> {
-    use goose_variant::VariantRef;
+pub fn cast_variant_ref(value: VariantRef<'_>, target: &DataType) -> Result<ScalarValue, IrError> {
     if let DataType::Decimal(precision, scale) = target {
         goose_types::decimal::decimal_type((*precision).into(), (*scale).into())?;
     }
@@ -757,18 +721,19 @@ pub fn cast_variant_ref(
             )),
             ref other => Err(mismatch(other, &"Binary")),
         },
-        DataType::Int8
-        | DataType::Int16
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64 => {
+        t if t.is_integer() => {
             let integer = match value {
                 VariantRef::Int(v) => i128::from(v),
                 VariantRef::UInt(v) => i128::from(v),
                 VariantRef::Boolean(v) => i128::from(v),
                 VariantRef::Float(v) => return cast_float_integer(v, target),
                 VariantRef::Decimal(v, s) => goose_types::decimal::rescale(v, s, 0)?,
+                VariantRef::Date32(d) if matches!(target, DataType::Int32 | DataType::Int64) => {
+                    i128::from(d)
+                }
+                VariantRef::TimestampMicros(us) if matches!(target, DataType::Int64) => {
+                    i128::from(us)
+                }
                 VariantRef::String(s) => return parse_integer(s, "Variant string", target),
                 ref other => return Err(mismatch(other, target)),
             };
@@ -785,43 +750,6 @@ pub fn cast_variant_ref(
             VariantRef::Float(f) if f.is_finite() => Ok(ScalarValue::Boolean(f != 0.0)),
             VariantRef::String(s) => parse_bool_str(s, "Variant string"),
             ref other => Err(mismatch(other, &"Boolean")),
-        },
-        DataType::Int32 => match value {
-            VariantRef::Int(i) => i32::try_from(i)
-                .map(ScalarValue::Int32)
-                .map_err(|_| IrError::overflow(format!("Variant int {i} overflows Int32"))),
-            VariantRef::UInt(u) => i32::try_from(u)
-                .map(ScalarValue::Int32)
-                .map_err(|_| IrError::overflow(format!("Variant uint {u} overflows Int32"))),
-            VariantRef::Float(f) => cast_float_integer(f, target),
-            VariantRef::Decimal(d, s) => goose_types::decimal::rescale(d, s, 0)?
-                .try_into()
-                .map(ScalarValue::Int32)
-                .map_err(|_| IrError::overflow("Variant decimal overflows Int32")),
-            VariantRef::Boolean(b) => Ok(ScalarValue::Int32(i32::from(b))),
-            VariantRef::Date32(d) => Ok(ScalarValue::Int32(d)),
-            VariantRef::String(s) => {
-                parse_int_str::<i32>(s, "Variant string", "Int32", ScalarValue::Int32)
-            }
-            ref other => Err(mismatch(other, &"Int32")),
-        },
-        DataType::Int64 => match value {
-            VariantRef::Int(i) => Ok(ScalarValue::Int64(i)),
-            VariantRef::UInt(u) => i64::try_from(u)
-                .map(ScalarValue::Int64)
-                .map_err(|_| IrError::overflow(format!("Variant uint {u} overflows Int64"))),
-            VariantRef::Float(f) => cast_float_integer(f, target),
-            VariantRef::Decimal(d, s) => goose_types::decimal::rescale(d, s, 0)?
-                .try_into()
-                .map(ScalarValue::Int64)
-                .map_err(|_| IrError::overflow("Variant decimal overflows Int64")),
-            VariantRef::Boolean(b) => Ok(ScalarValue::Int64(i64::from(b))),
-            VariantRef::Date32(d) => Ok(ScalarValue::Int64(i64::from(d))),
-            VariantRef::TimestampMicros(us) => Ok(ScalarValue::Int64(us)),
-            VariantRef::String(s) => {
-                parse_int_str::<i64>(s, "Variant string", "Int64", ScalarValue::Int64)
-            }
-            ref other => Err(mismatch(other, &"Int64")),
         },
         DataType::Float32 => match value {
             VariantRef::Int(i) => Ok(ScalarValue::Float32(i as f32)),

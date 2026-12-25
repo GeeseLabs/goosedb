@@ -3987,7 +3987,7 @@ fn with_lane_regs<R>(num_regs: usize, f: impl FnOnce(&mut TileRegisterFile) -> R
 #[derive(Clone, Debug)]
 struct UsedFieldSpec {
     index: usize,
-    id: Option<ColumnId>,
+    id: ColumnId,
     name: String,
     data_type: DataType,
 }

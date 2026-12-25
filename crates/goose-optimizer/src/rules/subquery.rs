@@ -164,7 +164,7 @@ fn project(input: LogicalPlan, exprs: Vec<Expr>) -> Result<LogicalPlan, IrError>
         .iter()
         .map(|e| {
             let mut f = e.to_field(&schema)?;
-            if f.id.is_none() {
+            if !f.id.is_bound() {
                 f = f.with_id(goose_ir::next_column_id());
             }
             Ok(f)

@@ -76,7 +76,6 @@ fn exercise(value: &VariantValue) {
         }
         assert_eq!(node.cmp(&node), Ordering::Equal);
         let _ = node.to_display_string();
-        let _ = node.to_scalar_string();
         let _ = node.type_name();
         if let Some(array) = node.as_array() {
             for index in 0..array.len() {

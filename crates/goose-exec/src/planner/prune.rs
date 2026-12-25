@@ -724,10 +724,10 @@ fn prune_join_node_outputs(
         if field.qualifier.is_none() && !old_side.is_empty() {
             field.qualifier = if post_len == old_side.len() && old_side[i].name == field.name {
                 old_side[i].qualifier.clone()
-            } else if let Some(id) = field.id {
+            } else if field.id.is_bound() {
                 old_side
                     .iter()
-                    .find(|f| f.id == Some(id))
+                    .find(|f| f.id == field.id)
                     .and_then(|f| f.qualifier.clone())
             } else {
                 let mut matches = old_side

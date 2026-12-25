@@ -17,6 +17,8 @@
 use std::cmp::Ordering;
 
 use goose_common::IrError;
+use goose_types::types::canonical_f32_bits;
+use goose_types::types::canonical_f64_bits;
 
 use super::entry::Entry;
 use super::value::VariantRef;
@@ -144,39 +146,23 @@ impl VariantBuilder {
     #[inline]
     pub fn add_f64(&mut self, v: f64) {
         let off = self.offset();
-        let canonical = if v.is_nan() {
-            f64::NAN
-        } else if v == 0.0 {
-            0.0
-        } else {
-            v
-        };
+        let bits64 = canonical_f64_bits(v);
+        let canonical = f64::from_bits(bits64);
         let as_f32 = canonical as f32;
-        if canonical.is_nan() || (as_f32 as f64).to_bits() == canonical.to_bits() {
-            let bits = if canonical.is_nan() {
-                f32::NAN.to_bits()
-            } else {
-                as_f32.to_bits()
-            };
+        if canonical.is_nan() || (as_f32 as f64).to_bits() == bits64 {
+            let bits32 = canonical_f32_bits(as_f32);
             self.pointers.push(Entry::f32(off));
-            self.buffer.extend_from_slice(&bits.to_le_bytes());
+            self.buffer.extend_from_slice(&bits32.to_le_bytes());
         } else {
             self.pointers.push(Entry::f64(off));
-            self.buffer
-                .extend_from_slice(&canonical.to_bits().to_le_bytes());
+            self.buffer.extend_from_slice(&bits64.to_le_bytes());
         }
     }
 
     #[inline]
     pub fn add_f32(&mut self, v: f32) {
         let off = self.offset();
-        let bits = if v.is_nan() {
-            f32::NAN.to_bits()
-        } else if v == 0.0 {
-            0.0_f32.to_bits()
-        } else {
-            v.to_bits()
-        };
+        let bits = canonical_f32_bits(v);
         self.pointers.push(Entry::f32(off));
         self.buffer.extend_from_slice(&bits.to_le_bytes());
     }

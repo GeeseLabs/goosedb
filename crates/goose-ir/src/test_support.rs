@@ -32,8 +32,8 @@ use crate::col_ref;
 use crate::transform_expr_up_infallible;
 
 fn ensure_field_id(field: &mut Field) {
-    if field.id.is_none_or(|id| !id.is_bound()) {
-        field.id = Some(next_column_id());
+    if !field.id.is_bound() {
+        field.id = next_column_id();
     }
 }
 
@@ -134,13 +134,13 @@ fn bind_window(window: &mut WindowExpr, schema: &Schema, outer: &mut Vec<Schema>
 
 fn copy_or_stamp_ids(schema: &mut Schema, source_fields: &[Field]) {
     for (i, field) in schema.fields.iter_mut().enumerate() {
-        if field.id.is_none_or(|id| !id.is_bound()) {
+        if !field.id.is_bound() {
             if let Some(src) = source_fields.get(i)
-                && let Some(id) = src.id.filter(|id| id.is_bound())
+                && src.id.is_bound()
             {
-                field.id = Some(id);
+                field.id = src.id;
             } else {
-                field.id = Some(next_column_id());
+                field.id = next_column_id();
             }
         }
     }
@@ -177,22 +177,19 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
             bind_plan_in_place(input, outer);
             let in_schema = input.schema();
             bind_exprs(exprs, &in_schema, outer);
-            let mut used: HashSet<ColumnId> = schema
-                .fields
-                .iter()
-                .filter_map(|f| f.id.filter(|id| id.is_bound()))
-                .collect();
+            let mut used: HashSet<ColumnId> =
+                schema.fields.iter().filter_map(|f| f.id.bound()).collect();
             for (expr, field) in exprs.iter().zip(&mut schema.fields) {
-                if field.id.is_none_or(|id| !id.is_bound()) {
+                if !field.id.is_bound() {
                     if let Expr::Column { id, .. } = expr
                         && id.is_bound()
                         && used.insert(*id)
                     {
-                        field.id = Some(*id);
+                        field.id = *id;
                     } else {
                         let fresh = next_column_id();
                         used.insert(fresh);
-                        field.id = Some(fresh);
+                        field.id = fresh;
                     }
                 }
             }
@@ -209,23 +206,20 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
             let in_schema = input.schema();
             bind_exprs(group_exprs, &in_schema, outer);
             bind_exprs(aggr_exprs, &in_schema, outer);
-            let mut used: HashSet<ColumnId> = schema
-                .fields
-                .iter()
-                .filter_map(|f| f.id.filter(|id| id.is_bound()))
-                .collect();
+            let mut used: HashSet<ColumnId> =
+                schema.fields.iter().filter_map(|f| f.id.bound()).collect();
             for (i, field) in schema.fields.iter_mut().enumerate() {
-                if field.id.is_none_or(|id| !id.is_bound()) {
+                if !field.id.is_bound() {
                     if i < group_exprs.len()
                         && let Expr::Column { id, .. } = &group_exprs[i]
                         && id.is_bound()
                         && used.insert(*id)
                     {
-                        field.id = Some(*id);
+                        field.id = *id;
                     } else {
                         let fresh = next_column_id();
                         used.insert(fresh);
-                        field.id = Some(fresh);
+                        field.id = fresh;
                     }
                 }
             }

@@ -533,7 +533,7 @@ fn slot_label(schema: &Schema, slot: usize) -> String {
         .count()
         > 1;
     if duplicate_name {
-        if let Some(id) = field.id.filter(|id| id.is_bound()) {
+        if let Some(id) = field.id.bound() {
             format!("{}#{}", field.name, id.0)
         } else {
             format!("{}@{slot}", field.name)

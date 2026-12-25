@@ -356,9 +356,11 @@ impl SqlBinder<'_> {
 
         let file_id = file_field
             .id
+            .bound()
             .ok_or_else(|| SqlError::invalid_sql("Missing locator file column ID"))?;
         let pos_id = pos_field
             .id
+            .bound()
             .ok_or_else(|| SqlError::invalid_sql("Missing locator pos column ID"))?;
         let proj_exprs = vec![
             Expr::Column {

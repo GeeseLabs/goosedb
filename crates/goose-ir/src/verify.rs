@@ -767,7 +767,7 @@ impl<'a> Verifier<'a> {
                 v.expr(l, left)?;
                 v.expr(r, right)?;
                 let (lt, rt) = (l.get_type(), r.get_type());
-                if DataType::coerce(&lt, &rt).is_none() {
+                if DataType::super_type(&lt, &rt).is_none() {
                     return v.fail(VerifyErrorKind::IncomparableKeys {
                         left: lt,
                         right: rt,

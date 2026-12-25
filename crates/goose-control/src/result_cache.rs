@@ -1186,7 +1186,7 @@ impl<'a> PlanNormalizer<'a> {
             .iter()
             .map(|f| {
                 let mut cloned = f.clone();
-                cloned.id = cloned.id.map(|id| self.map_col(id));
+                cloned.id = self.map_col(cloned.id);
                 cloned
             })
             .collect();
@@ -1392,7 +1392,7 @@ impl<'a> PlanNormalizer<'a> {
                     self.normalize_expr(cond);
                 }
                 for f in fields {
-                    f.id = f.id.map(|id| self.map_col(id));
+                    f.id = self.map_col(f.id);
                 }
             }
             LogicalPlan::WithCtes { ctes, body } => {

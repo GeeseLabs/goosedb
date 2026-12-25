@@ -207,7 +207,7 @@ fn tile_mask_for_len(tile_len: usize) -> u64 {
 #[derive(Clone, Debug)]
 struct UsedFieldSpec {
     index: usize,
-    id: Option<ColumnId>,
+    id: ColumnId,
     name: String,
     data_type: DataType,
 }

@@ -343,7 +343,7 @@ fn coerce_non_null(out: &mut DataType, next: DataType, context: &str) -> Result<
         *out = next;
         return Ok(());
     }
-    *out = DataType::coerce(out, &next).ok_or_else(|| {
+    *out = DataType::super_type(out, &next).ok_or_else(|| {
         IrError::type_mismatch(format!("Incompatible types in {context}: {out} and {next}"))
     })?;
     Ok(())
@@ -1106,7 +1106,7 @@ impl Expr {
             if id.is_bound() {
                 field = field.with_id(*id);
             } else if let Some(idx) = schema.index_of_column(qualifier.as_deref(), name) {
-                field = field.with_id_opt(schema.field(idx).id);
+                field = field.with_id(schema.field(idx).id);
             }
         }
         Ok(field)

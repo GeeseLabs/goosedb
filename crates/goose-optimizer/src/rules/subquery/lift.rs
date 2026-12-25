@@ -57,7 +57,7 @@ use crate::rules::bindings::wrap_filter;
 
 // Structural equality omits qualifiers, bound spellings and some literal
 // encodings. A lifted expression can use all of them across several scopes.
-type FieldIdentity = (Option<ColumnId>, Option<String>, String, DataType);
+type FieldIdentity = (ColumnId, Option<String>, String, DataType);
 
 fn total_scalar(expr: &Expr, schema: &Schema) -> bool {
     !expr.any_expr(&mut |node| {
@@ -931,7 +931,7 @@ impl Rewrite {
                     let probe = self.guard_slot(input, probe)?;
                     let field = probe.to_field(&input.schema())?;
                     let outer = Expr::OuterColumn {
-                        id: field.id.unwrap_or_default(),
+                        id: field.id,
                         qualifier: field.qualifier,
                         name: field.name,
                         data_type: field.data_type,

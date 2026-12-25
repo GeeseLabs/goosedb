@@ -106,7 +106,7 @@ pub fn project(input: LogicalPlan, exprs: Vec<Expr>) -> LogicalPlan {
             .iter()
             .map(|e| {
                 let mut f = e.to_field(&in_schema).unwrap();
-                if f.id.is_none() {
+                if !f.id.is_bound() {
                     f = f.with_id(next_column_id());
                 }
                 f

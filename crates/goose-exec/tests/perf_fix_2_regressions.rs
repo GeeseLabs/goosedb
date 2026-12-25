@@ -45,7 +45,10 @@ use goose_vector::Vector;
 
 fn col_ref(field: &Field) -> Expr {
     Expr::Column {
-        id: field.id.expect("schema field must have global column id"),
+        id: field
+            .id
+            .bound()
+            .expect("schema field must have global column id"),
         qualifier: None,
         name: field.name.clone(),
         data_type: field.data_type.clone(),

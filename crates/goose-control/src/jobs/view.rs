@@ -19,8 +19,7 @@ use std::sync::Arc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::types::cmp_i64_f64;
-use goose_ir::types::cmp_u64_f64;
+use goose_ir::types::cmp_integer_f64;
 use goose_ir::types::parse_cast_bool;
 use goose_ir::types::parse_date32;
 use goose_ir::types::parse_iso_timestamp_micros;
@@ -483,19 +482,16 @@ fn compare_cell(cell: &ScalarValue, target: &CompiledValue) -> Option<Ordering> 
             };
             Some(lhs.cmp(rhs))
         }
-        CompiledValue::Float(rhs) => match cell {
-            ScalarValue::Int8(v) => cmp_i64_f64(i64::from(*v), *rhs),
-            ScalarValue::Int16(v) => cmp_i64_f64(i64::from(*v), *rhs),
-            ScalarValue::Int32(v) => cmp_i64_f64(i64::from(*v), *rhs),
-            ScalarValue::Int64(v) => cmp_i64_f64(*v, *rhs),
-            ScalarValue::UInt8(v) => cmp_u64_f64(u64::from(*v), *rhs),
-            ScalarValue::UInt16(v) => cmp_u64_f64(u64::from(*v), *rhs),
-            ScalarValue::UInt32(v) => cmp_u64_f64(u64::from(*v), *rhs),
-            ScalarValue::UInt64(v) => cmp_u64_f64(*v, *rhs),
-            ScalarValue::Float32(v) => f64::from(*v).partial_cmp(rhs),
-            ScalarValue::Float64(v) => v.partial_cmp(rhs),
-            _ => None,
-        },
+        CompiledValue::Float(rhs) => {
+            if let Some(v) = cell.as_integer() {
+                return Some(cmp_integer_f64(v, *rhs));
+            }
+            match cell {
+                ScalarValue::Float32(v) => f64::from(*v).partial_cmp(rhs),
+                ScalarValue::Float64(v) => v.partial_cmp(rhs),
+                _ => None,
+            }
+        }
         CompiledValue::Decimal { coeff, scale } => match cell {
             ScalarValue::Decimal128(v, _, s) => {
                 Some(goose_ir::decimal::compare(*v, *s, *coeff, *scale))

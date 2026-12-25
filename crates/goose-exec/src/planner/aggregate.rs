@@ -736,7 +736,7 @@ fn lower_grouping_sets_to_expand(
         .map_err(ExecError::from)?;
     for (idx, field) in expand_schema.fields.iter_mut().enumerate() {
         if let Some(&cid) = key_ids.get(idx) {
-            field.id = Some(cid);
+            field.id = cid;
         } else if let Some(pf) = passthrough_fields.get(idx - key_ids.len()) {
             field.id = pf.id;
             field.qualifier = pf.qualifier.clone();

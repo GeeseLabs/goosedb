@@ -430,7 +430,7 @@ impl SqlBinder<'_> {
                 WindowExpr::stage_schema(&window_exprs, &win_names, None, &plan.schema())
                     .map_err(SqlError::from)?;
             for (field, win_id) in schema.fields[base_len..].iter_mut().zip(win_ids) {
-                field.id = Some(win_id);
+                field.id = win_id;
             }
             plan = LogicalPlan::Window {
                 input: Box::new(plan),
@@ -502,7 +502,7 @@ pub(super) fn build_aggregate_plan(
                 fresh
             }
         };
-        f.id = Some(chosen);
+        f.id = chosen;
         group_fields.push(f);
     }
     if let Some(sf) = set_id_field {
@@ -514,7 +514,7 @@ pub(super) fn build_aggregate_plan(
     agg_fields.extend(group_fields);
     for (agg_id, a) in &extracted_aggs {
         let mut f = a.to_field(&input_schema).map_err(SqlError::from)?;
-        f.id = Some(*agg_id);
+        f.id = *agg_id;
         agg_fields.push(f);
     }
     let agg_schema = Schema::new(agg_fields);

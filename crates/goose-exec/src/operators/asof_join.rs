@@ -23,7 +23,6 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
-use goose_ir::types::cmp_i64_f64;
 use goose_vector::ColumnBuilder;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
@@ -125,13 +124,7 @@ impl Key {
 }
 
 pub fn cmp_value(l: &ScalarValue, r: &ScalarValue) -> Option<Ordering> {
-    match (l, r) {
-        (ScalarValue::Int64(i), ScalarValue::Float64(f)) => cmp_i64_f64(*i, *f),
-        (ScalarValue::Float64(f), ScalarValue::Int64(i)) => {
-            cmp_i64_f64(*i, *f).map(Ordering::reverse)
-        }
-        _ => l.sql_partial_cmp(r),
-    }
+    l.sql_partial_cmp(r)
 }
 
 /// Zero-allocation cell comparison across two vectors matching [`cmp_value`] semantics.
