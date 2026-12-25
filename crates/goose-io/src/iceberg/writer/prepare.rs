@@ -244,7 +244,10 @@ fn merge_candidates(
     let mut existing = Vec::new();
     for m in manifests.extract_if(.., |m| eligible(m)).take(FAN_IN) {
         let key = resolve_iceberg_location(table_dir, Some(&metadata.location), &m.manifest_path);
-        if store.is_some() && !crate::is_remote_uri(&key) {
+        if store.is_some()
+            && crate::is_remote_uri(&metadata.location)
+            && !crate::is_remote_uri(&key)
+        {
             exn::bail!(IoError::access_denied(
                 "Remote Iceberg table cannot reference local manifest path"
             ));
@@ -296,7 +299,10 @@ fn read_prior_append_state(
         Some(&prev_meta.location),
         &cur_snap.manifest_list,
     );
-    if store.is_some() && !crate::is_remote_uri(&ml_key) {
+    if store.is_some()
+        && crate::is_remote_uri(&prev_meta.location)
+        && !crate::is_remote_uri(&ml_key)
+    {
         exn::bail!(IoError::access_denied(
             "Remote Iceberg table cannot reference local manifest list"
         ));
@@ -320,7 +326,10 @@ fn read_prior_append_state(
         .map(|m| {
             let key =
                 resolve_iceberg_location(table_dir, Some(&prev_meta.location), &m.manifest_path);
-            if store.is_some() && !crate::is_remote_uri(&key) {
+            if store.is_some()
+                && crate::is_remote_uri(&prev_meta.location)
+                && !crate::is_remote_uri(&key)
+            {
                 exn::bail!(IoError::access_denied(
                     "Remote Iceberg table cannot reference local manifest path"
                 ));
