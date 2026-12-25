@@ -281,7 +281,7 @@ fn is_repr_sensitive(v: &ScalarValue) -> bool {
     }
 }
 
-fn canonical_expr(e: &Expr, s: &Schema) -> Option<Expr> {
+pub(super) fn canonical_expr(e: &Expr, s: &Schema) -> Option<Expr> {
     // Positional binding already rejects nested query scopes.
     let e = positional_key(e, s, 0)?;
     transform_expr_up_opt(e, &mut |mut e| match &mut e {

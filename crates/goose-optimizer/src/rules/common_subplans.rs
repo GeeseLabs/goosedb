@@ -55,6 +55,14 @@ fn shareable(p: &LogicalPlan, allow_reorderable_joins: bool) -> bool {
         _ => false,
     }
 }
+fn xxh3_hash<T: std::hash::Hash>(value: &T) -> u64 {
+    use std::hash::Hasher;
+
+    let mut hash = goose_ir::hash::Xxh3_64::new();
+    value.hash(&mut hash);
+    hash.finish()
+}
+
 /// Reconstruct positional lineage before column pruning for inner equijoin trees.
 /// The widened tree is a comparison key only. A consumer always reads the
 /// payload of an actual candidate that contains all its projected columns.
@@ -114,10 +122,10 @@ fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
             ) else {
                 return None;
             };
-            let (l, mut ls) = join_lineage(left)?;
+            let (l, ls) = join_lineage(left)?;
             let (r, rs) = join_lineage(right)?;
             let (left_full, right_full) = (l.schema(), r.schema());
-            let keys = on
+            let mut keys = on
                 .iter()
                 .map(|(a, b)| {
                     Some((
@@ -125,8 +133,60 @@ fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
                         rebind(b, &right_input, &rs, &right_full)?,
                     ))
                 })
-                .collect::<Option<_>>()?;
-            ls.extend(rs.iter().map(|i| i + left_full.len()));
+                .collect::<Option<Vec<_>>>()?;
+            // Canonicalize commutative inner-join operand and key order so consumers
+            // whose differently pruned projections flipped build/probe still share a CTE.
+            let left_hash = canonical(&l).map(|p| xxh3_hash(&p));
+            let right_hash = canonical(&r).map(|p| xxh3_hash(&p));
+            let swap = match (left_hash, right_hash) {
+                (Some(lh), Some(rh)) if rh != lh => rh < lh,
+                (Some(_), Some(_)) => {
+                    let key_hashes = |flip: bool| -> Option<Vec<(u64, u64)>> {
+                        let mut out = keys
+                            .iter()
+                            .map(|(a, b)| {
+                                let ha =
+                                    xxh3_hash(&super::bindings::canonical_expr(a, &left_full)?);
+                                let hb =
+                                    xxh3_hash(&super::bindings::canonical_expr(b, &right_full)?);
+                                Some(if flip { (hb, ha) } else { (ha, hb) })
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        out.sort_unstable();
+                        Some(out)
+                    };
+                    matches!((key_hashes(false), key_hashes(true)), (Some(f), Some(rev)) if rev < f)
+                }
+                _ => false,
+            };
+            let (l, r, left_full, right_full, cols) = if swap {
+                for (a, b) in &mut keys {
+                    std::mem::swap(a, b);
+                }
+                let mut cols: Vec<usize> = ls.iter().map(|i| i + right_full.len()).collect();
+                cols.extend(rs);
+                (r, l, right_full, left_full, cols)
+            } else {
+                let mut cols = ls;
+                cols.extend(rs.iter().map(|i| i + left_full.len()));
+                (l, r, left_full, right_full, cols)
+            };
+            if keys.len() > 1 {
+                let mut keyed: Vec<((u64, u64), (Expr, Expr))> = keys
+                    .into_iter()
+                    .map(|(a, b)| {
+                        let ka = super::bindings::canonical_expr(&a, &left_full)
+                            .map(|e| xxh3_hash(&e))
+                            .unwrap_or(0);
+                        let kb = super::bindings::canonical_expr(&b, &right_full)
+                            .map(|e| xxh3_hash(&e))
+                            .unwrap_or(0);
+                        ((ka, kb), (a, b))
+                    })
+                    .collect();
+                keyed.sort_unstable_by_key(|(k, _)| *k);
+                keys = keyed.into_iter().map(|(_, pair)| pair).collect();
+            }
             Some((
                 LogicalPlan::Join {
                     left: Box::new(l),
@@ -135,7 +195,7 @@ fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
                     condition: goose_ir::join_condition(keys, None),
                     schema: left_full.merge(&right_full),
                 },
-                ls,
+                cols,
             ))
         }
         _ => None,
@@ -339,7 +399,15 @@ impl<'a> Candidates<'a> {
         {
             self.lookups.insert(pos, lookup.clone());
         }
+        let commutative_inner = matches!(
+            p,
+            LogicalPlan::Join {
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+                ..
+            }
+        );
         let mut child_shape = None;
+        let mut inner_shapes = [0u64; 2];
         for (side, c) in p.children().into_iter().enumerate() {
             let lookup = match p {
                 LogicalPlan::Join {
@@ -395,8 +463,21 @@ impl<'a> Candidates<'a> {
                 _ => None,
             };
             let shape = self.visit(c, inside, lookup, distinct, allow_inner_joins);
-            shape.hash(&mut hash);
+            if commutative_inner && side < 2 {
+                inner_shapes[side] = shape;
+            } else {
+                shape.hash(&mut hash);
+            }
             child_shape = Some(shape);
+        }
+        if commutative_inner {
+            let (lo, hi) = if inner_shapes[0] <= inner_shapes[1] {
+                (inner_shapes[0], inner_shapes[1])
+            } else {
+                (inner_shapes[1], inner_shapes[0])
+            };
+            lo.hash(&mut hash);
+            hi.hash(&mut hash);
         }
         self.ends[pos] = self.ends.len();
         let shape = if matches!(p, LogicalPlan::Project { .. }) {

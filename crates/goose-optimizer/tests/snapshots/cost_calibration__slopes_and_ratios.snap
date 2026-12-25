@@ -1,0 +1,9 @@
+---
+source: crates/goose-optimizer/tests/cost_calibration.rs
+expression: report
+---
+copy64/hash=0.3636 probe128MiB/probe1MiB=3.4000
+16 B: +row=3.0000 +byte/row=3125.0000
+144 B: +row=9.0000 +byte/row=7872.7627
+384 B: +row=12.0537 +byte/row=4741.6460
+512 B: +row=13.6550 +byte/row=4207.4032

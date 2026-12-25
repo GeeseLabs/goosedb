@@ -1,0 +1,26 @@
+---
+source: crates/goose-optimizer/tests/cost_calibration.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Join (Inner): on=[bk = ak]
+│ facts: not_null=[bk, ak], equiv=[[bk, ak]]
+├─ TableScan: b projection=[*]
+└─ TableScan: a projection=[*]
+
+== Optimization Passes ==
+[join-reorder iter 1] JoinReorder (unchanged) -- why-not: fewer than 2 reorderable Inner Join nodes in plan (1)
+(0 passes modified the plan)
+
+== Join Search Trace ==
+join component=0 path=two-table leaves=2
+leaf id=0 table=b base=400000 rows=400000 base_evidence=exact(catalog):point=400000 rows_evidence=exact(catalog):point=400000
+leaf id=1 table=a base=200000 rows=200000 base_evidence=exact(catalog):point=200000 rows_evidence=exact(catalog):point=200000
+edge left=0 right=1 keys=bk=ak
+chosen tree=(0,1)
+
+== Final Logical Plan == [verify: ok]
+Join (Inner): on=[bk = ak]
+│ facts: not_null=[bk, ak], equiv=[[bk, ak]]
+├─ TableScan: b projection=[*]
+└─ TableScan: a projection=[*]

@@ -1,0 +1,33 @@
+---
+source: crates/goose-optimizer/tests/cost_calibration.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Join (Inner): on=[bk = ak]
+│ facts: not_null=[bk, ak], equiv=[[bk, ak]]
+├─ TableScan: b projection=[*]
+└─ TableScan: a projection=[*]
+
+== Optimization Passes ==
+[join-reorder iter 1] JoinReorder (APPLIED) [verify: ok]
+Project: [bk, bv, ak, v0, v1, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12]
+│ facts: not_null=[bk, ak], equiv=[[bk, ak]]
+└─ Join (Inner): on=[ak = bk]
+   │ facts: not_null=[ak, bk], equiv=[[ak, bk]]
+   ├─ TableScan: a projection=[*]
+   └─ TableScan: b projection=[*]
+
+== Join Search Trace ==
+join component=0 path=two-table leaves=2
+leaf id=0 table=b base=400000 rows=400000 base_evidence=exact(catalog):point=400000 rows_evidence=exact(catalog):point=400000
+leaf id=1 table=a base=200000 rows=200000 base_evidence=exact(catalog):point=200000 rows_evidence=exact(catalog):point=200000
+edge left=0 right=1 keys=bk=ak
+chosen tree=(1,0)
+
+== Final Logical Plan == [verify: ok]
+Project: [bk, bv, ak, v0, v1, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12]
+│ facts: not_null=[bk, ak], equiv=[[bk, ak]]
+└─ Join (Inner): on=[ak = bk]
+   │ facts: not_null=[ak, bk], equiv=[[ak, bk]]
+   ├─ TableScan: a projection=[*]
+   └─ TableScan: b projection=[*]

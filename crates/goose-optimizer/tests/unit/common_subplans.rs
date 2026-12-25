@@ -265,3 +265,124 @@ fn skips_non_deterministic_scalar_functions_over_cte_refs() {
         "repeated aggregates containing non-deterministic scalar functions must not be shared"
     );
 }
+
+#[test]
+fn shares_commuted_inner_equijoin_with_pruned_projection_and_keeps_outer_join_ordered() {
+    use goose_ir::col_ref;
+    use goose_ir::next_column_id;
+    use goose_optimizer::verify::Phase;
+    use goose_optimizer::verify::verify_plan;
+
+    let make_scan = |table: &str, cols: &[&str], projection: Option<Vec<usize>>| {
+        let schema = Schema::new(
+            cols.iter()
+                .map(|name| Field::new(*name, DataType::Int64, true).with_id(next_column_id()))
+                .collect(),
+        );
+        let mut spec = TableScanSpec::new(table, schema);
+        spec.projection = projection;
+        LogicalPlan::TableScan(spec)
+    };
+
+    // Branch 1: cte_items(id, val) INNER JOIN cte_prices(id, amount) -> [val, amount]
+    let i1 = make_scan("cte_items", &["id", "val"], None);
+    let p1 = make_scan("cte_prices", &["id", "amount"], None);
+    let j1_schema = i1.schema().merge(&p1.schema());
+    let j1_cond = col_ref(i1.schema().field(0)).eq(col_ref(p1.schema().field(0)));
+    let j1 = LogicalPlan::Join {
+        left: Box::new(i1),
+        right: Box::new(p1),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(j1_cond),
+        schema: j1_schema.clone(),
+    };
+    let b1 = LogicalPlan::Project {
+        exprs: vec![col_ref(j1_schema.field(1)), col_ref(j1_schema.field(3))],
+        schema: Schema::new(vec![
+            Field::new("a", DataType::Int64, true).with_id(next_column_id()),
+            Field::new("b", DataType::Int64, true).with_id(next_column_id()),
+        ]),
+        input: Box::new(j1),
+    };
+
+    // Branch 2: commuted cte_prices(id, amount) INNER JOIN cte_items(id) -> [amount, id]
+    let p2 = make_scan("cte_prices", &["id", "amount"], None);
+    let i2 = make_scan("cte_items", &["id", "val"], Some(vec![0]));
+    let j2_schema = p2.schema().merge(&i2.schema());
+    let j2_cond = col_ref(p2.schema().field(0)).eq(col_ref(i2.schema().field(0)));
+    let j2 = LogicalPlan::Join {
+        left: Box::new(p2),
+        right: Box::new(i2),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(j2_cond),
+        schema: j2_schema.clone(),
+    };
+    let b2 = LogicalPlan::Project {
+        exprs: vec![col_ref(j2_schema.field(1)), col_ref(j2_schema.field(2))],
+        schema: Schema::new(vec![
+            Field::new("a", DataType::Int64, true).with_id(next_column_id()),
+            Field::new("b", DataType::Int64, true).with_id(next_column_id()),
+        ]),
+        input: Box::new(j2),
+    };
+
+    let union = LogicalPlan::Union {
+        schema: b1.schema(),
+        inputs: vec![b1, b2],
+    };
+    let (opt, changed) = CommonSubplans.optimize(union).unwrap();
+    assert!(
+        changed,
+        "commuted inner equijoins with different pruned projections must share one CTE:\n{opt}"
+    );
+    verify_plan(&opt, Phase::Optimized).expect("shared commuted inner join must verify cleanly");
+    assert!(
+        matches!(opt, LogicalPlan::WithCtes { .. }),
+        "expected WithCtes wrapper, got:\n{opt}"
+    );
+
+    // Negative guard: LEFT JOIN is not commutative and must never match its swapped form.
+    let li1 = make_scan("cte_items", &["id", "val"], None);
+    let lp1 = make_scan("cte_prices", &["id", "amount"], None);
+    let lj1_schema = li1.schema().merge(&lp1.schema());
+    let lj1 = LogicalPlan::Join {
+        condition: Some(col_ref(li1.schema().field(0)).eq(col_ref(lp1.schema().field(0)))),
+        left: Box::new(li1),
+        right: Box::new(lp1),
+        kind: goose_ir::JoinKind::Regular(JoinType::Left),
+        schema: lj1_schema.clone(),
+    };
+    let lb1 = LogicalPlan::Project {
+        exprs: vec![col_ref(lj1_schema.field(3))],
+        schema: Schema::new(vec![
+            Field::new("amount", DataType::Int64, true).with_id(next_column_id()),
+        ]),
+        input: Box::new(lj1),
+    };
+    let lp2 = make_scan("cte_prices", &["id", "amount"], None);
+    let li2 = make_scan("cte_items", &["id", "val"], None);
+    let lj2_schema = lp2.schema().merge(&li2.schema());
+    let lj2 = LogicalPlan::Join {
+        condition: Some(col_ref(lp2.schema().field(0)).eq(col_ref(li2.schema().field(0)))),
+        left: Box::new(lp2),
+        right: Box::new(li2),
+        kind: goose_ir::JoinKind::Regular(JoinType::Left),
+        schema: lj2_schema.clone(),
+    };
+    let lb2 = LogicalPlan::Project {
+        exprs: vec![col_ref(lj2_schema.field(1))],
+        schema: Schema::new(vec![
+            Field::new("amount", DataType::Int64, true).with_id(next_column_id()),
+        ]),
+        input: Box::new(lj2),
+    };
+    let outer_union = LogicalPlan::Union {
+        schema: lb1.schema(),
+        inputs: vec![lb1, lb2],
+    };
+    let (_, outer_changed) = CommonSubplans.optimize(outer_union).unwrap();
+    assert!(
+        !outer_changed,
+        "LEFT JOIN must never be treated as commutative by CommonSubplans"
+    );
+}
