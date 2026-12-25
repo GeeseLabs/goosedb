@@ -17,12 +17,15 @@ use std::collections::HashMap;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
+use goose_ir::cast;
 
 use super::align_expr_to_field;
 use super::options::EtlOptionBuilder;
@@ -42,6 +45,30 @@ use crate::syntax::ast::ObjectName;
 use crate::syntax::ast::OptionAtom;
 use crate::syntax::ast::OptionValue;
 use crate::syntax::ast::SqlOption;
+use crate::syntax::ast::TableFactor;
+use crate::syntax::ast::TableWithJoins;
+use crate::syntax::ast::UpdateAssignment;
+
+struct DmlTargetScan {
+    table_name: String,
+    base_schema: Schema,
+    file_col: String,
+    pos_col: String,
+    row_id_col: Option<String>,
+    file_field: Field,
+    pos_field: Field,
+    row_id_field: Option<Field>,
+    scan: LogicalPlan,
+    scope: BindScope,
+}
+
+fn align_dml_expr(expr: Expr, src_type: &DataType, target: &Field) -> Expr {
+    if *src_type != target.data_type {
+        cast(expr, target.data_type.clone())
+    } else {
+        expr
+    }
+}
 
 pub(super) enum InsertColumns<'a> {
     List(&'a [ObjectName]),
@@ -49,19 +76,20 @@ pub(super) enum InsertColumns<'a> {
 }
 
 impl SqlBinder<'_> {
-    pub(in crate::binder) fn bind_delete(
-        &mut self,
+    fn build_dml_target_scan(
+        &self,
         name: &ObjectName,
         alias: Option<&ast::Ident>,
-        selection: Option<&ast::Expr>,
-    ) -> exn::Result<SqlStatement, SqlError> {
+        op_name: &str,
+        include_row_id: bool,
+    ) -> exn::Result<DmlTargetScan, SqlError> {
         self.provider.validate_source_read()?;
         let table_name = self.resolve_table_reference(name)?;
         let target = self.resolve_insert_target(&table_name)?;
         if target.format != SinkFormat::Iceberg {
-            exn::bail!(SqlError::invalid_sql(
-                "Row-level DELETE is currently supported only on Iceberg tables"
-            ));
+            exn::bail!(SqlError::invalid_sql(format!(
+                "Row-level {op_name} is currently supported only on Iceberg tables"
+            )));
         }
         let base_schema = self
             .provider
@@ -71,7 +99,7 @@ impl SqlBinder<'_> {
             })?;
         let visible_len = base_schema.len();
         let mut suffix = 0usize;
-        let (file_col, pos_col) = loop {
+        let (file_col, pos_col, row_id_col) = loop {
             let f = if suffix == 0 {
                 "__goose_dml_file".to_owned()
             } else {
@@ -82,14 +110,19 @@ impl SqlBinder<'_> {
             } else {
                 format!("__goose_dml_pos_{suffix}")
             };
+            let r = if suffix == 0 {
+                "__goose_dml_row_id".to_owned()
+            } else {
+                format!("__goose_dml_row_id_{suffix}")
+            };
             let collides = |c: &str| {
                 base_schema
                     .fields
                     .iter()
                     .any(|fld| fld.name.eq_ignore_ascii_case(c))
             };
-            if !collides(&f) && !collides(&p) {
-                break (f, p);
+            if !collides(&f) && !collides(&p) && (!include_row_id || !collides(&r)) {
+                break (f, p, include_row_id.then_some(r));
             }
             suffix += 1;
         };
@@ -97,16 +130,21 @@ impl SqlBinder<'_> {
         let mut scan_fields = base_schema.fields.clone();
         scan_fields.push(Field::new(&file_col, DataType::Utf8, false));
         scan_fields.push(Field::new(&pos_col, DataType::Int64, false));
+        if let Some(ref rid) = row_id_col {
+            scan_fields.push(Field::new(rid, DataType::Int64, true));
+        }
         let scan_schema = Schema::new(scan_fields).with_global_ids();
         let file_field = scan_schema.field(visible_len).clone();
         let pos_field = scan_schema.field(visible_len + 1).clone();
+        let row_id_field = row_id_col
+            .as_ref()
+            .map(|_| scan_schema.field(visible_len + 2).clone());
 
         let qualifier = alias
             .map(declared_name)
             .unwrap_or_else(|| table_name.clone());
         let scan = LogicalPlan::TableScan(TableScanSpec::new(table_name.clone(), scan_schema));
         let mut scope = BindScope::from_scan_schema(Some(qualifier), &scan.schema(), visible_len);
-        scope.cols.truncate(visible_len);
         if alias.is_none() && name.0.len() > 1 {
             let folded = table_name != object_name_str(name);
             let qualifiers = name
@@ -120,23 +158,55 @@ impl SqlBinder<'_> {
                     }
                 })
                 .collect::<Vec<_>>();
-            for col in &mut scope.cols {
+            for col in &mut scope.cols[..visible_len] {
                 col.qualifier_parts.clone_from(&qualifiers);
                 col.qualifier_suffixes = true;
             }
         }
+        // Keep synthetic locator/lineage columns in `scope` so `scope.schema() == plan.schema()`
+        // across all Join/Subquery/Decorrelate/Reorder passes while making them unresolvable by
+        // user SQL expressions (`qualified_only: true` + empty `qualifier_parts`).
+        for col in &mut scope.cols[visible_len..] {
+            col.qualified_only = true;
+            col.hidden = true;
+            col.qualifier_parts.clear();
+            col.qualifier_suffixes = false;
+        }
+        Ok(DmlTargetScan {
+            table_name,
+            base_schema,
+            file_col,
+            pos_col,
+            row_id_col,
+            file_field,
+            pos_field,
+            row_id_field,
+            scan,
+            scope,
+        })
+    }
+
+    pub(in crate::binder) fn bind_delete(
+        &mut self,
+        name: &ObjectName,
+        alias: Option<&ast::Ident>,
+        selection: Option<&ast::Expr>,
+    ) -> exn::Result<SqlStatement, SqlError> {
+        let target = self.build_dml_target_scan(name, alias, "DELETE", false)?;
         let filtered = if let Some(pred) = selection {
-            self.bind_where_filter(scan, pred, &scope, &Default::default())
+            self.bind_where_filter(target.scan, pred, &target.scope, &Default::default())
                 .map_err(|err| SqlError::at_span(err, pred.span))?
         } else {
-            scan
+            target.scan
         };
 
-        let file_id = file_field
+        let file_id = target
+            .file_field
             .id
             .bound()
             .ok_or_else(|| SqlError::invalid_sql("Missing locator file column ID"))?;
-        let pos_id = pos_field
+        let pos_id = target
+            .pos_field
             .id
             .bound()
             .ok_or_else(|| SqlError::invalid_sql("Missing locator pos column ID"))?;
@@ -144,26 +214,245 @@ impl SqlBinder<'_> {
             Expr::Column {
                 id: file_id,
                 qualifier: None,
-                name: file_field.name.clone(),
+                name: target.file_field.name.clone(),
                 data_type: DataType::Utf8,
             },
             Expr::Column {
                 id: pos_id,
                 qualifier: None,
-                name: pos_field.name.clone(),
+                name: target.pos_field.name.clone(),
                 data_type: DataType::Int64,
             },
         ];
-        let proj_schema = Schema::new(vec![file_field, pos_field]);
+        let proj_schema = Schema::new(vec![target.file_field, target.pos_field]);
         let plan = LogicalPlan::Project {
             input: Box::new(filtered),
             exprs: proj_exprs,
             schema: proj_schema,
         };
         Ok(SqlStatement::Delete {
-            table: table_name,
-            file_col,
-            pos_col,
+            table: target.table_name,
+            file_col: target.file_col,
+            pos_col: target.pos_col,
+            plan,
+            explain: None,
+        })
+    }
+
+    pub(in crate::binder) fn bind_update(
+        &mut self,
+        name: &ObjectName,
+        alias: Option<&ast::Ident>,
+        assignments: &[UpdateAssignment],
+        from: &[TableWithJoins],
+        selection: Option<&ast::Expr>,
+    ) -> exn::Result<SqlStatement, SqlError> {
+        if assignments.is_empty() {
+            exn::bail!(SqlError::invalid_sql(
+                "UPDATE requires at least one SET assignment"
+            ));
+        }
+        let target = self.build_dml_target_scan(name, alias, "UPDATE", true)?;
+        let target_cols = target.scope.cols[..target.base_schema.len()].to_vec();
+        let row_id_col = target
+            .row_id_col
+            .ok_or_else(|| SqlError::invalid_sql("Missing DML row_id column"))?;
+        let row_id_field = target
+            .row_id_field
+            .ok_or_else(|| SqlError::invalid_sql("Missing DML row_id field"))?;
+
+        let mut acc_plan = target.scan;
+        let mut acc_scope = target.scope.clone();
+        let reject_right_or_full_join = |joins: &[ast::Join]| -> exn::Result<(), SqlError> {
+            for join in joins {
+                if matches!(
+                    join.join_operator,
+                    ast::JoinOperator::Regular {
+                        kind: ast::JoinKind::RightOuter | ast::JoinKind::FullOuter,
+                        ..
+                    }
+                ) {
+                    exn::bail!(SqlError::invalid_sql(
+                        "UPDATE FROM UNNEST/FLATTEN does not support RIGHT or FULL OUTER JOIN"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        for twj in from {
+            if crate::binder::join::is_unnest(&twj.relation) {
+                reject_right_or_full_join(&twj.joins)?;
+                (acc_plan, acc_scope) =
+                    self.bind_table_unnest(acc_plan, acc_scope, &twj.relation)?;
+                (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &twj.joins)?;
+                continue;
+            }
+            if crate::binder::join::is_flatten(&twj.relation) {
+                reject_right_or_full_join(&twj.joins)?;
+                (acc_plan, acc_scope) =
+                    self.bind_table_flatten(acc_plan, acc_scope, &twj.relation)?;
+                (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &twj.joins)?;
+                continue;
+            }
+            let is_lat = matches!(&twj.relation, TableFactor::Derived { lateral: true, .. });
+            let (r_plan, r_scope) = if is_lat {
+                self.outer_scopes.push(acc_scope.clone());
+                let bound = self.bind_table_with_joins(twj);
+                self.outer_scopes.pop();
+                bound?
+            } else {
+                self.bind_table_with_joins(twj)?
+            };
+            (acc_plan, acc_scope) =
+                self.apply_join(acc_plan, acc_scope, r_plan, r_scope, JoinType::Cross, None)?;
+        }
+
+        let filtered = if let Some(pred) = selection {
+            self.bind_where_filter(acc_plan, pred, &acc_scope, &Default::default())
+                .map_err(|err| SqlError::at_span(err, pred.span))?
+        } else {
+            acc_plan
+        };
+
+        let mut assigned: Vec<Option<Expr>> = vec![None; target.base_schema.len()];
+        for assign in assignments {
+            let parts = ident_parts(&assign.column);
+            let (qual, col_ref) = match parts.as_slice() {
+                [leaf] => (None, *leaf),
+                [prefix @ .., leaf] => (Some(prefix), *leaf),
+                [] => exn::bail!(SqlError::invalid_sql("Empty UPDATE assignment target")),
+            };
+            let resolved = target
+                .scope
+                .resolve(qual, col_ref)
+                .map_err(|err| err.into_sql_error())?;
+            let col_idx = target_cols
+                .iter()
+                .position(|c| c.id == resolved.id)
+                .ok_or_else(|| {
+                    SqlError::invalid_sql(format!(
+                        "UPDATE target column '{}' not found",
+                        col_ref.value
+                    ))
+                })?;
+            if assigned[col_idx].is_some() {
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "Duplicate UPDATE assignment to column '{}'",
+                    target.base_schema.field(col_idx).name
+                )));
+            }
+
+            let bound = self
+                .bind_expr(&assign.value, &acc_scope)
+                .map_err(|err| SqlError::at_span(err, assign.value.span))?;
+            crate::binder::query::reject_unnest(&bound, "SET")?;
+            if self.contains_aggregate(&bound) {
+                exn::bail!(
+                    SqlError::invalid_sql("Aggregate functions are not allowed in SET")
+                        .with_span(assign.value.span)
+                );
+            }
+            if self.contains_grouping(&bound) {
+                exn::bail!(
+                    SqlError::invalid_sql("GROUPING is not allowed in SET")
+                        .with_span(assign.value.span)
+                );
+            }
+            if self.contains_window(&bound) {
+                exn::bail!(
+                    SqlError::invalid_sql("Window functions are not allowed in SET")
+                        .with_span(assign.value.span)
+                );
+            }
+
+            let target_field = target.base_schema.field(col_idx);
+            if !target_field.nullable && matches!(&bound, Expr::Literal(v) if v.is_null()) {
+                exn::bail!(
+                    SqlError::invalid_sql(format!(
+                        "Cannot assign NULL to NOT NULL column '{}'",
+                        target_field.name
+                    ))
+                    .with_span(assign.value.span)
+                );
+            }
+            let src_ty = bound.get_type();
+            let coerced = if matches!(&bound, Expr::Literal(v) if v.is_null()) {
+                goose_ir::lit(ScalarValue::Null(target_field.data_type.clone()))
+            } else {
+                align_dml_expr(bound, &src_ty, target_field)
+            };
+            assigned[col_idx] = Some(coerced);
+        }
+
+        let file_id = target
+            .file_field
+            .id
+            .bound()
+            .ok_or_else(|| SqlError::invalid_sql("Missing locator file column ID"))?;
+        let pos_id = target
+            .pos_field
+            .id
+            .bound()
+            .ok_or_else(|| SqlError::invalid_sql("Missing locator pos column ID"))?;
+        let row_id_id = row_id_field
+            .id
+            .bound()
+            .ok_or_else(|| SqlError::invalid_sql("Missing locator row_id column ID"))?;
+        let mut proj_exprs = Vec::with_capacity(3 + target.base_schema.len());
+        let mut proj_fields = Vec::with_capacity(3 + target.base_schema.len());
+        proj_exprs.push(Expr::Column {
+            id: file_id,
+            qualifier: None,
+            name: target.file_field.name.clone(),
+            data_type: DataType::Utf8,
+        });
+        proj_exprs.push(Expr::Column {
+            id: pos_id,
+            qualifier: None,
+            name: target.pos_field.name.clone(),
+            data_type: DataType::Int64,
+        });
+        proj_exprs.push(Expr::Column {
+            id: row_id_id,
+            qualifier: None,
+            name: row_id_field.name.clone(),
+            data_type: DataType::Int64,
+        });
+        proj_fields.push(target.file_field);
+        proj_fields.push(target.pos_field);
+        proj_fields.push(row_id_field);
+
+        for (idx, tf) in target.base_schema.fields.iter().enumerate() {
+            let expr = match assigned[idx].take() {
+                Some(e) => e,
+                None => {
+                    let src = &target_cols[idx];
+                    Expr::Column {
+                        id: src.id,
+                        qualifier: None,
+                        name: src.ir_name.clone(),
+                        data_type: src.data_type.clone(),
+                    }
+                }
+            };
+            let mut out_field = tf.clone().with_id(goose_ir::next_column_id());
+            if expr.nullable(&filtered.schema()) {
+                out_field.nullable = true;
+            }
+            proj_exprs.push(expr);
+            proj_fields.push(out_field);
+        }
+
+        let plan = LogicalPlan::Project {
+            input: Box::new(filtered),
+            exprs: proj_exprs,
+            schema: Schema::new(proj_fields),
+        };
+        Ok(SqlStatement::Update {
+            table: target.table_name,
+            file_col: target.file_col,
+            pos_col: target.pos_col,
+            row_id_col,
             plan,
             explain: None,
         })

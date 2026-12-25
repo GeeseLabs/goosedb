@@ -41,6 +41,7 @@ pub use self::staged::StagedDmlGuard;
 use self::staged::StagedIngestCtx;
 use self::staged::ingest_staged_file;
 pub use self::staged::stage_dml_batches_to_parquet;
+pub use self::staged::stage_dml_batches_with_row_ids;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;

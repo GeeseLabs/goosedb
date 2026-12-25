@@ -128,6 +128,12 @@ pub struct ExplainOptions {
 }
 
 #[derive(Debug)]
+pub struct UpdateAssignment {
+    pub column: ObjectName,
+    pub value: Expr,
+}
+
+#[derive(Debug)]
 pub enum Statement {
     Query(Box<Query>),
     Sample(SampleCall),
@@ -153,6 +159,13 @@ pub enum Statement {
     Delete {
         table: ObjectName,
         alias: Option<Ident>,
+        selection: Option<Expr>,
+    },
+    Update {
+        table: ObjectName,
+        alias: Option<Ident>,
+        assignments: Vec<UpdateAssignment>,
+        from: Vec<TableWithJoins>,
         selection: Option<Expr>,
     },
     Drop {

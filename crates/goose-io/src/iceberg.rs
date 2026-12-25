@@ -88,6 +88,7 @@ pub use dml::StagedDmlGuard;
 pub use dml::commit_iceberg_dml_catalog;
 pub use dml::commit_iceberg_dml_location;
 pub use dml::stage_dml_batches_to_parquet;
+pub use dml::stage_dml_batches_with_row_ids;
 // Share the catalog's view request and metadata types with SQL execution.
 pub use goose_iceberg_catalog::CreateViewRequest;
 pub use goose_iceberg_catalog::ReplaceViewRequest;

@@ -180,6 +180,11 @@ impl ControlPlane {
                 table,
                 explain: None,
                 ..
+            }
+            | SqlStatement::Update {
+                table,
+                explain: None,
+                ..
             } => {
                 if let Some(location) = session
                     .dml_output_location(table)
@@ -348,8 +353,10 @@ impl ControlPlane {
                 PreparedStatement::Plan(p) if p.explain.is_some_and(|o| o.format == ExplainFormat::Json)
             ) || matches!(
                 &prepared,
-                PreparedStatement::Direct(SqlStatement::Delete { explain: Some(o), .. })
-                    if o.format == ExplainFormat::Json
+                PreparedStatement::Direct(
+                    SqlStatement::Delete { explain: Some(o), .. }
+                        | SqlStatement::Update { explain: Some(o), .. }
+                ) if o.format == ExplainFormat::Json
             );
             let (mut response, post_commit) = self.execute_sql_inner(
                 job_id,

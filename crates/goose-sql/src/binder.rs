@@ -389,6 +389,14 @@ pub enum SqlStatement {
         plan: LogicalPlan,
         explain: Option<crate::ExplainOptions>,
     },
+    Update {
+        table: String,
+        file_col: String,
+        pos_col: String,
+        row_id_col: String,
+        plan: LogicalPlan,
+        explain: Option<crate::ExplainOptions>,
+    },
     DynamicPivot(Box<DynamicPivot>),
     LoadSample(Box<SampleLoadSpec>),
     Explain {
@@ -521,7 +529,8 @@ impl<'a> SqlBinder<'a> {
             SqlStatement::Query(plan)
             | SqlStatement::Sink { input: plan, .. }
             | SqlStatement::Explain { plan, .. }
-            | SqlStatement::Delete { plan, .. } => plan,
+            | SqlStatement::Delete { plan, .. }
+            | SqlStatement::Update { plan, .. } => plan,
             SqlStatement::DynamicPivot(pivot) => &mut pivot.input,
             _ => return Ok(statement),
         };
@@ -614,6 +623,19 @@ impl<'a> SqlBinder<'a> {
                 alias,
                 selection,
             } => self.bind_delete(&table, alias.as_ref(), selection.as_ref()),
+            Statement::Update {
+                table,
+                alias,
+                assignments,
+                from,
+                selection,
+            } => self.bind_update(
+                &table,
+                alias.as_ref(),
+                &assignments,
+                &from,
+                selection.as_ref(),
+            ),
             Statement::ShowViews => Ok(SqlStatement::ShowViews),
             Statement::DropView {
                 name,
@@ -768,6 +790,31 @@ impl<'a> SqlBinder<'a> {
                             table,
                             file_col,
                             pos_col,
+                            plan,
+                            explain: Some(options),
+                        })
+                    }
+                    SqlStatement::Update {
+                        table,
+                        file_col,
+                        pos_col,
+                        row_id_col,
+                        plan,
+                        ..
+                    } => {
+                        if options.analyze {
+                            exn::bail!(
+                                SqlError::invalid_sql(
+                                    "EXPLAIN ANALYZE is not supported for UPDATE statements"
+                                )
+                                .with_span(keyword)
+                            );
+                        }
+                        Ok(SqlStatement::Update {
+                            table,
+                            file_col,
+                            pos_col,
+                            row_id_col,
                             plan,
                             explain: Some(options),
                         })

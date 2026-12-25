@@ -1197,9 +1197,30 @@ impl IcebergTableSource {
     /// each live row's manifest `file_path` and 0-based file row position across both Parquet and
     /// `.goose` data files after all active delete vectors and equality deletes are applied.
     pub fn with_row_locator_columns(
+        self,
+        file_col: &str,
+        pos_col: &str,
+    ) -> exn::Result<Self, IoError> {
+        self.with_row_locator_columns_inner(file_col, pos_col, None)
+    }
+
+    /// Appends Iceberg row locator columns (`file_col`, `pos_col`) plus a nullable Iceberg v3
+    /// `_row_id` lineage column (`row_id_col`, field ID `2147483540`) so `UPDATE` and `MERGE`
+    /// preserve existing row lineage across rewrites.
+    pub fn with_row_locator_and_lineage_columns(
+        self,
+        file_col: &str,
+        pos_col: &str,
+        row_id_col: &str,
+    ) -> exn::Result<Self, IoError> {
+        self.with_row_locator_columns_inner(file_col, pos_col, Some(row_id_col))
+    }
+
+    fn with_row_locator_columns_inner(
         mut self,
         file_col: &str,
         pos_col: &str,
+        row_id_col: Option<&str>,
     ) -> exn::Result<Self, IoError> {
         use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
         use crate::iceberg::writer::POS_DELETE_POS_FIELD_ID;
@@ -1209,15 +1230,34 @@ impl IcebergTableSource {
                 "Iceberg row locator column names must be non-empty and distinct"
             ));
         }
-        for (id, name, dt, ice_ty) in [
+        let mut extras: Vec<(i32, &str, DataType, &str, bool)> = vec![
             (
                 POS_DELETE_FILE_PATH_FIELD_ID,
                 file_col,
                 DataType::Utf8,
                 "string",
+                false,
             ),
-            (POS_DELETE_POS_FIELD_ID, pos_col, DataType::Int64, "long"),
-        ] {
+            (
+                POS_DELETE_POS_FIELD_ID,
+                pos_col,
+                DataType::Int64,
+                "long",
+                false,
+            ),
+        ];
+        if let Some(rid) = row_id_col {
+            if rid.is_empty()
+                || rid.eq_ignore_ascii_case(file_col)
+                || rid.eq_ignore_ascii_case(pos_col)
+            {
+                exn::bail!(IoError::invalid_sql(
+                    "Iceberg row lineage column name must be non-empty and distinct from locator columns"
+                ));
+            }
+            extras.push((ROW_ID, rid, DataType::Int64, "long", true));
+        }
+        for (id, name, dt, ice_ty, nullable) in extras {
             if self
                 .schema
                 .fields
@@ -1232,11 +1272,11 @@ impl IcebergTableSource {
             let idx = self.schema.fields.len();
             self.schema
                 .fields
-                .push(goose_ir::Field::new(name, dt, false));
+                .push(goose_ir::Field::new(name, dt, nullable));
             self.ice_fields.push(IcebergField {
                 id,
                 name: name.into(),
-                required: true,
+                required: !nullable,
                 field_type: serde_json::json!(ice_ty),
                 doc: None,
                 initial_default: None,

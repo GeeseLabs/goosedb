@@ -225,7 +225,9 @@ impl ControlPlane {
         self.validate_statement_output(&session, &stmt)?;
         let referenced_tables = match &stmt {
             SqlStatement::DescribeTable { table_name } => session.relation_sources(table_name),
-            SqlStatement::Delete { plan, .. } => plan.referenced_tables(),
+            SqlStatement::Delete { plan, .. } | SqlStatement::Update { plan, .. } => {
+                plan.referenced_tables()
+            }
             SqlStatement::Context(command) => match command.as_ref() {
                 goose_sql::ContextStatement::Optimize {
                     target: Some(goose_sql::ContextTarget::Name(parts)),
@@ -248,19 +250,57 @@ impl ControlPlane {
                 };
                 (schema, batches, "Session context", workers_used, committed)
             }
-            SqlStatement::Delete {
-                table,
-                file_col,
-                pos_col,
-                plan,
-                explain,
-            } => {
+            dml @ (SqlStatement::Delete { .. } | SqlStatement::Update { .. }) => {
+                let (kind, label, table, file_col, pos_col, row_id_col, plan, explain) = match dml {
+                    SqlStatement::Delete {
+                        table,
+                        file_col,
+                        pos_col,
+                        plan,
+                        explain,
+                    } => (
+                        goose_dataframe::context::DmlKind::Delete,
+                        "Delete",
+                        table,
+                        file_col,
+                        pos_col,
+                        None,
+                        plan,
+                        explain,
+                    ),
+                    SqlStatement::Update {
+                        table,
+                        file_col,
+                        pos_col,
+                        row_id_col,
+                        plan,
+                        explain,
+                    } => (
+                        goose_dataframe::context::DmlKind::Update,
+                        "Update",
+                        table,
+                        file_col,
+                        pos_col,
+                        Some(row_id_col),
+                        plan,
+                        explain,
+                    ),
+                    _ => unreachable!("matched Delete or Update"),
+                };
                 let mut forked = self
                     .catalog
                     .read_session()
                     .fork_for_direct_execution(cancel.cloned());
                 let outcome = forked
-                    .execute_delete_outcome(table.clone(), file_col, pos_col, plan, explain)
+                    .execute_dml_outcome(goose_dataframe::context::DmlExecutionRequest {
+                        kind,
+                        table: table.clone(),
+                        file_col,
+                        pos_col,
+                        row_id_col,
+                        plan,
+                        explain,
+                    })
                     .map_err(|err| self.adapt_stateless_error(ControlError::from_dataframe(err)))?;
                 match outcome.output {
                     goose_dataframe::internal::SqlOutput::Explain(explain_text) => {
@@ -331,11 +371,11 @@ impl ControlPlane {
                             state.session.clear_adhoc_sources();
                             drop(state);
                             if let Err(error) = refreshed {
-                                log::warn!("DELETE committed but catalog refresh failed: {error}");
+                                log::warn!("{label} committed but catalog refresh failed: {error}");
                             }
                             self.publish_storage_changes(Some(outcome.target.location));
                         }
-                        (schema, batches, "Delete", 0, committed)
+                        (schema, batches, label, 0, committed)
                     }
                 }
             }

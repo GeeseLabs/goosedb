@@ -1422,13 +1422,10 @@ fn statements_with_invalid_targets_or_options_return_structured_errors() {
         ),
         ("INSERT INTO t", "Expected SELECT"),
         ("INSERT INTO t () VALUES ()", "Expected SELECT"),
-        (
-            "UPDATE t SET a = 1",
-            "Row-level DELETE, UPDATE and MERGE are not supported",
-        ),
+        ("UPDATE t SET a = 1", "does not have a writable sink target"),
         (
             "UPDATE t AS alias SET a = 1",
-            "Row-level DELETE, UPDATE and MERGE are not supported",
+            "does not have a writable sink target",
         ),
         (
             "DELETE FROM nonexistent WHERE a = 1",
