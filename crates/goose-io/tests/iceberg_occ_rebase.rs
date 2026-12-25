@@ -1,0 +1,477 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use goose_io::CompactionGroupOutcome;
+use goose_io::CompactionGroupTask;
+use goose_io::DataCompactionConfig;
+use goose_io::IcebergTableSource;
+use goose_io::IcebergTableWriter;
+use goose_io::TableSource;
+use goose_io::commit_data_compaction;
+use goose_io::credentials::StorageCredentials;
+use goose_io::execute_compaction_group;
+use goose_io::iceberg::DataCompactionPlan;
+use goose_io::iceberg::DmlConflictPolicy;
+use goose_io::iceberg::IcebergCommitMode;
+use goose_io::iceberg::IcebergDmlPolicy;
+use goose_io::iceberg::IcebergDmlRequest;
+use goose_io::iceberg::IcebergStagedFile;
+use goose_io::iceberg::commit_iceberg_dml_location;
+use goose_io::iceberg::compact::CompactionRun;
+use goose_io::plan_data_compaction;
+use goose_io::write_parquet_file_with_field_ids;
+use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::Field;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_vector::RowVector;
+use goose_vector::ScanPlanRequest;
+use goose_vector::Vector;
+
+fn schema() -> Schema {
+    Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, false),
+        Field::new("val", DataType::Int64, false),
+    ])
+}
+
+fn make_batch(rows: &[(i64, &str, i64)]) -> RowVector {
+    let s = Arc::new(schema());
+    let ids: Vec<ScalarValue> = rows
+        .iter()
+        .map(|(id, _, _)| ScalarValue::Int64(*id))
+        .collect();
+    let regions: Vec<ScalarValue> = rows
+        .iter()
+        .map(|(_, r, _)| ScalarValue::Utf8((*r).into()))
+        .collect();
+    let vals: Vec<ScalarValue> = rows
+        .iter()
+        .map(|(_, _, v)| ScalarValue::Int64(*v))
+        .collect();
+    RowVector::new(
+        s,
+        vec![
+            Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &regions).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
+        ],
+    )
+    .unwrap()
+}
+
+fn append_file(
+    table_dir: &Path,
+    stage_dir: &Path,
+    name: &str,
+    region: &str,
+    rows: &[(i64, &str, i64)],
+) {
+    let s = schema();
+    let staged_path = stage_dir.join(name);
+    let batch = make_batch(rows);
+    write_parquet_file_with_field_ids(&staged_path, &s, &[1, 2, 3], &[batch], 64).unwrap();
+    let bytes_written = std::fs::metadata(&staged_path).unwrap().len();
+    let mut part = HashMap::new();
+    part.insert("region".to_owned(), Some(ScalarValue::Utf8(region.into())));
+    let staged = IcebergStagedFile {
+        staged_path,
+        relative_name: name.to_owned(),
+        partition_values: part,
+        rows_written: rows.len() as u64,
+        bytes_written,
+        remote_uri: None,
+        precomputed_stats: None,
+    };
+    IcebergTableWriter::commit_parquet_files(
+        table_dir,
+        &s,
+        &["region".to_owned()],
+        &[staged],
+        IcebergCommitMode::Append,
+        3,
+    )
+    .unwrap();
+}
+
+fn locate_row(table_dir: &Path, target_id: i64) -> (i64, String, u64) {
+    let creds = StorageCredentials::default();
+    let src =
+        IcebergTableSource::open_location("t", &table_dir.to_string_lossy(), None, creds).unwrap();
+    let snap = src.current_snapshot_id().unwrap();
+    let located = src.with_row_locator_columns("__f", "__p").unwrap();
+    let (morsels, _) = located
+        .plan_morsels(ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
+    for m in morsels {
+        for batch in located.read_morsel(&m, 1024).unwrap() {
+            let b = batch.compact();
+            for r in 0..b.num_rows {
+                if b.columns[0].get_scalar(r) == ScalarValue::Int64(target_id) {
+                    let ScalarValue::Utf8(fp) = b.columns[3].get_scalar(r) else {
+                        panic!("expected file path");
+                    };
+                    let ScalarValue::Int64(pos) = b.columns[4].get_scalar(r) else {
+                        panic!("expected pos");
+                    };
+                    return (snap, fp, pos as u64);
+                }
+            }
+        }
+    }
+    panic!("row {target_id} not found");
+}
+
+fn read_ids(table_dir: &Path) -> Vec<i64> {
+    let creds = StorageCredentials::default();
+    let src =
+        IcebergTableSource::open_location("t", &table_dir.to_string_lossy(), None, creds).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
+    let mut ids = Vec::new();
+    for m in morsels {
+        for batch in src.read_morsel(&m, 1024).unwrap() {
+            let b = batch.compact();
+            for r in 0..b.num_rows {
+                let ScalarValue::Int64(id) = b.columns[0].get_scalar(r) else {
+                    panic!("expected id");
+                };
+                ids.push(id);
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids
+}
+
+fn execute_all_groups(
+    plan: &DataCompactionPlan,
+    cfg: &DataCompactionConfig,
+) -> (CompactionRun, Vec<CompactionGroupOutcome>) {
+    let run = CompactionRun::start(&plan.table_dir, true)
+        .unwrap()
+        .unwrap();
+    let outcomes = plan
+        .groups
+        .iter()
+        .map(|g| {
+            execute_compaction_group(&CompactionGroupTask {
+                table_dir: plan.table_dir.clone(),
+                table_location: plan.table_location.clone(),
+                base_metadata_location: plan.base_metadata_location.clone(),
+                storage_credentials: vec![],
+                base_snapshot_id: plan.base_snapshot_id,
+                group_id: g.group_id,
+                partition_spec_id: g.partition_spec_id,
+                input_file_paths: g.input_file_paths.clone(),
+                target_file_size_bytes: cfg.target_file_size_bytes,
+                sort_by: cfg.sort_by.clone(),
+                encoder: cfg.encoder.clone(),
+                staging_dir: run.staging_dir().to_path_buf(),
+                run_id: run.run_id().into(),
+                worker_id: 0,
+            })
+            .unwrap()
+        })
+        .collect();
+    (run, outcomes)
+}
+
+#[test]
+fn dml_serializable_rebases_over_disjoint_optimize_and_rejects_overlapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("tbl");
+    let stage = dir.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let creds = StorageCredentials::default();
+
+    // Two small files in `us` (eligible for compaction) and one file in `eu`.
+    append_file(
+        &table_dir,
+        &stage,
+        "us1.parquet",
+        "us",
+        &[(1, "us", 10), (2, "us", 20)],
+    );
+    append_file(
+        &table_dir,
+        &stage,
+        "us2.parquet",
+        "us",
+        &[(3, "us", 30), (4, "us", 40)],
+    );
+    append_file(
+        &table_dir,
+        &stage,
+        "eu1.parquet",
+        "eu",
+        &[
+            (5, "eu", 50),
+            (6, "eu", 60),
+            (7, "eu", 70),
+            (8, "eu", 80),
+            (9, "eu", 90),
+        ],
+    );
+
+    // Capture row locations at `base_snap` before background OPTIMIZE runs.
+    let (base_snap, eu_file, eu_pos) = locate_row(&table_dir, 5);
+    let (_, us_file, us_pos) = locate_row(&table_dir, 1);
+
+    // Run background OPTIMIZE compacting ONLY `us` (2 files -> 1 file; `eu` untouched).
+    let cfg = DataCompactionConfig {
+        min_input_files: 2,
+        ..Default::default()
+    };
+    let plan = plan_data_compaction(&table_dir, &cfg).unwrap();
+    assert_eq!(plan.groups.len(), 1);
+    let (_run, outcomes) = execute_all_groups(&plan, &cfg);
+    let compact_report = commit_data_compaction(&plan, outcomes).unwrap();
+    assert!(compact_report.committed);
+    assert_eq!(compact_report.files_rewritten, 2);
+
+    // 1. Overlapping Serializable DML targeting compacted `us` file MUST fail closed with
+    //    CasConflict.
+    let mut overlap_del = BTreeMap::new();
+    overlap_del.insert(us_file, vec![us_pos]);
+    let err = commit_iceberg_dml_location(
+        &table_dir.to_string_lossy(),
+        IcebergDmlRequest {
+            deleted_positions: overlap_del,
+            conflict_policy: DmlConflictPolicy::Serializable,
+            policy: IcebergDmlPolicy {
+                cow_rewrite_ratio: 1.0,
+            },
+            ..IcebergDmlRequest::new(base_snap)
+        },
+        &creds,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::CasConflict, "{err}");
+
+    // 2. Disjoint Serializable DML targeting untouched `eu` file MUST transparently rebase!
+    let mut disjoint_del = BTreeMap::new();
+    disjoint_del.insert(eu_file, vec![eu_pos]);
+    let report = commit_iceberg_dml_location(
+        &table_dir.to_string_lossy(),
+        IcebergDmlRequest {
+            deleted_positions: disjoint_del,
+            conflict_policy: DmlConflictPolicy::Serializable,
+            policy: IcebergDmlPolicy {
+                cow_rewrite_ratio: 1.0,
+            },
+            ..IcebergDmlRequest::new(base_snap)
+        },
+        &creds,
+    )
+    .unwrap();
+    assert!(report.committed);
+    assert_eq!(report.deleted_rows, 1);
+    assert_eq!(report.dv_files_written, 1);
+    assert_eq!(read_ids(&table_dir), vec![1, 2, 3, 4, 6, 7, 8, 9]);
+}
+
+#[test]
+fn dml_disjoint_rebases_over_concurrent_puffin_dv_and_rejects_same_file_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("tbl");
+    let stage = dir.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let creds = StorageCredentials::default();
+
+    append_file(
+        &table_dir,
+        &stage,
+        "us1.parquet",
+        "us",
+        &[
+            (1, "us", 10),
+            (2, "us", 20),
+            (3, "us", 30),
+            (4, "us", 40),
+            (5, "us", 50),
+        ],
+    );
+    append_file(
+        &table_dir,
+        &stage,
+        "eu1.parquet",
+        "eu",
+        &[
+            (6, "eu", 60),
+            (7, "eu", 70),
+            (8, "eu", 80),
+            (9, "eu", 90),
+            (10, "eu", 100),
+        ],
+    );
+
+    let (base_snap, us_file, us_pos_1) = locate_row(&table_dir, 1);
+    let (_, _, us_pos_2) = locate_row(&table_dir, 2);
+    let (_, eu_file, eu_pos_6) = locate_row(&table_dir, 6);
+
+    // DML-A commits a Puffin DV on `us1.parquet` row 0 (id=1).
+    let mut del_a = BTreeMap::new();
+    del_a.insert(us_file.clone(), vec![us_pos_1]);
+    let rep_a = commit_iceberg_dml_location(
+        &table_dir.to_string_lossy(),
+        IcebergDmlRequest {
+            deleted_positions: del_a,
+            policy: IcebergDmlPolicy {
+                cow_rewrite_ratio: 1.0,
+            },
+            ..IcebergDmlRequest::new(base_snap)
+        },
+        &creds,
+    )
+    .unwrap();
+    assert_eq!(rep_a.dv_files_written, 1);
+
+    // 1. Serializable DML on `eu1.parquet` from stale `base_snap` MUST still fail closed (no
+    //    phantom/skew).
+    let mut del_eu = BTreeMap::new();
+    del_eu.insert(eu_file, vec![eu_pos_6]);
+    let ser_err = commit_iceberg_dml_location(
+        &table_dir.to_string_lossy(),
+        IcebergDmlRequest {
+            deleted_positions: del_eu.clone(),
+            conflict_policy: DmlConflictPolicy::Serializable,
+            policy: IcebergDmlPolicy {
+                cow_rewrite_ratio: 1.0,
+            },
+            ..IcebergDmlRequest::new(base_snap)
+        },
+        &creds,
+    )
+    .unwrap_err();
+    assert_eq!(ser_err.code, ErrorCode::CasConflict, "{ser_err}");
+
+    // 2. Disjoint DML on SAME file (`us1.parquet` row 1) MUST fail closed with CasConflict.
+    let mut del_same_file = BTreeMap::new();
+    del_same_file.insert(us_file, vec![us_pos_2]);
+    let same_err = commit_iceberg_dml_location(
+        &table_dir.to_string_lossy(),
+        IcebergDmlRequest {
+            deleted_positions: del_same_file,
+            conflict_policy: DmlConflictPolicy::Disjoint,
+            policy: IcebergDmlPolicy {
+                cow_rewrite_ratio: 1.0,
+            },
+            ..IcebergDmlRequest::new(base_snap)
+        },
+        &creds,
+    )
+    .unwrap_err();
+    assert_eq!(same_err.code, ErrorCode::CasConflict, "{same_err}");
+
+    // 3. Disjoint DML on DIFFERENT file (`eu1.parquet`) transparently rebases and preserves BOTH
+    //    DVs!
+    let rep_b = commit_iceberg_dml_location(
+        &table_dir.to_string_lossy(),
+        IcebergDmlRequest {
+            deleted_positions: del_eu,
+            conflict_policy: DmlConflictPolicy::Disjoint,
+            policy: IcebergDmlPolicy {
+                cow_rewrite_ratio: 1.0,
+            },
+            ..IcebergDmlRequest::new(base_snap)
+        },
+        &creds,
+    )
+    .unwrap();
+    assert!(rep_b.committed);
+    assert_eq!(rep_b.dv_files_written, 1);
+    assert_eq!(read_ids(&table_dir), vec![2, 3, 4, 5, 7, 8, 9, 10]);
+}
+
+#[test]
+fn optimize_rebases_disjoint_group_and_skips_group_hit_by_concurrent_puffin_dv() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("tbl");
+    let stage = dir.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let creds = StorageCredentials::default();
+
+    // Two groups eligible for compaction: `us` (2 files) and `eu` (2 files).
+    append_file(
+        &table_dir,
+        &stage,
+        "us1.parquet",
+        "us",
+        &[(1, "us", 10), (2, "us", 20)],
+    );
+    append_file(
+        &table_dir,
+        &stage,
+        "us2.parquet",
+        "us",
+        &[(3, "us", 30), (4, "us", 40)],
+    );
+    append_file(
+        &table_dir,
+        &stage,
+        "eu1.parquet",
+        "eu",
+        &[(5, "eu", 50), (6, "eu", 60)],
+    );
+    append_file(
+        &table_dir,
+        &stage,
+        "eu2.parquet",
+        "eu",
+        &[(7, "eu", 70), (8, "eu", 80)],
+    );
+
+    let cfg = DataCompactionConfig {
+        min_input_files: 2,
+        ..Default::default()
+    };
+    let plan = plan_data_compaction(&table_dir, &cfg).unwrap();
+    assert_eq!(plan.groups.len(), 2);
+    let (_run, outcomes) = execute_all_groups(&plan, &cfg);
+
+    // Concurrent DML commits a Puffin DV on `eu1.parquet` before OPTIMIZE commits!
+    let (base_snap, eu_file, eu_pos) = locate_row(&table_dir, 5);
+    let mut del_eu = BTreeMap::new();
+    del_eu.insert(eu_file, vec![eu_pos]);
+    let dml_rep = commit_iceberg_dml_location(
+        &table_dir.to_string_lossy(),
+        IcebergDmlRequest {
+            deleted_positions: del_eu,
+            policy: IcebergDmlPolicy {
+                cow_rewrite_ratio: 1.0,
+            },
+            ..IcebergDmlRequest::new(base_snap)
+        },
+        &creds,
+    )
+    .unwrap();
+    assert_eq!(dml_rep.dv_files_written, 1);
+
+    // OPTIMIZE commits cleanly: compacts untouched `us` group, skips conflicted `eu` group,
+    // preserves DV!
+    let report = commit_data_compaction(&plan, outcomes).unwrap();
+    assert!(report.committed);
+    assert_eq!(report.groups_compacted, 1);
+    assert_eq!(report.conflicted_groups.len(), 1);
+    assert_eq!(read_ids(&table_dir), vec![1, 2, 3, 4, 6, 7, 8]);
+}
