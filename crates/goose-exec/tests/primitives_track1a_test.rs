@@ -24,7 +24,7 @@ use std::sync::Arc;
 use goose_exec::ExecutionConfig;
 use goose_exec::PhysicalPlan;
 use goose_exec::distributed::cluster::Coordinator;
-use goose_exec::primitives::span::HostBatchView;
+use goose_exec::test_utils::primitives::span::HostBatchView;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;

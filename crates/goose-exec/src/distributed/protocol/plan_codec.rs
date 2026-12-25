@@ -768,17 +768,6 @@ pub(super) fn validate_physical_plan(
             validate_physical_plan(input, next)?;
             validate_sink_spec(spec)
         }
-        PhysicalPlan::SetOperation { inputs, schema, .. } => {
-            if inputs.len() != 2 {
-                exn::bail!(DistributedError::data_corruption(
-                    "Set operation needs two inputs"
-                ));
-            }
-            for input in inputs {
-                validate_physical_plan(input, next)?;
-            }
-            validate_schema(schema)
-        }
         PhysicalPlan::Window {
             input,
             window_exprs,

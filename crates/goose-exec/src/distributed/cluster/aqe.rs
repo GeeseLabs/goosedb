@@ -108,7 +108,7 @@ fn try_collect_broadcast_subtree(
             | PhysicalPlan::AsofJoin { left, right, .. } => {
                 collect(left, completed, out) && collect(right, completed, out)
             }
-            PhysicalPlan::Union { inputs, .. } | PhysicalPlan::SetOperation { inputs, .. } => {
+            PhysicalPlan::Union { inputs, .. } => {
                 !inputs.is_empty() && inputs.iter().all(|c| collect(c, completed, out))
             }
             _ => false,

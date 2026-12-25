@@ -17,6 +17,7 @@ use std::sync::Arc;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::WorkerNode;
+use goose_exec::test_utils::ext::ExecutionConfigTestExt;
 use goose_io::StreamingParquetWriter;
 use goose_io::TableSource;
 use goose_ir::DataType;

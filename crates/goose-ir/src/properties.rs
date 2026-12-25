@@ -18,6 +18,7 @@
 mod bounds;
 mod fd;
 mod multiplicity;
+mod plan_bounds;
 mod slot;
 
 use std::borrow::Cow;
@@ -38,6 +39,17 @@ pub use bounds::widen_domain;
 pub use fd::FunctionalDep;
 pub use fd::FunctionalDepSet;
 pub use fd::MAX_FUNCTIONAL_DEPS;
+pub use plan_bounds::BoundLookup;
+pub use plan_bounds::BoundsCache;
+pub use plan_bounds::IntBound;
+#[cfg(feature = "test-utils")]
+pub use plan_bounds::bounds_test_counters;
+pub use plan_bounds::column_bounds;
+pub use plan_bounds::expr_bounds;
+#[cfg(feature = "test-utils")]
+pub use plan_bounds::filter_bounds_test_counters;
+#[cfg(feature = "test-utils")]
+pub use plan_bounds::reset_bounds_test_counters;
 pub use slot::OrderKey;
 pub use slot::SchemaSlotIndex;
 #[cfg(any(feature = "test-utils", debug_assertions))]

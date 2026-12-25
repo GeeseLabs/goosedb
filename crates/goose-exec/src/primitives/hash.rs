@@ -14,6 +14,8 @@
 
 //! Deterministic, branchless 64-bit and 128-bit hash mixers matching `LaneInst::HashMix64`.
 
+use goose_ir::runtime::SplitMix64;
+
 use crate::primitives::span::Wide128;
 
 /// Default initial hash seed for packed key hashing.
@@ -22,10 +24,7 @@ pub const DEFAULT_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 /// Deterministic 64-bit avalanche mixer (SplitMix64 finalizer).
 #[inline(always)]
 pub const fn hash_mix64(value: u64, seed: u64) -> u64 {
-    let mut z = value.wrapping_add(seed);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
+    SplitMix64::mix(value.wrapping_add(seed).wrapping_sub(DEFAULT_HASH_SEED))
 }
 
 /// Deterministic 128-bit hash mixer folding `(lo, hi)` into one 64-bit hash.

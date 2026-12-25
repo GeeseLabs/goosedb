@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_ir::LogicalPlan;
+use goose_ir::LogicalPlan as L;
 use goose_ir::StatisticsProvider;
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
@@ -27,6 +28,7 @@ use super::ExecutionProfile;
 use super::ExecutionProfileNode;
 use super::ProfileHashAggMode;
 use super::ProfileOperatorKind;
+use super::ProfileOperatorKind as K;
 use crate::planner::ScanPruning;
 
 /// Compare actual and estimated rows only when the operator and its input relations
@@ -46,7 +48,6 @@ type Key = (ProfileOperatorKind, Vec<usize>);
 // Intern row-changing subtrees. A partial aggregate pushed below a join changes
 // the input of that join, even when the same tables occur on both sides.
 pub fn output_domain(domains: &mut HashMap<Key, usize>, key: &Key) -> usize {
-    use ProfileOperatorKind as K;
     if let ([child], K::Sort | K::Project | K::ExchangeSource { .. } | K::ShuffleExchange) =
         (key.1.as_slice(), &key.0)
     {
@@ -119,8 +120,6 @@ impl CardinalityProfile {
         rows: &LogicalCardinalities<'_>,
         scans: &HashMap<&str, usize>,
     ) -> usize {
-        use LogicalPlan as L;
-        use ProfileOperatorKind as K;
         let mut sources: Vec<_> = p
             .children()
             .into_iter()
@@ -204,25 +203,7 @@ impl CardinalityProfile {
             L::Join {
                 left,
                 right,
-                kind: goose_ir::JoinKind::Regular(_),
-                condition,
-                ..
-            } => {
-                let (on, filter) = goose_ir::split_join_condition(
-                    condition.as_ref(),
-                    &left.schema_ref(),
-                    &right.schema_ref(),
-                );
-                on.iter()
-                    .map(|(l, r)| format!("{l} = {r}"))
-                    .chain(filter.iter().map(ToString::to_string))
-                    .collect::<Vec<_>>()
-                    .join(" AND ")
-            }
-            L::Join {
-                left,
-                right,
-                kind: goose_ir::JoinKind::MarkIn(spec),
+                kind: goose_ir::JoinKind::Regular(_) | goose_ir::JoinKind::MarkIn(_),
                 condition,
                 ..
             } => {
@@ -231,7 +212,13 @@ impl CardinalityProfile {
                     &left.schema_ref(),
                     &right.schema_ref(),
                 );
-                on.push((spec.left_expr.clone(), spec.right_expr.clone()));
+                if let L::Join {
+                    kind: goose_ir::JoinKind::MarkIn(spec),
+                    ..
+                } = p
+                {
+                    on.push((spec.left_expr.clone(), spec.right_expr.clone()));
+                }
                 on.iter()
                     .map(|(l, r)| format!("{l} = {r}"))
                     .chain(filter.iter().map(ToString::to_string))
@@ -406,7 +393,6 @@ pub fn observed<'a>(
     domains: &mut HashMap<Key, usize>,
     pushed_filters: &HashSet<Key>,
 ) -> usize {
-    use ProfileOperatorKind as K;
     let mut children: Vec<_> = node
         .children
         .iter()

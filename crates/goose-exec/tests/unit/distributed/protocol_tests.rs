@@ -17,7 +17,7 @@ use std::sync::Arc;
 use goose_exec::ProfileHashAggMode;
 use goose_exec::ProfileOperatorKind;
 use goose_exec::ProfileRuntimeFilterMeta;
-use goose_exec::config::StageSplitPolicy;
+use goose_exec::distributed::dispatch::StageSplitPolicy;
 use goose_exec::metrics::ExecutionProfileNode;
 use goose_exec::test_utils::ext::*;
 
@@ -2390,9 +2390,9 @@ fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
 
 #[test]
 fn typed_key_range_and_composite_bloom_wire_roundtrip_and_compaction() {
-    use goose_exec::config::StageScanBloom;
-    use goose_exec::config::WorkLeaseSpec;
-    use goose_exec::config::WorkLeaseUnitKind;
+    use goose_exec::distributed::dispatch::StageScanBloom;
+    use goose_exec::distributed::dispatch::WorkLeaseSpec;
+    use goose_exec::distributed::dispatch::WorkLeaseUnitKind;
     use goose_exec::distributed::runtime_filter_codec::compact_key_range_for_wire;
     use goose_ir::ScalarValue;
     use goose_ir::hash::hash_bytes;

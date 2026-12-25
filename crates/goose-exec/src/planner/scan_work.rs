@@ -25,12 +25,23 @@
 //! Both are priced from resident metadata only. Whenever the evidence is missing, or the engine
 //! would not apply the effect, the scan keeps its full input size.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::Schema;
+use goose_ir::TableScanSpec;
 use goose_ir::properties::column_slot;
 use goose_ir::stats::cardinality as rows;
 use goose_vector::BloomFilter;
+use goose_vector::TableSource;
 
+use super::cardinality;
+use super::estimate_scan_work_with_stats;
 use super::size::PlanSizer;
-use super::*;
 
 /// Below this spread a storage unit holds a narrow slice of the key domain, so probe rows do not
 /// arrive in an order that is independent of the key.

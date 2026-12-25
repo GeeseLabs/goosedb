@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Power-of-two flat linear-probing open-addressing hash tables (`OpenAddrTable64`
-//! and `OpenAddrTable128`) with zero pointer chains (`next: Vec<u32>`).
+//! Power-of-two flat linear-probing open-addressing hash tables ([`OpenAddrTable`],
+//! aliased as [`OpenAddrTable64`] and [`OpenAddrTable128`]) with zero pointer chains.
 //!
-//! The probe primitives [`open_addr_probe_64`] and [`open_addr_probe_128`] are strictly
-//! side-effect-free with respect to heap allocation and `MemoryPool` accounting: they
-//! operate purely on caller-owned bounded slices and return `needs_grow = true` when
-//! the table reaches its load-factor ceiling so the outer host driver can reserve
-//! memory and grow (or spill) cleanly.
+//! The generic probe primitive [`open_addr_probe`] is strictly side-effect-free with
+//! respect to heap allocation and `MemoryPool` accounting: it operates purely on
+//! caller-owned bounded slices and returns `needs_grow = true` when the table reaches
+//! its load-factor ceiling so the outer host driver can reserve memory and grow (or
+//! spill) cleanly.
 
 use crate::primitives::span::Wide128;
 
@@ -29,7 +29,7 @@ pub const EMPTY_SLOT: u32 = u32::MAX;
 /// Minimum power-of-two slot table capacity.
 pub const MIN_TABLE_SLOTS: usize = 64;
 
-/// Result of one bounded [`open_addr_probe_64`] / [`open_addr_probe_128`] call.
+/// Result of one bounded [`open_addr_probe`] call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbeOutcome {
     /// Number of input entries resolved into `out_gids[..processed]`.
@@ -53,90 +53,97 @@ pub const fn max_groups_for_slots(num_slots: usize) -> u32 {
     }
 }
 
-/// Side-effect-free flat linear-probing open-addressing probe for 64-bit keys.
+/// Mutable table slices passed to [`open_addr_probe`].
+pub struct ProbeState<'a, K> {
+    pub slots: &'a mut [u32],
+    pub keys_store: &'a mut [K],
+    pub hashes_store: &'a mut [u64],
+    pub num_groups: &'a mut u32,
+    pub max_groups: u32,
+    pub null_group: &'a mut Option<u32>,
+}
+
+/// Bounded input batch passed to [`open_addr_probe`].
+#[derive(Clone, Copy)]
+pub struct ProbeInput<'a, K> {
+    pub keys: &'a [K],
+    pub hashes: &'a [u64],
+    pub valid_mask: Option<u64>,
+}
+
+/// Side-effect-free flat linear-probing open-addressing probe for packed fixed-width keys.
 ///
 /// Writes dense group IDs into `out_gids[..processed]`. Never allocates or touches
-/// `MemoryPool`. If `in_valid` is `Some(words)`, bit `i` of `words` indicates whether
-/// `in_keys[i]` is non-null (null keys map to `null_group`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Side-effect-free probe primitive takes caller-owned bounded slices directly across the kernel boundary"
-)]
+/// `MemoryPool`. When `input.valid_mask` is `Some(bits)`, bit `i` indicates whether
+/// `input.keys[i]` is non-null (null keys map to `state.null_group`).
 #[inline]
-pub fn open_addr_probe_64(
-    slots: &mut [u32],
-    keys_store: &mut [u64],
-    hashes_store: &mut [u64],
-    num_groups: &mut u32,
-    max_groups: u32,
-    null_group: &mut Option<u32>,
-    in_keys: &[u64],
-    in_hashes: &[u64],
-    in_valid_mask: Option<u64>,
+pub fn open_addr_probe<K: Copy + Eq + Default>(
+    state: ProbeState<'_, K>,
+    input: ProbeInput<'_, K>,
     out_gids: &mut [u32],
 ) -> ProbeOutcome {
-    let n = in_keys.len();
+    let n = input.keys.len();
     assert!(
-        slots.len() >= 2 && slots.len().is_power_of_two(),
-        "open_addr_probe_64 requires power-of-two slot capacity >= 2"
+        state.slots.len() >= 2 && state.slots.len().is_power_of_two(),
+        "open_addr_probe requires power-of-two slot capacity >= 2"
     );
-    if in_valid_mask.is_some() {
+    if input.valid_mask.is_some() {
         assert!(
             n <= 64,
-            "open_addr_probe_64 with 64-bit validity mask requires in_keys.len() <= 64"
+            "open_addr_probe with 64-bit validity mask requires keys.len() <= 64"
         );
     }
-    debug_assert!(in_hashes.len() >= n && out_gids.len() >= n);
-    debug_assert!(keys_store.len() >= max_groups as usize);
-    debug_assert!(hashes_store.len() >= max_groups as usize);
+    debug_assert!(input.hashes.len() >= n && out_gids.len() >= n);
+    debug_assert!(state.keys_store.len() >= state.max_groups as usize);
+    debug_assert!(state.hashes_store.len() >= state.max_groups as usize);
 
-    let mask = slots.len() - 1;
-    let start_groups = *num_groups;
+    let mask = state.slots.len() - 1;
+    let start_groups = *state.num_groups;
 
-    if let Some(valid_mask) = in_valid_mask {
+    if let Some(valid_mask) = input.valid_mask {
         for i in 0..n {
             if ((valid_mask >> i) & 1) == 0 {
-                if let Some(gid) = *null_group {
+                if let Some(gid) = *state.null_group {
                     out_gids[i] = gid;
                     continue;
                 }
-                if *num_groups >= max_groups {
+                if *state.num_groups >= state.max_groups {
                     return ProbeOutcome {
                         processed: i,
-                        inserted: *num_groups - start_groups,
+                        inserted: *state.num_groups - start_groups,
                         needs_grow: true,
                     };
                 }
-                let gid = *num_groups;
-                *num_groups = gid + 1;
-                keys_store[gid as usize] = 0;
-                hashes_store[gid as usize] = 0;
-                *null_group = Some(gid);
+                let gid = *state.num_groups;
+                *state.num_groups = gid + 1;
+                state.keys_store[gid as usize] = K::default();
+                state.hashes_store[gid as usize] = 0;
+                *state.null_group = Some(gid);
                 out_gids[i] = gid;
                 continue;
             }
-            let k = in_keys[i];
-            let h = in_hashes[i];
+            let k = input.keys[i];
+            let h = input.hashes[i];
             let mut pos = (h as usize) & mask;
             loop {
-                let existing = slots[pos];
+                let existing = state.slots[pos];
                 if existing == EMPTY_SLOT {
-                    if *num_groups >= max_groups {
+                    if *state.num_groups >= state.max_groups {
                         return ProbeOutcome {
                             processed: i,
-                            inserted: *num_groups - start_groups,
+                            inserted: *state.num_groups - start_groups,
                             needs_grow: true,
                         };
                     }
-                    let gid = *num_groups;
-                    *num_groups = gid + 1;
-                    slots[pos] = gid;
-                    keys_store[gid as usize] = k;
-                    hashes_store[gid as usize] = h;
+                    let gid = *state.num_groups;
+                    *state.num_groups = gid + 1;
+                    state.slots[pos] = gid;
+                    state.keys_store[gid as usize] = k;
+                    state.hashes_store[gid as usize] = h;
                     out_gids[i] = gid;
                     break;
                 }
-                if keys_store[existing as usize] == k {
+                if state.keys_store[existing as usize] == k {
                     out_gids[i] = existing;
                     break;
                 }
@@ -145,28 +152,28 @@ pub fn open_addr_probe_64(
         }
     } else {
         for i in 0..n {
-            let k = in_keys[i];
-            let h = in_hashes[i];
+            let k = input.keys[i];
+            let h = input.hashes[i];
             let mut pos = (h as usize) & mask;
             loop {
-                let existing = slots[pos];
+                let existing = state.slots[pos];
                 if existing == EMPTY_SLOT {
-                    if *num_groups >= max_groups {
+                    if *state.num_groups >= state.max_groups {
                         return ProbeOutcome {
                             processed: i,
-                            inserted: *num_groups - start_groups,
+                            inserted: *state.num_groups - start_groups,
                             needs_grow: true,
                         };
                     }
-                    let gid = *num_groups;
-                    *num_groups = gid + 1;
-                    slots[pos] = gid;
-                    keys_store[gid as usize] = k;
-                    hashes_store[gid as usize] = h;
+                    let gid = *state.num_groups;
+                    *state.num_groups = gid + 1;
+                    state.slots[pos] = gid;
+                    state.keys_store[gid as usize] = k;
+                    state.hashes_store[gid as usize] = h;
                     out_gids[i] = gid;
                     break;
                 }
-                if keys_store[existing as usize] == k {
+                if state.keys_store[existing as usize] == k {
                     out_gids[i] = existing;
                     break;
                 }
@@ -177,123 +184,34 @@ pub fn open_addr_probe_64(
 
     ProbeOutcome {
         processed: n,
-        inserted: *num_groups - start_groups,
+        inserted: *state.num_groups - start_groups,
         needs_grow: false,
     }
 }
 
-/// Side-effect-free flat linear-probing open-addressing probe for 128-bit [`Wide128`] keys.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Side-effect-free 128-bit probe primitive takes caller-owned bounded slices directly across the kernel boundary"
-)]
-#[inline]
-pub fn open_addr_probe_128(
-    slots: &mut [u32],
-    keys_store: &mut [Wide128],
-    hashes_store: &mut [u64],
-    num_groups: &mut u32,
-    max_groups: u32,
-    null_group: &mut Option<u32>,
-    in_keys: &[Wide128],
-    in_hashes: &[u64],
-    in_valid_mask: Option<u64>,
-    out_gids: &mut [u32],
-) -> ProbeOutcome {
-    let n = in_keys.len();
-    assert!(
-        slots.len() >= 2 && slots.len().is_power_of_two(),
-        "open_addr_probe_128 requires power-of-two slot capacity >= 2"
-    );
-    if in_valid_mask.is_some() {
-        assert!(
-            n <= 64,
-            "open_addr_probe_128 with 64-bit validity mask requires in_keys.len() <= 64"
-        );
-    }
-    debug_assert!(in_hashes.len() >= n && out_gids.len() >= n);
-    debug_assert!(keys_store.len() >= max_groups as usize);
-    debug_assert!(hashes_store.len() >= max_groups as usize);
-
-    let mask = slots.len() - 1;
-    let start_groups = *num_groups;
-
-    for i in 0..n {
-        if let Some(valid_mask) = in_valid_mask
-            && ((valid_mask >> i) & 1) == 0
-        {
-            if let Some(gid) = *null_group {
-                out_gids[i] = gid;
-                continue;
-            }
-            if *num_groups >= max_groups {
-                return ProbeOutcome {
-                    processed: i,
-                    inserted: *num_groups - start_groups,
-                    needs_grow: true,
-                };
-            }
-            let gid = *num_groups;
-            *num_groups = gid + 1;
-            keys_store[gid as usize] = Wide128::ZERO;
-            hashes_store[gid as usize] = 0;
-            *null_group = Some(gid);
-            out_gids[i] = gid;
-            continue;
-        }
-        let k = in_keys[i];
-        let h = in_hashes[i];
-        let mut pos = (h as usize) & mask;
-        loop {
-            let existing = slots[pos];
-            if existing == EMPTY_SLOT {
-                if *num_groups >= max_groups {
-                    return ProbeOutcome {
-                        processed: i,
-                        inserted: *num_groups - start_groups,
-                        needs_grow: true,
-                    };
-                }
-                let gid = *num_groups;
-                *num_groups = gid + 1;
-                slots[pos] = gid;
-                keys_store[gid as usize] = k;
-                hashes_store[gid as usize] = h;
-                out_gids[i] = gid;
-                break;
-            }
-            if keys_store[existing as usize] == k {
-                out_gids[i] = existing;
-                break;
-            }
-            pos = (pos + 1) & mask;
-        }
-    }
-
-    ProbeOutcome {
-        processed: n,
-        inserted: *num_groups - start_groups,
-        needs_grow: false,
-    }
-}
-
-/// Host-managed power-of-two flat open-addressing table for `u64` packed keys.
-pub struct OpenAddrTable64 {
+/// Host-managed power-of-two flat open-addressing table for packed fixed-width keys.
+pub struct OpenAddrTable<K> {
     pub slots: Vec<u32>,
-    pub keys: Vec<u64>,
+    pub keys: Vec<K>,
     pub hashes: Vec<u64>,
     pub num_groups: u32,
     pub max_groups: u32,
     pub null_group: Option<u32>,
 }
 
-impl OpenAddrTable64 {
+/// Flat open-addressing hash table for `u64` packed keys.
+pub type OpenAddrTable64 = OpenAddrTable<u64>;
+
+/// Flat open-addressing hash table for [`Wide128`] packed keys.
+pub type OpenAddrTable128 = OpenAddrTable<Wide128>;
+
+impl<K: Copy + Eq + Default> OpenAddrTable<K> {
     pub fn with_slot_capacity(initial_slots: usize) -> Self {
         let cap = initial_slots.max(MIN_TABLE_SLOTS).next_power_of_two();
         let max_groups = max_groups_for_slots(cap);
         Self {
             slots: vec![EMPTY_SLOT; cap],
-            keys: vec![0u64; max_groups as usize],
+            keys: vec![K::default(); max_groups as usize],
             hashes: vec![0u64; max_groups as usize],
             num_groups: 0,
             max_groups,
@@ -307,14 +225,9 @@ impl OpenAddrTable64 {
     }
 
     #[inline]
-    pub fn active_keys(&self) -> &[u64] {
-        &self.keys[..self.num_groups as usize]
-    }
-
-    #[inline]
     pub fn approx_memory_bytes(&self) -> usize {
         self.slots.capacity() * size_of::<u32>()
-            + self.keys.capacity() * size_of::<u64>()
+            + self.keys.capacity() * size_of::<K>()
             + self.hashes.capacity() * size_of::<u64>()
     }
 
@@ -323,7 +236,8 @@ impl OpenAddrTable64 {
     pub fn next_grow_delta_bytes(&self) -> usize {
         let next_slots = self.slots.len().saturating_mul(2);
         let next_max = max_groups_for_slots(next_slots) as usize;
-        let next_total = next_slots * size_of::<u32>() + next_max * (size_of::<u64>() * 2);
+        let next_total =
+            next_slots * size_of::<u32>() + next_max * (size_of::<K>() + size_of::<u64>());
         next_total.saturating_sub(self.approx_memory_bytes())
     }
 
@@ -346,7 +260,7 @@ impl OpenAddrTable64 {
             new_slots[pos] = gid as u32;
         }
         self.slots = new_slots;
-        self.keys.resize(next_max as usize, 0);
+        self.keys.resize(next_max as usize, K::default());
         self.hashes.resize(next_max as usize, 0);
         self.max_groups = next_max;
     }
@@ -354,145 +268,26 @@ impl OpenAddrTable64 {
     #[inline]
     pub fn probe_bounded(
         &mut self,
-        in_keys: &[u64],
+        in_keys: &[K],
         in_hashes: &[u64],
         in_valid_mask: Option<u64>,
         out_gids: &mut [u32],
     ) -> ProbeOutcome {
-        open_addr_probe_64(
-            &mut self.slots,
-            &mut self.keys,
-            &mut self.hashes,
-            &mut self.num_groups,
-            self.max_groups,
-            &mut self.null_group,
-            in_keys,
-            in_hashes,
-            in_valid_mask,
+        open_addr_probe(
+            ProbeState {
+                slots: &mut self.slots,
+                keys_store: &mut self.keys,
+                hashes_store: &mut self.hashes,
+                num_groups: &mut self.num_groups,
+                max_groups: self.max_groups,
+                null_group: &mut self.null_group,
+            },
+            ProbeInput {
+                keys: in_keys,
+                hashes: in_hashes,
+                valid_mask: in_valid_mask,
+            },
             out_gids,
         )
-    }
-
-    /// Inserts or looks up a single key, growing automatically (used during table merges).
-    #[inline]
-    pub fn insert_one(&mut self, key: u64, hash: u64, is_null: bool) -> u32 {
-        loop {
-            let mut gid = [0u32; 1];
-            let vmask = is_null.then_some(0u64);
-            let out = self.probe_bounded(&[key], &[hash], vmask, &mut gid);
-            if !out.needs_grow {
-                return gid[0];
-            }
-            self.grow();
-        }
-    }
-}
-
-/// Host-managed power-of-two flat open-addressing table for `Wide128` packed keys.
-pub struct OpenAddrTable128 {
-    pub slots: Vec<u32>,
-    pub keys: Vec<Wide128>,
-    pub hashes: Vec<u64>,
-    pub num_groups: u32,
-    pub max_groups: u32,
-    pub null_group: Option<u32>,
-}
-
-impl OpenAddrTable128 {
-    pub fn with_slot_capacity(initial_slots: usize) -> Self {
-        let cap = initial_slots.max(MIN_TABLE_SLOTS).next_power_of_two();
-        let max_groups = max_groups_for_slots(cap);
-        Self {
-            slots: vec![EMPTY_SLOT; cap],
-            keys: vec![Wide128::ZERO; max_groups as usize],
-            hashes: vec![0u64; max_groups as usize],
-            num_groups: 0,
-            max_groups,
-            null_group: None,
-        }
-    }
-
-    #[inline]
-    pub fn num_groups(&self) -> usize {
-        self.num_groups as usize
-    }
-
-    #[inline]
-    pub fn active_keys(&self) -> &[Wide128] {
-        &self.keys[..self.num_groups as usize]
-    }
-
-    #[inline]
-    pub fn approx_memory_bytes(&self) -> usize {
-        self.slots.capacity() * size_of::<u32>()
-            + self.keys.capacity() * size_of::<Wide128>()
-            + self.hashes.capacity() * size_of::<u64>()
-    }
-
-    #[inline]
-    pub fn next_grow_delta_bytes(&self) -> usize {
-        let next_slots = self.slots.len().saturating_mul(2);
-        let next_max = max_groups_for_slots(next_slots) as usize;
-        let next_total =
-            next_slots * size_of::<u32>() + next_max * (size_of::<Wide128>() + size_of::<u64>());
-        next_total.saturating_sub(self.approx_memory_bytes())
-    }
-
-    pub fn grow(&mut self) {
-        let next_slots = self.slots.len().saturating_mul(2);
-        let next_max = max_groups_for_slots(next_slots);
-        let mut new_slots = vec![EMPTY_SLOT; next_slots];
-        let mask = next_slots - 1;
-        let ng = self.num_groups as usize;
-        for gid in 0..ng {
-            if self.null_group == Some(gid as u32) {
-                continue;
-            }
-            let h = self.hashes[gid];
-            let mut pos = (h as usize) & mask;
-            while new_slots[pos] != EMPTY_SLOT {
-                pos = (pos + 1) & mask;
-            }
-            new_slots[pos] = gid as u32;
-        }
-        self.slots = new_slots;
-        self.keys.resize(next_max as usize, Wide128::ZERO);
-        self.hashes.resize(next_max as usize, 0);
-        self.max_groups = next_max;
-    }
-
-    #[inline]
-    pub fn probe_bounded(
-        &mut self,
-        in_keys: &[Wide128],
-        in_hashes: &[u64],
-        in_valid_mask: Option<u64>,
-        out_gids: &mut [u32],
-    ) -> ProbeOutcome {
-        open_addr_probe_128(
-            &mut self.slots,
-            &mut self.keys,
-            &mut self.hashes,
-            &mut self.num_groups,
-            self.max_groups,
-            &mut self.null_group,
-            in_keys,
-            in_hashes,
-            in_valid_mask,
-            out_gids,
-        )
-    }
-
-    #[inline]
-    pub fn insert_one(&mut self, key: Wide128, hash: u64, is_null: bool) -> u32 {
-        loop {
-            let mut gid = [0u32; 1];
-            let vmask = is_null.then_some(0u64);
-            let out = self.probe_bounded(&[key], &[hash], vmask, &mut gid);
-            if !out.needs_grow {
-                return gid[0];
-            }
-            self.grow();
-        }
     }
 }

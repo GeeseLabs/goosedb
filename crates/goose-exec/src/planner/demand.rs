@@ -21,9 +21,7 @@
 //! inflated unpruned join schemas.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 
-use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::JoinKind;
 use goose_ir::LogicalPlan;
@@ -61,24 +59,6 @@ impl ColumnDemand {
             .map(Vec::as_slice)
     }
 
-    /// Bound [`ColumnId`]s demanded from `(plan_id, scope)` against `schema`.
-    pub fn demanded_column_ids(
-        &self,
-        plan_id: PlanId,
-        scope: ScopeId,
-        schema: &Schema,
-    ) -> HashSet<ColumnId> {
-        let mut out = HashSet::new();
-        if let Some(mask) = self.demanded_slots(plan_id, scope) {
-            for (field, &kept) in schema.fields.iter().zip(mask) {
-                if kept && field.column_id().is_bound() {
-                    out.insert(field.column_id());
-                }
-            }
-        }
-        out
-    }
-
     /// Nominal row byte width of only the demanded output columns of `(plan_id, scope)`.
     pub fn demanded_row_bytes(
         &self,
@@ -102,6 +82,7 @@ impl ColumnDemand {
 
     /// Demanded `(left_slots, right_slots)` output projection for a `LogicalPlan::Join`,
     /// returning `None` when all output columns are demanded (no pruning needed).
+    #[cfg(feature = "test-utils")]
     pub fn join_output_projection(
         &self,
         join_plan: &LogicalPlan,
@@ -139,13 +120,6 @@ impl ColumnDemand {
             }
         }
         Some((left_slots, right_slots))
-    }
-
-    /// Export a scope-agnostic `PlanId -> pruned_schema_ratio` map (`(demanded_bytes, full_bytes)`)
-    /// for every pruned node where `demanded_bytes < full_bytes`, keyed by logical plan pointer
-    /// or `PlanId` for fast `PlanSizer` queries.
-    pub fn demanded_widths_by_plan(&self) -> &HashMap<PlanId, Vec<bool>> {
-        &self.by_plan
     }
 
     fn record_mask(&mut self, plan_id: PlanId, scope: ScopeId, incoming: &[bool]) {

@@ -13,11 +13,26 @@
 // limitations under the License.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
+use goose_ir::BinaryOp;
+use goose_ir::ColumnId;
+use goose_ir::DataType;
+use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::ScalarFunc;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
 use goose_ir::UnaryOp;
+use goose_vector::FlatVector;
+use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
+use goose_vector::Vector;
 
-use super::*;
+use super::CompileHints;
+use super::CompiledProgram;
+use super::eval;
+use crate::ExecError;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BoundSlot {
@@ -34,35 +49,38 @@ impl BoundSlot {
     }
 }
 
+fn node_computes_decimal(node: &Expr) -> bool {
+    let touches_decimal = matches!(node.get_type(), DataType::Decimal(..));
+    match node {
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } => {
+            !op.is_comparison()
+                && !op.is_distinct_comparison()
+                && !op.is_logical()
+                && (touches_decimal
+                    || matches!(left.get_type(), DataType::Decimal(..))
+                    || matches!(right.get_type(), DataType::Decimal(..)))
+        }
+        Expr::UnaryExpr { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::TryCast { expr: inner, .. } => {
+            touches_decimal || matches!(inner.get_type(), DataType::Decimal(..))
+        }
+        Expr::ScalarFunction { args, .. } => {
+            touches_decimal
+                || args
+                    .iter()
+                    .any(|a| matches!(a.get_type(), DataType::Decimal(..)))
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn expr_may_compute_decimal(expr: &Expr) -> bool {
     let mut found = false;
     expr.any_expr(&mut |node| {
-        let touches_decimal = matches!(node.get_type(), DataType::Decimal(..));
-        let is_compute = match node {
-            Expr::BinaryExpr {
-                left, op, right, ..
-            } => {
-                !op.is_comparison()
-                    && !op.is_distinct_comparison()
-                    && !op.is_logical()
-                    && (touches_decimal
-                        || matches!(left.get_type(), DataType::Decimal(..))
-                        || matches!(right.get_type(), DataType::Decimal(..)))
-            }
-            Expr::UnaryExpr { expr: inner, .. }
-            | Expr::Cast { expr: inner, .. }
-            | Expr::TryCast { expr: inner, .. } => {
-                touches_decimal || matches!(inner.get_type(), DataType::Decimal(..))
-            }
-            Expr::ScalarFunction { args, .. } => {
-                touches_decimal
-                    || args
-                        .iter()
-                        .any(|a| matches!(a.get_type(), DataType::Decimal(..)))
-            }
-            _ => false,
-        };
-        if is_compute {
+        if node_computes_decimal(node) {
             found = true;
             return true;
         }
@@ -166,33 +184,7 @@ pub(super) fn collect_decimal_compute_slots(
         }
         return;
     }
-    let touches_decimal = matches!(expr.get_type(), DataType::Decimal(..));
-    let node_is_compute = match expr {
-        Expr::BinaryExpr {
-            left, op, right, ..
-        } => {
-            !op.is_comparison()
-                && !op.is_distinct_comparison()
-                && !op.is_logical()
-                && (touches_decimal
-                    || matches!(left.get_type(), DataType::Decimal(..))
-                    || matches!(right.get_type(), DataType::Decimal(..)))
-        }
-        Expr::UnaryExpr { expr: inner, .. } => {
-            touches_decimal || matches!(inner.get_type(), DataType::Decimal(..))
-        }
-        Expr::Cast { expr: inner, .. } | Expr::TryCast { expr: inner, .. } => {
-            touches_decimal || matches!(inner.get_type(), DataType::Decimal(..))
-        }
-        Expr::ScalarFunction { args, .. } => {
-            touches_decimal
-                || args
-                    .iter()
-                    .any(|a| matches!(a.get_type(), DataType::Decimal(..)))
-        }
-        _ => false,
-    };
-    let next_in_compute = in_decimal_compute || node_is_compute;
+    let next_in_compute = in_decimal_compute || node_computes_decimal(expr);
     expr.any_child(|child| {
         collect_decimal_compute_slots(child, schema, next_in_compute, out);
         false
@@ -690,46 +682,6 @@ pub(super) fn collect_bound_slots(
     Ok(())
 }
 
-fn check_native_decimal_precision(
-    col: &Vector,
-    p: u8,
-    s: i8,
-    slot: usize,
-) -> exn::Result<(), ExecError> {
-    let limit = 10_u128.pow(u32::from(p));
-    match col {
-        Vector::Flat(FlatVector::Decimal128 { values, nulls, .. }) => {
-            for (i, &v) in values.as_slice().iter().enumerate() {
-                if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                    continue;
-                }
-                if v.unsigned_abs() >= limit {
-                    exn::bail!(ExecError::overflow(format!(
-                        "Decimal value at input slot {slot} overflows DECIMAL({p},{s})"
-                    )));
-                }
-            }
-            Ok(())
-        }
-        Vector::Constant(c) => match *c.value() {
-            ScalarValue::Decimal128(v, ..) => {
-                if v.unsigned_abs() >= limit {
-                    exn::bail!(ExecError::overflow(format!(
-                        "Decimal value at input slot {slot} overflows DECIMAL({p},{s})"
-                    )));
-                }
-                Ok(())
-            }
-            ScalarValue::Null(DataType::Decimal(..)) => Ok(()),
-            _ => Ok(()),
-        },
-        Vector::Dictionary(dict) => {
-            check_native_decimal_precision(&dict.values.to_vector(), p, s, slot)
-        }
-        _ => Ok(()),
-    }
-}
-
 /// Matches native physical columns and `expr_eval`'s physical narrow-decimal widening
 /// (`Flat(Int64)`, `Constant(Int64)`, or `Dictionary` backed directly by `Flat(Int64)`), enforcing
 /// decimal coefficient precision bounds on both native and narrow storage so out-of-range inputs
@@ -739,55 +691,25 @@ fn validate_physical_column(
     expected: &DataType,
     slot: usize,
 ) -> exn::Result<(), ExecError> {
-    if col.data_type() == *expected {
-        if let DataType::Decimal(p, s) = *expected {
-            check_native_decimal_precision(col, p, s, slot)?;
-        }
-        return Ok(());
+    if !physical_type_compatible(col, expected) {
+        exn::bail!(ExecError::type_mismatch(format!(
+            "Expected physical vector compatible with {expected} at input slot {slot}, got {}",
+            col.data_type()
+        )));
     }
-    if let DataType::Decimal(p @ 1..=18, s) = *expected {
-        let limit = 10_u64.pow(u32::from(p));
-        let check_slice = |values: &[i64], nulls: Option<&goose_vector::Bitmap>| {
-            for (i, &v) in values.iter().enumerate() {
-                if nulls.is_some_and(|n| !n.is_set(i)) {
-                    continue;
-                }
-                if v.unsigned_abs() >= limit {
-                    exn::bail!(ExecError::overflow(format!(
-                        "Narrow decimal value at input slot {slot} overflows DECIMAL({p},{s})"
-                    )));
-                }
-            }
-            Ok(())
+    if let DataType::Decimal(p, s) = *expected
+        && !decimal_column_within_precision(col, p)
+    {
+        let kind = if col.data_type() == *expected {
+            "Decimal"
+        } else {
+            "Narrow decimal"
         };
-        match col {
-            Vector::Flat(FlatVector::Int64 { values, nulls }) => {
-                return check_slice(values.as_slice(), nulls.as_ref());
-            }
-            Vector::Constant(c) => match *c.value() {
-                ScalarValue::Int64(v) => {
-                    if v.unsigned_abs() >= limit {
-                        exn::bail!(ExecError::overflow(format!(
-                            "Narrow decimal value at input slot {slot} overflows DECIMAL({p},{s})"
-                        )));
-                    }
-                    return Ok(());
-                }
-                ScalarValue::Null(DataType::Int64) => return Ok(()),
-                _ => {}
-            },
-            Vector::Dictionary(dict) => {
-                if let FlatVector::Int64 { values, nulls } = dict.values.as_ref() {
-                    return check_slice(values.as_slice(), nulls.as_ref());
-                }
-            }
-            _ => {}
-        }
+        exn::bail!(ExecError::overflow(format!(
+            "{kind} value at input slot {slot} overflows DECIMAL({p},{s})"
+        )));
     }
-    exn::bail!(ExecError::type_mismatch(format!(
-        "Expected physical vector compatible with {expected} at input slot {slot}, got {}",
-        col.data_type()
-    )));
+    Ok(())
 }
 
 pub(super) fn resolve_active<'a>(

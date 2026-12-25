@@ -34,7 +34,6 @@ use goose_ir::FrameBound;
 use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::SetOp;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_ir::WindowExpr;
@@ -285,12 +284,30 @@ fn all_spilling_operators_preserve_oracle_and_zero_leak_under_tight_pools() {
     };
     run_spill_invariant("Window", &win_plan, &catalog, false, &limits);
 
-    // 5. SetOperation (INTERSECT external hash partitioning)
-    let set_plan = PhysicalPlan::SetOperation {
-        op: SetOp::Intersect,
-        all: false,
-        inputs: vec![scan("l", &left_schema), scan("r", &right_schema)],
+    // 5. Lowered INTERSECT (null-safe LeftSemi join + deduplicating HashAgg)
+    let set_plan = PhysicalPlan::HashAgg {
+        input: Box::new(PhysicalPlan::HashJoin {
+            left: Box::new(scan("l", &left_schema)),
+            right: Box::new(scan("r", &right_schema)),
+            on: left_schema
+                .fields
+                .iter()
+                .zip(&right_schema.fields)
+                .map(|(l, r)| (col_ref(l), col_ref(r)))
+                .collect(),
+            join_type: JoinType::LeftSemi,
+            filter: None,
+            schema: left_schema.clone(),
+            output_projection: None,
+            null_equals_null: vec![true; left_schema.len()],
+            build_side: goose_exec::planner::BuildSide::Right,
+        }),
+        group_exprs: left_schema.fields.iter().map(col_ref).collect(),
+        aggr_exprs: vec![],
+        mode: HashAggMode::Single,
         schema: left_schema,
+        default_groups: vec![],
+        default_key_positions: vec![],
     };
     run_spill_invariant("SetOperation", &set_plan, &catalog, false, &limits);
 }

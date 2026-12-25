@@ -35,6 +35,36 @@ const fn build_compact_lut() -> [[u8; 8]; 256] {
 
 static COMPACT_LUT: [[u8; 8]; 256] = build_compact_lut();
 
+/// Decodes set bit positions of a non-zero 64-lane `mask` into `out[..count]` once per tile.
+#[inline(always)]
+pub(crate) fn decode_mask_lanes(mask: u64, out: &mut [u8; 64]) -> usize {
+    let count = mask.count_ones() as usize;
+    if count <= 8 {
+        let mut m = mask;
+        let mut k = 0usize;
+        while m != 0 {
+            out[k] = m.trailing_zeros() as u8;
+            k += 1;
+            m &= m - 1;
+        }
+        return count;
+    }
+    let mut tmp = [0u8; 72];
+    let mut p = 0usize;
+    for byte_idx in 0..8usize {
+        let byte = ((mask >> (byte_idx * 8)) & 0xFF) as usize;
+        let lut = COMPACT_LUT[byte];
+        let base = (byte_idx as u8) * 8;
+        let slot: &mut [u8; 8] = (&mut tmp[p..p + 8]).try_into().unwrap();
+        for j in 0..8 {
+            slot[j] = base + lut[j];
+        }
+        p += byte.count_ones() as usize;
+    }
+    out[..p].copy_from_slice(&tmp[..p]);
+    p
+}
+
 /// Branchless 64-lane compaction into `dst` (caller guarantees `dst.len() >= word.count_ones()`).
 /// For sparse masks (`count <= 8`), uses `trailing_zeros`; for medium/dense masks (`9..64`),
 /// scatters 8-lane LUT vectors into a fixed stack scratch array and copies once without branches.

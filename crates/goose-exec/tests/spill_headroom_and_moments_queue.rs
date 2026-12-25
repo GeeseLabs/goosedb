@@ -22,6 +22,9 @@ use goose_exec::MemoryPool;
 use goose_exec::PhysicalPlan;
 use goose_exec::execute_physical_plan;
 use goose_exec::execute_physical_plan_stream;
+use goose_exec::metrics::OperatorMetrics;
+use goose_exec::test_utils::operators::distinct::SetOperation;
+use goose_exec::test_utils::operators::distinct::SetResources;
 use goose_io::DiskSpillRuntime;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
@@ -258,24 +261,42 @@ fn set_op_and_distinct_agg_spill_transitions_survive_tight_pool() {
         .with_batch_size(50);
 
     // 1. SetOperation (INTERSECT) under tight 192 KiB pool with consuming partition spill.
-    let set_plan = PhysicalPlan::SetOperation {
-        op: SetOp::Intersect,
-        all: false,
-        inputs: vec![scan("l", &schema), scan("r", &schema)],
-        schema: schema.clone(),
+    let run_set_op = |pool: Option<Arc<MemoryPool>>, spill: Option<Arc<dyn SpillRuntime>>| {
+        let resources = SetResources {
+            pool,
+            spill,
+            metrics: OperatorMetrics::new_arc(),
+        };
+        let to_stream = |batches: Vec<RowVector>| {
+            let mut collector = resources.collector(1);
+            for b in batches {
+                collector.push(b).unwrap();
+            }
+            collector.finish().unwrap()
+        };
+        let left = to_stream(make_batches(0, 600));
+        let right = to_stream(make_batches(300, 600));
+        let op = SetOperation {
+            resources,
+            schema: Arc::new(schema.clone()),
+            op: SetOp::Intersect,
+            all: false,
+            cancelled: None,
+            parent_cancelled: None,
+            batch_size: cfg.batch_size,
+        };
+        let batches = op.evaluate(left, right, 0).unwrap().into_batches().unwrap();
+        let mut rows = collect_rows(&batches);
+        rows.sort_by_key(|r| format!("{r:?}"));
+        rows
     };
+    let ref_set = run_set_op(None, None);
     let ref_ctx = ExecutionContext::local(&cfg, &catalog);
-    let mut ref_set = collect_rows(&execute_physical_plan(&set_plan, &ref_ctx).unwrap().0);
-    ref_set.sort_by_key(|r| format!("{r:?}"));
 
     let dir = tempfile::tempdir().unwrap();
     let spill: Arc<dyn SpillRuntime> = Arc::new(DiskSpillRuntime::new(dir.path().to_path_buf()));
     let pool = MemoryPool::new(192 * 1024);
-    let tight_ctx = ExecutionContext::local(&cfg, &catalog)
-        .with_memory_pool(Arc::clone(&pool))
-        .with_spill_runtime(Arc::clone(&spill));
-    let mut actual_set = collect_rows(&execute_physical_plan(&set_plan, &tight_ctx).unwrap().0);
-    actual_set.sort_by_key(|r| format!("{r:?}"));
+    let actual_set = run_set_op(Some(Arc::clone(&pool)), Some(Arc::clone(&spill)));
     assert_eq!(actual_set, ref_set);
     assert!(spill.bytes_spilled() > 0, "expected SetOp to spill");
     assert!(pool.peak_bytes() <= pool.limit_bytes());

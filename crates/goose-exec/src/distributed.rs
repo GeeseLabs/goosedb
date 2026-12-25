@@ -26,6 +26,11 @@ use goose_vector::report_from_exn_frame;
 use crate::error::ExecError;
 
 pub mod cluster;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod dispatch;
+#[cfg(not(feature = "test-utils"))]
+pub(crate) mod dispatch;
 pub mod event_dag;
 
 pub mod partition_store;
@@ -50,6 +55,8 @@ pub use cluster::Coordinator;
 pub use cluster::WorkerNode;
 pub use cluster::WorkerTunnelDispatcher;
 pub use cluster::verify_plan_layouts;
+pub use dispatch::DispatchEvent;
+pub use dispatch::DispatchObserver;
 
 pub(crate) mod inbox;
 pub(crate) mod packed;

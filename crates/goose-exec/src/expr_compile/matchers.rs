@@ -15,13 +15,21 @@
 use std::borrow::Borrow;
 use std::hash::Hash;
 
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
 use goose_ir::VariantValue;
 use goose_ir::hash::TableSet;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
+use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
+use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
+use goose_vector::Vector;
 
-use super::*;
+use super::eval;
 
 #[derive(Debug, Clone)]
 pub enum Lookup<T> {

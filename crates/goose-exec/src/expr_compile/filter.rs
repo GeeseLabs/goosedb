@@ -13,24 +13,35 @@
 // limitations under the License.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use goose_function::eval_between_selection;
 use goose_function::eval_cmp_selection_with_active;
 use goose_function::select_boolean;
+use goose_ir::BinaryOp;
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
 use goose_ir::hash::TableMap;
+use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
+use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
+use goose_vector::Vector;
 use goose_vector::eval_memory::EvalScratchGuard;
 use parking_lot::RwLock;
 
 use super::dag::Block;
+use super::dag::DagBlock;
 use super::dag::NodeId;
 use super::dag::Op;
+use super::eval::EvalRollback;
 use super::eval::Frame;
 use super::eval::bitmap_bytes;
 use super::eval::selection_alloc;
-use super::*;
+use super::prepare::resolve_active;
+use crate::ExecError;
 
 pub(super) type FilterId = usize;
 
@@ -65,7 +76,7 @@ impl ArmStats {
 /// sampling via `GlobalContext::monotonic_ns` to rank arms descending by
 /// `(rows_eliminated / work_ns)`.
 #[derive(Debug)]
-pub(crate) struct AdaptiveOrder {
+pub struct AdaptiveOrder {
     runs: Vec<(usize, usize)>,
     static_costs: Vec<usize>,
     order: RwLock<Vec<usize>>,
@@ -238,20 +249,30 @@ pub struct FilterNode {
     pub cost: usize,
     infallible: bool,
     pub plan: Plan,
-    adaptive: Option<Arc<AdaptiveOrder>>,
 }
 
 #[cfg(feature = "test-utils")]
 impl FilterNode {
     pub fn adaptive_order(&self) -> Option<Vec<usize>> {
-        self.adaptive.as_ref().map(|a| a.current_order())
+        match &self.plan {
+            Plan::And { adaptive, .. } | Plan::Or { adaptive, .. } => {
+                adaptive.as_ref().map(|a| a.current_order())
+            }
+            Plan::Leaf { .. } => None,
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum Plan {
-    And(Vec<FilterId>),
-    Or(Vec<FilterId>),
+    And {
+        children: Vec<FilterId>,
+        adaptive: Option<Arc<AdaptiveOrder>>,
+    },
+    Or {
+        children: Vec<FilterId>,
+        adaptive: Option<Arc<AdaptiveOrder>>,
+    },
     Leaf {
         source: Block,
         id: NodeId,
@@ -303,7 +324,7 @@ impl Plan {
                 active_count,
                 batch_len,
             )),
-            Self::And(_) | Self::Or(_) => None,
+            Self::And { .. } | Self::Or { .. } => None,
         }
     }
 }
@@ -550,33 +571,6 @@ fn boolean_selection(
     })
 }
 
-struct FilterRollback {
-    mark: usize,
-    armed: bool,
-}
-
-impl FilterRollback {
-    fn enter() -> Self {
-        Self {
-            mark: goose_vector::eval_memory::held_bytes(),
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for FilterRollback {
-    fn drop(&mut self) {
-        if self.armed {
-            let excess = goose_vector::eval_memory::held_bytes().saturating_sub(self.mark);
-            goose_vector::eval_memory::release_eval_bytes(excess);
-        }
-    }
-}
-
 fn settle_bytes(mark: usize, keep: usize) -> exn::Result<(), ExecError> {
     let target = mark.saturating_add(keep);
     let current = goose_vector::eval_memory::held_bytes();
@@ -596,19 +590,15 @@ impl CompiledFilter {
             + self
                 .nodes
                 .iter()
-                .map(|node| {
-                    let plan_bytes = match &node.plan {
-                        Plan::And(ids) | Plan::Or(ids) => ids.capacity() * size_of::<FilterId>(),
-                        Plan::Leaf { source, values, .. } if !Arc::ptr_eq(source, values) => {
-                            values.schedule_bytes()
-                        }
-                        Plan::Leaf { .. } => 0,
-                    };
-                    plan_bytes
-                        + node
-                            .adaptive
-                            .as_ref()
-                            .map_or(0, |a| a.approx_memory_bytes())
+                .map(|node| match &node.plan {
+                    Plan::And { children, adaptive } | Plan::Or { children, adaptive } => {
+                        children.capacity() * size_of::<FilterId>()
+                            + adaptive.as_ref().map_or(0, |a| a.approx_memory_bytes())
+                    }
+                    Plan::Leaf { source, values, .. } if !Arc::ptr_eq(source, values) => {
+                        values.schedule_bytes()
+                    }
+                    Plan::Leaf { .. } => 0,
                 })
                 .sum::<usize>()
     }
@@ -665,10 +655,12 @@ impl CompiledFilter {
             let adaptive = AdaptiveOrder::build(&conjuncts, nodes);
             let out = nodes.len();
             nodes.push(FilterNode {
-                plan: Plan::And(conjuncts),
+                plan: Plan::And {
+                    children: conjuncts,
+                    adaptive,
+                },
                 infallible,
                 cost: general(node.node_count),
-                adaptive,
             });
             return out;
         }
@@ -686,10 +678,12 @@ impl CompiledFilter {
             let adaptive = AdaptiveOrder::build(&disjuncts, nodes);
             let out = nodes.len();
             nodes.push(FilterNode {
-                plan: Plan::Or(disjuncts),
+                plan: Plan::Or {
+                    children: disjuncts,
+                    adaptive,
+                },
                 infallible,
                 cost: general(node.node_count),
-                adaptive,
             });
             return out;
         }
@@ -703,7 +697,7 @@ impl CompiledFilter {
             _ => false,
         };
         let values =
-            if matches!(node.op.as_ref(), Op::Between { not: None, .. }) && lit(1) && lit(2) {
+            if matches!(node.op.as_ref(), Op::Between { negated: false }) && lit(1) && lit(2) {
                 schedule(block, &node.inputs[..1])
             } else if direct {
                 schedule(block, &node.inputs)
@@ -755,7 +749,6 @@ impl CompiledFilter {
                 values,
                 compute_ops,
             },
-            adaptive: None,
         });
         out
     }
@@ -765,7 +758,7 @@ impl CompiledFilter {
         batch: &RowVector,
         active: Option<&SelectivityVector>,
     ) -> exn::Result<SelectivityVector, ExecError> {
-        let mut rollback = FilterRollback::enter();
+        let mut rollback = EvalRollback::enter();
         let frame = Frame {
             batch,
             slots: None,
@@ -813,12 +806,15 @@ impl CompiledFilter {
         }
         let bits = bitmap_bytes(n);
         let borrowed = borrowed.with_active(active);
-        let mut rollback = FilterRollback::enter();
+        let mut rollback = EvalRollback::enter();
         let mark = rollback.mark;
         let out = match &self.nodes[filter_id].plan {
-            Plan::And(conjuncts) => {
+            Plan::And {
+                children: conjuncts,
+                adaptive,
+            } => {
                 let mut rows = active.cloned().unwrap_or_else(|| SelectivityVector::all(n));
-                if let Some(adaptive) = &self.nodes[filter_id].adaptive {
+                if let Some(adaptive) = adaptive {
                     let (seq, sample) = adaptive.begin_eval();
                     let mut order = Vec::with_capacity(conjuncts.len());
                     adaptive.snapshot_order(&mut order);
@@ -852,10 +848,13 @@ impl CompiledFilter {
                 }
                 rows
             }
-            Plan::Or(disjuncts) => {
+            Plan::Or {
+                children: disjuncts,
+                adaptive,
+            } => {
                 let mut matched: Option<SelectivityVector> = None;
                 let mut remaining = active.cloned().unwrap_or_else(|| SelectivityVector::all(n));
-                let adaptive = self.nodes[filter_id].adaptive.as_ref();
+                let adaptive = adaptive.as_ref();
                 let mut order = Vec::new();
                 let (seq, sample) = if let Some(a) = adaptive {
                     a.snapshot_order(&mut order);
@@ -979,9 +978,9 @@ impl CompiledFilter {
                         {
                             compare(&args[0], entry.op, &args[1], active)?
                         }
-                        Op::Between { not, .. } => {
+                        Op::Between { negated } => {
                             let input = &args[0];
-                            if not.is_none()
+                            if !*negated
                                 && let (Op::Literal(lo), Op::Literal(hi)) = (
                                     source.nodes[node.inputs[1]].op.as_ref(),
                                     source.nodes[node.inputs[2]].op.as_ref(),
@@ -998,7 +997,7 @@ impl CompiledFilter {
                                             .map_err(ExecError::from_vector)
                                     })?
                                 }
-                            } else if not.is_some() {
+                            } else if *negated {
                                 let below = compare(input, BinaryOp::Lt, &args[1], active)?;
                                 let above = compare(input, BinaryOp::Gt, &args[2], active)?;
                                 if below.is_empty_selection() || above.is_all_selected() {

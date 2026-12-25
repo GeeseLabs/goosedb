@@ -123,7 +123,7 @@ pub(crate) mod cluster {
 
         pub(crate) use crate::distributed::protocol::KeyRange;
         pub(crate) use crate::planner::PhysicalPlan;
-        pub(crate) use crate::planner::properties::probe_columns;
+        pub(crate) use crate::planner::filter_lineage::probe_columns;
         #[path = "cluster_join_filter_tests.rs"]
         mod tests;
     }

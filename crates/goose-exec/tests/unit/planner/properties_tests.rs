@@ -309,25 +309,6 @@ fn grouping_defaults_require_exact_keys_while_local_ctes_and_aliases_preserve_ha
     );
 }
 #[test]
-fn positional_set_requires_the_same_ordered_keys_on_every_branch() {
-    let a = hash(rows("a", "b", DataType::Int64), &["b"]);
-    let b = hash(rows("x", "y", DataType::Int64), &["x"]);
-    let u = |inputs: Vec<P>| P::Union {
-        inputs,
-        schema: rows("c", "d", DataType::Int64).schema(),
-    };
-    assert_eq!(
-        delivered_distribution(&u(vec![a.clone(), b.clone()])),
-        Distribution::Any
-    );
-    let aligned = align_set(vec![a, b], 4);
-    assert_eq!((shuffles(&aligned[0]), shuffles(&aligned[1])), (1, 2));
-    assert_eq!(
-        delivered_distribution(&u(aligned)),
-        Distribution::Hash(vec![vec![(col("d"), DataType::Int64)]], 4)
-    );
-}
-#[test]
 fn projected_join_maps_owner_hash_by_position_including_duplicate_names() {
     let ls = rows("x", "x", DataType::Int64).schema().with_global_ids();
     let rs = rows("b", "c", DataType::Int64).schema().with_global_ids();
@@ -433,8 +414,20 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
     let r = hash(rows("x", "y", DataType::Int64), &["x"]);
     let mut sizes = size::PlanSizer::new(&catalog);
     sizes.trace = Some(Vec::new());
-    let align =
-        JoinAlignment::with_lookahead(&l, &r, &on, 4, 110, 100, &[0], false, 120, &mut sizes);
+    let align = JoinAlignment::with_lookahead(
+        &l,
+        &r,
+        &on,
+        4,
+        LookaheadSpec {
+            lbytes: 110,
+            rbytes: 100,
+            preferred_indices: &[0],
+            allow_preferred_repartition: false,
+            parent_exchange_bytes: 120,
+        },
+        &mut sizes,
+    );
     assert_eq!(align.left, Some(vec![col("a")]));
     assert_eq!(align.right, None);
     let trace = sizes.trace.as_ref().unwrap().join("\n");
@@ -448,8 +441,20 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
     let r_any = rows("x", "y", DataType::Int64);
     let mut sizes = size::PlanSizer::new(&catalog);
     sizes.trace = Some(Vec::new());
-    let align =
-        JoinAlignment::with_lookahead(&l, &r_any, &on, 4, 100, 80, &[0], true, 250, &mut sizes);
+    let align = JoinAlignment::with_lookahead(
+        &l,
+        &r_any,
+        &on,
+        4,
+        LookaheadSpec {
+            lbytes: 100,
+            rbytes: 80,
+            preferred_indices: &[0],
+            allow_preferred_repartition: true,
+            parent_exchange_bytes: 250,
+        },
+        &mut sizes,
+    );
     assert_eq!(align.left, Some(vec![col("a")]));
     assert_eq!(align.right, Some(vec![col("x")]));
     assert!(
@@ -465,8 +470,20 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
     //    (`b`) costs 80B + 20B = 100B < 180B, so lookahead retains KeepAlignment.
     let mut sizes = size::PlanSizer::new(&catalog);
     sizes.trace = Some(Vec::new());
-    let align =
-        JoinAlignment::with_lookahead(&l, &r_any, &on, 4, 100, 80, &[0], true, 20, &mut sizes);
+    let align = JoinAlignment::with_lookahead(
+        &l,
+        &r_any,
+        &on,
+        4,
+        LookaheadSpec {
+            lbytes: 100,
+            rbytes: 80,
+            preferred_indices: &[0],
+            allow_preferred_repartition: true,
+            parent_exchange_bytes: 20,
+        },
+        &mut sizes,
+    );
     assert_eq!(align.left, None);
     assert_eq!(align.right, Some(vec![col("y")]));
     assert!(
@@ -481,8 +498,20 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
     // 4. Skew guard (`allow_preferred_repartition = false`): even when parent shuffle is huge,
     //    refuse to force a new repartition onto a low-NDV subset.
     let mut sizes = size::PlanSizer::new(&catalog);
-    let align =
-        JoinAlignment::with_lookahead(&l, &r_any, &on, 4, 100, 80, &[0], false, 500, &mut sizes);
+    let align = JoinAlignment::with_lookahead(
+        &l,
+        &r_any,
+        &on,
+        4,
+        LookaheadSpec {
+            lbytes: 100,
+            rbytes: 80,
+            preferred_indices: &[0],
+            allow_preferred_repartition: false,
+            parent_exchange_bytes: 500,
+        },
+        &mut sizes,
+    );
     assert_eq!(align.left, None);
     assert_eq!(align.right, Some(vec![col("y")]));
 }

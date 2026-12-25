@@ -21,18 +21,12 @@
 //! directly into dense output vectors while restoring the exact `FilterExec -> ... -> ProjectExec`
 //! profile tree.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
-use goose_ir::ColumnId;
-use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::Bitmap;
-use goose_vector::FlatVector;
-use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -49,223 +43,27 @@ use crate::metrics::OperatorMetrics;
 use crate::operators::filter::FilterOp;
 use crate::operators::project::ProjectOp;
 use crate::primitives::compact::compact_tile_mask;
+use crate::primitives::compact::decode_mask_lanes;
 use crate::primitives::lane_ir::LaneLowerer;
 use crate::primitives::lane_ir::LaneProgram;
-use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
-use crate::primitives::lane_ir::TileRegisterFile;
+use crate::primitives::lane_ir::TileSlice;
 use crate::primitives::lane_ir::eval_tile;
 use crate::primitives::lane_ir::eval_tile_masked;
+use crate::primitives::lane_ir::operators::KeptIndicesBuf;
+use crate::primitives::lane_ir::operators::LaneMaterializer;
+use crate::primitives::lane_ir::operators::LaneOutSpec;
+use crate::primitives::lane_ir::operators::UsedFieldSpec;
+use crate::primitives::lane_ir::operators::collect_used_field_specs;
+use crate::primitives::lane_ir::operators::initial_lane_cap;
+use crate::primitives::lane_ir::operators::lane_output_est_bytes;
+use crate::primitives::lane_ir::operators::matches_used_fields;
+use crate::primitives::lane_ir::operators::supports_lane_materialization;
+use crate::primitives::lane_ir::operators::with_lane_regs;
+use crate::primitives::lane_ir::tile_mask_for_len;
 use crate::primitives::pipeline::pipeline_source_schema;
 use crate::primitives::pipeline::primitives_enabled;
 use crate::primitives::span::HostBatchView;
-use crate::primitives::span::Wide128;
-
-const MAX_REUSED_KEPT_INDICES: usize = 65_536;
-
-const fn build_lane_lut() -> [[u8; 8]; 256] {
-    let mut table = [[0u8; 8]; 256];
-    let mut mask = 0usize;
-    while mask < 256 {
-        let mut pos = 0usize;
-        let mut bit = 0u8;
-        while bit < 8 {
-            if (mask & (1usize << bit)) != 0 {
-                table[mask][pos] = bit;
-                pos += 1;
-            }
-            bit += 1;
-        }
-        mask += 1;
-    }
-    table
-}
-
-static LANE_LUT: [[u8; 8]; 256] = build_lane_lut();
-
-/// Decodes set bit positions of a non-zero 64-lane `mask` into `out[..count]` once per tile.
-#[inline(always)]
-fn decode_mask_lanes(mask: u64, out: &mut [u8; TILE_LANES]) -> usize {
-    let count = mask.count_ones() as usize;
-    if count <= 8 {
-        let mut m = mask;
-        let mut k = 0usize;
-        while m != 0 {
-            out[k] = m.trailing_zeros() as u8;
-            k += 1;
-            m &= m - 1;
-        }
-        return count;
-    }
-    let mut tmp = [0u8; 72];
-    let mut p = 0usize;
-    for byte_idx in 0..8usize {
-        let byte = ((mask >> (byte_idx * 8)) & 0xFF) as usize;
-        let lut = LANE_LUT[byte];
-        let base = (byte_idx as u8) * 8;
-        let slot: &mut [u8; 8] = (&mut tmp[p..p + 8]).try_into().unwrap();
-        for j in 0..8 {
-            slot[j] = base + lut[j];
-        }
-        p += byte.count_ones() as usize;
-    }
-    out[..p].copy_from_slice(&tmp[..p]);
-    p
-}
-
-struct FusedFpScratch {
-    regs: TileRegisterFile,
-    kept_indices: Vec<u32>,
-}
-
-thread_local! {
-    static FUSED_FP_SCRATCH: RefCell<FusedFpScratch> = const {
-        RefCell::new(FusedFpScratch {
-            regs: TileRegisterFile {
-                lo: Vec::new(),
-                hi: Vec::new(),
-                valid: Vec::new(),
-            },
-            kept_indices: Vec::new(),
-        })
-    };
-}
-
-#[inline]
-fn with_lane_regs<R>(num_regs: usize, f: impl FnOnce(&mut TileRegisterFile) -> R) -> R {
-    FUSED_FP_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        scratch.regs.ensure_regs(num_regs);
-        f(&mut scratch.regs)
-    })
-}
-
-/// Panic-safe, re-entrancy-safe TLS scratch buffer for compacted row indices.
-struct KeptIndicesBuf(Vec<u32>);
-
-impl KeptIndicesBuf {
-    #[inline]
-    fn take_sized(min_len: usize) -> Self {
-        let mut v = FUSED_FP_SCRATCH
-            .try_with(|cell| {
-                cell.try_borrow_mut()
-                    .map(|mut s| std::mem::take(&mut s.kept_indices))
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        if v.len() < min_len {
-            v.resize(min_len, 0);
-        }
-        Self(v)
-    }
-}
-
-impl Drop for KeptIndicesBuf {
-    fn drop(&mut self) {
-        if self.0.capacity() == 0 || self.0.capacity() > MAX_REUSED_KEPT_INDICES {
-            return;
-        }
-        let v = std::mem::take(&mut self.0);
-        let _ = FUSED_FP_SCRATCH.try_with(|cell| {
-            if let Ok(mut s) = cell.try_borrow_mut()
-                && s.kept_indices.capacity() < v.capacity()
-            {
-                s.kept_indices = v;
-            }
-        });
-    }
-}
-
-#[inline(always)]
-fn write_lanes<T: Copy + Default + Send + Sync + 'static>(
-    vals: &mut MutableBuffer<T>,
-    lanes: &[u8],
-    f: impl Fn(usize) -> T,
-) {
-    let cnt = lanes.len();
-    vals.reserve(cnt);
-    let old_len = vals.len();
-    let spare = &mut vals.spare_capacity_mut()[..cnt];
-    for (dst, &lane) in spare.iter_mut().zip(lanes.iter()) {
-        dst.write(f(lane as usize));
-    }
-    // SAFETY: `cnt` elements starting at `old_len` were just initialized above.
-    unsafe { vals.set_len(old_len + cnt) };
-}
-
-#[inline]
-fn tile_mask_for_len(tile_len: usize) -> u64 {
-    if tile_len >= TILE_LANES {
-        u64::MAX
-    } else if tile_len == 0 {
-        0
-    } else {
-        (1u64 << tile_len) - 1
-    }
-}
-
-#[derive(Clone, Debug)]
-struct UsedFieldSpec {
-    index: usize,
-    id: ColumnId,
-    name: String,
-    data_type: DataType,
-}
-
-fn collect_used_field_specs(schema: &Schema, used_cols: &[bool]) -> Vec<UsedFieldSpec> {
-    used_cols
-        .iter()
-        .enumerate()
-        .filter(|&(_, &used)| used)
-        .map(|(index, _)| {
-            let f = schema.field(index);
-            UsedFieldSpec {
-                index,
-                id: f.id,
-                name: f.name.clone(),
-                data_type: f.data_type.clone(),
-            }
-        })
-        .collect()
-}
-
-#[inline]
-fn matches_used_fields(
-    input_schema: &Arc<Schema>,
-    used_fields: &[UsedFieldSpec],
-    batch: &RowVector,
-) -> bool {
-    if Arc::ptr_eq(input_schema, &batch.schema) {
-        return true;
-    }
-    if batch.schema.len() != input_schema.len() {
-        return false;
-    }
-    used_fields.iter().all(|spec| {
-        let f = batch.schema.field(spec.index);
-        f.id == spec.id && f.name == spec.name && f.data_type == spec.data_type
-    })
-}
-
-fn supports_lane_materialization(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Date32
-            | DataType::TimestampMicros
-            | DataType::Decimal(1..=38, _)
-    )
-}
 
 #[derive(Clone, Debug)]
 enum FusedProjectSlot {
@@ -273,284 +71,6 @@ enum FusedProjectSlot {
     Constant(ScalarValue),
     LaneOut(usize),
     Fallback(usize),
-}
-
-#[derive(Clone, Debug)]
-struct LaneOutSpec {
-    reg: Reg,
-    data_type: DataType,
-}
-
-enum CompactBuf {
-    Boolean(MutableBuffer<u64>),
-    Int8(MutableBuffer<i8>),
-    Int16(MutableBuffer<i16>),
-    Int32(MutableBuffer<i32>),
-    Int64(MutableBuffer<i64>),
-    UInt8(MutableBuffer<u8>),
-    UInt16(MutableBuffer<u16>),
-    UInt32(MutableBuffer<u32>),
-    UInt64(MutableBuffer<u64>),
-    Float32(MutableBuffer<f32>),
-    Float64(MutableBuffer<f64>),
-    Date32(MutableBuffer<i32>),
-    TimestampMicros(MutableBuffer<i64>),
-    Decimal128 {
-        values: MutableBuffer<i128>,
-        precision: u8,
-        scale: i8,
-    },
-}
-
-struct CompactLaneOut {
-    buf: CompactBuf,
-    /// Lazily allocated only when at least one surviving lane produces NULL.
-    valid: Option<MutableBuffer<u64>>,
-    max_words: usize,
-}
-
-#[inline]
-fn initial_lane_cap(first_tile_cnt: usize, max_kept: usize) -> usize {
-    let target = if first_tile_cnt <= 8 {
-        (max_kept / 8).max(64)
-    } else if first_tile_cnt <= 16 {
-        (max_kept / 4).max(64)
-    } else {
-        max_kept
-    };
-    target.max(first_tile_cnt).min(max_kept)
-}
-
-impl CompactLaneOut {
-    fn with_capacity(dt: &DataType, cap: usize, max_words: usize) -> Self {
-        let buf = match *dt {
-            DataType::Boolean => CompactBuf::Boolean(MutableBuffer::<u64>::zeroed(max_words)),
-            DataType::Int8 => CompactBuf::Int8(MutableBuffer::<i8>::with_capacity(cap)),
-            DataType::Int16 => CompactBuf::Int16(MutableBuffer::<i16>::with_capacity(cap)),
-            DataType::Int32 => CompactBuf::Int32(MutableBuffer::<i32>::with_capacity(cap)),
-            DataType::Int64 => CompactBuf::Int64(MutableBuffer::<i64>::with_capacity(cap)),
-            DataType::UInt8 => CompactBuf::UInt8(MutableBuffer::<u8>::with_capacity(cap)),
-            DataType::UInt16 => CompactBuf::UInt16(MutableBuffer::<u16>::with_capacity(cap)),
-            DataType::UInt32 => CompactBuf::UInt32(MutableBuffer::<u32>::with_capacity(cap)),
-            DataType::UInt64 => CompactBuf::UInt64(MutableBuffer::<u64>::with_capacity(cap)),
-            DataType::Float32 => CompactBuf::Float32(MutableBuffer::<f32>::with_capacity(cap)),
-            DataType::Float64 => CompactBuf::Float64(MutableBuffer::<f64>::with_capacity(cap)),
-            DataType::Date32 => CompactBuf::Date32(MutableBuffer::<i32>::with_capacity(cap)),
-            DataType::TimestampMicros => {
-                CompactBuf::TimestampMicros(MutableBuffer::<i64>::with_capacity(cap))
-            }
-            DataType::Decimal(precision, scale) => CompactBuf::Decimal128 {
-                values: MutableBuffer::<i128>::with_capacity(cap),
-                precision,
-                scale,
-            },
-            _ => unreachable!("checked by supports_lane_materialization"),
-        };
-        Self {
-            buf,
-            valid: None,
-            max_words,
-        }
-    }
-
-    /// Appends only the lanes marked in `mask` (non-zero, subset of `0..tile_len`) densely
-    /// starting at `out_pos`. When `lanes` is `None`, all 64 lanes are active (`full_64`).
-    #[inline]
-    fn append_tile(
-        &mut self,
-        out_pos: usize,
-        mask: u64,
-        lanes: Option<&[u8]>,
-        regs: &TileRegisterFile,
-        reg: usize,
-    ) {
-        let src_lo = &regs.lo[reg];
-        let src_hi = &regs.hi[reg];
-        let vmask = regs.valid[reg] & mask;
-        let full_64 = lanes.is_none();
-
-        if self.valid.is_some() || vmask != mask {
-            let valid = self.valid.get_or_insert_with(|| {
-                let mut buf = MutableBuffer::<u64>::zeroed(self.max_words);
-                let slice = buf.as_mut_slice();
-                let full_words = out_pos >> 6;
-                let rem_bits = out_pos & 63;
-                slice[..full_words].fill(u64::MAX);
-                if rem_bits != 0 {
-                    slice[full_words] = (1u64 << rem_bits) - 1;
-                }
-                buf
-            });
-            let valid_slice = valid.as_mut_slice();
-            if full_64 && (out_pos & 63) == 0 {
-                valid_slice[out_pos >> 6] = vmask;
-            } else if let Some(active_lanes) = lanes {
-                for (dst_i, &lane) in (out_pos..).zip(active_lanes.iter()) {
-                    if (vmask >> lane) & 1 != 0 {
-                        valid_slice[dst_i >> 6] |= 1u64 << (dst_i & 63);
-                    }
-                }
-            } else {
-                for (dst_i, lane) in (out_pos..).zip(0..TILE_LANES) {
-                    if (vmask >> lane) & 1 != 0 {
-                        valid_slice[dst_i >> 6] |= 1u64 << (dst_i & 63);
-                    }
-                }
-            }
-        }
-
-        match &mut self.buf {
-            CompactBuf::Boolean(words) => {
-                let bmask = src_lo[0] & vmask;
-                let dst_words = words.as_mut_slice();
-                if full_64 && (out_pos & 63) == 0 {
-                    dst_words[out_pos >> 6] = bmask;
-                } else if let Some(active_lanes) = lanes {
-                    for (dst_i, &lane) in (out_pos..).zip(active_lanes.iter()) {
-                        if (bmask >> lane) & 1 != 0 {
-                            dst_words[dst_i >> 6] |= 1u64 << (dst_i & 63);
-                        }
-                    }
-                } else {
-                    for (dst_i, lane) in (out_pos..).zip(0..TILE_LANES) {
-                        if (bmask >> lane) & 1 != 0 {
-                            dst_words[dst_i >> 6] |= 1u64 << (dst_i & 63);
-                        }
-                    }
-                }
-            }
-            CompactBuf::Int8(vals) => match lanes {
-                None => vals.extend_exact(src_lo.iter().map(|&v| v as i8)),
-                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as i8),
-            },
-            CompactBuf::Int16(vals) => match lanes {
-                None => vals.extend_exact(src_lo.iter().map(|&v| v as i16)),
-                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as i16),
-            },
-            CompactBuf::Int32(vals) | CompactBuf::Date32(vals) => match lanes {
-                None => vals.extend_exact(src_lo.iter().map(|&v| v as i32)),
-                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as i32),
-            },
-            CompactBuf::Int64(vals) | CompactBuf::TimestampMicros(vals) => match lanes {
-                None => vals.extend_exact(src_lo.iter().map(|&v| v as i64)),
-                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as i64),
-            },
-            CompactBuf::UInt8(vals) => match lanes {
-                None => vals.extend_exact(src_lo.iter().map(|&v| v as u8)),
-                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as u8),
-            },
-            CompactBuf::UInt16(vals) => match lanes {
-                None => vals.extend_exact(src_lo.iter().map(|&v| v as u16)),
-                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as u16),
-            },
-            CompactBuf::UInt32(vals) => match lanes {
-                None => vals.extend_exact(src_lo.iter().map(|&v| v as u32)),
-                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as u32),
-            },
-            CompactBuf::UInt64(vals) => match lanes {
-                None => vals.extend_from_slice(src_lo),
-                Some(ls) => write_lanes(vals, ls, |i| src_lo[i]),
-            },
-            CompactBuf::Float32(vals) => match lanes {
-                None => vals.extend_exact(src_lo.iter().map(|&v| f64::from_bits(v) as f32)),
-                Some(ls) => write_lanes(vals, ls, |i| f64::from_bits(src_lo[i]) as f32),
-            },
-            CompactBuf::Float64(vals) => match lanes {
-                None => vals.extend_exact(src_lo.iter().map(|&v| f64::from_bits(v))),
-                Some(ls) => write_lanes(vals, ls, |i| f64::from_bits(src_lo[i])),
-            },
-            CompactBuf::Decimal128 { values, .. } => match lanes {
-                None => values.extend_exact(
-                    src_lo
-                        .iter()
-                        .zip(src_hi.iter())
-                        .map(|(&lo, &hi)| Wide128 { lo, hi }.to_i128()),
-                ),
-                Some(ls) => write_lanes(values, ls, |i| {
-                    Wide128 {
-                        lo: src_lo[i],
-                        hi: src_hi[i],
-                    }
-                    .to_i128()
-                }),
-            },
-        }
-    }
-
-    fn into_vector(self, kept_rows: usize) -> Vector {
-        let kept_words = kept_rows.div_ceil(64);
-        let nulls = self.valid.map(|mut v| {
-            v.resize(kept_words, 0);
-            Bitmap::from_raw_words(v.freeze(), kept_rows)
-        });
-        match self.buf {
-            CompactBuf::Boolean(mut words) => {
-                words.resize(kept_words, 0);
-                Vector::Flat(FlatVector::Boolean {
-                    values: Bitmap::from_raw_words(words.freeze(), kept_rows),
-                    nulls,
-                })
-            }
-            CompactBuf::Int8(values) => Vector::Flat(FlatVector::Int8 {
-                values: values.freeze(),
-                nulls,
-            }),
-            CompactBuf::Int16(values) => Vector::Flat(FlatVector::Int16 {
-                values: values.freeze(),
-                nulls,
-            }),
-            CompactBuf::Int32(values) => Vector::Flat(FlatVector::Int32 {
-                values: values.freeze(),
-                nulls,
-            }),
-            CompactBuf::Int64(values) => Vector::Flat(FlatVector::Int64 {
-                values: values.freeze(),
-                nulls,
-            }),
-            CompactBuf::UInt8(values) => Vector::Flat(FlatVector::UInt8 {
-                values: values.freeze(),
-                nulls,
-            }),
-            CompactBuf::UInt16(values) => Vector::Flat(FlatVector::UInt16 {
-                values: values.freeze(),
-                nulls,
-            }),
-            CompactBuf::UInt32(values) => Vector::Flat(FlatVector::UInt32 {
-                values: values.freeze(),
-                nulls,
-            }),
-            CompactBuf::UInt64(values) => Vector::Flat(FlatVector::UInt64 {
-                values: values.freeze(),
-                nulls,
-            }),
-            CompactBuf::Float32(values) => Vector::Flat(FlatVector::Float32 {
-                values: values.freeze(),
-                nulls,
-            }),
-            CompactBuf::Float64(values) => Vector::Flat(FlatVector::Float64 {
-                values: values.freeze(),
-                nulls,
-            }),
-            CompactBuf::Date32(values) => Vector::Flat(FlatVector::Date32 {
-                values: values.freeze(),
-                nulls,
-            }),
-            CompactBuf::TimestampMicros(values) => Vector::Flat(FlatVector::TimestampMicros {
-                values: values.freeze(),
-                nulls,
-            }),
-            CompactBuf::Decimal128 {
-                values,
-                precision,
-                scale,
-            } => Vector::Flat(FlatVector::Decimal128 {
-                values: values.freeze(),
-                precision,
-                scale,
-                nulls,
-            }),
-        }
-    }
 }
 
 /// Fused single-pass `Filter+ -> Project` operator.
@@ -603,7 +123,7 @@ impl FusedFilterProjectOp {
                 return Err(Box::new((filters, project, project_name)));
             }
         }
-        let filter_prog = lowerer.clone().finish(0);
+        let filter_prog = lowerer.clone().finish();
         if filter_prog.insts.is_empty() {
             return Err(Box::new((filters, project, project_name)));
         }
@@ -668,7 +188,7 @@ impl FusedFilterProjectOp {
             }
         }
 
-        let program = lowerer.finish(0);
+        let program = lowerer.finish();
         for (idx, &used) in program.used_cols.iter().enumerate() {
             if used {
                 checked_cols[idx] = true;
@@ -843,30 +363,12 @@ impl FusedFilterProjectOp {
 
         let max_kept = in_rows;
         let max_words = max_kept.div_ceil(64);
-        let mut est_bytes = if self.need_kept_indices {
+        let est_bytes = if self.need_kept_indices {
             max_kept.saturating_mul(size_of::<u32>())
         } else {
             0
-        };
-        for spec in &self.lane_outputs {
-            let val_bytes = match spec.data_type {
-                DataType::Boolean => max_words.saturating_mul(size_of::<u64>()),
-                DataType::Int8 | DataType::UInt8 => max_kept,
-                DataType::Int16 | DataType::UInt16 => max_kept.saturating_mul(2),
-                DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => {
-                    max_kept.saturating_mul(4)
-                }
-                DataType::Int64
-                | DataType::UInt64
-                | DataType::Float64
-                | DataType::TimestampMicros => max_kept.saturating_mul(8),
-                DataType::Decimal(..) => max_kept.saturating_mul(16),
-                _ => 0,
-            };
-            est_bytes = est_bytes
-                .saturating_add(val_bytes)
-                .saturating_add(max_words.saturating_mul(size_of::<u64>()));
         }
+        .saturating_add(lane_output_est_bytes(&self.lane_outputs, max_kept));
         let mut scratch = EvalScratchGuard::default();
         if let Err(err) = scratch.try_reserve_total(est_bytes) {
             return Err(ExecError::from_vector(err));
@@ -874,7 +376,7 @@ impl FusedFilterProjectOp {
 
         // Lazily initialize output buffers on the first surviving tile so 0%-survival batches
         // perform zero output allocations.
-        let mut mats: Option<Vec<CompactLaneOut>> = None;
+        let mut mats: Option<Vec<LaneMaterializer>> = None;
         let mut kept_buf = if self.need_kept_indices {
             Some(KeptIndicesBuf::take_sized(max_kept))
         } else {
@@ -920,7 +422,7 @@ impl FusedFilterProjectOp {
                                 self.lane_outputs
                                     .iter()
                                     .map(|spec| {
-                                        CompactLaneOut::with_capacity(
+                                        LaneMaterializer::with_compact_capacity(
                                             &spec.data_type,
                                             init_cap,
                                             max_words,
@@ -929,7 +431,7 @@ impl FusedFilterProjectOp {
                                     .collect()
                             });
                             for (spec, mat) in self.lane_outputs.iter().zip(bufs.iter_mut()) {
-                                mat.append_tile(
+                                mat.append_compact_tile(
                                     kept_rows,
                                     mask,
                                     lanes_opt,
@@ -968,10 +470,12 @@ impl FusedFilterProjectOp {
                                 &self.program,
                                 view.cols_slice(),
                                 &mut [],
-                                None,
-                                base,
-                                tile_len,
-                                init_mask,
+                                TileSlice {
+                                    sel: None,
+                                    base_idx: base,
+                                    tile_len,
+                                    active_mask: init_mask,
+                                },
                                 regs,
                             )
                         };
@@ -993,7 +497,7 @@ impl FusedFilterProjectOp {
                                     self.lane_outputs
                                         .iter()
                                         .map(|spec| {
-                                            CompactLaneOut::with_capacity(
+                                            LaneMaterializer::with_compact_capacity(
                                                 &spec.data_type,
                                                 init_cap,
                                                 max_words,
@@ -1002,7 +506,7 @@ impl FusedFilterProjectOp {
                                         .collect()
                                 });
                                 for (spec, mat) in self.lane_outputs.iter().zip(bufs.iter_mut()) {
-                                    mat.append_tile(
+                                    mat.append_compact_tile(
                                         kept_rows,
                                         mask,
                                         lanes_opt,
@@ -1158,7 +662,7 @@ impl FusedFilterProjectOp {
     }
 }
 
-fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Schema> {
+pub(crate) fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Schema> {
     match step {
         StreamStep::RuntimeFilter { .. }
         | StreamStep::UnionSemiFilter { .. }

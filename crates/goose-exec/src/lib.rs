@@ -31,7 +31,7 @@ pub(crate) mod morsel;
 pub(crate) mod operators;
 pub mod planner;
 pub mod pool;
-pub mod primitives;
+pub(crate) mod primitives;
 mod spill_arbiter;
 pub(crate) mod spill_buffer;
 #[doc(hidden)]
@@ -48,6 +48,8 @@ pub use config::ShuffleWireCompression;
 pub use config::SpeculationConfig;
 pub use config::StageExecutionMode;
 pub use distributed::Coordinator;
+pub use distributed::DispatchEvent;
+pub use distributed::DispatchObserver;
 pub use distributed::DistributedError;
 pub use distributed::WorkerNode;
 pub use distributed::WorkerTunnelDispatcher;

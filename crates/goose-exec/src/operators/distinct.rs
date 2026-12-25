@@ -250,6 +250,7 @@ impl SetOperation<'_> {
         out.finish()
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn partition(
         &self,
         input: &BatchStream,

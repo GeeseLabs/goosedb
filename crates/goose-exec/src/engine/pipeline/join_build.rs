@@ -124,7 +124,6 @@ fn probe_may_read_spill(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::Distinct { .. }
         | PhysicalPlan::HashJoin { .. }
         | PhysicalPlan::AsofJoin { .. }
-        | PhysicalPlan::SetOperation { .. }
         | PhysicalPlan::Exchange { .. }
         | PhysicalPlan::Sink { .. } => true,
     }

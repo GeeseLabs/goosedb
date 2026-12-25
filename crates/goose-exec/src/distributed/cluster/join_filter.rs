@@ -30,9 +30,11 @@ use goose_vector::TableSource;
 
 use crate::distributed::protocol::KeyRange;
 use crate::planner::PhysicalPlan;
-use crate::planner::properties::LineageUse;
-use crate::planner::properties::join_exprs_are_infallible;
-use crate::planner::properties::probe_columns;
+use crate::planner::filter_lineage::LineageUse;
+use crate::planner::filter_lineage::ProbeScope;
+use crate::planner::filter_lineage::filter_origin;
+use crate::planner::filter_lineage::join_exprs_are_infallible;
+use crate::planner::filter_lineage::probe_columns;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterKind {
@@ -452,7 +454,7 @@ pub(super) fn reversed_broadcast_targets(
     Vec<super::stage_join::FilterKeySpec>,
     Vec<super::stage_join::ScanTarget>,
 )> {
-    if !crate::planner::properties::ProbeScope::Sharded.safe(probe)
+    if !ProbeScope::Sharded.safe(probe)
         || !crate::planner::cardinality::plan_has_filter_or_reduction(probe)
     {
         return None;
@@ -570,8 +572,7 @@ pub fn retain_selective_targets(
 /// The input which supplied the published values bounds their distinct count,
 /// even when joining a few probe rows produces many matching build keys.
 pub fn key_source_exchange(plan: &PhysicalPlan, slot: usize) -> Option<u64> {
-    let (source, _) =
-        crate::planner::properties::filter_origin(plan, slot, LineageUse::ExchangeSource)?;
+    let (source, _) = filter_origin(plan, slot, LineageUse::ExchangeSource)?;
     match source {
         PhysicalPlan::ExchangeSource { exchange_id, .. } => Some(*exchange_id),
         _ => None,
@@ -644,7 +645,7 @@ impl CompositeScanDomain {
         &self,
         spec: &mut TableScanSpec,
         columns: &[usize],
-    ) -> Option<crate::config::StageScanBloom> {
+    ) -> Option<crate::distributed::dispatch::StageScanBloom> {
         if self.mask == 0 {
             spec.filters.push(lit(false));
             return None;
@@ -657,7 +658,7 @@ impl CompositeScanDomain {
         if col_slots.len() < 2 {
             return None;
         }
-        Some(crate::config::StageScanBloom {
+        Some(crate::distributed::dispatch::StageScanBloom {
             table_name: spec.table_name.clone(),
             col_slots,
             utf8_bounds: None,
@@ -693,11 +694,11 @@ fn bloom_words_pass_rate(words: &[u64], target_ndv: Option<u64>) -> (f64, bool) 
 /// Deduplicates and caps `extended_scan_blooms` to the wire limits enforced by
 /// `validate_split_policy` (`<= KeyRange::MAX_FILTER_KEYS * 2` entries and
 /// `sum(words.len()) <= KeyRange::MAX_WORDS`), keeping the most selective filters.
-pub fn cap_extended_scan_blooms(blooms: &mut Vec<crate::config::StageScanBloom>) {
+pub fn cap_extended_scan_blooms(blooms: &mut Vec<crate::distributed::dispatch::StageScanBloom>) {
     if blooms.is_empty() {
         return;
     }
-    let score = |b: &crate::config::StageScanBloom| -> (u8, f64, usize) {
+    let score = |b: &crate::distributed::dispatch::StageScanBloom| -> (u8, f64, usize) {
         if b.is_empty {
             (0, 0.0, 0)
         } else {
@@ -711,7 +712,8 @@ pub fn cap_extended_scan_blooms(blooms: &mut Vec<crate::config::StageScanBloom>)
             .then_with(|| a.2.cmp(&b.2))
     };
     // Keep the most selective bloom per `(table_name, col_slots)` key.
-    let mut deduped: Vec<crate::config::StageScanBloom> = Vec::with_capacity(blooms.len());
+    let mut deduped: Vec<crate::distributed::dispatch::StageScanBloom> =
+        Vec::with_capacity(blooms.len());
     for candidate in blooms.drain(..) {
         if let Some(existing) = deduped.iter_mut().find(|old| {
             old.table_name == candidate.table_name && old.col_slots == candidate.col_slots
@@ -724,7 +726,7 @@ pub fn cap_extended_scan_blooms(blooms: &mut Vec<crate::config::StageScanBloom>)
         }
     }
     let max_entries = KeyRange::MAX_FILTER_KEYS * 2;
-    let total_words = |items: &[crate::config::StageScanBloom]| -> usize {
+    let total_words = |items: &[crate::distributed::dispatch::StageScanBloom]| -> usize {
         items
             .iter()
             .fold(0usize, |acc, b| acc.saturating_add(b.words.len()))
@@ -757,7 +759,7 @@ impl ScanDomain {
         slot: usize,
         kind: FilterKind,
         catalog: &HashMap<String, Arc<dyn TableSource>>,
-    ) -> Option<crate::config::StageScanBloom> {
+    ) -> Option<crate::distributed::dispatch::StageScanBloom> {
         match kind {
             FilterKind::Equality => self.attach(spec, slot, catalog),
             FilterKind::RangeBound(op) => {
@@ -783,7 +785,7 @@ impl ScanDomain {
         spec: &mut TableScanSpec,
         slot: usize,
         catalog: &HashMap<String, Arc<dyn TableSource>>,
-    ) -> Option<crate::config::StageScanBloom> {
+    ) -> Option<crate::distributed::dispatch::StageScanBloom> {
         if self.mask == 0 {
             spec.filters.push(lit(false));
             return None;
@@ -811,7 +813,7 @@ impl ScanDomain {
                 _ => None,
             };
             let slot_u32 = u32::try_from(slot).ok()?;
-            return Some(crate::config::StageScanBloom {
+            return Some(crate::distributed::dispatch::StageScanBloom {
                 table_name: spec.table_name.clone(),
                 col_slots: vec![slot_u32],
                 utf8_bounds,
@@ -839,7 +841,7 @@ impl ScanDomain {
                 return None;
             }
             let slot_u32 = u32::try_from(slot).ok()?;
-            return Some(crate::config::StageScanBloom {
+            return Some(crate::distributed::dispatch::StageScanBloom {
                 table_name: spec.table_name.clone(),
                 col_slots: vec![slot_u32],
                 utf8_bounds: None,
@@ -881,7 +883,7 @@ impl ScanDomain {
                 return None;
             }
             let slot_u32 = u32::try_from(slot).ok()?;
-            return Some(crate::config::StageScanBloom {
+            return Some(crate::distributed::dispatch::StageScanBloom {
                 table_name: spec.table_name.clone(),
                 col_slots: vec![slot_u32],
                 utf8_bounds: None,

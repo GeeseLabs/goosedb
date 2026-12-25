@@ -3328,7 +3328,10 @@ fn guards_and_recovery_are_local_to_their_rows() {
 fn order(e: &Expr, batch: &RowVector) -> (CompiledProgram, Vec<usize>) {
     let p = ExprCompiler::compile_filter(e, &batch.schema, None).unwrap();
     let filter = p.filter_ref().unwrap();
-    let Plan::And(parts) = &filter.root_node().plan else {
+    let Plan::And {
+        children: parts, ..
+    } = &filter.root_node().plan
+    else {
         panic!("expected conjunction")
     };
     let costs = parts.iter().map(|&id| filter.nodes[id].cost).collect();
@@ -4236,7 +4239,11 @@ fn deep_or_chain_flattens_and_short_circuits_in_order() {
     let Some(filter) = cloned.filter_ref() else {
         panic!("expected compiled filter");
     };
-    let filter::Plan::Or(disjuncts) = &filter.root_node().plan else {
+    let filter::Plan::Or {
+        children: disjuncts,
+        ..
+    } = &filter.root_node().plan
+    else {
         panic!("expected flat Plan::Or");
     };
     assert_eq!(disjuncts.len(), 500);

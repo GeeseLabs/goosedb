@@ -1081,7 +1081,7 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
         0,
         0,
     ),
-    ("crates/goose-exec/src/engine.rs", 8, 0, 0),
+    ("crates/goose-exec/src/engine.rs", 7, 0, 0),
     (
         "crates/goose-exec/src/engine/grouping/dictionary.rs",
         4,

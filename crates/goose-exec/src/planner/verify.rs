@@ -15,9 +15,18 @@
 //! Structural checks for a completed physical plan. Expressions bind with the
 //! executor's column rule, and layouts use the distributed property model.
 
+use std::collections::HashMap;
 use std::fmt;
 
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::JoinType;
+use goose_ir::Partitioning;
+use goose_ir::Schema;
+use goose_ir::SortExpr;
+
 use super::PhysicalPlan as P;
+use super::PhysicalPlan;
 use super::prop_model::CteDeliveredMap;
 use super::prop_model::DeliveredDist;
 use super::prop_model::DeliveredProps;
@@ -25,7 +34,6 @@ use super::prop_model::DistributionReq;
 use super::prop_model::OrderKeyProp;
 use super::prop_model::OrderReq;
 use super::prop_model::PropKey;
-use super::prop_model::derive_delivered;
 use super::prop_model::derive_delivered_from_children;
 use super::prop_model::order_satisfies;
 use super::prop_model::remap_delivered_by_position;
@@ -33,9 +41,8 @@ use super::properties::Distribution;
 use super::properties::JoinAlignment;
 use super::properties::distribution_from_children;
 use super::properties::input_layout_requirement;
-use super::properties::set_partitions;
-use super::*;
 use crate::expr_compile::ExprCompiler;
+use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_join::emits_build_after_probe;
 
 /// The first violated invariant and the operator path that contains it.
@@ -566,7 +573,7 @@ fn shape(plan: &P) -> Check {
             goose_ir::plan::validate_unnest(&input, exprs, fields, outer_on.as_ref(), *mode)
                 .map_err(invalid("Unnest"))?;
         }
-        P::Union { inputs, schema } | P::SetOperation { inputs, schema, .. } => {
+        P::Union { inputs, schema } => {
             for input in inputs {
                 same_layout("Set input column", &input.schema_ref(), schema)?;
             }
@@ -625,7 +632,6 @@ fn operator_name(plan: &P) -> &'static str {
         P::TopN { .. } => "TopN",
         P::Limit { .. } => "Limit",
         P::Distinct { .. } => "Distinct",
-        P::SetOperation { .. } => "SetOperation",
         P::Union { .. } => "Union",
         P::Exchange { .. } => "Exchange",
         P::OrderedProducer { .. } => "OrderedProducer",
@@ -908,14 +914,6 @@ impl Verifier {
                         operator: "Union branch",
                     });
                 }
-                P::SetOperation { inputs, .. } => {
-                    let parts = set_partitions(inputs, children, workers);
-                    for ((input, part), delivered) in inputs.iter().zip(&parts).zip(children) {
-                        if !delivered.satisfies(&input.schema_ref(), part, false) {
-                            return Err(missing("Set operation", part, delivered));
-                        }
-                    }
-                }
                 P::HashJoin { .. } | P::AsofJoin { .. } => self.join(plan, children)?,
                 P::Exchange { .. } if children[0] == Distribution::Broadcast => {
                     return Err(VerifyErrorKind::ReplicatedInput {
@@ -1082,7 +1080,7 @@ impl PhysicalPlan {
     }
 
     /// [`Self::verify_for_workers`] plus root ordering closure verification against
-    /// `required_order` (using [`DeliveredProps`] derived across operators and CTEs).
+    /// `required_order` (using `DeliveredProps` derived across operators and CTEs).
     pub fn verify_for_workers_with_order(
         &self,
         workers: usize,
@@ -1135,10 +1133,5 @@ impl PhysicalPlan {
             }
         }
         verifier.acyclic()
-    }
-
-    /// Derive bottom-up [`DeliveredProps`] for this plan under `workers` workers.
-    pub fn delivered_props(&self, workers: usize) -> DeliveredProps {
-        derive_delivered(self, workers, &CteDeliveredMap::new(), None)
     }
 }

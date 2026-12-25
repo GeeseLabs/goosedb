@@ -50,6 +50,7 @@ const SKEW_SAMPLE_CAP: usize = 4096;
 ///
 /// The seed constants are independent of hash-table directory mixing so radix partition
 /// bits never correlate with hash directory low bits or earlier radix depths.
+#[cfg(feature = "test-utils")]
 #[inline(always)]
 pub const fn radix_mix_hash(raw_hash: u64, depth: u8) -> u64 {
     let seed =
@@ -59,6 +60,7 @@ pub const fn radix_mix_hash(raw_hash: u64, depth: u8) -> u64 {
 
 /// Extracts a radix partition index in `0..num_partitions` from the high bits of the
 /// depth-mixed hash (`num_partitions` must be a non-zero power of two).
+#[cfg(feature = "test-utils")]
 #[inline(always)]
 pub const fn radix_partition(raw_hash: u64, depth: u8, num_partitions: usize) -> usize {
     debug_assert!(num_partitions > 0 && num_partitions.is_power_of_two());
@@ -237,16 +239,8 @@ pub enum SkewDecision {
 /// Summary statistics computed from deterministic reservoir-sampled key hashes.
 #[derive(Debug, Clone, Copy)]
 pub struct SkewReport {
-    /// Total rows observed across the stream.
-    pub total_rows: usize,
     /// Number of rows retained in the deterministic sample (`<= 4096`).
     pub sample_rows: usize,
-    /// Distinct key hashes observed in the sample (`S_obs`).
-    pub observed_distinct: usize,
-    /// Number of sample keys occurring exactly once (`f1`).
-    pub singletons: usize,
-    /// Number of sample keys occurring exactly twice (`f2`).
-    pub doubletons: usize,
     /// Bias-corrected Chao1 lower-bound distinct count estimate.
     pub chao1_distinct: f64,
     /// Fraction of sampled rows belonging to the single most frequent key hash (`0.0..=1.0`).
@@ -344,11 +338,7 @@ impl SkewDetector {
         let sample_rows = self.reservoir.len();
         if sample_rows == 0 {
             return SkewReport {
-                total_rows: self.total_rows,
                 sample_rows: 0,
-                observed_distinct: 0,
-                singletons: 0,
-                doubletons: 0,
                 chao1_distinct: 0.0,
                 max_key_freq: 0.0,
             };
@@ -381,11 +371,7 @@ impl SkewDetector {
             s_obs + (f1 * (f1 - 1.0).max(0.0)) / 2.0
         };
         SkewReport {
-            total_rows: self.total_rows,
             sample_rows,
-            observed_distinct,
-            singletons,
-            doubletons,
             chao1_distinct,
             max_key_freq: max_count as f64 / sample_rows as f64,
         }

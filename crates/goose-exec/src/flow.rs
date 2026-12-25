@@ -433,23 +433,6 @@ impl PlanDagBuilder {
                 let idx = self.push_node(plan, "Union".to_string(), None, pipe, children, false);
                 (self.nodes[idx].id.clone(), pipe, false)
             }
-            PhysicalPlan::SetOperation { inputs, .. } => {
-                let mut children = Vec::with_capacity(inputs.len());
-                for input in inputs {
-                    let (cid, _, _) = self.build(input);
-                    children.push(cid);
-                }
-                let pipe = self.alloc_pipeline();
-                let idx = self.push_node(
-                    plan,
-                    "SetOperation".to_string(),
-                    None,
-                    pipe,
-                    children,
-                    false,
-                );
-                (self.nodes[idx].id.clone(), pipe, true)
-            }
         }
     }
 
