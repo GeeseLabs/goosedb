@@ -629,3 +629,166 @@ fn wide_varlen_keys_pre_admit_without_false_rejection_on_duplicates() {
     }
     assert_eq!(pool.reserved_bytes(), 0);
 }
+
+#[test]
+fn perfect_probe_denial_preserves_state_for_retry() {
+    use goose_exec::test_utils::operators::hash_agg::DriverAggState;
+    use goose_exec::test_utils::operators::hash_agg::Ingest;
+    use goose_exec::test_utils::operators::hash_agg::perfect::PerfectAggState;
+    use goose_exec::test_utils::operators::hash_agg::perfect::PerfectDomainSpec;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Boolean, false),
+        Field::new("b", DataType::Boolean, false),
+    ]));
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![Vector::new_constant(ScalarValue::Boolean(true), 4096); 2],
+    )
+    .unwrap();
+    // Each u32 probe array fits separately. The pair needs 32 KiB.
+    let pool = MemoryPool::new(24 * 1024);
+    let exec = HashAggExec::new(
+        vec![col("a"), col("b")],
+        &[],
+        &schema,
+        HashAggMode::Single,
+        schema.clone(),
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+    let domain = PerfectDomainSpec::from_static_bounds(&exec.key_types, &[None, None]).unwrap();
+    let mut state = DriverAggState::Perfect(Box::new(PerfectAggState::new(
+        domain,
+        vec![None, None],
+        exec.agg_specs.clone(),
+    )));
+    let mut charge = MemoryReservation::new(Some(pool.clone()), "PerfectProbe");
+    state.charge_to(&mut charge).unwrap();
+    let before = state.approx_memory_bytes();
+    let selected = (0..4096).step_by(2).collect::<Vec<_>>();
+    let sparse =
+        batch
+            .clone()
+            .with_selection(goose_vector::SelectivityVector::from_sorted_u32_indices(
+                4096, &selected,
+            ));
+    for (input, fits) in [
+        (&batch, false),
+        (&sparse, false),
+        (&sparse.slice(0, 2048), true),
+    ] {
+        let result = exec
+            .try_ingest_batch(&mut state, input, false, false, false, Some(&mut charge))
+            .unwrap();
+        assert_eq!(matches!(result, Ingest::Applied), fits);
+        assert_eq!(state.has_groups(), fits);
+        if !fits {
+            assert_eq!(state.approx_memory_bytes(), before);
+            assert_eq!(charge.bytes(), before);
+        }
+    }
+    drop(state);
+    drop(charge);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn perfect_estimated_bytes_denial_releases_probe_for_binary_split_retry() {
+    use goose_exec::test_utils::operators::hash_agg::DriverAggState;
+    use goose_exec::test_utils::operators::hash_agg::Ingest;
+    use goose_exec::test_utils::operators::hash_agg::perfect::PerfectAggState;
+    use goose_exec::test_utils::operators::hash_agg::perfect::PerfectDomainSpec;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int8, false),
+        Field::new("b", DataType::Boolean, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let a_vals: Vec<ScalarValue> = (0..4096)
+        .map(|i| ScalarValue::Int8((i % 256) as i8))
+        .collect();
+    let b_vals: Vec<ScalarValue> = (0..4096)
+        .map(|i| ScalarValue::Boolean(i % 2 == 0))
+        .collect();
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![
+            Vector::from_scalars(&DataType::Int8, &a_vals).unwrap(),
+            Vector::from_scalars(&DataType::Boolean, &b_vals).unwrap(),
+            Vector::new_constant(ScalarValue::Int64(1), 4096),
+        ],
+    )
+    .unwrap();
+    let aggs: Vec<Expr> = (0..64)
+        .map(|_| Expr::Aggregate {
+            func: AggFunc::Sum,
+            args: vec![col("v")],
+            order_by: vec![],
+            distinct: false,
+            ignore_nulls: false,
+            limit: None,
+            filter: None,
+            data_type: DataType::Int64,
+        })
+        .collect();
+    let mut out_fields = vec![
+        Field::new("a", DataType::Int8, false),
+        Field::new("b", DataType::Boolean, false),
+    ];
+    for i in 0..64 {
+        out_fields.push(Field::new(format!("s{i}"), DataType::Int64, true));
+    }
+    let out_schema = Arc::new(Schema::new(out_fields));
+    // 36 KiB fits `reserve_probe(4096)` (~32 KiB) + domain (~3 KiB), but denies
+    // `estimated_bytes_after_packed_slots` (~888 KiB). After denial, probe buffers MUST be
+    // released so a smaller 16-row slice (~21 KiB) succeeds instead of starving to OOM.
+    let pool = MemoryPool::new(36 * 1024);
+    let exec = HashAggExec::new(
+        vec![col("a"), col("b")],
+        &aggs,
+        &schema,
+        HashAggMode::Single,
+        out_schema,
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+    let domain = PerfectDomainSpec::from_static_bounds(&exec.key_types, &[None, None]).unwrap();
+    let mut state = DriverAggState::Perfect(Box::new(PerfectAggState::new(
+        domain,
+        vec![None, None],
+        exec.agg_specs.clone(),
+    )));
+    let mut charge = MemoryReservation::new(Some(pool.clone()), "PerfectProbeRetry");
+    state.charge_to(&mut charge).unwrap();
+    let before = state.approx_memory_bytes();
+
+    let denied = exec
+        .try_ingest_batch(&mut state, &batch, false, false, false, Some(&mut charge))
+        .unwrap();
+    assert!(matches!(denied, Ingest::Denied(_)));
+    assert_eq!(state.approx_memory_bytes(), before);
+    assert_eq!(charge.bytes(), before);
+
+    let applied = exec
+        .try_ingest_batch(
+            &mut state,
+            &batch.slice(0, 16),
+            false,
+            false,
+            false,
+            Some(&mut charge),
+        )
+        .unwrap();
+    assert!(
+        matches!(applied, Ingest::Applied),
+        "smaller binary-split retry must succeed once denied probe buffers are released"
+    );
+    drop(state);
+    drop(charge);
+    assert_eq!(pool.reserved_bytes(), 0);
+}

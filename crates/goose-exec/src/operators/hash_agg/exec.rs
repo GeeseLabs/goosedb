@@ -1926,8 +1926,25 @@ impl HashAggExec {
         //   `Ingest::Denied` for normal spill-and-retry without dropping accumulated groups.
         let mut perfect_prepacked = false;
         let mut precomputed_active_indices: Option<Vec<usize>> = None;
+        let mut index_charge = None;
         if let DriverAggState::Perfect(perfect) = state {
             let sparse = batch.selection.as_ref().filter(|s| !s.is_all_selected());
+            if let Some(res) = retained.as_deref_mut()
+                && res.pool().is_some()
+            {
+                if sparse.is_some() {
+                    let mut charge =
+                        MemoryReservation::new(res.pool().cloned(), "HashAggRowIndices");
+                    if let Err(error) = charge.try_grow(active_n.saturating_mul(size_of::<usize>()))
+                    {
+                        return Ok(Ingest::Denied(error));
+                    }
+                    index_charge = Some(charge);
+                }
+                if let Err(error) = perfect.reserve_probe(active_n, res) {
+                    return Ok(Ingest::Denied(error));
+                }
+            }
             let mut active_indices = Vec::new();
             if let Some(selected) = sparse {
                 active_indices.reserve_exact(active_n);
@@ -1941,12 +1958,19 @@ impl HashAggExec {
                         let target =
                             perfect.estimated_bytes_after_packed_slots(self.est_entry_bytes);
                         if let Err(error) = res.try_resize(target) {
+                            perfect.release_probe(res);
                             return Ok(Ingest::Denied(error));
                         }
                     }
                     perfect_prepacked = true;
+                    if sparse.is_some() {
+                        precomputed_active_indices = Some(active_indices);
+                    }
                 }
                 Err(_) => {
+                    // The row path admits its own selection with the slot credit.
+                    drop(active_indices);
+                    index_charge = None;
                     let placeholder = DriverAggState::Global {
                         accs: ColumnarAccs::new(Arc::clone(&self.agg_specs)),
                         has_rows: false,
@@ -1964,9 +1988,6 @@ impl HashAggExec {
                         return Ok(Ingest::Denied(error));
                     }
                 }
-            }
-            if sparse.is_some() {
-                precomputed_active_indices = Some(active_indices);
             }
         }
 
@@ -1988,7 +2009,9 @@ impl HashAggExec {
             perfect_prepacked,
             precomputed_active_indices,
             retained.as_deref_mut(),
-            credit.as_mut().map(|c| &mut c.charge),
+            index_charge
+                .as_mut()
+                .or_else(|| credit.as_mut().map(|c| &mut c.charge)),
         );
         if let Some(credit) = credit {
             credit.settle(state, retained.expect("metered index"))?;

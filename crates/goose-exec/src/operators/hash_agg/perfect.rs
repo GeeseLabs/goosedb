@@ -45,6 +45,7 @@ use super::table::ResolvedKeyVec;
 use super::table::RowKeyStore;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
+use crate::memory_pool::MemoryReservation;
 
 /// Maximum joint domain size (including per-column NULL slots) eligible for direct-indexed
 /// perfect hash aggregation (`65,536 * 4 B = 256 KiB` L2-resident slot map).
@@ -264,11 +265,10 @@ impl PerfectAggState {
         bound_dicts: Vec<Option<Arc<FlatVector>>>,
         agg_specs: Arc<Vec<AggSpec>>,
     ) -> Self {
-        let domain_size = spec.domain_size;
         Self {
             spec,
             bound_dicts,
-            slot_to_gid: vec![u32::MAX; domain_size],
+            slot_to_gid: Vec::new(),
             present_slots: Vec::new(),
             accs: ColumnarAccs::new(agg_specs),
             slots_buf: Vec::new(),
@@ -291,8 +291,9 @@ impl PerfectAggState {
     }
 
     pub fn approx_memory_bytes(&self) -> usize {
-        self.slot_to_gid
-            .capacity()
+        // Include the domain in admission before the first probe allocates it.
+        self.spec
+            .domain_size
             .saturating_mul(size_of::<u32>())
             .saturating_add(
                 self.present_slots
@@ -304,9 +305,41 @@ impl PerfectAggState {
             .saturating_add(self.accs.approx_memory_bytes())
     }
 
+    /// Both arrays stay live through the update, even for a single repeated key.
+    pub(super) fn reserve_probe(
+        &mut self,
+        rows: usize,
+        retained: &mut MemoryReservation,
+    ) -> exn::Result<(), ExecError> {
+        let growth = rows
+            .saturating_sub(self.slots_buf.capacity())
+            .saturating_add(rows.saturating_sub(self.gids_buf.capacity()));
+        retained.try_resize(
+            self.approx_memory_bytes()
+                .saturating_add(growth.saturating_mul(size_of::<u32>())),
+        )?;
+        for buf in [&mut self.slots_buf, &mut self.gids_buf] {
+            buf.clear();
+            buf.reserve_exact(rows);
+        }
+        Ok(())
+    }
+
+    /// Release probe scratch buffers and shrink `retained` back to the persistent state footprint
+    /// so a denied batch does not starve smaller binary-split retries.
+    pub(super) fn release_probe(&mut self, retained: &mut MemoryReservation) {
+        self.slots_buf = Vec::new();
+        self.gids_buf = Vec::new();
+        let target = self.approx_memory_bytes();
+        if retained.bytes() > target {
+            retained.shrink(retained.bytes() - target);
+        }
+        retained.flush_slack();
+    }
+
     /// Phase 1: validates all active rows in `key_vecs` and fills `self.slots_buf` with packed
-    /// mixed-radix slot indices `0..domain_size`. Does not mutate `slot_to_gid`, `present_slots`,
-    /// `accs`, or `rows_seen`, so callers can safely upgrade to `RowKeyStore` or deny the batch
+    /// mixed-radix slot indices `0..domain_size`. Does not commit groups or update
+    /// accumulators, so callers can safely upgrade to `RowKeyStore` or deny the batch
     /// under memory pressure before any state change.
     pub(super) fn try_pack_slots(
         &mut self,
@@ -324,6 +357,7 @@ impl PerfectAggState {
             self.gids_buf.clear();
             return Ok(());
         }
+        self.slot_to_gid.resize(self.spec.domain_size, u32::MAX);
         self.slots_buf.resize(active_n, 0);
 
         for (col_idx, (col_spec, vec)) in self.spec.cols.iter().zip(key_vecs.iter()).enumerate() {
@@ -430,6 +464,7 @@ impl PerfectAggState {
         if !self.compatible_with(other) {
             return false;
         }
+        self.slot_to_gid.resize(self.spec.domain_size, u32::MAX);
         for (src_gid, &slot) in other.present_slots.iter().enumerate() {
             let entry = &mut self.slot_to_gid[slot as usize];
             let dst_gid = if *entry == u32::MAX {

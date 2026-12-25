@@ -735,6 +735,11 @@ fn ie_join_tight_memory_pool_piecewise_and_spill_matches_exact() {
 
     let left_rows = collect_rows(&l_batches);
     let right_rows = collect_rows(&r_batches);
+    let big_l = RowVector::concat(Arc::new(left_schema.clone()), &l_batches)
+        .unwrap()
+        .into_compact();
+    let r_batches_for_big = r_batches[..2].to_vec();
+    let right_rows_small = collect_rows(&r_batches_for_big);
     let right_types: Vec<DataType> = right_schema
         .fields
         .iter()
@@ -804,6 +809,254 @@ fn ie_join_tight_memory_pool_piecewise_and_spill_matches_exact() {
             &actual_rows,
             &expected,
             &format!("Spill IEJoin {join_type}"),
+        );
+        assert!(pool.peak_bytes() <= pool.limit_bytes());
+        drop(spill);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    // Tighter pool (< total 2-side payload) proves PreparedSide + replay reservations force
+    // piecewise spill while keeping peak <= limit and releasing 100% of reserved bytes.
+    let dir = tempfile::tempdir().unwrap();
+    let spill: Arc<dyn SpillRuntime> = Arc::new(DiskSpillRuntime::new(dir.path().to_path_buf()));
+    let pool = MemoryPool::new(192 * 1024);
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(64);
+    let ctx = ExecutionContext::local(&cfg, &catalog)
+        .with_memory_pool(Arc::clone(&pool))
+        .with_spill_runtime(Arc::clone(&spill));
+    let plan = PhysicalPlan::HashJoin {
+        build_side: BuildSide::Right,
+        left: Box::new(scan_plan("l_big", &left_schema)),
+        right: Box::new(scan_plan("r_big", &right_schema)),
+        join_type: JoinType::Inner,
+        on: vec![],
+        null_equals_null: vec![],
+        filter: Some(filter),
+        schema: joined_schema,
+        output_projection: None,
+    };
+    let (actual_rows, prof) = execute_streaming_rows(&plan, &ctx);
+    assert!(profile_has_operator(&prof.root, "IEJoinExec"));
+    let expected = ref_join(
+        &left_rows,
+        &right_rows,
+        &right_types,
+        JoinType::Inner,
+        |l, r| l[1] >= r[1] && l[1] <= r[2],
+    );
+    assert_multiset_exact(&actual_rows, &expected, "Tight 192KiB Spill IEJoin Inner");
+    assert!(
+        spill.bytes_spilled() > 0,
+        "expected tight 192 KiB pool to trigger IEJoin spill"
+    );
+    assert!(pool.peak_bytes() <= pool.limit_bytes());
+    drop(spill);
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    // Single batch exceeding `pool_limit / 2` (~155 KiB batch in a 288 KiB pool):
+    // SharedSlabs deduplicates parent slabs on slice so the first piece never double-charges
+    // Two large left batches (> pool/2 each) paired with multi-piece right (`more_r == true`)
+    // under a 256 KiB pool: proves `PreparedSide::into_batch` releases `l_first._charge` before
+    // spilling/loading the next batch and avoids cross-batch concat OOM.
+    let big_l_bytes = big_l.approx_memory_bytes();
+    let big_l2 = big_l.clone();
+    let mut two_big_left_rows = left_rows.clone();
+    two_big_left_rows.extend(left_rows.iter().cloned());
+    let two_big_catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "l_big".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "l_big",
+                left_schema.clone(),
+                vec![big_l, big_l2],
+            )) as Arc<dyn TableSource>,
+        ),
+        (
+            "r_big".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "r_big",
+                right_schema.clone(),
+                r_batches_for_big.clone(),
+            )) as Arc<dyn TableSource>,
+        ),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let spill: Arc<dyn SpillRuntime> = Arc::new(DiskSpillRuntime::new(dir.path().to_path_buf()));
+    let pool = MemoryPool::new(256 * 1024);
+    assert!(
+        big_l_bytes > pool.limit_bytes() / 2,
+        "test requires a single input batch ({big_l_bytes} B) exceeding pool_limit / 2 ({} B)",
+        pool.limit_bytes() / 2
+    );
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(64);
+    let ctx = ExecutionContext::local(&cfg, &two_big_catalog)
+        .with_memory_pool(Arc::clone(&pool))
+        .with_spill_runtime(Arc::clone(&spill));
+    let (actual_rows, prof) = execute_streaming_rows(&plan, &ctx);
+    assert!(profile_has_operator(&prof.root, "IEJoinExec"));
+    let expected_two_big = ref_join(
+        &two_big_left_rows,
+        &right_rows_small,
+        &right_types,
+        JoinType::Inner,
+        |l, r| l[1] >= r[1] && l[1] <= r[2],
+    );
+    assert_multiset_exact(
+        &actual_rows,
+        &expected_two_big,
+        "Two large-batch (>pool/2) + multi-piece right 256KiB Spill IEJoin Inner",
+    );
+    assert!(pool.peak_bytes() <= pool.limit_bytes());
+    drop(spill);
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    // Equi + inequality (`has_equi == true`) where one equi-group spans multiple batches under a
+    // tight 192 KiB pool: proves zero lookahead / zero cross-batch concat OOM and exact Fast==Slow.
+    let eq_left_schema = Schema::new(vec![
+        Field::new("lk", DataType::Int64, true),
+        Field::new("lts", DataType::Int64, false),
+        Field::new("lpad", DataType::Utf8, false),
+    ])
+    .with_global_ids();
+    let eq_right_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, true),
+        Field::new("rs", DataType::Int64, false),
+        Field::new("re", DataType::Int64, false),
+        Field::new("rpad", DataType::Utf8, false),
+    ])
+    .with_global_ids();
+    let mut eq_l_batches = Vec::new();
+    let mut eq_r_batches = Vec::new();
+    for bi in 0..5 {
+        let mut lks = Vec::with_capacity(48);
+        let mut lts = Vec::with_capacity(48);
+        let mut lpads = Vec::with_capacity(48);
+        let mut rks = Vec::with_capacity(48);
+        let mut rss = Vec::with_capacity(48);
+        let mut res = Vec::with_capacity(48);
+        let mut rpads = Vec::with_capacity(48);
+        for ri in 0..48 {
+            let id = (bi * 48 + ri) as i64;
+            // Put batches 0..3 into the SAME equi-group (k=1), batch 4 into k=2 + NULLs.
+            let lk = if bi < 4 {
+                ScalarValue::Int64(1)
+            } else if ri % 5 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64(2)
+            };
+            let rk = if bi < 3 {
+                ScalarValue::Int64(1)
+            } else if ri % 7 == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64(2)
+            };
+            lks.push(lk);
+            lts.push(ScalarValue::Int64((id * 37) % 400));
+            lpads.push(ScalarValue::Utf8(format!("el_{id:04}_{}", "x".repeat(320))));
+            rks.push(rk);
+            let s = (id * 29) % 390;
+            rss.push(ScalarValue::Int64(s));
+            res.push(ScalarValue::Int64(s + 10));
+            rpads.push(ScalarValue::Utf8(format!("er_{id:04}_{}", "y".repeat(320))));
+        }
+        eq_l_batches.push(
+            RowVector::new(
+                Arc::new(eq_left_schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Int64, &lks).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &lts).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &lpads).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+        eq_r_batches.push(
+            RowVector::new(
+                Arc::new(eq_right_schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Int64, &rks).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &rss).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &res).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &rpads).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let eq_l_rows = collect_rows(&eq_l_batches);
+    let eq_r_rows = collect_rows(&eq_r_batches);
+    let eq_r_types: Vec<DataType> = eq_right_schema
+        .fields
+        .iter()
+        .map(|f| f.data_type.clone())
+        .collect();
+    let mut eq_joined_fields = eq_left_schema.fields.clone();
+    eq_joined_fields.extend(eq_right_schema.fields.iter().cloned());
+    let eq_joined_schema = Schema::new(eq_joined_fields);
+    let eq_catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "eq_l".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "eq_l",
+                eq_left_schema.clone(),
+                eq_l_batches,
+            )) as Arc<dyn TableSource>,
+        ),
+        (
+            "eq_r".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "eq_r",
+                eq_right_schema.clone(),
+                eq_r_batches,
+            )) as Arc<dyn TableSource>,
+        ),
+    ]);
+    let eq_filter = Expr::Between {
+        expr: Box::new(col_ref(eq_left_schema.field(1))),
+        negated: false,
+        low: Box::new(col_ref(eq_right_schema.field(1))),
+        high: Box::new(col_ref(eq_right_schema.field(2))),
+    };
+    for join_type in [JoinType::Inner, JoinType::Left] {
+        let dir = tempfile::tempdir().unwrap();
+        let spill: Arc<dyn SpillRuntime> =
+            Arc::new(DiskSpillRuntime::new(dir.path().to_path_buf()));
+        let pool = MemoryPool::new(192 * 1024);
+        let cfg = ExecutionConfig::default()
+            .with_num_drivers(1)
+            .with_batch_size(48);
+        let ctx = ExecutionContext::local(&cfg, &eq_catalog)
+            .with_memory_pool(Arc::clone(&pool))
+            .with_spill_runtime(Arc::clone(&spill));
+        let eq_plan = PhysicalPlan::HashJoin {
+            build_side: BuildSide::Right,
+            left: Box::new(scan_plan("eq_l", &eq_left_schema)),
+            right: Box::new(scan_plan("eq_r", &eq_right_schema)),
+            join_type,
+            on: vec![(
+                col_ref(eq_left_schema.field(0)),
+                col_ref(eq_right_schema.field(0)),
+            )],
+            null_equals_null: vec![false],
+            filter: Some(eq_filter.clone()),
+            schema: eq_joined_schema.clone(),
+            output_projection: None,
+        };
+        let (actual_rows, prof) = execute_streaming_rows(&eq_plan, &ctx);
+        assert!(profile_has_operator(&prof.root, "IEJoinExec"));
+        let expected_eq = ref_join(&eq_l_rows, &eq_r_rows, &eq_r_types, join_type, |l, r| {
+            !l[0].is_null() && l[0] == r[0] && l[1] >= r[1] && l[1] <= r[2]
+        });
+        assert_multiset_exact(
+            &actual_rows,
+            &expected_eq,
+            &format!("Equi + Ineq multi-batch tight 192KiB Spill IEJoin {join_type}"),
         );
         assert!(pool.peak_bytes() <= pool.limit_bytes());
         drop(spill);
@@ -1104,6 +1357,50 @@ fn sort_merge_join_declines_incompatible_order_cleanly() {
 // =============================================================================
 // 3. Streaming O(1)-Memory OrderedAgg Verification
 // =============================================================================
+
+#[test]
+fn ordered_agg_accounts_for_wide_state_and_releases_on_denial() {
+    let key = Field::new("k", DataType::Int64, false);
+    let schema = Schema::new(vec![key.clone()]).with_global_ids();
+    let group = col_ref(schema.field(0));
+    let width = 128;
+    let plan = PhysicalPlan::HashAgg {
+        input: Box::new(PhysicalPlan::Sort {
+            input: Box::new(PhysicalPlan::Values {
+                schema,
+                rows: vec![vec![ScalarValue::Int64(1)]; 2],
+            }),
+            exprs: vec![SortExpr::new(group.clone(), true, false)],
+        }),
+        group_exprs: vec![group],
+        aggr_exprs: vec![count_star(); width],
+        mode: HashAggMode::Single,
+        schema: Schema::new(
+            std::iter::once(key)
+                .chain((0..width).map(|i| Field::new(format!("n{i}"), DataType::Int64, false)))
+                .collect(),
+        ),
+        default_groups: vec![],
+        default_key_positions: vec![],
+    };
+    let catalog = HashMap::new();
+    let cfg = ExecutionConfig::default().with_batch_size(128);
+    for limit in [96 * 1024, 1 << 20] {
+        let pool = MemoryPool::new(limit);
+        let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(pool.clone());
+        let result = execute_physical_plan(&plan, &ctx);
+        assert_eq!(pool.reserved_bytes(), 0);
+        if limit == 96 * 1024 {
+            let error = result.expect_err("aggregate state must exceed the pool");
+            assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+            assert!(error.to_string().contains("OrderedAggState"), "{error}");
+        } else {
+            let (rows, profile) = result.unwrap();
+            assert!(profile_has_operator(&profile.root, "OrderedAggExec"));
+            assert_eq!(collect_rows(&rows)[0][width], ScalarValue::Int64(2));
+        }
+    }
+}
 
 #[test]
 fn ordered_agg_streaming_o1_memory_permutation_nulls_and_floats() {
