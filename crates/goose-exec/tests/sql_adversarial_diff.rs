@@ -1586,6 +1586,13 @@ fn join_cases(db: &Db) -> Vec<Case> {
     let key = |a: &TRow, b: &URow| eq3(a.k, b.k);
 
     cases.push(case(
+        "decimal and double join keys",
+        "SELECT l.id FROM (VALUES (1, CAST(9007199254740992 AS DECIMAL(38,0))),
+          (2, CAST(9007199254740993 AS DECIMAL(38,0)))) l(id, d)
+          JOIN (VALUES (CAST(9007199254740992 AS DOUBLE))) r(f) ON l.d = r.f",
+        vec![vec![i(1)]],
+    ));
+    cases.push(case(
         "left join with predicate in on",
         "SELECT t.id, u.uid FROM t LEFT JOIN u ON t.k = u.k AND u.w > 0",
         pair(join(t, u, JoinKind::Left, |a, b| {

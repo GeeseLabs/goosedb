@@ -964,7 +964,9 @@ impl GooseTableSource {
             for local_idx in 0..f.file.num_stripes() {
                 stripe_locs.push((file_idx, local_idx));
                 stripe_row_offsets.push(row_acc);
-                row_acc = row_acc.saturating_add(f.file.stripe(local_idx)?.num_rows());
+                row_acc = row_acc
+                    .checked_add(f.file.stripe(local_idx)?.num_rows())
+                    .ok_or_else(|| IoError::data_corruption("Goose stripe row offset overflow"))?;
             }
         }
         let is_owned = |s_idx: usize| owned.is_none_or(|owned| owned[s_idx]);

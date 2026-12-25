@@ -1723,19 +1723,31 @@ impl Ratchet<'_> {
 }
 
 /// Call sites in `crates/*/src/**/*.rs` that may silently discard a
-/// `MemoryReservation::try_grow` or `try_resize` result. This stays empty: release bytes
+/// reservation or spill I/O result. This stays empty: release bytes
 /// with `clear()` or `shrink(...)`, and handle or propagate a refused growth.
 const DISCARDED_RESERVATION_ALLOWLIST: &[(&str, usize)] = &[];
 
 const DISCARDED_RESERVATIONS: Ratchet<'_> = Ratchet {
     name: "DISCARDED_RESERVATION_ALLOWLIST",
     allowlist: DISCARDED_RESERVATION_ALLOWLIST,
-    calls: "discarded MemoryReservation try_grow/try_resize",
-    rule: "do not silently discard MemoryReservation::try_grow/try_resize results (via `let _ =`, bare `.ok();`, `.unwrap_or(())`/`.unwrap_or_default()`, or `drop(...)`); propagate with `?`, branch explicitly on admission failure (e.g. spill, `.unwrap_or_else(|e| ...)`, or `.ok()?` in an `Option`-returning helper), or use `shrink(...)`/`clear()` when releasing bytes",
+    calls: "discarded reservation or spill I/O results",
+    rule: "do not silently discard MemoryReservation::try_grow/try_resize or spill I/O results (via `let _ =`, bare `.ok();`, `.unwrap_or(())`/`.unwrap_or_default()`, or `drop(...)`); propagate with `?`, branch explicitly on admission failure (e.g. spill, `.unwrap_or_else(|e| ...)`, or `.ok()?` in an `Option`-returning helper), or use `shrink(...)`/`clear()` when releasing bytes",
 };
 
-fn is_reservation_method(name: &str) -> bool {
-    matches!(name, "try_grow" | "try_resize")
+// SpillRuntime and SpillFileReader/Writer results require the same handling.
+fn requires_result_handling(name: &str) -> bool {
+    matches!(
+        name,
+        "try_grow"
+            | "try_resize"
+            | "create_spill_file"
+            | "write_batch"
+            | "write_streaming_batch"
+            | "write_wire_chunk"
+            | "read_batch"
+            | "read_wire_chunk"
+            | "read_wire_chunks"
+    )
 }
 
 /// Matches `let _ = ...`, `let (_) = ...`, or `let _: Type = ...` starting at `let`,
@@ -2043,7 +2055,7 @@ fn discarded_expr_reservation_offsets(mut expr: &[Token<'_>]) -> Vec<usize> {
         if expr[i].text == "."
             && expr
                 .get(i + 1)
-                .is_some_and(|token| is_reservation_method(token.text))
+                .is_some_and(|token| requires_result_handling(token.text))
             && let Some(open) = call_open(expr, i + 2)
         {
             let after_call = after_pair(expr, open, "(", ")");
@@ -2059,7 +2071,7 @@ fn discarded_expr_reservation_offsets(mut expr: &[Token<'_>]) -> Vec<usize> {
 }
 
 /// Finds production call sites in `tokens` that silently discard a
-/// `MemoryReservation::try_grow` or `try_resize` result via `let _ = ...`, bare
+/// reservation or spill I/O result via `let _ = ...`, bare
 /// statement-ending `.ok();`, `.unwrap_or(())` / `.unwrap_or_default()`, or `drop(...)`,
 /// returning byte offsets in source order.
 fn discarded_reservation_sites(tokens: &[Token<'_>]) -> Vec<usize> {
@@ -2115,7 +2127,7 @@ fn discarded_reservation_sites(tokens: &[Token<'_>]) -> Vec<usize> {
         if token.text == "."
             && tokens
                 .get(index + 1)
-                .is_some_and(|next| is_reservation_method(next.text))
+                .is_some_and(|next| requires_result_handling(next.text))
             && let Some(open) = call_open(tokens, index + 2)
         {
             let after_call = after_pair(tokens, open, "(", ")");

@@ -478,21 +478,18 @@ pub fn eval_between_selection(
         ))
     })?;
 
-    // Preserve exact Int64 vs Float comparison (avoid lossy Int64 -> Float64 cast for |k| > 2^53).
-    let int64_float_mix = vec.data_type().is_wide_integer_float_pair(&low.data_type())
-        || vec
-            .data_type()
-            .is_wide_integer_float_pair(&high.data_type());
-    let is_fast_prim = !int64_float_mix
-        && matches!(
-            dt,
-            DataType::Int32
-                | DataType::Date32
-                | DataType::Int64
-                | DataType::TimestampMicros
-                | DataType::Float32
-                | DataType::Float64
-        );
+    let is_fast_prim = !crate::common_type::needs_exact_bounds(
+        &dt,
+        [&vec.data_type(), &lo_norm.data_type(), &hi_norm.data_type()],
+    ) && matches!(
+        dt,
+        DataType::Int32
+            | DataType::Date32
+            | DataType::Int64
+            | DataType::TimestampMicros
+            | DataType::Float32
+            | DataType::Float64
+    );
 
     if !is_fast_prim {
         if let Vector::Dictionary(d) = vec
@@ -1006,6 +1003,16 @@ fn eval_cmp_bitmaps_inner(
                 }
             }
         }
+    }
+    if lhs_type.is_decimal_float_pair(&rhs_type) {
+        return Ok(eval_encoded_order(
+            lhs,
+            op,
+            rhs_eff,
+            active_bm,
+            fuse_nulls_and_active,
+            |i| lhs.get_scalar(i).sql_partial_cmp(&rhs_eff.get_scalar(i)),
+        ));
     }
     // Same-type encoded inputs need no coercion. Primitive comparisons
     // use the typed readers below after broadcast normalization.
@@ -1713,9 +1720,6 @@ impl FromScalarPrim for f32 {
     fn from_scalar(s: &ScalarValue) -> Self {
         match s {
             ScalarValue::Float32(x) => *x,
-            ScalarValue::Float64(x) => *x as f32,
-            ScalarValue::Int32(x) => *x as f32,
-            ScalarValue::Int64(x) => *x as f32,
             _ => unreachable!(),
         }
     }
@@ -1725,9 +1729,6 @@ impl FromScalarPrim for f64 {
     fn from_scalar(s: &ScalarValue) -> Self {
         match s {
             ScalarValue::Float64(x) => *x,
-            ScalarValue::Float32(x) => *x as f64,
-            ScalarValue::Int32(x) => *x as f64,
-            ScalarValue::Int64(x) => *x as f64,
             _ => unreachable!(),
         }
     }

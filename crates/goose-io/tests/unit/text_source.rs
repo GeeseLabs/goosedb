@@ -1538,6 +1538,10 @@ mod infer_tests {
             let text = goose_ir::format_timestamp_micros(micros);
             assert_eq!(parse_iso_timestamp_micros(&text), Some(micros));
         }
+        assert_eq!(
+            parse_iso_timestamp_micros("1969-12-31T23:59:59.999999999Z[UTC]"),
+            Some(-1)
+        );
         assert_eq!(parse_iso_timestamp_micros("+294247-02-30 04:00:54"), None);
     }
 }

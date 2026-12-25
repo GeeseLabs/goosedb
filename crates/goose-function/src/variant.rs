@@ -321,7 +321,10 @@ pub fn eval_parse_json(
         return Ok(Vector::new_null(DataType::Variant, len));
     }
     if arg.data_type() == DataType::Variant {
-        return Ok(arg.clone());
+        return arg
+            .clone()
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector);
     }
     if arg.data_type() == DataType::Null {
         return Ok(Vector::new_null(DataType::Variant, len));
@@ -349,7 +352,9 @@ pub fn eval_parse_json(
             Ok(v) => {
                 goose_vector::eval_memory::try_reserve_eval_bytes(v.as_bytes().len())
                     .map_err(FunctionError::from_vector)?;
-                Ok(Vector::new_constant(ScalarValue::Variant(v), len))
+                Vector::new_constant(ScalarValue::Variant(v), len)
+                    .with_active_rows(active.and_then(SelectivityVector::bitmap))
+                    .map_err(FunctionError::from_vector)
             }
             Err(e) if strict => Err(FunctionError::from_ir(e).into()),
             Err(_) => Ok(Vector::new_null(DataType::Variant, len)),

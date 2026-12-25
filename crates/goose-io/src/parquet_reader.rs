@@ -123,6 +123,19 @@ pub(crate) fn uninterrupted() -> exn::Result<(), IoError> {
     Ok(())
 }
 
+/// Advance before pruning so every delete mask uses physical file positions.
+pub(crate) fn row_group_span(
+    group: &RowGroupMetaData,
+    offset: &mut u64,
+) -> exn::Result<(u64, usize), IoError> {
+    let rows = row_group_rows(group)?;
+    let start = *offset;
+    *offset = start
+        .checked_add(rows as u64)
+        .ok_or_else(|| IoError::data_corruption("Parquet row group offset overflow"))?;
+    Ok((start, rows))
+}
+
 /// The common physical representation must preserve every value of each source type.
 fn merged_type(left: &DataType, right: &DataType) -> Option<DataType> {
     if left == right || *right == DataType::Null {

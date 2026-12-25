@@ -144,6 +144,26 @@ pub fn coerce_literal(value: &ScalarValue, target: &DataType) -> Option<ScalarVa
         DataType::Float64 => f64::MANTISSA_DIGITS,
         _ => return None,
     };
+    let number = exact_float(coefficient, scale, precision)?;
+    Some(if *target == DataType::Float32 {
+        ScalarValue::Float32(number as f32)
+    } else {
+        ScalarValue::Float64(number)
+    })
+}
+
+/// BETWEEN must preserve both bounds if their common type could round any operand.
+pub(crate) fn needs_exact_bounds(common: &DataType, operands: [&DataType; 3]) -> bool {
+    common.is_float()
+        && operands.iter().any(|ty| {
+            matches!(
+                ty,
+                DataType::Int64 | DataType::UInt64 | DataType::Decimal(..)
+            )
+        })
+}
+
+pub(crate) fn exact_float(coefficient: i128, scale: i8, precision: u32) -> Option<f64> {
     // c / 10^s has an exact binary representation only if 5^s divides c.
     // Remove those factors before converting, so a large coefficient cannot double-round.
     let divisor = 5_i128.checked_pow(u32::try_from(scale).ok()?)?;
@@ -155,12 +175,7 @@ pub fn coerce_literal(value: &ScalarValue, target: &DataType) -> Option<ScalarVa
     if bits != 0 && u128::BITS - bits.leading_zeros() - bits.trailing_zeros() > precision {
         return None;
     }
-    let number = binary as f64 * 2f64.powi(-i32::from(scale));
-    Some(if *target == DataType::Float32 {
-        ScalarValue::Float32(number as f32)
-    } else {
-        ScalarValue::Float64(number)
-    })
+    Some(binary as f64 * 2f64.powi(-i32::from(scale)))
 }
 
 fn resolve<'a>(

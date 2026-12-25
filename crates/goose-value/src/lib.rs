@@ -146,6 +146,16 @@ impl ScalarValue {
         }
     }
 
+    // Borrow the same exact numeric order and hash used for Variant keys.
+    fn numeric_ref(&self) -> Option<VariantRef<'_>> {
+        Some(match self {
+            Self::Decimal128(c, _, s) => VariantRef::Decimal(*c, *s),
+            Self::Float32(f) => VariantRef::Float(f64::from(*f)),
+            Self::Float64(f) => VariantRef::Float(*f),
+            _ => VariantRef::Decimal(self.as_integer()?, 0),
+        })
+    }
+
     /// SQL comparison ordering between non-null values (coercing numeric types if needed).
     /// Returns `None` if either side is null or types are incompatible.
     pub fn sql_partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -159,17 +169,7 @@ impl ScalarValue {
             ) {
                 return Some(goose_types::decimal::compare(a, s, b, t));
             }
-            return match (
-                self.cast_to(&DataType::Float64).ok()?,
-                other.cast_to(&DataType::Float64).ok()?,
-            ) {
-                (Self::Float64(a), Self::Float64(b))
-                    if self.data_type().is_numeric() && other.data_type().is_numeric() =>
-                {
-                    Some(OrderedF64(a).cmp(&OrderedF64(b)))
-                }
-                _ => None,
-            };
+            return Some(self.numeric_ref()?.cmp(&other.numeric_ref()?));
         }
         match (self, other) {
             (Self::Boolean(a), Self::Boolean(b)) => Some(a.cmp(b)),
@@ -373,26 +373,19 @@ impl Eq for ScalarValue {}
 
 impl Hash for ScalarValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        if let Some(number) = self.numeric_ref() {
+            return number.hash(state);
+        }
         self.discriminant().hash(state);
         match self {
-            Self::Decimal128(v, _, s) => goose_types::decimal::normalize(*v, *s).hash(state),
             Self::Null(dt) => dt.hash(state),
             Self::Boolean(v) => v.hash(state),
-            Self::Int8(v) => v.hash(state),
-            Self::Int16(v) => v.hash(state),
-            Self::Int32(v) => v.hash(state),
-            Self::Int64(v) => v.hash(state),
-            Self::UInt8(v) => v.hash(state),
-            Self::UInt16(v) => v.hash(state),
-            Self::UInt32(v) => v.hash(state),
-            Self::UInt64(v) => v.hash(state),
-            Self::Float32(v) => canonical_f32_bits(*v).hash(state),
-            Self::Float64(v) => canonical_f64_bits(*v).hash(state),
-            Self::Utf8(v) => v.hash(state),
             Self::Binary(v) => v.hash(state),
+            Self::Utf8(v) => v.hash(state),
             Self::Date32(v) => v.hash(state),
             Self::TimestampMicros(v) => v.hash(state),
             Self::Variant(v) => v.hash(state),
+            _ => unreachable!("numeric keys handled above"),
         }
     }
 }

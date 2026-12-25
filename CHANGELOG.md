@@ -31,6 +31,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### SQL, Types & Correctness
 
+- Decimal comparisons and joins preserve differences below floating-point precision.
+- Pushed decimal sums retain large intermediate products across pages, including when later rows cancel them.
+- Text timestamps with zone annotations round down to the preceding microsecond before 1970.
+
 - Unaliased scalar subqueries use the inner column name.
 - `SET max_recursion_depth` changes the recursive CTE iteration limit.
 - `ASCII` and `CHR` convert between text and Unicode code points.

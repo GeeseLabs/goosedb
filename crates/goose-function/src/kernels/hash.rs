@@ -17,7 +17,6 @@ use goose_ir::hash::hash_bytes;
 use goose_ir::hash::hash_bytes_with_seed;
 use goose_ir::hash::hash_u64;
 use goose_ir::hash::hash_value;
-use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
 use goose_vector::vector::FlatVector;
 use goose_vector::vector::StringView;
@@ -243,9 +242,9 @@ fn fill_hashes<const PAIR: bool, const COMBINE: bool>(vec: &Vector, hashes: &mut
             hash_slice_items!(values.as_slice(), nulls, |&val: &u64| word!(val));
         }
         FlatVector::Float32 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &f32| word!(u64::from(
-                canonical_f32_bits(val)
-            )));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &f32| word!(
+                float_hash_bits(f64::from(val))
+            ));
         }
         FlatVector::Decimal128 {
             values,
@@ -259,7 +258,7 @@ fn fill_hashes<const PAIR: bool, const COMBINE: bool>(vec: &Vector, hashes: &mut
         }
         FlatVector::Float64 { values, nulls } => {
             hash_slice_items!(values.as_slice(), nulls, |&val: &f64| word!(
-                canonical_f64_bits(val)
+                float_hash_bits(val)
             ));
         }
         FlatVector::Utf8 {
@@ -297,10 +296,22 @@ fn fill_hashes<const PAIR: bool, const COMBINE: bool>(vec: &Vector, hashes: &mut
     }
 }
 
+fn float_hash_bits(f: f64) -> u64 {
+    if f.fract() == 0.0 && (-9_223_372_036_854_775_808.0..18_446_744_073_709_551_616.0).contains(&f)
+    {
+        return (f as i128) as u64;
+    }
+    canonical_f64_bits(f)
+}
+
 fn decimal_hash_bits(v: i128, s: i8) -> u64 {
     let (v, s) = goose_ir::decimal::normalize(v, s);
-    if s == 0 && i64::try_from(v).is_ok() {
+    if s == 0 && (i64::try_from(v).is_ok() || u64::try_from(v).is_ok()) {
         return v as u64;
+    }
+    // Only exactly representable dyadics can match a floating key.
+    if let Some(f) = crate::common_type::exact_float(v, s, f64::MANTISSA_DIGITS) {
+        return canonical_f64_bits(f);
     }
     combine_hash(v as u64, combine_hash((v >> 64) as u64, s as u64))
 }
@@ -317,9 +328,9 @@ fn hash_scalar<const PAIR: bool>(v: &ScalarValue) -> u64 {
         ScalarValue::UInt16(x) => integer_word::<PAIR>(u64::from(*x)),
         ScalarValue::UInt32(x) => integer_word::<PAIR>(u64::from(*x)),
         ScalarValue::UInt64(x) => integer_word::<PAIR>(*x),
-        ScalarValue::Float32(x) => integer_word::<PAIR>(u64::from(canonical_f32_bits(*x))),
+        ScalarValue::Float32(x) => integer_word::<PAIR>(float_hash_bits(f64::from(*x))),
         ScalarValue::Decimal128(v, _, s) => integer_word::<PAIR>(decimal_hash_bits(*v, *s)),
-        ScalarValue::Float64(x) => integer_word::<PAIR>(canonical_f64_bits(*x)),
+        ScalarValue::Float64(x) => integer_word::<PAIR>(float_hash_bits(*x)),
         ScalarValue::Utf8(s) => hash_bytes(s.as_bytes()),
         ScalarValue::Binary(b) => hash_bytes(b),
         ScalarValue::Variant(v) => hash_value(v.as_ref()),
@@ -444,9 +455,9 @@ fn fill_dict_flat_hashes<const PAIR: bool, const COMBINE: bool>(
             hash_indexed!(values.as_slice(), nulls, |&val: &u64| word!(val));
         }
         FlatVector::Float32 { values, nulls } => {
-            hash_indexed!(values.as_slice(), nulls, |&val: &f32| word!(u64::from(
-                canonical_f32_bits(val)
-            )));
+            hash_indexed!(values.as_slice(), nulls, |&val: &f32| word!(
+                float_hash_bits(f64::from(val))
+            ));
         }
         FlatVector::Decimal128 {
             values,
@@ -460,7 +471,7 @@ fn fill_dict_flat_hashes<const PAIR: bool, const COMBINE: bool>(
         }
         FlatVector::Float64 { values, nulls } => {
             hash_indexed!(values.as_slice(), nulls, |&val: &f64| word!(
-                canonical_f64_bits(val)
+                float_hash_bits(val)
             ));
         }
         FlatVector::Utf8 {

@@ -486,9 +486,8 @@ impl IcebergDiffTableSource {
             let mut rg_offset = 0u64;
             for rg_idx in 0..meta.num_row_groups() {
                 let rg = meta.row_group(rg_idx);
-                let rg_rows = usize::try_from(rg.num_rows().max(0)).unwrap_or(0);
-                let cur_offset = rg_offset;
-                rg_offset = rg_offset.saturating_add(rg_rows as u64);
+                let (cur_offset, rg_rows) =
+                    crate::parquet_reader::row_group_span(rg, &mut rg_offset)?;
                 stats.total_row_groups += 1;
                 if rg_rows == 0 {
                     stats.pruned_row_groups += 1;

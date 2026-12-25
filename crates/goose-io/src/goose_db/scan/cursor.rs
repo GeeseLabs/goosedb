@@ -49,12 +49,64 @@ pub mod aggregate {
 
     pub const WIDE_DECIMAL_RADIX: i128 = 10_000_000_000_000_000_000;
 
+    // Keep the common case in i128. On overflow carry whole radix
+    // units into a second limb, allowing later pages to cancel the excess.
+    #[derive(Clone, Copy, Default)]
+    struct Accumulator {
+        value: Option<i128>,
+        high: i128,
+    }
+
+    impl Accumulator {
+        fn add(&mut self, v: i128) -> Result<(), IoError> {
+            let current = self.value.unwrap_or_default();
+            self.value = Some(if let Some(sum) = current.checked_add(v) {
+                sum
+            } else {
+                let r = WIDE_DECIMAL_RADIX;
+                self.high = self
+                    .high
+                    .checked_add(current / r + v / r)
+                    .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?;
+                current % r + v % r
+            });
+            Ok(())
+        }
+
+        fn narrow(self) -> Result<i128, IoError> {
+            if self.high == 0 {
+                return Ok(self.value.unwrap_or_default());
+            }
+            let (low, high) = self.parts()?;
+            high.checked_mul(WIDE_DECIMAL_RADIX)
+                .and_then(|v| v.checked_add(low))
+                .ok_or_else(|| IoError::overflow("SUM accumulator overflow").into())
+        }
+
+        fn parts(self) -> Result<(i128, i128), IoError> {
+            let v = self.value.unwrap_or_default();
+            let r = WIDE_DECIMAL_RADIX;
+            let high = self
+                .high
+                .checked_add(v / r)
+                .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?;
+            let low = v % r;
+            // The wire format uses truncating division, with like-signed parts.
+            let borrow = if low.signum() * high.signum() < 0 {
+                high.signum()
+            } else {
+                0
+            };
+            Ok((low + borrow * r, high - borrow))
+        }
+    }
+
     pub(super) fn build_empty_pushed_agg_batch(
         plan: &GoosePushedAggPlan,
     ) -> Result<RowVector, IoError> {
         let mut cols: Vec<Vector> = Vec::with_capacity(plan.partial_schema.len());
         for spec in &plan.aggs {
-            append_agg_state_columns(&spec.state_kind, 0, None, &mut cols)?;
+            append_agg_state_columns(&spec.state_kind, 0, Accumulator::default(), &mut cols)?;
         }
         RowVector::new_with_rows(Arc::clone(&plan.partial_schema), cols, 1)
             .map_err(IoError::from_vector)
@@ -63,7 +115,7 @@ pub mod aggregate {
     fn append_agg_state_columns(
         state_kind: &ScanAggStateKind,
         non_null_count: u64,
-        val_i128: Option<i128>,
+        acc: Accumulator,
         cols: &mut Vec<Vector>,
     ) -> Result<(), IoError> {
         match state_kind {
@@ -79,7 +131,7 @@ pub mod aggregate {
                     cols.push(null_i64.clone());
                     cols.push(null_i64);
                 } else {
-                    let sum = val_i128.unwrap_or(0);
+                    let sum = acc.narrow()?;
                     let lo = sum as i64;
                     let hi = (sum >> 64) as i64;
                     cols.push(Vector::Flat(FlatVector::Int64 {
@@ -97,11 +149,9 @@ pub mod aggregate {
                 if non_null_count == 0 {
                     cols.push(Vector::new_null(dt, 1));
                 } else {
-                    let sum = val_i128.unwrap_or(0);
-                    let limit = 10u128.pow(u32::from(*precision));
-                    if sum.unsigned_abs() >= limit {
-                        exn::bail!(IoError::overflow("Decimal SUM overflow"));
-                    }
+                    let sum =
+                        goose_ir::decimal::checked_coefficient(acc.narrow()?, *precision, *scale)
+                            .map_err(|_| IoError::overflow("Decimal SUM overflow"))?;
                     cols.push(Vector::Flat(FlatVector::Decimal128 {
                         values: AlignedBuffer::from_slice(&[sum]),
                         precision: *precision,
@@ -111,16 +161,9 @@ pub mod aggregate {
                 }
             }
             ScanAggStateKind::WideDecimalSum3 { scale } => {
-                let sum = if non_null_count == 0 {
-                    0
-                } else {
-                    val_i128.unwrap_or(0)
-                };
-                let (low, high) = if sum.unsigned_abs() < WIDE_DECIMAL_RADIX as u128 {
-                    (sum, 0)
-                } else {
-                    (sum % WIDE_DECIMAL_RADIX, sum / WIDE_DECIMAL_RADIX)
-                };
+                let (low, high) = acc.parts()?;
+                goose_ir::decimal::checked_coefficient(high, 38, 0)
+                    .map_err(|_| IoError::overflow("Decimal SUM overflow"))?;
                 cols.push(Vector::Flat(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&[non_null_count as i64]),
                     nulls: None,
@@ -142,7 +185,7 @@ pub mod aggregate {
                 if non_null_count == 0 {
                     cols.push(Vector::new_null(output_type.clone(), 1));
                 } else {
-                    let v = val_i128.unwrap_or(0);
+                    let v = acc.value.unwrap_or(0);
                     let scalar = match output_type {
                         DataType::Int8 => ScalarValue::Int8(v as i8),
                         DataType::Int16 => ScalarValue::Int16(v as i16),
@@ -217,7 +260,7 @@ pub mod aggregate {
                 .expect("pushed aggregate plan");
             let num_aggs = plan.aggs.len();
             let mut counts = vec![0u64; num_aggs];
-            let mut vals: Vec<Option<i128>> = vec![None; num_aggs];
+            let mut vals = vec![Accumulator::default(); num_aggs];
 
             let mut pooled = self
                 .morsel
@@ -267,14 +310,16 @@ pub mod aggregate {
                             } else {
                                 v
                             };
-                            vals[agg_i] = Some(match (&spec.op, vals[agg_i]) {
-                                (_, None) => v,
-                                (ScanAggOp::MinCol { .. }, Some(old)) => old.min(v),
-                                (ScanAggOp::MaxCol { .. }, Some(old)) => old.max(v),
-                                (_, Some(old)) => old
-                                    .checked_add(v)
-                                    .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?,
-                            });
+                            let acc = &mut vals[agg_i];
+                            match spec.op {
+                                ScanAggOp::MinCol { .. } => {
+                                    acc.value = Some(acc.value.map_or(v, |old| old.min(v)))
+                                }
+                                ScanAggOp::MaxCol { .. } => {
+                                    acc.value = Some(acc.value.map_or(v, |old| old.max(v)))
+                                }
+                                _ => acc.add(v)?,
+                            }
                         }
                         agg_handled[agg_i] = true;
                     }
@@ -405,7 +450,7 @@ pub mod aggregate {
         col_metas: &[Option<V2ColMeta>],
         decoded_cols: &[Option<Vector>],
         count: &mut u64,
-        acc: &mut Option<i128>,
+        acc: &mut Accumulator,
     ) -> Result<(), IoError> {
         match &spec.op {
             ScanAggOp::CountStar => {
@@ -457,13 +502,8 @@ pub mod aggregate {
                 let is_dense_sparse = sparse_indices.is_some() && !evaluated_col[col];
                 let mut fold_one = |v: i128| -> Result<(), IoError> {
                     *count += 1;
-                    match (&spec.op, acc.as_mut()) {
-                        (ScanAggOp::SumCol { .. }, Some(cur)) => {
-                            *cur = cur
-                                .checked_add(v)
-                                .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?;
-                        }
-                        (ScanAggOp::SumCol { .. }, None) => *acc = Some(v),
+                    match (&spec.op, acc.value.as_mut()) {
+                        (ScanAggOp::SumCol { .. }, _) => acc.add(v)?,
                         (ScanAggOp::MinCol { .. }, Some(cur)) => {
                             if matches!(
                                 spec.state_kind,
@@ -492,7 +532,7 @@ pub mod aggregate {
                                 *cur = v;
                             }
                         }
-                        (_, None) => *acc = Some(v),
+                        (_, None) => acc.value = Some(v),
                         _ => unreachable!(),
                     }
                     Ok(())
@@ -512,13 +552,7 @@ pub mod aggregate {
                     if matches!(spec.op, ScanAggOp::SumCol { .. }) {
                         let s: i128 = slice.iter().map(|&x| i128::from(x)).sum();
                         *count += p_rows as u64;
-                        *acc = Some(match *acc {
-                            Some(cur) => cur
-                                .checked_add(s)
-                                .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?,
-                            None => s,
-                        });
-                        return Ok(());
+                        return acc.add(s);
                     }
                 }
 
@@ -532,13 +566,7 @@ pub mod aggregate {
                         let slice = values.as_slice();
                         let s: i128 = slice.iter().map(|&x| i128::from(x)).sum();
                         *count += slice.len() as u64;
-                        *acc = Some(match *acc {
-                            Some(cur) => cur
-                                .checked_add(s)
-                                .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?,
-                            None => s,
-                        });
-                        return Ok(());
+                        return acc.add(s);
                     }
                     for r in 0..vec.len() {
                         if let Some(v) = extract_vec_i128(vec, r) {
@@ -591,67 +619,37 @@ pub mod aggregate {
                     }
                 };
 
-                // Fast non-null 64-bit slice path when both operands are dense Int64 buffers
-                // (e.g. TPC-H Q06 sparse surviving rows of `l_extendedprice * l_discount`).
-                if l_dense == r_dense
+                let mut add_product = |a: i128, b: i128| -> Result<(), IoError> {
+                    let prod = a
+                        .checked_mul(apply_adj(b))
+                        .ok_or_else(|| IoError::overflow("Decimal multiplication overflow"))?;
+                    acc.add(prod)?;
+                    *count += 1;
+                    Ok(())
+                };
+                if (sel.is_none() || (l_dense && r_dense))
                     && let (
                         Vector::Flat(FlatVector::Int64 {
-                            values: l_vals,
+                            values: ls,
                             nulls: None,
                         }),
                         Vector::Flat(FlatVector::Int64 {
-                            values: r_vals,
+                            values: rs,
                             nulls: None,
                         }),
                     ) = (lv, rv)
                 {
-                    if l_dense {
-                        let ls = l_vals.as_slice();
-                        let rs = r_vals.as_slice();
-                        let mut page_sum = 0i128;
-                        for (&a, &b) in ls.iter().zip(rs.iter()) {
-                            page_sum += i128::from(a) * apply_adj(i128::from(b));
-                        }
-                        *count += ls.len() as u64;
-                        *acc = Some(match *acc {
-                            Some(cur) => cur
-                                .checked_add(page_sum)
-                                .ok_or_else(|| IoError::overflow("Decimal SUM overflow"))?,
-                            None => page_sum,
-                        });
-                        return Ok(());
-                    } else if sel.is_none() {
-                        let ls = &l_vals.as_slice()[..p_rows];
-                        let rs = &r_vals.as_slice()[..p_rows];
-                        let mut page_sum = 0i128;
-                        for (&a, &b) in ls.iter().zip(rs.iter()) {
-                            page_sum += i128::from(a) * apply_adj(i128::from(b));
-                        }
-                        *count += p_rows as u64;
-                        *acc = Some(match *acc {
-                            Some(cur) => cur
-                                .checked_add(page_sum)
-                                .ok_or_else(|| IoError::overflow("Decimal SUM overflow"))?,
-                            None => page_sum,
-                        });
-                        return Ok(());
+                    for (&a, &b) in ls.as_slice().iter().zip(rs.as_slice()).take(p_rows) {
+                        add_product(i128::from(a), i128::from(b))?;
                     }
+                    return Ok(());
                 }
 
                 let mut fold_pair = |l_row: usize, r_row: usize| -> Result<(), IoError> {
                     if let (Some(a), Some(b)) =
                         (extract_vec_i128(lv, l_row), extract_vec_i128(rv, r_row))
                     {
-                        let prod = a
-                            .checked_mul(apply_adj(b))
-                            .ok_or_else(|| IoError::overflow("Decimal multiplication overflow"))?;
-                        *count += 1;
-                        *acc = Some(match *acc {
-                            Some(cur) => cur
-                                .checked_add(prod)
-                                .ok_or_else(|| IoError::overflow("Decimal SUM overflow"))?,
-                            None => prod,
-                        });
+                        add_product(a, b)?;
                     }
                     Ok(())
                 };
@@ -1222,7 +1220,9 @@ impl GooseMorselCursor {
             for entry in &index.pages {
                 self.page_row_starts
                     .push((row_cursor, entry.num_rows as usize));
-                row_cursor += entry.num_rows as usize;
+                row_cursor = row_cursor
+                    .checked_add(entry.num_rows as usize)
+                    .ok_or_else(|| IoError::data_corruption("Goose page row offset overflow"))?;
             }
             if row_cursor != self.morsel.num_rows {
                 exn::bail!(IoError::data_corruption(

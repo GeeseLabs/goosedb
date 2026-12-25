@@ -11,7 +11,7 @@ TableScan: orders projection=[o_orderkey, o_custkey, o_totalprice]
 ! (10 + 5)
 ! true AND
 (o_custkey > 15)
-(o_totalprice > 100)
+(o_totalprice > 100.0)
 
 trace_rbo
 SELECT o_orderkey

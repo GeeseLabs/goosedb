@@ -616,6 +616,7 @@ fn take_window_rows(batch: &RowVector, offset: usize, max_rows: usize, max_bytes
 struct NativeWindowState {
     active: Option<Vec<u32>>,
     columns: Vec<PayloadColumn>,
+    window_vecs: Box<[Option<Vector>]>,
     total: usize,
     width_rows: usize,
     per_page: usize,
@@ -924,9 +925,11 @@ impl ParquetMorselCursor {
             width_rows = (width_rows / 2).max(1);
         }
         width_rows = width_rows.min(self.b_size);
+        let num_cols = columns.len();
         Ok(NativeWindowState {
             active,
             columns,
+            window_vecs: vec![None; num_cols].into_boxed_slice(),
             total,
             width_rows,
             per_page,
@@ -1874,6 +1877,9 @@ impl ParquetMorselCursor {
                     let end = ws.start.saturating_add(ws.width_rows).min(ws.total);
                     let mut found_io_req = None;
                     for (pos, col) in ws.columns.iter().enumerate() {
+                        if ws.window_vecs[pos].is_some() {
+                            continue;
+                        }
                         if let PayloadColumn::Indexed(cached_page) = col {
                             let col_idx = self.proj_indices[pos];
                             let dt = &self.proj_schema.field(pos).data_type;
@@ -1897,7 +1903,6 @@ impl ParquetMorselCursor {
                     }
 
                     let mut need_fallback_whole: Option<usize> = None;
-                    let mut vecs = Vec::with_capacity(ws.columns.len());
                     let active_ref = ws.active.as_deref();
                     let start = ws.start;
                     let total = ws.total;
@@ -1906,6 +1911,9 @@ impl ParquetMorselCursor {
                     let cursor_row = ws.cursor;
 
                     for (pos, col) in ws.columns.iter_mut().enumerate() {
+                        if ws.window_vecs[pos].is_some() {
+                            continue;
+                        }
                         let col_idx = self.proj_indices[pos];
                         let dt = self.proj_schema.field(pos).data_type.clone();
                         if let PayloadColumn::Native { chunk, rows, block } = col {
@@ -1942,7 +1950,7 @@ impl ParquetMorselCursor {
                                 .map(|v| (start, v));
                             }
                             if let Some((from, v)) = block {
-                                vecs.push(v.slice(start - *from, end - start));
+                                ws.window_vecs[pos] = Some(v.slice(start - *from, end - start));
                                 continue;
                             }
                             if matches!(self.backend, CursorBackend::Object { .. })
@@ -1966,7 +1974,7 @@ impl ParquetMorselCursor {
                                 per_page,
                                 page,
                             )? {
-                                vecs.push(vector);
+                                ws.window_vecs[pos] = Some(vector);
                                 continue;
                             }
                             if matches!(self.backend, CursorBackend::Object { .. })
@@ -2038,7 +2046,7 @@ impl ParquetMorselCursor {
                                 }
                             }
                         };
-                        vecs.push(vec);
+                        ws.window_vecs[pos] = Some(vec);
                     }
 
                     if let Some(missing_col) = need_fallback_whole {
@@ -2056,11 +2064,17 @@ impl ParquetMorselCursor {
                         continue;
                     }
 
+                    let vecs = ws
+                        .window_vecs
+                        .iter_mut()
+                        .map(|slot| slot.take().expect("all window columns populated"))
+                        .collect();
                     self.indexed_page_fetched.clear();
                     ws.cursor = active_ref.map_or(end, |r| r[end - 1] as usize + 1);
-                    let batch =
+                    let mut batch =
                         RowVector::new_with_rows(self.proj_schema.clone(), vecs, end - start)
                             .map_err(IoError::from_vector)?;
+                    flatten_decimal_dictionaries(&mut batch)?;
                     ws.width_rows = ws.width_rows.min(
                         (self.max_window_bytes
                             / batch.decoded_bytes().div_ceil(end - start).max(1))

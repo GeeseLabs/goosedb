@@ -193,7 +193,9 @@ pub fn can_grace_spill(
     probe_keys.iter().zip(build_keys).all(|(pk, bk)| {
         match (pk.data_type(left_schema), bk.data_type(right_schema)) {
             (Ok(lt), Ok(rt)) => {
-                lt == rt || matches!((lt, rt), (DataType::Decimal(..), DataType::Decimal(..)))
+                lt == rt
+                    || lt.is_decimal_float_pair(&rt)
+                    || matches!((lt, rt), (DataType::Decimal(..), DataType::Decimal(..)))
             }
             _ => false,
         }

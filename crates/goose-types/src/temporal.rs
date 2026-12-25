@@ -67,7 +67,7 @@ impl TemporalUnit {
 /// algorithm.
 pub fn civil_from_days(days: i32) -> (i32, u32, u32) {
     let z = (days as i64) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let era = z.div_euclid(146_097);
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
     let y = (yoe as i64) + era * 400;
@@ -88,7 +88,7 @@ pub fn days_from_civil(year: i32, month: u32, day: u32) -> i32 {
 /// Convert a valid civil date to days since the epoch without narrowing to Date32.
 pub fn days_from_civil_wide(year: i32, month: u32, day: u32) -> i64 {
     let y = (year as i64) - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let era = y.div_euclid(400);
     let yoe = (y - era * 400) as u64;
     let m = month as u64;
     let d = day as u64;
