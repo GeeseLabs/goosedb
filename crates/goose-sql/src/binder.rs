@@ -324,6 +324,13 @@ pub enum SqlStatement {
         input: LogicalPlan,
         spec: Box<goose_ir::SinkSpec>,
     },
+    Delete {
+        table: String,
+        file_col: String,
+        pos_col: String,
+        plan: LogicalPlan,
+        explain: Option<crate::ExplainOptions>,
+    },
     DynamicPivot(Box<DynamicPivot>),
     LoadSample(Box<SampleLoadSpec>),
     Explain {
@@ -455,7 +462,8 @@ impl<'a> SqlBinder<'a> {
         let plan = match &mut statement {
             SqlStatement::Query(plan)
             | SqlStatement::Sink { input: plan, .. }
-            | SqlStatement::Explain { plan, .. } => plan,
+            | SqlStatement::Explain { plan, .. }
+            | SqlStatement::Delete { plan, .. } => plan,
             SqlStatement::DynamicPivot(pivot) => &mut pivot.input,
             _ => return Ok(statement),
         };
@@ -543,6 +551,11 @@ impl<'a> SqlBinder<'a> {
                 source,
                 overwrite,
             } => self.bind_insert(&table, &columns, by_name, &source, overwrite, options),
+            Statement::Delete {
+                table,
+                alias,
+                selection,
+            } => self.bind_delete(&table, alias.as_ref(), selection.as_ref()),
             Statement::ShowViews => Ok(SqlStatement::ShowViews),
             Statement::DropView {
                 name,
@@ -686,6 +699,29 @@ impl<'a> SqlBinder<'a> {
                         format: options.format,
                         analyze: options.analyze,
                     }),
+                    SqlStatement::Delete {
+                        table,
+                        file_col,
+                        pos_col,
+                        plan,
+                        ..
+                    } => {
+                        if options.analyze {
+                            exn::bail!(
+                                SqlError::invalid_sql(
+                                    "EXPLAIN ANALYZE is not supported for DELETE statements"
+                                )
+                                .with_span(keyword)
+                            );
+                        }
+                        Ok(SqlStatement::Delete {
+                            table,
+                            file_col,
+                            pos_col,
+                            plan,
+                            explain: Some(options),
+                        })
+                    }
                     SqlStatement::DynamicPivot(mut pivot) => {
                         pivot.explain = Some(options);
                         Ok(SqlStatement::DynamicPivot(pivot))

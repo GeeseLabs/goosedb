@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod ddl;
+mod dml;
 pub mod filter_sample;
 mod information_schema;
 mod metadata;
@@ -1778,8 +1779,9 @@ impl SessionContext {
             | SqlStatement::DropSchema { .. }
             | SqlStatement::AlterTable { .. }
             | SqlStatement::RenameTable { .. }
+            | SqlStatement::Delete { .. }
             | SqlStatement::NoOp { .. } => exn::bail!(DataFrameError::invalid_sql(
-                "DDL requires statement execution"
+                "DDL/DML requires statement execution"
             )),
         }
     }
@@ -1887,6 +1889,13 @@ impl SessionContext {
                     profile,
                 })
             }
+            SqlStatement::Delete {
+                table,
+                file_col,
+                pos_col,
+                plan,
+                explain,
+            } => self.execute_delete(table, file_col, pos_col, plan, explain),
             SqlStatement::Explain {
                 plan,
                 sink,

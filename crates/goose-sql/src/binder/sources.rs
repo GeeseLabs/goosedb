@@ -365,6 +365,14 @@ impl SourceCollector<'_> {
                         self.table(table);
                         self.query(source);
                     }
+                    Statement::Delete {
+                        table, selection, ..
+                    } => {
+                        self.table(table);
+                        if let Some(pred) = selection {
+                            self.expr(pred);
+                        }
+                    }
                     Statement::Drop {
                         names,
                         temporary: false,

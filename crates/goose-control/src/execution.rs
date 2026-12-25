@@ -178,6 +178,20 @@ impl ControlPlane {
                 } => Some((None, location.as_str())),
                 _ => None,
             },
+            SqlStatement::Delete {
+                table,
+                explain: None,
+                ..
+            } => {
+                if let Some(location) = session
+                    .dml_output_location(table)
+                    .map_err(ControlError::from_dataframe)?
+                {
+                    self.check_output(session, Some(table), &location)?;
+                    self.validate_durable_output(&location)?;
+                }
+                None
+            }
             _ => None,
         };
         if let Some((name, location)) = output {
@@ -331,7 +345,14 @@ impl ControlPlane {
             let stage_create = !read_only && prepared.can_stage_create();
             let _exclusive =
                 (!read_only && !stage_create).then(|| self.catalog_update.snapshot.write());
-            let json_plan = matches!(&prepared, PreparedStatement::Plan(p) if p.explain.is_some_and(|o| o.format == ExplainFormat::Json));
+            let json_plan = matches!(
+                &prepared,
+                PreparedStatement::Plan(p) if p.explain.is_some_and(|o| o.format == ExplainFormat::Json)
+            ) || matches!(
+                &prepared,
+                PreparedStatement::Direct(SqlStatement::Delete { explain: Some(o), .. })
+                    if o.format == ExplainFormat::Json
+            );
             let (mut response, post_commit) = self.execute_sql_inner(
                 job_id,
                 sql,
@@ -866,7 +887,7 @@ impl ControlPlane {
                     self.jobs
                         .routed(query_id, RoutingMode::LocalScaleUp, 0, None, "direct")?;
                 }
-                self.execute_direct_statement(query_id, stmt, max_rows, t0, cancel.as_deref())
+                self.execute_direct_statement(query_id, stmt, max_rows, t0, cancel.as_ref())
             }
         }
     }

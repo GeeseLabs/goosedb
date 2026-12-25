@@ -1122,6 +1122,10 @@ impl IcebergTableSource {
         self.next_row_id
     }
 
+    pub fn property(&self, key: &str) -> Option<&str> {
+        self.properties.get(key).map(String::as_str)
+    }
+
     /// Appends two synthetic row-locator columns (`file_col: Utf8`, `pos_col: Int64`) exposing
     /// each live row's manifest `file_path` and 0-based file row position across both Parquet and
     /// `.goose` data files after all active delete vectors and equality deletes are applied.

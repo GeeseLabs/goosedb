@@ -618,3 +618,99 @@ fn restricted_control_plane_rejects_temp_view_local_paths_at_bind_time() {
         vec![vec![json!(42)]]
     );
 }
+
+#[tokio::test]
+async fn control_plane_executes_delete_explain_cache_invalidation_and_read_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_loc = dir.path().join("events");
+    let control = cached_control();
+
+    control
+        .execute_sql(
+            &format!(
+                "CREATE TABLE events (id BIGINT, grp BIGINT) USING ICEBERG LOCATION '{}'",
+                table_loc.display()
+            ),
+            None,
+        )
+        .unwrap();
+    control
+        .execute_sql("INSERT INTO events VALUES (1, 10), (2, 20), (3, 30)", None)
+        .unwrap();
+    assert_eq!(
+        control
+            .execute_sql("SELECT id FROM events ORDER BY id", Some(10))
+            .unwrap()
+            .rows,
+        vec![vec![json!(1)], vec![json!(2)], vec![json!(3)]]
+    );
+
+    // EXPLAIN DELETE returns explain_text cleanly without mutating or panicking.
+    let explain = control
+        .execute_sql("EXPLAIN DELETE FROM events WHERE id = 2", None)
+        .unwrap();
+    assert!(explain.explain_text.is_some());
+    assert!(!explain.committed_for_test());
+
+    // DELETE commits, bumps memory_epoch (invalidating result cache), and refreshes catalog.
+    let del = control
+        .execute_sql("DELETE FROM events WHERE id = 2", None)
+        .unwrap();
+    assert!(del.committed_for_test());
+    assert_eq!(
+        control
+            .execute_sql("SELECT id FROM events ORDER BY id", Some(10))
+            .unwrap()
+            .rows,
+        vec![vec![json!(1)], vec![json!(3)]]
+    );
+
+    // EXPLAIN FORMAT JSON DELETE returns materialized plan row cleanly.
+    let json_explain = control
+        .execute_sql(
+            "EXPLAIN FORMAT JSON DELETE FROM events WHERE id = 1",
+            Some(10),
+        )
+        .unwrap();
+    assert!(json_explain.explain_text.is_some());
+    assert_eq!(json_explain.rows.len(), 1);
+
+    // Write-only principal without query:read is denied DELETE that reads tables.
+    let mut write_only = control.clone();
+    let mut principal = goose_io::auth::Principal::operator();
+    principal.scopes = ["query:write".to_owned()].into();
+    *write_only.principal_mut_for_test() = Arc::new(principal);
+    let err = write_only
+        .execute_sql("DELETE FROM events WHERE id = 1", None)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AccessDenied);
+
+    // Multi-statement script pre-flight (`check_job_script`) and execution handle CREATE + DELETE.
+    let script_loc = dir.path().join("script_events");
+    let script = format!(
+        "CREATE TABLE script_events (id BIGINT) USING ICEBERG LOCATION '{}'; \
+         INSERT INTO script_events VALUES (1), (2); \
+         DELETE FROM script_events WHERE id = 1",
+        script_loc.display()
+    );
+    let submitted = control
+        .jobs
+        .submit(control.clone(), JobRequest::sql(script))
+        .unwrap();
+    let finished = control
+        .jobs
+        .wait(&submitted.job_id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(finished.state, JobState::Succeeded, "{finished:?}");
+    assert_eq!(
+        control
+            .execute_sql(
+                &format!("SELECT id FROM '{}' ORDER BY id", script_loc.display()),
+                Some(10)
+            )
+            .unwrap()
+            .rows,
+        vec![vec![json!(2)]]
+    );
+}

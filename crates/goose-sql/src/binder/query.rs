@@ -621,7 +621,7 @@ impl SqlBinder<'_> {
         Ok((proj_exprs, aliases))
     }
 
-    fn bind_where_filter(
+    pub(super) fn bind_where_filter(
         &self,
         plan: LogicalPlan,
         selection: &SqlExpr,

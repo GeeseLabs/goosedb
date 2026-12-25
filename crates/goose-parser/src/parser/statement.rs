@@ -82,7 +82,7 @@ fn statement_body(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let (create, copy, call) = (storage::create, storage::copy, storage::call);
     let (create_schema, drop_schema, alter) =
         (alter::create_schema, alter::drop_schema, alter::alter_table);
-    rule! { #exploratory | #select | #catalog | #create_view | #drop_view | #create_schema | #drop_schema | #alter | #create | #copy | #call | #insert | #drop_table | #describe | #show | #unsupported }.parse(i)
+    rule! { #exploratory | #select | #catalog | #create_view | #drop_view | #create_schema | #drop_schema | #alter | #create | #copy | #call | #insert | #drop_table | #describe | #show | #delete | #unsupported }.parse(i)
 }
 
 fn create_view(i: Grammar<'_>) -> Parsed<'_, Statement> {
@@ -161,6 +161,34 @@ fn insert(i: Grammar<'_>) -> Parsed<'_, Statement> {
     ))
 }
 
+fn delete(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    fn opt_alias_ident(i: Grammar<'_>) -> Parsed<'_, Option<Ident>> {
+        if i.at("AS") {
+            let (rest, (_, id)) = rule! { "AS" ~ ^#ident }.parse(i)?;
+            return Ok((rest, Some(id)));
+        }
+        let implicit = name_token(NameRole::ImplicitAlias);
+        if !i.at("WHERE")
+            && let Ok((rest, (_, id))) = rule! { &#implicit ~ #ident }.parse(i)
+        {
+            return Ok((rest, Some(id)));
+        }
+        Ok((i, None))
+    }
+    let (rest, (_, _, table, alias, selection)) = rule! {
+        "DELETE" ~ "FROM"? ~ ^#name ~ #opt_alias_ident ~ ("WHERE" ~ ^#expr)? : "DELETE"
+    }
+    .parse(i)?;
+    Ok((
+        rest,
+        Statement::Delete {
+            table,
+            alias,
+            selection: selection.map(|(_, e)| e),
+        },
+    ))
+}
+
 fn drop_table(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let (rest, (_, temporary, _, if_exists, names, purge)) = rule! {
         "DROP" ~ ("TEMP" | "TEMPORARY")? ~ ^"TABLE" ~ ("IF" ~ ^"EXISTS")? ~ ^#names ~ "PURGE"? : "DROP TABLE"
@@ -221,10 +249,6 @@ fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
     }
     let assignment = || rule! {#name ~ ^"=" ~ ^#expr};
     let assignments = || comma1(assignment(), true);
-    let delete = rule! {
-        "DELETE" ~ "FROM"? ~ ^#name ~ #opt_alias("WHERE") ~ ("WHERE" ~ ^#expr)?
-    }
-    .map(|_| ROW_WRITE);
     let update = rule! {
         "UPDATE" ~ ^#name ~ #opt_alias("SET") ~ ^"SET" ~ ^#assignments() ~ ("WHERE" ~ ^#expr)?
     }
@@ -248,7 +272,7 @@ fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let start = rule! { "START" ~ ^"TRANSACTION" }.map(|_| TRANSACTION);
     let savepoint = rule! { "SAVEPOINT" ~ ^#ident }.map(|_| TRANSACTION);
     let release = rule! { "RELEASE" ~ "SAVEPOINT"? ~ ^#ident }.map(|_| TRANSACTION);
-    rule! { #delete | #update | #merge | #truncate | #simple | #start | #savepoint | #release }
+    rule! { #update | #merge | #truncate | #simple | #start | #savepoint | #release }
         .map(Statement::Unsupported)
         .parse(i)
 }

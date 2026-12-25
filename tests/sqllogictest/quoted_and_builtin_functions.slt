@@ -339,7 +339,7 @@ SELECT DISTINCT ON (x) x FROM (VALUES (1),(1),(2)) t(x) ORDER BY x
 1
 2
 
-statement error InvalidSql Row-level DELETE, UPDATE and MERGE are not supported
+statement error TableNotFound
 DELETE FROM t WHERE a=1
 
 statement error InvalidSql Row-level DELETE, UPDATE and MERGE are not supported

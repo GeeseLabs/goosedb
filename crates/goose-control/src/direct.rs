@@ -219,12 +219,13 @@ impl ControlPlane {
         stmt: SqlStatement,
         max_rows: Option<usize>,
         t0: Instant,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
         let session = self.catalog.read_session();
         self.validate_statement_output(&session, &stmt)?;
         let referenced_tables = match &stmt {
             SqlStatement::DescribeTable { table_name } => session.relation_sources(table_name),
+            SqlStatement::Delete { plan, .. } => plan.referenced_tables(),
             SqlStatement::Context(command) => match command.as_ref() {
                 goose_sql::ContextStatement::Optimize {
                     target: Some(goose_sql::ContextTarget::Name(parts)),
@@ -237,8 +238,8 @@ impl ControlPlane {
         drop(session);
         let (schema, batches, label, workers_used, committed) = match stmt {
             SqlStatement::Context(statement) => {
-                let (output, workers_used, committed) =
-                    self.execute_context_statement_with_cancel(*statement, cancel)?;
+                let (output, workers_used, committed) = self
+                    .execute_context_statement_with_cancel(*statement, cancel.map(Arc::as_ref))?;
                 let goose_dataframe::internal::SqlOutput::Rows {
                     schema, batches, ..
                 } = output
@@ -246,6 +247,66 @@ impl ControlPlane {
                     unreachable!("Context statements return rows");
                 };
                 (schema, batches, "Session context", workers_used, committed)
+            }
+            SqlStatement::Delete {
+                table,
+                file_col,
+                pos_col,
+                plan,
+                explain,
+            } => {
+                let mut forked = self
+                    .catalog
+                    .read_session()
+                    .fork_for_discovery(cancel.cloned());
+                let outcome = forked
+                    .execute_delete_outcome(table.clone(), file_col, pos_col, plan, explain)
+                    .map_err(|err| self.adapt_stateless_error(ControlError::from_dataframe(err)))?;
+                match outcome.output {
+                    goose_dataframe::internal::SqlOutput::Explain(explain_text) => {
+                        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        return Ok((
+                            QueryExecutionResponse {
+                                logical_plan: explain_text.clone(),
+                                optimized_plan: explain_text.clone(),
+                                physical_plan: explain_text.clone(),
+                                referenced_tables: Some(referenced_tables),
+                                explain_text: Some(explain_text),
+                                ..QueryExecutionResponse::empty(
+                                    query_id,
+                                    RoutingMode::LocalScaleUp,
+                                    wall_ms,
+                                )
+                            },
+                            None,
+                        ));
+                    }
+                    goose_dataframe::internal::SqlOutput::Rows {
+                        schema, batches, ..
+                    } => {
+                        let committed = outcome.committed;
+                        if committed {
+                            let opt_target = outcome.target.as_optimize_location();
+                            let mut state = self.catalog.write_state();
+                            state.registrations.retain(|name, record| {
+                                name != &table
+                                    && !goose_io::same_storage_location(
+                                        &record.location,
+                                        &opt_target.location,
+                                    )
+                            });
+                            state.memory_epoch = state.memory_epoch.wrapping_add(1);
+                            let refreshed = state.session.refresh_optimized_target(&opt_target);
+                            state.session.clear_adhoc_sources();
+                            drop(state);
+                            if let Err(error) = refreshed {
+                                log::warn!("DELETE committed but catalog refresh failed: {error}");
+                            }
+                            self.publish_storage_changes(Some(outcome.target.location));
+                        }
+                        (schema, batches, "Delete", 0, committed)
+                    }
+                }
             }
             direct => {
                 let mut state = self.catalog.write_state();
