@@ -482,10 +482,11 @@ fn clone_enforces_replace_ownership_self_clone_and_location_policy() {
     assert!(replaced.metadata_location.ends_with("v2.metadata.json"));
 
     // Confined destination that cannot read src fails closed without creating dst.
-    let confined_dst = dir.path().join("confined_dst");
-    std::fs::create_dir_all(&confined_dst).unwrap();
-    let dst_only_creds = StorageCredentials::default()
-        .with_location_policy(LocationPolicy::confined(vec![confined_dst.clone()]));
+    let sandbox = dir.path().join("sandbox");
+    let confined_dst = sandbox.join("confined_dst");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    let dst_only_creds =
+        StorageCredentials::default().with_location_policy(LocationPolicy::confined(vec![sandbox]));
     let policy_err = clone_iceberg_table(
         &src_dir.to_string_lossy(),
         None,
@@ -496,4 +497,189 @@ fn clone_enforces_replace_ownership_self_clone_and_location_policy() {
     )
     .unwrap_err();
     assert_eq!(policy_err.code, ErrorCode::AccessDenied);
+
+    // Overlapping ancestor/descendant and metadata-file self-clone rejected.
+    let child_err = clone_iceberg_table(
+        &src_dir.to_string_lossy(),
+        None,
+        &creds,
+        &src_dir.join("nested_clone").to_string_lossy(),
+        &creds,
+        IcebergCloneRequest::default(),
+    )
+    .unwrap_err();
+    assert_eq!(child_err.code, ErrorCode::InvalidSql);
+
+    let meta_file_self_err = clone_iceberg_table(
+        &src_dir
+            .join("metadata")
+            .join("v1.metadata.json")
+            .to_string_lossy(),
+        None,
+        &creds,
+        &src_dir.to_string_lossy(),
+        &creds,
+        IcebergCloneRequest::default(),
+    )
+    .unwrap_err();
+    assert_eq!(meta_file_self_err.code, ErrorCode::InvalidSql);
+
+    // WriteOriginWire::Override preserves existing goose.managed_by property and monotonic fields.
+    let before_override = IcebergTableMetadata::load_from_table_dir(&dst_dir).unwrap();
+    clone_iceberg_table(
+        &src_dir.to_string_lossy(),
+        None,
+        &creds,
+        &dst_dir.to_string_lossy(),
+        &creds,
+        IcebergCloneRequest {
+            replace: true,
+            write_origin: WriteOriginWire::Override,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_override = IcebergTableMetadata::load_from_table_dir(&dst_dir).unwrap();
+    assert_eq!(
+        after_override
+            .properties
+            .get("goose.managed_by")
+            .map(String::as_str),
+        Some("pipeline-a")
+    );
+    assert!(after_override.last_sequence_number > before_override.last_sequence_number);
+    assert!(after_override.next_row_id.unwrap_or(0) >= before_override.next_row_id.unwrap_or(0));
+    assert_eq!(
+        after_override.snapshots.len(),
+        before_override.snapshots.len() + 1
+    );
+}
+
+#[test]
+fn clone_directory_catalog_validates_spec_and_preserves_current_schema_evolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = dir.path().join("warehouse");
+    let src_dir = wh.join("src");
+    let dst_dir = wh.join("dst_cat");
+    let creds = StorageCredentials::default();
+    let schema = test_schema();
+
+    IcebergTableWriter::write_table_v3(
+        &src_dir,
+        &schema,
+        &[make_batch(&[(1, "us", 10), (2, "eu", 20)])],
+        None,
+        1024,
+        &[],
+    )
+    .unwrap();
+
+    // Pure-metadata schema evolution (new schema-id=1 with extra column, no new snapshot).
+    let meta_path = src_dir.join("metadata").join("v1.metadata.json");
+    let mut meta_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    meta_json["current-schema-id"] = serde_json::json!(1);
+    meta_json["last-column-id"] = serde_json::json!(4);
+    meta_json["schemas"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "type": "struct",
+            "schema-id": 1,
+            "fields": [
+                {"id": 1, "name": "id", "required": true, "type": "long"},
+                {"id": 2, "name": "region", "required": true, "type": "string"},
+                {"id": 3, "name": "val", "required": true, "type": "long"},
+                {"id": 4, "name": "extra_note", "required": false, "type": "string"},
+            ]
+        }));
+    std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta_json).unwrap()).unwrap();
+
+    // Directory / S3Cas catalog clone must pass full goose-iceberg-spec + AllocationHistory checks.
+    let cat_target = goose_ir::plan::IcebergCatalogWrite {
+        kind: goose_ir::plan::IcebergCatalogKind::Directory,
+        warehouse: wh.to_string_lossy().into_owned(),
+        namespace: vec!["analytics".into()],
+        name: "dst_cat".into(),
+        base: None,
+    };
+    let report = clone_iceberg_table(
+        &src_dir.to_string_lossy(),
+        None,
+        &creds,
+        &dst_dir.to_string_lossy(),
+        &creds,
+        IcebergCloneRequest {
+            target_catalog: Some(cat_target),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(report.target_snapshot_id.is_some());
+    assert_eq!(count_files_recursively(&dst_dir.join("data")), 0);
+
+    let meta_path1 = report
+        .metadata_location
+        .strip_prefix("file://")
+        .unwrap_or(&report.metadata_location);
+    let dst_meta = IcebergTableMetadata::load_from_file(Path::new(meta_path1)).unwrap();
+    assert_eq!(dst_meta.current_schema_id, 1);
+    assert_eq!(dst_meta.current_schema().unwrap().fields.len(), 4);
+    assert_eq!(
+        dst_meta.current_schema().unwrap().fields[3].name,
+        "extra_note"
+    );
+
+    // Replacing catalog table with different schema monotonically advances schema-id and validates!
+    let src2_dir = wh.join("src2");
+    let schema2 = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, true),
+    ]);
+    let batch2 = RowVector::new(
+        Arc::new(schema2.clone()),
+        vec![
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("ok".into())]).unwrap(),
+        ],
+    )
+    .unwrap();
+    IcebergTableWriter::write_table_v3(&src2_dir, &schema2, &[batch2], None, 1024, &[]).unwrap();
+
+    let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+        &wh.to_string_lossy(),
+        creds.clone(),
+    )
+    .unwrap();
+    let loaded_prev = catalog
+        .load_table(&["analytics".to_owned()], "dst_cat")
+        .unwrap()
+        .unwrap();
+    let replace_target = goose_ir::plan::IcebergCatalogWrite {
+        kind: goose_ir::plan::IcebergCatalogKind::Directory,
+        warehouse: wh.to_string_lossy().into_owned(),
+        namespace: vec!["analytics".into()],
+        name: "dst_cat".into(),
+        base: Some((loaded_prev.etag, loaded_prev.pointer.metadata_location)),
+    };
+    let rep2 = clone_iceberg_table(
+        &src2_dir.to_string_lossy(),
+        None,
+        &creds,
+        &dst_dir.to_string_lossy(),
+        &creds,
+        IcebergCloneRequest {
+            replace: true,
+            target_catalog: Some(replace_target),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let meta_path2 = rep2
+        .metadata_location
+        .strip_prefix("file://")
+        .unwrap_or(&rep2.metadata_location);
+    let dst_meta2 = IcebergTableMetadata::load_from_file(Path::new(meta_path2)).unwrap();
+    assert!(dst_meta2.current_schema_id > dst_meta.current_schema_id);
+    assert_eq!(dst_meta2.current_schema().unwrap().fields[0].name, "k");
 }
