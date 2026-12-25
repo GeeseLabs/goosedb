@@ -834,6 +834,8 @@ impl SessionContext {
             return Ok(Some(schema.clone()));
         }
         if let Some(source) = self.registered_source(name) {
+            self.check_registered_source_policy(name, source.as_ref())
+                .map_err(io_to_sql)?;
             return Ok(Some(schema(source.as_ref()).clone()));
         }
         if let Some(view) = self.dynamic_view(name).map_err(df_to_sql)? {
@@ -1205,16 +1207,70 @@ impl SessionContext {
         }
     }
 
+    /// Enforces `LocationPolicy` read checks on an already-registered table source when
+    /// `SET sandbox_deny_local = true` (or local access denial) is active.
+    pub(super) fn check_registered_source_policy(
+        &self,
+        name: &str,
+        source: &dyn TableSource,
+    ) -> exn::Result<(), goose_io::IoError> {
+        let policy = self.location_policy();
+        if !self.sandbox.deny_local && !policy.is_local_denied() {
+            return Ok(());
+        }
+        if let Some(loc) = self.registered_table_location(name) {
+            policy.check_read_path(loc)?;
+        }
+        if let Some(locs) = self.external_locations(name) {
+            for loc in locs {
+                policy.check_read_path(loc)?;
+            }
+        }
+        let any = source.as_any();
+        if let Some(parquet) = any.downcast_ref::<goose_io::ParquetTableSource>() {
+            for key in parquet.keys() {
+                policy.check_read_path(key)?;
+            }
+            for path in parquet.paths() {
+                policy.check_read_path(&path.to_string_lossy())?;
+            }
+        } else if let Some(text) = any.downcast_ref::<goose_io::TextTableSource>() {
+            for key in text.keys() {
+                policy.check_read_path(key)?;
+            }
+        } else if let Some(goose) = any.downcast_ref::<goose_io::GooseTableSource>() {
+            for key in goose.keys() {
+                policy.check_read_path(key)?;
+            }
+        } else if let Some(avro) = any.downcast_ref::<goose_io::AvroTableSource>() {
+            for key in avro.keys() {
+                policy.check_read_path(key)?;
+            }
+        } else if let Some(iceberg) = any.downcast_ref::<goose_io::IcebergTableSource>() {
+            policy.check_read_path(iceberg.table_location())?;
+            if let Some(meta) = iceberg.metadata_location() {
+                policy.check_read_path(meta)?;
+            }
+        } else if source.host_page_cache() {
+            exn::bail!(goose_io::IoError::access_denied(
+                "Local file access is denied by session sandbox"
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn sandbox_rows(&self) -> Vec<Vec<ScalarValue>> {
         self.sandbox.rows(self.sandbox_effective())
     }
 
-    pub(super) fn apply_sandbox_update(
-        &mut self,
-        update: goose_sql::SandboxUpdate,
-    ) -> exn::Result<(), DataFrameError> {
-        let effective = self.sandbox_effective();
-        self.sandbox.apply(update, effective)?;
+    /// Monotonically merges a connection-level `SessionSandbox` into this session and applies
+    /// every active restriction (`read_only`, `deny_local`, memory/recursion caps).
+    pub fn merge_sandbox(&mut self, incoming: sandbox::SessionSandbox) {
+        self.sandbox.merge(incoming);
+        self.enforce_sandbox_state();
+    }
+
+    fn enforce_sandbox_state(&mut self) {
         if self.sandbox.read_only {
             self.read_only = true;
         }
@@ -1234,6 +1290,15 @@ impl SessionContext {
         if self.sandbox.locked && self.config.max_recursion_iterations > 0 {
             self.clamp_max_recursion_depth(self.config.max_recursion_iterations);
         }
+    }
+
+    pub(super) fn apply_sandbox_update(
+        &mut self,
+        update: goose_sql::SandboxUpdate,
+    ) -> exn::Result<(), DataFrameError> {
+        let effective = self.sandbox_effective();
+        self.sandbox.apply(update, effective)?;
+        self.enforce_sandbox_state();
         Ok(())
     }
 
@@ -1905,7 +1970,7 @@ impl SessionContext {
         self.execute_script(query)
     }
 
-    fn effective_execution_limits(&self) -> goose_io::workspace::WorkspaceLimits {
+    pub(crate) fn effective_execution_limits(&self) -> goose_io::workspace::WorkspaceLimits {
         let mut limits = self.runtime.workspace_limits();
         limits.timeout_ms = limits
             .timeout_ms
@@ -1925,7 +1990,7 @@ impl SessionContext {
         limits
     }
 
-    fn enter_workspace_execution(
+    pub(crate) fn enter_workspace_execution(
         &self,
         previous: Option<&ScanByteBudget>,
     ) -> exn::Result<impl Sized + use<>, DataFrameError> {

@@ -448,7 +448,13 @@ impl ControlPlane {
             // Check the snapshot-keyed result cache completely lock-free before leasing any
             // workers.
             let mut prechecked_cache: Option<Option<crate::result_cache::ResultCacheKey>> = None;
+            let sandbox_bypasses_cache = self
+                .catalog
+                .read_session()
+                .sandbox()
+                .bypasses_result_cache();
             if read_only
+                && !sandbox_bypasses_cache
                 && live.is_none()
                 && self.result_cache.is_active()
                 && let PreparedStatement::Plan(plan) = &prepared.prepared
@@ -1186,7 +1192,13 @@ impl ControlPlane {
         let ambient_exceeded = goose_vector::ScanByteBudget::current()
             .remaining()
             .is_some_and(|rem| estimated_scan_bytes > rem);
+        let sandbox_bypasses_cache = self
+            .catalog
+            .read_session()
+            .sandbox()
+            .bypasses_result_cache();
         if self.result_cache.is_active()
+            && !sandbox_bypasses_cache
             && prepared.sink.is_none()
             && prepared.explain.is_none()
             && !ambient_exceeded

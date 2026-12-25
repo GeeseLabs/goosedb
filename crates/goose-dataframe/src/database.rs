@@ -865,7 +865,7 @@ impl Session {
         // Progress, cancellation and the producer belong to one query generation.
         // Releasing an older handle therefore cannot cancel its successor.
         let _scope = ctx.enter_context();
-        let limits = ctx.runtime_context().workspace_limits();
+        let limits = ctx.effective_execution_limits();
         let _host = ctx.config.query_deadline.enter();
         let timeout = limits
             .timeout_ms
@@ -943,13 +943,14 @@ impl Session {
         if eager {
             state.phase.store(3, Ordering::Release);
         }
+        let final_pool = guard.ctx.query_pool.clone().unwrap_or(pool);
         guard.armed = false;
         let schema = stream.schema().clone();
         *state.stream.lock() = Some(stream);
         Ok(QueryStream {
             schema,
             tenant,
-            pool,
+            pool: final_pool,
             finished: false,
             profile: None,
             explain,
@@ -977,6 +978,34 @@ impl Session {
                 "Remote query requires coordinator '{}'. Run through the Goose CLI or a remote client",
                 route.endpoint
             )));
+        }
+        let _sandbox_scope = if ctx.sandbox().has_execution_limits() {
+            let limits = ctx.effective_execution_limits();
+            let tightened_deadline = goose_vector::QueryDeadline::earliest(
+                ctx.config.query_deadline,
+                goose_vector::QueryDeadline::after_ms(limits.timeout_ms),
+            );
+            ctx.config.query_deadline = tightened_deadline;
+            let tightened_budget = ctx.workspace_budget(
+                &limits,
+                Some(state.cancel.clone()),
+                Some(&ctx.config.scan_byte_budget),
+            )?;
+            ctx.config.scan_byte_budget = tightened_budget.clone();
+            Some((tightened_budget.enter(), tightened_deadline.enter()))
+        } else {
+            None
+        };
+        if let Some(mem) = ctx.sandbox().max_memory_bytes {
+            let cap = usize::try_from(mem).unwrap_or(usize::MAX);
+            let current = ctx.config.memory_limit_bytes.map_or(cap, |c| c.min(cap));
+            let tighten_pool = ctx
+                .query_pool
+                .as_ref()
+                .is_none_or(|p| current < p.limit_bytes());
+            if tighten_pool {
+                ctx.query_pool = Some(goose_exec::MemoryPool::new(current));
+            }
         }
         let statement = ctx.bound_sql(sql)?;
         drop(shared);

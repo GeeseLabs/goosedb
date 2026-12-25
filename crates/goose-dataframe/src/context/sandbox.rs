@@ -63,6 +63,27 @@ impl SessionSandbox {
         self.max_scan_bytes.is_some() || self.timeout_ms.is_some()
     }
 
+    /// Returns true if any execution limit is active in this sandbox, requiring callers to bypass
+    /// uncapped shared result caches so limits are always enforced faithfully.
+    pub const fn bypasses_result_cache(&self) -> bool {
+        self.max_scan_bytes.is_some()
+            || self.max_memory_bytes.is_some()
+            || self.timeout_ms.is_some()
+            || self.max_recursion_depth.is_some()
+    }
+
+    /// Monotonically merges `other` into `self` using the meet-semilattice join (`OR` for
+    /// restrictions/lock, `min` for numeric caps).
+    pub fn merge(&mut self, other: Self) {
+        self.read_only |= other.read_only;
+        self.deny_local |= other.deny_local;
+        self.max_scan_bytes = opt_min(self.max_scan_bytes, other.max_scan_bytes);
+        self.max_memory_bytes = opt_min(self.max_memory_bytes, other.max_memory_bytes);
+        self.timeout_ms = opt_min(self.timeout_ms, other.timeout_ms);
+        self.max_recursion_depth = opt_min(self.max_recursion_depth, other.max_recursion_depth);
+        self.locked |= other.locked;
+    }
+
     /// Applies one monotonic sandbox update against the session's current effective bounds.
     pub fn apply(
         &mut self,

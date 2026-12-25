@@ -766,10 +766,20 @@ impl SessionContext {
                 }
             };
             let table = match self.registered_source(&params.uri) {
-                Some(source) => source,
-                None => self.mounted_table(&params.uri)?.ok_or_else(|| {
-                    goose_io::IoError::table_not_found(format!("Unknown table '{}'", params.uri))
-                })?,
+                Some(source) => {
+                    self.check_registered_source_policy(&params.uri, source.as_ref())?;
+                    source
+                }
+                None => {
+                    let source = self.mounted_table(&params.uri)?.ok_or_else(|| {
+                        goose_io::IoError::table_not_found(format!(
+                            "Unknown table '{}'",
+                            params.uri
+                        ))
+                    })?;
+                    self.check_registered_source_policy(&params.uri, source.as_ref())?;
+                    source
+                }
             };
             let source = table
                 .as_any()
@@ -803,10 +813,20 @@ impl SessionContext {
                 ))
             })?;
             let table = match self.registered_source(&params.uri) {
-                Some(source) => source,
-                None => self.mounted_table(&params.uri)?.ok_or_else(|| {
-                    goose_io::IoError::table_not_found(format!("Unknown table '{}'", params.uri))
-                })?,
+                Some(source) => {
+                    self.check_registered_source_policy(&params.uri, source.as_ref())?;
+                    source
+                }
+                None => {
+                    let source = self.mounted_table(&params.uri)?.ok_or_else(|| {
+                        goose_io::IoError::table_not_found(format!(
+                            "Unknown table '{}'",
+                            params.uri
+                        ))
+                    })?;
+                    self.check_registered_source_policy(&params.uri, source.as_ref())?;
+                    source
+                }
             };
             let source = table
                 .as_any()
@@ -825,6 +845,7 @@ impl SessionContext {
                 None => self.mounted_table(&params.uri)?,
             };
             if let Some(table) = named {
+                self.check_registered_source_policy(&params.uri, table.as_ref())?;
                 let source = table
                     .as_any()
                     .downcast_ref::<IcebergTableSource>()

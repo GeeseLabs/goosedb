@@ -298,6 +298,8 @@ struct Session<'a> {
     savepoints: Vec<(String, Settings, Option<Settings>)>,
     /// Authorization for the current request, dropped when the session becomes ready.
     plane: Option<ControlPlane>,
+    /// Connection-level monotonic session sandbox (never relaxed by ROLLBACK/RESET/DISCARD).
+    sandbox: goose_dataframe::context::SessionSandbox,
     statements: HashMap<String, Prepared>,
     portals: HashMap<String, Portal>,
     /// Extended-protocol messages are ignored after an error until the next Sync.
@@ -316,6 +318,7 @@ impl<'a> Session<'a> {
             persistent: None,
             savepoints: Vec::new(),
             plane: None,
+            sandbox: goose_dataframe::context::SessionSandbox::default(),
             statements: HashMap::new(),
             portals: HashMap::new(),
             skip_to_sync: false,
@@ -488,7 +491,8 @@ impl<'a> Session<'a> {
             .ok_or_else(|| PgError::new("3B001", "The savepoint does not exist"))
     }
 
-    fn restore_settings(&mut self, settings: Settings) {
+    fn restore_settings(&mut self, mut settings: Settings) {
+        settings.clamp_to_sandbox(&self.sandbox);
         for (name, value) in settings.reported() {
             if self.client.settings.get(name) != value {
                 self.wire.parameter_status(name, value);
@@ -505,15 +509,22 @@ impl<'a> Session<'a> {
     ) -> Result<(), PgError> {
         if local {
             if self.transaction == Transaction::Idle {
-                self.client.settings.clone().set(name, value)?;
+                self.client
+                    .settings
+                    .clone()
+                    .set_with_sandbox(name, value, &self.sandbox)?;
                 return Ok(());
             }
             self.persistent
                 .get_or_insert_with(|| self.client.settings.clone());
         } else if let Some(settings) = &mut self.persistent {
-            settings.set(name, value)?;
+            settings.set_with_sandbox(name, value, &self.sandbox)?;
         }
-        if let Some(name) = self.client.settings.set(name, value)? {
+        if let Some(name) = self
+            .client
+            .settings
+            .set_with_sandbox(name, value, &self.sandbox)?
+        {
             let value = self.client.settings.get(name).to_owned();
             self.wire.parameter_status(name, &value);
         }
@@ -560,6 +571,13 @@ impl<'a> Session<'a> {
                 self.transaction = Transaction::Open;
             }
             Command::SetTransaction { read_only } => {
+                if *read_only == Some(false) && self.sandbox.read_only {
+                    return Err(PgError::new(
+                        "42501",
+                        "Cannot disable read-only mode under active session sandbox",
+                    )
+                    .into());
+                }
                 if self.transaction == Transaction::Open {
                     self.read_only_transaction = read_only.unwrap_or(self.read_only_transaction);
                 }
@@ -603,9 +621,12 @@ impl<'a> Session<'a> {
     }
 
     fn reset_settings(&mut self) -> Result<(), PgError> {
-        for name in Settings::names() {
-            self.change_setting(name, None, false)?;
+        let mut next = Settings::default();
+        next.clamp_to_sandbox(&self.sandbox);
+        if let Some(persistent) = &mut self.persistent {
+            *persistent = next.clone();
         }
+        self.restore_settings(next);
         Ok(())
     }
 
@@ -625,7 +646,9 @@ impl<'a> Session<'a> {
     fn probe_row(&self, command: &Command) -> Vec<String> {
         match command {
             Command::Show(TRANSACTION_READ_ONLY) => {
-                let read_only = self.read_only_transaction || self.client.settings.read_only;
+                let read_only = self.read_only_transaction
+                    || self.client.settings.read_only
+                    || self.sandbox.read_only;
                 vec![if read_only { "on" } else { "off" }.to_owned()]
             }
             Command::Show(name) => vec![self.client.settings.get(name).to_owned()],
@@ -674,7 +697,10 @@ impl<'a> Session<'a> {
                 "25006",
                 "Server is running in read-only mode; only read-only queries are allowed",
             ))
-        } else if self.read_only_transaction || self.client.settings.read_only {
+        } else if self.read_only_transaction
+            || self.client.settings.read_only
+            || self.sandbox.read_only
+        {
             Some(PgError::new(
                 "25006",
                 "Cannot change data in a read-only transaction",
@@ -697,10 +723,33 @@ impl<'a> Session<'a> {
     ) -> JobRequest {
         let mut request = JobRequest::sql(sql);
         request.params = params;
-        request.read_only = refusal.is_some();
-        request.limits.timeout_ms = self.client.settings.timeout_ms;
-        request.limits.max_recursion_depth = self.client.settings.max_recursion_depth;
+        request.read_only = refusal.is_some() || self.sandbox.read_only;
+        request.sandbox = self.sandbox;
+        request.limits.timeout_ms = self
+            .client
+            .settings
+            .timeout_ms
+            .into_iter()
+            .chain(self.sandbox.timeout_ms)
+            .min();
+        request.limits.max_scan_bytes = self.sandbox.max_scan_bytes;
+        request.limits.memory_limit = self.sandbox.max_memory_bytes;
+        request.limits.max_recursion_depth = self
+            .client
+            .settings
+            .max_recursion_depth
+            .into_iter()
+            .chain(self.sandbox.max_recursion_depth)
+            .min();
         request
+    }
+
+    fn absorb_sandbox(&mut self, updated: goose_dataframe::context::SessionSandbox) {
+        self.sandbox.merge(updated);
+        self.client.settings.clamp_to_sandbox(&self.sandbox);
+        if let Some(persistent) = &mut self.persistent {
+            persistent.clamp_to_sandbox(&self.sandbox);
+        }
     }
 
     /// Runs one statement as a job and waits for it to finish.
@@ -712,7 +761,9 @@ impl<'a> Session<'a> {
     ) -> Result<Results, Fault> {
         let plane = self.plane().await?;
         let mut refusal = self.write_refusal(&plane);
-        let request = self.request(refusal.as_ref(), sql, params);
+        let sandbox_out = Arc::new(parking_lot::Mutex::new(self.sandbox));
+        let mut request = self.request(refusal.as_ref(), sql, params);
+        request.sandbox_out = Some(sandbox_out.clone());
         let control = plane.clone();
         let submitted = spawn_checked("Query submission failed", move || {
             let access = Access::classify(&request)?;
@@ -741,6 +792,8 @@ impl<'a> Session<'a> {
             };
         }
         active.finished();
+        let updated_sandbox = *sandbox_out.lock();
+        self.absorb_sandbox(updated_sandbox);
         if job.state != JobState::Succeeded {
             if active.cancelled() {
                 return Err(PgError::cancelled().into());

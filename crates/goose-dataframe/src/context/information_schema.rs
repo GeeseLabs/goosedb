@@ -202,9 +202,12 @@ impl SessionContext {
                     view.snapshot(self, name)?
                 };
                 catalog.insert(name.clone(), Arc::new(source));
-            } else if !catalog.contains_key(name)
-                && let Some(source) = self.registered_source(name)
-            {
+            } else if let Some(source) = catalog.get(name) {
+                self.check_registered_source_policy(name, source.as_ref())
+                    .map_err(DataFrameError::from_io)?;
+            } else if let Some(source) = self.registered_source(name) {
+                self.check_registered_source_policy(name, source.as_ref())
+                    .map_err(DataFrameError::from_io)?;
                 catalog.insert(name.clone(), source);
             } else if self.workspace_digest().is_some()
                 && !catalog.contains_key(name)

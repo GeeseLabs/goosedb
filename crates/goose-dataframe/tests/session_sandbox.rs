@@ -233,3 +233,95 @@ fn sandbox_deny_local_and_max_scan_bytes_enforce_runtime_isolation() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn sandbox_deny_local_blocks_preregistered_local_tables_views_and_iceberg_metadata() {
+    let dir = std::env::temp_dir().join(goose_io::new_run_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("secret.csv");
+    std::fs::write(&csv, "id,secret\n1,top_secret\n2,classified\n").unwrap();
+    let ice_dir = dir.join("secret_ice");
+
+    let mut ctx = SessionContext::new().with_location_policy(LocationPolicy::default());
+    ctx.register_location("secret_csv", csv.to_str().unwrap())
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP VIEW secret_view AS SELECT * FROM secret_csv")
+        .unwrap();
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE secret_ice (id INT, note VARCHAR) USING ICEBERG LOCATION '{}'",
+        ice_dir.display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO secret_ice VALUES (1, 'alpha')")
+        .unwrap();
+
+    // Sanity: pre-registered local tables and Iceberg metadata are readable before de-escalation.
+    ctx.execute_etl_sql("SELECT COUNT(*) FROM secret_csv")
+        .unwrap();
+    ctx.execute_etl_sql("SELECT COUNT(*) FROM secret_view")
+        .unwrap();
+    ctx.execute_etl_sql("SELECT COUNT(*) FROM secret_ice")
+        .unwrap();
+    ctx.execute_etl_sql("SELECT COUNT(*) FROM secret_ice.snapshots")
+        .unwrap();
+
+    // De-escalate and seal.
+    ctx.execute_etl_sql("SET sandbox_deny_local = true; SET sandbox_lock = true")
+        .unwrap();
+
+    for sql in [
+        "SELECT * FROM secret_csv",
+        "SELECT * FROM secret_view",
+        "SELECT * FROM secret_ice",
+        "SELECT * FROM secret_ice.snapshots",
+    ] {
+        let err = ctx.execute_etl_sql(sql).unwrap_err();
+        assert_eq!(err.code, ErrorCode::AccessDenied, "{sql}: {err}");
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn embedded_database_session_enforces_sandbox_scan_bytes_and_timeout() {
+    let dir = std::env::temp_dir().join(goose_io::new_run_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("big.csv");
+    let mut payload = String::from("id,body\n");
+    for i in 0..300 {
+        payload.push_str(&format!("{i},yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n"));
+    }
+    std::fs::write(&csv, payload).unwrap();
+
+    let ctx = SessionContext::new().with_location_policy(LocationPolicy::default());
+    let db = goose_dataframe::Database::from_context(ctx);
+    let session = db
+        .session(goose_dataframe::SessionOptions::default())
+        .unwrap();
+
+    // Multi-statement script sets sandbox_max_scan_bytes then immediately queries a local CSV.
+    let err = match session.execute_sql_script(&format!(
+        "SET sandbox_max_scan_bytes = 64; SELECT COUNT(*) FROM '{}'",
+        csv.display()
+    )) {
+        Ok(stream) => stream.collect::<exn::Result<Vec<_>, _>>().unwrap_err(),
+        Err(e) => e,
+    };
+    assert!(
+        err.message.contains("max_scan_bytes"),
+        "expected max_scan_bytes failure from embedded Session::execute_sql_script, got: {err}"
+    );
+
+    // Subsequent call on the same embedded session inherits the monotonic sandbox limit on DESCRIBE
+    // and SELECT alike.
+    let err = match session.query(&format!("SELECT COUNT(*) FROM '{}'", csv.display()), &[]) {
+        Ok(s) => s.collect::<exn::Result<Vec<_>, _>>().unwrap_err(),
+        Err(e) => e,
+    };
+    assert!(
+        err.message.contains("max_scan_bytes"),
+        "expected persisted max_scan_bytes failure from embedded Session::query, got: {err}"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
