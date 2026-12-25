@@ -277,12 +277,77 @@ impl SetOperation<'_> {
             .collect()
     }
 
+    fn partition_consuming(
+        &self,
+        input: BatchStream,
+        depth: u32,
+    ) -> exn::Result<Vec<BatchStream>, ExecError> {
+        let mut parts: Vec<_> = (0..8)
+            .map(|_| self.resources.collector(1).spill_output(true))
+            .collect();
+        let mut scratch = self.resources.charge();
+        while let Some((b, existing_charge)) =
+            input.next_batch_preserving_charge(&|| self.check_cancelled())?
+        {
+            let rows = b.active_rows();
+            if rows == 0 {
+                drop(b);
+                drop(existing_charge);
+                continue;
+            }
+            let byte_width = b.decoded_bytes().div_ceil(rows).saturating_add(24);
+            let cap = self.resources.pool.as_ref().map_or(usize::MAX, |p| {
+                (p.limit_bytes() / 12 / byte_width.max(1)).max(1)
+            });
+            for start in (0..b.num_rows).step_by(cap.min(u32::MAX as usize)) {
+                self.check_cancelled()?;
+                let slice = b.slice(start, cap.min(u32::MAX as usize).min(b.num_rows - start));
+                let n = slice.active_rows();
+                if n == 0 {
+                    continue;
+                }
+                scratch.try_resize(slice.decoded_bytes().saturating_add(n.saturating_mul(24)))?;
+                let dense = slice.compact();
+                let mut hashes = vec![0; dense.num_rows];
+                let width = dense.columns.len();
+                for (i, col) in dense.columns.iter().enumerate() {
+                    goose_function::hash_key_column(col, &mut hashes, i, width);
+                }
+                let mut ids: [Vec<u32>; 8] = Default::default();
+                for (i, &hash) in hashes.iter().enumerate() {
+                    let part = (goose_ir::hash::hash_u64(hash ^ u64::from(depth)) & 7) as usize;
+                    ids[part].push(i as u32);
+                }
+                for (part, rows) in parts.iter_mut().zip(ids) {
+                    if !rows.is_empty() {
+                        part.push(dense.take(&rows))?;
+                    }
+                }
+            }
+            // Drop each batch and its upstream charge immediately so input memory drains
+            // incrementally instead of remaining pinned across all 8 partitions.
+            drop(b);
+            drop(existing_charge);
+        }
+        drop(scratch);
+        parts
+            .into_iter()
+            .map(SpillableBatchBuffer::finish)
+            .collect()
+    }
+
     pub fn evaluate(
         &self,
         left: BatchStream,
         right: BatchStream,
         depth: u32,
     ) -> exn::Result<BatchStream, ExecError> {
+        let headroom = self.resources.spill.is_some().then(|| {
+            crate::spill_buffer::SpillHeadroomGuard::acquire(
+                self.resources.pool.clone(),
+                "SetOpSpillHeadroom",
+            )
+        });
         match self.in_memory(&left, &right) {
             Err(err)
                 if err.code == ErrorCode::MemoryLimitExceeded
@@ -290,10 +355,11 @@ impl SetOperation<'_> {
                     && depth < 8 => {}
             result => return result,
         }
-        let lhs = self.partition(&left, depth)?;
-        drop(left);
-        let rhs = self.partition(&right, depth)?;
-        drop(right);
+        if let Some(guard) = headroom {
+            guard.release();
+        }
+        let lhs = self.partition_consuming(left, depth)?;
+        let rhs = self.partition_consuming(right, depth)?;
         let mut out = self.resources.collector(1);
         for (l, r) in lhs.into_iter().zip(rhs) {
             self.evaluate(l, r, depth + 1)?

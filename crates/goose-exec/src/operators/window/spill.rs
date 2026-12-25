@@ -186,6 +186,12 @@ impl WindowStage<'_> {
             self.metrics.clone(),
             "WindowExec",
         );
+        let headroom = self.runtime.is_some().then(|| {
+            crate::spill_buffer::SpillHeadroomGuard::acquire(
+                self.pool.clone(),
+                "WindowSpillHeadroom",
+            )
+        });
         let mut buffered = Vec::new();
         let mut input_charges: Vec<MemoryReservation> = Vec::new();
         let mut seen_slabs = TableSet::default();
@@ -323,6 +329,11 @@ impl WindowStage<'_> {
                 Err(err) => return Err(err),
             }
         }
+        // Release pre-reserved spill headroom right before entering the spill transition so
+        // `RunWriter` / `WindowPartitionWriters` have working budget even at 100% pool fill.
+        if let Some(guard) = headroom {
+            guard.release();
+        }
         // Competing operations must see the entire stream before any
         // partition is published, including rows beyond the buffering cap.
         let mut writer = (keys.is_empty() || competing)
@@ -344,9 +355,11 @@ impl WindowStage<'_> {
             drop(batch);
             result
         };
-        let mut charges = input_charges.into_iter();
+        // Pop input charges alongside each drained batch so completed batches immediately return
+        // their reservation to the pool instead of staying pinned behind the iterator.
+        let mut charges: std::collections::VecDeque<MemoryReservation> = input_charges.into();
         for batch in buffered {
-            write(batch, charges.next())?;
+            write(batch, charges.pop_front())?;
         }
         drop(charges);
         while let Some((batch, charge)) = input.next_batch_preserving_charge(&|| self.check())? {

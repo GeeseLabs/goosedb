@@ -25,6 +25,108 @@ use crate::operators::window::frames::SlidingNumericAcc;
 use crate::operators::window::frames::ntile_bucket;
 use crate::operators::window::frames::resolve_offset_target;
 
+/// Amortized `O(1)` dual-stack associative queue over centered [`Moments`] for spilled sliding
+/// window frames (`STDDEV`/`VARIANCE`/`SKEWNESS`/`KURTOSIS`). Falls back to linear rescan only
+/// when the active window itself exceeds `MemoryPool` capacity.
+struct SlidingMomentsQueue {
+    func: goose_ir::AggFunc,
+    front: Vec<(Moments, Moments)>,
+    back: Vec<Moments>,
+    back_acc: Moments,
+    use_queue: bool,
+    rescan_acc: Moments,
+}
+
+impl SlidingMomentsQueue {
+    fn new(func: goose_ir::AggFunc) -> Self {
+        Self {
+            func,
+            front: Vec::new(),
+            back: Vec::new(),
+            back_acc: Moments::new(func),
+            use_queue: true,
+            rescan_acc: Moments::new(func),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.front.clear();
+        self.back.clear();
+        self.back_acc = Moments::new(self.func);
+        self.rescan_acc = Moments::new(self.func);
+    }
+
+    fn disable_queue(&mut self, preserved: Moments) {
+        self.use_queue = false;
+        self.front = Vec::new();
+        self.back = Vec::new();
+        self.back_acc = Moments::new(self.func);
+        self.rescan_acc = preserved;
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.front
+            .capacity()
+            .saturating_mul(size_of::<(Moments, Moments)>())
+            .saturating_add(self.back.capacity().saturating_mul(size_of::<Moments>()))
+    }
+
+    fn push(&mut self, value: &ScalarValue) -> exn::Result<(), ExecError> {
+        let mut elem = Moments::new(self.func);
+        if !elem.add_values(value, value) {
+            exn::bail!(ExecError::overflow("Window moment overflow"));
+        }
+        if self.use_queue {
+            if !self.back_acc.merge(&elem) {
+                exn::bail!(ExecError::overflow("Window moment overflow"));
+            }
+            self.back.push(elem);
+        } else if !self.rescan_acc.merge(&elem) {
+            exn::bail!(ExecError::overflow("Window moment overflow"));
+        }
+        Ok(())
+    }
+
+    fn pop(&mut self) -> exn::Result<(), ExecError> {
+        if self.front.is_empty() {
+            let mut acc = Moments::new(self.func);
+            while let Some(elem) = self.back.pop() {
+                let mut merged = elem.clone();
+                if !merged.merge(&acc) {
+                    exn::bail!(ExecError::overflow("Window moment overflow"));
+                }
+                acc = merged.clone();
+                self.front.push((elem, merged));
+            }
+            self.back_acc = Moments::new(self.func);
+        }
+        self.front.pop();
+        Ok(())
+    }
+
+    fn combined_moments(&self) -> exn::Result<Moments, ExecError> {
+        if !self.use_queue {
+            return Ok(self.rescan_acc.clone());
+        }
+        match (self.front.last(), self.back.is_empty()) {
+            (None, true) => Ok(Moments::new(self.func)),
+            (Some((_, f)), true) => Ok(f.clone()),
+            (None, false) => Ok(self.back_acc.clone()),
+            (Some((_, f)), false) => {
+                let mut combined = f.clone();
+                if !combined.merge(&self.back_acc) {
+                    exn::bail!(ExecError::overflow("Window moment overflow"));
+                }
+                Ok(combined)
+            }
+        }
+    }
+
+    fn finish(&self) -> exn::Result<Option<f64>, ExecError> {
+        Ok(self.combined_moments()?.finish(self.func))
+    }
+}
+
 pub(super) struct FrameState<'a> {
     expr: &'a WindowExpr,
     input_type: DataType,
@@ -36,7 +138,7 @@ pub(super) struct FrameState<'a> {
     start: usize,
     end: usize,
     acc: SlidingNumericAcc,
-    moments: Option<Moments>,
+    moments: Option<SlidingMomentsQueue>,
     float_memory: MemoryReservation,
     extremum: Option<(usize, ScalarValue)>,
     extremum_memory: MemoryReservation,
@@ -105,7 +207,7 @@ impl<'a> FrameState<'a> {
                 .func
                 .aggregate()
                 .filter(|f| f.uses_moments())
-                .map(Moments::new),
+                .map(SlidingMomentsQueue::new),
             float_memory: stage.charge(),
             extremum: None,
             extremum_memory: stage.charge(),
@@ -403,22 +505,43 @@ impl<'a> FrameState<'a> {
     }
 
     fn aggregate(&mut self, lo: usize, hi: usize) -> exn::Result<ScalarValue, ExecError> {
-        if let Some(moments) = &mut self.moments {
-            let func = self.expr.func.aggregate().expect("moment aggregate");
-            if lo != self.start || hi < self.end {
-                *moments = Moments::new(func);
+        if let Some(queue) = &mut self.moments {
+            if lo < self.start || hi < self.end || lo >= self.end {
+                queue.reset();
+                self.start = lo;
+                self.end = lo;
+            } else if queue.use_queue {
+                for _ in self.start..lo {
+                    queue.pop()?;
+                }
+                self.start = lo;
+            } else if lo != self.start {
+                queue.reset();
+                self.start = lo;
                 self.end = lo;
             }
             for at in self.end..hi {
                 let value = self.until.get(at)?;
-                if !moments.add_values(&value, &value) {
-                    exn::bail!(ExecError::overflow("Window moment overflow"));
+                queue.push(&value)?;
+            }
+            self.end = hi;
+            if queue.use_queue {
+                match self.float_memory.try_resize(queue.retained_bytes()) {
+                    Ok(()) => {}
+                    Err(error) if error.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                        // Degrade cleanly to rescanning when a single window exceeds MemoryPool,
+                        // preserving the current `[start..end)` accumulator in `rescan_acc`.
+                        let combined = queue.combined_moments()?;
+                        let result = combined.finish(queue.func);
+                        queue.disable_queue(combined);
+                        self.float_memory.clear();
+                        return Ok(result.map_or_else(|| self.null(), ScalarValue::Float64));
+                    }
+                    Err(error) => return Err(error),
                 }
             }
-            self.start = lo;
-            self.end = hi;
-            return Ok(moments
-                .finish(func)
+            return Ok(queue
+                .finish()?
                 .map_or_else(|| self.null(), ScalarValue::Float64));
         }
         if lo < self.start || hi < self.end {
