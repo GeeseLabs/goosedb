@@ -84,7 +84,13 @@ async fn inspect_with_store_reads_s3_and_tracks_metrics() {
 
         store.metrics().unwrap().reset();
         let src = db.open_table("events");
-        let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                None,
+                &[],
+                READ_BATCH_ROWS,
+            ))
+            .unwrap();
         let mut rows = 0usize;
         for m in &morsels {
             src.read_morsel_streaming(m, READ_BATCH_ROWS, usize::MAX, &mut |b| {
@@ -284,7 +290,10 @@ fn collect_rows_and_id_sum(
     drivers: usize,
 ) -> (usize, i64) {
     let (morsels, _) = src
-        .plan_morsels_for_drivers(projection, filters, &[], READ_BATCH_ROWS, drivers)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(projection, filters, READ_BATCH_ROWS)
+                .with_drivers(drivers),
+        )
         .unwrap();
     src.arm_morsels(&morsels);
     let mut rows = 0usize;
@@ -498,7 +507,9 @@ fn remote_prefetch_split_sub_stripe_morsels_and_early_limit_release_cleanly() {
     // 1. Sub-stripe split (`drivers = 8` on 2 stripes -> 4 morsels) shares 1 GET per stripe.
     store.reset();
     let (morsels, _) = remote_src
-        .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 8)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], READ_BATCH_ROWS).with_drivers(8),
+        )
         .unwrap();
     assert!(
         morsels.len() > stripes,
@@ -531,7 +542,9 @@ fn remote_prefetch_split_sub_stripe_morsels_and_early_limit_release_cleanly() {
 
     // 2. Early LIMIT stop + unread morsel drop must release tickets without hanging.
     let (limit_morsels, _) = remote_src
-        .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 8)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], READ_BATCH_ROWS).with_drivers(8),
+        )
         .unwrap();
     remote_src.arm_morsels(&limit_morsels);
     let mut seen_batches = 0usize;
@@ -606,7 +619,11 @@ fn remote_prefetch_decimal38_extreme_span_does_not_overflow() {
         data_type: DataType::Boolean,
     };
     let (morsels, _) = remote_src
-        .plan_morsels(None, &[filter], READ_BATCH_ROWS)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[filter],
+            READ_BATCH_ROWS,
+        ))
         .unwrap();
     remote_src.arm_morsels(&morsels);
     let mut rows = 0usize;

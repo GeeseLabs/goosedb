@@ -34,6 +34,8 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::split_conjunction;
+use goose_vector::runtime_filter::IntFilterWidth;
+use goose_vector::runtime_filter::IntMembership;
 use goose_vector::runtime_filter::RuntimeFilter;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 use parquet::file::metadata::FileMetaData;
@@ -150,21 +152,18 @@ pub fn parquet_supports_exact_runtime_filter(schema: &Schema, rf: &RuntimeFilter
     };
     match &rf.kind {
         RuntimeFilterKind::Empty => true,
-        RuntimeFilterKind::Int32 {
-            exact_bitset: Some(_),
-            ..
-        }
-        | RuntimeFilterKind::Int64 {
-            exact_bitset: Some(_),
+        RuntimeFilterKind::Int {
+            width,
+            membership: IntMembership::Exact(_),
             ..
         } => match rf.logical_type() {
             Some(tag) => {
                 *tag == field.data_type
                     && matches!(
-                        (&rf.kind, tag),
-                        (RuntimeFilterKind::Int32 { .. }, DataType::Date32)
+                        (width, tag),
+                        (IntFilterWidth::Int32, DataType::Date32)
                             | (
-                                RuntimeFilterKind::Int64 { .. },
+                                IntFilterWidth::Int64,
                                 DataType::TimestampMicros | DataType::Decimal(..)
                             )
                     )
@@ -392,24 +391,10 @@ fn pred_probe_words(pred: &EarlyPredicate) -> i64 {
     match pred {
         EarlyPredicate::Runtime(rf) => match &rf.kind {
             RuntimeFilterKind::Empty => 0,
-            RuntimeFilterKind::Int32 {
-                exact_bitset,
-                bloom,
-                ..
-            }
-            | RuntimeFilterKind::Int64 {
-                exact_bitset,
-                bloom,
-                ..
-            } => {
-                if exact_bitset.is_some() {
-                    1
-                } else if bloom.is_some() {
-                    4
-                } else {
-                    1
-                }
-            }
+            RuntimeFilterKind::Int { membership, .. } => match membership {
+                IntMembership::Bloom(_) => 4,
+                IntMembership::Exact(_) | IntMembership::RangeOnly => 1,
+            },
             RuntimeFilterKind::Utf8 { .. } => 6,
             RuntimeFilterKind::Range { .. } => 1,
         },
@@ -586,17 +571,11 @@ fn covers_int_runtime_range(
     stats: Option<&ColumnStats>,
 ) -> bool {
     let (min, max) = match &rf.kind {
-        RuntimeFilterKind::Int32 {
+        RuntimeFilterKind::Int {
             min,
             max,
-            exact_bitset: None,
-            bloom: None,
-        } => (i128::from(*min), i128::from(*max)),
-        RuntimeFilterKind::Int64 {
-            min,
-            max,
-            exact_bitset: None,
-            bloom: None,
+            membership: IntMembership::RangeOnly,
+            ..
         } => (i128::from(*min), i128::from(*max)),
         _ => return false,
     };
@@ -660,28 +639,16 @@ fn estimate_int_rf_selectivity(
 pub fn estimate_rf_rg_selectivity(rf: &RuntimeFilter, col_stats: Option<&ColumnStats>) -> f64 {
     match &rf.kind {
         RuntimeFilterKind::Empty => 0.0,
-        RuntimeFilterKind::Int32 {
+        RuntimeFilterKind::Int {
             min,
             max,
-            exact_bitset,
-            bloom,
+            membership,
+            ..
         } => estimate_int_rf_selectivity(
             rf.estimated_selectivity,
             i128::from(*min),
             i128::from(*max),
-            exact_bitset.is_some() || bloom.is_some(),
-            col_stats,
-        ),
-        RuntimeFilterKind::Int64 {
-            min,
-            max,
-            exact_bitset,
-            bloom,
-        } => estimate_int_rf_selectivity(
-            rf.estimated_selectivity,
-            i128::from(*min),
-            i128::from(*max),
-            exact_bitset.is_some() || bloom.is_some(),
+            !matches!(membership, IntMembership::RangeOnly),
             col_stats,
         ),
         RuntimeFilterKind::Utf8 { .. } | RuntimeFilterKind::Range { .. } => {

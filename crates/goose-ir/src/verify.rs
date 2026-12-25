@@ -652,6 +652,7 @@ impl<'a> Verifier<'a> {
             }
             LogicalPlan::Values { schema, rows } => self.values(schema, rows),
             LogicalPlan::Unnest {
+                mode,
                 outer_on,
                 input,
                 exprs,
@@ -664,7 +665,7 @@ impl<'a> Verifier<'a> {
                     output.fields.extend_from_slice(fields);
                     self.predicate(on, &output, "outer_on".into())?;
                 }
-                match validate_unnest(&input, exprs, fields, outer_on.as_ref()) {
+                match validate_unnest(&input, exprs, fields, outer_on.as_ref(), *mode) {
                     Ok(()) => Ok(()),
                     Err(e) => self.invalid(e),
                 }

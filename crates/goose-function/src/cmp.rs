@@ -232,7 +232,6 @@ pub fn eval_distinct(
                     goose_vector::Bitmap::new_all_unset(len)
                 },
                 nulls: Some(mask.clone()),
-                len,
             }));
         }
         return Ok(Vector::new_constant(
@@ -243,6 +242,5 @@ pub fn eval_distinct(
     Ok(Vector::Flat(goose_vector::FlatVector::Boolean {
         values: selected.into_bitmap(),
         nulls: active.cloned(),
-        len,
     }))
 }

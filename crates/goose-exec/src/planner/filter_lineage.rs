@@ -26,7 +26,7 @@ use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_ir::properties::NumericBound;
-pub(crate) use goose_ir::properties::direct_slot as column_index;
+pub(crate) use goose_ir::properties::column_slot as column_index;
 use goose_ir::properties::sum_bound;
 use goose_vector::RuntimeFilter;
 use goose_vector::TableSource;

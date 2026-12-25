@@ -114,7 +114,7 @@ where
 }
 
 #[stacksafe]
-pub fn try_transform_expr_down<E, F>(expr: Expr, f: &mut F) -> Result<Transformed<Expr>, E>
+fn try_transform_expr_down<E, F>(expr: Expr, f: &mut F) -> Result<Transformed<Expr>, E>
 where
     F: FnMut(Expr) -> Result<Transformed<Expr>, E>,
 {
@@ -125,13 +125,6 @@ where
         data: children_res.data,
         transformed: self_res.transformed || children_res.transformed,
     })
-}
-
-pub fn transform_expr_down<F>(expr: Expr, f: &mut F) -> Result<Transformed<Expr>, IrError>
-where
-    F: FnMut(Expr) -> Result<Transformed<Expr>, IrError>,
-{
-    try_transform_expr_down(expr, f)
 }
 
 pub fn transform_expr_down_infallible<F>(expr: Expr, f: &mut F) -> Transformed<Expr>
@@ -172,21 +165,8 @@ where
     try_map_plan_children(plan, f)
 }
 
-pub fn map_plan_children_infallible<F>(plan: LogicalPlan, mut f: F) -> Transformed<LogicalPlan>
-where
-    F: FnMut(LogicalPlan) -> Transformed<LogicalPlan>,
-{
-    match try_map_plan_children::<Infallible, _>(plan, |p| Ok(f(p))) {
-        Ok(t) => t,
-        Err(never) => match never {},
-    }
-}
-
 #[stacksafe]
-pub fn try_transform_plan_up<E, F>(
-    plan: LogicalPlan,
-    f: &mut F,
-) -> Result<Transformed<LogicalPlan>, E>
+fn try_transform_plan_up<E, F>(plan: LogicalPlan, f: &mut F) -> Result<Transformed<LogicalPlan>, E>
 where
     F: FnMut(LogicalPlan) -> Result<Transformed<LogicalPlan>, E>,
 {
@@ -219,7 +199,7 @@ where
 }
 
 #[stacksafe]
-pub fn try_transform_plan_down<E, F>(
+fn try_transform_plan_down<E, F>(
     plan: LogicalPlan,
     f: &mut F,
 ) -> Result<Transformed<LogicalPlan>, E>
@@ -235,16 +215,6 @@ where
     })
 }
 
-pub fn transform_plan_down<F>(
-    plan: LogicalPlan,
-    f: &mut F,
-) -> Result<Transformed<LogicalPlan>, IrError>
-where
-    F: FnMut(LogicalPlan) -> Result<Transformed<LogicalPlan>, IrError>,
-{
-    try_transform_plan_down(plan, f)
-}
-
 pub fn transform_plan_down_infallible<F>(plan: LogicalPlan, f: &mut F) -> Transformed<LogicalPlan>
 where
     F: FnMut(LogicalPlan) -> Transformed<LogicalPlan>,
@@ -255,7 +225,7 @@ where
     }
 }
 
-pub fn try_transform_plan_exprs<E, F>(
+fn try_transform_plan_exprs<E, F>(
     mut plan: LogicalPlan,
     f: &mut F,
 ) -> Result<Transformed<LogicalPlan>, E>

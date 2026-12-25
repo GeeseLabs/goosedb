@@ -328,7 +328,7 @@ pub(super) fn detect_disjunctive_left_semi_filter(
                 let mut next_origin = Vec::with_capacity(exprs.len());
                 let mut next_from_build = Vec::with_capacity(exprs.len());
                 for e in exprs {
-                    let slot = goose_ir::properties::direct_slot(e, &cur_schema);
+                    let slot = goose_ir::properties::column_slot(e, &cur_schema);
                     next_origin.push(slot.and_then(|s| origin[s]));
                     next_from_build.push(slot.and_then(|s| from_left_build[s]));
                 }
@@ -351,7 +351,7 @@ pub(super) fn detect_disjunctive_left_semi_filter(
                 let key_slots: Option<Vec<usize>> = on
                     .iter()
                     .map(|(l, _)| {
-                        goose_ir::properties::direct_slot(l, &cur_schema).and_then(|s| origin[s])
+                        goose_ir::properties::column_slot(l, &cur_schema).and_then(|s| origin[s])
                     })
                     .collect();
                 let join_idx = left_joins.len();

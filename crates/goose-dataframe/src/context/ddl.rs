@@ -614,7 +614,7 @@ impl SessionContext {
             Ok(_) => {}
             Err(err)
                 if if_not_exists
-                    && options.iceberg_expected_snapshot_id.is_none()
+                    && options.iceberg_expected_snapshot.is_unchecked()
                     && err.code == goose_ir::ErrorCode::CasConflict =>
             {
                 if options.iceberg_catalog.is_some() {

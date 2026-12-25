@@ -92,7 +92,7 @@ impl ExactBitset {
     }
 
     #[inline]
-    pub fn covers_offset(&self, offset: u64) -> bool {
+    pub(crate) fn covers_offset(&self, offset: u64) -> bool {
         let words = self
             .index
             .as_ref()

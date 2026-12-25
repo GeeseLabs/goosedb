@@ -1725,6 +1725,7 @@ impl goose_vector::WorkerStorageProvider for ScratchStorage {
         _schema: &goose_ir::Schema,
         _payload: &[u8],
         _credentials: Vec<goose_vector::WireGrantEntry>,
+        _replay_off_owner: bool,
     ) -> exn::Result<Arc<dyn goose_vector::TableSource>, goose_vector::IoError> {
         exn::bail!(goose_vector::IoError::internal("unsupported"))
     }

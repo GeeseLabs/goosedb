@@ -259,7 +259,11 @@ fn many_files_pruning_shuffle_and_partitioned_sink() {
         let source = IcebergTableSource::open("parts", &root, None).unwrap();
         assert_eq!(source.try_data_files().unwrap().len(), 48);
         let (_, stats) = source
-            .plan_morsels(None, &[col("p").lt(lit(16_i64))], 256)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                None,
+                &[col("p").lt(lit(16_i64))],
+                256,
+            ))
             .unwrap();
         assert_eq!(stats.pruned_files, 32);
         if format == IcebergDataFormat::Parquet {

@@ -107,11 +107,9 @@ impl TableSource for BlockingTable {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        predicates: &[goose_ir::Expr],
-        morsel_rows: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.inner.plan_morsels(projection, predicates, morsel_rows)
+        self.inner.plan_morsels(req)
     }
 
     fn read_morsel(

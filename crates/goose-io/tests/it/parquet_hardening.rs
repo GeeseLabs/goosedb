@@ -105,7 +105,9 @@ fn scan_tail_bisects_only_independently_seekable_pages() {
         rg.close().unwrap();
         file.close().unwrap();
         let table = ParquetTableSource::open("t", vec![fixture.0.clone()]).unwrap();
-        let (mut splits, _) = table.plan_morsels(None, &[], 8192).unwrap();
+        let (mut splits, _) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 8192))
+            .unwrap();
         assert_eq!(splits.len(), 1);
         if indexed {
             let (head, tail) = table.split_scan_tail(&splits[0], 37).unwrap().unwrap();
@@ -626,7 +628,9 @@ fn exact_filter_on_unprojected_column_survives_parquet_fallback() {
         let rf = RuntimeFilter::from_i32_keys("k", &[-1, 2]);
         assert!(source.supports_exact_runtime_filter(&rf));
         let (morsels, _) = source
-            .plan_morsels_with_runtime_filters(Some(&[1]), &[], &[rf], 3)
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(Some(&[1]), &[], 3).with_runtime_filters(&[rf]),
+            )
             .unwrap();
         let mut payloads = Vec::new();
         for morsel in morsels {
@@ -692,7 +696,9 @@ fn missing_parquet_statistics_preserve_extrema_and_null_rows() {
     };
     let is_null = Expr::IsNull(Box::new(col("reading")));
     for (filter, expected) in [(high, 1), (is_null, 2)] {
-        let (morsels, _) = source.plan_morsels(Some(&[]), &[filter], 2).unwrap();
+        let (morsels, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[]), &[filter], 2))
+            .unwrap();
         let rows: usize = morsels
             .iter()
             .flat_map(|morsel| source.read_morsel(morsel, 2).unwrap())
@@ -731,7 +737,9 @@ fn parquet_float_predicates_keep_nan_above_numeric_bounds() {
                 right: Box::new(lit(ScalarValue::Float64(1.0))),
                 data_type: DataType::Boolean,
             };
-            let (morsels, _) = source.plan_morsels(None, &[filter], 2).unwrap();
+            let (morsels, _) = source
+                .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[filter], 2))
+                .unwrap();
             let mut count = 0;
             for morsel in morsels {
                 for batch in source.read_morsel(&morsel, 2).unwrap() {
@@ -819,7 +827,9 @@ fn nan_footer_bounds_preserve_finite_and_nan_rows() {
                 right: Box::new(lit(ScalarValue::Float64(value))),
                 data_type: DataType::Boolean,
             };
-            let (morsels, _) = source.plan_morsels(None, &[filter], 2).unwrap();
+            let (morsels, _) = source
+                .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[filter], 2))
+                .unwrap();
             let count: usize = morsels
                 .iter()
                 .flat_map(|m| source.read_morsel(m, 2).unwrap())
@@ -1106,7 +1116,11 @@ fn gzip_v2_column_uses_fallback_and_preserves_filtered_rows() {
 
     let source = ParquetTableSource::open("codec", vec![fixture.0.clone()]).unwrap();
     let (morsels, _) = source
-        .plan_morsels(None, &[col("k").gt(lit(60i64))], 45)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[col("k").gt(lit(60i64))],
+            45,
+        ))
         .unwrap();
     let mut result = Vec::new();
     for morsel in &morsels {
@@ -1121,7 +1135,9 @@ fn gzip_v2_column_uses_fallback_and_preserves_filtered_rows() {
         } else {
             Expr::IsNotNull(Box::new(col("k")))
         };
-        let (parts, _) = source.plan_morsels(Some(&[]), &[pred], 45).unwrap();
+        let (parts, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[]), &[pred], 45))
+            .unwrap();
         let mut count = 0;
         for part in parts {
             count += source
@@ -1377,7 +1393,10 @@ fn row_group_morsels_adapt_to_surviving_groups_and_driver_count() {
     let source = ParquetTableSource::open("r", vec![fixture.0.clone()]).unwrap();
     for (drivers, minimum, splits) in [(3, 0, 6), (4, 0, 12), (2, 48, 4), (1, 48, 2)] {
         let (morsels, _) = source
-            .plan_morsels_for_drivers(None, &[col("k").gte(lit(minimum))], &[], 8, drivers)
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(None, &[col("k").gte(lit(minimum))], 8)
+                    .with_drivers(drivers),
+            )
             .unwrap();
         assert_eq!(morsels.len(), splits);
         let mut output = Vec::new();
@@ -1655,7 +1674,8 @@ fn scan_rows(
     source: &ParquetTableSource,
     filters: &[Expr],
 ) -> exn::Result<(Rows, usize), goose_io::IoError> {
-    let (morsels, stats) = source.plan_morsels(None, filters, 64)?;
+    let (morsels, stats) =
+        source.plan_morsels(goose_vector::ScanPlanRequest::new(None, filters, 64))?;
     let mut rows = Vec::new();
     for morsel in &morsels {
         for batch in source.read_morsel(morsel, 64)? {

@@ -49,14 +49,13 @@ use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::FrameBound;
 use goose_ir::RangeOffset;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFrame;
-use goose_ir::WindowFrameBound;
-use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
 use goose_ir::col;
 use goose_test_utils::comparison::Comparison;
@@ -1017,13 +1016,12 @@ fn non_monotonic_calendar_month_range_frames_match_exact() {
         ],
     )
     .unwrap();
-    let frame = Some(WindowFrame {
-        units: WindowFrameUnits::Range,
-        start: WindowFrameBound::RangePreceding(RangeOffset::Interval {
+    let frame = Some(WindowFrame::Range {
+        start: FrameBound::Preceding(RangeOffset::Interval {
             months: 1,
             micros: 0,
         }),
-        end: WindowFrameBound::CurrentRow,
+        end: FrameBound::CurrentRow,
     });
     let exprs = vec![
         WindowExpr {

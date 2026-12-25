@@ -75,7 +75,6 @@ impl PartitionTransform {
     }
 
     pub fn result_type(self, source: &DataType) -> Result<DataType, IrError> {
-        use DataType::*;
         if let Self::Bucket(n) | Self::Truncate(n) = self
             && !(1..=i32::MAX as u32).contains(&n)
         {
@@ -86,17 +85,38 @@ impl PartitionTransform {
         Ok(match (self, source) {
             (
                 Self::Identity,
-                Boolean | Int32 | Int64 | Float32 | Float64 | Decimal(..) | Date32
-                | TimestampMicros | Utf8 | Binary,
+                DataType::Boolean
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Decimal(..)
+                | DataType::Date32
+                | DataType::TimestampMicros
+                | DataType::Utf8
+                | DataType::Binary,
             ) => source.clone(),
-            (Self::Year | Self::Month, Date32 | TimestampMicros)
-            | (Self::Hour, TimestampMicros)
+            (Self::Year | Self::Month, DataType::Date32 | DataType::TimestampMicros)
+            | (Self::Hour, DataType::TimestampMicros)
             | (
                 Self::Bucket(_),
-                Int32 | Int64 | Decimal(..) | Date32 | TimestampMicros | Utf8 | Binary,
-            ) => Int32,
-            (Self::Day, Date32 | TimestampMicros) => Date32,
-            (Self::Truncate(_), Int32 | Int64 | Decimal(..) | Utf8 | Binary) => source.clone(),
+                DataType::Int32
+                | DataType::Int64
+                | DataType::Decimal(..)
+                | DataType::Date32
+                | DataType::TimestampMicros
+                | DataType::Utf8
+                | DataType::Binary,
+            ) => DataType::Int32,
+            (Self::Day, DataType::Date32 | DataType::TimestampMicros) => DataType::Date32,
+            (
+                Self::Truncate(_),
+                DataType::Int32
+                | DataType::Int64
+                | DataType::Decimal(..)
+                | DataType::Utf8
+                | DataType::Binary,
+            ) => source.clone(),
             _ => {
                 return Err(IrError::invalid_sql(format!(
                     "Iceberg partition transform {self} does not support {source}"

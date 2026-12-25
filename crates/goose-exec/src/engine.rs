@@ -311,7 +311,7 @@ impl<'a> ExecutionContext<'a> {
         catalog: &'a HashMap<String, Arc<dyn TableSource>>,
     ) -> Self {
         Self {
-            scan_occurrences: config.scan_byte_budget.tracks_progress().then(Arc::default),
+            scan_occurrences: config.scan_byte_budget.is_tracked().then(Arc::default),
             config,
             catalog,
             sink_runtime: None,
@@ -535,7 +535,7 @@ pub(crate) fn ensure_tracked_flow_budget(
     budget: &goose_vector::ScanByteBudget,
     num_drivers: usize,
 ) -> goose_vector::ScanByteBudget {
-    let tracked = if budget.tracks_progress() {
+    let tracked = if budget.is_tracked() {
         budget.clone()
     } else {
         goose_vector::ScanByteBudget::tracked(budget.remaining())

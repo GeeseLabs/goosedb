@@ -498,12 +498,7 @@ pub(super) fn validate_bound_table(
     metadata: Option<&IcebergTableMetadata>,
     options: &SinkOptions,
 ) -> exn::Result<(), IoError> {
-    let Some(bound) = options.iceberg_base_spec_id else {
-        if options.iceberg_base_table_uuid.is_some() {
-            exn::bail!(IoError::invalid_sql(
-                "Missing bound Iceberg partition spec ID"
-            ));
-        }
+    let Some(bound) = options.iceberg_base_spec.as_ref() else {
         return Ok(());
     };
     let meta = metadata.ok_or_else(|| {
@@ -511,7 +506,7 @@ pub(super) fn validate_bound_table(
             "Bound Iceberg table metadata is missing; the table may have been dropped",
         )
     })?;
-    if options.iceberg_base_table_uuid.as_deref() != Some(meta.table_uuid.as_str()) {
+    if bound.table_uuid.as_ref() != meta.table_uuid.as_str() {
         exn::bail!(IoError::cas_conflict(
             "Iceberg table UUID changed during write; the table may have been replaced"
         ));
@@ -521,10 +516,10 @@ pub(super) fn validate_bound_table(
         .ok_or_else(|| IoError::cas_conflict("Bound Iceberg partition spec is missing"))?;
     let schema = meta.current_schema()?;
     spec.validate_for_write(schema)?;
-    if bound != spec.spec_id {
+    if bound.spec_id != spec.spec_id {
         exn::bail!(IoError::cas_conflict(format!(
-            "Iceberg partition spec changed from {bound} to {} during write",
-            spec.spec_id
+            "Iceberg partition spec changed from {} to {} during write",
+            bound.spec_id, spec.spec_id
         )));
     }
     // Binding captures every temporal column. Even an empty map distinguishes long from time.
@@ -539,9 +534,9 @@ pub(super) fn validate_bound_table(
 /// Checks an optional optimistic concurrency precondition against the table's current snapshot.
 pub(crate) fn validate_expected_snapshot_id(
     metadata: Option<&IcebergTableMetadata>,
-    expected: Option<Option<i64>>,
+    expected: goose_ir::IcebergSnapshotPrecondition,
 ) -> exn::Result<(), IoError> {
-    let Some(expected_id) = expected else {
+    let Some(expected_id) = expected.expected_snapshot() else {
         return Ok(());
     };
     let actual_id = metadata.and_then(|meta| meta.current_snapshot_id.filter(|&id| id >= 0));
@@ -553,7 +548,7 @@ pub(crate) fn validate_expected_snapshot_id(
     Ok(())
 }
 
-/// Checks `options.iceberg_expected_snapshot_id` against a remote Iceberg location before
+/// Checks `options.iceberg_expected_snapshot` against a remote Iceberg location before
 /// distributed workers stage or upload objects.
 pub(crate) fn preflight_expected_snapshot_id(
     location: &str,
@@ -561,7 +556,7 @@ pub(crate) fn preflight_expected_snapshot_id(
     options: &SinkOptions,
     credentials: &StorageCredentials,
 ) -> exn::Result<(), IoError> {
-    if options.iceberg_expected_snapshot_id.is_none() {
+    if options.iceberg_expected_snapshot.is_unchecked() {
         return Ok(());
     }
     let existing = match options.iceberg_catalog.as_deref() {
@@ -573,7 +568,7 @@ pub(crate) fn preflight_expected_snapshot_id(
     };
     validate_expected_snapshot_id(
         existing.as_ref().map(|(_, _, meta)| meta),
-        options.iceberg_expected_snapshot_id,
+        options.iceberg_expected_snapshot,
     )
 }
 
@@ -602,7 +597,7 @@ pub(super) fn prepare_commit_state(
     validate_bound_table(existing.as_ref().map(|(_, _, meta)| meta), options)?;
     validate_expected_snapshot_id(
         existing.as_ref().map(|(_, _, meta)| meta),
-        options.iceberg_expected_snapshot_id,
+        options.iceberg_expected_snapshot,
     )?;
     let requested_format_version = options.effective_iceberg_format_version();
     let next_snapshot_id = allocate_snapshot_id(existing.as_ref().map(|(_, _, m)| m), retry_id)?;
@@ -646,7 +641,7 @@ pub(super) fn prepare_commit_state(
     let prev_ice_schema = prev_meta.current_schema()?.clone();
     let prev_part_spec = prev_meta.active_partition_spec()?;
 
-    let bound = options.iceberg_base_spec_id.is_some();
+    let bound = options.iceberg_base_spec.is_some();
     if !bound
         && (mode == IcebergCommitMode::Append
             || (partition_by.is_empty() && options.iceberg_partitions.is_empty()))

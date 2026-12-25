@@ -46,7 +46,9 @@ fn decode(source: &GooseTableSource, filters: &[Expr]) -> Arc<dyn TableSource> {
 
 /// Keys of every row the source exposes, without a scan filter.
 fn exposed_ids(source: &dyn TableSource) -> Vec<i64> {
-    let (morsels, _) = source.plan_morsels(Some(&[0]), &[], 4_096).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 4_096))
+        .unwrap();
     morsels
         .iter()
         .flat_map(|morsel| source.read_morsel(morsel, 4_096).unwrap())
@@ -78,7 +80,9 @@ fn a_worker_exposes_the_stripes_the_coordinator_kept() {
     assert_eq!(exposed_ids(&*few), [3, 4, 900]);
     assert_eq!(few.row_count_upper_bound(), Some(3));
     assert_eq!(few.integer_bounds("id"), Some((3, 900)));
-    let (_, stats) = few.plan_morsels(None, &filter, 4_096).unwrap();
+    let (_, stats) = few
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filter, 4_096))
+        .unwrap();
     assert_eq!((stats.total_files, stats.pruned_files), (1_000, 997));
 
     // Past the range limit neighbors join, which may add stripes but never drops one.
@@ -90,13 +94,17 @@ fn a_worker_exposes_the_stripes_the_coordinator_kept() {
             .filter(|id| id % 2 == 1)
             .all(|id| exposed.contains(&id))
     );
-    let (morsels, stats) = many.plan_morsels(None, &odd, 4_096).unwrap();
+    let (morsels, stats) = many
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &odd, 4_096))
+        .unwrap();
     assert_eq!(morsels.len(), 500);
     assert_eq!((stats.total_files, stats.pruned_files), (1_000, 500));
 
     // A stage may lose every stripe before it is sent.
     let none = decode(&source, &[col("id").lt(lit(0_i64))]);
-    let (morsels, stats) = none.plan_morsels(None, &[], 4_096).unwrap();
+    let (morsels, stats) = none
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4_096))
+        .unwrap();
     assert!(morsels.is_empty());
     assert_eq!((stats.total_files, stats.pruned_files), (1_000, 1_000));
     assert_eq!(none.row_count_upper_bound(), Some(0));

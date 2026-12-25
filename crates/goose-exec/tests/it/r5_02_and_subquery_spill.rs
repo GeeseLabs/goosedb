@@ -139,7 +139,9 @@ fn r5_02_multi_subdivision_parquet_rf_vs_no_rf_work_lease_parity() {
     let morsel_size = 1024;
     let target_drivers = 4;
     let (shared_inv, _) = pq_src
-        .plan_morsels_for_drivers(None, &[], &[], morsel_size, target_drivers)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], morsel_size).with_drivers(target_drivers),
+        )
         .unwrap();
     // Confirm RG0 is subdivided into >= 4 lease slots sharing the exact same storage group key.
     let rg0_key = shared_inv[0].locality_key().expect("parquet locality key");
@@ -378,23 +380,10 @@ impl TableSource for ShiftedSubdivisionSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        batch_size: usize,
-    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_morsels_for_drivers(projection, filters, &[], batch_size, 1)
-    }
-
-    fn plan_morsels_for_drivers(
-        &self,
-        _projection: Option<&[usize]>,
-        _filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        _morsel_size: usize,
-        _target_drivers: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let mut morsels = Vec::new();
-        if runtime_filters.is_empty() {
+        if req.runtime_filters.is_empty() {
             for (rg_id, batch) in [(0u64, &self.rg0_batch), (1u64, &self.rg1_batch)] {
                 for start in (0..1024usize).step_by(256) {
                     morsels.push(IoMorsel::Custom(Arc::new(RangeSubdivisionMorsel {
@@ -1056,24 +1045,11 @@ impl TableSource for ElidedExactShiftedSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        batch_size: usize,
-    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_morsels_for_drivers(projection, filters, &[], batch_size, 1)
-    }
-
-    fn plan_morsels_for_drivers(
-        &self,
-        projection: Option<&[usize]>,
-        _filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        _morsel_size: usize,
-        _target_drivers: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let project_slice = |batch: &RowVector, start: usize, len: usize| -> RowVector {
             let sliced = batch.slice(start, len).into_compact();
-            match projection {
+            match req.projection {
                 Some(cols) => RowVector::new(
                     Arc::new(self.schema.project(cols).unwrap()),
                     cols.iter()
@@ -1085,7 +1061,7 @@ impl TableSource for ElidedExactShiftedSource {
             }
         };
         let mut morsels = Vec::new();
-        if runtime_filters.is_empty() {
+        if req.runtime_filters.is_empty() {
             for (rg_id, batch) in [(0u64, &self.rg0_batch), (1u64, &self.rg1_batch)] {
                 for start in (0..1024usize).step_by(256) {
                     morsels.push(IoMorsel::Custom(Arc::new(RangeSubdivisionMorsel {
@@ -1364,9 +1340,7 @@ impl TableSource for ExactBatchesSource {
 
     fn plan_morsels(
         &self,
-        _projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _batch_size: usize,
+        _req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let morsels = self
             .batches

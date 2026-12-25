@@ -125,7 +125,7 @@ fn assemble_case(
         return Ok(joined);
     }
     let out = joined
-        .gather_with_indices(order, &mut None)
+        .gather_with_indices(order)
         .map_err(ExecError::from_vector)?;
     let retained = match &out {
         Vector::Flat(FlatVector::Variant { arena, .. }) => arena.len(),
@@ -1017,7 +1017,6 @@ impl DagNode {
                 Vector::Flat(FlatVector::Boolean {
                     values: if *negated { valid } else { valid.bitwise_not() },
                     nulls: None,
-                    len: n,
                 })
             }
             Op::Between { ge, le, and, not } => {
@@ -1330,7 +1329,6 @@ enum CaseTarget {
     Boolean {
         values: MutableBitmap,
         valid: MutableBitmap,
-        len: usize,
     },
     Int8 {
         values: MutableBuffer<i8>,
@@ -1437,7 +1435,6 @@ impl CaseTarget {
             DataType::Boolean => Self::Boolean {
                 values: MutableBitmap::new_all_unset(n),
                 valid,
-                len: n,
             },
             DataType::Int8 => Self::Int8 {
                 values: MutableBuffer::zeroed(n),
@@ -1573,7 +1570,7 @@ impl CaseTarget {
         }
 
         match self {
-            Self::Boolean { values, valid, .. } => match src {
+            Self::Boolean { values, valid } => match src {
                 Vector::Constant(c) => {
                     if let ScalarValue::Boolean(b) = *c.value() {
                         for &r in rows {
@@ -1909,10 +1906,9 @@ impl CaseTarget {
             if bm.all_set() { None } else { Some(bm) }
         };
         Vector::Flat(match self {
-            Self::Boolean { values, valid, len } => FlatVector::Boolean {
+            Self::Boolean { values, valid } => FlatVector::Boolean {
                 values: values.freeze(),
                 nulls: finalize_nulls(valid),
-                len,
             },
             Self::Int8 { values, valid } => FlatVector::Int8 {
                 values: values.freeze(),
@@ -2159,7 +2155,7 @@ pub fn case(
         {
             let mark = goose_vector::eval_memory::held_bytes();
             *v = v
-                .gather_with_indices(&base_rest, &mut None)
+                .gather_with_indices(&base_rest)
                 .map_err(ExecError::from_vector)?;
             let bytes = goose_vector::eval_memory::held_bytes().saturating_sub(mark);
             goose_vector::eval_memory::release_eval_bytes(replacement_bytes);

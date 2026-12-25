@@ -426,8 +426,16 @@ impl SqlBinder<'_> {
                 EtlOptionBuilder::new(SinkFormat::Iceberg, true, SinkWriteMode::Append);
             parsed.apply(options, "INSERT")?;
             parsed.finish_format_options("INSERT")?;
-            if let Some(expected) = parsed.options.iceberg_expected_snapshot_id {
-                target.options.iceberg_expected_snapshot_id = Some(expected.filter(|id| *id != 0));
+            match parsed.options.iceberg_expected_snapshot {
+                goose_ir::IcebergSnapshotPrecondition::Unchecked => {}
+                goose_ir::IcebergSnapshotPrecondition::RequireEmpty
+                | goose_ir::IcebergSnapshotPrecondition::RequireSnapshot(0) => {
+                    target.options.iceberg_expected_snapshot =
+                        goose_ir::IcebergSnapshotPrecondition::RequireEmpty;
+                }
+                precondition @ goose_ir::IcebergSnapshotPrecondition::RequireSnapshot(_) => {
+                    target.options.iceberg_expected_snapshot = precondition;
+                }
             }
             target
                 .options

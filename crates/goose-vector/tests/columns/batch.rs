@@ -164,7 +164,6 @@ fn compact_releases_oversized_fixed_width_and_bitmap_slices() {
             Vector::Flat(FlatVector::Boolean {
                 values: bools,
                 nulls: Some(nulls),
-                len: n,
             }),
         ],
     )

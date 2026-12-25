@@ -103,7 +103,7 @@ pub fn resolve_iceberg_write_layout_location(
     let resolved = match meta {
         None => ir_schema_to_iceberg(schema, 0, options)?,
         Some(meta)
-            if write_mode == SinkWriteMode::Append || options.iceberg_base_spec_id.is_some() =>
+            if write_mode == SinkWriteMode::Append || options.iceberg_base_spec.is_some() =>
         {
             let current = meta.current_schema()?;
             validate_inherited_schema(current, schema, options)?;
@@ -458,7 +458,7 @@ pub(super) fn validate_inherited_schema(
             ))));
         }
     }
-    if options.iceberg_base_spec_id.is_some() {
+    if options.iceberg_base_spec.is_some() {
         // validate_bound_table already compared the complete temporal mapping.
         return Ok(());
     }

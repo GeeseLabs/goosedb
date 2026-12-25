@@ -94,7 +94,9 @@ fn test_native_decoder_plain_dict_or_inset_and_streaming_writer() {
         .eq(lit("CHINA    1"))
         .or(col("city").eq(lit("CHINA    2")));
     let (morsels, _) = src
-        .plan_morsels_with_runtime_filters(None, &[or_filter], &[rf], 128)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[or_filter], 128).with_runtime_filters(&[rf]),
+        )
         .unwrap();
     let mut got_ids = Vec::new();
     for m in &morsels {
@@ -114,7 +116,9 @@ fn test_native_decoder_plain_dict_or_inset_and_streaming_writer() {
 
     // 3. Test row-group dictionary short-circuit when no dict entry matches predicate
     let impossible = col("city").eq(lit("NONEXISTENT_CITY"));
-    let (m2, _) = src.plan_morsels(None, &[impossible], 200).unwrap();
+    let (m2, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[impossible], 200))
+        .unwrap();
     let rows2: usize = m2
         .iter()
         .flat_map(|m| src.read_morsel(m, 64).unwrap())
@@ -173,7 +177,13 @@ fn test_native_decoder_plain_dict_or_inset_and_streaming_writer() {
     }
     let plain_src = ParquetTableSource::open("plain", vec![plain_path]).unwrap();
     let plain_filter = col("k").gte(lit(100_i32)).and(col("k").lt(lit(110_i32)));
-    let (pm, _) = plain_src.plan_morsels(None, &[plain_filter], 90).unwrap();
+    let (pm, _) = plain_src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[plain_filter],
+            90,
+        ))
+        .unwrap();
     let mut got_kv = Vec::new();
     for m in &pm {
         for b in plain_src.read_morsel(m, 32).unwrap() {
@@ -760,9 +770,9 @@ fn test_generality_audit_fixes_types_rf_density_date32_and_sparse_dict() {
     assert!(!sparse_i32.is_exact());
     assert!(matches!(
         sparse_i32.kind,
-        RuntimeFilterKind::Int32 {
-            exact_bitset: None,
-            bloom: Some(_),
+        RuntimeFilterKind::Int {
+            width: goose_vector::IntFilterWidth::Int32,
+            membership: goose_vector::IntMembership::Bloom(_),
             ..
         }
     ));
@@ -770,9 +780,9 @@ fn test_generality_audit_fixes_types_rf_density_date32_and_sparse_dict() {
     assert!(!sparse_i64.is_exact());
     assert!(matches!(
         sparse_i64.kind,
-        RuntimeFilterKind::Int64 {
-            exact_bitset: None,
-            bloom: Some(_),
+        RuntimeFilterKind::Int {
+            width: goose_vector::IntFilterWidth::Int64,
+            membership: goose_vector::IntMembership::Bloom(_),
             ..
         }
     ));
@@ -797,7 +807,9 @@ fn test_generality_audit_fixes_types_rf_density_date32_and_sparse_dict() {
         RuntimeFilter::from_i32_keys("shipdate", &[d96]),
     ] {
         let (morsels, stats) = src
-            .plan_morsels_with_runtime_filters(None, &[], &[rf], 200)
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(None, &[], 200).with_runtime_filters(&[rf]),
+            )
             .unwrap();
         assert_eq!(stats.total_row_groups, 2);
         assert_eq!(
@@ -833,7 +845,9 @@ fn test_generality_audit_fixes_types_rf_density_date32_and_sparse_dict() {
     let result = write_adaptive_parquet_file(&path, &schema, &[batch], cfg).unwrap();
     assert_eq!(result.encode_report.columns[0].encoding, "DELTA_BYTE_ARRAY");
     let src = ParquetTableSource::open("wide", vec![path]).unwrap();
-    let (morsels, stats) = src.plan_morsels(None, &[], 512).unwrap();
+    let (morsels, stats) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 512))
+        .unwrap();
     assert!(stats.total_row_groups > 1);
     let actual: Vec<_> = morsels
         .iter()
@@ -1013,7 +1027,9 @@ fn parquet_converted_scalars_agree_across_plain_dictionary_and_fallback_pages() 
             assert_eq!(source.schema().field(ty.len()).data_type, DataType::Variant);
         }
         let collect = |filters: &[goose_ir::Expr]| {
-            let (morsels, _) = source.plan_morsels(None, filters, 16).unwrap();
+            let (morsels, _) = source
+                .plan_morsels(goose_vector::ScanPlanRequest::new(None, filters, 16))
+                .unwrap();
             morsels
                 .iter()
                 .flat_map(|m| source.read_morsel(m, 16).unwrap())
@@ -1131,22 +1147,38 @@ fn parquet_unsupported_types_are_rejected_only_when_referenced() {
 
     let source = ParquetTableSource::open("lazy", vec![path]).unwrap();
     assert_eq!(source.schema().field(1).data_type, DataType::Null);
-    let (morsels, _) = source.plan_morsels(Some(&[0, 2]), &[], 32).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0, 2]), &[], 32))
+        .unwrap();
     let result = source.read_morsel(&morsels[0], 32).unwrap();
     assert_eq!(
         result[0].get_row(0),
         vec![ScalarValue::Int32(42), ScalarValue::Null(DataType::Null)]
     );
-    let (empty, _) = source.plan_morsels(Some(&[]), &[], 32).unwrap();
+    let (empty, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[]), &[], 32))
+        .unwrap();
     assert_eq!(source.read_morsel(&empty[0], 32).unwrap()[0].num_rows, 1);
     for projection in [None, Some(&[1][..])] {
-        let err = source.plan_morsels(projection, &[], 32).unwrap_err();
+        let err = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(projection, &[], 32))
+            .unwrap_err();
         assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
         assert!(err.message.contains("Bson"));
     }
     let filter = goose_ir::Expr::IsNull(Box::new(col("bad")));
-    assert!(source.plan_morsels(Some(&[0]), &[filter], 32).is_err());
-    let (overflow, _) = source.plan_morsels(Some(&[3]), &[], 32).unwrap();
+    assert!(
+        source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[0]),
+                &[filter],
+                32
+            ))
+            .is_err()
+    );
+    let (overflow, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[3]), &[], 32))
+        .unwrap();
     let err = source.read_morsel(&overflow[0], 32).unwrap_err();
     assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
 }

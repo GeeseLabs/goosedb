@@ -17,9 +17,11 @@ mod ops;
 pub mod properties;
 mod walk;
 
+use std::fmt::Write as _;
 use std::hash::Hash;
 use std::hash::Hasher;
 
+pub(crate) use ops::sum_output_type;
 pub use ops::*;
 pub use properties::ExprEffects;
 pub use properties::ExprProperties;
@@ -36,6 +38,8 @@ use crate::types::DataType;
 use crate::types::Field;
 use crate::types::ScalarValue;
 use crate::types::Schema;
+use crate::variant::PathSegment;
+use crate::variant::VariantPath;
 
 #[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(
@@ -394,8 +398,6 @@ impl Expr {
     /// Literal object-member reads from the root outward. Only the final read may
     /// request text: formatting and reparsing an intermediate string is observable.
     pub fn exact_variant_path(&self) -> Option<(&Expr, Vec<String>, bool)> {
-        use crate::variant::PathSegment;
-        use crate::variant::VariantPath;
         let mut fields = Vec::new();
         let mut node = self;
         let mut text = false;
@@ -797,7 +799,6 @@ impl Expr {
                 };
                 let mut name = format!("{func}({inputs})");
                 if let Some(predicate) = filter {
-                    use std::fmt::Write;
                     let _ = write!(name, " FILTER (WHERE {predicate})");
                 }
                 name

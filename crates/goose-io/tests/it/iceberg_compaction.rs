@@ -303,7 +303,9 @@ fn compaction_absorbs_v3_deletion_vectors_and_rejects_concurrent_snapshot_confli
     // Read compacted table: rows MUST be strictly sorted `[5, 10, 40]` with 0 delete files!
     let src = IcebergTableSource::open("after_dv", &dir, None).unwrap();
     assert_eq!(src.delete_file_count(), 0);
-    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     let mut ids = Vec::new();
     for m in &morsels {
         for b in src.read_morsel(m, 1024).unwrap() {
@@ -347,7 +349,11 @@ fn compaction_absorbs_v3_deletion_vectors_and_rejects_concurrent_snapshot_confli
             .index_of("_last_updated_sequence_number")
             .unwrap();
         let mut lineage = Vec::new();
-        for m in physical.plan_morsels(None, &[], 1).unwrap().0 {
+        for m in physical
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
+            .unwrap()
+            .0
+        {
             for b in physical.read_morsel(&m, 1).unwrap() {
                 for row in 0..b.num_rows {
                     lineage.push((

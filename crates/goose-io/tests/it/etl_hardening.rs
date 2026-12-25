@@ -162,7 +162,9 @@ fn iceberg_overwrite_keeps_historical_schema_and_resets_partition_spec() {
     let historical =
         IcebergTableSource::open("old", &config.target_path, first.snapshot_id).unwrap();
     assert_eq!(historical.schema(), initial.schema.as_ref());
-    let (morsels, _) = historical.plan_morsels(None, &[], 16).unwrap();
+    let (morsels, _) = historical
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 16))
+        .unwrap();
     let rows = historical.read_morsel(&morsels[0], 16).unwrap();
     assert_eq!(rows[0].get_row(0), vec![ScalarValue::Int64(9)]);
 

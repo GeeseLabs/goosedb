@@ -1007,12 +1007,10 @@ impl TableSource for MaterializedParquetTableSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[goose_ir::Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats), goose_io::IoError>
     {
-        self.inner.plan_morsels(projection, filters, morsel_size)
+        self.inner.plan_morsels(req)
     }
 
     fn read_morsel(
@@ -1159,7 +1157,14 @@ impl ResultData {
                 }
             }
             Storage::Parquet(src, _file) => {
-                for m in src.plan_morsels(None, &[], super::CHUNK_ROWS)?.0 {
+                for m in src
+                    .plan_morsels(goose_vector::ScanPlanRequest::new(
+                        None,
+                        &[],
+                        super::CHUNK_ROWS,
+                    ))?
+                    .0
+                {
                     if remaining == 0 {
                         break;
                     }

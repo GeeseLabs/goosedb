@@ -320,12 +320,10 @@ impl TableSource for LocalSource {
     }
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[goose_ir::Expr],
-        size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats), goose_io::IoError>
     {
-        self.0.plan_morsels(projection, filters, size)
+        self.0.plan_morsels(req)
     }
     fn open_morsel_cursor(
         &self,

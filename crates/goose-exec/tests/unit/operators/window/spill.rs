@@ -38,13 +38,12 @@ mod spill_tests {
     use goose_ir::ErrorCode;
     use goose_ir::Expr;
     use goose_ir::Field;
+    use goose_ir::FrameBound as Bound;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
     use goose_ir::SortExpr;
     use goose_ir::WindowExpr;
     use goose_ir::WindowFrame;
-    use goose_ir::WindowFrameBound as Bound;
-    use goose_ir::WindowFrameUnits;
     use goose_ir::WindowFunc;
     use goose_ir::col;
     use goose_ir::hash::TableSet;
@@ -492,7 +491,6 @@ mod spill_tests {
                         Vector::Flat(FlatVector::Boolean {
                             values: flags.freeze(),
                             nulls: None,
-                            len: 32,
                         }),
                         Vector::Flat(payload.finish()),
                         Vector::Flat(casts.finish()),
@@ -1022,8 +1020,8 @@ mod spill_tests {
     fn check_spilled_range(
         keys: &[ScalarValue],
         nulls_first: bool,
-        start: Bound,
-        end: Bound,
+        start: Bound<goose_ir::RangeOffset>,
+        end: Bound<goose_ir::RangeOffset>,
         expected: &[Option<[i64; 4]>],
     ) {
         use goose_ir::ScalarValue::Int64;
@@ -1050,11 +1048,7 @@ mod spill_tests {
                 .unwrap()
             })
             .collect();
-        let frame = WindowFrame {
-            units: WindowFrameUnits::Range,
-            start,
-            end,
-        };
+        let frame = WindowFrame::Range { start, end };
         let exprs = [
             WindowFunc::Sum,
             WindowFunc::Count,
@@ -1122,8 +1116,8 @@ mod spill_tests {
         check_spilled_range(
             &[Int64(0), Int64(1), Int64(2)],
             false,
-            Bound::Following(2),
-            Bound::Following(1),
+            Bound::Following(goose_ir::RangeOffset::Exact(2, 0)),
+            Bound::Following(goose_ir::RangeOffset::Exact(1, 0)),
             &[None; 3],
         );
         check_spilled_range(
@@ -1134,8 +1128,8 @@ mod spill_tests {
                 Null(DataType::Int64),
             ],
             true,
-            Bound::Preceding(1),
-            Bound::Following(1),
+            Bound::Preceding(goose_ir::RangeOffset::Exact(1, 0)),
+            Bound::Following(goose_ir::RangeOffset::Exact(1, 0)),
             &[
                 Some([3, 2, 1, 2]),
                 Some([3, 2, 1, 2]),
@@ -1151,7 +1145,7 @@ mod spill_tests {
             ],
             false,
             Bound::CurrentRow,
-            Bound::RangeFollowing(goose_ir::RangeOffset::new(&Float64(0.5)).unwrap()),
+            Bound::Following(goose_ir::RangeOffset::new(&Float64(0.5)).unwrap()),
             &[Some([3, 2, 1, 2]), Some([5, 2, 2, 3]), Some([3, 1, 3, 3])],
         );
         check_spilled_range(
@@ -1165,7 +1159,7 @@ mod spill_tests {
             ],
             false,
             Bound::CurrentRow,
-            Bound::Following(9007199254740993),
+            Bound::Following(goose_ir::RangeOffset::Exact(9007199254740993, 0)),
             &[
                 Some([1, 1, 1, 1]),
                 Some([5, 2, 2, 3]),
@@ -1191,8 +1185,8 @@ mod spill_tests {
                 Float64(f64::NAN),
             ],
             false,
-            Bound::RangePreceding(offset(1e308)),
-            Bound::RangeFollowing(offset(1e308)),
+            Bound::Preceding(offset(1e308)),
+            Bound::Following(offset(1e308)),
             &[lone(1), lone(2), lone(3), lone(4), lone(5)],
         );
         let keys = [Float64(9007199254740994.0), Float64(9007199254740996.0)];
@@ -1200,8 +1194,8 @@ mod spill_tests {
             check_spilled_range(
                 &keys,
                 false,
-                Bound::RangePreceding(offset(f)),
-                Bound::RangeFollowing(offset(f)),
+                Bound::Preceding(offset(f)),
+                Bound::Following(offset(f)),
                 &expected,
             );
         }
@@ -1223,8 +1217,7 @@ mod spill_tests {
             window(
                 WindowFunc::Sum,
                 vec![col("id")],
-                Some(WindowFrame {
-                    units: WindowFrameUnits::Rows,
+                Some(WindowFrame::Rows {
                     start: Bound::Preceding(11),
                     end: Bound::Following(9),
                 }),
@@ -1234,10 +1227,9 @@ mod spill_tests {
             window(
                 WindowFunc::LastValue,
                 vec![col("id")],
-                Some(WindowFrame {
-                    units: WindowFrameUnits::Range,
-                    start: Bound::RangePreceding(goose_ir::RangeOffset::Exact(25, 1)),
-                    end: Bound::Following(1),
+                Some(WindowFrame::Range {
+                    start: Bound::Preceding(goose_ir::RangeOffset::Exact(25, 1)),
+                    end: Bound::Following(goose_ir::RangeOffset::Exact(1, 0)),
                 }),
                 None,
                 DataType::Int64,
@@ -1245,8 +1237,7 @@ mod spill_tests {
             window(
                 WindowFunc::Avg,
                 vec![col("wide")],
-                Some(WindowFrame {
-                    units: WindowFrameUnits::Rows,
+                Some(WindowFrame::Rows {
                     start: Bound::UnboundedPreceding,
                     end: Bound::UnboundedFollowing,
                 }),
@@ -1263,8 +1254,7 @@ mod spill_tests {
             window(
                 WindowFunc::Min,
                 vec![col("ord")],
-                Some(WindowFrame {
-                    units: WindowFrameUnits::Rows,
+                Some(WindowFrame::Rows {
                     start: Bound::CurrentRow,
                     end: Bound::UnboundedFollowing,
                 }),
@@ -1413,8 +1403,7 @@ mod spill_tests {
                 right: Box::new(goose_ir::col_typed(None, "id", DataType::Int64)),
                 data_type: DataType::Int64,
             }],
-            Some(WindowFrame {
-                units: WindowFrameUnits::Rows,
+            Some(WindowFrame::Rows {
                 start: Bound::Following(1),
                 end: Bound::Following(1),
             }),
@@ -1812,8 +1801,7 @@ mod spill_tests {
             window(
                 WindowFunc::Max,
                 vec![col("a")],
-                Some(WindowFrame {
-                    units: WindowFrameUnits::Rows,
+                Some(WindowFrame::Rows {
                     start: Bound::UnboundedPreceding,
                     end: Bound::CurrentRow,
                 }),
@@ -1823,8 +1811,7 @@ mod spill_tests {
             window(
                 WindowFunc::Max,
                 vec![col("b")],
-                Some(WindowFrame {
-                    units: WindowFrameUnits::Rows,
+                Some(WindowFrame::Rows {
                     start: Bound::UnboundedPreceding,
                     end: Bound::CurrentRow,
                 }),
@@ -2193,8 +2180,7 @@ mod spill_tests {
             mk(
                 WindowFunc::FirstValue,
                 vec![col("val")],
-                Some(WindowFrame {
-                    units: WindowFrameUnits::Rows,
+                Some(WindowFrame::Rows {
                     start: Bound::Preceding(5),
                     end: Bound::Following(5),
                 }),
@@ -2204,8 +2190,7 @@ mod spill_tests {
             mk(
                 WindowFunc::LastValue,
                 vec![col("val")],
-                Some(WindowFrame {
-                    units: WindowFrameUnits::Rows,
+                Some(WindowFrame::Rows {
                     start: Bound::Preceding(5),
                     end: Bound::Following(5),
                 }),
@@ -2215,8 +2200,7 @@ mod spill_tests {
             mk(
                 WindowFunc::NthValue,
                 vec![col("val"), lit(2i64)],
-                Some(WindowFrame {
-                    units: WindowFrameUnits::Rows,
+                Some(WindowFrame::Rows {
                     start: Bound::Preceding(5),
                     end: Bound::Following(5),
                 }),
@@ -2240,10 +2224,9 @@ mod spill_tests {
             mk(
                 WindowFunc::Sum,
                 vec![col("val")],
-                Some(WindowFrame {
-                    units: WindowFrameUnits::Range,
-                    start: Bound::RangePreceding(thirty_min),
-                    end: Bound::RangeFollowing(thirty_min),
+                Some(WindowFrame::Range {
+                    start: Bound::Preceding(thirty_min),
+                    end: Bound::Following(thirty_min),
                 }),
                 false,
                 DataType::Int64,
@@ -2344,16 +2327,14 @@ mod spill_tests {
         let one_month = goose_ir::RangeOffset::interval(1, 0).unwrap();
         for asc in [true, false] {
             let frame = if asc {
-                WindowFrame {
-                    units: WindowFrameUnits::Range,
-                    start: Bound::RangePreceding(one_month),
+                WindowFrame::Range {
+                    start: Bound::Preceding(one_month),
                     end: Bound::CurrentRow,
                 }
             } else {
-                WindowFrame {
-                    units: WindowFrameUnits::Range,
+                WindowFrame::Range {
                     start: Bound::CurrentRow,
-                    end: Bound::RangeFollowing(one_month),
+                    end: Bound::Following(one_month),
                 }
             };
             let mk = |func, args, ignore_nulls| WindowExpr {
@@ -2478,8 +2459,7 @@ mod spill_tests {
             args: vec![col("val"), col("bad_n")],
             partition_by: vec![],
             order_by: vec![SortExpr::new(col("seq"), true, false)],
-            frame: Some(WindowFrame {
-                units: WindowFrameUnits::Rows,
+            frame: Some(WindowFrame::Rows {
                 start: Bound::Preceding(5),
                 end: Bound::Preceding(3),
             }),

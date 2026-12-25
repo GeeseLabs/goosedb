@@ -530,14 +530,6 @@ impl CustomMorsel for TextMorsel {
         self
     }
 
-    fn project_variant_fields(&mut self, fields: &[(usize, Arc<[String]>)]) {
-        let paths = fields
-            .iter()
-            .map(|(i, keys)| (*i, keys.iter().cloned().map(|k| vec![k]).collect()))
-            .collect::<Vec<_>>();
-        self.project_variant_paths(&paths);
-    }
-
     fn project_variant_paths(&mut self, fields: &[(usize, Arc<[Vec<String>]>)]) {
         if self.format == TextFormat::Jsonl {
             self.variant_fields = fields
@@ -1556,70 +1548,45 @@ impl TableSource for TextTableSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        _morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let cap = match req.drivers {
+            Some(_) => self.driver_stripe_bytes(req.morsel_size),
+            None => self.stripe_bytes,
+        };
         let (morsels, stats, _) =
-            self.plan_stripes(projection, filters, self.stripe_bytes, None, false)?;
+            self.plan_stripes(req.projection, req.filters, cap, req.drivers, false)?;
         Ok((morsels.into_iter().map(IoMorsel::custom).collect(), stats))
     }
 
     fn estimated_split_count(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<usize, IoError> {
         if (self.format == TextFormat::Jsonl && !self.has_compressed_input())
             || self.stdin.is_some()
         {
-            return self
-                .plan_morsels(projection, filters, morsel_size)
-                .map(|(splits, _)| splits.len());
+            return self.plan_morsels(req).map(|(splits, _)| splits.len());
         }
         let (files, _, stripe_bytes) =
-            self.plan_stripes(projection, filters, self.stripe_bytes, None, true)?;
+            self.plan_stripes(req.projection, req.filters, self.stripe_bytes, None, true)?;
         Ok(csv_scan::estimated_splits(&files, stripe_bytes))
-    }
-
-    fn plan_morsels_for_drivers(
-        &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        _runtime_filters: &[goose_vector::RuntimeFilter],
-        morsel_size: usize,
-        drivers: usize,
-    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        let cap = self.driver_stripe_bytes(morsel_size);
-        let (morsels, stats, _) =
-            self.plan_stripes(projection, filters, cap, Some(drivers), false)?;
-        Ok((morsels.into_iter().map(IoMorsel::custom).collect(), stats))
     }
 
     fn plan_local_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[goose_vector::RuntimeFilter],
-        morsel_size: usize,
-        drivers: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(goose_vector::ScanMorsels, ScanPlanStats), IoError> {
         if (self.format == TextFormat::Jsonl && !self.has_compressed_input())
             || self.stdin.is_some()
         {
-            let (splits, stats) = self.plan_morsels_for_drivers(
-                projection,
-                filters,
-                runtime_filters,
-                morsel_size,
-                drivers,
-            )?;
+            let (splits, stats) = self.plan_morsels(req)?;
             return Ok((goose_vector::ScanMorsels::Fixed(splits), stats));
         }
-        let cap = self.driver_stripe_bytes(morsel_size);
+        let drivers = req.drivers.unwrap_or(1);
+        let cap = self.driver_stripe_bytes(req.morsel_size);
         let (files, stats, stripe_bytes) =
-            self.plan_stripes(projection, filters, cap, Some(drivers), true)?;
+            self.plan_stripes(req.projection, req.filters, cap, Some(drivers), true)?;
         if drivers > 1
             && (self.store.is_none()
                 || files

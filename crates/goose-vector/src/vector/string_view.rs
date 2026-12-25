@@ -43,21 +43,7 @@ impl StringBuffer {
 
     #[inline]
     pub fn visit_allocation(&self, visit: &mut impl FnMut(usize, usize)) {
-        self.visit_backing::<false>(visit);
-    }
-
-    pub(crate) fn visit_backing<const EXCLUSIVE: bool>(
-        &self,
-        visit: &mut impl FnMut(usize, usize),
-    ) {
-        match self {
-            Self::Owned(v) => {
-                if v.capacity() > 0 && (!EXCLUSIVE || Arc::strong_count(v) == 1) {
-                    visit(v.as_ptr() as usize, v.capacity());
-                }
-            }
-            Self::Aligned(b) => b.visit_backing::<EXCLUSIVE>(visit),
-        }
+        self.visit_backing_classified(false, &mut |id, bytes, _| visit(id, bytes));
     }
 
     pub(crate) fn visit_backing_classified(

@@ -122,7 +122,6 @@ fn trim_union(
     sizes: &mut size::PlanSizer,
 ) -> PhysicalPlan {
     use goose_ir::properties::column_slot;
-    use goose_ir::properties::direct_slot;
     // This local fallback budgets concurrent heaps against a finite pool.
     // Logical branch bounds already participate in distributed planning,
     // including the worker-local heap and gather required by each branch.
@@ -169,7 +168,7 @@ fn trim_union(
         let source = input.schema();
         let Some(mapping) = exprs
             .iter()
-            .map(|e| direct_slot(e, &source))
+            .map(|e| column_slot(e, &source))
             .collect::<Option<Vec<_>>>()
         else {
             return child;

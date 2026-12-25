@@ -21,7 +21,6 @@ use std::sync::Arc;
 pub use bloom::BloomFilter;
 pub use bloom::RangeBlock;
 pub use bloom::probe_mask_for_hash;
-pub use exact_bitset::CompressedBitsetDirectory;
 pub use exact_bitset::CompressedBitsetPlan;
 pub use exact_bitset::EXACT_BITSET_MAX_SPAN;
 pub use exact_bitset::ExactBitset;
@@ -45,20 +44,29 @@ use crate::concrete::ConcreteFlatView;
 // Exact keys improve pruning, but their total budget is bounded relative to a Bloom-only filter.
 const EXACT_FILTER_BUDGET_MULTIPLIER: usize = 4;
 
+/// Integer width tag for [`RuntimeFilterKind::Int`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntFilterWidth {
+    Int32,
+    Int64,
+}
+
+/// Mutually exclusive membership representation for an integer runtime filter.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IntMembership {
+    RangeOnly,
+    Exact(Arc<ExactBitset>),
+    Bloom(Arc<BloomFilter>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeFilterKind {
     Empty,
-    Int32 {
-        min: i32,
-        max: i32,
-        exact_bitset: Option<Arc<ExactBitset>>,
-        bloom: Option<Arc<BloomFilter>>,
-    },
-    Int64 {
+    Int {
+        width: IntFilterWidth,
         min: i64,
         max: i64,
-        exact_bitset: Option<Arc<ExactBitset>>,
-        bloom: Option<Arc<BloomFilter>>,
+        membership: IntMembership,
     },
     Range {
         min: ScalarValue,
@@ -89,19 +97,11 @@ impl RuntimeFilter {
 
     pub fn allocated_bytes(&self) -> usize {
         match &self.kind {
-            RuntimeFilterKind::Int32 {
-                exact_bitset,
-                bloom,
-                ..
-            }
-            | RuntimeFilterKind::Int64 {
-                exact_bitset,
-                bloom,
-                ..
-            } => {
-                exact_bitset.as_ref().map_or(0, |b| b.allocated_bytes())
-                    + bloom.as_ref().map_or(0, |b| b.allocated_bytes())
-            }
+            RuntimeFilterKind::Int { membership, .. } => match membership {
+                IntMembership::RangeOnly => 0,
+                IntMembership::Exact(b) => b.allocated_bytes(),
+                IntMembership::Bloom(b) => b.allocated_bytes(),
+            },
             RuntimeFilterKind::Utf8 {
                 min, max, bloom, ..
             } => min.capacity() + max.capacity() + bloom.allocated_bytes(),
@@ -118,26 +118,21 @@ impl RuntimeFilter {
 
     /// Fill a previously bounded dense integer domain. Reject an incomplete
     /// range or an insufficient reservation before publishing an exact filter.
-    pub fn with_integer_bitset(
+    fn with_integer_bitset(
         mut self,
         keys: impl Iterator<Item = i64>,
         reserved_bytes: usize,
     ) -> Option<Self> {
-        let (lo, hi, dest) = match &mut self.kind {
-            RuntimeFilterKind::Int32 {
-                min,
-                max,
-                exact_bitset,
-                bloom: None,
-            } => (i64::from(*min), i64::from(*max), exact_bitset),
-            RuntimeFilterKind::Int64 {
-                min,
-                max,
-                exact_bitset,
-                bloom: None,
-            } => (*min, *max, exact_bitset),
-            _ => return None,
+        let RuntimeFilterKind::Int {
+            min,
+            max,
+            membership: membership @ IntMembership::RangeOnly,
+            ..
+        } = &mut self.kind
+        else {
+            return None;
         };
+        let (lo, hi) = (*min, *max);
         let words = usize::try_from(hi.abs_diff(lo) / 64 + 1).ok()?;
         if hi < lo || words > reserved_bytes / 8 {
             return None;
@@ -150,10 +145,11 @@ impl RuntimeFilter {
             }
             bits[(offset / 64) as usize] |= 1 << (offset % 64);
         }
-        *dest = Some(Arc::new(bits.into()));
+        *membership = IntMembership::Exact(Arc::new(bits.into()));
         Some(self)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn with_integer_bloom(
         self,
         keys: impl Iterator<Item = i64>,
@@ -163,12 +159,10 @@ impl RuntimeFilter {
     }
 
     pub fn with_bloom(mut self, filter: BloomFilter) -> Option<Self> {
-        let (RuntimeFilterKind::Int32 { bloom, .. } | RuntimeFilterKind::Int64 { bloom, .. }) =
-            &mut self.kind
-        else {
+        let RuntimeFilterKind::Int { membership, .. } = &mut self.kind else {
             return None;
         };
-        *bloom = Some(Arc::new(filter));
+        *membership = IntMembership::Bloom(Arc::new(filter));
         Some(self)
     }
 
@@ -178,12 +172,10 @@ impl RuntimeFilter {
         distinct: usize,
         sparse_bytes: usize,
     ) -> Option<Self> {
-        let (RuntimeFilterKind::Int32 { bloom, .. } | RuntimeFilterKind::Int64 { bloom, .. }) =
-            &mut self.kind
-        else {
+        let RuntimeFilterKind::Int { membership, .. } = &mut self.kind else {
             return None;
         };
-        *bloom = Some(Arc::new(BloomFilter::from_integer_keys(
+        *membership = IntMembership::Bloom(Arc::new(BloomFilter::from_integer_keys(
             keys,
             distinct,
             sparse_bytes,
@@ -199,12 +191,10 @@ impl RuntimeFilter {
             return None;
         }
         match &self.kind {
-            RuntimeFilterKind::Int32 { bloom: Some(b), .. }
-            | RuntimeFilterKind::Int64 { bloom: Some(b), .. }
-                if !b.sorted_keys().is_empty() =>
-            {
-                Some(b.sorted_keys())
-            }
+            RuntimeFilterKind::Int {
+                membership: IntMembership::Bloom(b),
+                ..
+            } if !b.sorted_keys().is_empty() => Some(b.sorted_keys()),
             _ => None,
         }
     }
@@ -259,6 +249,7 @@ impl RuntimeFilter {
         self
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn is_date32(&self) -> bool {
         self.logical_type == Some(DataType::Date32)
     }
@@ -273,28 +264,29 @@ impl RuntimeFilter {
         exact_bitset: Option<ExactBitset>,
         estimated_selectivity: f64,
     ) -> Option<Self> {
-        let exact_bitset = exact_bitset.map(Arc::new);
-        let kind = match target {
-            DataType::Int32 | DataType::Date32 => RuntimeFilterKind::Int32 {
-                min: i32::try_from(min).ok()?,
-                max: i32::try_from(max).ok()?,
-                exact_bitset,
-                bloom: None,
-            },
+        let membership = exact_bitset
+            .map(Arc::new)
+            .map_or(IntMembership::RangeOnly, IntMembership::Exact);
+        let width = match target {
+            DataType::Int32 | DataType::Date32 => {
+                i32::try_from(min).ok()?;
+                i32::try_from(max).ok()?;
+                IntFilterWidth::Int32
+            }
             DataType::Int64 | DataType::TimestampMicros | DataType::Decimal(..) => {
-                RuntimeFilterKind::Int64 {
-                    min,
-                    max,
-                    exact_bitset,
-                    bloom: None,
-                }
+                IntFilterWidth::Int64
             }
             _ => return None,
         };
         Some(Self {
             producer_join_id: None,
             column_name: column_name.into(),
-            kind,
+            kind: RuntimeFilterKind::Int {
+                width,
+                min,
+                max,
+                membership,
+            },
             estimated_selectivity: estimated_selectivity.clamp(0.0, 1.0),
             logical_type: Self::target_logical_type(target),
             advisory: false,
@@ -302,17 +294,20 @@ impl RuntimeFilter {
     }
 
     /// Constructs a min/max range-only Int32/Date32 runtime filter (no Bloom/bitset allocation).
+    #[cfg(feature = "test-utils")]
     pub fn from_i32_range(col: impl Into<String>, min: i32, max: i32, sel: f64) -> Self {
         Self::from_int_domain(col, &DataType::Int32, min.into(), max.into(), None, sel)
             .expect("i32 bounds fit Int32 domain")
     }
 
     /// Constructs a min/max range-only Int64/TimestampMicros runtime filter.
+    #[cfg(feature = "test-utils")]
     pub fn from_i64_range(col: impl Into<String>, min: i64, max: i64, sel: f64) -> Self {
         Self::from_int_domain(col, &DataType::Int64, min, max, None, sel)
             .expect("i64 bounds fit Int64 domain")
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn from_date32_keys(column_name: impl Into<String>, keys: &[i32]) -> Self {
         Self::from_i32_keys(column_name, keys).with_logical_type(DataType::Date32)
     }
@@ -323,16 +318,10 @@ impl RuntimeFilter {
     pub fn is_exact(&self) -> bool {
         match &self.kind {
             RuntimeFilterKind::Empty => true,
-            RuntimeFilterKind::Int32 {
+            RuntimeFilterKind::Int {
                 min,
                 max,
-                exact_bitset: Some(words),
-                ..
-            } => bitset_covers_range(*min as i64, *max as i64, words),
-            RuntimeFilterKind::Int64 {
-                min,
-                max,
-                exact_bitset: Some(words),
+                membership: IntMembership::Exact(words),
                 ..
             } => bitset_covers_range(*min, *max, words),
             _ => false,
@@ -365,16 +354,15 @@ impl RuntimeFilter {
         };
         let mut rf = Self::from_int_domain(&field.name, ty, set.base, set.max, bitset, sel)
             .expect("exchange key bounds fit target width");
-        if is_bloom
-            && let RuntimeFilterKind::Int32 { bloom, .. } | RuntimeFilterKind::Int64 { bloom, .. } =
-                &mut rf.kind
-        {
-            *bloom = Some(Arc::new(BloomFilter::from_blocks(set.words.clone())));
+        if is_bloom && let RuntimeFilterKind::Int { membership, .. } = &mut rf.kind {
+            *membership =
+                IntMembership::Bloom(Arc::new(BloomFilter::from_blocks(set.words.clone())));
         }
         rf
     }
 
     /// Constructs an exact Int32/Date32 bitset runtime filter from precomputed bounds & bitset.
+    #[cfg(feature = "test-utils")]
     pub fn from_exact_i32_bitset(
         col: impl Into<String>,
         min: i32,
@@ -394,6 +382,7 @@ impl RuntimeFilter {
     }
 
     /// Constructs an exact Int64 bitset runtime filter from precomputed bounds & bitset.
+    #[cfg(feature = "test-utils")]
     pub fn from_exact_i64_bitset(
         col: impl Into<String>,
         min: i64,
@@ -405,6 +394,7 @@ impl RuntimeFilter {
             .expect("i64 bounds fit Int64 domain")
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn from_i32_keys(column_name: impl Into<String>, keys: &[i32]) -> Self {
         Self::from_integer_keys(
             column_name.into(),
@@ -414,6 +404,7 @@ impl RuntimeFilter {
         )
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn from_i64_keys(column_name: impl Into<String>, keys: &[i64]) -> Self {
         Self::from_integer_keys(
             column_name.into(),
@@ -458,6 +449,7 @@ impl RuntimeFilter {
             .expect("integer range accepts integer Bloom")
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn from_str_keys<'a>(
         column_name: impl Into<String>,
         keys: impl ExactSizeIterator<Item = &'a str> + Clone,
@@ -498,6 +490,7 @@ impl RuntimeFilter {
     }
 
     /// Zone-map filter expression pushed into Parquet/Iceberg metadata pruning.
+    #[cfg(feature = "test-utils")]
     pub fn to_zone_map_expr(&self) -> Expr {
         self.build_zone_map_expr(self.logical_type.as_ref())
     }
@@ -517,35 +510,39 @@ impl RuntimeFilter {
     }
 
     fn build_zone_map_expr(&self, ty: Option<&DataType>) -> Expr {
-        let bound = |v: i64, narrow: bool| match ty {
+        let bound = |v: i64, width: IntFilterWidth| match ty {
             Some(DataType::Decimal(p, s)) if self.logical_type.is_some() => {
                 ScalarValue::Decimal128(v.into(), *p, *s)
             }
-            Some(DataType::Date32) if narrow => ScalarValue::Date32(v as i32),
+            Some(DataType::Date32) if width == IntFilterWidth::Int32 => {
+                ScalarValue::Date32(v as i32)
+            }
             Some(DataType::TimestampMicros) => ScalarValue::TimestampMicros(v),
-            _ if narrow => ScalarValue::Int32(v as i32),
+            _ if width == IntFilterWidth::Int32 => ScalarValue::Int32(v as i32),
             _ => ScalarValue::Int64(v),
         };
         let sparse = match &self.kind {
-            RuntimeFilterKind::Int32 { bloom: Some(b), .. } => Some((b.sorted_keys(), true)),
-            RuntimeFilterKind::Int64 { bloom: Some(b), .. } => Some((b.sorted_keys(), false)),
+            RuntimeFilterKind::Int {
+                width,
+                membership: IntMembership::Bloom(b),
+                ..
+            } => Some((b.sorted_keys(), *width)),
             _ => None,
         };
-        if let Some((keys, narrow)) =
+        if let Some((keys, width)) =
             sparse.filter(|(keys, _)| BloomFilter::sparse_key_bytes(keys.len()) != 0)
         {
             return Expr::InList {
                 expr: Box::new(col(&self.column_name)),
-                list: keys.iter().map(|&v| lit(bound(v, narrow))).collect(),
+                list: keys.iter().map(|&v| lit(bound(v, width))).collect(),
                 negated: false,
             };
         }
         let (lo, hi) = match &self.kind {
             RuntimeFilterKind::Empty => return lit(false),
-            RuntimeFilterKind::Int32 { min, max, .. } => {
-                (bound((*min).into(), true), bound((*max).into(), true))
-            }
-            RuntimeFilterKind::Int64 { min, max, .. } => (bound(*min, false), bound(*max, false)),
+            RuntimeFilterKind::Int {
+                width, min, max, ..
+            } => (bound(*min, *width), bound(*max, *width)),
             RuntimeFilterKind::Range { min, max } => (min.clone(), max.clone()),
             RuntimeFilterKind::Utf8 { min, max, .. } => (
                 ScalarValue::Utf8(min.clone()),
@@ -690,7 +687,10 @@ impl RuntimeFilter {
             DataType::TimestampMicros | DataType::Int64 | DataType::Decimal(..) => {
                 Self::from_integer_keys(name.to_owned(), &i64s, false, max_exact_bytes)
             }
-            DataType::Utf8 => Self::from_str_keys(name, strings.into_iter()),
+            DataType::Utf8 => {
+                let count = strings.len();
+                Self::from_str_keys_with_distinct(name, strings.into_iter(), count)
+            }
             _ => return None,
         };
         if matches!(
@@ -721,7 +721,7 @@ impl RuntimeFilter {
             return SelectivityVector::empty(len);
         }
 
-        let active_bm = active.and_then(|s| s.as_bitmap());
+        let active_bm = active.and_then(SelectivityVector::bitmap);
         let flat = match vec {
             Vector::Flat(f) => f,
             Vector::Constant(c) => {
@@ -769,7 +769,7 @@ impl RuntimeFilter {
                 if selected.is_empty_selection() {
                     return SelectivityVector::empty(len);
                 }
-                let Some(matches) = selected.as_bitmap() else {
+                let Some(matches) = selected.bitmap() else {
                     return combine_nulls(active_bm, valid).map_or_else(
                         || SelectivityVector::all(len),
                         SelectivityVector::from_bitmap,
@@ -786,70 +786,71 @@ impl RuntimeFilter {
 
         match (&self.kind, flat) {
             (
-                RuntimeFilterKind::Int32 {
+                RuntimeFilterKind::Int {
                     min,
                     max,
-                    exact_bitset,
-                    bloom,
+                    membership,
+                    ..
                 },
-                FlatVector::Int32 { values, nulls },
+                FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls },
+            ) => eval_int(
+                *min,
+                *max,
+                membership,
+                len,
+                active_bm,
+                nulls.as_ref(),
+                |r| Some(i64::from(values[r])),
+            ),
+            (
+                RuntimeFilterKind::Int {
+                    min,
+                    max,
+                    membership,
+                    ..
+                },
+                FlatVector::Int64 { values, nulls },
             )
             | (
-                RuntimeFilterKind::Int32 {
+                RuntimeFilterKind::Int {
+                    width: IntFilterWidth::Int64,
                     min,
                     max,
-                    exact_bitset,
-                    bloom,
+                    membership,
                 },
-                FlatVector::Date32 { values, nulls },
-            ) => {
-                let slice = values.as_slice();
-                let lo = *min;
-                let hi = *max;
-                let bm = if let Some(bs) = exact_bitset {
-                    eval_words_with_masks(len, active_bm, nulls.as_ref(), |i| {
-                        let v = slice[i];
-                        if v < lo || v > hi {
-                            return false;
-                        }
-                        let off = (v as i64 - lo as i64) as u64;
-                        bs.might_contain_offset(off)
-                    })
-                } else if let Some(bf) = bloom {
-                    eval_words_with_masks(len, active_bm, nulls.as_ref(), |i| {
-                        let v = slice[i];
-                        v >= lo && v <= hi && bf.might_contain_i64(i64::from(v))
-                    })
-                } else {
-                    eval_words_with_masks(len, active_bm, nulls.as_ref(), |i| {
-                        let v = slice[i];
-                        v >= lo && v <= hi
-                    })
-                };
-                SelectivityVector::from_bitmap(bm)
-            }
+                FlatVector::TimestampMicros { values, nulls },
+            ) => eval_int(
+                *min,
+                *max,
+                membership,
+                len,
+                active_bm,
+                nulls.as_ref(),
+                |r| Some(values[r]),
+            ),
             (
-                kind @ RuntimeFilterKind::Int64 { .. },
-                FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls },
-            ) => eval_i64(kind, len, active_bm, nulls.as_ref(), |r| Some(values[r])),
-            (
-                kind @ RuntimeFilterKind::Int64 { .. },
-                FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls },
-            ) => eval_i64(kind, len, active_bm, nulls.as_ref(), |r| {
-                Some(i64::from(values[r]))
-            }),
-            (
-                kind @ RuntimeFilterKind::Int64 { .. },
+                RuntimeFilterKind::Int {
+                    width: IntFilterWidth::Int64,
+                    min,
+                    max,
+                    membership,
+                },
                 FlatVector::Decimal128 {
                     values,
                     nulls,
                     scale,
                     ..
                 },
-            ) if matches!(self.logical_type,Some(DataType::Decimal(_,s)) if s==*scale) => {
-                eval_i64(kind, len, active_bm, nulls.as_ref(), |r| {
-                    i64::try_from(values[r]).ok()
-                })
+            ) if matches!(self.logical_type, Some(DataType::Decimal(_, s)) if s == *scale) => {
+                eval_int(
+                    *min,
+                    *max,
+                    membership,
+                    len,
+                    active_bm,
+                    nulls.as_ref(),
+                    |r| i64::try_from(values[r]).ok(),
+                )
             }
             (
                 RuntimeFilterKind::Utf8 { min, max, bloom },
@@ -890,76 +891,44 @@ impl RuntimeFilter {
                     && value.sql_partial_cmp(max).is_none_or(|ord| ord.is_le())
             }
             (RuntimeFilterKind::Empty, _) => false,
-            (RuntimeFilterKind::Int64 { .. }, ScalarValue::Decimal128(v, _, scale)) if matches!(self.logical_type,Some(DataType::Decimal(_,s)) if s==*scale) => {
-                i64::try_from(*v).is_ok_and(|x| self.scalar_might_match(&ScalarValue::Int64(x)))
-            }
-            (RuntimeFilterKind::Int32 { .. }, ScalarValue::Int64(v)) => {
-                i32::try_from(*v).is_ok_and(|v| self.scalar_might_match(&ScalarValue::Int32(v)))
-            }
             (
-                RuntimeFilterKind::Int32 {
+                RuntimeFilterKind::Int {
+                    width: IntFilterWidth::Int64,
                     min,
                     max,
-                    exact_bitset,
-                    bloom,
+                    membership,
+                },
+                ScalarValue::Decimal128(v, _, scale),
+            ) if matches!(self.logical_type, Some(DataType::Decimal(_, s)) if s == *scale) => {
+                i64::try_from(*v).is_ok_and(|x| int_might_match(*min, *max, membership, x))
+            }
+            (
+                RuntimeFilterKind::Int {
+                    min,
+                    max,
+                    membership,
+                    ..
+                },
+                ScalarValue::Int64(v),
+            )
+            | (
+                RuntimeFilterKind::Int {
+                    width: IntFilterWidth::Int64,
+                    min,
+                    max,
+                    membership,
+                },
+                ScalarValue::TimestampMicros(v),
+            ) => int_might_match(*min, *max, membership, *v),
+            (
+                RuntimeFilterKind::Int {
+                    min,
+                    max,
+                    membership,
+                    ..
                 },
                 ScalarValue::Int32(v) | ScalarValue::Date32(v),
-            ) => {
-                if *v < *min || *v > *max {
-                    return false;
-                }
-                if let Some(bs) = exact_bitset {
-                    let off = (*v as i64 - *min as i64) as u64;
-                    return bs.might_contain_offset(off);
-                }
-                if let Some(bf) = bloom {
-                    return bf.might_contain_i64(i64::from(*v));
-                }
-                true
-            }
-            (
-                RuntimeFilterKind::Int64 {
-                    min,
-                    max,
-                    exact_bitset,
-                    bloom,
-                },
-                ScalarValue::Int64(v) | ScalarValue::TimestampMicros(v),
-            ) => {
-                if *v < *min || *v > *max {
-                    return false;
-                }
-                if let Some(bs) = exact_bitset {
-                    let off = (*v as u64).wrapping_sub(*min as u64);
-                    return bs.might_contain_offset(off);
-                }
-                if let Some(bf) = bloom {
-                    return bf.might_contain_i64(*v);
-                }
-                true
-            }
-            (
-                RuntimeFilterKind::Int64 {
-                    min,
-                    max,
-                    exact_bitset,
-                    bloom,
-                },
-                ScalarValue::Int32(v) | ScalarValue::Date32(v),
-            ) => {
-                let v64 = *v as i64;
-                if v64 < *min || v64 > *max {
-                    return false;
-                }
-                if let Some(bs) = exact_bitset {
-                    let off = (v64 as u64).wrapping_sub(*min as u64);
-                    return bs.might_contain_offset(off);
-                }
-                if let Some(bf) = bloom {
-                    return bf.might_contain_i64(v64);
-                }
-                true
-            }
+            ) => int_might_match(*min, *max, membership, i64::from(*v)),
             (RuntimeFilterKind::Utf8 { min, max, bloom }, ScalarValue::Utf8(s)) => {
                 if s.as_str() < min.as_str() || s.as_str() > max.as_str() {
                     return false;
@@ -971,34 +940,39 @@ impl RuntimeFilter {
     }
 }
 
-fn eval_i64(
-    kind: &RuntimeFilterKind,
+#[inline]
+fn int_might_match(min: i64, max: i64, membership: &IntMembership, v: i64) -> bool {
+    if v < min || v > max {
+        return false;
+    }
+    match membership {
+        IntMembership::RangeOnly => true,
+        IntMembership::Exact(bs) => bs.might_contain_offset((v as u64).wrapping_sub(min as u64)),
+        IntMembership::Bloom(bf) => bf.might_contain_i64(v),
+    }
+}
+
+fn eval_int(
+    min: i64,
+    max: i64,
+    membership: &IntMembership,
     len: usize,
     active: Option<&Bitmap>,
     valid: Option<&Bitmap>,
     at: impl Fn(usize) -> Option<i64>,
 ) -> SelectivityVector {
-    let RuntimeFilterKind::Int64 {
-        min,
-        max,
-        exact_bitset,
-        bloom,
-    } = kind
-    else {
-        unreachable!()
-    };
-    let checked = |r| at(r).filter(|v| v >= min && v <= max);
-    let mask = if let Some(bits) = exact_bitset {
-        eval_words_with_masks(len, active, valid, |r| {
+    let checked = |r| at(r).filter(|&v| v >= min && v <= max);
+    let mask = match membership {
+        IntMembership::Exact(bits) => eval_words_with_masks(len, active, valid, |r| {
             checked(r)
-                .is_some_and(|v| bits.might_contain_offset((v as u64).wrapping_sub(*min as u64)))
-        })
-    } else if let Some(bloom) = bloom {
-        eval_words_with_masks(len, active, valid, |r| {
+                .is_some_and(|v| bits.might_contain_offset((v as u64).wrapping_sub(min as u64)))
+        }),
+        IntMembership::Bloom(bloom) => eval_words_with_masks(len, active, valid, |r| {
             checked(r).is_some_and(|v| bloom.might_contain_i64(v))
-        })
-    } else {
-        eval_words_with_masks(len, active, valid, |r| checked(r).is_some())
+        }),
+        IntMembership::RangeOnly => {
+            eval_words_with_masks(len, active, valid, |r| checked(r).is_some())
+        }
     };
     SelectivityVector::from_bitmap(mask)
 }

@@ -66,7 +66,7 @@ pub fn eval_unary_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
             c.value()
         )));
     }
-    let FlatVector::Boolean { values, nulls, len } = vec.to_flat() else {
+    let FlatVector::Boolean { values, nulls } = vec.to_flat() else {
         exn::bail!(VectorError::type_mismatch(format!(
             "NOT requires Boolean, got {:?}",
             vec.data_type()
@@ -75,7 +75,6 @@ pub fn eval_unary_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
     Ok(Vector::Flat(FlatVector::Boolean {
         values: values.bitwise_not(),
         nulls,
-        len,
     }))
 }
 

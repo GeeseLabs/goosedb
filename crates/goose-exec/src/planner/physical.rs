@@ -55,6 +55,7 @@ pub struct PhysicalCteDef {
 )]
 pub enum PhysicalPlan {
     Unnest {
+        mode: goose_ir::UnnestMode,
         /// LEFT UNNEST join condition, evaluated on each expanded row.
         outer_on: Option<Expr>,
         #[rkyv(omit_bounds)]
@@ -492,8 +493,8 @@ impl PhysicalPlan {
         if *join_type == JoinType::Inner {
             for (le, re) in on {
                 if le.get_type() == re.get_type()
-                    && let Some(ls) = goose_ir::properties::direct_slot(le, &l_schema)
-                    && let Some(rs) = goose_ir::properties::direct_slot(re, &r_schema)
+                    && let Some(ls) = goose_ir::properties::column_slot(le, &l_schema)
+                    && let Some(rs) = goose_ir::properties::column_slot(re, &r_schema)
                     && let Some(r_out) = right_to_out[rs]
                 {
                     inner_equiv_right[ls] = Some(r_out);
@@ -613,7 +614,7 @@ impl PhysicalPlan {
         let schema = self.schema();
         let mut group_slots: Vec<usize> = Vec::with_capacity(group_exprs.len());
         for expr in group_exprs {
-            let Some(slot) = goose_ir::properties::direct_slot(expr, &schema) else {
+            let Some(slot) = goose_ir::properties::column_slot(expr, &schema) else {
                 return false;
             };
             if !group_slots.contains(&slot) {
@@ -756,8 +757,8 @@ impl PhysicalPlan {
             {
                 return None;
             }
-            let ls = goose_ir::properties::direct_slot(le, &l_schema)?;
-            let rs = goose_ir::properties::direct_slot(re, &r_schema)?;
+            let ls = goose_ir::properties::column_slot(le, &l_schema)?;
+            let rs = goose_ir::properties::column_slot(re, &r_schema)?;
             pairs.push((ls, rs, idx));
         }
 

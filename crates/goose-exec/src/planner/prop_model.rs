@@ -33,7 +33,7 @@ use goose_ir::col_ref;
 use goose_ir::memo::physical_expr_eq;
 use goose_ir::memo::physical_expr_hash;
 use goose_ir::properties::LogicalProperties;
-use goose_ir::properties::direct_slot;
+use goose_ir::properties::column_slot;
 
 use super::PhysicalPlan;
 use super::size;
@@ -118,7 +118,7 @@ impl PropKey {
                 (!dup).then_some(first)
             }
             Self::Column(_) => None,
-            Self::Expr(ce) => direct_slot(ce.expr(), schema),
+            Self::Expr(ce) => column_slot(ce.expr(), schema),
         }
     }
 
@@ -982,7 +982,7 @@ pub fn remap_delivered_project(
         };
         let src_key = PropKey::from_expr(expr, input_schema);
         // Only preserve key mapping when data type is unchanged (or direct slot reference).
-        let type_ok = direct_slot(expr, input_schema)
+        let type_ok = column_slot(expr, input_schema)
             .is_some_and(|s| input_schema.field(s).data_type == out_field.data_type)
             || expr
                 .data_type(input_schema)
@@ -1739,7 +1739,7 @@ pub fn has_direct_root_exchange(mut plan: &PhysicalPlan) -> bool {
             PhysicalPlan::Exchange { .. } => return true,
             PhysicalPlan::Project { input, exprs, .. } => {
                 let schema = input.schema_ref();
-                if !exprs.iter().all(|e| direct_slot(e, &schema).is_some()) {
+                if !exprs.iter().all(|e| column_slot(e, &schema).is_some()) {
                     return false;
                 }
                 plan = input;

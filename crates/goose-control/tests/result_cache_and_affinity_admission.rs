@@ -77,11 +77,9 @@ impl TableSource for UnversionedCountingSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
-        self.inner.plan_morsels(projection, filters, morsel_size)
+        self.inner.plan_morsels(req)
     }
 
     fn read_morsel(

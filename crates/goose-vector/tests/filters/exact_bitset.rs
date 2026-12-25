@@ -40,7 +40,7 @@ fn budget_precedes_allocation_and_extreme_spans_decline() {
             .is_none()
     );
     let partial = ExactBitset::from(vec![1]);
-    assert!(!partial.covers_offset(64));
+    assert!(!RuntimeFilter::from_exact_i64_bitset("k", 0, 64, partial.clone(), 0.5).is_exact());
     assert!(partial.might_contain_offset(64));
     assert!(!partial.might_contain_offset(63));
 }

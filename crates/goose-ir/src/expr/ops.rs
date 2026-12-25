@@ -644,6 +644,7 @@ pub fn col_ref(field: &Field) -> Expr {
     )
 }
 
+#[cfg(feature = "test-utils")]
 pub fn qualified_col(qualifier: impl Into<String>, name: impl Into<String>) -> Expr {
     col_with_id(
         ColumnId::UNBOUND,
@@ -716,7 +717,7 @@ fn agg_expr(func: AggFunc, args: Vec<Expr>, distinct: bool, data_type: DataType)
     }
 }
 
-pub(super) fn sum_output_type(arg_type: DataType) -> DataType {
+pub(crate) fn sum_output_type(arg_type: DataType) -> DataType {
     match arg_type {
         DataType::Decimal(_, s) => DataType::Decimal(38, s),
         dt if dt.is_signed_integer() => DataType::Int64,

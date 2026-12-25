@@ -142,11 +142,9 @@ impl TableSource for Scan {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.data.plan_morsels(projection, filters, morsel_size)
+        self.data.plan_morsels(req)
     }
 
     fn read_morsel(
@@ -204,14 +202,13 @@ fn sum<'a>(outcomes: impl IntoIterator<Item = &'a Vec<u8>>) -> u64 {
 }
 
 impl SinkRuntime for Storage {
-    fn open_query_shuffle_store(
+    fn open_shuffle_store(
         &self,
         uri: &str,
         credentials: Vec<WireGrantEntry>,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> exn::Result<Option<Arc<dyn ShuffleStore>>, IoError> {
-        self.io
-            .open_query_shuffle_store(uri, credentials, cancelled)
+        self.io.open_shuffle_store(uri, credentials, cancelled)
     }
 
     fn is_single_file_target(&self, _: &SinkSpec) -> bool {
@@ -287,6 +284,7 @@ impl WorkerStorageProvider for Storage {
         _: &Schema,
         _: &[u8],
         _: Vec<WireGrantEntry>,
+        _: bool,
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
         Ok(Arc::clone(&self.scan) as Arc<dyn TableSource>)
     }

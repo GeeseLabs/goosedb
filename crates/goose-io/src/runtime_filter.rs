@@ -14,5 +14,7 @@
 
 pub use goose_vector::runtime_filter::BloomFilter;
 pub use goose_vector::runtime_filter::EXACT_BITSET_MAX_SPAN;
+pub use goose_vector::runtime_filter::IntFilterWidth;
+pub use goose_vector::runtime_filter::IntMembership;
 pub use goose_vector::runtime_filter::RuntimeFilter;
 pub use goose_vector::runtime_filter::RuntimeFilterKind;

@@ -993,11 +993,9 @@ fn shared_cte_reads_once_per_query_locally_and_on_two_workers() {
         }
         fn plan_morsels(
             &self,
-            p: Option<&[usize]>,
-            f: &[Expr],
-            n: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
-            self.inner.plan_morsels(p, f, n)
+            self.inner.plan_morsels(req)
         }
         fn read_morsel(
             &self,
@@ -1061,6 +1059,7 @@ fn shared_cte_reads_once_per_query_locally_and_on_two_workers() {
             _schema: &Schema,
             _payload: &[u8],
             _credentials: Vec<goose_vector::WireGrantEntry>,
+            _replay_off_owner: bool,
         ) -> exn::Result<Arc<dyn TableSource>, goose_io::IoError> {
             Ok(Arc::clone(&self.0) as Arc<dyn TableSource>)
         }

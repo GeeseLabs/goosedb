@@ -15,6 +15,7 @@
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_vector::IntFilterWidth;
 use goose_vector::RuntimeFilter;
 use goose_vector::RuntimeFilterKind;
 
@@ -227,30 +228,36 @@ fn runtime_filter_prunes_page(entry: &PageEntry, data_type: &DataType, rf: &Runt
     };
     match (&entry.min_max, &rf.kind) {
         (_, RuntimeFilterKind::Empty) => true,
-        (PageMinMax::I64(lo, hi), RuntimeFilterKind::Int32 { min, max, .. })
-            if rf_type_matches(false) =>
-        {
-            *hi < i64::from(*min) || *lo > i64::from(*max)
-        }
-        (PageMinMax::I64(lo, hi), RuntimeFilterKind::Int64 { min, max, .. })
-            if *data_type == DataType::TimestampMicros
-                && rf.logical_type() == Some(&DataType::TimestampMicros) =>
+        (
+            PageMinMax::I64(lo, hi),
+            RuntimeFilterKind::Int {
+                width: IntFilterWidth::Int64,
+                min,
+                max,
+                ..
+            },
+        ) if *data_type == DataType::TimestampMicros
+            && rf.logical_type() == Some(&DataType::TimestampMicros) =>
         {
             match (micros_to_nanos(*min).ok(), micros_to_nanos(*max).ok()) {
                 (Some(min_ns), Some(max_ns)) => *hi < min_ns || *lo > max_ns,
                 _ => false,
             }
         }
-        (PageMinMax::I64(lo, hi), RuntimeFilterKind::Int64 { min, max, .. })
+        (PageMinMax::I64(lo, hi), RuntimeFilterKind::Int { min, max, .. })
             if rf_type_matches(false) =>
         {
             *hi < *min || *lo > *max
         }
-        (PageMinMax::I128(lo, hi), RuntimeFilterKind::Int64 { min, max, .. })
-            if rf_type_matches(true) =>
-        {
-            *hi < i128::from(*min) || *lo > i128::from(*max)
-        }
+        (
+            PageMinMax::I128(lo, hi),
+            RuntimeFilterKind::Int {
+                width: IntFilterWidth::Int64,
+                min,
+                max,
+                ..
+            },
+        ) if rf_type_matches(true) => *hi < i128::from(*min) || *lo > i128::from(*max),
         (
             PageMinMax::Bytes {
                 lo,

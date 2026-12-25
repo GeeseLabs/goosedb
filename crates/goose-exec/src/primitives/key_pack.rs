@@ -457,7 +457,6 @@ fn unpack_field(field: &PackedKeyField, len: usize, extract: impl Fn(usize) -> u
             Vector::Flat(FlatVector::Boolean {
                 values: bm.freeze(),
                 nulls,
-                len,
             })
         }
         DataType::Int8 => {

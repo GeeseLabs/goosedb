@@ -522,7 +522,11 @@ impl ParquetAdaptiveScanBench {
                 work.decoded_units = pages.len() - work.branch_hits;
                 let (morsels, _) = self
                     .source
-                    .plan_morsels(Some(&[0]), &[col("k").lt(lit(32_i64))], GROUP)
+                    .plan_morsels(goose_vector::ScanPlanRequest::new(
+                        Some(&[0]),
+                        &[col("k").lt(lit(32_i64))],
+                        GROUP,
+                    ))
                     .unwrap();
                 assert_eq!(
                     morsels.iter().map(|m| m.estimated_rows()).sum::<usize>(),

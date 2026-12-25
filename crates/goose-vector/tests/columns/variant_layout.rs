@@ -84,8 +84,8 @@ fn fallible_variant_append_returns_error_under_tight_eval_budget() {
     use std::sync::atomic::Ordering;
 
     use goose_vector::ConcreteFlatVectorBuilder;
-    use goose_vector::VariantBuilderAdapter;
     use goose_vector::VectorError;
+    use goose_vector::concrete::VariantBuilderAdapter;
     use goose_vector::eval_memory::EvalMemoryScope;
     use goose_vector::eval_memory::EvalMemoryTracker;
 

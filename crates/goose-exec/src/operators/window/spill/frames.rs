@@ -189,9 +189,7 @@ impl<'a> FrameState<'a> {
             arg
         };
         let sliding = (matches!(expr.func, WindowFunc::Min | WindowFunc::Max)
-            && expr
-                .frame
-                .is_some_and(|frame| frame.start != Bound::UnboundedPreceding))
+            && expr.frame.is_some_and(|frame| !frame.is_unbounded_start()))
         .then(|| {
             ExtremaQueue::new(
                 stage,

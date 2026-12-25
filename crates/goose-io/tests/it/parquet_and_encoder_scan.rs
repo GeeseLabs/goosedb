@@ -44,7 +44,9 @@ fn test_parquet_round_trip_sub_rg_morsels_and_pruning() {
     assert_eq!(src.schema().len(), 5);
 
     // Sub-RG morsels (250 rows each) with column projection [0, 2]
-    let (morsels, stats) = src.plan_morsels(Some(&[0, 2]), &[], 250).unwrap();
+    let (morsels, stats) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0, 2]), &[], 250))
+        .unwrap();
     assert_eq!(stats.total_row_groups, 2);
     assert_eq!(stats.pruned_row_groups, 0);
     assert_eq!(morsels.len(), 4);
@@ -61,14 +63,20 @@ fn test_parquet_round_trip_sub_rg_morsels_and_pruning() {
 
     // Filter id >= 600 must prune the first row group (0..499)!
     let (pruned_morsels, pruned_stats) = src
-        .plan_morsels(None, &[col("id").gte(lit(600_i64))], 250)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[col("id").gte(lit(600_i64))],
+            250,
+        ))
         .unwrap();
     assert_eq!(pruned_stats.total_row_groups, 2);
     assert_eq!(pruned_stats.pruned_row_groups, 1);
     assert_eq!(pruned_morsels.len(), 2);
 
     // Zero-column projection (COUNT(*))
-    let (cnt_morsels, _) = src.plan_morsels(Some(&[]), &[], 500).unwrap();
+    let (cnt_morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[]), &[], 500))
+        .unwrap();
     let cnt_rows: usize = cnt_morsels
         .iter()
         .flat_map(|m| src.read_morsel(m, 128).unwrap())
@@ -117,7 +125,9 @@ fn exact_parquet_predicates_filter_unprojected_nullable_values() {
             (Expr::IsNotNull(Box::new(col("k"))), 3),
         ] {
             assert!(table.supports_exact_filter(&filter), "{dt}");
-            let (morsels, _) = table.plan_morsels(Some(&[]), &[filter], 2).unwrap();
+            let (morsels, _) = table
+                .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[]), &[filter], 2))
+                .unwrap();
             let count: usize = morsels
                 .iter()
                 .flat_map(|m| table.read_morsel(m, 2).unwrap())
@@ -210,7 +220,9 @@ fn unprojected_decimal_and_timestamp_exact_filters_match_physical_integer_pages(
             (&lit(value(ty, -5)), &lit(value(ty, 2)))
         );
         let (morsels, _) = table
-            .plan_morsels_with_runtime_filters(Some(&[0]), &[], &[rf], 43)
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 43).with_runtime_filters(&[rf]),
+            )
             .unwrap();
         let mut result = vec![];
         for m in &morsels {
@@ -245,11 +257,13 @@ fn test_runtime_filters_and_late_materialization() {
     // payload columns)
     let rf = RuntimeFilter::from_i64_keys("id", &[502, 750, 999]);
     let (morsels, stats) = src
-        .plan_morsels_with_runtime_filters(
-            Some(&[0, 1, 2, 3]),
-            &[col("id").gte(lit(501_i64))],
-            &[rf],
-            500,
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(
+                Some(&[0, 1, 2, 3]),
+                &[col("id").gte(lit(501_i64))],
+                500,
+            )
+            .with_runtime_filters(&[rf]),
         )
         .unwrap();
     assert_eq!(stats.pruned_row_groups, 1);
@@ -425,7 +439,9 @@ fn test_adaptive_encoder_decisions_and_roundtrip_all_profiles() {
                 .map(goose_ir::stats::Estimate::costing_value),
             Some(n as u64)
         );
-        let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+            .unwrap();
         let mut read_rows = 0usize;
         for m in &morsels {
             for b in src.read_morsel(m, 512).unwrap() {
@@ -448,7 +464,13 @@ fn test_adaptive_encoder_decisions_and_roundtrip_all_profiles() {
         let filter = col("region")
             .eq(lit("ASIA"))
             .and(col("pk_id").lt(lit(100_i64)));
-        let (fm, _) = src.plan_morsels(Some(&[0, 1]), &[filter], 512).unwrap();
+        let (fm, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[0, 1]),
+                &[filter],
+                512,
+            ))
+            .unwrap();
         let filtered_cnt: usize = fm
             .iter()
             .flat_map(|m| src.read_morsel(m, 128).unwrap())
@@ -909,7 +931,9 @@ fn explicit_column_encodings_roundtrip_and_match_parquet_metadata() {
         );
     }
     let source = ParquetTableSource::open("decoded", vec![path]).unwrap();
-    let (morsels, _) = source.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     let decoded = source.read_morsel(&morsels[0], 1024).unwrap();
     for row in 0..3 {
         assert_eq!(decoded[0].get_row(row), batch.get_row(row));
@@ -990,7 +1014,9 @@ async fn local_parquet_and_stage_scans_leave_process_cache_unopened() {
 
     // 1. Direct local ParquetTableSource::open.
     let src = ParquetTableSource::open("sales", vec![parquet_path.clone()]).unwrap();
-    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     let rows: usize = morsels
         .iter()
         .flat_map(|m| src.read_morsel(m, 1024).unwrap())
@@ -1010,7 +1036,9 @@ async fn local_parquet_and_stage_scans_leave_process_cache_unopened() {
         StorageCredentials::default(),
     )
     .unwrap();
-    let (hmorsels, _) = hive_src.plan_morsels(None, &[], 1024).unwrap();
+    let (hmorsels, _) = hive_src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     let hrows: usize = hmorsels
         .iter()
         .flat_map(|m| hive_src.read_morsel(m, 1024).unwrap())
@@ -1026,7 +1054,9 @@ async fn local_parquet_and_stage_scans_leave_process_cache_unopened() {
     let decoded =
         goose_io::stage_scan::decode_stage_source("sales", src.schema(), &payload, Vec::new())
             .unwrap();
-    let (dmorsels, _) = decoded.plan_morsels(None, &[], 1024).unwrap();
+    let (dmorsels, _) = decoded
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     let drows: usize = dmorsels
         .iter()
         .flat_map(|m| decoded.read_morsel(m, 1024).unwrap())
@@ -1070,7 +1100,9 @@ async fn local_snapshot_reuses_and_invalidates_on_in_place_rewrite_with_process_
     goose_io::caching::install_process_cache(cache.clone()).unwrap();
 
     let read_all_rows = |src: &dyn TableSource| -> Vec<Vec<goose_ir::ScalarValue>> {
-        let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+            .unwrap();
         let mut rows = Vec::new();
         for m in &morsels {
             for b in src.read_morsel(m, 1024).unwrap() {

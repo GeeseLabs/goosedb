@@ -459,14 +459,6 @@ impl crate::table_source::CustomMorsel for PlannedParquetMorsel {
         self.inner.footer_aggregate(aggs, partial_schema)
     }
 
-    fn project_variant_fields(&mut self, fields: &[(usize, Arc<[String]>)]) {
-        let paths = fields
-            .iter()
-            .map(|(col, keys)| (*col, keys.iter().cloned().map(|key| vec![key]).collect()))
-            .collect::<Vec<_>>();
-        self.project_variant_paths(&paths);
-    }
-
     fn project_variant_paths(&mut self, fields: &[(usize, Arc<[Vec<String>]>)]) {
         let Some(alignment) = &self.alignment else {
             return self.inner.project_variant_paths(fields);
@@ -478,14 +470,6 @@ impl crate::table_source::CustomMorsel for PlannedParquetMorsel {
                     .get(alignment.full_projection.get(output)?)
                     .copied()
             });
-    }
-
-    fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {
-        self.inner.pending_io_signal()
-    }
-
-    fn waiting_for_io(&self) -> bool {
-        self.inner.waiting_for_io()
     }
 
     fn io_state(&self) -> goose_vector::MorselIoState {
@@ -1793,12 +1777,6 @@ impl crate::table_source::CustomMorsel for FilteredMorsel {
     fn local_prefetch_bytes(&self) -> Option<u64> {
         self.inner.local_prefetch_bytes()
     }
-    fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {
-        self.inner.pending_io_signal()
-    }
-    fn waiting_for_io(&self) -> bool {
-        self.inner.waiting_for_io()
-    }
     fn io_state(&self) -> goose_vector::MorselIoState {
         self.inner.io_state()
     }
@@ -2261,19 +2239,20 @@ impl TableSource for ParquetTableSource {
 
     fn estimated_split_count(
         &self,
-        _projection: Option<&[usize]>,
-        filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<usize, IoError> {
         // Admission must not start prefetch or fetch a lazy footer. An unopened file
         // contributes one provisional split until execution discovers its row groups.
         let mut splits = 0usize;
-        let tests = self.partition_tests(filters, &[]);
+        let tests = self.partition_tests(req.filters, &[]);
         for i in 0..self.files.len().max(self.lazy_files.len()) {
             if self.partition_rejected(i, &tests)?
-                || self
-                    .hive
-                    .can_prune_file(i, &self.schema, self.physical_schema.len(), filters)
+                || self.hive.can_prune_file(
+                    i,
+                    &self.schema,
+                    self.physical_schema.len(),
+                    req.filters,
+                )
             {
                 continue;
             }
@@ -2286,13 +2265,13 @@ impl TableSource for ParquetTableSource {
                 continue;
             };
             for (rg_idx, group) in file.metadata.row_groups().iter().enumerate() {
-                if filters.is_empty()
-                    || !can_prune_with_stats(filters, &self.physical_schema, |col| {
+                if req.filters.is_empty()
+                    || !can_prune_with_stats(req.filters, &self.physical_schema, |col| {
                         file.rg_col_stats(rg_idx, col)
                     })
                 {
-                    splits =
-                        splits.saturating_add(row_group_rows(group)?.div_ceil(morsel_size.max(1)));
+                    splits = splits
+                        .saturating_add(row_group_rows(group)?.div_ceil(req.morsel_size.max(1)));
                 }
             }
         }
@@ -2677,10 +2656,6 @@ impl TableSource for ParquetTableSource {
         Some(self.distinct_counts(name)?.non_null)
     }
 
-    fn estimated_distinct_count(&self, name: &str) -> Option<u64> {
-        self.distinct_estimate(name).map(Estimate::costing_value)
-    }
-
     fn supports_exact_filter(&self, expr: &Expr) -> bool {
         goose_ir::split_conjunction(expr.clone())
             .iter()
@@ -2701,44 +2676,16 @@ impl TableSource for ParquetTableSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_morsels_with_runtime_filters(projection, filters, &[], morsel_size)
-    }
-
-    fn plan_morsels_with_runtime_filters(
-        &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_morsels_for_drivers(
-            projection,
-            filters,
-            runtime_filters,
-            morsel_size,
-            usize::MAX,
-        )
-    }
-
-    fn plan_morsels_for_drivers(
-        &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-        drivers: usize,
-    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        let tests = self.partition_tests(filters, runtime_filters);
+        let drivers = req.drivers.unwrap_or(usize::MAX);
+        let tests = self.partition_tests(req.filters, req.runtime_filters);
         if tests.is_empty() {
             return self.plan_filtered_files(
-                projection,
-                filters,
-                runtime_filters,
-                morsel_size,
+                req.projection,
+                req.filters,
+                req.runtime_filters,
+                req.morsel_size,
                 drivers,
                 None,
             );
@@ -2751,10 +2698,10 @@ impl TableSource for ParquetTableSource {
             keep.push(!self.partition_rejected(i, &tests)?);
         }
         let (morsels, mut stats) = self.plan_filtered_files(
-            projection,
-            filters,
-            runtime_filters,
-            morsel_size,
+            req.projection,
+            req.filters,
+            req.runtime_filters,
+            req.morsel_size,
             drivers,
             Some(&keep),
         )?;
@@ -2769,22 +2716,18 @@ impl TableSource for ParquetTableSource {
     /// Every worker of a stage decodes the same descriptor, so each derives the same listing.
     fn plan_worker_files(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
+        req: goose_vector::ScanPlanRequest<'_>,
         shared_filters: usize,
-        morsel_size: usize,
-        drivers: usize,
         assign: &mut goose_vector::source::FileOwners<'_>,
     ) -> exn::Result<Option<(Vec<IoMorsel>, ScanPlanStats)>, IoError> {
-        let shared = &runtime_filters[..shared_filters.min(runtime_filters.len())];
+        let shared = &req.runtime_filters[..shared_filters.min(req.runtime_filters.len())];
         if shared
             .iter()
             .any(|rf| matches!(rf.kind, RuntimeFilterKind::Empty))
         {
             return Ok(None);
         }
-        let mut zone_filters = filters.to_vec();
+        let mut zone_filters = req.filters.to_vec();
         zone_filters.extend(
             shared
                 .iter()
@@ -2797,7 +2740,7 @@ impl TableSource for ParquetTableSource {
             self.files.len()
         };
         let phys_len = self.physical_schema.len();
-        let tests = self.partition_tests(filters, shared);
+        let tests = self.partition_tests(req.filters, shared);
         let mut listed = Vec::with_capacity(num_files);
         let mut files = Vec::with_capacity(num_files);
         for file_idx in 0..num_files {
@@ -2826,7 +2769,7 @@ impl TableSource for ParquetTableSource {
             return Ok(None);
         };
         // Worker-local runtime filters must not affect the shared file listing.
-        let local = self.partition_tests(&[], &runtime_filters[shared.len()..]);
+        let local = self.partition_tests(&[], &req.runtime_filters[shared.len()..]);
         let mut local_skipped = 0;
         let mut owned = vec![false; num_files];
         for (&idx, &own) in listed.iter().zip(&owners) {
@@ -2837,11 +2780,11 @@ impl TableSource for ParquetTableSource {
             }
         }
         let (morsels, mut stats) = self.plan_filtered_files(
-            projection,
-            filters,
-            runtime_filters,
-            morsel_size,
-            drivers,
+            req.projection,
+            req.filters,
+            req.runtime_filters,
+            req.morsel_size,
+            req.drivers.unwrap_or(usize::MAX),
             Some(&owned),
         )?;
         stats.total_files += local_skipped;

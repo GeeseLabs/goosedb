@@ -15,14 +15,14 @@
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
+use goose_ir::FrameBound;
+use goose_ir::RangeOffset;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::UntypedExpr;
 use goose_ir::UntypedSortExpr;
 use goose_ir::UntypedWindowExpr;
 use goose_ir::WindowFrame;
-use goose_ir::WindowFrameBound;
-use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
 
 use super::SelectAliases;
@@ -982,38 +982,24 @@ fn bind_window_frame(
     binder: &SqlBinder<'_>,
     frame: &ast::WindowFrame,
 ) -> exn::Result<WindowFrame, SqlError> {
-    let units = match frame.units {
-        ast::WindowFrameUnits::Rows => WindowFrameUnits::Rows,
-        ast::WindowFrameUnits::Range => WindowFrameUnits::Range,
-        ast::WindowFrameUnits::Groups => {
-            exn::bail!(SqlError::invalid_sql(
-                "GROUPS window frames are not supported"
-            ));
-        }
-    };
-    let bound = |b: &ast::WindowFrameBound| -> exn::Result<WindowFrameBound, SqlError> {
-        use ast::WindowFrameBound as B;
-        let offset = |e: &SqlExpr| match &e.kind {
-            ExprKind::Value(v) if matches!(&v.value, Value::Number(_)) => {
-                v.value.to_string().parse::<u64>().map_err(|_| {
-                    exn::Exn::new(SqlError::invalid_sql(
-                        "Window offset requires an unsigned integer",
-                    ))
-                })
-            }
-            _ => Err(exn::Exn::new(SqlError::invalid_sql(
-                "Window offset requires an unsigned integer",
-            ))),
-        };
+    let bind_bound = |b: &ast::WindowFrameBound,
+                      parse: &dyn Fn(&SqlExpr) -> exn::Result<u64, SqlError>|
+     -> exn::Result<FrameBound<u64>, SqlError> {
         Ok(match b {
-            B::CurrentRow => WindowFrameBound::CurrentRow,
-            B::Preceding(None) => WindowFrameBound::UnboundedPreceding,
-            B::Following(None) => WindowFrameBound::UnboundedFollowing,
-            B::Preceding(Some(e)) | B::Following(Some(e)) if units == WindowFrameUnits::Range => {
-                let n = if let Ok(super::interval::Operand::Width(width)) =
+            ast::WindowFrameBound::CurrentRow => FrameBound::CurrentRow,
+            ast::WindowFrameBound::Preceding(None) => FrameBound::UnboundedPreceding,
+            ast::WindowFrameBound::Following(None) => FrameBound::UnboundedFollowing,
+            ast::WindowFrameBound::Preceding(Some(e)) => FrameBound::Preceding(parse(e)?),
+            ast::WindowFrameBound::Following(Some(e)) => FrameBound::Following(parse(e)?),
+        })
+    };
+    let bind_range_bound =
+        |b: &ast::WindowFrameBound| -> exn::Result<FrameBound<RangeOffset>, SqlError> {
+            let parse_offset = |e: &SqlExpr| -> exn::Result<RangeOffset, SqlError> {
+                if let Ok(super::interval::Operand::Width(width)) =
                     binder.additive_operand(e, &BindScope::default(), &SelectAliases::default())
                 {
-                    width.eval_range_offset()?
+                    width.eval_range_offset()
                 } else {
                     let value = binder
                         .bind_expr(e, &BindScope::default())
@@ -1026,27 +1012,59 @@ fn bind_window_frame(
                                 "RANGE offset must be a numeric or interval constant",
                             )
                         })?;
-                    goose_ir::RangeOffset::new(&value).map_err(SqlError::from)?
-                };
-                if matches!(b, B::Preceding(_)) {
-                    WindowFrameBound::RangePreceding(n)
-                } else {
-                    WindowFrameBound::RangeFollowing(n)
+                    RangeOffset::new(&value)
+                        .map_err(SqlError::from)
+                        .map_err(Into::into)
                 }
-            }
-            B::Preceding(Some(e)) => WindowFrameBound::Preceding(offset(e)?),
-            B::Following(Some(e)) => WindowFrameBound::Following(offset(e)?),
-        })
+            };
+            Ok(match b {
+                ast::WindowFrameBound::CurrentRow => FrameBound::CurrentRow,
+                ast::WindowFrameBound::Preceding(None) => FrameBound::UnboundedPreceding,
+                ast::WindowFrameBound::Following(None) => FrameBound::UnboundedFollowing,
+                ast::WindowFrameBound::Preceding(Some(e)) => {
+                    FrameBound::Preceding(parse_offset(e)?)
+                }
+                ast::WindowFrameBound::Following(Some(e)) => {
+                    FrameBound::Following(parse_offset(e)?)
+                }
+            })
+        };
+    let parse_rows_offset = |e: &SqlExpr| match &e.kind {
+        ExprKind::Value(v) if matches!(&v.value, Value::Number(_)) => {
+            v.value.to_string().parse::<u64>().map_err(|_| {
+                exn::Exn::new(SqlError::invalid_sql(
+                    "Window offset requires an unsigned integer",
+                ))
+            })
+        }
+        _ => Err(exn::Exn::new(SqlError::invalid_sql(
+            "Window offset requires an unsigned integer",
+        ))),
     };
-    let frame = WindowFrame {
-        units,
-        start: bound(&frame.start_bound)?,
-        end: frame
-            .end_bound
-            .as_ref()
-            .map(bound)
-            .transpose()?
-            .unwrap_or(WindowFrameBound::CurrentRow),
+    let frame = match frame.units {
+        ast::WindowFrameUnits::Rows => WindowFrame::Rows {
+            start: bind_bound(&frame.start_bound, &parse_rows_offset)?,
+            end: frame
+                .end_bound
+                .as_ref()
+                .map(|b| bind_bound(b, &parse_rows_offset))
+                .transpose()?
+                .unwrap_or(FrameBound::CurrentRow),
+        },
+        ast::WindowFrameUnits::Range => WindowFrame::Range {
+            start: bind_range_bound(&frame.start_bound)?,
+            end: frame
+                .end_bound
+                .as_ref()
+                .map(bind_range_bound)
+                .transpose()?
+                .unwrap_or(FrameBound::CurrentRow),
+        },
+        ast::WindowFrameUnits::Groups => {
+            exn::bail!(SqlError::invalid_sql(
+                "GROUPS window frames are not supported"
+            ));
+        }
     };
     frame.validate().map_err(SqlError::from)?;
     Ok(frame)

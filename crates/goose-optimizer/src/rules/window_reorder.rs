@@ -22,14 +22,13 @@ use std::collections::HashSet;
 use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::FrameBound;
 use goose_ir::IrError;
 use goose_ir::LogicalPlan;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFrame;
-use goose_ir::WindowFrameBound;
-use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
 use goose_ir::col_ref;
 use goose_ir::map_plan_children;
@@ -81,13 +80,7 @@ impl WindowStage {
                         | WindowFunc::Min
                         | WindowFunc::Max
                         | WindowFunc::Avg
-                ) && match &w.frame {
-                    None => true,
-                    Some(frame) => {
-                        frame.start == WindowFrameBound::UnboundedPreceding
-                            && frame.end == WindowFrameBound::UnboundedFollowing
-                    }
-                }
+                ) && w.frame.is_none_or(|frame| frame.is_whole_partition())
             })
     }
 
@@ -199,10 +192,9 @@ fn merge_stage_into(
     if let Some(order_by) = target_order {
         for w in &mut src_exprs {
             w.order_by = order_by.clone();
-            w.frame = Some(WindowFrame {
-                units: WindowFrameUnits::Rows,
-                start: WindowFrameBound::UnboundedPreceding,
-                end: WindowFrameBound::UnboundedFollowing,
+            w.frame = Some(WindowFrame::Rows {
+                start: FrameBound::UnboundedPreceding,
+                end: FrameBound::UnboundedFollowing,
             });
         }
     }

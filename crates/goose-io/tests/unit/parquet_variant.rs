@@ -249,7 +249,9 @@ fn nested_parquet_distinguishes_fixed_binary_from_uuid_annotations() {
     writer.close().unwrap();
 
     let source = goose_io::ParquetTableSource::open("nested", vec![path.clone()]).unwrap();
-    let (morsels, _) = source.plan_morsels(None, &[], 1).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
+        .unwrap();
     let first = source.read_morsel(&morsels[0], 1).unwrap()[0].get_row(0);
     let goose_ir::ScalarValue::Variant(nested) = &first[0] else {
         panic!("missing struct")
@@ -284,7 +286,11 @@ fn scan_field_hints_respect_output_order_predicates_and_duplicate_roots() {
         (None, 1, true, true),
     ] {
         let (mut splits, _) = source
-            .plan_morsels(projection, std::slice::from_ref(&predicate), 8)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                projection,
+                std::slice::from_ref(&predicate),
+                8,
+            ))
             .unwrap();
         let mut rows = Vec::new();
         for split in &mut splits {
@@ -292,9 +298,9 @@ fn scan_field_hints_respect_output_order_predicates_and_duplicate_roots() {
                 panic!("expected a Parquet split");
             };
             let hint = Arc::get_mut(inner).unwrap();
-            hint.project_variant_fields(&[(profile_output, Arc::from(["id".to_owned()]))]);
+            hint.project_variant_paths(&[(profile_output, Arc::from([vec!["id".to_owned()]]))]);
             if reset {
-                hint.project_variant_fields(&[]);
+                hint.project_variant_paths(&[]);
             }
             for batch in source.read_morsel(split, 8).unwrap() {
                 let batch = batch.compact();
@@ -329,7 +335,11 @@ fn sparse_struct_filter_does_not_drop_fields_from_projected_variant() {
     .eq(goose_ir::lit("bob"));
     let read = |projection: &[usize]| {
         let (morsels, _) = source
-            .plan_morsels(Some(projection), std::slice::from_ref(&predicate), 1)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(projection),
+                std::slice::from_ref(&predicate),
+                1,
+            ))
             .unwrap();
         morsels
             .iter()
@@ -388,7 +398,9 @@ fn nested_legacy_timestamps_reject_arrow_nanosecond_overflow() {
     writer.close().unwrap();
 
     let source = goose_io::ParquetTableSource::open("nested", vec![path.clone()]).unwrap();
-    let (morsels, _) = source.plan_morsels(None, &[], 1).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
+        .unwrap();
     let (ok, bad) = (&morsels[0], &morsels[1]);
     let first = source.read_morsel(ok, 1).unwrap()[0].get_row(0);
     let goose_ir::ScalarValue::Variant(value) = &first[0] else {

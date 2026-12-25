@@ -19,12 +19,12 @@ use super::Estimate;
 use super::Provenance;
 use super::estimate_predicate_selectivity;
 use super::scan_bounds;
+use crate::BinaryOp;
 use crate::Expr;
 use crate::StatisticsProvider;
 use crate::TableScanSpec;
 /// An equality or IN-list provides a domain bound even without footer distinct-value counts.
 pub fn literal_domain(e: &Expr, name: &str) -> Option<u64> {
-    use crate::BinaryOp;
     let bare = |e: &Expr| matches!(e, Expr::Column {name: n,..} if n == name);
     match e {
         Expr::BinaryExpr {
@@ -114,11 +114,10 @@ fn filter_domains(
         (name, rate)
     };
     if let Some((spec, base)) = scan
-        && let Some(sel) = super::range_selectivity::conjunction_fraction_with_histogram(
+        && let Some(sel) = super::range_selectivity::conjunction_fraction(
             &terms,
             &spec.schema,
             &|field| Some((stats?.column_stats(&spec.table_name, &field.name)?, base)),
-            &|field| stats?.column_histogram(&spec.table_name, &field.name),
             &|field, literal| {
                 (base > 0.0).then_some(())?;
                 Some(stats?.equality_rows(&spec.table_name, &field.name, literal)? / base)

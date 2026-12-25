@@ -24,7 +24,9 @@ fn source(table: &str, sf: f64, seed: u64) -> SampleTableSource {
 
 fn keys(table: &str, sf: f64, seed: u64, columns: &[usize]) -> Vec<Vec<ScalarValue>> {
     let source = source(table, sf, seed);
-    let (morsels, _) = source.plan_morsels(Some(columns), &[], 1024).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(columns), &[], 1024))
+        .unwrap();
     let mut rows = Vec::new();
     for morsel in morsels {
         for batch in source.read_morsel(&morsel, 1024).unwrap() {

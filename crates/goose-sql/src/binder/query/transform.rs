@@ -324,6 +324,7 @@ impl SqlBinder<'_> {
         goose_ir::plan::validate_unnest_fields(&schema, &arrays, &fields)
             .map_err(SqlError::from)?;
         Ok(LogicalPlan::Unnest {
+            mode: goose_ir::UnnestMode::Unnest,
             outer_on: None,
             input: Box::new(plan),
             exprs: arrays,

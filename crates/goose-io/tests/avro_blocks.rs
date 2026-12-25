@@ -83,7 +83,9 @@ fn exact_offsets_ignore_embedded_markers_and_preserve_repeated_projection() {
         block(&mut data, 2, &payload);
     }
     let source = local(&dir, &data);
-    let (splits, stats) = source.plan_morsels(Some(&[0, 0]), &[], 2).unwrap();
+    let (splits, stats) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0, 0]), &[], 2))
+        .unwrap();
     assert_eq!(splits.len(), 12);
     assert_eq!(stats.total_row_groups, 12);
     assert_eq!(stats.bytes_scanned, data.len() as u64);
@@ -99,7 +101,11 @@ fn exact_offsets_ignore_embedded_markers_and_preserve_repeated_projection() {
             vec![ScalarValue::Binary(vec![i as u8]); 2]
         );
     }
-    assert!(source.plan_morsels(Some(&[99]), &[], 1).is_err());
+    assert!(
+        source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[99]), &[], 1))
+            .is_err()
+    );
 }
 
 #[test]
@@ -110,7 +116,9 @@ fn early_stop_skips_later_corruption_but_full_scan_checks_every_marker() {
     block(&mut data, 1, &[0]);
     *data.last_mut().unwrap() ^= 1;
     let source = local(&dir, &data);
-    let (splits, _) = source.plan_morsels(None, &[], 10).unwrap();
+    let (splits, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 10))
+        .unwrap();
     assert_eq!(splits.len(), 1);
     let mut rows = 0;
     source
@@ -131,7 +139,9 @@ fn zero_width_file_budget_applies_to_late_splits_read_first() {
         block(&mut data, 1 << 20, &[]);
     }
     let source = local(&dir, &data);
-    let (splits, _) = source.plan_morsels(None, &[], 1).unwrap();
+    let (splits, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
+        .unwrap();
     assert_eq!(splits.len(), 5);
     let error = source.read_morsel(&splits[4], 4096).unwrap_err();
     assert!(error.to_string().contains("zero-width file"), "{error:?}");
@@ -151,7 +161,9 @@ fn repeated_blocks() -> Vec<u8> {
 }
 
 fn check_windows(source: &AvroTableSource) {
-    let (plan, _) = source.plan_local_morsels(None, &[], &[], 1, 4).unwrap();
+    let (plan, _) = source
+        .plan_local_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1).with_drivers(4))
+        .unwrap();
     let ScanMorsels::Deferred(cursor) = plan else {
         panic!("expected deferred Avro windows");
     };
@@ -261,7 +273,7 @@ fn bench_avro_blocks() {
     let start = fastant::Instant::now();
     let source = open(path);
     let (plan, _) = source
-        .plan_local_morsels(None, &[], &[], 32_768, 4)
+        .plan_local_morsels(goose_vector::ScanPlanRequest::new(None, &[], 32_768).with_drivers(4))
         .unwrap();
     let rows = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..4)

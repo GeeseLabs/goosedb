@@ -274,8 +274,16 @@ fn cached_bcol_scan_reads_only_surviving_projected_chunks() {
         right: Box::new(Expr::Literal(ScalarValue::Int64(768))),
         data_type: DataType::Boolean,
     };
-    let (_, all) = table.plan_morsels(None, &[], 1024).unwrap();
-    let (chosen, projected) = table.plan_morsels(Some(&[1]), &[filter], 1024).unwrap();
+    let (_, all) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
+    let (chosen, projected) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[1]),
+            &[filter],
+            1024,
+        ))
+        .unwrap();
     assert_eq!(projected.pruned_row_groups, 3);
     assert_eq!(chosen.len(), 1);
     assert_eq!(projected.bytes_scanned * 12, all.bytes_scanned);
@@ -426,7 +434,7 @@ fn worker_applies_custom_stage_location_policy_before_decoding() {
             encode_custom_stage_source("bcol", Some(location), &[], HttpUrlPolicy::default())
                 .unwrap();
         let error = provider
-            .decode_stage_source("bcol", &schema, &bytes, Vec::new())
+            .decode_stage_source("bcol", &schema, &bytes, Vec::new(), false)
             .err()
             .unwrap();
         assert_eq!(error.code, ErrorCode::AccessDenied);
@@ -461,7 +469,7 @@ fn worker_provider_registry_precedes_global_registry_and_can_fall_back() {
 
     let provider = IoStorageProvider::default().with_format_registry(registry.clone());
     let opened = provider
-        .decode_stage_source("table", &schema, &payload, Vec::new())
+        .decode_stage_source("table", &schema, &payload, Vec::new(), false)
         .unwrap();
     assert_eq!(
         opened
@@ -474,7 +482,7 @@ fn worker_provider_registry_precedes_global_registry_and_can_fall_back() {
 
     assert!(registry.unregister("bcol").is_some());
     let opened = provider
-        .decode_stage_source("table", &schema, &payload, Vec::new())
+        .decode_stage_source("table", &schema, &payload, Vec::new(), false)
         .unwrap();
     assert_eq!(
         opened

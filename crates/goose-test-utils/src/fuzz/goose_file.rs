@@ -137,7 +137,9 @@ fn read_all(file: exn::Result<GooseFile, IoError>) -> Depth {
         let _ = source.integer_bounds(&field.name);
         let _ = source.distinct_estimate(&field.name);
     }
-    if let Ok((morsels, _)) = source.plan_morsels(None, &[], BATCH_ROWS) {
+    if let Ok((morsels, _)) =
+        source.plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], BATCH_ROWS))
+    {
         for morsel in morsels.iter().take(MAX_MORSELS) {
             depth = Depth::Scanned;
             if let Ok(batches) = source.read_morsel(morsel, BATCH_ROWS) {
@@ -155,9 +157,11 @@ fn read_all(file: exn::Result<GooseFile, IoError>) -> Depth {
     if !schema.fields.is_empty() && schema.fields[0].data_type == DataType::Int64 {
         let filter = goose_ir::col(&schema.fields[0].name)
             .gt(Expr::Literal(ScalarValue::Int64(SEED_ROWS as i64 / 2)));
-        if let Ok((morsels, _)) =
-            source.plan_morsels(Some(&[0]), std::slice::from_ref(&filter), BATCH_ROWS)
-        {
+        if let Ok((morsels, _)) = source.plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0]),
+            std::slice::from_ref(&filter),
+            BATCH_ROWS,
+        )) {
             for morsel in morsels.iter().take(MAX_MORSELS) {
                 let _ = source.read_morsel(morsel, BATCH_ROWS);
             }

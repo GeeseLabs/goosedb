@@ -136,10 +136,6 @@ impl TableSource for GooseTableSource {
         spread.finish()
     }
 
-    fn row_count_upper_bound(&self) -> Option<u64> {
-        Some(self.total_rows)
-    }
-
     fn statistics_version(&self) -> Option<String> {
         let mut fp = crate::stats::StatsFingerprint::new("goose");
         fp.u64(self.total_rows);
@@ -326,11 +322,15 @@ impl TableSource for GooseTableSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_morsels_for_drivers(projection, filters, &[], morsel_size, 1)
+        self.plan_owned_stripes(
+            req.projection,
+            req.filters,
+            req.runtime_filters,
+            req.drivers.unwrap_or(1),
+            None,
+        )
     }
 
     fn supports_exact_filter(&self, expr: &Expr) -> bool {
@@ -347,42 +347,17 @@ impl TableSource for GooseTableSource {
         true
     }
 
-    fn plan_morsels_with_runtime_filters(
-        &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-    ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_morsels_for_drivers(projection, filters, runtime_filters, morsel_size, 1)
-    }
-
-    fn plan_morsels_for_drivers(
-        &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        _morsel_size: usize,
-        drivers: usize,
-    ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_owned_stripes(projection, filters, runtime_filters, drivers, None)
-    }
-
     /// Lists the stripes that the catalog's zone maps keep under the filters every worker
     /// holds, named by stripe ID and weighted by stored bytes, before any Bloom filter is
     /// read. Every worker holds the same catalog, so each derives the same listing.
     fn plan_worker_files(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
+        req: goose_vector::ScanPlanRequest<'_>,
         shared_filters: usize,
-        _morsel_size: usize,
-        drivers: usize,
         assign: &mut goose_vector::source::FileOwners<'_>,
     ) -> Result<Option<(Vec<IoMorsel>, ScanPlanStats)>, IoError> {
-        let shared = &runtime_filters[..shared_filters.min(runtime_filters.len())];
-        let mut zone_filters = filters.to_vec();
+        let shared = &req.runtime_filters[..shared_filters.min(req.runtime_filters.len())];
+        let mut zone_filters = req.filters.to_vec();
         zone_filters.extend(
             shared
                 .iter()
@@ -420,8 +395,13 @@ impl TableSource for GooseTableSource {
         for (&s_idx, &own) in listed.iter().zip(&owners) {
             owned[s_idx] = own;
         }
-        let (morsels, mut stats) =
-            self.plan_owned_stripes(projection, filters, runtime_filters, drivers, Some(&owned))?;
+        let (morsels, mut stats) = self.plan_owned_stripes(
+            req.projection,
+            req.filters,
+            req.runtime_filters,
+            req.drivers.unwrap_or(1),
+            Some(&owned),
+        )?;
         // The owner of the first listed stripe also reports the stripes pruned before listing.
         if owners[0] {
             let unlisted = self.pre_pruned + (num_stripes - listed.len());

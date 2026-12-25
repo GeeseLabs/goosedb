@@ -262,37 +262,65 @@ pub fn maybe_flush_active_query_cpu() {
     });
 }
 
+enum CpuRestore {
+    Unchanged,
+    Clear,
+    Restore(Ledger),
+}
+
 /// Restores the previous query when the pool executes a nested driver on this thread.
-pub struct QueryCpuScope(Option<Option<Ledger>>, std::marker::PhantomData<*mut ()>);
+pub struct QueryCpuScope {
+    restore: CpuRestore,
+    _nosend: std::marker::PhantomData<*mut ()>,
+}
+
 impl Drop for QueryCpuScope {
     fn drop(&mut self) {
-        if let Some(previous) = self.0.take() {
-            if let Some(current) = ACTIVE.take() {
-                finish(current);
+        match std::mem::replace(&mut self.restore, CpuRestore::Unchanged) {
+            CpuRestore::Unchanged => {}
+            CpuRestore::Clear => {
+                if let Some(current) = ACTIVE.take() {
+                    finish(current);
+                }
+                ACTIVE.set(None);
             }
-            ACTIVE.set(previous.and_then(begin));
+            CpuRestore::Restore(previous) => {
+                if let Some(current) = ACTIVE.take() {
+                    finish(current);
+                }
+                ACTIVE.set(begin(previous));
+            }
         }
     }
 }
 
 impl ScanByteBudget {
     pub fn enter_query_cpu(&self) -> QueryCpuScope {
-        let ledger = self.1.as_ref().map(|s| &s.cpu);
+        let ledger = self.progress.as_ref().map(|s| &s.cpu);
         let same = ACTIVE.with_borrow(|active| match (active, ledger) {
             (None, None) => true,
             (Some(old), Some(new)) => Arc::ptr_eq(&old.ledger, new),
             _ => false,
         });
         if same {
-            return QueryCpuScope(None, std::marker::PhantomData);
+            return QueryCpuScope {
+                restore: CpuRestore::Unchanged,
+                _nosend: std::marker::PhantomData,
+            };
         }
-        let previous = ACTIVE.take().map(finish);
+        let restore = match ACTIVE.take().map(finish) {
+            Some(previous) => CpuRestore::Restore(previous),
+            None => CpuRestore::Clear,
+        };
         ACTIVE.set(ledger.cloned().and_then(begin));
-        QueryCpuScope(Some(previous), std::marker::PhantomData)
+        QueryCpuScope {
+            restore,
+            _nosend: std::marker::PhantomData,
+        }
     }
 
     pub fn set_cpu_capacity(&self, capacity: usize) {
-        if let Some(s) = &self.1 {
+        if let Some(s) = &self.progress {
             let mut state = s.cpu.lock().expect("CPU ledger");
             state.capacity = capacity as u64;
             state.supported = goose_ir::GlobalContext::current()
@@ -302,7 +330,7 @@ impl ScanByteBudget {
     }
 
     pub fn set_cpu_workers(&self, workers: &[String]) {
-        if let Some(s) = &self.1 {
+        if let Some(s) = &self.progress {
             s.cpu.lock().expect("CPU ledger").workers = Some(
                 workers
                     .iter()
@@ -313,7 +341,7 @@ impl ScanByteBudget {
     }
 
     pub fn observe_worker_cpu(&self, addr: &str, usage: Option<(u64, u64)>) {
-        let Some(s) = &self.1 else { return };
+        let Some(s) = &self.progress else { return };
         let mut state = s.cpu.lock().expect("CPU ledger");
         if let Some(workers) = &mut state.workers {
             let sample = workers.entry(addr.to_owned()).or_default();
@@ -325,7 +353,7 @@ impl ScanByteBudget {
     }
 
     pub fn query_cpu(&self) -> Option<(u64, u64)> {
-        let state = self.1.as_ref()?.cpu.lock().expect("CPU ledger");
+        let state = self.progress.as_ref()?.cpu.lock().expect("CPU ledger");
         if let Some(workers) = &state.workers {
             if workers.is_empty() {
                 return None;
@@ -349,7 +377,7 @@ impl ScanByteBudget {
     /// Sums cumulative CPU observed from all reporting workers, even if some leased workers
     /// never reported or disconnected mid-query.
     pub fn observed_query_cpu(&self) -> Option<(u64, u64)> {
-        let state = self.1.as_ref()?.cpu.lock().expect("CPU ledger");
+        let state = self.progress.as_ref()?.cpu.lock().expect("CPU ledger");
         if let Some(workers) = &state.workers {
             let mut seen = false;
             let mut total = (0u64, 0u64);
@@ -369,7 +397,7 @@ impl ScanByteBudget {
     }
 
     pub fn query_thread_cpus(&self) -> Option<Vec<ThreadCpuSnapshot>> {
-        let state = self.1.as_ref()?.cpu.lock().expect("CPU ledger");
+        let state = self.progress.as_ref()?.cpu.lock().expect("CPU ledger");
         if state.workers.is_some() || !state.supported || state.capacity == 0 {
             return None;
         }

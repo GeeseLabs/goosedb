@@ -506,10 +506,9 @@ fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
     ] {
         let mut aggregate = WindowExpr { func, ..w.clone() };
         if future {
-            aggregate.frame = Some(WindowFrame {
-                units: WindowFrameUnits::Rows,
-                start: WindowFrameBound::CurrentRow,
-                end: WindowFrameBound::Following(1),
+            aggregate.frame = Some(WindowFrame::Rows {
+                start: FrameBound::CurrentRow,
+                end: FrameBound::Following(1),
             });
         }
         let windows = vec![

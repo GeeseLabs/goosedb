@@ -742,32 +742,14 @@ impl TableSource for IcebergDiffTableSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_diff_scan(projection, filters, &[], morsel_size)
-    }
-
-    fn plan_morsels_with_runtime_filters(
-        &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_diff_scan(projection, filters, runtime_filters, morsel_size)
-    }
-
-    fn plan_morsels_for_drivers(
-        &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-        _drivers: usize,
-    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_diff_scan(projection, filters, runtime_filters, morsel_size)
+        self.plan_diff_scan(
+            req.projection,
+            req.filters,
+            req.runtime_filters,
+            req.morsel_size,
+        )
     }
 
     fn read_morsel(

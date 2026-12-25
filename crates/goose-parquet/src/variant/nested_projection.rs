@@ -149,7 +149,7 @@ fn parse_filter(expr: &Expr, schema: &Schema, roots: &[TypePtr]) -> Option<Struc
     if cast.is_none() && !text {
         return None;
     }
-    let root = goose_ir::properties::direct_slot(column, schema)?;
+    let root = goose_ir::properties::column_slot(column, schema)?;
     if fields.is_empty() || !roots.get(root).is_some_and(|root| root.is_group()) {
         return None;
     }

@@ -133,7 +133,9 @@ fn row_locator_columns_and_puffin_byte_encoder() {
         .with_row_locator_columns("__file", "__pos")
         .unwrap();
     let mut rows = Vec::new();
-    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     for morsel in morsels {
         src.read_morsel_streaming(&morsel, 1024, 4 * 1024 * 1024, &mut |batch| {
             for r in 0..batch.num_rows {
@@ -176,7 +178,13 @@ fn row_locator_columns_and_puffin_byte_encoder() {
         data_type: DataType::Boolean,
     };
     let mut loc_only = Vec::new();
-    let (morsels, _) = src.plan_morsels(Some(&[2, 3]), &[filter], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[2, 3]),
+            &[filter],
+            1024,
+        ))
+        .unwrap();
     for morsel in morsels {
         src.read_morsel_streaming(&morsel, 1024, 4 * 1024 * 1024, &mut |batch| {
             for r in 0..batch.num_rows {
@@ -211,7 +219,9 @@ fn row_locator_columns_and_puffin_byte_encoder() {
         .with_row_locator_columns("__file", "__pos")
         .unwrap();
     let mut dv_rows = Vec::new();
-    let (morsels, _) = dv_src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = dv_src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     for morsel in morsels {
         dv_src
             .read_morsel_streaming(&morsel, 1024, 4 * 1024 * 1024, &mut |batch| {
@@ -275,7 +285,9 @@ fn scan_ids_and_locators(table_dir: &Path) -> Vec<(i64, String, i64)> {
         .with_row_locator_columns("__file", "__pos")
         .unwrap();
     let mut rows = Vec::new();
-    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     for morsel in morsels {
         src.read_morsel_streaming(&morsel, 1024, 4 * 1024 * 1024, &mut |batch| {
             for r in 0..batch.num_rows {

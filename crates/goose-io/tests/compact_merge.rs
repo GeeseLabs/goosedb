@@ -122,7 +122,9 @@ fn compact(root: &Path, memory: usize, rows: usize, verify: bool) -> u64 {
     if verify {
         let source =
             ParquetTableSource::open("out", vec![result.outputs[0].staged_path.clone()]).unwrap();
-        let (splits, _) = source.plan_morsels(None, &[], 8192).unwrap();
+        let (splits, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 8192))
+            .unwrap();
         let mut expected = (0..rows).filter(|&i| i != 1).collect::<Vec<_>>();
         expected.sort_by_key(|&i| key(i));
         let mut at = 0;

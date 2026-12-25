@@ -2027,7 +2027,6 @@ pub fn chunked_join(
             if let Some(writer) = next.as_mut() {
                 let bits = Vector::Flat(FlatVector::Boolean {
                     values: Bitmap::from_bools(&matches_buf),
-                    len: n,
                     nulls: None,
                 });
                 let b = RowVector::new(flag_schema.clone(), vec![bits])
@@ -2209,7 +2208,6 @@ fn build_mark_vector(matched: &[bool], unknown: Option<&[bool]>) -> Vector {
         None => Vector::Flat(FlatVector::Boolean {
             values: Bitmap::from_bools(matched),
             nulls: None,
-            len: n,
         }),
         Some(unk) => {
             let mut vals = MutableBitmap::with_capacity(n);
@@ -2231,7 +2229,6 @@ fn build_mark_vector(matched: &[bool], unknown: Option<&[bool]>) -> Vector {
             Vector::Flat(FlatVector::Boolean {
                 values: vals.freeze(),
                 nulls: any_null.then(|| nulls.freeze()),
-                len: n,
             })
         }
     }
@@ -2976,25 +2973,21 @@ pub fn chunked_subquery_join(
                     JoinType::LeftMark => vec![Vector::Flat(FlatVector::Boolean {
                         values: Bitmap::from_bools(&matched),
                         nulls: None,
-                        len: n,
                     })],
                     JoinType::LeftMarkIn => vec![
                         Vector::Flat(FlatVector::Boolean {
                             values: Bitmap::from_bools(&matched),
                             nulls: None,
-                            len: n,
                         }),
                         Vector::Flat(FlatVector::Boolean {
                             values: Bitmap::from_bools(unknown.as_deref().unwrap()),
                             nulls: None,
-                            len: n,
                         }),
                     ],
                     JoinType::Single => vec![
                         Vector::Flat(FlatVector::Boolean {
                             values: Bitmap::from_bools(&matched),
                             nulls: None,
-                            len: n,
                         }),
                         merged_single.unwrap(),
                     ],

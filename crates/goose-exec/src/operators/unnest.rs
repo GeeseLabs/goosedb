@@ -22,6 +22,7 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::UnnestMode;
 use goose_ir::VariantBuilder;
 use goose_ir::hash::TableMap;
 use goose_ir::hash::TableSet;
@@ -46,6 +47,7 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 
 pub struct UnnestOp {
+    mode: UnnestMode,
     outer_on: Option<Expr>,
     exprs: Vec<Expr>,
     fields: Vec<Field>,
@@ -67,6 +69,7 @@ impl UnnestOp {
         pool: Option<Arc<MemoryPool>>,
     ) -> Self {
         Self {
+            mode: UnnestMode::Unnest,
             outer_on,
             exprs,
             fields,
@@ -80,6 +83,7 @@ impl UnnestOp {
     }
 
     pub fn new_compiled(
+        mode: UnnestMode,
         outer_on: Option<Expr>,
         exprs: Vec<Expr>,
         fields: Vec<Field>,
@@ -97,6 +101,7 @@ impl UnnestOp {
             .filter(|on| !matches!(on, Expr::Literal(ScalarValue::Boolean(true))))
             .and_then(|on| ExprCompiler::compile_filter_arc(on, Arc::clone(&out_arc), None).ok());
         Self {
+            mode,
             outer_on,
             exprs,
             fields,
@@ -177,7 +182,7 @@ impl UnnestOp {
             .collect::<exn::Result<Vec<_>, ExecError>>()?;
         let schema = self.output_schema_for(&batch.schema);
         let mut charge = MemoryReservation::new(self.pool.clone(), "UnnestExec");
-        if goose_ir::plan::is_flatten_unnest(&self.exprs, &self.fields) {
+        if self.mode == UnnestMode::Flatten {
             self.process_flatten(&batch, &vectors[0], &schema, &mut charge, &mut emit)?;
             self.metrics
                 .add_wall_ns(started.elapsed().as_nanos() as u64);

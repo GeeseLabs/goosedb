@@ -636,9 +636,7 @@ fn c_query_reports_a_panicking_table_source() {
         }
         fn plan_morsels(
             &self,
-            _: Option<&[usize]>,
-            _: &[goose_ir::Expr],
-            _: usize,
+            _: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<goose_io::IoMorsel>, goose_io::ScanPlanStats), goose_io::IoError>
         {
             unreachable!()
@@ -702,7 +700,6 @@ fn eager_execution_leaves_progress_and_other_sessions_available() {
     use goose_io::ScanPlanStats;
     use goose_io::TableSource;
     use goose_ir::DataType;
-    use goose_ir::Expr;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
@@ -730,11 +727,9 @@ fn eager_execution_leaves_progress_and_other_sessions_available() {
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            morsel_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
-            self.inner.plan_morsels(projection, filters, morsel_size)
+            self.inner.plan_morsels(req)
         }
         fn read_morsel(
             &self,
@@ -1178,7 +1173,6 @@ fn c_zero_init_db_options_permits_local_paths_and_arrow_stream_is_lazy_cancellab
     use goose_io::TableSource;
     use goose_io::workspace::TrustPosture;
     use goose_ir::DataType;
-    use goose_ir::Expr;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
@@ -1246,11 +1240,9 @@ fn c_zero_init_db_options_permits_local_paths_and_arrow_stream_is_lazy_cancellab
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            morsel_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
-            self.inner.plan_morsels(projection, filters, morsel_size)
+            self.inner.plan_morsels(req)
         }
         fn read_morsel(
             &self,
@@ -1420,7 +1412,6 @@ fn query_options_support_explicit_cancel_epoch_table_bindings_and_timeouts() {
     use goose_io::ScanPlanStats;
     use goose_io::TableSource;
     use goose_ir::DataType;
-    use goose_ir::Expr;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
@@ -1789,11 +1780,9 @@ fn query_options_support_explicit_cancel_epoch_table_bindings_and_timeouts() {
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            morsel_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
-            self.inner.plan_morsels(projection, filters, morsel_size)
+            self.inner.plan_morsels(req)
         }
         fn read_morsel(
             &self,

@@ -808,11 +808,9 @@ impl TableSource for UnversionedSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[goose_ir::Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats), IoError> {
-        self.inner.plan_morsels(projection, filters, morsel_size)
+        self.inner.plan_morsels(req)
     }
 
     fn read_morsel(

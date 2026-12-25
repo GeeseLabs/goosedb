@@ -426,7 +426,9 @@ fn parquet_endpoints_report_unsupported_columns_of_empty_files() {
     write_groups(&text, &[vec![("s", strings)]], default_props());
 
     let table = ParquetTableSource::open("t", vec![bson, text]).unwrap();
-    let scan = table.plan_morsels(None, &[], 32).unwrap_err();
+    let scan = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 32))
+        .unwrap_err();
     assert_eq!(scan.code, ErrorCode::DataCorruption);
     let error = table
         .exact_column_endpoints("s", &|| Ok(()), &mut |_| true)
@@ -731,7 +733,9 @@ fn parquet_endpoints_never_prove_nested_columns() {
     assert_eq!(endpoints(&table, "payload"), None);
     assert_eq!(endpoints(&table, "k"), int_range(1, 2));
     // The structures themselves are not NULL.
-    let (morsels, _) = table.plan_morsels(Some(&[1]), &[], 32).unwrap();
+    let (morsels, _) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[1]), &[], 32))
+        .unwrap();
     let rows = table.read_morsel(&morsels[0], 32).unwrap();
     assert!(!rows[0].get_row(0)[0].is_null());
     std::fs::remove_dir_all(dir).unwrap();

@@ -278,7 +278,7 @@ fn standalone_worker_defaults_to_confined_empty_local_roots() {
         None,
         goose_io::LocationPolicy::confined(Vec::new()),
     );
-    let err = match provider.decode_stage_source("secret", &schema, &payload, Vec::new()) {
+    let err = match provider.decode_stage_source("secret", &schema, &payload, Vec::new(), false) {
         Ok(_) => panic!("confined worker storage provider must reject host local file stage scan"),
         Err(err) => err,
     };

@@ -112,7 +112,9 @@ fn save_local_metadata(table_dir: &Path, ver: u64, meta: &IcebergTableMetadata) 
 }
 
 fn scan_table_rows(src: &dyn TableSource) -> Vec<Vec<ScalarValue>> {
-    let (morsels, _) = src.plan_morsels(None, &[], 4096).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
+        .unwrap();
     let mut rows = Vec::new();
     for m in &morsels {
         for batch in src.read_morsel(m, 4096).unwrap() {
@@ -551,7 +553,9 @@ fn surviving_file_puffin_dv_delta_prunes_disjoint_rgs_and_rejects_non_monotonic(
     assert_eq!(d12.deleted_file_count(), 0);
     assert_eq!(d12.surviving_delta_delete_file_count(), 1);
 
-    let (morsels, plan_stats) = d12.plan_morsels(None, &[], 4096).unwrap();
+    let (morsels, plan_stats) = d12
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
+        .unwrap();
     assert_eq!(plan_stats.total_row_groups, 3);
     assert_eq!(
         plan_stats.pruned_row_groups, 2,
@@ -593,7 +597,9 @@ fn surviving_file_puffin_dv_delta_prunes_disjoint_rgs_and_rejects_non_monotonic(
             goose_ir::lit(-1_i64),
         ),
     ];
-    let (filt_morsels, _) = d12.plan_morsels(None, &filter_exprs, 64).unwrap();
+    let (filt_morsels, _) = d12
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filter_exprs, 64))
+        .unwrap();
     let mut filt_rows = Vec::new();
     for m in &filt_morsels {
         for b in d12.read_morsel(m, 64).unwrap() {
@@ -893,7 +899,7 @@ fn cross_snapshot_schema_evolution_by_field_id_and_incompatible_fail_closed() {
     let d23 =
         IcebergDiffTableSource::open_local("evo23", &table_dir, Some(102), Some(103)).unwrap();
     let err = d23
-        .plan_morsels(None, &[], 4096)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
         .expect_err("incompatible cross-snapshot field_id type change must fail closed");
     assert_ne!(err.code, ErrorCode::Internal);
 }

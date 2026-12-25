@@ -126,7 +126,11 @@ fn test_sink_file_rolling_hive_partitions_append_and_error_cleanup() {
         Some(1_602)
     );
     let (m93, stats93) = src
-        .plan_morsels(None, &[col("d_year").eq(lit(1993_i32))], 1024)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[col("d_year").eq(lit(1993_i32))],
+            1024,
+        ))
         .unwrap();
     assert!(stats93.pruned_files > 0);
     let rows93: usize = m93
@@ -205,7 +209,9 @@ fn test_iceberg_v3_sink_overwrite_append_timetravel_and_deletion_vectors() {
 
     let count_iceberg_rows = |tbl: &std::path::Path, snap: Option<i64>| -> usize {
         let src = IcebergTableSource::open("orders", tbl, snap).unwrap();
-        let (morsels, _) = src.plan_morsels(None, &[], 512).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 512))
+            .unwrap();
         morsels
             .iter()
             .flat_map(|m| src.read_morsel(m, 128).unwrap())
@@ -266,7 +272,11 @@ fn test_iceberg_v3_sink_overwrite_append_timetravel_and_deletion_vectors() {
     assert_eq!(src_v3.format_version(), 3);
     assert_eq!(src_v3.next_row_id(), Some(500));
     let (_, stats) = src_v3
-        .plan_morsels(None, &[col("id").gte(lit(300_i64))], 512)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[col("id").gte(lit(300_i64))],
+            512,
+        ))
         .unwrap();
     assert_eq!(stats.total_files, 2);
     assert_eq!(stats.pruned_files, 1);
@@ -301,7 +311,9 @@ fn test_iceberg_v3_sink_overwrite_append_timetravel_and_deletion_vectors() {
     assert_eq!(dv_src.format_version(), 3);
     assert_eq!(dv_src.delete_file_count(), 1);
     assert_eq!(dv_src.next_row_id(), Some(6_000));
-    let (dv_morsels, _) = dv_src.plan_morsels(Some(&[0]), &[], 2_048).unwrap();
+    let (dv_morsels, _) = dv_src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 2_048))
+        .unwrap();
     let mut surviving_ids = Vec::new();
     for m in &dv_morsels {
         for b in dv_src.read_morsel(m, 512).unwrap() {
@@ -351,7 +363,13 @@ fn test_iceberg_v2_partition_bounds_pruning_and_pos_deletes() {
         col("shipdate").gte(lit(d94_start)),
         col("shipdate").lt(lit(d95_start)),
     ];
-    let (morsels, stats) = ice.plan_morsels(Some(&[0, 3]), &filters, 1000).unwrap();
+    let (morsels, stats) = ice
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0, 3]),
+            &filters,
+            1000,
+        ))
+        .unwrap();
     assert_eq!(stats.total_files, 3);
     assert_eq!(stats.pruned_files, 2);
     assert_eq!(morsels.len(), 1);
@@ -365,11 +383,9 @@ fn test_iceberg_v2_partition_bounds_pruning_and_pos_deletes() {
     assert!(ice.supports_exact_runtime_filter(&rf));
     for projection in [&[1][..], &[][..]] {
         let (morsels, _) = ice
-            .plan_morsels_with_runtime_filters(
-                Some(projection),
-                &filters,
-                std::slice::from_ref(&rf),
-                32,
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(Some(projection), &filters, 32)
+                    .with_runtime_filters(std::slice::from_ref(&rf)),
             )
             .unwrap();
         let mut rows = 0;

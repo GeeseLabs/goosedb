@@ -112,17 +112,17 @@ impl TableSource for ProvenSource {
     }
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         self.plans.fetch_add(1, Ordering::Relaxed);
         if let Some(corrupt) = self.corrupt
-            && projection.is_none_or(|columns| columns.contains(&corrupt))
+            && req
+                .projection
+                .is_none_or(|columns| columns.contains(&corrupt))
         {
             exn::bail!(IoError::data_corruption("Unsupported column type"));
         }
-        self.inner.plan_morsels(projection, filters, morsel_size)
+        self.inner.plan_morsels(req)
     }
     fn read_morsel(
         &self,

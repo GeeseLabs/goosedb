@@ -919,8 +919,9 @@ fn try_build_typed_exact_rf(
             .sum::<usize>();
         let distinct = match &rf.kind {
             RuntimeFilterKind::Empty => 0,
-            RuntimeFilterKind::Int64 {
-                exact_bitset: Some(set),
+            RuntimeFilterKind::Int {
+                width: goose_vector::IntFilterWidth::Int64,
+                membership: goose_vector::IntMembership::Exact(set),
                 ..
             } => set.cardinality(),
             _ => {

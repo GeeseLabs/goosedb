@@ -38,13 +38,16 @@ impl TableSource for Stats {
         &self.0
     }
     fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
-        Some(goose_ir::stats::Estimate::Exact {
+        Some(goose_ir::stats::Estimate::Point {
             value: 1_000_000,
             source: goose_ir::stats::Provenance::Unspecified,
         })
     }
-    fn estimated_distinct_count(&self, col: &str) -> Option<u64> {
-        (col == "k").then_some(100)
+    fn distinct_estimate(&self, col: &str) -> Option<goose_ir::stats::Estimate<u64>> {
+        (col == "k").then_some(goose_ir::stats::Estimate::Point {
+            value: 100,
+            source: goose_ir::stats::Provenance::Unspecified,
+        })
     }
     fn estimated_equality_rows(&self, col: &str, value: &ScalarValue) -> Option<f64> {
         (col == "status" && *value == ScalarValue::Int64(1)).then_some(400_000.)
@@ -54,9 +57,7 @@ impl TableSource for Stats {
     }
     fn plan_morsels(
         &self,
-        _: Option<&[usize]>,
-        _: &[Expr],
-        _: usize,
+        _: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
         unreachable!()
     }
@@ -1426,9 +1427,7 @@ fn orients_local_builds_by_outer_cost_and_inner_memory_pressure() {
         }
         fn plan_morsels(
             &self,
-            _: Option<&[usize]>,
-            _: &[Expr],
-            _: usize,
+            _: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
             unreachable!()
         }
@@ -2364,8 +2363,14 @@ impl TableSource for MockTable {
             source: goose_ir::stats::Provenance::Unspecified,
         })
     }
-    fn estimated_distinct_count(&self, col: &str) -> Option<u64> {
-        self.ndvs.iter().find(|(c, _)| *c == col).map(|(_, n)| *n)
+    fn distinct_estimate(&self, col: &str) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.ndvs
+            .iter()
+            .find(|(c, _)| *c == col)
+            .map(|(_, n)| goose_ir::stats::Estimate::Point {
+                value: *n,
+                source: goose_ir::stats::Provenance::Unspecified,
+            })
     }
     fn estimated_equality_rows(&self, col: &str, _: &ScalarValue) -> Option<f64> {
         self.eq_rows
@@ -2378,9 +2383,7 @@ impl TableSource for MockTable {
     }
     fn plan_morsels(
         &self,
-        _: Option<&[usize]>,
-        _: &[Expr],
-        _: usize,
+        _: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
         unreachable!()
     }

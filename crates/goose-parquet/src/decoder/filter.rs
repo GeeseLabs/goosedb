@@ -1822,7 +1822,7 @@ fn filter_column_morsel_from_chunk(
                         let count = d_sel.active_count();
                         let dict_len = d_sel.len();
                         let single = (count == 1)
-                            .then(|| d_sel.as_bitmap().and_then(|b| b.iter_set_bits().next()))
+                            .then(|| d_sel.bitmap().and_then(|b| b.iter_set_bits().next()))
                             .flatten();
                         let selected = |id: u32| {
                             single.map_or_else(
@@ -1833,8 +1833,8 @@ fn filter_column_morsel_from_chunk(
                         let has_dense_words = count > 0
                             && count < dict_len
                             && page_active.is_none()
-                            && d_sel.as_bitmap().is_some();
-                        if has_dense_words && let Some(bm) = d_sel.as_bitmap() {
+                            && d_sel.bitmap().is_some();
+                        if has_dense_words && let Some(bm) = d_sel.bitmap() {
                             let nw = bm.num_words();
                             scratch.dict_pass_words.clear();
                             scratch.dict_pass_words.reserve(nw);

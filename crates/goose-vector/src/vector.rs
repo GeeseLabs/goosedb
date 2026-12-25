@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod concat;
 pub mod flat;
 pub mod string_view;
+mod variant;
 
 use std::sync::Arc;
 
@@ -21,15 +23,15 @@ pub use flat::FlatVector;
 pub(crate) use flat::take_aligned;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
-use goose_ir::VariantBuilder;
 use goose_ir::VariantRef;
-use goose_ir::hash::TableMap;
 pub use string_view::BinaryView;
 pub use string_view::BinaryViewBuilder;
 pub use string_view::StringBuffer;
 pub use string_view::StringView;
 pub use string_view::StringViewBuilder;
 use string_view::checked_vector_u32;
+pub use variant::VariantSlice;
+pub use variant::VariantVectorBuilder;
 
 use crate::VectorError;
 use crate::bitmap::Bitmap;
@@ -37,241 +39,6 @@ use crate::bitmap::MutableBitmap;
 use crate::bitmap::combine_nulls;
 use crate::buffer::AlignedBuffer;
 use crate::buffer::MutableBuffer;
-
-/// 8-byte `(offset, len)` pointer into a flat `Variant` binary arena.
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct VariantSlice {
-    pub offset: u32,
-    pub len: u32,
-}
-
-impl VariantSlice {
-    #[inline]
-    pub fn as_bytes<'a>(&self, arena: &'a [u8]) -> &'a [u8] {
-        let start = self.offset as usize;
-        let end = start + self.len as usize;
-        &arena[start..end]
-    }
-
-    #[inline]
-    pub fn as_variant<'a>(&self, arena: &'a [u8]) -> VariantRef<'a> {
-        VariantRef::from_bytes(self.as_bytes(arena))
-            .expect("VariantSlice bytes must be valid Variant binary")
-    }
-}
-
-/// Columnar arena builder for `FlatVector::Variant`.
-pub struct VariantVectorBuilder {
-    slices: MutableBuffer<VariantSlice>,
-    arena: Vec<u8>,
-    scratch: Option<crate::eval_memory::EvalScratchGuard>,
-    row: crate::eval_memory::EvalScratchGuard,
-    null_error: Option<exn::Exn<VectorError>>,
-    nulls: MutableBitmap,
-    has_nulls: bool,
-}
-
-impl VariantVectorBuilder {
-    pub fn allocated_bytes(&self) -> usize {
-        self.slices.capacity() * std::mem::size_of::<VariantSlice>()
-            + self.nulls.allocated_bytes()
-            + self.arena.capacity()
-    }
-
-    pub fn with_capacity(num_items: usize) -> Self {
-        Self::with_capacity_and_bytes(num_items, num_items.saturating_mul(16))
-    }
-
-    pub fn try_with_capacity(num_items: usize) -> exn::Result<Self, VectorError> {
-        if !crate::eval_memory::is_active() {
-            return Ok(Self::with_capacity(num_items));
-        }
-        crate::eval_memory::try_reserve_eval_bytes(
-            num_items
-                .saturating_mul(size_of::<VariantSlice>())
-                .saturating_add(num_items.div_ceil(64) * 8),
-        )?;
-        let mut builder = Self::with_capacity_and_bytes(num_items, 0);
-        builder.scratch = Some(Default::default());
-        Ok(builder)
-    }
-
-    pub fn with_capacity_and_bytes(num_items: usize, arena_bytes: usize) -> Self {
-        Self {
-            slices: MutableBuffer::with_capacity(num_items),
-            arena: Vec::with_capacity(arena_bytes),
-            scratch: None,
-            row: Default::default(),
-            null_error: None,
-            nulls: MutableBitmap::with_capacity(num_items),
-            has_nulls: false,
-        }
-    }
-
-    /// Admit reusable row workspace before populating a VariantBuilder. Allow
-    /// for geometric payload growth, container entries and object sorting.
-    pub fn try_reserve_row(
-        &mut self,
-        payload: usize,
-        entries: usize,
-    ) -> exn::Result<(), VectorError> {
-        if self.scratch.is_some() {
-            self.row
-                .try_reserve_total(Self::row_workspace(payload, entries))?;
-        }
-        Ok(())
-    }
-
-    pub fn row_workspace(payload: usize, entries: usize) -> usize {
-        payload
-            .saturating_mul(4)
-            .saturating_add(entries.saturating_mul(128))
-            .saturating_add(256)
-    }
-
-    pub fn try_append_variant_bytes(&mut self, bytes: &[u8]) -> exn::Result<(), VectorError> {
-        let offset = checked_vector_u32(self.arena.len(), "Variant arena")?;
-        let len = checked_vector_u32(bytes.len(), "Variant payload")?;
-        offset
-            .checked_add(len)
-            .ok_or_else(|| VectorError::overflow("Variant arena exceeds 32-bit size limit"))?;
-        if let Some(guard) = &mut self.scratch {
-            let needed = self.arena.len() + bytes.len();
-            if needed > self.arena.capacity() {
-                let target = needed.max(self.arena.capacity().saturating_mul(2));
-                guard.try_reserve_total(target)?;
-                self.arena
-                    .try_reserve_exact(target - self.arena.len())
-                    .map_err(|_| VectorError::overflow("Could not reserve Variant arena"))?;
-            }
-        } else {
-            self.arena
-                .try_reserve(bytes.len())
-                .map_err(|_| VectorError::overflow("Could not reserve Variant arena"))?;
-        }
-        self.try_reserve_slot()?;
-        self.arena.extend_from_slice(bytes);
-        self.slices.push(VariantSlice { offset, len });
-        self.nulls.push(true);
-        Ok(())
-    }
-
-    pub fn try_append_variant(&mut self, value: VariantRef<'_>) -> exn::Result<(), VectorError> {
-        self.try_reserve_row(value.encoded_size_upper_bound(), 1)?;
-        let mut builder = VariantBuilder::new();
-        builder.add_value(value).map_err(VectorError::from)?;
-        self.try_append_builder(&mut builder)
-    }
-
-    pub fn try_append_value(
-        &mut self,
-        value: &goose_ir::VariantValue,
-    ) -> exn::Result<(), VectorError> {
-        self.try_append_variant_bytes(value.as_bytes())
-    }
-
-    /// Finalizes a reusable builder directly into the vector arena.
-    pub fn try_append_builder(
-        &mut self,
-        builder: &mut VariantBuilder,
-    ) -> exn::Result<(), VectorError> {
-        let offset = checked_vector_u32(self.arena.len(), "Variant arena")?;
-        if self.scratch.is_some() {
-            // Admit a single finalized row before growing the shared arena.
-            self.row.try_reserve_total(
-                builder
-                    .allocated_bytes()
-                    .saturating_mul(2)
-                    .saturating_add(8),
-            )?;
-            let bytes = builder.finish_into_vec().map_err(VectorError::from)?;
-            return self.try_append_variant_bytes(&bytes);
-        }
-        let initial = self.arena.len();
-        let result = builder
-            .finish_append_to(&mut self.arena)
-            .map_err(|error| exn::Exn::new(VectorError::from(error)))
-            .and_then(|written| {
-                let len = checked_vector_u32(written, "Variant payload")?;
-                offset.checked_add(len).ok_or_else(|| {
-                    VectorError::overflow("Variant arena exceeds 32-bit size limit")
-                })?;
-                Ok(len)
-            });
-        let len = match result {
-            Ok(len) => len,
-            Err(error) => {
-                self.arena.truncate(initial);
-                return Err(error);
-            }
-        };
-        self.slices.push(VariantSlice { offset, len });
-        self.nulls.push(true);
-        Ok(())
-    }
-
-    fn try_reserve_slot(&self) -> exn::Result<(), VectorError> {
-        if self.scratch.is_some() {
-            crate::eval_memory::try_reserve_eval_bytes(
-                self.slices
-                    .push_growth_bytes()
-                    .saturating_add(self.nulls.push_growth_bytes()),
-            )?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    pub fn append_null(&mut self) {
-        // Preserve the infallible append API and surface failed admission at try_finish.
-        if self.null_error.is_some() {
-            return;
-        }
-        if let Err(err) = self.try_reserve_slot() {
-            self.null_error = Some(err);
-            return;
-        }
-        self.has_nulls = true;
-        self.slices.push(VariantSlice::default());
-        self.nulls.push(false);
-    }
-
-    pub fn truncate(&mut self, len: usize) {
-        if len >= self.slices.len() {
-            return;
-        }
-        // Empty slices represent SQL NULL and carry no arena offset.
-        if let Some(first) = self.slices.as_slice()[len..].iter().find(|s| s.len != 0) {
-            self.arena.truncate(first.offset as usize);
-        }
-        self.slices.resize(len, VariantSlice::default());
-        self.nulls.truncate(len);
-    }
-
-    pub fn try_finish(self) -> exn::Result<FlatVector, VectorError> {
-        if let Some(err) = self.null_error {
-            return Err(err);
-        }
-        // The temporary Vec stays charged until its aligned copy is complete.
-        crate::eval_memory::try_reserve_eval_bytes(self.arena.len())?;
-        Ok(self.finish())
-    }
-
-    pub fn finish(self) -> FlatVector {
-        assert!(self.null_error.is_none(), "Variant null allocation failed");
-        let nulls = if self.has_nulls {
-            Some(self.nulls.freeze())
-        } else {
-            None
-        };
-        FlatVector::Variant {
-            slices: self.slices.freeze(),
-            arena: AlignedBuffer::from_slice(&self.arena),
-            nulls,
-        }
-    }
-}
 
 #[derive(Clone, Debug)]
 enum ConstantValue {
@@ -567,7 +334,7 @@ impl Vector {
 
     /// Visits the backing allocations retained by this vector.
     pub fn visit_allocations(&self, visit: &mut impl FnMut(usize, usize)) {
-        self.visit_backing::<false>(visit);
+        self.visit_backing_classified(false, &mut |id, bytes, _| visit(id, bytes));
     }
 
     /// Visits the backing allocations retained by this vector, reporting whether each
@@ -613,47 +380,6 @@ impl Vector {
                 d.values.visit_backing_classified(values_exclusive, visit);
             }
             Vector::Flat(f) => f.visit_backing_classified(parent_exclusive, visit),
-        }
-    }
-
-    pub(crate) fn visit_backing<const EXCLUSIVE: bool>(
-        &self,
-        visit: &mut impl FnMut(usize, usize),
-    ) {
-        match self {
-            Vector::Constant(c) => {
-                if !EXCLUSIVE || c.storage.is_exclusively_owned() {
-                    match c.value() {
-                        ScalarValue::Utf8(s) => {
-                            if s.capacity() > 0 {
-                                visit(s.as_ptr() as usize, s.capacity());
-                            }
-                        }
-                        ScalarValue::Binary(b) => {
-                            if b.capacity() > 0 {
-                                visit(b.as_ptr() as usize, b.capacity());
-                            }
-                        }
-                        ScalarValue::Variant(v) if !EXCLUSIVE => {
-                            let b = v.as_bytes();
-                            if !b.is_empty() {
-                                visit(b.as_ptr() as usize, b.len());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Vector::Dictionary(d) => {
-                d.indices.visit_backing::<EXCLUSIVE>(visit);
-                if let Some(n) = &d.nulls {
-                    n.visit_backing::<EXCLUSIVE>(visit);
-                }
-                if !EXCLUSIVE || Arc::strong_count(&d.values) == 1 {
-                    d.values.visit_backing::<EXCLUSIVE>(visit);
-                }
-            }
-            Vector::Flat(f) => f.visit_backing::<EXCLUSIVE>(visit),
         }
     }
 
@@ -1008,11 +734,7 @@ impl Vector {
     }
 
     /// Gather expression inputs without copying the payload of a broadcast.
-    pub fn gather_with_indices(
-        &self,
-        rows: &[u32],
-        _zeros: &mut Option<AlignedBuffer<u32>>,
-    ) -> exn::Result<Self, VectorError> {
+    pub fn gather_with_indices(&self, rows: &[u32]) -> exn::Result<Self, VectorError> {
         let n = rows.len();
         let width = match self {
             Self::Constant(c) => {
@@ -1313,7 +1035,6 @@ impl Vector {
                             DataType::Boolean => FlatVector::Boolean {
                                 values: Bitmap::new_all_unset(len),
                                 nulls,
-                                len,
                             },
                             #(
                                 DataType::Kind => FlatVector::Kind {
@@ -1359,7 +1080,6 @@ impl Vector {
                                 Bitmap::new_all_unset(len)
                             },
                             nulls: None,
-                            len,
                         },
                         #(
                             ScalarValue::Var(v) => FlatVector::Var {
@@ -1533,7 +1253,6 @@ impl Vector {
                         Bitmap::new_all_unset(len)
                     },
                     nulls: Some(mask.clone()),
-                    len,
                 })
             }
             Self::Constant(c) => {
@@ -1553,476 +1272,6 @@ impl Vector {
 
     pub fn new_null(data_type: DataType, len: usize) -> Self {
         Vector::Constant(ConstantVector::new(ScalarValue::Null(data_type), len))
-    }
-
-    pub fn from_scalars(
-        data_type: &DataType,
-        scalars: &[ScalarValue],
-    ) -> exn::Result<Self, VectorError> {
-        if crate::eval_memory::is_active() {
-            match data_type {
-                DataType::Utf8 => {
-                    let mut builder = crate::StringViewBuilder::try_with_capacity(scalars.len())?;
-                    for scalar in scalars {
-                        match scalar {
-                            ScalarValue::Null(_) => builder.append_null(),
-                            ScalarValue::Utf8(s) => builder.try_append_str(s)?,
-                            other => {
-                                return Err(VectorError::type_mismatch(format!(
-                                    "Expected Utf8 scalar, got {other:?}"
-                                ))
-                                .into());
-                            }
-                        }
-                    }
-                    return Ok(Vector::Flat(builder.finish()));
-                }
-                DataType::Binary => {
-                    let mut builder = crate::BinaryViewBuilder::try_with_capacity(scalars.len())?;
-                    for scalar in scalars {
-                        match scalar {
-                            ScalarValue::Null(_) => builder.append_null(),
-                            ScalarValue::Binary(b) => builder.try_append(b)?,
-                            other => {
-                                return Err(VectorError::type_mismatch(format!(
-                                    "Expected Binary scalar, got {other:?}"
-                                ))
-                                .into());
-                            }
-                        }
-                    }
-                    return Ok(Vector::Flat(builder.finish()));
-                }
-                DataType::Variant => {
-                    let mut bytes = 0usize;
-                    let mut has_nulls = false;
-                    for scalar in scalars {
-                        match scalar {
-                            ScalarValue::Null(_) => has_nulls = true,
-                            ScalarValue::Variant(v) => {
-                                bytes = bytes.saturating_add(v.as_bytes().len())
-                            }
-                            _ => exn::bail!(VectorError::type_mismatch("Expected Variant scalar")),
-                        }
-                    }
-                    checked_vector_u32(bytes, "Variant arena")?;
-                    let n = scalars.len();
-                    let null_bytes = if has_nulls { n.div_ceil(8) } else { 0 };
-                    crate::eval_memory::try_reserve_eval_bytes(
-                        n.saturating_mul(size_of::<VariantSlice>())
-                            .saturating_add(bytes)
-                            .saturating_add(null_bytes),
-                    )?;
-                    let mut arena = MutableBuffer::with_capacity(bytes);
-                    let mut nulls = has_nulls.then(|| MutableBitmap::new_all_unset(n));
-                    let slices = AlignedBuffer::from_fn(n, |i| {
-                        let ScalarValue::Variant(value) = &scalars[i] else {
-                            return VariantSlice::default();
-                        };
-                        if let Some(valid) = &mut nulls {
-                            valid.set(i);
-                        }
-                        let slice = VariantSlice {
-                            offset: arena.len() as u32,
-                            len: value.as_bytes().len() as u32,
-                        };
-                        arena.extend_from_slice(value.as_bytes());
-                        slice
-                    });
-                    return Ok(Vector::Flat(FlatVector::Variant {
-                        slices,
-                        arena: arena.freeze(),
-                        nulls: nulls.map(MutableBitmap::freeze),
-                    }));
-                }
-                _ => {
-                    let n = scalars.len();
-                    let values = match data_type {
-                        DataType::Null => n.saturating_mul(size_of::<StringView>()),
-                        DataType::Boolean => n.div_ceil(8),
-                        _ => n.saturating_mul(data_type.nominal_byte_width()),
-                    };
-                    crate::eval_memory::try_reserve_eval_bytes(
-                        values.saturating_add(n.div_ceil(8)),
-                    )?;
-                }
-            }
-        }
-        // A materialized input already knows its payload length. Reserving these slabs
-        // exactly avoids charging unused capacity to a subsequent bounded operator.
-        let bytes = match data_type {
-            DataType::Utf8 => scalars
-                .iter()
-                .filter_map(|s| match s {
-                    ScalarValue::Utf8(s) if s.len() > StringView::INLINE_MAX => Some(s.len()),
-                    _ => None,
-                })
-                .sum(),
-            DataType::Binary => scalars
-                .iter()
-                .filter_map(|s| match s {
-                    ScalarValue::Binary(s) if s.len() > StringView::INLINE_MAX => Some(s.len()),
-                    _ => None,
-                })
-                .sum(),
-            _ => 0,
-        };
-        let mut builder = crate::ColumnBuilder::with_byte_capacity(
-            data_type,
-            scalars.len(),
-            bytes.min(1024 * 1024),
-        );
-        for scalar in scalars {
-            builder.append_scalar(scalar)?;
-        }
-        Ok(builder.finish())
-    }
-
-    /// Concat multiple vectors of the same DataType, preserving an identical `Vector::Constant`
-    /// or a shared `Vector::Dictionary` when every non-empty input qualifies.
-    pub fn concat(data_type: &DataType, vectors: &[&Vector]) -> exn::Result<Vector, VectorError> {
-        let total_len: usize = vectors.iter().map(|v| v.len()).sum();
-        if total_len == 0 {
-            return Ok(Vector::new_null(data_type.clone(), 0));
-        }
-        // Fast path: when all non-empty inputs are Constant vectors with the exact same
-        // type and bit-identical scalar value, return a single Constant vector without allocating.
-        let mut shared_const: Option<&ConstantVector> = None;
-        let mut all_same_const = true;
-        for v in vectors {
-            if v.is_empty() {
-                if v.data_type() != *data_type {
-                    all_same_const = false;
-                    break;
-                }
-                continue;
-            }
-            match *v {
-                Vector::Constant(c) if v.data_type() == *data_type => match shared_const {
-                    None => shared_const = Some(c),
-                    Some(first) if first.same_value(c) => {}
-                    Some(_) => {
-                        all_same_const = false;
-                        break;
-                    }
-                },
-                _ => {
-                    all_same_const = false;
-                    break;
-                }
-            }
-        }
-        if all_same_const && let Some(first) = shared_const {
-            return Ok(Vector::Constant(first.with_len(total_len)));
-        }
-        // Fast path: when all non-empty inputs are Dictionary vectors sharing the exact same
-        // `Arc<FlatVector>` values allocation (and matching `data_type`), concatenate only indices
-        // and outer nulls instead of flattening strings/values.
-        let mut shared_dict_values: Option<&Arc<FlatVector>> = None;
-        let mut all_shared_dict = true;
-        for v in vectors {
-            if v.is_empty() {
-                if v.data_type() != *data_type {
-                    all_shared_dict = false;
-                    break;
-                }
-                continue;
-            }
-            match *v {
-                Vector::Dictionary(d) if d.values.data_type() == *data_type => {
-                    match shared_dict_values {
-                        None => shared_dict_values = Some(&d.values),
-                        Some(first) if Arc::ptr_eq(first, &d.values) => {}
-                        Some(_) => {
-                            all_shared_dict = false;
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    all_shared_dict = false;
-                    break;
-                }
-            }
-        }
-        if all_shared_dict && let Some(shared_values) = shared_dict_values {
-            let dict_len = shared_values.len();
-            let mut out_indices = MutableBuffer::<u32>::with_capacity(total_len);
-            let any_outer_null = vectors.iter().any(|v| {
-                matches!(
-                    v,
-                    Vector::Dictionary(d) if !d.indices.is_empty() && d.nulls.is_some()
-                )
-            });
-            let mut out_nulls = any_outer_null.then(|| MutableBitmap::with_capacity(total_len));
-            for v in vectors {
-                if v.is_empty() {
-                    continue;
-                }
-                let Vector::Dictionary(d) = *v else {
-                    unreachable!("checked shared dictionary fast path");
-                };
-                let indices = d.indices.as_slice();
-                let outer_nulls = d.nulls.as_ref();
-                for (row, &idx) in indices.iter().enumerate() {
-                    if (idx as usize) >= dict_len && outer_nulls.is_none_or(|bm| bm.is_set(row)) {
-                        exn::bail!(VectorError::data_corruption(
-                            "Dictionary index out of bounds during concat"
-                        ));
-                    }
-                }
-                out_indices.extend_from_slice(indices);
-                if let Some(nmb) = &mut out_nulls {
-                    nmb.append_range(outer_nulls, indices.len());
-                }
-            }
-            return Ok(Vector::Dictionary(DictionaryVector {
-                indices: out_indices.freeze(),
-                values: Arc::clone(shared_values),
-                nulls: out_nulls.map(|b| b.freeze()),
-            }));
-        }
-        let any_null = vectors.iter().any(|v| v.may_have_nulls());
-        let mut nulls_mb = if any_null {
-            Some(MutableBitmap::with_capacity(total_len))
-        } else {
-            None
-        };
-
-        macro_rules! concat_prim {
-            ($variant:ident, $ty:ty $(, $field:ident=$extra:expr)*) => {{
-                let mut out = MutableBuffer::<$ty>::with_capacity(total_len);
-                for v in vectors {
-                    let flat = v.to_flat();
-                    if let FlatVector::$variant { values, nulls, .. } = flat {
-                        if v.data_type() != *data_type {
-                            exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
-                        }
-                        out.extend_from_slice(values.as_slice());
-                        if let Some(nmb) = &mut nulls_mb {
-                            nmb.append_range(nulls.as_ref(), values.len());
-                        }
-                    } else {
-                        exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
-                    }
-                }
-                FlatVector::$variant {
-                    values: out.freeze(),
-                    $($field:$extra,)*
-                    nulls: nulls_mb.map(|b| b.freeze()),
-                }
-            }};
-        }
-
-        let flat = match data_type {
-            DataType::Boolean => {
-                let mut out = MutableBitmap::with_capacity(total_len);
-                for v in vectors {
-                    let flat = v.to_flat();
-                    if let FlatVector::Boolean { values, nulls, len } = flat {
-                        out.append_range(Some(&values), len);
-                        if let Some(nmb) = &mut nulls_mb {
-                            nmb.append_range(nulls.as_ref(), len);
-                        }
-                    } else {
-                        exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
-                    }
-                }
-                FlatVector::Boolean {
-                    values: out.freeze(),
-                    nulls: nulls_mb.map(|b| b.freeze()),
-                    len: total_len,
-                }
-            }
-            DataType::Int32 => concat_prim!(Int32, i32),
-            DataType::Int8 => concat_prim!(Int8, i8),
-            DataType::Int16 => concat_prim!(Int16, i16),
-            DataType::UInt8 => concat_prim!(UInt8, u8),
-            DataType::UInt16 => concat_prim!(UInt16, u16),
-            DataType::UInt32 => concat_prim!(UInt32, u32),
-            DataType::UInt64 => concat_prim!(UInt64, u64),
-            DataType::Int64 => concat_prim!(Int64, i64),
-            DataType::Float32 => concat_prim!(Float32, f32),
-            DataType::Decimal(p, s) => concat_prim!(Decimal128, i128, precision = *p, scale = *s),
-            DataType::Float64 => concat_prim!(Float64, f64),
-            DataType::Date32 => concat_prim!(Date32, i32),
-            DataType::TimestampMicros => concat_prim!(TimestampMicros, i64),
-            DataType::Utf8 => {
-                let mut out = MutableBuffer::with_capacity(total_len);
-                let mut backing = Vec::new();
-                let mut known = TableMap::default();
-                let map_buffers = |buffers: &[StringBuffer],
-                                   backing: &mut Vec<StringBuffer>,
-                                   known: &mut TableMap<(usize, usize), u32>|
-                 -> exn::Result<Vec<u32>, VectorError> {
-                    let mut mapping = Vec::with_capacity(buffers.len());
-                    for buf in buffers {
-                        let id = match known.entry(buf.identity_key()) {
-                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                            std::collections::hash_map::Entry::Vacant(e) => {
-                                let id = u32::try_from(backing.len()).map_err(|_| {
-                                    VectorError::overflow("Too many UTF-8 backing buffers")
-                                })?;
-                                backing.push(buf.clone());
-                                *e.insert(id)
-                            }
-                        };
-                        mapping.push(id);
-                    }
-                    Ok(mapping)
-                };
-                for v in vectors {
-                    if let Vector::Dictionary(d) = *v
-                        && let FlatVector::Utf8 {
-                            views: dict_views,
-                            buffers,
-                            nulls: val_nulls,
-                        } = d.values.as_ref()
-                    {
-                        let mapping = map_buffers(buffers, &mut backing, &mut known)?;
-                        let identity = mapping.iter().enumerate().all(|(i, &j)| i == j as usize);
-                        let dict_slice = dict_views.as_slice();
-                        let indices = d.indices.as_slice();
-                        let outer_nulls = d.nulls.as_ref();
-                        let inner_nulls = val_nulls.as_ref();
-                        for (row, &idx) in indices.iter().enumerate() {
-                            let outer_valid = outer_nulls.is_none_or(|bm| bm.is_set(row));
-                            let i = idx as usize;
-                            if !outer_valid {
-                                if let Some(nmb) = &mut nulls_mb {
-                                    nmb.push(false);
-                                }
-                                out.push(StringView::default());
-                                continue;
-                            }
-                            if i >= dict_slice.len() {
-                                exn::bail!(VectorError::data_corruption(
-                                    "Dictionary index out of bounds during concat"
-                                ));
-                            }
-                            let inner_valid = inner_nulls.is_none_or(|bm| bm.is_set(i));
-                            if let Some(nmb) = &mut nulls_mb {
-                                nmb.push(inner_valid);
-                            }
-                            if !inner_valid {
-                                out.push(StringView::default());
-                                continue;
-                            }
-                            let mut view = dict_slice[i];
-                            if !identity && !view.is_inline() {
-                                let (id, _) = view.out_of_line_loc();
-                                view.set_buf_idx(mapping[id as usize]);
-                            }
-                            out.push(view);
-                        }
-                        continue;
-                    }
-                    let FlatVector::Utf8 {
-                        views,
-                        buffers,
-                        nulls,
-                    } = v.try_to_flat_shared()?
-                    else {
-                        exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
-                    };
-                    if let Some(nmb) = &mut nulls_mb {
-                        nmb.append_range(nulls.as_ref(), views.len());
-                    }
-                    let mapping = map_buffers(&buffers, &mut backing, &mut known)?;
-                    if mapping.iter().enumerate().all(|(i, &j)| i == j as usize) {
-                        out.extend_from_slice(views.as_slice());
-                    } else {
-                        for mut view in views.as_slice().iter().copied() {
-                            if !view.is_inline() {
-                                let (id, _) = view.out_of_line_loc();
-                                view.set_buf_idx(mapping[id as usize]);
-                            }
-                            out.push(view);
-                        }
-                    }
-                }
-                FlatVector::Utf8 {
-                    views: out.freeze(),
-                    buffers: Arc::new(backing),
-                    nulls: nulls_mb.map(|b| b.freeze()),
-                }
-            }
-            DataType::Binary => {
-                let mut out = MutableBuffer::with_capacity(total_len);
-                let mut backing = Vec::new();
-                let mut known = TableMap::default();
-                for v in vectors {
-                    let FlatVector::Binary {
-                        views,
-                        buffers,
-                        nulls,
-                    } = v.try_to_flat_shared()?
-                    else {
-                        exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
-                    };
-                    if let Some(nmb) = &mut nulls_mb {
-                        nmb.append_range(nulls.as_ref(), views.len());
-                    }
-                    let mut mapping = Vec::with_capacity(buffers.len());
-                    for buf in buffers.iter() {
-                        let id = match known.entry(buf.identity_key()) {
-                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                            std::collections::hash_map::Entry::Vacant(e) => {
-                                let id = u32::try_from(backing.len()).map_err(|_| {
-                                    VectorError::overflow("Too many Binary backing buffers")
-                                })?;
-                                backing.push(buf.clone());
-                                *e.insert(id)
-                            }
-                        };
-                        mapping.push(id);
-                    }
-                    if mapping.iter().enumerate().all(|(i, &j)| i == j as usize) {
-                        out.extend_from_slice(views.as_slice());
-                    } else {
-                        for mut view in views.as_slice().iter().copied() {
-                            if !view.0.is_inline() {
-                                let (id, _) = view.0.out_of_line_loc();
-                                view.0.set_buf_idx(mapping[id as usize]);
-                            }
-                            out.push(view);
-                        }
-                    }
-                }
-                FlatVector::Binary {
-                    views: out.freeze(),
-                    buffers: Arc::new(backing),
-                    nulls: nulls_mb.map(|b| b.freeze()),
-                }
-            }
-            DataType::Variant => {
-                let mut builder = VariantVectorBuilder::with_capacity(total_len);
-                for v in vectors {
-                    let FlatVector::Variant {
-                        slices,
-                        arena,
-                        nulls,
-                    } = v.try_to_flat_shared()?
-                    else {
-                        exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
-                    };
-                    let arena_bytes = arena.as_slice();
-                    for (i, slice) in slices.as_slice().iter().enumerate() {
-                        if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                            builder.append_null();
-                        } else {
-                            builder.try_append_variant_bytes(slice.as_bytes(arena_bytes))?;
-                        }
-                    }
-                }
-                builder.try_finish()?
-            }
-            DataType::Null => return Ok(Vector::new_null(DataType::Null, total_len)),
-            _ => exn::bail!(VectorError::type_mismatch(format!(
-                "Unsupported DataType during concat: {data_type:?}"
-            ))),
-        };
-        Ok(Vector::Flat(flat))
     }
 }
 

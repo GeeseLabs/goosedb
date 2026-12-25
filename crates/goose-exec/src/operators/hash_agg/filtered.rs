@@ -1153,8 +1153,8 @@ fn update_global_value(
         && selected.is_none()
         && func != AggFunc::AnyValue
         && let Value::Column(column) = value
-        && let Vector::Flat(FlatVector::Boolean { values, nulls, len }) = column
-        && *len == n
+        && let Vector::Flat(FlatVector::Boolean { values, nulls }) = column
+        && values.len() == n
     {
         if let Some(result) = reduce_bools(values, nulls.as_ref(), func == AggFunc::BoolAnd) {
             state.add(&ScalarValue::Boolean(result), None);

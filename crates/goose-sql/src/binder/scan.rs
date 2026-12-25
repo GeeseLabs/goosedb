@@ -279,9 +279,16 @@ impl SqlBinder<'_> {
                 .take()
                 .unwrap_or(goose_ir::Expr::Literal(ScalarValue::Boolean(true)))
         });
-        goose_ir::plan::validate_unnest(&schema, &exprs, &fields, outer_on.as_ref())
-            .map_err(SqlError::from)?;
+        goose_ir::plan::validate_unnest(
+            &schema,
+            &exprs,
+            &fields,
+            outer_on.as_ref(),
+            goose_ir::UnnestMode::Unnest,
+        )
+        .map_err(SqlError::from)?;
         let plan = LogicalPlan::Unnest {
+            mode: goose_ir::UnnestMode::Unnest,
             input: Box::new(plan),
             exprs,
             fields,
@@ -432,9 +439,16 @@ impl SqlBinder<'_> {
                 .unwrap_or(goose_ir::Expr::Literal(ScalarValue::Boolean(true)))
         });
         let exprs = vec![target_expr];
-        goose_ir::plan::validate_unnest(&schema, &exprs, &fields, outer_on.as_ref())
-            .map_err(SqlError::from)?;
+        goose_ir::plan::validate_unnest(
+            &schema,
+            &exprs,
+            &fields,
+            outer_on.as_ref(),
+            goose_ir::UnnestMode::Flatten,
+        )
+        .map_err(SqlError::from)?;
         let plan = LogicalPlan::Unnest {
+            mode: goose_ir::UnnestMode::Flatten,
             input: Box::new(plan),
             exprs,
             fields,

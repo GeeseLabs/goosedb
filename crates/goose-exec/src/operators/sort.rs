@@ -532,7 +532,6 @@ fn gather_flat_column(
             Ok(Vector::Flat(FlatVector::Boolean {
                 values: values.freeze(),
                 nulls: valid.map(goose_vector::MutableBitmap::freeze),
-                len: n,
             }))
         }
         _ => gather_generic_column(batches, col_idx, coords, dt),
@@ -1367,7 +1366,7 @@ pub(super) fn merged_validation_input(
                 let mut indices = Vec::with_capacity(mask.active_count());
                 indices.extend(mask.iter_selected().map(|i| i as u32));
                 let part = column
-                    .gather_with_indices(&indices, &mut None)
+                    .gather_with_indices(&indices)
                     .map_err(ExecError::from_vector)?;
                 drop(indices);
                 scratch.absorb_eval_scope(scope, goose_vector::eval_memory::held_bytes())?;

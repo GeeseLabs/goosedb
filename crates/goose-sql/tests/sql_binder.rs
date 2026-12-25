@@ -1785,7 +1785,10 @@ fn insert_with_options_and_cte() {
     let catalog = test_catalog();
     let stmt=sql_to_plan("INSERT INTO customer WITH ('expected_snapshot_id'='0','summary.run'='ok') SELECT 1::BIGINT,'x'",&catalog).unwrap();
     let (_, spec) = sink(&stmt);
-    assert_eq!(spec.options.iceberg_expected_snapshot_id, Some(None));
+    assert_eq!(
+        spec.options.iceberg_expected_snapshot,
+        goose_ir::IcebergSnapshotPrecondition::RequireEmpty
+    );
     assert_eq!(spec.options.iceberg_summary_properties["run"], "ok");
     sql_to_plan(
         "INSERT INTO customer WITH src AS (SELECT * FROM customer) SELECT * FROM src",

@@ -309,7 +309,11 @@ mod parquet_files {
         filters: &[Expr],
         morsel_rows: usize,
     ) -> exn::Result<Rows, IoError> {
-        let (morsels, _) = table.plan_morsels(projection, filters, morsel_rows)?;
+        let (morsels, _) = table.plan_morsels(goose_vector::ScanPlanRequest::new(
+            projection,
+            filters,
+            morsel_rows,
+        ))?;
         let mut rows = Vec::new();
         for morsel in &morsels {
             for batch in table.read_morsel(morsel, 3)? {
@@ -2622,14 +2626,22 @@ mod text_files {
     fn scan_modes(source: &TextTableSource) -> Vec<exn::Result<Rows, IoError>> {
         let planned = || {
             let mut rows = Rows::new();
-            for morsel in source.plan_morsels(None, &[], 1024)?.0 {
+            for morsel in source
+                .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))?
+                .0
+            {
                 collect(source, &morsel, &mut rows)?;
             }
             Ok(rows)
         };
         let cursor = |drivers: usize| -> exn::Result<Rows, IoError> {
             let mut rows = Rows::new();
-            match source.plan_local_morsels(None, &[], &[], 64, drivers)?.0 {
+            match source
+                .plan_local_morsels(
+                    goose_vector::ScanPlanRequest::new(None, &[], 64).with_drivers(drivers),
+                )?
+                .0
+            {
                 ScanMorsels::Fixed(morsels) => {
                     for morsel in morsels {
                         collect(source, &morsel, &mut rows)?;
@@ -3705,7 +3717,9 @@ mod iceberg_tables {
         projection: Option<&[usize]>,
         filters: &[Expr],
     ) -> Vec<Vec<ScalarValue>> {
-        let (morsels, _) = src.plan_morsels(projection, filters, 3).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(projection, filters, 3))
+            .unwrap();
         let mut rows = Vec::new();
         for morsel in &morsels {
             for out in src.read_morsel(morsel, 2).unwrap() {
@@ -4213,12 +4227,14 @@ mod iceberg_tables {
         let snapshot = fx.snapshot(2, 2, 2, 0, &[&m1, &m2]);
         fx.publish(2, vec![schema], vec![spec], vec![snapshot]);
         let src = fx.open(None);
-        let result = src.plan_morsels(None, &[], 5).and_then(|(morsels, _)| {
-            for m in morsels {
-                src.read_morsel(&m, 5)?;
-            }
-            Ok(())
-        });
+        let result = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 5))
+            .and_then(|(morsels, _)| {
+                for m in morsels {
+                    src.read_morsel(&m, 5)?;
+                }
+                Ok(())
+            });
         assert_eq!(
             result.unwrap_err().code,
             goose_ir::ErrorCode::DataCorruption
@@ -5025,7 +5041,14 @@ mod iceberg_tables {
         let snapshot = fx.snapshot(2, 1, 1, 0, &[&manifest]);
         fx.publish(2, vec![schema], vec![historical, active], vec![snapshot]);
         let src = fx.open(None);
-        assert_eq!(src.write_options().unwrap().iceberg_base_spec_id, Some(1));
+        assert_eq!(
+            src.write_options()
+                .unwrap()
+                .iceberg_base_spec
+                .as_ref()
+                .map(|s| s.spec_id),
+            Some(1)
+        );
         assert_eq!(scan(&src, None, &[]), [vec![int(7)]]);
         let config = goose_io::DataCompactionConfig {
             force_rewrite_all: true,

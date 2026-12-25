@@ -17,7 +17,7 @@ use PhysicalPlan as P;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::UniqueKeySet;
 use goose_ir::properties::column_slot as column_index;
-use goose_ir::properties::direct_slot;
+use goose_ir::properties::column_slot;
 
 use super::*;
 
@@ -168,7 +168,7 @@ impl LineageUse {
         {
             return None;
         }
-        let raw = goose_ir::properties::direct_slot(exprs.get(slot)?, source)?;
+        let raw = goose_ir::properties::column_slot(exprs.get(slot)?, source)?;
         (output.fields.get(slot)?.data_type == source.field(raw).data_type).then_some(raw)
     }
 
@@ -895,7 +895,7 @@ pub fn exchange(mut input: P, partitioning: Partitioning) -> P {
         } = source
         {
             let schema = inner.schema_ref();
-            if !exprs.iter().all(|e| direct_slot(e, &schema).is_some()) {
+            if !exprs.iter().all(|e| column_slot(e, &schema).is_some()) {
                 direct_chain = false;
                 break;
             }
@@ -907,7 +907,7 @@ pub fn exchange(mut input: P, partitioning: Partitioning) -> P {
                 P::Exchange {
                     partitioning: Partitioning::Hash(keys, _),
                     ..
-                } if keys.iter().all(|e| direct_slot(e, &source.schema_ref()).is_some())
+                } if keys.iter().all(|e| column_slot(e, &source.schema_ref()).is_some())
             )
             && delivered_distribution(&input).satisfies(&input.schema_ref(), &partitioning, false)
         {
@@ -1376,7 +1376,7 @@ impl KeyFacts {
         };
         let slots = keys
             .iter()
-            .filter_map(|e| direct_slot(e, &schema))
+            .filter_map(|e| column_slot(e, &schema))
             .chain(request.keys.lineage.iter().map(|(slot, _, _)| *slot));
         let mut lineage = Vec::new();
         for slot in slots {

@@ -210,14 +210,6 @@ impl CustomMorsel for IcebergGooseMorsel {
         self
     }
 
-    fn waiting_for_io(&self) -> bool {
-        self.inner().is_some_and(CustomMorsel::waiting_for_io)
-    }
-
-    fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {
-        self.inner()?.pending_io_signal()
-    }
-
     fn io_state(&self) -> goose_vector::MorselIoState {
         self.inner()
             .map_or(goose_vector::MorselIoState::Ready, CustomMorsel::io_state)

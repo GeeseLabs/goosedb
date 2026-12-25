@@ -725,11 +725,9 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            batch_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-            self.inner.plan_morsels(projection, filters, batch_size)
+            self.inner.plan_morsels(req)
         }
         fn read_morsel(
             &self,
@@ -821,9 +819,7 @@ impl TableSource for StatsOnlyTable {
 
     fn plan_morsels(
         &self,
-        _projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _batch_size: usize,
+        _req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         Ok((Vec::new(), ScanPlanStats::default()))
     }

@@ -114,7 +114,9 @@ fn check_groups(source: &dyn TableSource) {
         bound(ScanAggOp::MinCol { output_slot: 0 }, DataType::Int64),
         bound(ScanAggOp::MaxCol { output_slot: 0 }, DataType::Int64),
     ];
-    let (original, _) = source.plan_morsels(Some(&[1, 0]), &[], ROWS).unwrap();
+    let (original, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[1, 0]), &[], ROWS))
+        .unwrap();
     assert_eq!(original.len(), 2);
     let pushed = original
         .iter()
@@ -196,7 +198,9 @@ fn whole_group_and_statistics_are_required() {
     write_groups(&file, 1, EnabledStatistics::Chunk);
     let source = ParquetTableSource::open("p", vec![file]).unwrap();
     let spec = [count(ScanAggOp::CountCol { output_slot: 0 })];
-    let (morsels, _) = source.plan_morsels(None, &[], ROWS).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], ROWS))
+        .unwrap();
     let original = morsels[0].downcast_custom::<ParquetMorsel>().unwrap();
     assert!(
         original
@@ -225,13 +229,17 @@ fn whole_group_and_statistics_are_required() {
             .is_none()
     );
     // A virtual filename requires schema alignment even for an aggregate on id.
-    let (aligned, _) = source.plan_morsels(Some(&[0, 2]), &[], ROWS).unwrap();
+    let (aligned, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0, 2]), &[], ROWS))
+        .unwrap();
     assert!(
         aligned[0]
             .with_pushed_aggregates(&spec, partial_schema(1))
             .is_none()
     );
-    let (parts, _) = source.plan_morsels(None, &[], ROWS / 4).unwrap();
+    let (parts, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], ROWS / 4))
+        .unwrap();
     assert!(parts.len() > 1);
     for part in parts {
         assert!(
@@ -242,7 +250,9 @@ fn whole_group_and_statistics_are_required() {
     let missing = dir.path().join("missing.parquet");
     write_groups(&missing, 1, EnabledStatistics::None);
     let source = ParquetTableSource::open("p", vec![missing]).unwrap();
-    let (morsels, _) = source.plan_morsels(None, &[], ROWS).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], ROWS))
+        .unwrap();
     assert!(
         morsels[0]
             .with_pushed_aggregates(&spec, partial_schema(1))
@@ -267,7 +277,9 @@ fn text_bounds_must_be_exact() {
         writer.write(&batch).unwrap();
         let source =
             ParquetTableSource::from_bytes("p", writer.into_inner().unwrap().into()).unwrap();
-        let (morsels, _) = source.plan_morsels(None, &[], ROWS).unwrap();
+        let (morsels, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], ROWS))
+            .unwrap();
         let spec = [bound(ScanAggOp::MinCol { output_slot: 0 }, DataType::Utf8)];
         let partial = Arc::new(Schema::new(vec![Field::new("m", DataType::Utf8, true)]));
         let pushed = morsels[0].with_pushed_aggregates(&spec, partial);
@@ -303,7 +315,9 @@ fn count_column_throughput() {
         let start = Instant::now();
         let repeats = 10;
         for _ in 0..repeats {
-            let (mut splits, _) = source.plan_morsels(Some(&[0]), &[], ROWS).unwrap();
+            let (mut splits, _) = source
+                .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], ROWS))
+                .unwrap();
             if pushed {
                 splits = splits
                     .iter()

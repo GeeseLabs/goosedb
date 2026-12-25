@@ -1122,7 +1122,11 @@ fn run_workload_c(
     let all_files = discover_parquet_files(&part_dir).map_err(BenchError::from_io)?;
     let src = ParquetTableSource::open("part_fact", all_files).map_err(BenchError::from_io)?;
     let (_, scan_stats) = src
-        .plan_morsels(None, &[col("d_year").eq(lit(1994_i32))], 65_536)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[col("d_year").eq(lit(1994_i32))],
+            65_536,
+        ))
         .map_err(BenchError::from_io)?;
     if scan_stats.pruned_files == 0 || scan_stats.pruned_row_groups == 0 {
         return Err(BenchError::internal(format!(

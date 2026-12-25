@@ -87,9 +87,7 @@ impl TableSource for StubSource {
     }
     fn plan_morsels(
         &self,
-        _projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _morsel_size: usize,
+        _req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         Ok((Vec::new(), ScanPlanStats::default()))
     }

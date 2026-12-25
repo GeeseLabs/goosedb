@@ -28,6 +28,7 @@ use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
+use goose_ir::IcebergSnapshotPrecondition;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
@@ -107,7 +108,7 @@ fn local_cas_expected_snapshot_match_and_conflict() {
     // 1. Initial commit on non-existent table requires expected_snapshot_id = None.
     let f1 = stage_parquet(&staging, "part-1.parquet", &[1, 2], &["a", "b"]);
     let opts1 = SinkOptions::default()
-        .with_iceberg_expected_snapshot_id(None)
+        .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
         .with_iceberg_summary_property("my.checkpoint", "100")
         .with_iceberg_summary_property("my.source", "src-a");
     let res1 = IcebergTableWriter::commit_parquet_files_with_options(
@@ -143,7 +144,8 @@ fn local_cas_expected_snapshot_match_and_conflict() {
         &[],
         &[f_stale_none],
         IcebergCommitMode::Append,
-        &SinkOptions::default().with_iceberg_expected_snapshot_id(None),
+        &SinkOptions::default()
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty),
     )
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::CasConflict);
@@ -160,7 +162,9 @@ fn local_cas_expected_snapshot_match_and_conflict() {
         &[],
         &[f_wrong],
         IcebergCommitMode::Append,
-        &SinkOptions::default().with_iceberg_expected_snapshot_id(Some(res1.snapshot_id + 999)),
+        &SinkOptions::default().with_iceberg_expected_snapshot(
+            IcebergSnapshotPrecondition::RequireSnapshot(res1.snapshot_id + 999),
+        ),
     )
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::CasConflict);
@@ -168,7 +172,9 @@ fn local_cas_expected_snapshot_match_and_conflict() {
     // 4. Matching expected_snapshot_id appends and updates custom summary properties.
     let f2 = stage_parquet(&staging, "part-2.parquet", &[3, 4, 5], &["c", "d", "e"]);
     let opts2 = SinkOptions::default()
-        .with_iceberg_expected_snapshot_id(Some(res1.snapshot_id))
+        .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
+            res1.snapshot_id,
+        ))
         .with_iceberg_summary_property("my.checkpoint", "200");
     let res2 = IcebergTableWriter::commit_parquet_files_with_options(
         &table_dir,
@@ -200,14 +206,18 @@ fn local_cas_expected_snapshot_match_and_conflict() {
         &[],
         &[f_ov_stale],
         IcebergCommitMode::Overwrite,
-        &SinkOptions::default().with_iceberg_expected_snapshot_id(Some(res1.snapshot_id)),
+        &SinkOptions::default().with_iceberg_expected_snapshot(
+            IcebergSnapshotPrecondition::RequireSnapshot(res1.snapshot_id),
+        ),
     )
     .unwrap_err();
     assert_eq!(err.code, ErrorCode::CasConflict);
 
     let f3 = stage_parquet(&staging, "part-3.parquet", &[10], &["z"]);
     let opts3 = SinkOptions::default()
-        .with_iceberg_expected_snapshot_id(Some(res2.snapshot_id))
+        .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
+            res2.snapshot_id,
+        ))
         .with_iceberg_summary_property("my.checkpoint", "300");
     let res3 = IcebergTableWriter::commit_parquet_files_with_options(
         &table_dir,
@@ -247,7 +257,7 @@ fn local_zero_row_commit_advances_summary_under_cas() {
         &[f1],
         IcebergCommitMode::Overwrite,
         &SinkOptions::default()
-            .with_iceberg_expected_snapshot_id(None)
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
             .with_iceberg_summary_property("watermark.v", "10"),
     )
     .unwrap();
@@ -260,7 +270,9 @@ fn local_zero_row_commit_advances_summary_under_cas() {
         &[],
         IcebergCommitMode::Append,
         &SinkOptions::default()
-            .with_iceberg_expected_snapshot_id(Some(res1.snapshot_id))
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
+                res1.snapshot_id,
+            ))
             .with_iceberg_summary_property("watermark.v", "20"),
     )
     .unwrap();
@@ -295,7 +307,9 @@ fn local_zero_row_commit_advances_summary_under_cas() {
         &[],
         IcebergCommitMode::Append,
         &SinkOptions::default()
-            .with_iceberg_expected_snapshot_id(Some(res1.snapshot_id))
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(
+                res1.snapshot_id,
+            ))
             .with_iceberg_summary_property("watermark.v", "30"),
     )
     .unwrap_err();
@@ -360,7 +374,8 @@ fn rejects_reserved_and_invalid_summary_keys_and_empty_table_rules() {
         &[],
         &[],
         IcebergCommitMode::Overwrite,
-        &SinkOptions::default().with_iceberg_expected_snapshot_id(Some(-1)),
+        &SinkOptions::default()
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(-1)),
     )
     .unwrap_err();
     assert_eq!(neg_err.code, ErrorCode::InvalidSql);
@@ -382,7 +397,8 @@ fn rejects_reserved_and_invalid_summary_keys_and_empty_table_rules() {
         &table_dir.to_string_lossy(),
         &schema,
         &[],
-        &SinkOptions::default().with_iceberg_expected_snapshot_id(Some(42)),
+        &SinkOptions::default()
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(42)),
         false,
         &StorageCredentials::default(),
     )
@@ -393,7 +409,8 @@ fn rejects_reserved_and_invalid_summary_keys_and_empty_table_rules() {
         &table_dir.to_string_lossy(),
         &schema,
         &[],
-        &SinkOptions::default().with_iceberg_expected_snapshot_id(None),
+        &SinkOptions::default()
+            .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty),
         false,
         &StorageCredentials::default(),
     )
@@ -402,14 +419,18 @@ fn rejects_reserved_and_invalid_summary_keys_and_empty_table_rules() {
 
 #[test]
 fn sink_config_serde_roundtrips_expected_snapshot_and_summary() {
-    for expected in [None, Some(None), Some(Some(42))] {
+    for expected in [
+        IcebergSnapshotPrecondition::Unchecked,
+        IcebergSnapshotPrecondition::RequireEmpty,
+        IcebergSnapshotPrecondition::RequireSnapshot(42),
+    ] {
         let mut cfg = SinkConfig::new("/tmp/tbl");
-        cfg.iceberg_expected_snapshot_id = expected;
+        cfg.iceberg_expected_snapshot = expected;
         cfg.iceberg_summary_properties
             .insert("cursor.id".into(), "77".into());
         let json = serde_json::to_string(&cfg).unwrap();
         let decoded: SinkConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.iceberg_expected_snapshot_id, expected);
+        assert_eq!(decoded.iceberg_expected_snapshot, expected);
         assert_eq!(
             decoded
                 .iceberg_summary_properties
@@ -443,7 +464,7 @@ async fn remote_s3_cas_precheck_and_no_blind_retry_on_conflict() {
             &[f1],
             SinkWriteMode::Overwrite,
             &SinkOptions::default()
-                .with_iceberg_expected_snapshot_id(None)
+                .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireEmpty)
                 .with_iceberg_summary_property("cursor.offset", "10"),
             &creds,
         )
@@ -478,7 +499,7 @@ async fn remote_s3_cas_precheck_and_no_blind_retry_on_conflict() {
             &[],
             &[f_stale],
             SinkWriteMode::Append,
-            &SinkOptions::default().with_iceberg_expected_snapshot_id(Some(res1.snapshot_id + 7)),
+            &SinkOptions::default().with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(res1.snapshot_id + 7)),
             &creds,
         )
         .unwrap_err();
@@ -498,7 +519,7 @@ async fn remote_s3_cas_precheck_and_no_blind_retry_on_conflict() {
             &[f2],
             SinkWriteMode::Append,
             &SinkOptions::default()
-                .with_iceberg_expected_snapshot_id(Some(res1.snapshot_id))
+                .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(res1.snapshot_id))
                 .with_iceberg_summary_property("cursor.offset", "20"),
             &creds,
         )
@@ -529,7 +550,7 @@ async fn remote_s3_cas_precheck_and_no_blind_retry_on_conflict() {
             &[f3],
             SinkWriteMode::Append,
             &SinkOptions::default()
-                .with_iceberg_expected_snapshot_id(Some(res2.snapshot_id))
+                .with_iceberg_expected_snapshot(IcebergSnapshotPrecondition::RequireSnapshot(res2.snapshot_id))
                 .with_iceberg_summary_property("cursor.offset", "30"),
             &creds,
         )

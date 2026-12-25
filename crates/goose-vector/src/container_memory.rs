@@ -21,8 +21,8 @@ use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 
 use crate::VectorError;
-use crate::spill_workspace::DEFAULT_SPILL_SLOTS;
 use crate::spill_workspace::SpillWorkspace;
+use crate::spill_workspace::core::DEFAULT_SPILL_SLOTS;
 
 /// Cache-line-isolated wrapper eliminating false sharing on hot cross-core atomics.
 #[derive(Debug, Default)]

@@ -510,6 +510,7 @@ impl<'a> PhysicalPlanner<'a> {
                 })
             }
             LogicalPlan::Unnest {
+                mode,
                 outer_on,
                 input,
                 exprs,
@@ -526,9 +527,11 @@ impl<'a> PhysicalPlanner<'a> {
                     exprs,
                     fields,
                     outer_on.as_ref(),
+                    *mode,
                 )
                 .map_err(ExecError::from)?;
                 let plan = PhysicalPlan::Unnest {
+                    mode: *mode,
                     outer_on: outer_on.clone(),
                     input: Box::new(inp_plan),
                     exprs: exprs.clone(),

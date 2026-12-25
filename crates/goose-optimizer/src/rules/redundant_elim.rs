@@ -26,7 +26,7 @@ use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
-use goose_ir::properties::direct_slot;
+use goose_ir::properties::column_slot;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::transform_expr_up_opt;
 
@@ -225,7 +225,7 @@ fn rebase_project(
     let mut bindings = HashMap::new();
     let mut next = 0;
     for (out_idx, (expr, field)) in exprs.iter().zip(&output.fields).enumerate() {
-        let Some(i) = direct_slot(expr, source) else {
+        let Some(i) = column_slot(expr, source) else {
             return false;
         };
         let src = source.field(i);
@@ -748,7 +748,7 @@ impl OptimizerRule for RedundantElimination {
                         && *schema == *final_schema
                         && exprs.iter().enumerate().all(|(i, e)| {
                             qualifier_compatible(final_schema.field(i), schema.field(i), schema, i)
-                                && direct_slot(e, final_schema) == Some(i)
+                                && column_slot(e, final_schema) == Some(i)
                         })
                     {
                         return Ok((Transformed::yes(input.take()), cur_child_id));

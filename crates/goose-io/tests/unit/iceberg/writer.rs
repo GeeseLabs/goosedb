@@ -573,7 +573,10 @@ fn replacing_a_uuid_less_v1_table_persists_a_writable_identity() {
         assert_eq!(metadata.table_uuid.len(), 36);
         let options = open().write_options().unwrap();
         assert_eq!(
-            options.iceberg_base_table_uuid.as_deref(),
+            options
+                .iceberg_base_spec
+                .as_ref()
+                .map(|s| s.table_uuid.as_ref()),
             Some(metadata.table_uuid.as_str())
         );
     }
@@ -717,7 +720,9 @@ fn check_promoted_truncate_rewrite(width: u32, id: i32, wrapped: i32, other: i64
                 .iter()
                 .any(|file| file.partition["part"].as_ref() == Some(&key))
         );
-        let (parts, _) = source.plan_morsels(None, &filters, 1024).unwrap();
+        let (parts, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filters, 1024))
+            .unwrap();
         assert_eq!(parts.len(), 1);
         let batches = source.read_morsel(&parts[0], 1024).unwrap();
         assert_eq!(
@@ -753,7 +758,7 @@ fn bound_commits_reject_purged_and_recreated_tables_with_the_same_spec() {
             .unwrap()
     };
     let bound = create();
-    assert_eq!(bound.iceberg_base_spec_id, Some(0));
+    assert_eq!(bound.iceberg_base_spec.as_ref().map(|s| s.spec_id), Some(0));
     let reject = |mode, partition_by: &[String], message: &str| {
         let err = IcebergTableWriter::commit_parquet_files_location_with_options(
             location,
@@ -793,10 +798,16 @@ fn bound_commits_reject_purged_and_recreated_tables_with_the_same_spec() {
         assert!(!table.join("metadata").exists());
     }
     let replacement = create();
-    assert_eq!(replacement.iceberg_base_spec_id, Some(0));
+    assert_eq!(
+        replacement.iceberg_base_spec.as_ref().map(|s| s.spec_id),
+        Some(0)
+    );
     assert_ne!(
-        replacement.iceberg_base_table_uuid,
-        bound.iceberg_base_table_uuid
+        replacement
+            .iceberg_base_spec
+            .as_ref()
+            .map(|s| &s.table_uuid),
+        bound.iceberg_base_spec.as_ref().map(|s| &s.table_uuid)
     );
     reject_replacement("UUID changed");
     for mode in [SinkWriteMode::Append, SinkWriteMode::Overwrite] {
@@ -911,11 +922,7 @@ fn bound_write_rejects_long_replaced_by_time_under_the_same_spec() {
     };
     commit(SinkWriteMode::Overwrite, &replacement).unwrap();
     let current = bind();
-    assert_eq!(
-        current.iceberg_base_table_uuid,
-        stale.iceberg_base_table_uuid
-    );
-    assert_eq!(current.iceberg_base_spec_id, stale.iceberg_base_spec_id);
+    assert_eq!(current.iceberg_base_spec, stale.iceberg_base_spec);
     assert_eq!(
         current.iceberg_temporal_columns,
         replacement.iceberg_temporal_columns
@@ -1335,7 +1342,11 @@ fn overwrite_rejects_redundant_partition_transforms_with_distinct_names() {
     let opened = IcebergTableSource::open("redundant_part", &table_dir, None).unwrap();
     let eq_filter = goose_ir::col("id").eq(goose_ir::lit(7_i64));
     let (planned, _) = opened
-        .plan_morsels(None, std::slice::from_ref(&eq_filter), 1024)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            std::slice::from_ref(&eq_filter),
+            1024,
+        ))
         .unwrap();
     assert_eq!(planned.len(), 1);
     let batches = opened.read_morsel(&planned[0], 1024).unwrap();

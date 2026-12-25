@@ -1226,7 +1226,6 @@ mod topn_budget_tests {
                 &(0..n).map(|i| i % 2 == 0).collect::<Vec<_>>(),
             ),
             nulls: None,
-            len: n,
         });
         let x = Vector::Flat(FlatVector::Int64 {
             values: goose_vector::AlignedBuffer::from_fn(n, |i| i as i64),

@@ -102,7 +102,7 @@ fn unwrap_bound_col<'a>(e: &Expr, schema: &'a goose_ir::Schema) -> Option<(usize
                     None
                 }
             }
-            _ => goose_ir::properties::direct_slot(expr, schema),
+            _ => goose_ir::properties::column_slot(expr, schema),
         }
     }
     let idx = unwrap_col(e, schema)?;

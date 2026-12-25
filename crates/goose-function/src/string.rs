@@ -794,7 +794,7 @@ pub(crate) fn match_text(
         } else {
             Bitmap::new_all_unset(len)
         };
-        return Ok(Vector::Flat(FlatVector::Boolean { values, nulls, len }));
+        return Ok(Vector::Flat(FlatVector::Boolean { values, nulls }));
     }
     if let VectorView::Flat(flat) = input {
         let nulls = valid_rows(flat.nulls, active);
@@ -813,7 +813,6 @@ pub(crate) fn match_text(
         return Ok(Vector::Flat(FlatVector::Boolean {
             values: bits.freeze(),
             nulls,
-            len,
         }));
     }
     let mut out = BooleanBuilder::with_capacity(len);

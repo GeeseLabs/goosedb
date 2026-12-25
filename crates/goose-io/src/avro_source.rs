@@ -27,7 +27,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use goose_ir::DataType;
-use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -1448,9 +1447,7 @@ impl TableSource for AvroTableSource {
 
     fn estimated_split_count(
         &self,
-        _projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _morsel_size: usize,
+        _req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<usize, IoError> {
         Ok(self
             .sizes
@@ -1461,11 +1458,9 @@ impl TableSource for AvroTableSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        _filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        let (scans, mut stats) = self.scans(projection)?;
+        let (scans, mut stats) = self.scans(req.projection)?;
         let mut morsels = Vec::with_capacity(scans.len());
         for mut scan in scans {
             let file = scan.file.clone();
@@ -1475,7 +1470,7 @@ impl TableSource for AvroTableSource {
             while cur.remaining() > 0 {
                 let (split, blocks) = scan.claim(
                     &mut cur,
-                    morsel_size.max(1) as u64,
+                    req.morsel_size.max(1) as u64,
                     if remote { probe as u64 } else { 0 },
                     false,
                 )?;
@@ -1488,16 +1483,13 @@ impl TableSource for AvroTableSource {
 
     fn plan_local_morsels(
         &self,
-        projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _runtime_filters: &[goose_vector::RuntimeFilter],
-        _morsel_size: usize,
-        drivers: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(goose_vector::ScanMorsels, ScanPlanStats), IoError> {
-        let (scans, stats) = self.scans(projection)?;
+        let (scans, stats) = self.scans(req.projection)?;
+        let drivers = req.drivers.unwrap_or(1).max(1);
         let window = stats
             .bytes_scanned
-            .div_ceil(drivers.max(1) as u64)
+            .div_ceil(drivers as u64)
             .clamp(128 * 1024, SPLIT_BYTES);
         let splits = scans
             .iter()

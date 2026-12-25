@@ -178,7 +178,6 @@ pub fn boolean(len: usize, mut at: impl FnMut(usize) -> Option<bool>) -> Vector 
     Vector::Flat(FlatVector::Boolean {
         values: values.freeze(),
         nulls: any_null.then(|| valid.freeze()),
-        len,
     })
 }
 

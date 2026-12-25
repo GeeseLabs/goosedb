@@ -295,7 +295,7 @@ fn rebind_inlined_scan_inner(
                 let mut identity_pass = true;
                 let mut next = 0;
                 for (expr, out_field) in exprs.iter().zip(&schema.fields) {
-                    let Some(in_slot) = goose_ir::properties::direct_slot(expr, &input_schema)
+                    let Some(in_slot) = goose_ir::properties::column_slot(expr, &input_schema)
                     else {
                         identity_pass = false;
                         break;

@@ -45,7 +45,6 @@ use goose_exec::planner::BuildSide;
 use goose_exec::planner::LeftBuild;
 use goose_ir::ColumnStatistics;
 use goose_ir::DataType;
-use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
@@ -147,9 +146,7 @@ impl TableSource for SyntheticTable {
 
     fn plan_morsels(
         &self,
-        _projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _morsel_size: usize,
+        _req: goose_vector::ScanPlanRequest<'_>,
     ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         Ok((Vec::new(), ScanPlanStats::default()))
     }

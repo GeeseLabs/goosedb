@@ -74,11 +74,9 @@ impl TableSource for PacedScan {
     }
     fn plan_morsels(
         &self,
-        p: Option<&[usize]>,
-        f: &[Expr],
-        m: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_vector::IoError> {
-        self.source.plan_morsels(p, f, m)
+        self.source.plan_morsels(req)
     }
     fn read_morsel(
         &self,
@@ -154,6 +152,7 @@ impl WorkerStorageProvider for PacedStorage {
         _schema: &Schema,
         _payload: &[u8],
         _credentials: Vec<goose_vector::WireGrantEntry>,
+        _replay_off_owner: bool,
     ) -> exn::Result<Arc<dyn TableSource>, goose_vector::IoError> {
         Ok(Arc::clone(&self.0) as Arc<dyn TableSource>)
     }
@@ -379,11 +378,9 @@ impl TableSource for FailsAfterSiblingStarts {
     }
     fn plan_morsels(
         &self,
-        p: Option<&[usize]>,
-        f: &[Expr],
-        m: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_vector::IoError> {
-        self.source.plan_morsels(p, f, m)
+        self.source.plan_morsels(req)
     }
     fn read_morsel(
         &self,

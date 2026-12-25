@@ -297,12 +297,21 @@ fn test_concrete_vector_decimal_meta_and_macroweave_macros() {
     });
     assert_eq!(count, 10);
 
-    let mut all_count = 0usize;
-    with_all_types!(|T| {
-        let _ = <T as ConcreteType>::default_data_type();
-        all_count += 1;
-    });
-    assert_eq!(all_count, 17);
+    let flat_tag = |flat: &FlatVector| -> &'static str {
+        match_all_types!(|Kind, ConcreteTy| {
+            match flat {
+                #(FlatVector::Kind { .. } => std::any::type_name::<ConcreteTy>(),)*
+            }
+        })
+    };
+    assert!(
+        flat_tag(
+            &Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(1)])
+                .unwrap()
+                .to_flat()
+        )
+        .contains("Int32Type")
+    );
 
     let v_scalar =
         ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"a":1,"b":[true,"hi"]}"#).unwrap());

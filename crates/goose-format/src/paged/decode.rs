@@ -525,11 +525,7 @@ fn decode_constant_page(
                 } else {
                     Bitmap::new_all_unset(out_rows)
                 };
-                Ok(Vector::Flat(FlatVector::Boolean {
-                    values: bm,
-                    nulls,
-                    len: out_rows,
-                }))
+                Ok(Vector::Flat(FlatVector::Boolean { values: bm, nulls }))
             }
         }
         DataType::Utf8 => {
@@ -693,18 +689,18 @@ fn decode_plain_page(
             if body.len() < nbytes {
                 exn::bail!(IoError::data_corruption("Truncated Plain Bool page"));
             }
-            let (values, len) = match active_rows {
-                None => (bitmap_from_le_bytes(&body[..nbytes], num_rows), num_rows),
+            let values = match active_rows {
+                None => bitmap_from_le_bytes(&body[..nbytes], num_rows),
                 Some(rows) => {
                     let mut bm = MutableBitmap::with_capacity(rows.len());
                     for &r in rows {
                         let idx = r as usize;
                         bm.push((body[idx >> 3] & (1u8 << (idx & 7))) != 0);
                     }
-                    (bm.freeze(), rows.len())
+                    bm.freeze()
                 }
             };
-            Ok(Vector::Flat(FlatVector::Boolean { values, nulls, len }))
+            Ok(Vector::Flat(FlatVector::Boolean { values, nulls }))
         }
         DataType::Utf8 | DataType::Binary => {
             let is_utf8 = *data_type == DataType::Utf8;

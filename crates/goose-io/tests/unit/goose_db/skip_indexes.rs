@@ -261,7 +261,11 @@ fn dict_scan_source(
     filters: &[Expr],
     cursor: bool,
 ) -> (usize, GooseScanMetrics) {
-    let (morsels, _) = src.plan_morsels(projection, filters, 4096).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            projection, filters, 4096,
+        ))
+        .unwrap();
     let mut rows = 0;
     for m in &morsels {
         if !cursor {
@@ -870,7 +874,11 @@ fn only_equality_and_in_predicates_read_bloom_filters() {
         (None, vec![not_eq]),
     ] {
         let src = db.open_table("b");
-        let (_, stats) = src.plan_morsels(projection, &filters, 4096).unwrap();
+        let (_, stats) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                projection, &filters, 4096,
+            ))
+            .unwrap();
         assert_eq!(stats.pruned_files, 0, "{filters:?}");
         assert_eq!(src.scan_metrics().bytes_read, 0, "{filters:?}");
     }
@@ -929,8 +937,12 @@ fn only_equality_and_in_predicates_read_bloom_filters() {
         assert!(planned >= column_bloom_bytes(column), "{filter:?}");
         // Planning reads filters; the surviving stripes add their column data.
         let src = db.open_table("b");
-        src.plan_morsels(None, std::slice::from_ref(&filter), 4096)
-            .unwrap();
+        src.plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            std::slice::from_ref(&filter),
+            4096,
+        ))
+        .unwrap();
         assert_eq!(
             src.scan_metrics().bytes_read,
             column_bloom_bytes(column),
@@ -941,11 +953,11 @@ fn only_equality_and_in_predicates_read_bloom_filters() {
     // An equality on a value outside every zone map reads no filter.
     let src = db.open_table("b");
     let (_, stats) = src
-        .plan_morsels(
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
             None,
             &[goose_ir::col("id").eq(lit(ScalarValue::Int64(-5)))],
             4096,
-        )
+        ))
         .unwrap();
     assert_eq!(stats.pruned_files, 8);
     assert_eq!(src.scan_metrics().bytes_read, 0);

@@ -15,6 +15,7 @@
 use std::hash::Hash;
 
 use goose_vector::runtime_filter::ExactBitset;
+use goose_vector::runtime_filter::IntMembership;
 
 use super::*;
 
@@ -49,7 +50,7 @@ pub(super) fn eval_inset_fast(
     let Vector::Flat(flat) = vec else {
         return Ok(None);
     };
-    let active_bm = active.and_then(|s| s.as_bitmap());
+    let active_bm = active.and_then(|s| s.bitmap());
 
     match flat {
         FlatVector::Utf8 {
@@ -411,20 +412,14 @@ impl<'a, T: CompiledIntKey> CompiledInt<'a, T> {
                 | EarlyPredicate::IsNull
                 | EarlyPredicate::IsNotNull => return None,
                 EarlyPredicate::Runtime(rf) => {
-                    let (min64, max64, exact_bitset, bloom) = match &rf.kind {
+                    let (min64, max64, membership) = match &rf.kind {
                         RuntimeFilterKind::Empty => return Some(Self::AlwaysFalse),
-                        RuntimeFilterKind::Int32 {
+                        RuntimeFilterKind::Int {
                             min,
                             max,
-                            exact_bitset,
-                            bloom,
-                        } => (i64::from(*min), i64::from(*max), exact_bitset, bloom),
-                        RuntimeFilterKind::Int64 {
-                            min,
-                            max,
-                            exact_bitset,
-                            bloom,
-                        } => (*min, *max, exact_bitset, bloom),
+                            membership,
+                            ..
+                        } => (*min, *max, membership),
                         RuntimeFilterKind::Utf8 { .. } | RuntimeFilterKind::Range { .. } => {
                             return None;
                         }
@@ -436,39 +431,39 @@ impl<'a, T: CompiledIntKey> CompiledInt<'a, T> {
                         return Some(Self::AlwaysFalse);
                     }
                     if let (Some(lo), Some(hi)) = (T::try_from_i64(min64), T::try_from_i64(max64)) {
-                        if let Some(bs) = exact_bitset {
-                            atoms.push(IntAtom::RfBitset {
+                        match membership {
+                            IntMembership::Exact(bs) => atoms.push(IntAtom::RfBitset {
                                 min: lo,
                                 span: T::span_from_bounds(lo, hi),
                                 bitset: bs,
-                            });
-                        } else if let Some(bf) = bloom {
-                            atoms.push(IntAtom::RfBloom {
+                            }),
+                            IntMembership::Bloom(bf) => atoms.push(IntAtom::RfBloom {
                                 min: lo,
                                 max: hi,
                                 bloom: bf,
-                            });
-                        } else {
-                            atoms.push(IntAtom::Between { lo, hi });
+                            }),
+                            IntMembership::RangeOnly => atoms.push(IntAtom::Between { lo, hi }),
                         }
-                    } else if let Some(bs) = exact_bitset {
-                        let span = (i128::from(max64) - i128::from(min64)) as u64;
-                        atoms.push(IntAtom::RfBitsetI64 {
-                            min: min64,
-                            span,
-                            bitset: bs,
-                        });
-                    } else if let Some(bf) = bloom {
-                        atoms.push(IntAtom::RfBloomI64 {
-                            min: min64,
-                            max: max64,
-                            bloom: bf,
-                        });
                     } else {
-                        atoms.push(IntAtom::BetweenI64 {
-                            lo: min64,
-                            hi: max64,
-                        });
+                        match membership {
+                            IntMembership::Exact(bs) => {
+                                let span = (i128::from(max64) - i128::from(min64)) as u64;
+                                atoms.push(IntAtom::RfBitsetI64 {
+                                    min: min64,
+                                    span,
+                                    bitset: bs,
+                                });
+                            }
+                            IntMembership::Bloom(bf) => atoms.push(IntAtom::RfBloomI64 {
+                                min: min64,
+                                max: max64,
+                                bloom: bf,
+                            }),
+                            IntMembership::RangeOnly => atoms.push(IntAtom::BetweenI64 {
+                                lo: min64,
+                                hi: max64,
+                            }),
+                        }
                     }
                 }
                 EarlyPredicate::Cmp { op, lit } => {

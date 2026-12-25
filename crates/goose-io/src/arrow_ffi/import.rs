@@ -976,7 +976,6 @@ unsafe fn import_arrow_column(
             FlatVector::Boolean {
                 values: mb.freeze(),
                 nulls,
-                len,
             }
         }
         ImportedColKind::View { binary, variant } => {

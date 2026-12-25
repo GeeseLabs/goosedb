@@ -633,7 +633,6 @@ fn gather_stored_key_col(
                     Vector::Flat(FlatVector::Boolean {
                         values: out.freeze(),
                         nulls,
-                        len,
                     })
                 }
                 FixedColumnRef::Int8(s) => gather_prim!(s, Int8),

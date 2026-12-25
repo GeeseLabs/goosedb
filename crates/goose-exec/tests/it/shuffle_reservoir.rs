@@ -829,6 +829,7 @@ impl SinkRuntime for MockClusterStorage {
         &self,
         _shuffle_uri: &str,
         _credentials: Vec<WireGrantEntry>,
+        _cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> exn::Result<Option<Arc<dyn ShuffleStore>>, IoError> {
         Ok(Some(self.shuffle_store.clone()))
     }
@@ -898,6 +899,7 @@ impl WorkerStorageProvider for MockClusterStorage {
         _schema: &Schema,
         _payload: &[u8],
         _credentials: Vec<WireGrantEntry>,
+        _replay_off_owner: bool,
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
         exn::bail!(IoError::internal("memory tables only"))
     }

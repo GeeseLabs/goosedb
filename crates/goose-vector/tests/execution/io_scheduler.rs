@@ -107,7 +107,7 @@ fn host_io_scheduler_scales_object_capacity_by_cores_and_keeps_disk_low() {
         assert_eq!(s.object_capacity(), exp_obj, "cores={cores} object");
         assert_eq!(s.disk_capacity(), exp_disk, "cores={cores} disk");
         assert_eq!(s.network_capacity(), exp_net, "cores={cores} network");
-        assert!(s.disk_capacity() <= HostIoScheduler::MAX_DISK_CAPACITY);
+        assert!(s.disk_capacity() <= 512);
     }
 }
 

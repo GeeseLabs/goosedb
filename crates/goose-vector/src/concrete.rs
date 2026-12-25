@@ -113,10 +113,6 @@ macro_rules! range_kinds {
     };
 }
 impl DataRange {
-    pub fn downcast<T: ConcreteType>(self) -> Option<(NullRange<T::DataRange>, T::Meta)> {
-        T::DataRange::downcast(self)
-    }
-
     pub fn data_type(&self) -> DataType {
         range_kinds!(Kind, [Float32, Float64], match self {
             #(Self::Kind(_) => DataType::Kind,)*
@@ -213,14 +209,12 @@ impl DataRange {
 }
 
 /// Type-level descriptor linking each Goose logical type to its concrete datum, borrowed datum,
-/// zero-copy flat view, builder, range summary, and runtime type metadata (e.g. `(p, s)` for
-/// `Decimal128`).
+/// zero-copy flat view, builder, and runtime type metadata (e.g. `(p, s)` for `Decimal128`).
 pub trait ConcreteType: Sized + 'static {
     type Datum: ConcreteDatum<Type = Self>;
     type DatumRef<'a>: ConcreteDatumRef<'a, Type = Self>;
     type FlatView<'a>: ConcreteFlatView<'a, Type = Self>;
     type Builder: ConcreteFlatVectorBuilder<Type = Self>;
-    type DataRange: ConcreteRange<Type = Self>;
     type Meta: Copy + Clone + PartialEq + Eq + Default + std::fmt::Debug + Send + Sync + 'static;
 
     fn data_type_with_meta(meta: Self::Meta) -> DataType;
@@ -313,15 +307,6 @@ pub trait InfallibleFlatVectorBuilder: ConcreteFlatVectorBuilder {
             None => self.append_null(),
         }
     }
-}
-
-pub trait ConcreteRange: Sized + 'static {
-    type Type: ConcreteType<DataRange = Self>;
-
-    fn downcast(v: DataRange) -> Option<(NullRange<Self>, <Self::Type as ConcreteType>::Meta)>;
-    fn upcast(v: NullRange<Self>, meta: <Self::Type as ConcreteType>::Meta) -> DataRange;
-    fn min(&self, meta: <Self::Type as ConcreteType>::Meta) -> Option<ScalarValue>;
-    fn max(&self, meta: <Self::Type as ConcreteType>::Meta) -> Option<ScalarValue>;
 }
 
 /// Zero-copy borrowed typed view over a [`Vector`], preserving Flat, single-layer Dictionary,
@@ -493,15 +478,13 @@ macro_rules! impl_unit_meta_type {
         $Datum:ty,
         $DatumRef:ty,
         $FlatView:ty,
-        $Builder:ty,
-        $DataRange:ty
+        $Builder:ty
     ) => {
         impl ConcreteType for $TypeName {
             type Datum = $Datum;
             type DatumRef<'a> = $DatumRef;
             type FlatView<'a> = $FlatView;
             type Builder = $Builder;
-            type DataRange = $DataRange;
             type Meta = ();
 
             fn data_type_with_meta(_meta: ()) -> DataType {
@@ -515,70 +498,6 @@ macro_rules! impl_unit_meta_type {
     };
 }
 
-macro_rules! impl_tuple_range {
-    ($TypeName:ident, $Variant:ident, $RangeElem:ty, $from_range:expr) => {
-        impl ConcreteRange for ($RangeElem, $RangeElem) {
-            type Type = $TypeName;
-            fn downcast(v: DataRange) -> Option<(NullRange<Self>, ())> {
-                match v {
-                    DataRange::$Variant(r) => Some((r, ())),
-                    DataRange::Null => Some((NullRange::AllNull, ())),
-                    _ => None,
-                }
-            }
-            fn upcast(v: NullRange<Self>, _meta: ()) -> DataRange {
-                DataRange::$Variant(v)
-            }
-            fn min(&self, _meta: ()) -> Option<ScalarValue> {
-                let f: fn(&$RangeElem) -> ScalarValue = $from_range;
-                Some(f(&self.0))
-            }
-            fn max(&self, _meta: ()) -> Option<ScalarValue> {
-                let f: fn(&$RangeElem) -> ScalarValue = $from_range;
-                Some(f(&self.1))
-            }
-        }
-    };
-}
-
-macro_rules! impl_struct_range {
-    ($RangeStruct:ident, $Prim:ty, $TypeName:ident, $Variant:ident) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $RangeStruct(pub $Prim, pub $Prim);
-
-        impl ConcreteRange for $RangeStruct {
-            type Type = $TypeName;
-            fn downcast(v: DataRange) -> Option<(NullRange<Self>, ())> {
-                match v {
-                    DataRange::$Variant(NullRange::AllNull) | DataRange::Null => {
-                        Some((NullRange::AllNull, ()))
-                    }
-                    DataRange::$Variant(NullRange::Range {
-                        range: (lo, hi),
-                        contains_null,
-                    }) => Some((NullRange::new($RangeStruct(lo, hi), contains_null), ())),
-                    _ => None,
-                }
-            }
-            fn upcast(v: NullRange<Self>, _meta: ()) -> DataRange {
-                match v {
-                    NullRange::AllNull => DataRange::$Variant(NullRange::AllNull),
-                    NullRange::Range {
-                        range,
-                        contains_null,
-                    } => DataRange::$Variant(NullRange::new((range.0, range.1), contains_null)),
-                }
-            }
-            fn min(&self, _meta: ()) -> Option<ScalarValue> {
-                Some(ScalarValue::$Variant(self.0))
-            }
-            fn max(&self, _meta: ()) -> Option<ScalarValue> {
-                Some(ScalarValue::$Variant(self.1))
-            }
-        }
-    };
-}
-
 /// Boolean concrete type.
 pub struct BooleanType;
 
@@ -586,14 +505,11 @@ pub struct BooleanType;
 pub struct BooleanFlatView<'a> {
     pub values: &'a Bitmap,
     pub nulls: Option<&'a Bitmap>,
-    pub len: usize,
 }
 
 pub struct BooleanBuilder {
     values: MutableBitmap,
-    nulls: MutableBitmap,
-    has_nulls: bool,
-    len: usize,
+    nulls: Option<MutableBitmap>,
 }
 
 impl_unit_meta_type!(
@@ -602,8 +518,7 @@ impl_unit_meta_type!(
     bool,
     bool,
     BooleanFlatView<'a>,
-    BooleanBuilder,
-    (bool, bool)
+    BooleanBuilder
 );
 
 impl ConcreteDatum for bool {
@@ -646,7 +561,7 @@ impl<'a> ConcreteFlatView<'a> for BooleanFlatView<'a> {
     fn meta(self) {}
     #[inline]
     fn len(self) -> usize {
-        self.len
+        self.values.len()
     }
     #[inline]
     fn is_null(self, i: usize) -> bool {
@@ -666,10 +581,9 @@ impl<'a> ConcreteFlatView<'a> for BooleanFlatView<'a> {
     }
     fn borrow(v: &'a FlatVector) -> Option<Self> {
         match v {
-            FlatVector::Boolean { values, nulls, len } => Some(Self {
+            FlatVector::Boolean { values, nulls } => Some(Self {
                 values,
                 nulls: nulls.as_ref(),
-                len: *len,
             }),
             _ => None,
         }
@@ -681,17 +595,16 @@ impl ConcreteFlatVectorBuilder for BooleanBuilder {
     fn with_capacity_and_meta(capacity: usize, _meta: ()) -> Self {
         Self {
             values: MutableBitmap::with_capacity(capacity),
-            nulls: MutableBitmap::with_capacity(capacity),
-            has_nulls: false,
-            len: 0,
+            nulls: None,
         }
     }
     #[inline]
     fn append_null(&mut self) {
-        self.has_nulls = true;
+        let len = self.values.len();
+        self.nulls
+            .get_or_insert_with(|| MutableBitmap::new_all_set(len))
+            .push(false);
         self.values.push(false);
-        self.nulls.push(false);
-        self.len += 1;
     }
     #[inline]
     fn try_append(&mut self, v: bool) -> exn::Result<(), crate::VectorError> {
@@ -701,8 +614,7 @@ impl ConcreteFlatVectorBuilder for BooleanBuilder {
     fn finish(self) -> FlatVector {
         FlatVector::Boolean {
             values: self.values.freeze(),
-            nulls: self.has_nulls.then(|| self.nulls.freeze()),
-            len: self.len,
+            nulls: self.nulls.map(MutableBitmap::freeze),
         }
     }
 }
@@ -710,13 +622,12 @@ impl ConcreteFlatVectorBuilder for BooleanBuilder {
 impl InfallibleFlatVectorBuilder for BooleanBuilder {
     #[inline]
     fn append(&mut self, v: bool) {
+        if let Some(nulls) = &mut self.nulls {
+            nulls.push(true);
+        }
         self.values.push(v);
-        self.nulls.push(true);
-        self.len += 1;
     }
 }
-
-impl_tuple_range!(BooleanType, Boolean, bool, |v| ScalarValue::Boolean(*v));
 
 // Generic primitive flat view & builder shared across integer, float, and temporal types.
 #[derive(Debug)]
@@ -753,8 +664,7 @@ impl<'a, T, P: Copy + Default + Send + Sync + 'static> PrimFlatView<'a, T, P> {
 
 pub struct PrimBuilder<T, P: Copy + Default + Send + Sync + 'static> {
     values: MutableBuffer<P>,
-    nulls: MutableBitmap,
-    has_nulls: bool,
+    nulls: Option<MutableBitmap>,
     _marker: PhantomData<T>,
 }
 
@@ -762,28 +672,31 @@ impl<T, P: Copy + Default + Send + Sync + 'static> PrimBuilder<T, P> {
     pub fn with_capacity_inner(capacity: usize) -> Self {
         Self {
             values: MutableBuffer::with_capacity(capacity),
-            nulls: MutableBitmap::with_capacity(capacity),
-            has_nulls: false,
+            nulls: None,
             _marker: PhantomData,
         }
     }
 
     #[inline]
     pub fn push_null(&mut self) {
-        self.has_nulls = true;
+        let len = self.values.len();
+        self.nulls
+            .get_or_insert_with(|| MutableBitmap::new_all_set(len))
+            .push(false);
         self.values.push(P::default());
-        self.nulls.push(false);
     }
 
     #[inline]
     pub fn push_value(&mut self, v: P) {
+        if let Some(nulls) = &mut self.nulls {
+            nulls.push(true);
+        }
         self.values.push(v);
-        self.nulls.push(true);
     }
 }
 
 macro_rules! impl_prim_concrete_core {
-    ($TypeName:ident, $Variant:ident, $Prim:ty, $DataRange:ty, [$($derive:ident),*] $(, $doc:literal)?) => {
+    ($TypeName:ident, $Variant:ident, $Prim:ty, [$($derive:ident),*] $(, $doc:literal)?) => {
         $(#[doc = $doc])?
         pub struct $TypeName;
 
@@ -796,8 +709,7 @@ macro_rules! impl_prim_concrete_core {
             $Variant,
             $Variant,
             PrimFlatView<'a, $TypeName, $Prim>,
-            PrimBuilder<$TypeName, $Prim>,
-            $DataRange
+            PrimBuilder<$TypeName, $Prim>
         );
 
         impl ConcreteDatum for $Variant {
@@ -885,7 +797,7 @@ macro_rules! impl_prim_concrete_core {
             fn finish(self) -> FlatVector {
                 FlatVector::$Variant {
                     values: self.values.freeze(),
-                    nulls: self.has_nulls.then(|| self.nulls.freeze()),
+                    nulls: self.nulls.map(MutableBitmap::freeze),
                 }
             }
         }
@@ -900,9 +812,8 @@ macro_rules! impl_prim_concrete_core {
 }
 
 macro_rules! impl_prim_concrete_type {
-    ($TypeName:ident, $Variant:ident, $Prim:ty, $RangeElem:ty, $to_range:expr, $from_scalar:expr) => {
-        impl_prim_concrete_core!($TypeName, $Variant, $Prim, ($RangeElem, $RangeElem), []);
-        impl_tuple_range!($TypeName, $Variant, $RangeElem, $from_scalar);
+    ($TypeName:ident, $Variant:ident, $Prim:ty, $RangeElem:ty, $to_range:expr) => {
+        impl_prim_concrete_core!($TypeName, $Variant, $Prim, []);
 
         impl $Variant {
             #[inline]
@@ -912,74 +823,37 @@ macro_rules! impl_prim_concrete_type {
             }
         }
     };
-    ($TypeName:ident, $Variant:ident, $Prim:ty, range $RangeStruct:ident, $doc:literal) => {
-        impl_struct_range!($RangeStruct, $Prim, $TypeName, $Variant);
+    ($TypeName:ident, $Variant:ident, $Prim:ty, $doc:literal) => {
         impl_prim_concrete_core!(
             $TypeName,
             $Variant,
             $Prim,
-            $RangeStruct,
             [Eq, PartialOrd, Ord, Hash],
             $doc
         );
     };
 }
 
-impl_prim_concrete_type!(Int8Type, Int8, i8, i8, |v| v, |v| ScalarValue::Int8(*v));
-impl_prim_concrete_type!(Int16Type, Int16, i16, i16, |v| v, |v| ScalarValue::Int16(
-    *v
-));
-impl_prim_concrete_type!(UInt8Type, UInt8, u8, u8, |v| v, |v| ScalarValue::UInt8(*v));
-impl_prim_concrete_type!(
-    UInt16Type,
-    UInt16,
-    u16,
-    u16,
-    |v| v,
-    |v| ScalarValue::UInt16(*v)
-);
-impl_prim_concrete_type!(
-    UInt32Type,
-    UInt32,
-    u32,
-    u32,
-    |v| v,
-    |v| ScalarValue::UInt32(*v)
-);
-impl_prim_concrete_type!(
-    UInt64Type,
-    UInt64,
-    u64,
-    u64,
-    |v| v,
-    |v| ScalarValue::UInt64(*v)
-);
-impl_prim_concrete_type!(Int32Type, Int32, i32, i32, |v| v, |v| ScalarValue::Int32(
-    *v
-));
-impl_prim_concrete_type!(Int64Type, Int64, i64, i64, |v| v, |v| ScalarValue::Int64(
-    *v
-));
-impl_prim_concrete_type!(Float32Type, Float32, f32, OrderedF32, OrderedF32, |v| {
-    ScalarValue::Float32(v.0)
-});
-impl_prim_concrete_type!(Float64Type, Float64, f64, OrderedF64, OrderedF64, |v| {
-    ScalarValue::Float64(v.0)
-});
-// Int32/Date32 both store i32 and Int64/TimestampMicros both store i64, so Date32 and
-// TimestampMicros use distinct DataRange wrapper structs to keep ConcreteRange impls disjoint.
+impl_prim_concrete_type!(Int8Type, Int8, i8, i8, |v| v);
+impl_prim_concrete_type!(Int16Type, Int16, i16, i16, |v| v);
+impl_prim_concrete_type!(UInt8Type, UInt8, u8, u8, |v| v);
+impl_prim_concrete_type!(UInt16Type, UInt16, u16, u16, |v| v);
+impl_prim_concrete_type!(UInt32Type, UInt32, u32, u32, |v| v);
+impl_prim_concrete_type!(UInt64Type, UInt64, u64, u64, |v| v);
+impl_prim_concrete_type!(Int32Type, Int32, i32, i32, |v| v);
+impl_prim_concrete_type!(Int64Type, Int64, i64, i64, |v| v);
+impl_prim_concrete_type!(Float32Type, Float32, f32, OrderedF32, OrderedF32);
+impl_prim_concrete_type!(Float64Type, Float64, f64, OrderedF64, OrderedF64);
 impl_prim_concrete_type!(
     Date32Type,
     Date32,
     i32,
-    range Date32Range,
     "Date32 concrete type (days since Unix epoch)."
 );
 impl_prim_concrete_type!(
     TimestampMicrosType,
     TimestampMicros,
     i64,
-    range TimestampRange,
     "TimestampMicros concrete type (microseconds since Unix epoch)."
 );
 
@@ -1002,12 +876,8 @@ pub struct Decimal128Builder {
     values: MutableBuffer<i128>,
     precision: u8,
     scale: i8,
-    nulls: MutableBitmap,
-    has_nulls: bool,
+    nulls: Option<MutableBitmap>,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Decimal128Range(pub i128, pub i128);
 
 /// Runtime metadata for `Decimal128` (`precision`, `scale`) with a valid default `(38, 0)` so
 /// `Decimal128Type::default_data_type()` and null downcasts never produce invalid `Decimal(0, 0)`.
@@ -1043,7 +913,6 @@ impl ConcreteType for Decimal128Type {
     type DatumRef<'a> = Decimal128;
     type FlatView<'a> = Decimal128FlatView<'a>;
     type Builder = Decimal128Builder;
-    type DataRange = Decimal128Range;
     type Meta = DecimalMeta;
 
     fn data_type_with_meta(meta: DecimalMeta) -> DataType {
@@ -1143,15 +1012,16 @@ impl ConcreteFlatVectorBuilder for Decimal128Builder {
             values: MutableBuffer::with_capacity(capacity),
             precision: meta.precision,
             scale: meta.scale,
-            nulls: MutableBitmap::with_capacity(capacity),
-            has_nulls: false,
+            nulls: None,
         }
     }
     #[inline]
     fn append_null(&mut self) {
-        self.has_nulls = true;
+        let len = self.values.len();
+        self.nulls
+            .get_or_insert_with(|| MutableBitmap::new_all_set(len))
+            .push(false);
         self.values.push(0);
-        self.nulls.push(false);
     }
     #[inline]
     fn try_append(&mut self, v: Decimal128) -> exn::Result<(), crate::VectorError> {
@@ -1163,7 +1033,7 @@ impl ConcreteFlatVectorBuilder for Decimal128Builder {
             values: self.values.freeze(),
             precision: self.precision,
             scale: self.scale,
-            nulls: self.has_nulls.then(|| self.nulls.freeze()),
+            nulls: self.nulls.map(MutableBitmap::freeze),
         }
     }
 }
@@ -1171,52 +1041,10 @@ impl ConcreteFlatVectorBuilder for Decimal128Builder {
 impl InfallibleFlatVectorBuilder for Decimal128Builder {
     #[inline]
     fn append(&mut self, v: Decimal128) {
+        if let Some(nulls) = &mut self.nulls {
+            nulls.push(true);
+        }
         self.values.push(v.0);
-        self.nulls.push(true);
-    }
-}
-
-impl ConcreteRange for Decimal128Range {
-    type Type = Decimal128Type;
-    fn downcast(v: DataRange) -> Option<(NullRange<Self>, DecimalMeta)> {
-        match v {
-            DataRange::Decimal128 {
-                precision,
-                scale,
-                range,
-            } => {
-                let mapped = match range {
-                    NullRange::AllNull => NullRange::AllNull,
-                    NullRange::Range {
-                        range: (lo, hi),
-                        contains_null,
-                    } => NullRange::new(Decimal128Range(lo, hi), contains_null),
-                };
-                Some((mapped, DecimalMeta { precision, scale }))
-            }
-            DataRange::Null => Some((NullRange::AllNull, DecimalMeta::default())),
-            _ => None,
-        }
-    }
-    fn upcast(v: NullRange<Self>, DecimalMeta { precision, scale }: DecimalMeta) -> DataRange {
-        let range = match v {
-            NullRange::AllNull => NullRange::AllNull,
-            NullRange::Range {
-                range,
-                contains_null,
-            } => NullRange::new((range.0, range.1), contains_null),
-        };
-        DataRange::Decimal128 {
-            precision,
-            scale,
-            range,
-        }
-    }
-    fn min(&self, DecimalMeta { precision, scale }: DecimalMeta) -> Option<ScalarValue> {
-        Some(ScalarValue::Decimal128(self.0, precision, scale))
-    }
-    fn max(&self, DecimalMeta { precision, scale }: DecimalMeta) -> Option<ScalarValue> {
-        Some(ScalarValue::Decimal128(self.1, precision, scale))
     }
 }
 
@@ -1317,8 +1145,7 @@ impl_unit_meta_type!(
     String,
     &'a str,
     Utf8FlatView<'a>,
-    Utf8Builder,
-    (String, String)
+    Utf8Builder
 );
 
 impl_view_datum!(Utf8, Utf8Type, String, &'a str, as_str);
@@ -1355,8 +1182,6 @@ impl InfallibleFlatVectorBuilder for Utf8Builder {
     }
 }
 
-impl_tuple_range!(Utf8Type, Utf8, String, |v| ScalarValue::Utf8(v.clone()));
-
 /// Raw bytes concrete type backed by [`BinaryView`] slabs.
 pub struct BinaryType;
 
@@ -1375,8 +1200,7 @@ impl_unit_meta_type!(
     Vec<u8>,
     &'a [u8],
     BinaryFlatView<'a>,
-    BinaryBuilder,
-    (Vec<u8>, Vec<u8>)
+    BinaryBuilder
 );
 
 impl_view_datum!(Binary, BinaryType, Vec<u8>, &'a [u8], as_slice);
@@ -1413,10 +1237,6 @@ impl InfallibleFlatVectorBuilder for BinaryBuilder {
     }
 }
 
-impl_tuple_range!(BinaryType, Binary, Vec<u8>, |v| ScalarValue::Binary(
-    v.clone()
-));
-
 /// Semi-structured `Variant` concrete type backed by `FlatVector::Variant`.
 pub struct VariantType;
 
@@ -1435,8 +1255,7 @@ impl_unit_meta_type!(
     VariantValue,
     VariantRef<'a>,
     VariantFlatView<'a>,
-    VariantBuilderAdapter,
-    (VariantValue, VariantValue)
+    VariantBuilderAdapter
 );
 
 impl_view_datum!(Variant, VariantType, VariantValue, VariantRef<'a>, as_ref);
@@ -1468,13 +1287,6 @@ impl ConcreteFlatVectorBuilder for VariantBuilderAdapter {
         self.0.try_finish()
     }
 }
-
-impl_tuple_range!(
-    VariantType,
-    Variant,
-    VariantValue,
-    |v| ScalarValue::Variant(v.clone())
-);
 
 // ============================================================================
 // Stable-Rust `macroweave` Type-Dispatch Macros (MSRV 1.98.0 compatible)
@@ -1548,36 +1360,6 @@ macro_rules! match_primitive_types {
     };
 }
 
-/// Repeats a statement block for every Goose concrete type (`BooleanType` .. `VariantType`).
-#[macro_export]
-macro_rules! with_all_types {
-    (|$T:ident| $stmt:tt) => {
-        $crate::macroweave::repeat!(
-            $T in [
-                $crate::concrete::BooleanType,
-                $crate::concrete::Int32Type,
-                $crate::concrete::Int8Type,
-                $crate::concrete::Int16Type,
-                $crate::concrete::UInt8Type,
-                $crate::concrete::UInt16Type,
-                $crate::concrete::UInt32Type,
-                $crate::concrete::UInt64Type,
-                $crate::concrete::Int64Type,
-                $crate::concrete::Float32Type,
-                $crate::concrete::Float64Type,
-                $crate::concrete::Decimal128Type,
-                $crate::concrete::Date32Type,
-                $crate::concrete::TimestampMicrosType,
-                $crate::concrete::Utf8Type,
-                $crate::concrete::BinaryType,
-                $crate::concrete::VariantType,
-            ] {
-                $stmt;
-            }
-        );
-    };
-}
-
 /// Repeats a statement block for the non-decimal numeric concrete types.
 #[macro_export]
 macro_rules! with_number_types {
@@ -1592,42 +1374,6 @@ macro_rules! with_number_types {
                 $crate::concrete::UInt32Type,
                 $crate::concrete::UInt64Type,
                 $crate::concrete::Int64Type,
-                $crate::concrete::Float32Type,
-                $crate::concrete::Float64Type,
-            ] {
-                $stmt;
-            }
-        );
-    };
-}
-
-/// Repeats a statement block for integer concrete types.
-#[macro_export]
-macro_rules! with_int_types {
-    (|$T:ident| $stmt:tt) => {
-        $crate::macroweave::repeat!(
-            $T in [
-                $crate::concrete::Int32Type,
-                $crate::concrete::Int8Type,
-                $crate::concrete::Int16Type,
-                $crate::concrete::UInt8Type,
-                $crate::concrete::UInt16Type,
-                $crate::concrete::UInt32Type,
-                $crate::concrete::UInt64Type,
-                $crate::concrete::Int64Type,
-            ] {
-                $stmt;
-            }
-        );
-    };
-}
-
-/// Repeats a statement block for floating-point concrete types (`Float32Type`, `Float64Type`).
-#[macro_export]
-macro_rules! with_float_types {
-    (|$T:ident| $stmt:tt) => {
-        $crate::macroweave::repeat!(
-            $T in [
                 $crate::concrete::Float32Type,
                 $crate::concrete::Float64Type,
             ] {

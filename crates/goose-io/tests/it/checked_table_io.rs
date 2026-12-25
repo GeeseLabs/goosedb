@@ -102,7 +102,9 @@ fn streaming_files_metadata_table_streams_lazily_projects_and_charges_budget() {
         .unwrap();
 
     // 3 commits -> 3 lazy per-manifest morsels without materializing all rows up front.
-    let (morsels, plan_stats) = files_src.plan_morsels(Some(&[1, 5]), &[], 1024).unwrap();
+    let (morsels, plan_stats) = files_src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[1, 5]), &[], 1024))
+        .unwrap();
     assert_eq!(morsels.len(), 3, "expected 1 lazy morsel per manifest");
     assert_eq!(plan_stats.total_files, 3);
 
@@ -143,7 +145,9 @@ fn streaming_files_metadata_table_streams_lazily_projects_and_charges_budget() {
     // the manifest, even on an empty projection (`SELECT COUNT(*) FROM "tbl$files"`).
     let tiny = ScanByteBudget::new(Some(1));
     let _guard = tiny.enter();
-    let (empty_proj_morsels, _) = files_src.plan_morsels(Some(&[]), &[], 1024).unwrap();
+    let (empty_proj_morsels, _) = files_src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[]), &[], 1024))
+        .unwrap();
     let err = files_src
         .read_morsel(&empty_proj_morsels[0], 16)
         .unwrap_err();
@@ -303,7 +307,9 @@ fn adaptive_parquet_writer_handles_dictionary_and_constant_vectors_without_flatt
     assert_eq!(summary.rows_written, 8);
 
     let reader = ParquetTableSource::open("encoded", vec![out_path]).unwrap();
-    let (morsels, _) = reader.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = reader
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     let mut rows = 0usize;
     for m in &morsels {
         for b in reader.read_morsel(m, 1024).unwrap() {

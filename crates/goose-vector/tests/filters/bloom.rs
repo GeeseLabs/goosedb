@@ -22,10 +22,11 @@ fn large_filters_keep_the_block_selector_independent_of_the_probes() {
     // With 262144 blocks, low-bit probes overlap the 18-bit block selector.
     // Insert even integer keys and probe the disjoint odd half of the same domain.
     const KEYS: u64 = 1_000_000;
-    let mut filter = BloomFilter::with_expected_keys(KEYS as usize);
+    let mut blocks = vec![0u64; BloomFilter::block_count_for(KEYS as usize)];
     for key in 0..KEYS {
-        filter.insert_hash(hash_u64(2 * key));
+        BloomFilter::insert_block_hash(&mut blocks, hash_u64(2 * key));
     }
+    let filter = BloomFilter::from_built_blocks(blocks, None);
     let mut false_positives = 0;
     for key in 0..KEYS {
         assert!(filter.might_contain_hash(hash_u64(2 * key)));

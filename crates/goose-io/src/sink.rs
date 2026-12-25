@@ -185,7 +185,47 @@ mod temporal_columns {
     }
 }
 
+mod base_spec {
+    use goose_ir::IcebergBaseSpec;
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serialize;
+    use serde::Serializer;
+
+    #[derive(Serialize, Deserialize)]
+    struct Wire {
+        spec_id: i32,
+        table_uuid: Box<str>,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<IcebergBaseSpec>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            None => serializer.serialize_none(),
+            Some(spec) => Wire {
+                spec_id: spec.spec_id,
+                table_uuid: spec.table_uuid.clone(),
+            }
+            .serialize(serializer),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<IcebergBaseSpec>, D::Error> {
+        Option::<Wire>::deserialize(deserializer).map(|opt| {
+            opt.map(|wire| IcebergBaseSpec {
+                spec_id: wire.spec_id,
+                table_uuid: wire.table_uuid,
+            })
+        })
+    }
+}
+
 mod expected_snapshot {
+    use goose_ir::IcebergSnapshotPrecondition;
     use serde::Deserialize;
     use serde::Deserializer;
     use serde::Serialize;
@@ -197,23 +237,23 @@ mod expected_snapshot {
     }
 
     pub(super) fn serialize<S: Serializer>(
-        value: &Option<Option<i64>>,
+        value: &IcebergSnapshotPrecondition,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        match value {
+        match value.expected_snapshot() {
             None => serializer.serialize_none(),
-            Some(snapshot_id) => Wrapper {
-                snapshot_id: *snapshot_id,
-            }
-            .serialize(serializer),
+            Some(snapshot_id) => Wrapper { snapshot_id }.serialize(serializer),
         }
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Option<Option<i64>>, D::Error> {
-        Option::<Wrapper>::deserialize(deserializer)
-            .map(|opt| opt.map(|wrapper| wrapper.snapshot_id))
+    ) -> Result<IcebergSnapshotPrecondition, D::Error> {
+        Option::<Wrapper>::deserialize(deserializer).map(|opt| {
+            opt.map_or(IcebergSnapshotPrecondition::Unchecked, |wrapper| {
+                IcebergSnapshotPrecondition::from_expected(wrapper.snapshot_id)
+            })
+        })
     }
 }
 
@@ -247,10 +287,8 @@ pub struct SinkConfig {
         with = "crate::iceberg::partition::serde_fields"
     )]
     pub iceberg_partitions: Vec<goose_ir::PartitionConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iceberg_base_spec_id: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iceberg_base_table_uuid: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "base_spec")]
+    pub iceberg_base_spec: Option<goose_ir::IcebergBaseSpec>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -259,10 +297,10 @@ pub struct SinkConfig {
     pub iceberg_temporal_columns: BTreeMap<String, IcebergTemporalType>,
     #[serde(
         default,
-        skip_serializing_if = "Option::is_none",
+        skip_serializing_if = "goose_ir::IcebergSnapshotPrecondition::is_unchecked",
         with = "expected_snapshot"
     )]
-    pub iceberg_expected_snapshot_id: Option<Option<i64>>,
+    pub iceberg_expected_snapshot: goose_ir::IcebergSnapshotPrecondition,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub iceberg_summary_properties: BTreeMap<String, String>,
     /// Writer identity checked against the ownership of an existing Iceberg table.
@@ -307,10 +345,9 @@ impl SinkConfig {
             write_mode: SinkWriteMode::Overwrite,
             partition_by: Vec::new(),
             iceberg_partitions: Vec::new(),
-            iceberg_base_spec_id: None,
-            iceberg_base_table_uuid: None,
+            iceberg_base_spec: None,
             iceberg_temporal_columns: BTreeMap::new(),
-            iceberg_expected_snapshot_id: None,
+            iceberg_expected_snapshot: goose_ir::IcebergSnapshotPrecondition::Unchecked,
             iceberg_summary_properties: BTreeMap::new(),
             write_origin: goose_ir::WriteOriginWire::Adhoc,
             iceberg_table_properties: BTreeMap::new(),
@@ -337,14 +374,13 @@ impl SinkConfig {
         options
             .iceberg_partitions
             .clone_from(&self.iceberg_partitions);
-        options.iceberg_base_spec_id = self.iceberg_base_spec_id;
         options
-            .iceberg_base_table_uuid
-            .clone_from(&self.iceberg_base_table_uuid);
+            .iceberg_base_spec
+            .clone_from(&self.iceberg_base_spec);
         options
             .iceberg_temporal_columns
             .clone_from(&self.iceberg_temporal_columns);
-        options.iceberg_expected_snapshot_id = self.iceberg_expected_snapshot_id;
+        options.iceberg_expected_snapshot = self.iceberg_expected_snapshot;
         options
             .iceberg_summary_properties
             .clone_from(&self.iceberg_summary_properties);
@@ -376,9 +412,13 @@ impl SinkConfig {
         self
     }
 
-    /// Requires the Iceberg table's current snapshot ID to match `expected` atomically at commit.
-    pub fn with_iceberg_expected_snapshot_id(mut self, expected: Option<i64>) -> Self {
-        self.iceberg_expected_snapshot_id = Some(expected);
+    /// Requires the Iceberg table's current snapshot to satisfy `precondition` atomically at
+    /// commit.
+    pub fn with_iceberg_expected_snapshot(
+        mut self,
+        precondition: goose_ir::IcebergSnapshotPrecondition,
+    ) -> Self {
+        self.iceberg_expected_snapshot = precondition;
         self
     }
 
@@ -410,7 +450,7 @@ impl SinkConfig {
             SinkFormat::Iceberg => {
                 let ice_opts = self.iceberg_write_options();
                 ice_opts
-                    .validate_iceberg_expected_snapshot_id()
+                    .validate_iceberg_expected_snapshot()
                     .map_err(|e| IoError::invalid_sql(e.to_string()))?;
                 ice_opts
                     .validate_iceberg_summary_properties()
@@ -704,12 +744,11 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
         IrSinkFormat::Iceberg => {
             cfg.iceberg_partitions
                 .clone_from(&spec.options.iceberg_partitions);
-            cfg.iceberg_base_spec_id = spec.options.iceberg_base_spec_id;
-            cfg.iceberg_base_table_uuid
-                .clone_from(&spec.options.iceberg_base_table_uuid);
+            cfg.iceberg_base_spec
+                .clone_from(&spec.options.iceberg_base_spec);
             cfg.iceberg_temporal_columns
                 .clone_from(&spec.options.iceberg_temporal_columns);
-            cfg.iceberg_expected_snapshot_id = spec.options.iceberg_expected_snapshot_id;
+            cfg.iceberg_expected_snapshot = spec.options.iceberg_expected_snapshot;
             cfg.iceberg_summary_properties
                 .clone_from(&spec.options.iceberg_summary_properties);
             cfg.write_origin.clone_from(&spec.options.write_origin);
@@ -997,7 +1036,7 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
                     redact_uri(trimmed)
                 ))));
             }
-            if config.iceberg_expected_snapshot_id.is_some() {
+            if config.iceberg_expected_snapshot.is_checked() {
                 crate::iceberg::writer::preflight_expected_snapshot_id(
                     trimmed,
                     &store,
@@ -1005,7 +1044,7 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
                     &config.credentials,
                 )?;
             }
-            if config.write_mode == SinkWriteMode::Append || config.iceberg_base_spec_id.is_some() {
+            if config.write_mode == SinkWriteMode::Append || config.iceberg_base_spec.is_some() {
                 resolve_iceberg_write_layout_location(
                     trimmed,
                     schema,
@@ -1263,8 +1302,7 @@ pub(crate) mod test_internal {
         pub target: String,
         pub write_mode: SinkWriteMode,
         pub requested: Option<IcebergDataFormat>,
-        pub base_spec_id: Option<i32>,
-        pub base_table_uuid: Option<Box<str>>,
+        pub base_spec: Option<goose_ir::IcebergBaseSpec>,
         pub temporal_columns: BTreeMap<String, IcebergTemporalType>,
         pub schema: Schema,
     }
@@ -1590,8 +1628,7 @@ impl DriverSinkWriter {
                     target: target_loc.clone(),
                     write_mode: config.write_mode,
                     requested,
-                    base_spec_id: config.iceberg_base_spec_id,
-                    base_table_uuid: config.iceberg_base_table_uuid.clone(),
+                    base_spec: config.iceberg_base_spec.clone(),
                     temporal_columns: config.iceberg_temporal_columns.clone(),
                     schema: schema.clone(),
                 });

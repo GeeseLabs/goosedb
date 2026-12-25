@@ -2184,6 +2184,7 @@ fn push_filter_through(
             fields,
             outer_on,
             exprs,
+            ..
         } => {
             let mut schema = child.schema();
             schema.fields.extend(fields.iter().cloned());

@@ -792,7 +792,7 @@ fn execute_compaction_pipeline(
     // Compacted files take the table's current `write.format.default`, whatever mix of
     // formats the inputs use.
     let format = src.write_data_format()?;
-    let (morsels, _) = src.plan_morsels(None, &[], 65_536)?;
+    let (morsels, _) = src.plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 65_536))?;
     let mut rolling =
         RollingPartWriter::new(src, &field_ids, format, task.target_file_size_bytes, sink);
 

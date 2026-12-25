@@ -16,10 +16,8 @@ use std::fmt::Write;
 
 use stacksafe::stacksafe;
 
-#[path = "profile.rs"]
-mod profile;
-
 use super::TreePrefix;
+use super::profile;
 use crate::variant::json::write_json_str;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -121,14 +119,14 @@ impl ExplainNode {
             .push((key.into(), value.to_string()));
     }
 
-    fn get_attr(&self, key: &str) -> Option<&str> {
+    pub(super) fn get_attr(&self, key: &str) -> Option<&str> {
         self.attributes
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
 
-    fn get_metric(&self, key: &str) -> Option<&str> {
+    pub(super) fn get_metric(&self, key: &str) -> Option<&str> {
         self.metrics
             .as_ref()?
             .iter()

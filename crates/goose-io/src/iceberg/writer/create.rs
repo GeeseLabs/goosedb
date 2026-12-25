@@ -219,7 +219,7 @@ fn build_empty_table_metadata(
     validate_bound_table(existing.as_ref().map(|(_, _, meta)| meta), spec.options)?;
     validate_expected_snapshot_id(
         existing.as_ref().map(|(_, _, meta)| meta),
-        spec.options.iceberg_expected_snapshot_id,
+        spec.options.iceberg_expected_snapshot,
     )?;
     if let Some((prev_ver, prev_uri, prev_meta)) = existing {
         if !spec.replace {

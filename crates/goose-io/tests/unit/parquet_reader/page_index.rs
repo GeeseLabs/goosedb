@@ -125,7 +125,10 @@ fn page_pruned_parquet_morsel_bytes_are_invariant_to_driver_count() {
     let filter = col("v").lt(Expr::Literal(ScalarValue::Int64(256)));
     let plan_for = |drivers| {
         let (morsels, stats) = src
-            .plan_morsels_for_drivers(None, std::slice::from_ref(&filter), &[], 256, drivers)
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(None, std::slice::from_ref(&filter), 256)
+                    .with_drivers(drivers),
+            )
             .unwrap();
         let planned_bytes: u64 = morsels
             .iter()
@@ -149,7 +152,9 @@ fn page_pruned_parquet_morsel_bytes_are_invariant_to_driver_count() {
 
     // Skip two groups and the first page of the last group. Deletes are file-relative.
     let filter = col("v").gt(Expr::Literal(ScalarValue::Int64(767)));
-    let (morsels, _) = src.plan_morsels(None, &[filter], 256).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[filter], 256))
+        .unwrap();
     let mut rows = Vec::new();
     for m in morsels {
         let masked =
@@ -252,7 +257,9 @@ fn mixed_sequential_and_indexed_fallback_preserves_row_alignment() {
             32usize,
         ),
     ] {
-        let (morsels, _) = table.plan_morsels(None, &filters, 32).unwrap();
+        let (morsels, _) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filters, 32))
+            .unwrap();
         let mut pairs = Vec::new();
         for m in &morsels {
             let mut cursor = table.open_morsel_cursor(m, 32, 256).unwrap().unwrap();
