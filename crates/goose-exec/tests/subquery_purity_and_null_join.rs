@@ -349,7 +349,14 @@ fn subquery_join_extracts_null_equals_null_keys_and_spills_under_tight_pool() {
         }
 
         // Verify tight MemoryPool Grace Spill produces identical rows and releases 100% memory.
-        let tight_pool = MemoryPool::new(48 * 1024);
+        // `LeftMark` prunes `r.v` and `l.v`, so its build table is key-only (`Int64`) and needs a
+        // tighter budget (`12 KiB`) to deterministically exercise Grace spill across all CPU
+        // counts.
+        let tight_pool = MemoryPool::new(if expected_jt == JoinType::LeftMark {
+            12 * 1024
+        } else {
+            48 * 1024
+        });
         let runtime = Arc::new(DiskSpillRuntime::new(spill_dir.path()));
         let exec_ctx = ExecutionContext::local(&cfg, ref_ctx.catalog())
             .with_memory_pool(tight_pool.clone())
