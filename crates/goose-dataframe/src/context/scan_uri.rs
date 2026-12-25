@@ -187,7 +187,10 @@ impl SessionContext {
         &self,
         name: &str,
     ) -> exn::Result<Option<Arc<dyn TableSource>>, goose_io::IoError> {
-        let always_refresh = name.starts_with("goose_scan://iceberg_metadata?");
+        let always_refresh = name.starts_with("goose_scan://iceberg_metadata?")
+            || ((name.starts_with("goose_scan://iceberg_snapshot?")
+                || name.starts_with("goose_scan://iceberg?"))
+                && (name.contains("&branch=") || name.contains("&tag=")));
         if !always_refresh {
             let cached = self.adhoc_sources.read().get(name).cloned();
             if let Some(src) = cached

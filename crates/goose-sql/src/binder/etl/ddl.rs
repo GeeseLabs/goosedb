@@ -279,6 +279,31 @@ impl SqlBinder<'_> {
         let (raw_options, deferred): (Vec<_>, Vec<_>) = raw_options
             .into_iter()
             .partition(EtlOptionBuilder::is_sink_option);
+        if matches!(source, CreateSource::Clone { .. }) {
+            if let Some(column) = column_overrides.first() {
+                exn::bail!(
+                    SqlError::invalid_sql(
+                        "CREATE TABLE ... CLONE does not support ENCODING/COMPRESSION"
+                    )
+                    .with_span(column.span)
+                );
+            }
+            if let Some(opt) = deferred.first() {
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "CREATE TABLE ... CLONE does not support WITH option '{}'",
+                    opt.key_text()
+                )));
+            }
+            for opt in &raw_options {
+                let key = opt.key_text().to_ascii_lowercase();
+                if !matches!(key.as_str(), "location" | "format" | "overwrite") {
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "CREATE TABLE ... CLONE does not support WITH option '{}'",
+                        opt.key_text()
+                    )));
+                }
+            }
+        }
         if temporary {
             if let Some(column) = column_overrides.first() {
                 exn::bail!(
@@ -450,13 +475,33 @@ impl SqlBinder<'_> {
                         "Table '{table_name}' already exists"
                     )));
                 }
+                if or_replace
+                    && options.location.is_none()
+                    && let Some(target) = self
+                        .provider
+                        .resolve_write_target(&table_name)?
+                        .implicit_target(&table_name)?
+                    && target.format != SinkFormat::Iceberg
+                {
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "CREATE OR REPLACE TABLE '{table_name}' CLONE cannot replace non-Iceberg table without an explicit LOCATION"
+                    )));
+                }
                 let target_path = self.resolve_ctas_path(
                     &table_name,
                     &mut options,
                     or_replace,
-                    false,
+                    true,
                     explaining,
                 )?;
+                if target_path.starts_with("memory:") {
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "CREATE TABLE '{table_name}' CLONE cannot target an in-memory location"
+                    )));
+                }
+                SinkFormat::Iceberg
+                    .validate_persistent_target(&target_path, false)
+                    .map_err(SqlError::from)?;
                 options.options.iceberg_catalog = self
                     .provider
                     .iceberg_catalog_for_create(

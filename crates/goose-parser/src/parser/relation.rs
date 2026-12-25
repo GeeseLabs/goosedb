@@ -139,16 +139,16 @@ pub(super) fn table_version(i: Grammar<'_>) -> Parsed<'_, TableVersion> {
         .map(|(_, _, _, expr)| TableVersion::Branch(Box::new(expr)));
     let bare_tag = rule! {"TAG" ~ "AS" ~ "OF" ~ ^#expr}
         .map(|(_, _, _, expr)| TableVersion::Tag(Box::new(expr)));
-    let at_version = rule! {#version_keyword() ~ ^("=>" | "=") ~ ^#expr}
+    let at_version = rule! {#version_keyword() ~ ("=>" | "=") ~ ^#expr}
         .map(|(_, _, expr)| TableVersion::Version(Box::new(expr)));
-    let at_timestamp = rule! {#timestamp_keyword() ~ ^("=>" | "=") ~ ^#expr}
+    let at_timestamp = rule! {#timestamp_keyword() ~ ("=>" | "=") ~ ^#expr}
         .map(|(_, _, expr)| TableVersion::Timestamp(Box::new(expr)));
-    let at_branch = rule! {"BRANCH" ~ ^("=>" | "=") ~ ^#expr}
+    let at_branch = rule! {"BRANCH" ~ ("=>" | "=") ~ ^#expr}
         .map(|(_, _, expr)| TableVersion::Branch(Box::new(expr)));
-    let at_tag = rule! {"TAG" ~ ^("=>" | "=") ~ ^#expr}
-        .map(|(_, _, expr)| TableVersion::Tag(Box::new(expr)));
+    let at_tag =
+        rule! {"TAG" ~ ("=>" | "=") ~ ^#expr}.map(|(_, _, expr)| TableVersion::Tag(Box::new(expr)));
     let at_clause =
-        rule! {"AT" ~ "(" ~ ^(#at_version | #at_timestamp | #at_branch | #at_tag) ~ ^")"}
+        rule! {"AT" ~ "(" ~ (#at_version | #at_timestamp | #at_branch | #at_tag) ~ ^")"}
             .map(|(_, _, v, _)| v);
     rule! {
         #at_clause

@@ -600,7 +600,7 @@ impl ControlPlane {
         {
             return Vec::new();
         }
-        match sql_to_plan(sql, &self.schema_provider(&state, PivotDiscovery::Reject)) {
+        let raw = match sql_to_plan(sql, &self.schema_provider(&state, PivotDiscovery::Reject)) {
             Ok(
                 SqlStatement::Query(plan)
                 | SqlStatement::Sink { input: plan, .. }
@@ -608,8 +608,31 @@ impl ControlPlane {
                 | SqlStatement::Update { plan, .. }
                 | SqlStatement::Merge { plan, .. },
             ) => plan.referenced_tables(),
+            Ok(SqlStatement::CloneTable { source, .. }) => state.session.relation_sources(&source),
             _ => Vec::new(),
+        };
+        let mut names = Vec::with_capacity(raw.len());
+        for name in raw {
+            if let Some((kind, query)) = name
+                .strip_prefix("goose_scan://")
+                .and_then(|s| s.split_once('?'))
+                && matches!(
+                    kind,
+                    "iceberg_snapshot" | "iceberg_metadata" | "iceberg_diff"
+                )
+            {
+                for (key, value) in query.split('&').filter_map(|p| p.split_once('=')) {
+                    if goose_io::percent::decode_lossy(key) == "uri" {
+                        let uri = goose_io::percent::decode_lossy(value);
+                        if !uri.is_empty() && !uri.starts_with("goose_scan://") {
+                            names.push(uri);
+                        }
+                    }
+                }
+            }
+            names.push(name);
         }
+        names
     }
 
     fn schema_provider<'a>(
@@ -1001,13 +1024,16 @@ impl ControlPlane {
             _ => {}
         }
         if !self.principal.scopes.contains("query:read")
-            && let SqlStatement::Query(plan)
-            | SqlStatement::Sink { input: plan, .. }
-            | SqlStatement::Explain { plan, .. }
-            | SqlStatement::Delete { plan, .. }
-            | SqlStatement::Update { plan, .. }
-            | SqlStatement::Merge { plan, .. } = stmt
-            && !plan.referenced_tables().is_empty()
+            && match stmt {
+                SqlStatement::Query(plan)
+                | SqlStatement::Sink { input: plan, .. }
+                | SqlStatement::Explain { plan, .. }
+                | SqlStatement::Delete { plan, .. }
+                | SqlStatement::Update { plan, .. }
+                | SqlStatement::Merge { plan, .. } => !plan.referenced_tables().is_empty(),
+                SqlStatement::CloneTable { .. } => true,
+                _ => false,
+            }
         {
             return Err(
                 ControlError::access_denied("Reading a source table requires query:read").into(),

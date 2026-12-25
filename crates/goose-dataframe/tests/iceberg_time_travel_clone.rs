@@ -386,6 +386,86 @@ fn sql_clone_and_time_travel_reject_invalid_forms_and_guardrails() {
         .code,
         ErrorCode::InvalidSql
     );
+    // Column-alias list with table alias named `at` must parse cleanly (no premature AT cut).
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT at.x FROM src at(x)"),
+        vec![vec![ScalarValue::Int64(1)]]
+    );
+    // CREATE OR REPLACE TABLE <non-Iceberg temp table> CLONE must reject instead of writing
+    // memory:/.
+    assert_eq!(
+        ctx.execute_etl_sql("CREATE OR REPLACE TABLE mem_tbl CLONE src")
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSql
+    );
+    // Persistent target validation rejects .goose file destinations for Iceberg CLONE.
+    assert_eq!(
+        ctx.execute_etl_sql(&format!(
+            "CREATE TABLE bad_goose CLONE src LOCATION '{}'",
+            tmp.path().join("bad.goose").display()
+        ))
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidSql
+    );
+    // Unsupported WITH options are rejected on CLONE instead of silently ignored.
+    assert_eq!(
+        ctx.execute_etl_sql(&format!(
+            "CREATE TABLE bad_opt CLONE src LOCATION '{}' WITH (format_version = 2)",
+            dst_dir.display()
+        ))
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidSql
+    );
+    // IF NOT EXISTS against an existing unregistered on-disk Iceberg table registers without error.
+    let existing_dir = tmp.path().join("preexisting_disk");
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE seed_disk CLONE src LOCATION '{}'",
+        existing_dir.display()
+    ))
+    .unwrap();
+    let msg = collect_rows(
+        &mut ctx,
+        &format!(
+            "CREATE TABLE IF NOT EXISTS disk_existing CLONE src LOCATION '{}'",
+            existing_dir.display()
+        ),
+    );
+    assert!(
+        matches!(&msg[0][0], ScalarValue::Utf8(s) if s.contains("already exists")),
+        "{msg:?}"
+    );
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id FROM disk_existing"),
+        vec![vec![ScalarValue::Int64(1)]]
+    );
+
+    // Pinned Iceberg source must clone the pinned snapshot rather than latest unpinned head.
+    let snap1 = IcebergTableMetadata::load_from_table_dir(&src_dir)
+        .unwrap()
+        .current_snapshot_id
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO src VALUES (2)").unwrap();
+    let pinned_src = goose_io::iceberg::IcebergTableSource::open_location(
+        "src_pinned",
+        &src_dir.to_string_lossy(),
+        Some(snap1),
+        goose_io::credentials::StorageCredentials::default(),
+    )
+    .unwrap();
+    ctx.register_table("src_pinned", std::sync::Arc::new(pinned_src));
+    let pinned_clone_dir = tmp.path().join("pinned_clone");
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE dst_pinned CLONE src_pinned LOCATION '{}'",
+        pinned_clone_dir.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id FROM dst_pinned ORDER BY id"),
+        vec![vec![ScalarValue::Int64(1)]]
+    );
 
     ctx.set_read_only(true);
     assert_eq!(

@@ -692,11 +692,75 @@ impl SessionContext {
             String,
             Option<goose_io::iceberg::CatalogTableTarget>,
             goose_io::credentials::StorageCredentials,
+            Option<i64>,
         ),
         DataFrameError,
     > {
         let io = DataFrameError::from_io;
+        let resolve_registered_or_adhoc = |resolved: Arc<dyn goose_vector::TableSource>| -> exn::Result<
+            (
+                String,
+                Option<goose_io::iceberg::CatalogTableTarget>,
+                goose_io::credentials::StorageCredentials,
+                Option<i64>,
+            ),
+            DataFrameError,
+        > {
+            let Some(iceberg) = resolved
+                .as_any()
+                .downcast_ref::<goose_io::IcebergTableSource>()
+            else {
+                exn::bail!(DataFrameError::invalid_sql(format!(
+                    "CREATE TABLE ... CLONE requires an Iceberg source table, but '{source}' is not an Iceberg table"
+                )));
+            };
+            let location = iceberg
+                .metadata_location()
+                .unwrap_or_else(|| iceberg.table_location())
+                .to_owned();
+            let pinned_snapshot_id = iceberg.active_snapshot_id().filter(|_| {
+                iceberg.metadata_location().is_none()
+                    || iceberg.active_snapshot_id() != iceberg.current_snapshot_id()
+            });
+            let wire_creds = goose_io::credentials::StorageCredentials::from_wire_entries(
+                resolved.storage_credentials_wire(),
+            )
+            .map_err(io)?
+            .with_location_policy(self.location_policy().clone());
+            let credentials = if wire_creds.is_empty() {
+                self.credentials_for_location(&location).map_err(io)?
+            } else {
+                wire_creds
+            };
+            credentials
+                .location_policy()
+                .check_read_path(&location)
+                .map_err(io)?;
+            credentials
+                .location_policy()
+                .check_read_path(iceberg.table_location())
+                .map_err(io)?;
+            Ok((location, None, credentials, pinned_snapshot_id))
+        };
+
+        // Match SELECT precedence: registered session sources take priority over active mounts.
+        if let Some(src) = self.registered_source(source) {
+            return resolve_registered_or_adhoc(src);
+        }
+
         if let Some((mount, namespace, table)) = self.runtime_mount_for_table(source) {
+            let check_filter = |path: &str| -> exn::Result<(), DataFrameError> {
+                if self
+                    .catalog_filter
+                    .as_ref()
+                    .is_some_and(|filter| !filter(source, Some(&mount.alias), Some(path), true))
+                {
+                    exn::bail!(DataFrameError::access_denied("Table access denied"));
+                }
+                Ok(())
+            };
+            check_filter(&mount.source)?;
+            mount.check_caller(self.caller.as_ref()).map_err(io)?;
             if mount.kind == goose_io::mounts::MountKind::Iceberg {
                 let credentials = self.mount_credentials(mount, &mount.source).map_err(io)?;
                 let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
@@ -719,11 +783,17 @@ impl SessionContext {
                     .ok_or_else(|| {
                         DataFrameError::invalid_sql("Iceberg S3 table metadata missing location")
                     })?;
+                check_filter(&loaded.pointer.metadata_location)?;
+                check_filter(&location)?;
                 if !location_within_directory(&mount.source, &location) {
                     exn::bail!(DataFrameError::access_denied(
                         "Source table location is outside its Iceberg mount"
                     ));
                 }
+                credentials
+                    .location_policy()
+                    .check_read_path(&loaded.pointer.metadata_location)
+                    .map_err(io)?;
                 credentials
                     .location_policy()
                     .check_read_path(&location)
@@ -738,6 +808,7 @@ impl SessionContext {
                         },
                     )),
                     credentials,
+                    None,
                 ));
             }
             if mount.kind == goose_io::mounts::MountKind::IcebergRest {
@@ -748,8 +819,17 @@ impl SessionContext {
                     ));
                 };
                 let location = loaded.metadata.location.trim_end_matches('/').to_owned();
+                check_filter(&loaded.metadata_location)?;
+                check_filter(&location)?;
+                self.location_policy()
+                    .check_read_path(&loaded.metadata_location)
+                    .map_err(io)?;
                 let credentials = self
                     .rest_credentials(mount, &location, loaded.credentials)
+                    .map_err(io)?;
+                credentials
+                    .location_policy()
+                    .check_read_path(&loaded.metadata_location)
                     .map_err(io)?;
                 credentials
                     .location_policy()
@@ -759,62 +839,44 @@ impl SessionContext {
                     location,
                     Some(goose_io::iceberg::CatalogTableTarget::Rest(Box::new(rest))),
                     credentials,
+                    None,
                 ));
+            }
+            if mount.kind == goose_io::mounts::MountKind::Directory {
+                let Some(resolved) = self.mounted_table(source).map_err(io)? else {
+                    exn::bail!(DataFrameError::table_not_found(
+                        self.missing_table_message(source)
+                    ));
+                };
+                let Some(iceberg) = resolved
+                    .as_any()
+                    .downcast_ref::<goose_io::IcebergTableSource>()
+                else {
+                    exn::bail!(DataFrameError::invalid_sql(format!(
+                        "CREATE TABLE ... CLONE requires an Iceberg source table, but '{source}' is not an Iceberg table"
+                    )));
+                };
+                let table_loc = iceberg.table_location().to_owned();
+                if !location_within_directory(&mount.source, &table_loc) {
+                    exn::bail!(DataFrameError::access_denied(
+                        "Source table location is outside its directory mount"
+                    ));
+                }
+                let credentials = self.mount_credentials(mount, &table_loc).map_err(io)?;
+                credentials
+                    .location_policy()
+                    .check_read_path(&table_loc)
+                    .map_err(io)?;
+                return Ok((table_loc, None, credentials, None));
             }
         }
-        let dir_mount = self
-            .runtime_mount_for_table(source)
-            .filter(|(mount, _, _)| mount.kind == goose_io::mounts::MountKind::Directory)
-            .map(|(mount, _, _)| mount);
-        let resolved_source = if let Some(src) = self.registered_source(source) {
-            src
-        } else if let Some((mount, namespace, table)) = self.runtime_mount_for_table(source)
-            && mount.kind == goose_io::mounts::MountKind::Directory
-        {
-            let Some(resolved) = self
-                .inspect_mount_table(&mount.alias, namespace, table, source)
-                .map_err(io)?
-            else {
-                exn::bail!(DataFrameError::table_not_found(
-                    self.missing_table_message(source)
-                ));
-            };
-            resolved.source
-        } else if let Some(src) = self.resolve_adhoc_uri_source_checked(source).map_err(io)? {
-            src
-        } else {
-            exn::bail!(DataFrameError::table_not_found(
-                self.missing_table_message(source)
-            ));
-        };
-        let Some(iceberg) = resolved_source
-            .as_any()
-            .downcast_ref::<goose_io::IcebergTableSource>()
-        else {
-            exn::bail!(DataFrameError::invalid_sql(format!(
-                "CREATE TABLE ... CLONE requires an Iceberg source table, but '{source}' is not an Iceberg table"
-            )));
-        };
-        let location = iceberg.table_location().to_owned();
-        let credentials = if let Some(mount) = dir_mount {
-            if !location_within_directory(&mount.source, &location) {
-                exn::bail!(DataFrameError::access_denied(
-                    "Source table location is outside its directory mount"
-                ));
-            }
-            self.mount_credentials(mount, &location).map_err(io)?
-        } else {
-            goose_io::credentials::StorageCredentials::from_wire_entries(
-                resolved_source.storage_credentials_wire(),
-            )
-            .map_err(io)?
-            .with_location_policy(self.location_policy().clone())
-        };
-        credentials
-            .location_policy()
-            .check_read_path(&location)
-            .map_err(io)?;
-        Ok((location, None, credentials))
+
+        if let Some(src) = self.resolve_adhoc_uri_source_checked(source).map_err(io)? {
+            return resolve_registered_or_adhoc(src);
+        }
+        exn::bail!(DataFrameError::table_not_found(
+            self.missing_table_message(source)
+        ));
     }
 
     fn execute_clone_table_ddl(
@@ -828,7 +890,8 @@ impl SessionContext {
     ) -> exn::Result<String, DataFrameError> {
         let or_replace = conflict == goose_sql::CreateConflict::Replace;
         let if_not_exists = conflict == goose_sql::CreateConflict::Ignore;
-        let (src_location, src_catalog, src_creds) = self.resolve_clone_source(source)?;
+        let (src_location, src_catalog, src_creds, pinned_snapshot_id) =
+            self.resolve_clone_source(source)?;
         if location.is_empty() {
             exn::bail!(DataFrameError::invalid_sql(format!(
                 "CREATE TABLE '{name}' CLONE requires a concrete destination location"
@@ -837,8 +900,32 @@ impl SessionContext {
         let dst_creds = self
             .credentials_for_sink(location, Some(name))
             .map_err(DataFrameError::from_io)?;
+        if if_not_exists {
+            if options.iceberg_catalog.is_some() {
+                if self
+                    .mounted_table(name)
+                    .map_err(DataFrameError::from_io)?
+                    .is_some()
+                {
+                    return Ok(format!("Table '{name}' already exists; skipped"));
+                }
+            } else if goose_io::IcebergTableSource::open_location(
+                name,
+                location,
+                None,
+                dst_creds.clone(),
+            )
+            .is_ok()
+            {
+                self.refresh_iceberg_table(name, location, dst_creds, options.explicit_location)?;
+                return Ok(format!("Table '{name}' already exists; registered"));
+            }
+        }
         let selector = match time_travel {
-            None => goose_io::IcebergSnapshotSelector::Current,
+            None => match pinned_snapshot_id {
+                Some(id) => goose_io::IcebergSnapshotSelector::SnapshotId(id),
+                None => goose_io::IcebergSnapshotSelector::Current,
+            },
             Some(goose_sql::TimeTravel::SnapshotId(id)) => {
                 goose_io::IcebergSnapshotSelector::SnapshotId(*id)
             }

@@ -225,6 +225,7 @@ impl ControlPlane {
         self.validate_statement_output(&session, &stmt)?;
         let referenced_tables = match &stmt {
             SqlStatement::DescribeTable { table_name } => session.relation_sources(table_name),
+            SqlStatement::CloneTable { source, .. } => session.relation_sources(source),
             SqlStatement::Delete { plan, .. }
             | SqlStatement::Update { plan, .. }
             | SqlStatement::Merge { plan, .. } => plan.referenced_tables(),
