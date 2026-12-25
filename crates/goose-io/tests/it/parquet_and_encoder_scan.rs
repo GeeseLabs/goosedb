@@ -394,21 +394,26 @@ fn test_adaptive_encoder_decisions_and_roundtrip_all_profiles() {
         } else {
             ("ZSTD(3)", "PAGE")
         };
-        for name in ["pk_id", "region", "rep_note", "rand_hash", "metric"] {
+        for name in ["region", "rep_note"] {
             assert!(dec(name).dictionary_enabled);
             assert_eq!(dec(name).encoding, "RLE_DICTIONARY");
             assert_eq!(dec(name).compression, codec);
             assert_eq!(dec(name).statistics, stats);
         }
+        for name in ["pk_id", "rand_hash", "metric"] {
+            assert!(!dec(name).dictionary_enabled);
+            assert_eq!(dec(name).statistics, stats);
+        }
+        assert_eq!(dec("rand_hash").compression, "UNCOMPRESSED");
+        assert_eq!(dec("pk_id").encoding, "DELTA_BINARY_PACKED");
         assert_eq!(
-            dec("metric").fallback_encoding,
-            if profile == EncoderProfile::CompactArchive {
-                "BYTE_STREAM_SPLIT"
-            } else {
+            dec("metric").encoding,
+            if profile == EncoderProfile::FastQuery {
                 "PLAIN"
+            } else {
+                "BYTE_STREAM_SPLIT"
             }
         );
-        assert_eq!(dec("pk_id").fallback_encoding, "PLAIN");
 
         // Boolean: dictionary disabled
         assert!(!dec("flag").dictionary_enabled);

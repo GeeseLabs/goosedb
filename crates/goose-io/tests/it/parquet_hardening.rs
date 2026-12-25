@@ -2173,3 +2173,172 @@ fn parquet_footer_and_suffix_size_boundaries() {
         }
     }
 }
+
+#[test]
+fn native_annotations_preserve_goose_types_and_values() {
+    use goose_io::StreamingParquetWriter;
+    use goose_io::iceberg::metadata::IcebergField;
+    use goose_parquet::schema::parquet_schema_from_metadata;
+    use parquet::basic::LogicalType;
+
+    let values = vec![
+        ScalarValue::Variant(
+            goose_ir::variant::parse_json(r#"{"items":[1,null],"map":{"a":true}}"#).unwrap(),
+        ),
+        ScalarValue::Utf8("01234567-89ab-cdef-0123-456789abcdef".into()),
+        ScalarValue::Decimal128(12345, 24, 3),
+        ScalarValue::TimestampMicros(1234567),
+        ScalarValue::Date32(20_123),
+        ScalarValue::Binary(vec![0x00, 0xff, 0x42]),
+        ScalarValue::Utf8("plain-utf8-value".into()),
+    ];
+    let ids = [11, 12, 13, 14, 15, 16, 17];
+    let fields: Vec<IcebergField> = [
+        "string",
+        "uuid",
+        "decimal(24,3)",
+        "timestamp",
+        "date",
+        "binary",
+        "string",
+    ]
+    .iter()
+    .zip(ids)
+    .map(|(ty, id)| {
+        serde_json::from_value(serde_json::json!({
+            "id":id, "name":format!("c{id}"), "required":true,"type":ty
+        }))
+        .unwrap()
+    })
+    .collect();
+    let schema = Arc::new(goose_ir::Schema::from_fields(
+        fields
+            .iter()
+            .zip(&values)
+            .map(|(f, v)| goose_ir::Field::new(&f.name, v.data_type(), false)),
+    ));
+    let batch = goose_vector::RowVector::new(
+        schema.clone(),
+        values
+            .iter()
+            .map(|v| Vector::from_scalars(&v.data_type(), std::slice::from_ref(v)).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    for streaming in [false, true] {
+        let fixture = Fixture::new("native.parquet");
+        if streaming {
+            let mut writer =
+                StreamingParquetWriter::new_with_field_ids(&fixture.0, &schema, Some(&ids), 4096)
+                    .unwrap();
+            writer.set_iceberg_types(&fields).unwrap();
+            writer.write_batch(&batch).unwrap();
+            writer.finish().unwrap();
+        } else {
+            let mut writer = AdaptiveParquetWriter::new_with_field_ids(
+                &fixture.0,
+                &schema,
+                Default::default(),
+                Some(&ids),
+            )
+            .unwrap();
+            writer.set_iceberg_types(&fields).unwrap();
+            writer.write_batch(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+        let reader = SerializedFileReader::new(File::open(&fixture.0).unwrap()).unwrap();
+        let meta = reader.metadata();
+        let file = meta.file_metadata();
+        assert_eq!(file.created_by(), Some("GooseDB"));
+        assert!(
+            !file
+                .key_value_metadata()
+                .into_iter()
+                .flatten()
+                .any(|kv| kv.key == "ARROW:schema")
+        );
+        assert_eq!(parquet_schema_from_metadata(meta).unwrap(), *schema);
+        let desc = file.schema_descr();
+        assert_eq!(desc.column(0).logical_type_ref(), Some(&LogicalType::Json));
+        assert_eq!(desc.column(1).logical_type_ref(), Some(&LogicalType::Uuid));
+        for (field, id) in desc.root_schema().get_fields().iter().zip(ids) {
+            assert_eq!(field.get_basic_info().id(), id);
+        }
+        let table = ParquetTableSource::open("t", vec![fixture.0.clone()]).unwrap();
+        assert_eq!(
+            scan_rows(&table, &[]).unwrap().0,
+            std::slice::from_ref(&values)
+        );
+    }
+}
+
+#[test]
+fn budgeted_indexes_follow_per_column_threshold_and_profile() {
+    use goose_io::DriverSinkWriter;
+    use goose_io::SinkConfig;
+    use goose_io::SinkDriverWriter;
+    use goose_io::adaptive_encoder::EncoderProfile::Balanced;
+    use goose_io::adaptive_encoder::EncoderProfile::FastQuery;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_ir::SinkSortField;
+    use goose_vector::RowVector;
+    use goose_vector::SinkMemoryReservations;
+
+    let schema = Schema::new(vec![
+        Field::new("key", DataType::Utf8, false),
+        Field::new("id", DataType::Int64, false),
+    ]);
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("x".repeat(128))]).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap(),
+        ],
+    )
+    .unwrap();
+    for (profile, work, indexed) in [
+        (Balanced, 512 * 1024, true),
+        (Balanced, 512 * 1024 - 1, false),
+        (FastQuery, 64 << 20, false),
+    ] {
+        let fixture = Fixture::new("budget.parquet");
+        let mut config = SinkConfig::new(&fixture.0);
+        config.encoder.profile = profile;
+        config
+            .sort_order
+            .push(goose_io::sink::SortFieldWire(SinkSortField {
+                name: "id".into(),
+                asc: false,
+                nulls_first: true,
+            }));
+        let mut writer = DriverSinkWriter::new(
+            config,
+            schema.clone(),
+            goose_io::staging_dir_for(&fixture.0, &goose_io::new_run_id()),
+            0,
+            0,
+        )
+        .unwrap();
+        writer.set_memory_reservations(SinkMemoryReservations {
+            create: Arc::new(|| Box::new(|_| Ok(()))),
+            target_work_bytes: work,
+        });
+        writer.write_batch(&batch).unwrap();
+        let outcome = writer.finish().unwrap();
+        let file = File::open(&outcome.staged_files[0].staged_path).unwrap();
+        let reader = SerializedFileReader::new(file).unwrap();
+        let group = reader.metadata().row_group(0);
+        let sort = &group.sorting_columns().unwrap()[0];
+        assert_eq!(
+            (sort.column_idx, sort.descending, sort.nulls_first),
+            (1, true, true)
+        );
+        let col = group.column(0);
+        assert_eq!(col.column_index_offset().is_some(), indexed);
+        assert_eq!(col.offset_index_offset().is_some(), indexed);
+        let stats = col.statistics().unwrap();
+        assert_eq!(stats.min_bytes_opt().unwrap().len(), 64);
+        assert_eq!(stats.max_bytes_opt().unwrap().len(), 64);
+    }
+}

@@ -599,6 +599,20 @@ enum PendingIndexedWindowIo {
     },
 }
 
+fn take_window_rows(batch: &RowVector, offset: usize, max_rows: usize, max_bytes: usize) -> usize {
+    let mut n = (batch.num_rows - offset).min(max_rows.max(1));
+    if max_bytes < usize::MAX {
+        while n > 1 {
+            let bytes = batch.decoded_bytes_in_range(offset..offset + n);
+            if bytes <= max_bytes {
+                break;
+            }
+            n = (((n as u128 * max_bytes as u128) / bytes as u128) as usize).clamp(1, n - 1);
+        }
+    }
+    n
+}
+
 struct NativeWindowState {
     active: Option<Vec<u32>>,
     columns: Vec<PayloadColumn>,
@@ -609,6 +623,7 @@ struct NativeWindowState {
     cursor: usize,
     scratch: DecodeScratch,
     pending_io: Option<PendingIndexedWindowIo>,
+    pending_batch: Option<(RowVector, usize)>,
 }
 
 struct FallbackState {
@@ -617,6 +632,7 @@ struct FallbackState {
     scratch: DecodeScratch,
     b_size: usize,
     read_so_far: usize,
+    pending_batch: Option<(RowVector, usize)>,
 }
 
 enum CursorPhase {
@@ -918,6 +934,7 @@ impl ParquetMorselCursor {
             cursor: 0,
             scratch: DecodeScratch::default(),
             pending_io: None,
+            pending_batch: None,
         })
     }
 
@@ -1165,6 +1182,7 @@ impl ParquetMorselCursor {
             scratch: DecodeScratch::default(),
             b_size,
             read_so_far: 0,
+            pending_batch: None,
         })
     }
 
@@ -1767,7 +1785,8 @@ impl ParquetMorselCursor {
 
                 CursorPhase::EmitSliceWindow { batch, mut offset } => {
                     while offset < batch.num_rows {
-                        let chunk = (batch.num_rows - offset).min(self.b_size);
+                        let chunk =
+                            take_window_rows(&batch, offset, self.b_size, self.max_window_bytes);
                         if offset == 0 && chunk == batch.num_rows {
                             let mut out = batch;
                             flatten_decimal_dictionaries(&mut out)?;
@@ -1796,6 +1815,23 @@ impl ParquetMorselCursor {
                 }
 
                 CursorPhase::EmitNativeWindows(mut ws) => {
+                    if let Some((batch, offset)) = ws.pending_batch.take() {
+                        let n =
+                            take_window_rows(&batch, offset, ws.width_rows, self.max_window_bytes);
+                        let slice = batch.slice(offset, n);
+                        let next = offset + n;
+                        if next < batch.num_rows {
+                            ws.pending_batch = Some((batch, next));
+                            self.phase = CursorPhase::EmitNativeWindows(ws);
+                        } else if ws.start >= ws.total {
+                            self.release.release_now();
+                            self.phase = CursorPhase::Done;
+                        } else {
+                            self.phase = CursorPhase::EmitNativeWindows(ws);
+                        }
+                        return Ok(MorselPoll::Batch(slice));
+                    }
+
                     if let Some(pending) = ws.pending_io.take() {
                         match pending {
                             PendingIndexedWindowIo::Page {
@@ -2031,6 +2067,18 @@ impl ParquetMorselCursor {
                         .max(1),
                     );
                     ws.start = end;
+                    if self.max_window_bytes < usize::MAX
+                        && batch.num_rows > 1
+                        && batch.decoded_bytes() > self.max_window_bytes
+                    {
+                        let n = take_window_rows(&batch, 0, ws.width_rows, self.max_window_bytes);
+                        if n < batch.num_rows {
+                            let slice = batch.slice(0, n);
+                            ws.pending_batch = Some((batch, n));
+                            self.phase = CursorPhase::EmitNativeWindows(ws);
+                            return Ok(MorselPoll::Batch(slice));
+                        }
+                    }
                     if ws.start >= ws.total {
                         self.release.release_now();
                         self.phase = CursorPhase::Done;
@@ -2091,6 +2139,22 @@ impl ParquetMorselCursor {
                 }
 
                 CursorPhase::EmitFallback(mut fb) => {
+                    if let Some((batch, offset)) = fb.pending_batch.take() {
+                        let n = take_window_rows(&batch, offset, fb.b_size, self.max_window_bytes);
+                        let slice = batch.slice(offset, n);
+                        let next = offset + n;
+                        if next < batch.num_rows {
+                            fb.pending_batch = Some((batch, next));
+                            self.phase = CursorPhase::EmitFallback(fb);
+                        } else if fb.read_so_far >= self.morsel.num_rows {
+                            self.release.release_now();
+                            self.phase = CursorPhase::Done;
+                        } else {
+                            self.phase = CursorPhase::EmitFallback(fb);
+                        }
+                        return Ok(MorselPoll::Batch(slice));
+                    }
+
                     let out_col_count = self.proj_indices.len();
                     while fb.read_so_far < self.morsel.num_rows {
                         let chunk = (self.morsel.num_rows - fb.read_so_far).min(fb.b_size);
@@ -2180,7 +2244,29 @@ impl ParquetMorselCursor {
                             }
                         }
                         fb.read_so_far += chunk;
-                        if batch.active_rows() > 0 {
+                        let active_rows = batch.active_rows();
+                        if active_rows > 0 {
+                            fb.b_size = fb.b_size.min(
+                                (self.max_window_bytes
+                                    / batch.decoded_bytes().div_ceil(active_rows).max(1))
+                                .max(1),
+                            );
+                            if self.max_window_bytes < usize::MAX
+                                && active_rows > 1
+                                && batch.decoded_bytes() > self.max_window_bytes
+                            {
+                                if batch.selection.is_some() {
+                                    batch = batch.compact();
+                                }
+                                let n =
+                                    take_window_rows(&batch, 0, fb.b_size, self.max_window_bytes);
+                                if n < batch.num_rows {
+                                    let slice = batch.slice(0, n);
+                                    fb.pending_batch = Some((batch, n));
+                                    self.phase = CursorPhase::EmitFallback(fb);
+                                    return Ok(MorselPoll::Batch(slice));
+                                }
+                            }
                             if fb.read_so_far >= self.morsel.num_rows {
                                 self.release.release_now();
                                 self.phase = CursorPhase::Done;

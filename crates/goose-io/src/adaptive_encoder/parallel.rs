@@ -134,6 +134,15 @@ pub(super) struct ParallelGroups {
 }
 
 impl ParallelGroups {
+    pub(super) fn bytes_written(&self) -> u64 {
+        match &self.commit.state.lock().file {
+            Some(GroupFile::Remote(f)) => f.bytes_written() as u64,
+            Some(GroupFile::File(f)) => f.bytes_written() as u64,
+            Some(GroupFile::Memory(f)) => f.bytes_written() as u64,
+            None => 0,
+        }
+    }
+
     fn new(
         schema: Arc<ArrowSchema>,
         writer: ActiveAdaptiveArrowWriter,
@@ -226,25 +235,22 @@ impl AdaptiveParquetWriter {
         batch: &RowVector,
         wait: Option<SinkIoWait>,
     ) -> exn::Result<Option<SinkEncodeTask>, IoError> {
-        let bytes = estimate_batch_bytes(batch);
+        let batch = self.checked_batch(batch)?;
+        if batch.num_rows == 0 {
+            return Ok(None);
+        }
+        let bytes = estimate_batch_bytes(&batch);
         self.total_rows += batch.num_rows as u64;
         self.total_uncomp_est_bytes = self.total_uncomp_est_bytes.saturating_add(bytes as u64);
-        self.buffered_rows += batch.num_rows;
-        self.buffered_est_bytes = self.buffered_est_bytes.saturating_add(bytes);
-        self.buffered_batches.push(batch.clone());
+        self.buffer(batch, bytes);
         if self.parallel.is_none() {
-            if self.config.row_group_rows_override.is_none() {
-                // Expose multiple independent groups even for narrow fixed-width inputs.
-                self.plan.chosen_row_group_rows = self
-                    .plan
-                    .chosen_row_group_rows
-                    .min(65_536.max(self.config.min_row_group_rows));
-                self.plan.estimated_row_group_bytes = (self.plan.chosen_row_group_rows as u64)
-                    .saturating_mul(self.schema.nominal_row_bytes() as u64);
+            if self.sampling() {
+                return Ok(None);
             }
+            let props = self.properties_for()?;
             self.parallel = Some(ParallelGroups::new(
                 self.arrow_schema.clone(),
-                self.open_writer(self.properties_for(Some(batch))?)?,
+                self.open_writer(props)?,
                 self.plan.chosen_row_group_rows,
                 wait,
             )?);

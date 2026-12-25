@@ -236,8 +236,8 @@ fn schema_driven_writer_rejects_type_mismatch_and_writes_the_entire_batch() {
     writer.write_batch(&data).unwrap();
     let result = writer.finish().unwrap();
     assert_eq!(result.rows_written, 256);
-    assert_eq!(result.encode_report.sample_rows_analyzed, 0);
-    assert!(result.encode_report.column_profiles.is_empty());
+    assert_eq!(result.encode_report.sample_rows_analyzed, 256);
+    assert_eq!(result.encode_report.column_profiles[0].ndv_sample, 256);
 }
 
 #[test]

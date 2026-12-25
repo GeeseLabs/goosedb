@@ -27,6 +27,7 @@ use arrow_schema::Schema as ArrowSchema;
 use arrow_schema::TimeUnit;
 use fastant::Instant;
 use goose_ir::DataType;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
@@ -36,8 +37,8 @@ use parquet::basic::Compression;
 use parquet::basic::Encoding;
 use parquet::basic::GzipLevel;
 use parquet::basic::LogicalType;
-use parquet::basic::Type as PhysicalType;
 use parquet::basic::ZstdLevel;
+use parquet::file::metadata::SortingColumn;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
@@ -61,6 +62,9 @@ pub(crate) mod parallel;
 
 pub(crate) use budget::ParquetMemory;
 
+const SAMPLE_BYTES: usize = 4 << 20;
+const SAMPLE_ROWS: usize = 4096;
+const PROBE_BYTES: usize = 16 << 10;
 const GROUP_BUFFER_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DICTIONARY_PAGE_BYTES: usize = 2 * 1024 * 1024;
 const MIN_DATA_PAGE_BYTES: usize = 128 * 1024;
@@ -72,7 +76,7 @@ const MORSEL_ALIGNMENT: usize = 4_096;
 pub enum EncoderProfile {
     /// Snappy compression and row-group statistics.
     FastQuery,
-    /// Zstd level 3 compression and page statistics.
+    /// Adaptive Zstd compression and page statistics.
     #[default]
     Balanced,
     /// Zstd level 3 and page statistics, with byte-stream-split fallback for floats.
@@ -221,7 +225,7 @@ impl AdaptiveEncoderConfig {
     }
 }
 
-/// Column measurements carried by historical encode reports.
+/// Measurements of non-null values in the initial sample window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnProfile {
     pub name: String,
@@ -242,6 +246,129 @@ pub struct ColumnProfile {
     pub snappy_ratio: f64,
     pub zstd1_ratio: f64,
     pub zstd3_ratio: f64,
+}
+
+// Select one bounded prefix across batch boundaries, even when the first input
+// alone is larger than the window.
+fn sample_rows(batches: &[RowVector]) -> usize {
+    let mut rows = 0;
+    let mut remaining = SAMPLE_BYTES;
+    for batch in batches {
+        let mut n = batch.num_rows.min(SAMPLE_ROWS - rows);
+        let mut size = batch.decoded_bytes_in_range(0..n);
+        while size > remaining {
+            n /= 2;
+            size = batch.decoded_bytes_in_range(0..n);
+        }
+        rows += n;
+        if n < batch.num_rows || rows == SAMPLE_ROWS {
+            break;
+        }
+        remaining -= size;
+    }
+    rows
+}
+
+fn measure(
+    batches: &[RowVector],
+    rows: usize,
+    index: usize,
+    field: &goose_ir::Field,
+    uuid: bool,
+) -> exn::Result<(ColumnProfile, bool), IoError> {
+    let sample_rows = rows.min(2048);
+    let mut seen = HashSet::with_capacity(sample_rows);
+    let mut probe = Vec::with_capacity(PROBE_BYTES);
+    let mut bytes = 0;
+    let mut runs = 0;
+    let mut non_null = 0usize;
+    let mut asc = true;
+    let mut desc = true;
+    let mut prefix = 0;
+    let mut previous = None;
+    let mut batches = batches.iter();
+    let mut batch = batches.next().expect("nonempty sample");
+    let mut base = 0;
+    for i in 0..sample_rows {
+        // Stride over pairs so runs and prefixes see adjacent values even at half density.
+        let row = (i & !1) * rows / sample_rows + i % 2;
+        while row >= base + batch.num_rows {
+            base += batch.num_rows;
+            batch = batches.next().expect("sample within buffered rows");
+        }
+        let value = batch.column(index).get_scalar(row - base);
+        if value.is_null() {
+            continue;
+        }
+        non_null += 1;
+        let mut h = DefaultHasher::new();
+        value.hash(&mut h);
+        seen.insert(h.finish());
+        if let Some(prev) = &previous {
+            asc &= prev <= &value;
+            desc &= prev >= &value;
+            let adjacent = match (prev, &value) {
+                (ScalarValue::Utf8(a), ScalarValue::Utf8(b)) => Some((a.as_bytes(), b.as_bytes())),
+                (ScalarValue::Binary(a), ScalarValue::Binary(b)) => {
+                    Some((a.as_slice(), b.as_slice()))
+                }
+                _ => None,
+            };
+            if let Some((a, b)) = adjacent {
+                prefix += a.iter().zip(b).take_while(|(x, y)| x == y).count();
+            }
+        }
+        runs += usize::from(previous.as_ref() != Some(&value));
+        let mut append = |data: &[u8]| {
+            bytes += data.len();
+            probe.extend_from_slice(&data[..data.len().min(PROBE_BYTES - probe.len())]);
+        };
+        goose_vector::match_primitive_types!(|Kind, Prim| match &value {
+            #(ScalarValue::Kind(n) => append(&n.to_le_bytes()),)*
+            ScalarValue::Decimal128(n, ..) => append(&n.to_le_bytes()),
+            ScalarValue::Boolean(b) => append(&[u8::from(*b)]),
+            ScalarValue::Utf8(s) if uuid => {
+                let id = crate::iceberg::stored_type::parse_uuid(s)
+                    .ok_or_else(|| IoError::data_corruption("Invalid UUID in Parquet sample"))?;
+                append(&id);
+            }
+            ScalarValue::Utf8(s) => append(s.as_bytes()),
+            ScalarValue::Binary(b) => append(b),
+            ScalarValue::Variant(v) => append(v.to_json_string().as_bytes()),
+            _ => unreachable!("supported non-null scalar"),
+        });
+        previous = Some(value);
+    }
+    let ratio = if probe.is_empty() {
+        0.0
+    } else {
+        let compressed = zstd::bulk::compress(&probe, 1)
+            .map_err(|e| IoError::internal(format!("Parquet compression probe: {e}")))?;
+        probe.len() as f64 / compressed.len() as f64
+    };
+    let count = non_null.max(1) as f64;
+    Ok((
+        ColumnProfile {
+            name: field.name.clone(),
+            data_type: field.data_type.to_string(),
+            sample_rows,
+            non_null_rows: non_null,
+            avg_row_bytes: bytes as f64 / sample_rows as f64,
+            avg_non_null_bytes: bytes as f64 / count,
+            null_ratio: (sample_rows - non_null) as f64 / sample_rows as f64,
+            ndv_sample: seen.len(),
+            ndv_saturated: false,
+            ndv_ratio: seen.len() as f64 / count,
+            is_sorted_asc: asc,
+            is_sorted_desc: desc,
+            avg_run_length: non_null as f64 / runs.max(1) as f64,
+            probe_uncompressed_bytes: probe.len(),
+            snappy_ratio: 0.0,
+            zstd1_ratio: ratio,
+            zstd3_ratio: 0.0,
+        },
+        non_null > 1 && prefix >= 4 * (non_null - 1),
+    ))
 }
 
 /// Per-column physical Parquet encoding, compression, and page sizing decision.
@@ -302,6 +429,14 @@ impl ParquetEncodePlan {
         };
         let mut builder = WriterProperties::builder()
             .set_max_row_group_row_count(Some(self.chosen_row_group_rows.max(1)))
+            .set_created_by("GooseDB".to_owned())
+            .set_offset_index_disabled(default_stats == EnabledStatistics::Chunk)
+            .set_write_page_header_statistics(false)
+            .set_write_batch_size(2048)
+            .set_data_page_row_count_limit(65_536)
+            .set_statistics_truncate_length(Some(64))
+            .set_column_index_truncate_length(Some(64))
+            .set_bloom_filter_for_dictionary_encoded_chunks(false)
             .set_statistics_enabled(default_stats);
 
         for dec in &self.columns {
@@ -336,6 +471,24 @@ impl ParquetEncodePlan {
     }
 }
 
+fn group_rows(config: &AdaptiveEncoderConfig, row_bytes: u64, widest: u64) -> usize {
+    if let Some(rows) = config.row_group_rows_override {
+        return rows.max(1);
+    }
+    let min = config.min_row_group_rows.max(1);
+    let max = config.max_row_group_rows.max(min);
+    let raw = (config.target_row_group_bytes / row_bytes)
+        .min(config.target_column_chunk_bytes.saturating_mul(4) / widest);
+    let rows = usize::try_from(raw).unwrap_or(usize::MAX).clamp(min, max);
+    let first = min.div_ceil(MORSEL_ALIGNMENT);
+    let last = max / MORSEL_ALIGNMENT;
+    if first > last || rows < MORSEL_ALIGNMENT {
+        return rows;
+    }
+    let groups = rows.saturating_add(MORSEL_ALIGNMENT / 2) / MORSEL_ALIGNMENT;
+    groups.clamp(first, last) * MORSEL_ALIGNMENT
+}
+
 /// Select the physical layout from schema widths, the profile and explicit overrides.
 pub fn plan_parquet_encoding(
     schema: &Schema,
@@ -349,22 +502,7 @@ pub fn plan_parquet_encoding(
         .map(|f| f.data_type.nominal_byte_width())
         .max()
         .unwrap_or(1) as u64;
-    let chosen_row_group_rows = config.row_group_rows_override.map_or_else(
-        || {
-            let min = config.min_row_group_rows.max(1);
-            let max = config.max_row_group_rows.max(min);
-            let raw = (config.target_row_group_bytes / row_bytes)
-                .min(config.target_column_chunk_bytes.saturating_mul(4) / widest);
-            let rows = usize::try_from(raw).unwrap_or(usize::MAX).clamp(min, max);
-            if rows < MORSEL_ALIGNMENT {
-                rows
-            } else {
-                (rows.saturating_add(MORSEL_ALIGNMENT / 2) / MORSEL_ALIGNMENT * MORSEL_ALIGNMENT)
-                    .clamp(min, max)
-            }
-        },
-        |rows| rows.max(1),
-    );
+    let chosen_row_group_rows = group_rows(config, row_bytes, widest);
 
     let (codec, stats) = match config.profile {
         EncoderProfile::FastQuery => ("SNAPPY", "CHUNK"),
@@ -573,17 +711,23 @@ impl ActiveAdaptiveArrowWriter {
     }
 }
 
-/// The Parquet schema of `arrow` with the UUID annotation on `uuid` columns, or `None` when
-/// there are none.
-fn annotate_uuids(
-    arrow: &ArrowSchema,
-    columns: &[IcebergField],
-) -> exn::Result<Option<SchemaDescriptor>, IoError> {
-    let is_uuid = |column: &IcebergField| column.stored_type() == Some(StoredType::Uuid);
-    if !columns.iter().any(is_uuid) {
+// The Arrow converter needs optional extension support for JSON and UUID.
+// Carry both logical types directly on their Parquet leaves.
+fn annotated_schema(arrow: &ArrowSchema) -> exn::Result<Option<SchemaDescriptor>, IoError> {
+    let extension = |field: &arrow_schema::Field| {
+        field
+            .metadata()
+            .get("ARROW:extension:name")
+            .and_then(|name| match name.as_str() {
+                "arrow.json" => Some(LogicalType::Json),
+                "arrow.uuid" => Some(LogicalType::Uuid),
+                _ => None,
+            })
+    };
+    if !arrow.fields.iter().any(|f| extension(f).is_some()) {
         return Ok(None);
     }
-    let invalid = |e| IoError::internal(format!("Invalid Parquet UUID schema: {e}"));
+    let invalid = |e| IoError::internal(format!("Invalid Parquet schema: {e}"));
     let converted = ArrowSchemaConverter::new()
         .convert(arrow)
         .map_err(invalid)?;
@@ -591,16 +735,16 @@ fn annotate_uuids(
     let fields = root
         .get_fields()
         .iter()
-        .zip(columns)
-        .map(|(field, column)| {
-            if !is_uuid(column) {
+        .zip(&arrow.fields)
+        .map(|(field, source)| {
+            let Some(logical) = extension(source) else {
                 return Ok(Arc::clone(field));
-            }
+            };
             let info = field.get_basic_info();
-            Type::primitive_type_builder(field.name(), PhysicalType::FIXED_LEN_BYTE_ARRAY)
-                .with_length(16)
+            Type::primitive_type_builder(field.name(), field.get_physical_type())
+                .with_length(if logical == LogicalType::Uuid { 16 } else { -1 })
                 .with_repetition(info.repetition())
-                .with_logical_type(Some(LogicalType::Uuid))
+                .with_logical_type(Some(logical))
                 .with_id(info.has_id().then(|| info.id()))
                 .build()
                 .map(Arc::new)
@@ -619,8 +763,6 @@ pub struct AdaptiveParquetWriter {
     target: AdaptiveTarget,
     schema: Schema,
     arrow_schema: Arc<ArrowSchema>,
-    /// Set when a column needs an annotation that the Arrow schema cannot express.
-    parquet_schema: Option<SchemaDescriptor>,
     config: AdaptiveEncoderConfig,
     start_instant: Instant,
     buffered_batches: Vec<RowVector>,
@@ -629,18 +771,37 @@ pub struct AdaptiveParquetWriter {
     total_rows: u64,
     total_uncomp_est_bytes: u64,
     plan: ParquetEncodePlan,
+    profiles: Vec<ColumnProfile>,
+    sorting_columns: Vec<SortingColumn>,
     writer: Option<ActiveAdaptiveArrowWriter>,
     parallel: Option<parallel::ParallelGroups>,
+    immediate: bool,
     failed: bool,
     bounded_work_bytes: Option<usize>,
 }
 
 impl AdaptiveParquetWriter {
+    pub(crate) fn set_sort_order(&mut self, order: &[crate::sink::SortFieldWire]) {
+        // Only a contiguous prefix of the declared ordering is valid after projection.
+        self.sorting_columns = order
+            .iter()
+            .map_while(|key| {
+                Some(SortingColumn {
+                    column_idx: self.schema.index_of(&key.0.name)?.try_into().ok()?,
+                    descending: !key.0.asc,
+                    nulls_first: key.0.nulls_first,
+                })
+            })
+            .collect();
+    }
+
     /// Apply the Iceberg logical types before opening either a serial or a parallel writer.
-    pub(crate) fn set_iceberg_types(
-        &mut self,
-        columns: &[IcebergField],
-    ) -> exn::Result<(), IoError> {
+    pub fn set_iceberg_types(&mut self, columns: &[IcebergField]) -> exn::Result<(), IoError> {
+        if self.total_rows != 0 || self.parallel.is_some() {
+            exn::bail!(IoError::invalid_sql(
+                "Cannot change Parquet types after writing"
+            ));
+        }
         if columns.len() != self.arrow_schema.fields.len() {
             exn::bail!(IoError::internal(
                 "Iceberg and Parquet schema widths differ"
@@ -672,6 +833,9 @@ impl AdaptiveParquetWriter {
                 (Some(name), ty) if let Some(stored) = StoredType::parse(name) => {
                     match (stored, ty) {
                         (StoredType::Uuid, ArrowDataType::Utf8) => {
+                            Arc::make_mut(field)
+                                .metadata_mut()
+                                .insert("ARROW:extension:name", "arrow.uuid");
                             ArrowDataType::FixedSizeBinary(16)
                         }
                         (StoredType::Fixed(width), ArrowDataType::Binary) => {
@@ -701,7 +865,6 @@ impl AdaptiveParquetWriter {
             *field = Arc::new(field.as_ref().clone().with_data_type(ty));
         }
         schema.fields = fields.into();
-        self.parquet_schema = annotate_uuids(&self.arrow_schema, columns)?;
         Ok(())
     }
 
@@ -757,7 +920,7 @@ impl AdaptiveParquetWriter {
             ));
         }
         if self.writer.is_none() {
-            self.initialize_writer(None)?;
+            self.initialize_writer()?;
         }
         let Some(ActiveAdaptiveArrowWriter::Remote(mut writer)) = self.writer.take() else {
             unreachable!("remote upload")
@@ -814,7 +977,6 @@ impl AdaptiveParquetWriter {
             target,
             schema: schema.clone(),
             arrow_schema,
-            parquet_schema: None,
             config,
             start_instant: Instant::now(),
             buffered_batches: Vec::new(),
@@ -823,11 +985,19 @@ impl AdaptiveParquetWriter {
             total_rows: 0,
             total_uncomp_est_bytes: 0,
             plan,
+            profiles: Vec::new(),
+            sorting_columns: Vec::new(),
             writer: None,
             parallel: None,
+            immediate: false,
             failed: false,
             bounded_work_bytes: None,
         })
+    }
+
+    pub(crate) fn without_sampling(mut self) -> Self {
+        self.immediate = true;
+        self
     }
 
     /// Atomically reserve a new shard when the first row group is flushed.
@@ -842,7 +1012,7 @@ impl AdaptiveParquetWriter {
         self
     }
 
-    pub fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
+    fn checked_batch(&self, batch: &RowVector) -> exn::Result<RowVector, IoError> {
         if self.failed {
             return Err(exn::Exn::new(IoError::data_corruption(
                 "Adaptive Parquet writer previously failed",
@@ -859,36 +1029,31 @@ impl AdaptiveParquetWriter {
                 "Parquet batch column types do not match the writer schema",
             )));
         }
-        let compact = batch.compact();
+        Ok(batch.compact())
+    }
+
+    pub fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
+        let compact = self.checked_batch(batch)?;
         if compact.num_rows == 0 {
             return Ok(());
         }
         let rows = compact.num_rows;
         let est_bytes = estimate_batch_bytes(&compact);
-        let rb = to_record_batch(&self.arrow_schema, &compact)?;
-        let res = (|| {
-            if self.writer.is_none() {
-                self.initialize_writer(Some(&compact))?;
-            }
-            let writer = self.writer.as_mut().expect("writer initialized");
-            // The native byte limit learns the row width from buffered rows. A leading
-            // null could otherwise admit a whole wide batch before the next size check.
-            let target = usize::try_from(self.config.target_row_group_bytes)
-                .unwrap_or(usize::MAX)
-                .max(1);
-            if self.config.row_group_rows_override.is_none()
-                && self.bounded_work_bytes.is_none()
-                && est_bytes > target
-            {
-                let step = rows.div_ceil(est_bytes.div_ceil(target));
-                for start in (0..rows).step_by(step) {
-                    writer.write_record_batch(&rb.slice(start, step.min(rows - start)))?;
-                }
-                Ok(())
+        let res = if self.writer.is_none() {
+            if self.immediate {
+                self.initialize_writer()
+                    .and_then(|()| self.write_compact(&compact, est_bytes))
             } else {
-                writer.write_record_batch(&rb)
+                self.buffer(compact, est_bytes);
+                if self.sampling() {
+                    Ok(())
+                } else {
+                    self.initialize_writer()
+                }
             }
-        })();
+        } else {
+            self.write_compact(&compact, est_bytes)
+        };
         if res.is_err() {
             self.failed = true;
         } else {
@@ -899,15 +1064,52 @@ impl AdaptiveParquetWriter {
         res
     }
 
+    fn buffer(&mut self, batch: RowVector, bytes: usize) {
+        self.buffered_rows += batch.num_rows;
+        self.buffered_est_bytes = self.buffered_est_bytes.saturating_add(bytes);
+        self.buffered_batches.push(batch);
+    }
+
+    fn sampling(&self) -> bool {
+        let sample_bytes = match self.bounded_work_bytes {
+            Some(work) if work / self.schema.len().max(1) < 64 * 1024 => 0,
+            Some(work) => SAMPLE_BYTES.min(work / 8),
+            None => SAMPLE_BYTES,
+        };
+        self.buffered_rows < SAMPLE_ROWS.min(self.plan.chosen_row_group_rows)
+            && self.buffered_est_bytes < sample_bytes
+    }
+
+    fn write_compact(&mut self, batch: &RowVector, bytes: usize) -> exn::Result<(), IoError> {
+        let rb = to_record_batch(&self.arrow_schema, batch)?;
+        let writer = self.writer.as_mut().expect("writer initialized");
+        // A leading null can make the native byte limit underestimate a wide batch.
+        let target = usize::try_from(self.config.target_row_group_bytes)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        if bytes <= target || self.config.row_group_rows_override.is_some() {
+            return writer.write_record_batch(&rb);
+        }
+        let rows = batch.num_rows;
+        let step = rows.div_ceil(bytes.div_ceil(target));
+        for start in (0..rows).step_by(step) {
+            writer.write_record_batch(&rb.slice(start, step.min(rows - start)))?;
+        }
+        Ok(())
+    }
+
     pub fn rows_written(&self) -> u64 {
         self.total_rows
     }
 
     /// Estimated output size, including pending row groups.
     pub fn estimated_bytes_written(&self) -> u64 {
-        match &self.writer {
-            Some(w) => w.bytes_written(),
-            None => self.buffered_est_bytes as u64,
+        match (&self.writer, &self.parallel) {
+            (Some(w), _) => w.bytes_written(),
+            (None, Some(groups)) => groups
+                .bytes_written()
+                .saturating_add(self.buffered_est_bytes as u64),
+            (None, None) => self.buffered_est_bytes as u64,
         }
     }
 
@@ -918,107 +1120,163 @@ impl AdaptiveParquetWriter {
         }
     }
 
-    // Sample once, before the file properties are frozen. Keep only hashes,
-    // so a batch with large binary keys cannot pin a second copy of its data.
-    fn properties_for(&self, sample: Option<&RowVector>) -> exn::Result<WriterProperties, IoError> {
-        let props = self.plan.to_writer_properties()?;
-        let Some(batch) =
-            sample.filter(|b| b.num_rows >= 64 && self.plan.profile != EncoderProfile::FastQuery)
-        else {
-            return Ok(props);
-        };
-        let rows = batch.num_rows.min(256);
-        // At the default 5% error rate the bitset takes at most two bytes
-        // per key after rounding. Bound total filter space across wide schemas.
-        let budget = self.bounded_work_bytes.map_or(8 << 20, |n| n / 16);
-        let ndv = self
-            .plan
-            .chosen_row_group_rows
-            .min(budget / self.schema.len().max(1) / 2);
-        if ndv < 64 {
-            return Ok(props);
-        }
-        let mut builder = parquet::file::properties::WriterPropertiesBuilder::from(props)
-            .set_bloom_filter_for_dictionary_encoded_chunks(true);
-        let mut seen = HashSet::with_capacity(rows);
-        for (idx, (field, column)) in self.schema.fields.iter().zip(&batch.columns).enumerate() {
-            // Lineage fields are not lookup keys. Dense row IDs in particular
-            // compress to a few deltas but would pay for a full Bloom bitset.
-            let id = self
-                .arrow_schema
-                .field(idx)
-                .metadata()
-                .get("PARQUET:field_id")
-                .and_then(|id| id.parse::<i32>().ok());
-            if matches!(id, Some(ROW_ID | LAST_UPDATED_SEQUENCE)) {
-                continue;
-            }
-            if !field.data_type.is_integer()
-                && !matches!(field.data_type, DataType::Utf8 | DataType::Binary)
-            {
-                continue;
-            }
-            seen.clear();
-            for i in 0..rows {
-                let row = i * batch.num_rows / rows;
-                if !column.is_null(row) {
-                    let mut h = DefaultHasher::new();
-                    column.get_scalar(row).hash(&mut h);
-                    seen.insert(h.finish());
-                }
-            }
-            if seen.len() * 2 >= rows {
-                let path = ColumnPath::from(field.name.clone());
-                builder = builder.set_column_bloom_filter_max_ndv(path, ndv as u64);
-            }
-        }
-        Ok(builder.build())
-    }
-
-    fn initialize_writer(&mut self, sample: Option<&RowVector>) -> exn::Result<(), IoError> {
-        if let Some(work_bytes) = self.bounded_work_bytes {
-            // Page indexes can retain one more set of variable statistics per page until
-            // close. Bounded writers keep row-group pruning and use bounded footer statistics.
-            for column in &mut self.plan.columns {
-                // Emit compressed pages while there is still headroom in a small row group.
-                column.data_page_size_limit = column
-                    .data_page_size_limit
-                    .min((work_bytes / self.schema.len().max(1) / 8).max(1024));
-                // Tiny row groups cannot amortize a dictionary encoder's initial hash table.
-                if work_bytes / self.schema.len().max(1) < 64 * 1024
+    fn properties_for(&mut self) -> exn::Result<WriterProperties, IoError> {
+        let rows = sample_rows(&self.buffered_batches);
+        let width = self.schema.len().max(1);
+        let work = self
+            .bounded_work_bytes
+            .map(|n| n / width)
+            .unwrap_or(usize::MAX);
+        let emergency = work < 256 * 1024;
+        let fast = self.config.profile == EncoderProfile::FastQuery;
+        let mut blooms = Vec::new();
+        let mut total = 0u64;
+        let mut widest = 1;
+        let auto = |v: &String| v.trim().eq_ignore_ascii_case("auto");
+        for (idx, (field, column)) in self
+            .schema
+            .fields
+            .iter()
+            .zip(&mut self.plan.columns)
+            .enumerate()
+        {
+            if emergency {
+                column.data_page_size_limit = column.data_page_size_limit.min((work / 8).max(1024));
+                column.statistics = "CHUNK".into();
+                if work < 64 * 1024
                     && column.dictionary_enabled
-                    && !self.config.column_encodings.contains_key(&column.column)
+                    && self
+                        .config
+                        .column_encodings
+                        .get(&field.name)
+                        .is_none_or(auto)
                 {
                     column.dictionary_enabled = false;
                     column.dictionary_page_size_limit = 0;
                     column.encoding.clone_from(&column.fallback_encoding);
                     column.reason.push_str("; dict=off(memory limit)");
                 }
-                if column.statistics == "PAGE" {
-                    column.statistics = "CHUNK".into();
+            }
+            if rows == 0 {
+                continue;
+            }
+            let arrow = self.arrow_schema.field(idx);
+            let fixed = matches!(arrow.data_type(), ArrowDataType::FixedSizeBinary(_));
+            let ty = &field.data_type;
+            let (p, shared_prefix) = measure(
+                &self.buffered_batches,
+                rows,
+                idx,
+                field,
+                fixed && *ty == DataType::Utf8,
+            )?;
+            let bytes = (p.avg_row_bytes.ceil() as u64).max(1);
+            total += bytes;
+            widest = widest.max(bytes);
+            let sorted = p.is_sorted_asc || p.is_sorted_desc;
+            if work >= 64 * 1024
+                && self
+                    .config
+                    .column_encodings
+                    .get(&field.name)
+                    .is_none_or(auto)
+                && p.ndv_ratio > 0.45
+                && p.avg_run_length < 1.5
+            {
+                column.dictionary_enabled = false;
+                column.dictionary_page_size_limit = 0;
+                let encoding = if sorted
+                    && (ty.is_integer()
+                        || matches!(ty, DataType::Date32 | DataType::TimestampMicros))
+                {
+                    Encoding::DELTA_BINARY_PACKED
+                } else if !fast && ty.is_float() {
+                    Encoding::BYTE_STREAM_SPLIT
+                } else if !fast && !fixed && matches!(ty, DataType::Utf8 | DataType::Binary) {
+                    if sorted || shared_prefix {
+                        Encoding::DELTA_BYTE_ARRAY
+                    } else {
+                        Encoding::DELTA_LENGTH_BYTE_ARRAY
+                    }
+                } else {
+                    Encoding::PLAIN
+                };
+                column.encoding = encoding.to_string();
+                column.fallback_encoding.clone_from(&column.encoding);
+                column.reason.push_str("; dict=off(high NDV)");
+            }
+            if !emergency
+                && self
+                    .config
+                    .column_compressions
+                    .get(&field.name)
+                    .or(self.config.compression_override.as_ref())
+                    .is_none_or(auto)
+                && p.probe_uncompressed_bytes >= 1024
+            {
+                if p.zstd1_ratio < 1.08 {
+                    column.compression = "UNCOMPRESSED".into();
+                } else if self.config.profile == EncoderProfile::Balanced && p.zstd1_ratio < 1.35 {
+                    column.compression = "ZSTD(1)".into();
                 }
             }
+            let id = arrow
+                .metadata()
+                .get("PARQUET:field_id")
+                .and_then(|id| id.parse::<i32>().ok());
+            if !fast
+                && !emergency
+                && !sorted
+                && p.ndv_ratio >= 0.45
+                && !matches!(id, Some(ROW_ID | LAST_UPDATED_SEQUENCE))
+                && (ty.is_integer() || matches!(ty, DataType::Utf8 | DataType::Binary))
+            {
+                blooms.push(ColumnPath::from(field.name.clone()));
+            }
+            self.profiles.push(p);
         }
-        let mut props = self.properties_for(sample)?;
-        if self.bounded_work_bytes.is_none() && self.config.row_group_rows_override.is_none() {
-            // Actual variable-width values can exceed the nominal schema width by orders of
-            // magnitude.
-            props = parquet::file::properties::WriterPropertiesBuilder::from(props)
-                .set_max_row_group_bytes(Some(
-                    usize::try_from(self.config.target_row_group_bytes)
-                        .unwrap_or(usize::MAX)
-                        .max(1),
-                ))
-                .build();
-        } else if self.bounded_work_bytes.is_some() {
-            props = parquet::file::properties::WriterPropertiesBuilder::from(props)
-                .set_write_batch_size(64)
+        if total > 0 && (!emergency || rows >= 64) {
+            self.plan.chosen_row_group_rows = group_rows(&self.config, total, widest);
+            self.plan.estimated_row_group_bytes =
+                total.saturating_mul(self.plan.chosen_row_group_rows as u64);
+        }
+        let mut builder = parquet::file::properties::WriterPropertiesBuilder::from(
+            self.plan.to_writer_properties()?,
+        );
+        if !self.sorting_columns.is_empty() {
+            builder = builder.set_sorting_columns(Some(std::mem::take(&mut self.sorting_columns)));
+        }
+        if emergency {
+            builder = builder
+                .set_statistics_enabled(EnabledStatistics::Chunk)
                 .set_offset_index_disabled(true)
-                .set_statistics_truncate_length(Some(64))
-                .build();
+                .set_write_batch_size(64);
+        } else if self.config.row_group_rows_override.is_none() {
+            builder = builder.set_max_row_group_bytes(Some(
+                usize::try_from(self.config.target_row_group_bytes)
+                    .unwrap_or(usize::MAX)
+                    .max(1),
+            ));
         }
+        // At 5% FPP allow two bytes per key, including bitset rounding.
+        let budget = self.bounded_work_bytes.map_or(8 << 20, |n| n / 16);
+        let ndv = self.plan.chosen_row_group_rows.min(budget / width / 2);
+        if ndv >= 64 {
+            for path in blooms {
+                builder = builder.set_column_bloom_filter_max_ndv(path, ndv as u64);
+            }
+        }
+        Ok(builder.build())
+    }
 
+    fn initialize_writer(&mut self) -> exn::Result<(), IoError> {
+        let props = self.properties_for()?;
         self.writer = Some(self.open_writer(props)?);
+        self.buffered_rows = 0;
+        self.buffered_est_bytes = 0;
+        for batch in std::mem::take(&mut self.buffered_batches) {
+            self.write_compact(&batch, batch.decoded_bytes())?;
+        }
         Ok(())
     }
 
@@ -1026,9 +1284,11 @@ impl AdaptiveParquetWriter {
         &mut self,
         props: WriterProperties,
     ) -> exn::Result<ActiveAdaptiveArrowWriter, IoError> {
-        let mut options = ArrowWriterOptions::new().with_properties(props);
-        if let Some(schema) = &self.parquet_schema {
-            options = options.with_parquet_schema(schema.clone());
+        let mut options = ArrowWriterOptions::new()
+            .with_properties(props)
+            .with_skip_arrow_metadata(true);
+        if let Some(schema) = annotated_schema(&self.arrow_schema)? {
+            options = options.with_parquet_schema(schema);
         }
         Ok(match &mut self.target {
             AdaptiveTarget::Remote(upload) => ActiveAdaptiveArrowWriter::Remote(
@@ -1095,7 +1355,7 @@ impl AdaptiveParquetWriter {
         let encode_report = ParquetEncodeReport {
             profile: plan.profile,
             chosen_row_group_rows: plan.chosen_row_group_rows,
-            sample_rows_analyzed: 0,
+            sample_rows_analyzed: self.profiles.first().map_or(0, |p| p.sample_rows),
             rows_written: self.total_rows,
             uncompressed_estimate_bytes: self.total_uncomp_est_bytes,
             bytes_written,
@@ -1103,7 +1363,7 @@ impl AdaptiveParquetWriter {
             encode_time_ms,
             throughput_mb_s,
             columns: std::mem::take(&mut plan.columns),
-            column_profiles: Vec::new(),
+            column_profiles: std::mem::take(&mut self.profiles),
         };
 
         ParquetFileWriteSummary {
@@ -1120,6 +1380,9 @@ impl AdaptiveParquetWriter {
                 "Cannot finish an adaptive Parquet writer after a write failure",
             )));
         }
+        if matches!(self.target, AdaptiveTarget::Remote(_)) {
+            return self.finish_remote().map(|(_, summary, _)| summary);
+        }
         if self.parallel.is_some() {
             let output = self.finish_parallel()?;
             let bytes = match output {
@@ -1133,7 +1396,7 @@ impl AdaptiveParquetWriter {
             return Ok(self.build_summary(self.path().to_owned(), bytes));
         }
         if self.writer.is_none() {
-            self.initialize_writer(None)?;
+            self.initialize_writer()?;
         }
         let writer = self.writer.take().expect("writer initialized");
         let (path, bytes_written) = match (writer, &self.target) {
@@ -1187,7 +1450,7 @@ impl AdaptiveParquetWriter {
             return Ok((data, summary));
         }
         if self.writer.is_none() {
-            self.initialize_writer(None)?;
+            self.initialize_writer()?;
         }
         let ActiveAdaptiveArrowWriter::Memory(w) = self.writer.take().expect("writer initialized")
         else {

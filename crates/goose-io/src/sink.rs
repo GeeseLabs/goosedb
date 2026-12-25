@@ -713,13 +713,6 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
             cfg.iceberg_summary_properties
                 .clone_from(&spec.options.iceberg_summary_properties);
             cfg.write_origin.clone_from(&spec.options.write_origin);
-            cfg.sort_order = spec
-                .options
-                .sort_order
-                .iter()
-                .cloned()
-                .map(SortFieldWire)
-                .collect();
             cfg.iceberg_table_properties
                 .clone_from(&spec.options.iceberg_table_properties);
             cfg.custom_options.clone_from(&spec.options.format_options);
@@ -763,6 +756,13 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
         cfg.goose_options = Some(GooseWriteOptions::from_sink_options(&spec.options));
     }
 
+    cfg.sort_order = spec
+        .options
+        .sort_order
+        .iter()
+        .cloned()
+        .map(SortFieldWire)
+        .collect();
     cfg.encoder = AdaptiveEncoderConfig::from_sink_options(&spec.options);
     cfg
 }
@@ -2055,10 +2055,11 @@ impl DriverSinkWriter {
                 )?))
             }
         };
-        if let PartWriterInner::Parquet(parquet) = &mut writer
-            && let Some(ice) = &self.iceberg_write_schema
-        {
-            parquet.set_iceberg_types(&ice.fields)?;
+        if let PartWriterInner::Parquet(parquet) = &mut writer {
+            parquet.set_sort_order(&self.config.sort_order);
+            if let Some(ice) = &self.iceberg_write_schema {
+                parquet.set_iceberg_types(&ice.fields)?;
+            }
         }
         Ok(ActivePartWriter {
             last_use: 0,

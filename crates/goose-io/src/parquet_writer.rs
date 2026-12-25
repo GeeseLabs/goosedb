@@ -33,20 +33,18 @@ use parquet::arrow::arrow_writer::PageStore;
 use parquet::arrow::arrow_writer::PageStoreArgs;
 use parquet::arrow::arrow_writer::PageStoreFactory;
 use parquet::arrow::arrow_writer::compute_leaves;
-use parquet::basic::Compression;
 use parquet::column::writer::ColumnCloseResult;
 use parquet::errors::ParquetError;
 use parquet::errors::Result as ParquetResult;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::RowGroupMetaData;
-use parquet::file::properties::EnabledStatistics;
-use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 
+use crate::adaptive_encoder::AdaptiveEncoderConfig;
+use crate::adaptive_encoder::AdaptiveParquetWriter;
+use crate::adaptive_encoder::EncoderProfile;
 use crate::arrow_batch::arrow_field;
-use crate::arrow_batch::to_record_batch;
 use crate::error::IoError;
-use crate::local_io::AdmittedFile;
 
 pub(crate) fn storage_error(error: &parquet::errors::ParquetError) -> Option<IoError> {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
@@ -578,19 +576,17 @@ impl<W: Write + Send> CrcWriter<W> {
     }
 }
 
-enum StreamingTarget {
-    Remote(CrcWriter<BufWriter<ObjectWriter>>),
-    File(CrcWriter<AdmittedFile>),
-    Memory(CrcWriter<Vec<u8>>),
-}
-
-/// Streaming Parquet file writer that bounds memory by writing `RowVector` batches incrementally.
-pub struct StreamingParquetWriter {
-    arrow_schema: Arc<ArrowSchema>,
-    writer: StreamingTarget,
-}
+/// Streaming exports use the same encoding and checksum path as query sinks.
+pub struct StreamingParquetWriter(AdaptiveParquetWriter);
 
 impl StreamingParquetWriter {
+    fn config(max_row_group_size: usize) -> AdaptiveEncoderConfig {
+        AdaptiveEncoderConfig {
+            row_group_rows_override: Some(max_row_group_size.max(1)),
+            ..AdaptiveEncoderConfig::with_profile(EncoderProfile::FastQuery)
+        }
+    }
+
     pub fn new(
         path: &Path,
         schema: &Schema,
@@ -605,13 +601,6 @@ impl StreamingParquetWriter {
         schema: &Schema,
         max_row_group_size: usize,
     ) -> exn::Result<Self, IoError> {
-        let arrow_schema = Arc::new(to_arrow_schema_with_field_ids(schema, None)?);
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .set_max_row_group_row_count(Some(max_row_group_size.max(1)))
-            .set_max_row_group_bytes(Some(64 << 20))
-            .set_statistics_enabled(EnabledStatistics::Chunk)
-            .build();
         let st = store.clone();
         let uri = key.clone();
         let writer = crate::run_io(async move {
@@ -619,36 +608,15 @@ impl StreamingParquetWriter {
                 .await
         })?;
         let upload = ObjectWriter::buffered(store, key, writer, None, None);
-        let writer = CrcWriter::try_new_with_options(
-            upload,
-            arrow_schema.clone(),
-            ArrowWriterOptions::new().with_properties(props),
-        )
-        .map_err(write_error)?;
-        Ok(Self {
-            arrow_schema,
-            writer: StreamingTarget::Remote(writer),
-        })
+        AdaptiveParquetWriter::new_remote(upload, schema, Self::config(max_row_group_size), None)
+            .map(AdaptiveParquetWriter::without_sampling)
+            .map(Self)
     }
 
     pub fn new_in_memory(schema: &Schema, max_row_group_size: usize) -> exn::Result<Self, IoError> {
-        let arrow_schema = Arc::new(to_arrow_schema_with_field_ids(schema, None)?);
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .set_max_row_group_row_count(Some(max_row_group_size.max(1)))
-            .set_max_row_group_bytes(Some(64 << 20))
-            .set_statistics_enabled(EnabledStatistics::Chunk)
-            .build();
-        let writer = CrcWriter::try_new_with_options(
-            Vec::new(),
-            Arc::clone(&arrow_schema),
-            ArrowWriterOptions::new().with_properties(props),
-        )
-        .map_err(write_error)?;
-        Ok(Self {
-            arrow_schema,
-            writer: StreamingTarget::Memory(writer),
-        })
+        AdaptiveParquetWriter::new_in_memory(schema, Self::config(max_row_group_size), None)
+            .map(AdaptiveParquetWriter::without_sampling)
+            .map(Self)
     }
 
     pub fn new_with_field_ids(
@@ -657,74 +625,33 @@ impl StreamingParquetWriter {
         field_ids: Option<&[i32]>,
         max_row_group_size: usize,
     ) -> exn::Result<Self, IoError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                IoError::internal(format!("Failed to create dir {}: {e}", parent.display()))
-            })?;
-        }
-        let arrow_schema = Arc::new(to_arrow_schema_with_field_ids(schema, field_ids)?);
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .set_max_row_group_row_count(Some(max_row_group_size.max(1)))
-            .set_max_row_group_bytes(Some(64 << 20))
-            .set_statistics_enabled(EnabledStatistics::Chunk)
-            .build();
-
-        let file = AdmittedFile::create(path).map_err(|e| crate::local_access_error(path, e))?;
-        let writer = CrcWriter::try_new_with_options(
-            file,
-            Arc::clone(&arrow_schema),
-            ArrowWriterOptions::new().with_properties(props),
+        AdaptiveParquetWriter::new_with_field_ids(
+            path,
+            schema,
+            Self::config(max_row_group_size),
+            field_ids,
         )
-        .map_err(write_error)?;
+        .map(AdaptiveParquetWriter::without_sampling)
+        .map(Self)
+    }
 
-        Ok(Self {
-            arrow_schema,
-            writer: StreamingTarget::File(writer),
-        })
+    pub fn set_iceberg_types(
+        &mut self,
+        columns: &[crate::iceberg::metadata::IcebergField],
+    ) -> exn::Result<(), IoError> {
+        self.0.set_iceberg_types(columns)
     }
 
     pub fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
-        let compact = batch.compact();
-        if compact.num_rows == 0 {
-            return Ok(());
-        }
-        let rb = to_record_batch(&self.arrow_schema, &compact)?;
-        match &mut self.writer {
-            StreamingTarget::Remote(w) => w.write(&rb).map_err(write_error)?,
-            StreamingTarget::File(w) => w.write(&rb).map_err(write_error)?,
-            StreamingTarget::Memory(w) => w.write(&rb).map_err(write_error)?,
-        }
-        Ok(())
+        self.0.write_batch(batch)
     }
 
     pub fn finish(self) -> exn::Result<(), IoError> {
-        match self.writer {
-            StreamingTarget::Remote(w) => {
-                let mut upload = w.into_inner().map_err(write_error)?;
-                ObjectWriter::complete(&mut upload)?;
-                Ok(())
-            }
-            StreamingTarget::File(w) => {
-                w.into_inner().map_err(write_error)?;
-                Ok(())
-            }
-            StreamingTarget::Memory(w) => {
-                w.into_inner().map_err(write_error)?;
-                Ok(())
-            }
-        }
+        self.0.finish().map(|_| ())
     }
 
     pub fn finish_to_bytes(self) -> exn::Result<Vec<u8>, IoError> {
-        match self.writer {
-            StreamingTarget::Memory(w) => w.into_inner().map_err(|e| {
-                exn::Exn::new(IoError::internal(format!("ArrowWriter close error: {e}")))
-            }),
-            StreamingTarget::Remote(_) | StreamingTarget::File(_) => Err(exn::Exn::new(
-                IoError::internal("finish_to_bytes requires an in-memory StreamingParquetWriter"),
-            )),
-        }
+        self.0.finish_to_vec().map(|(bytes, _)| bytes)
     }
 }
 
