@@ -37,7 +37,7 @@ WithCtesExec
    └─ TopNExec: fetch=100, [c_customer_id ASC NULLS LAST]
       └─ HashJoinExec (Inner): on=[c_customer_sk = ctr_customer_sk], pruned_cols=(1+0), build=right
          ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id]
-         └─ HashJoinExec (Inner): on=[ctr_store_sk = s_store_sk], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(1+0), build=right
+         └─ HashJoinExec (Inner): on=[ctr_store_sk = s_store_sk], filter=(ctr_total_return > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(1+0), build=right
             ├─ CteRefExec 1
             └─ ProjectExec
                └─ HashJoinExec (Inner): on=[s_store_sk = __subquery_3], pruned_cols=(1+1), build=right
@@ -64,7 +64,7 @@ WithCtesExec
             └─ HashJoinExec (Inner): on=[c_customer_sk = ctr_customer_sk], pruned_cols=(1+0), build=right
                ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id]
                └─ ShuffleExchangeExec: Broadcast
-                  └─ HashJoinExec (Inner): on=[ctr_store_sk = s_store_sk], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(1+0), build=right
+                  └─ HashJoinExec (Inner): on=[ctr_store_sk = s_store_sk], filter=(ctr_total_return > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(1+0), build=right
                      ├─ CteRefExec 1
                      └─ ShuffleExchangeExec: Broadcast
                         └─ ProjectExec
@@ -96,7 +96,7 @@ WithCtesExec
                │  ├─ ShuffleExchangeExec: Hash([c_customer_sk], 16)
                │  │  └─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id]
                │  └─ ShuffleExchangeExec: Hash([ctr_customer_sk], 16)
-               │     └─ HashJoinExec (Inner): on=[ctr_store_sk = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
+               │     └─ HashJoinExec (Inner): on=[ctr_store_sk = __subquery_3], filter=(ctr_total_return > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
                │        ├─ CteRefExec 1
                │        └─ ShuffleExchangeExec: Broadcast
                │           └─ ProjectExec
@@ -997,7 +997,7 @@ TopNExec: fetch=100, [cnt ASC NULLS FIRST, state ASC NULLS FIRST]
             └─ HashAggExec (Partial): keys=[c_current_addr_sk], aggs=[COUNT(*)]
                └─ HashJoinExec (Inner): on=[c_customer_sk = ss_customer_sk], pruned_cols=(1+0), build=right
                   ├─ MorselScanExec: customer projection=[c_customer_sk, c_current_addr_sk]
-                  └─ HashJoinExec (Inner): on=[i_category = __subquery_4], filter=(CAST(i_current_price AS Float64) > (CASE WHEN (__subquery_5 IS NULL) THEN NULL ELSE __subquery_3 END * 1.2)), pruned_cols=(1+0), build=right
+                  └─ HashJoinExec (Inner): on=[i_category = __subquery_4], filter=(i_current_price > (CASE WHEN (__subquery_5 IS NULL) THEN NULL ELSE __subquery_3 END * 1.2)), pruned_cols=(1+0), build=right
                      ├─ HashJoinExec (Inner): on=[i_item_sk = ss_item_sk], pruned_cols=(2+1), build=right
                      │  ├─ MorselScanExec: item projection=[i_item_sk, i_current_price, i_category]
                      │  └─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
@@ -1027,7 +1027,7 @@ TopNExec: fetch=100, [cnt ASC NULLS FIRST, state ASC NULLS FIRST]
                         └─ HashJoinExec (Inner): on=[c_customer_sk = ss_customer_sk], pruned_cols=(1+0), build=right
                            ├─ MorselScanExec: customer projection=[c_customer_sk, c_current_addr_sk]
                            └─ ShuffleExchangeExec: Broadcast
-                              └─ HashJoinExec (Inner): on=[i_category = __subquery_4], filter=(CAST(i_current_price AS Float64) > (CASE WHEN (__subquery_5 IS NULL) THEN NULL ELSE __subquery_3 END * 1.2)), pruned_cols=(1+0), build=right
+                              └─ HashJoinExec (Inner): on=[i_category = __subquery_4], filter=(i_current_price > (CASE WHEN (__subquery_5 IS NULL) THEN NULL ELSE __subquery_3 END * 1.2)), pruned_cols=(1+0), build=right
                                  ├─ HashJoinExec (Inner): on=[i_item_sk = ss_item_sk], pruned_cols=(2+1), build=right
                                  │  ├─ MorselScanExec: item projection=[i_item_sk, i_current_price, i_category]
                                  │  └─ ShuffleExchangeExec: Broadcast
@@ -1068,7 +1068,7 @@ TopNExec: fetch=100, [cnt ASC NULLS FIRST, state ASC NULLS FIRST]
                         └─ HashJoinExec (Inner): on=[c_customer_sk = ss_customer_sk], pruned_cols=(1+0), build=right
                            ├─ MorselScanExec: customer projection=[c_customer_sk, c_current_addr_sk]
                            └─ ShuffleExchangeExec: Broadcast
-                              └─ HashJoinExec (Inner): on=[i_category = __subquery_4], filter=(CAST(i_current_price AS Float64) > (CASE WHEN (__subquery_5 IS NULL) THEN NULL ELSE __subquery_3 END * 1.2)), pruned_cols=(1+0), build=right
+                              └─ HashJoinExec (Inner): on=[i_category = __subquery_4], filter=(i_current_price > (CASE WHEN (__subquery_5 IS NULL) THEN NULL ELSE __subquery_3 END * 1.2)), pruned_cols=(1+0), build=right
                                  ├─ HashJoinExec (Inner): on=[i_item_sk = ss_item_sk], pruned_cols=(2+1), build=right
                                  │  ├─ ShuffleExchangeExec: Hash([i_item_sk], 16)
                                  │  │  └─ MorselScanExec: item projection=[i_item_sk, i_current_price, i_category]
@@ -3837,7 +3837,7 @@ WithCtesExec
 │              └─ ProjectExec
 │                 └─ MorselScanExec: item projection=[i_item_sk, i_item_desc]
 ├─ SharedCteExec 2:
-│  └─ HashJoinExec (Cross): on=[], filter=(CAST(SUM((CAST(ss_quantity AS Decimal(19,0)) * ss_sales_price)) AS Float64) > (CAST(tpcds_cmax AS Float64) * 0.5)), pruned_cols=(1+0), build=right
+│  └─ HashJoinExec (Cross): on=[], filter=(SUM((CAST(ss_quantity AS Decimal(19,0)) * ss_sales_price)) > (CAST(tpcds_cmax AS Float64) * 0.5)), pruned_cols=(1+0), build=right
 │     ├─ HashAggExec (Final): keys=[c_customer_sk], aggs=[SUM((CAST(ss_quantity AS Decimal(19,0)) * ss_sales_price))]
 │     │  └─ ProjectExec
 │     │     └─ HashJoinExec (Inner): on=[ss_customer_sk = c_customer_sk], pruned_cols=(3+1), build=right (filtered by grouped probe)
@@ -3900,7 +3900,7 @@ WithCtesExec
 │                 └─ ProjectExec
 │                    └─ MorselScanExec: item projection=[i_item_sk, i_item_desc]
 ├─ SharedCteExec 2:
-│  └─ HashJoinExec (Cross): on=[], filter=(CAST(SUM((CAST(ss_quantity AS Decimal(19,0)) * ss_sales_price)) AS Float64) > (CAST(tpcds_cmax AS Float64) * 0.5)), pruned_cols=(1+0), build=right
+│  └─ HashJoinExec (Cross): on=[], filter=(SUM((CAST(ss_quantity AS Decimal(19,0)) * ss_sales_price)) > (CAST(tpcds_cmax AS Float64) * 0.5)), pruned_cols=(1+0), build=right
 │     ├─ HashAggExec (Final): keys=[c_customer_sk], aggs=[SUM((CAST(ss_quantity AS Decimal(19,0)) * ss_sales_price))]
 │     │  └─ ShuffleExchangeExec: Hash([c_customer_sk], 4)
 │     │     └─ ProjectExec
@@ -3987,7 +3987,7 @@ WithCtesExec
 │                 └─ ProjectExec
 │                    └─ MorselScanExec: item projection=[i_item_sk, i_item_desc]
 ├─ SharedCteExec 2:
-│  └─ HashJoinExec (Cross): on=[], filter=(CAST(SUM((CAST(ss_quantity AS Decimal(19,0)) * ss_sales_price)) AS Float64) > (CAST(tpcds_cmax AS Float64) * 0.5)), pruned_cols=(1+0), build=right
+│  └─ HashJoinExec (Cross): on=[], filter=(SUM((CAST(ss_quantity AS Decimal(19,0)) * ss_sales_price)) > (CAST(tpcds_cmax AS Float64) * 0.5)), pruned_cols=(1+0), build=right
 │     ├─ HashAggExec (Final): keys=[c_customer_sk], aggs=[SUM((CAST(ss_quantity AS Decimal(19,0)) * ss_sales_price))]
 │     │  └─ ProjectExec
 │     │     └─ HashJoinExec (Inner): on=[ss_customer_sk = c_customer_sk], pruned_cols=(3+1), build=right
@@ -4900,7 +4900,7 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [c_customer_id ASC NULLS FIRST, c_salutation ASC NULLS FIRST, c_first_name ASC NULLS FIRST, c_last_name ASC NULLS FIRST, c_preferred_cust_flag ASC NULLS FIRST, c_birth_day ASC NULLS FIRST, c_birth_month ASC NULLS FIRST, c_birth_year ASC NULLS FIRST, c_birth_country ASC NULLS FIRST, c_login ASC NULLS FIRST, c_email_address ASC NULLS FIRST, c_last_review_date_sk ASC NULLS FIRST, ctr_total_return ASC NULLS FIRST]
       └─ ProjectExec
-         └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(13+0), build=right
+         └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(ctr_total_return > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(13+0), build=right
             ├─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+12), build=right
             │  ├─ CteRefExec 1
             │  └─ HashJoinExec (Inner): on=[c_current_addr_sk = ca_address_sk], pruned_cols=(13+0), build=right
@@ -4928,7 +4928,7 @@ WithCtesExec
    └─ TopNExec: fetch=100, [c_customer_id ASC NULLS FIRST, c_salutation ASC NULLS FIRST, c_first_name ASC NULLS FIRST, c_last_name ASC NULLS FIRST, c_preferred_cust_flag ASC NULLS FIRST, c_birth_day ASC NULLS FIRST, c_birth_month ASC NULLS FIRST, c_birth_year ASC NULLS FIRST, c_birth_country ASC NULLS FIRST, c_login ASC NULLS FIRST, c_email_address ASC NULLS FIRST, c_last_review_date_sk ASC NULLS FIRST, ctr_total_return ASC NULLS FIRST]
       └─ ShuffleExchangeExec: Single
          └─ ProjectExec
-            └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(13+0), build=right
+            └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(ctr_total_return > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(13+0), build=right
                ├─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+12), build=right
                │  ├─ CteRefExec 1
                │  └─ ShuffleExchangeExec: Hash([c_customer_sk], 4)
@@ -4961,7 +4961,7 @@ WithCtesExec
    └─ TopNExec: fetch=100, [c_customer_id ASC NULLS FIRST, c_salutation ASC NULLS FIRST, c_first_name ASC NULLS FIRST, c_last_name ASC NULLS FIRST, c_preferred_cust_flag ASC NULLS FIRST, c_birth_day ASC NULLS FIRST, c_birth_month ASC NULLS FIRST, c_birth_year ASC NULLS FIRST, c_birth_country ASC NULLS FIRST, c_login ASC NULLS FIRST, c_email_address ASC NULLS FIRST, c_last_review_date_sk ASC NULLS FIRST, ctr_total_return ASC NULLS FIRST]
       └─ ShuffleExchangeExec: Single
          └─ ProjectExec
-            └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(13+0), build=right
+            └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(ctr_total_return > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(13+0), build=right
                ├─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+12), build=right
                │  ├─ ShuffleExchangeExec: Hash([ctr_customer_sk], 16)
                │  │  └─ CteRefExec 1
@@ -10362,7 +10362,7 @@ WithCtesExec
          └─ ProjectExec
             └─ HashJoinExec (Inner): on=[i_item_sk = ss_item_sk], pruned_cols=(5+3), build=right
                ├─ MorselScanExec: item projection=[i_item_sk, i_item_desc, i_current_price, i_wholesale_cost, i_brand]
-               └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], filter=(CAST(revenue AS Float64) <= (ave * 0.1)), pruned_cols=(2+2), build=right
+               └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], filter=(revenue <= (ave * 0.1)), pruned_cols=(2+2), build=right
                   ├─ ProjectExec
                   │  └─ CteRefExec 1
                   └─ HashJoinExec (Inner): on=[s_store_sk = ss_store_sk], pruned_cols=(2+1), build=right
@@ -10392,7 +10392,7 @@ WithCtesExec
                      │  ├─ ShuffleExchangeExec: Hash([i_item_sk], 4)
                      │  │  └─ MorselScanExec: item projection=[i_item_sk, i_item_desc, i_current_price, i_wholesale_cost, i_brand]
                      │  └─ ShuffleExchangeExec: Hash([ss_item_sk], 4)
-                     │     └─ HashJoinExec (Inner): on=[ss_store_sk = ss_store_sk], filter=(CAST(revenue AS Float64) <= (ave * 0.1)), pruned_cols=(3+0), build=right
+                     │     └─ HashJoinExec (Inner): on=[ss_store_sk = ss_store_sk], filter=(revenue <= (ave * 0.1)), pruned_cols=(3+0), build=right
                      │        ├─ ProjectExec
                      │        │  └─ CteRefExec 1
                      │        └─ ShuffleExchangeExec: Broadcast
@@ -10425,7 +10425,7 @@ WithCtesExec
                      │  ├─ ShuffleExchangeExec: Hash([i_item_sk], 16)
                      │  │  └─ MorselScanExec: item projection=[i_item_sk, i_item_desc, i_current_price, i_wholesale_cost, i_brand]
                      │  └─ ShuffleExchangeExec: Hash([ss_item_sk], 16)
-                     │     └─ HashJoinExec (Inner): on=[ss_store_sk = ss_store_sk], filter=(CAST(revenue AS Float64) <= (ave * 0.1)), pruned_cols=(3+0), build=right
+                     │     └─ HashJoinExec (Inner): on=[ss_store_sk = ss_store_sk], filter=(revenue <= (ave * 0.1)), pruned_cols=(3+0), build=right
                      │        ├─ ProjectExec
                      │        │  └─ CteRefExec 1
                      │        └─ ShuffleExchangeExec: Broadcast
@@ -13281,7 +13281,7 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [c_customer_id ASC NULLS LAST, c_salutation ASC NULLS LAST, c_first_name ASC NULLS LAST, c_last_name ASC NULLS LAST, ca_street_number ASC NULLS LAST, ca_street_name ASC NULLS LAST, ca_street_type ASC NULLS LAST, ca_suite_number ASC NULLS LAST, ca_city ASC NULLS LAST, ca_county ASC NULLS LAST, ca_state ASC NULLS LAST, ca_zip ASC NULLS LAST, ca_country ASC NULLS LAST, ca_gmt_offset ASC NULLS LAST, ca_location_type ASC NULLS LAST, ctr_total_return ASC NULLS LAST]
       └─ ProjectExec
-         └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(15+0), build=right
+         └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(ctr_total_return > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(15+0), build=right
             ├─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+14), build=right
             │  ├─ CteRefExec 1
             │  └─ HashJoinExec (Inner): on=[c_current_addr_sk = ca_address_sk], pruned_cols=(5+10), build=right
@@ -13310,7 +13310,7 @@ WithCtesExec
    └─ TopNExec: fetch=100, [c_customer_id ASC NULLS LAST, c_salutation ASC NULLS LAST, c_first_name ASC NULLS LAST, c_last_name ASC NULLS LAST, ca_street_number ASC NULLS LAST, ca_street_name ASC NULLS LAST, ca_street_type ASC NULLS LAST, ca_suite_number ASC NULLS LAST, ca_city ASC NULLS LAST, ca_county ASC NULLS LAST, ca_state ASC NULLS LAST, ca_zip ASC NULLS LAST, ca_country ASC NULLS LAST, ca_gmt_offset ASC NULLS LAST, ca_location_type ASC NULLS LAST, ctr_total_return ASC NULLS LAST]
       └─ ShuffleExchangeExec: Single
          └─ ProjectExec
-            └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(15+0), build=right
+            └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(ctr_total_return > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(15+0), build=right
                ├─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+14), build=right
                │  ├─ CteRefExec 1
                │  └─ ShuffleExchangeExec: Hash([c_customer_sk], 4)
@@ -13344,7 +13344,7 @@ WithCtesExec
    └─ TopNExec: fetch=100, [c_customer_id ASC NULLS LAST, c_salutation ASC NULLS LAST, c_first_name ASC NULLS LAST, c_last_name ASC NULLS LAST, ca_street_number ASC NULLS LAST, ca_street_name ASC NULLS LAST, ca_street_type ASC NULLS LAST, ca_suite_number ASC NULLS LAST, ca_city ASC NULLS LAST, ca_county ASC NULLS LAST, ca_state ASC NULLS LAST, ca_zip ASC NULLS LAST, ca_country ASC NULLS LAST, ca_gmt_offset ASC NULLS LAST, ca_location_type ASC NULLS LAST, ctr_total_return ASC NULLS LAST]
       └─ ShuffleExchangeExec: Single
          └─ ProjectExec
-            └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(15+0), build=right
+            └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(ctr_total_return > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(15+0), build=right
                ├─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+14), build=right
                │  ├─ CteRefExec 1
                │  └─ ShuffleExchangeExec: Hash([c_customer_sk], 16)
