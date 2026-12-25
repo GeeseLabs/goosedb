@@ -41,6 +41,33 @@ struct BufferedBatch {
 }
 
 pub(crate) use crate::spill_arbiter::CheckCancelled;
+
+/// Best-effort pre-reserved headroom released immediately before an operator transitions from
+/// in-memory buffering into external spill partitioning/writing, ensuring 100%-full-pool spill
+/// transitions retain working space for writers and 1-row slices without self-OOMing.
+pub(crate) struct SpillHeadroomGuard(MemoryReservation);
+
+impl SpillHeadroomGuard {
+    pub(crate) fn acquire(pool: Option<Arc<MemoryPool>>, label: &'static str) -> Self {
+        let mut res = MemoryReservation::new(pool.clone(), label);
+        if let Some(pool) = pool.filter(|p| p.is_bounded()) {
+            let target = (pool.limit_bytes() / 16).clamp(8 * 1024, 64 * 1024);
+            let mut want = target.min(pool.available_bytes() / 2);
+            while want >= 1024 {
+                if res.try_resize(want).is_ok() {
+                    break;
+                }
+                want /= 2;
+            }
+        }
+        Self(res)
+    }
+
+    pub(crate) fn release(mut self) {
+        self.0.clear();
+        self.0.flush_slack();
+    }
+}
 type PullBatch =
     Box<dyn FnMut(CheckCancelled<'_>) -> exn::Result<Option<RowVector>, ExecError> + Send>;
 type SharedPullBatch =

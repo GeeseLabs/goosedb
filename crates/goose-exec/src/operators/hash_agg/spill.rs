@@ -871,6 +871,12 @@ impl DistinctAggregation<'_> {
         depth: u32,
         out: &mut SpillableBatchBuffer,
     ) -> exn::Result<(), ExecError> {
+        let headroom = self.resources.spill.is_some().then(|| {
+            crate::spill_buffer::SpillHeadroomGuard::acquire(
+                self.resources.pool.clone(),
+                "DistinctAggSpillHeadroom",
+            )
+        });
         let mut state = self.exec.new_spill_partition_state();
         let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
         let attempt = input.visit_batches(self.resources.pool.as_ref(), |batch| {
@@ -924,19 +930,26 @@ impl DistinctAggregation<'_> {
         let fan = spill_partitions(volume, pool_ref).max(min_fan);
         drop(state);
         drop(charge);
+        if let Some(guard) = headroom {
+            guard.release();
+        }
         if self.exec.group_exprs.is_empty() {
             return out.push(self.finish_group(&input, &[])?);
         }
         let mut children = (0..fan)
-            .map(|_| self.resources.collector(fan))
+            .map(|_| self.resources.collector(fan).spill_output(true))
             .collect::<Vec<_>>();
         let mut first = None;
         let mut single_group = true;
-        input.visit_batches(self.resources.pool.as_ref(), |batch| {
+        while let Some((batch, existing_charge)) = input.next_batch_preserving_charge(&|| {
+            check_cancelled(self.cancelled, self.parent_cancelled)
+        })? {
             check_cancelled(self.cancelled, self.parent_cancelled)?;
             let batch = batch.compact();
             if batch.num_rows == 0 {
-                return Ok(());
+                drop(batch);
+                drop(existing_charge);
+                continue;
             }
             let keys = self.exec.eval_group_exprs(&batch)?;
             let mut hash = vec![0; batch.num_rows];
@@ -962,8 +975,9 @@ impl DistinctAggregation<'_> {
                     part.push(slice_partition_rows(&batch, &indices))?;
                 }
             }
-            Ok(())
-        })?;
+            drop(batch);
+            drop(existing_charge);
+        }
         drop(input);
         if !single_group && depth >= u32::from(MAX_SPILL_DEPTH) {
             exn::bail!(ExecError::memory_limit_exceeded(
