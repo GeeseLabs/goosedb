@@ -33,14 +33,18 @@ fn morsel_rows(source: &dyn TableSource, morsel: &IoMorsel, batch: usize) -> Vec
 
 fn read(dataset: SampleDataset, table: &str, sf: f64) -> Vec<Vec<ScalarValue>> {
     let source = SampleTableSource::new(table, dataset, table, sf, DEFAULT_SAMPLE_SEED).unwrap();
-    let (morsels, _) = source.plan_morsels(None, &[], usize::MAX).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], usize::MAX))
+        .unwrap();
     let rows: Vec<_> = morsels
         .iter()
         .flat_map(|morsel| morsel_rows(&source, morsel, 251))
         .collect();
     let encoded = source.encode_stage_source(&[]).unwrap().unwrap();
     let worker = goose_sample::decode_stage_source(table, &encoded).unwrap();
-    let (splits, _) = worker.plan_morsels(None, &[], 317).unwrap();
+    let (splits, _) = worker
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 317))
+        .unwrap();
     // Read each worker split independently in reverse order and compare with its
     // exact offset in the scan above, using another batch size.
     let mut end = rows.len();

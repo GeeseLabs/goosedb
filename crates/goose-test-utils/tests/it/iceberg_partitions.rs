@@ -213,7 +213,9 @@ pub(super) fn check_transforms(root: &str, credentials: StorageCredentials) {
     let source =
         IcebergTableSource::open_location("events", &location, None, credentials.clone()).unwrap();
     let filter = col("label").eq(lit(Utf8("iceberg".into())));
-    let (morsels, stats) = source.plan_morsels(None, &[filter], 100).unwrap();
+    let (morsels, stats) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[filter], 100))
+        .unwrap();
     assert_eq!(morsels.len(), 1);
     assert!(stats.pruned_files > 0);
 
@@ -340,7 +342,9 @@ fn check_pruning(ctx: &mut SessionContext, root: &str, credentials: &StorageCred
         ("label", Utf8("ab-one".into())),
     ] {
         let filter = col(name).eq(lit(value));
-        let (parts, stats) = src.plan_morsels(None, &[filter], 1024).unwrap();
+        let (parts, stats) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[filter], 1024))
+            .unwrap();
         assert_eq!((stats.total_files, stats.pruned_files), (2, 1), "{name}");
         assert_eq!(parts.len(), 1, "{name}");
         let matching = src.read_morsel(&parts[0], 1024).unwrap();

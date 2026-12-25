@@ -55,7 +55,7 @@ fn named_iceberg_workers_receive_only_the_table_prefix() {
         base: None,
     }));
     assert_eq!(
-        provider.try_sink_credentials_wire(&spec).unwrap(),
+        provider.sink_credentials_wire(&spec).unwrap(),
         vec![goose_io::WireGrantEntry::new(table, Vec::new(), None)]
     );
 }
@@ -75,7 +75,7 @@ fn wire_credentials_keep_worker_policy_for_shuffle_and_sink() {
     let location = target.to_str().unwrap();
     assert_eq!(
         provider
-            .open_shuffle_store(location, grants.clone())
+            .open_shuffle_store(location, grants.clone(), None)
             .err()
             .unwrap()
             .code,
@@ -177,7 +177,7 @@ fn worker_storage_provider_blocks_loopback_http_and_keeps_scratch_spill() {
     ] {
         assert_eq!(
             sink_rt
-                .open_shuffle_store(blocked, Vec::new())
+                .open_shuffle_store(blocked, Vec::new(), None)
                 .err()
                 .unwrap()
                 .code,

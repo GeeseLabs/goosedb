@@ -847,10 +847,10 @@ fn assert_def_levels_match_reference(data: &[u8], count: usize, expected_bits: &
     bool_buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
     bool_buf.extend_from_slice(data);
     let vec = decode_rle_bool_values(&bool_buf, count, &mut scratch).unwrap();
-    let Vector::Flat(FlatVector::Boolean { values, nulls, len }) = vec else {
+    let Vector::Flat(FlatVector::Boolean { values, nulls }) = vec else {
         panic!("expected FlatVector::Boolean");
     };
-    assert_eq!(len, count);
+    assert_eq!(values.len(), count);
     assert!(nulls.is_none());
     for (row, &exp) in expected_bits.iter().enumerate() {
         assert_eq!(values.is_set(row), exp, "bool mismatch at row={row}");

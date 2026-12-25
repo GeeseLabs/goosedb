@@ -103,7 +103,9 @@ fn compressed_text_files_report_encoded_size_and_reopen() {
             assert_eq!(summary.bytes_written, bytes.len() as u64);
             check_frame(&bytes, format, codec == "gz", 6);
             let src = TextTableSource::open_paths("data", vec![path.clone()]).unwrap();
-            let (splits, _) = src.plan_morsels(None, &[], 1).unwrap();
+            let (splits, _) = src
+                .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
+                .unwrap();
             assert_eq!(splits.len(), 1);
             let batches = src.read_morsel(&splits[0], 16).unwrap();
             assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 6);
@@ -187,7 +189,9 @@ fn jsonl_word_boundaries_preserve_final_line_and_crlf() {
         .unwrap()
         .with_stripe_bytes(13);
     let id = source.schema().index_of("id").unwrap();
-    let (splits, _) = source.plan_morsels(Some(&[id]), &[], 16).unwrap();
+    let (splits, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[id]), &[], 16))
+        .unwrap();
     let ids = splits
         .iter()
         .flat_map(|split| source.read_morsel(split, 1).unwrap())
@@ -284,13 +288,17 @@ fn remote_chunks_preserve_quotes_crlf_and_leading_records() {
             .into_iter()
             .flat_map(|batch| (0..batch.num_rows).map(move |i| batch.columns[0].get_scalar(i)))
     };
-    let (splits, _) = source.plan_morsels(Some(&[0]), &[], 16).unwrap();
+    let (splits, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 16))
+        .unwrap();
     assert!(store.peak.load(Ordering::Relaxed) >= 2);
     let expected = (1..=5).map(ScalarValue::Int64).collect::<Vec<_>>();
     assert_eq!(splits.iter().flat_map(read).collect::<Vec<_>>(), expected);
     store.bytes.store(0, Ordering::Relaxed);
     let (ScanMorsels::Deferred(cursor), _) = source
-        .plan_local_morsels(Some(&[0]), &[], &[], 1 << 20, 4)
+        .plan_local_morsels(
+            goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 1 << 20).with_drivers(4),
+        )
         .unwrap()
     else {
         panic!("expected deferred input")
@@ -327,7 +335,9 @@ fn remote_probe_rejects_oversize_records() {
     raw.resize(17 << 20, b'x');
     raw.extend_from_slice(b"\"\n");
     let (source, _) = remote(raw, Duration::ZERO);
-    let error = source.plan_morsels(None, &[], 16).unwrap_err();
+    let error = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 16))
+        .unwrap_err();
     assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
 }
 
@@ -341,7 +351,9 @@ fn remote_csv_errors_report_uri_and_physical_line_number_across_stripes() {
     let raw = b"skip\nid,note\n1,\"line3\nline4\"\n2,ok\n3\n".to_vec();
     let (source, _) = remote(raw, Duration::ZERO);
     let source = source.with_stripe_bytes(10);
-    let (splits, _) = source.plan_morsels(None, &[], 16).unwrap();
+    let (splits, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 16))
+        .unwrap();
     let err = splits
         .iter()
         .try_for_each(|split| source.read_morsel(split, 16).map(|_| ()))
@@ -369,7 +381,9 @@ fn bench_remote_csv_planning() {
     for _ in 0..5 {
         let (source, store) = remote(data.clone(), Duration::from_millis(5));
         let start = fastant::Instant::now();
-        let (splits, _) = source.plan_morsels(None, &[], 4096).unwrap();
+        let (splits, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
+            .unwrap();
         let seconds = start.elapsed().as_secs_f64();
         assert_eq!(splits.len(), 2);
         samples.push(seconds);

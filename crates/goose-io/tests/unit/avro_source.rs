@@ -88,7 +88,9 @@ fn build_ocf(schema_json: &str, codec: &str, blocks: &[(i64, Vec<u8>)]) -> Vec<u
 }
 
 fn read_all_rows(source: &dyn TableSource, projection: Option<&[usize]>) -> Vec<Vec<ScalarValue>> {
-    let (morsels, _) = source.plan_morsels(projection, &[], 1024).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(projection, &[], 1024))
+        .unwrap();
     let mut rows = Vec::new();
     for morsel in morsels {
         for batch in source.read_morsel(&morsel, 2).unwrap() {
@@ -247,7 +249,9 @@ fn avro_ocf_rejects_corrupt_magic_sync_crc_and_amplification() {
         false,
     )
     .unwrap();
-    let (morsels, _) = src.plan_morsels(None, &[], 16).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 16))
+        .unwrap();
     assert!(src.read_morsel(&morsels[0], 16).is_err());
 
     // 3. Snappy CRC32 mismatch
@@ -263,7 +267,9 @@ fn avro_ocf_rejects_corrupt_magic_sync_crc_and_amplification() {
         false,
     )
     .unwrap();
-    let (morsels, _) = src.plan_morsels(None, &[], 16).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 16))
+        .unwrap();
     assert!(src.read_morsel(&morsels[0], 16).is_err());
 
     // 4. Zero-byte amplification (claims records in 0 bytes)
@@ -277,7 +283,9 @@ fn avro_ocf_rejects_corrupt_magic_sync_crc_and_amplification() {
         false,
     )
     .unwrap();
-    let (morsels, _) = src.plan_morsels(None, &[], 16).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 16))
+        .unwrap();
     assert!(src.read_morsel(&morsels[0], 16).is_err());
 
     // 5. Zero-width top-level record amplification (fields: [] with count = i64::MAX, 0 bytes)
@@ -292,7 +300,9 @@ fn avro_ocf_rejects_corrupt_magic_sync_crc_and_amplification() {
         false,
     )
     .unwrap();
-    let (morsels, _) = src.plan_morsels(None, &[], 16).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 16))
+        .unwrap();
     assert!(src.read_morsel(&morsels[0], 16).is_err());
 
     // 6. Zero-width nested array element amplification (count = i64::MAX and i64::MIN)
@@ -328,7 +338,9 @@ fn avro_ocf_rejects_corrupt_magic_sync_crc_and_amplification() {
             false,
         )
         .unwrap();
-        let (morsels, _) = src.plan_morsels(None, &[], 16).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 16))
+            .unwrap();
         assert!(src.read_morsel(&morsels[0], 16).is_err(), "{fname}");
     }
 
@@ -354,7 +366,9 @@ fn avro_ocf_rejects_corrupt_magic_sync_crc_and_amplification() {
         false,
     )
     .unwrap();
-    let (morsels, _) = src.plan_morsels(None, &[], 16).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 16))
+        .unwrap();
     assert!(src.read_morsel(&morsels[0], 16).is_err());
 }
 

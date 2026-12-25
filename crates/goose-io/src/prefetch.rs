@@ -1085,6 +1085,7 @@ impl PrefetchMorselTicket {
         })
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) fn waiting_for_io(&self) -> bool {
         self.pending_io_signal().is_some()
     }

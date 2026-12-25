@@ -755,7 +755,6 @@ fn arrow_array_to_vector(
             Ok(Vector::Flat(FlatVector::Boolean {
                 values: vals.freeze(),
                 nulls: arrow_nulls_to_bitmap(arr.as_ref()),
-                len,
             }))
         }
         DataType::Int8 => {

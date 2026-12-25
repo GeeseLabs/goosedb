@@ -675,7 +675,6 @@ pub fn decode_column_chunk(
                 Ok(Vector::Flat(FlatVector::Boolean {
                     values: Bitmap::from_bools(bool_vals),
                     nulls: None,
-                    len: read,
                 }))
             } else {
                 let mut out = MutableBitmap::with_capacity(read);
@@ -696,7 +695,6 @@ pub fn decode_column_chunk(
                 Ok(Vector::Flat(FlatVector::Boolean {
                     values: out.freeze(),
                     nulls: has_null.then(|| nulls.freeze()),
-                    len: read,
                 }))
             }
         }

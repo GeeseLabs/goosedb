@@ -126,9 +126,12 @@ async fn operator_loopback_secret_survives_confined_custom_scan_and_worker_decod
                 &schema,
                 &payload,
                 source.storage_credentials_wire(),
+                false,
             )
             .unwrap();
-        let (morsels, _) = worker.plan_morsels(None, &[], 2).unwrap();
+        let (morsels, _) = worker
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 2))
+            .unwrap();
         assert_eq!(
             worker.read_morsel(&morsels[0], 2).unwrap()[0].get_row(0),
             batches[0].get_row(0)
@@ -1252,14 +1255,20 @@ async fn goose_stage_workers_read_each_footer_once() {
         assert!(opened.0 - before.0 <= 1 && opened.1 == before.1);
         assert_eq!(worker.row_count_upper_bound(), Some(2_000));
         assert_eq!(
-            worker.plan_morsels(None, &[], 1_024).unwrap().0.len(),
+            worker
+                .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1_024))
+                .unwrap()
+                .0
+                .len(),
             2_000
         );
         open();
         assert_eq!(requests(), opened);
 
         let filter = [goose_ir::col("id").eq(goose_ir::lit(1_234_i64))];
-        let (morsels, _) = worker.plan_morsels(None, &filter, 1_024).unwrap();
+        let (morsels, _) = worker
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filter, 1_024))
+            .unwrap();
         assert_eq!(morsels.len(), 1);
         let rows = worker.read_morsel(&morsels[0], 1_024).unwrap();
         assert_eq!(rows[0].get_row(0), [ScalarValue::Int64(1_234)]);

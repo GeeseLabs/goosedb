@@ -2476,11 +2476,6 @@ impl TableSource for IcebergTableSource {
         Some(fp.finish("iceberg"))
     }
 
-    fn estimated_distinct_count(&self, name: &str) -> Option<u64> {
-        self.distinct_estimate(name)
-            .map(goose_ir::stats::Estimate::costing_value)
-    }
-
     fn distinct_estimate(&self, name: &str) -> Option<goose_ir::stats::Estimate<u64>> {
         let field = self.ice_fields.get(self.schema.index_of(name)?)?;
         let prepared = self.statistics.as_ref().and_then(|s| s.get());
@@ -2569,26 +2564,15 @@ impl TableSource for IcebergTableSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_morsels_with_runtime_filters(projection, filters, &[], morsel_size)
-    }
-
-    fn plan_morsels_with_runtime_filters(
-        &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_morsels_for_drivers(
-            projection,
-            filters,
-            runtime_filters,
-            morsel_size,
-            usize::MAX,
+        self.plan_scan(
+            req.projection,
+            req.filters,
+            req.runtime_filters,
+            req.morsel_size,
+            req.drivers.unwrap_or(usize::MAX),
+            None,
         )
     }
 
@@ -2684,39 +2668,17 @@ impl TableSource for IcebergTableSource {
         )
     }
 
-    fn plan_morsels_for_drivers(
-        &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-        drivers: usize,
-    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_scan(
-            projection,
-            filters,
-            runtime_filters,
-            morsel_size,
-            drivers,
-            None,
-        )
-    }
-
     /// Lists the surviving data files from their manifests, before any is opened. Every
     /// worker of a stage holds the same snapshot and shared filters, so each derives the same
     /// listing: manifest paths with the lengths the manifests record.
     fn plan_worker_files(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
+        req: goose_vector::ScanPlanRequest<'_>,
         shared_filters: usize,
-        morsel_size: usize,
-        drivers: usize,
         assign: &mut goose_vector::source::FileOwners<'_>,
     ) -> exn::Result<Option<(Vec<IoMorsel>, ScanPlanStats)>, IoError> {
-        let shared = &runtime_filters[..shared_filters.min(runtime_filters.len())];
-        let (zone_filters, has_empty_rf) = self.zone_filters(filters, shared);
+        let shared = &req.runtime_filters[..shared_filters.min(req.runtime_filters.len())];
+        let (zone_filters, has_empty_rf) = self.zone_filters(req.filters, shared);
         if has_empty_rf {
             return Ok(None);
         }
@@ -2746,11 +2708,11 @@ impl TableSource for IcebergTableSource {
             .map(|(&(name, _), _)| name.to_owned())
             .collect();
         let (morsels, mut stats) = self.plan_scan(
-            projection,
-            filters,
-            runtime_filters,
-            morsel_size,
-            drivers,
+            req.projection,
+            req.filters,
+            req.runtime_filters,
+            req.morsel_size,
+            req.drivers.unwrap_or(usize::MAX),
             Some(&owned),
         )?;
         // Each worker counted its owned files. Charge shared exclusions once, even

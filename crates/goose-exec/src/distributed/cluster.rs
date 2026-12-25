@@ -230,7 +230,7 @@ fn open_worker_shuffle_store(
         )
     })?;
     storage
-        .open_query_shuffle_store(&spec.shuffle_uri, spec.credentials.clone(), Some(cancelled))
+        .open_shuffle_store(&spec.shuffle_uri, spec.credentials.clone(), Some(cancelled))
         .map_err(|e| DistributedError::from_io_value(&e))?
         .ok_or_else(|| {
             DistributedError::internal("Worker storage provider does not support ShuffleStore")

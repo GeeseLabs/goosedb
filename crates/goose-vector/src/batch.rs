@@ -22,7 +22,6 @@ use goose_ir::Schema;
 use crate::bitmap::SelectedIter;
 use crate::bitmap::SelectivityVector;
 use crate::error::VectorError;
-use crate::vector::FlatVector;
 use crate::vector::Vector;
 
 /// A columnar batch of rows paired with an optional lazy `SelectivityVector`.
@@ -217,17 +216,16 @@ impl RowVector {
         self.gather(indices, Vector::take_shared)
     }
 
-    /// Project and gather a recovery batch with one shared broadcast index buffer.
+    /// Project and gather a recovery batch without copying broadcast payloads.
     pub fn gather_selected(
         &self,
         columns: &[usize],
         rows: &[u32],
     ) -> exn::Result<Self, VectorError> {
         let schema = self.schema.project(columns).map_err(VectorError::from)?;
-        let mut zeros = None;
         let mut values = Vec::with_capacity(columns.len());
         for &i in columns {
-            values.push(self.column(i).gather_with_indices(rows, &mut zeros)?);
+            values.push(self.column(i).gather_with_indices(rows)?);
         }
         Self::new_with_rows(Arc::new(schema), values, rows.len())
     }
@@ -315,7 +313,11 @@ impl RowVector {
     pub fn exclusive_bytes(&self) -> usize {
         let mut bytes = size_of::<Self>() + self.columns.capacity() * size_of::<Vector>();
         for column in &self.columns {
-            column.visit_backing::<true>(&mut |_, size| bytes = bytes.saturating_add(size));
+            column.visit_backing_classified(true, &mut |_, size, exclusive| {
+                if exclusive {
+                    bytes = bytes.saturating_add(size);
+                }
+            });
         }
         bytes
     }
@@ -373,73 +375,7 @@ impl RowVector {
                         v.decoded_bytes()
                     }
                 }
-                Vector::Flat(f) => {
-                    let nulls = f.nulls().map_or(0, |b| b.len().div_ceil(8));
-                    let data = match f {
-                        FlatVector::Boolean { len, .. } => len.div_ceil(8),
-                        FlatVector::Int8 { .. } | FlatVector::UInt8 { .. } => f.len(),
-                        FlatVector::Int16 { .. } | FlatVector::UInt16 { .. } => f.len() * 2,
-                        FlatVector::UInt32 { .. } => f.len() * 4,
-                        FlatVector::UInt64 { .. } => f.len() * 8,
-                        FlatVector::Int32 { .. }
-                        | FlatVector::Float32 { .. }
-                        | FlatVector::Date32 { .. } => f.len() * 4,
-                        FlatVector::Int64 { .. }
-                        | FlatVector::Float64 { .. }
-                        | FlatVector::TimestampMicros { .. } => f.len() * 8,
-                        FlatVector::Decimal128 { .. } => f.len() * 16,
-                        FlatVector::Utf8 { views, nulls, .. } => {
-                            let ool: usize = views
-                                .as_slice()
-                                .iter()
-                                .enumerate()
-                                .map(|(i, view)| {
-                                    if nulls.as_ref().is_none_or(|n| n.is_set(i))
-                                        && !view.is_inline()
-                                    {
-                                        view.len as usize
-                                    } else {
-                                        0
-                                    }
-                                })
-                                .sum();
-                            views.len() * 16 + ool
-                        }
-                        FlatVector::Binary { views, nulls, .. } => {
-                            let ool: usize = views
-                                .as_slice()
-                                .iter()
-                                .enumerate()
-                                .map(|(i, view)| {
-                                    if nulls.as_ref().is_none_or(|n| n.is_set(i))
-                                        && !view.0.is_inline()
-                                    {
-                                        view.0.len as usize
-                                    } else {
-                                        0
-                                    }
-                                })
-                                .sum();
-                            views.len() * 16 + ool
-                        }
-                        FlatVector::Variant { slices, nulls, .. } => {
-                            let arena_live: usize = slices
-                                .as_slice()
-                                .iter()
-                                .enumerate()
-                                .map(|(i, s)| {
-                                    if nulls.as_ref().is_none_or(|n| n.is_set(i)) {
-                                        s.len as usize
-                                    } else {
-                                        0
-                                    }
-                                })
-                                .sum();
-                            slices.len() * 8 + arena_live
-                        }
-                    };
-                    nulls + data
-                }
+                Vector::Flat(_) => v.decoded_bytes(),
             }
         }
         let sel_bytes = self

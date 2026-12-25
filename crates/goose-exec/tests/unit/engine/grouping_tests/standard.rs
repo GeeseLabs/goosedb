@@ -65,11 +65,9 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            morsel_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_vector::IoError> {
-            self.inner.plan_morsels(projection, filters, morsel_size)
+            self.inner.plan_morsels(req)
         }
         fn read_morsel(
             &self,

@@ -133,7 +133,7 @@ pub(super) fn rewrite_file_cow(
     let pos_idx = write_schema.len() + 1;
     let src = compaction_src.with_row_locator_columns(&file_col, &pos_col)?;
 
-    let (morsels, _) = src.plan_morsels(None, &[], 8192)?;
+    let (morsels, _) = src.plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 8192))?;
     let write_schema_arc = Arc::new(write_schema.clone());
     let rel = format!(
         "data/dml-cow-{}-{}-{seq:05}.parquet",

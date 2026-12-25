@@ -185,9 +185,7 @@ mod simulated {
         }
         fn plan_morsels(
             &self,
-            _projection: Option<&[usize]>,
-            _filters: &[goose_ir::Expr],
-            _morsel_size: usize,
+            _req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
             Ok((vec![IoMorsel::custom(OneMorsel)], ScanPlanStats::default()))
         }
@@ -334,9 +332,7 @@ mod simulated {
         }
         fn plan_morsels(
             &self,
-            _projection: Option<&[usize]>,
-            _filters: &[goose_ir::Expr],
-            _morsel_size: usize,
+            _req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
             Ok((vec![IoMorsel::custom(OneMorsel)], ScanPlanStats::default()))
         }
@@ -518,9 +514,7 @@ mod simulated {
         }
         fn plan_morsels(
             &self,
-            _projection: Option<&[usize]>,
-            _filters: &[goose_ir::Expr],
-            _morsel_size: usize,
+            _req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
             Ok((Vec::new(), ScanPlanStats::default()))
         }

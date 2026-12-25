@@ -48,7 +48,13 @@ fn validates_virtual_mount_sources_and_scale() {
                     .map(goose_ir::stats::Estimate::costing_value),
                 Some(0)
             );
-            assert!(source.plan_morsels(None, &[], 1).unwrap().0.is_empty());
+            assert!(
+                source
+                    .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
+                    .unwrap()
+                    .0
+                    .is_empty()
+            );
         }
     }
 }
@@ -91,10 +97,23 @@ fn sample_projection_budgets_and_stage_roundtrip() {
         DEFAULT_SAMPLE_SEED,
     )
     .unwrap();
-    assert!(source.plan_morsels(Some(&[99]), &[], 64).is_err());
-    assert!(source.plan_morsels(None, &[], 1).unwrap().0.len() <= 4096);
+    assert!(
+        source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[99]), &[], 64))
+            .is_err()
+    );
+    assert!(
+        source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
+            .unwrap()
+            .0
+            .len()
+            <= 4096
+    );
 
-    let (morsels, _) = source.plan_morsels(Some(&[]), &[], 64).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[]), &[], 64))
+        .unwrap();
     let budget = ScanByteBudget::new(Some(0));
     {
         let _guard = budget.enter();
@@ -103,7 +122,9 @@ fn sample_projection_budgets_and_stage_roundtrip() {
         assert_eq!(rows[0].num_rows, 64);
         assert!(rows[0].columns.is_empty());
     }
-    let (morsels, _) = source.plan_morsels(Some(&[0]), &[], 7).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 7))
+        .unwrap();
     {
         let _guard = budget.enter();
         assert!(source.read_morsel(&morsels[2], 256).is_err());
@@ -119,7 +140,9 @@ fn sample_projection_budgets_and_stage_roundtrip() {
     assert_eq!(payload[0], STAGE_SCAN_FORMAT_VERSION);
     assert_eq!(payload[1], SAMPLE_STAGE_SCAN_KIND);
     let worker = decode_stage_source("orders", &payload).unwrap();
-    let (on_worker, _) = worker.plan_morsels(Some(&[0]), &[], 14).unwrap();
+    let (on_worker, _) = worker
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 14))
+        .unwrap();
     let expected = source.read_morsel(&morsels[2], 7).unwrap();
     let mut actual = Vec::new();
     worker
@@ -139,7 +162,9 @@ fn sample_projection_budgets_and_stage_roundtrip() {
 }
 
 fn metadata_rows(source: &SampleMetadataSource) -> Vec<Vec<goose_ir::ScalarValue>> {
-    let (morsels, _) = source.plan_morsels(None, &[], 5).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 5))
+        .unwrap();
     morsels
         .iter()
         .flat_map(|morsel| source.read_morsel(morsel, 3).unwrap())
@@ -204,14 +229,18 @@ fn metadata_preserves_order_and_projection_on_workers() {
             .map(goose_ir::stats::Estimate::costing_value),
         Some(30)
     );
-    let (morsels, _) = worker.plan_morsels(Some(&[1, 0]), &[], 100).unwrap();
+    let (morsels, _) = worker
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[1, 0]), &[], 100))
+        .unwrap();
     let rows = worker.read_morsel(&morsels[0], 100).unwrap();
     assert_eq!(rows[0].schema.field(0).name, "query_nr");
     assert_eq!(rows[0].columns[0].get_scalar(21).to_string(), "22");
     assert_eq!(rows[0].columns[0].get_scalar(22).to_string(), "1");
     assert_eq!(rows[0].columns[1].get_scalar(26).to_string(), "market");
 
-    let (morsels, _) = worker.plan_morsels(Some(&[]), &[], 100).unwrap();
+    let (morsels, _) = worker
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[]), &[], 100))
+        .unwrap();
     let budget = ScanByteBudget::new(Some(0));
     let _guard = budget.enter();
     let rows = worker.read_morsel(&morsels[0], 100).unwrap();

@@ -83,11 +83,11 @@ fn int_domain_maps_widths_logical_types_and_rejects_overflow() {
         .expect("i32 fits");
     assert!(matches!(
         i32_rf.kind,
-        RuntimeFilterKind::Int32 {
+        RuntimeFilterKind::Int {
+            width: IntFilterWidth::Int32,
             min: -5,
             max: 10,
-            exact_bitset: None,
-            bloom: None
+            membership: IntMembership::RangeOnly,
         }
     ));
     assert_eq!(i32_rf.logical_type(), None);
@@ -141,4 +141,28 @@ fn int_domain_maps_widths_logical_types_and_rejects_overflow() {
         RuntimeFilter::empty_for_type("i", &DataType::Int64).logical_type(),
         None
     );
+
+    // Int32/Date32 runtime filters must conservatively pass through non-null TimestampMicros
+    // values (both flat and constant/scalar) instead of comparing microseconds against i32 bounds,
+    // while Int64/TimestampMicros filters apply normally.
+    let ts_values = Vector::from_scalars(
+        &DataType::TimestampMicros,
+        &[
+            ScalarValue::TimestampMicros(1),
+            ScalarValue::TimestampMicros(1_000_000_000),
+            ScalarValue::Null(DataType::TimestampMicros),
+        ],
+    )
+    .unwrap();
+    let ts_const = Vector::new_constant(ScalarValue::TimestampMicros(1_000_000_000), 2);
+    assert_eq!(
+        date_rf.eval_on_vector(&ts_values, None).to_indices(),
+        vec![0, 1]
+    );
+    assert_eq!(
+        date_rf.eval_on_vector(&ts_const, None).to_indices(),
+        vec![0, 1]
+    );
+    assert_eq!(ts_rf.eval_on_vector(&ts_values, None).to_indices(), vec![0]);
+    assert!(ts_rf.eval_on_vector(&ts_const, None).is_empty_selection());
 }

@@ -491,7 +491,6 @@ mod spill_tests {
                         Vector::Flat(FlatVector::Boolean {
                             values: flags.freeze(),
                             nulls: None,
-                            len: 32,
                         }),
                         Vector::Flat(payload.finish()),
                         Vector::Flat(casts.finish()),

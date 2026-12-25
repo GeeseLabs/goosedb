@@ -100,7 +100,7 @@ fn stage_decode_enforces_worker_policy_before_calling_driver_and_prefers_worker_
             HttpUrlPolicy::default(),
         )
         .unwrap();
-        let result = provider.decode_stage_source("scan", &schema, &wire, vec![]);
+        let result = provider.decode_stage_source("scan", &schema, &wire, vec![], false);
         assert_eq!(result.err().unwrap().code, ErrorCode::AccessDenied);
     }
     let wire = encode_custom_stage_source(
@@ -112,11 +112,11 @@ fn stage_decode_enforces_worker_policy_before_calling_driver_and_prefers_worker_
     .unwrap();
     assert_eq!(local.0.load(Ordering::Relaxed), 0);
     assert_eq!(global.0.load(Ordering::Relaxed), 0);
-    let result = provider.decode_stage_source("scan", &schema, &wire, vec![]);
+    let result = provider.decode_stage_source("scan", &schema, &wire, vec![], false);
     assert_eq!(result.err().unwrap().code, ErrorCode::Cancelled);
     assert_eq!(local.0.load(Ordering::Relaxed), 1);
     assert_eq!(global.0.load(Ordering::Relaxed), 0);
-    let result = fallback_provider.decode_stage_source("scan", &schema, &wire, vec![]);
+    let result = fallback_provider.decode_stage_source("scan", &schema, &wire, vec![], false);
     assert_eq!(result.err().unwrap().code, ErrorCode::Cancelled);
     assert_eq!(global.0.load(Ordering::Relaxed), 1);
 }

@@ -149,12 +149,11 @@ fn nullif_validity_reads_sparse_dictionary_codes_with_bitmap_workspace() {
         let Vector::Flat(FlatVector::Boolean {
             values,
             nulls: None,
-            len,
         }) = &out
         else {
             panic!("expected a non-null Boolean vector");
         };
-        assert_eq!(*len, n);
+        assert_eq!(values.len(), n);
         for row in 0..n {
             assert_eq!(
                 values.is_set(row),
@@ -199,12 +198,11 @@ fn compiled_nullable_dictionary_equality_uses_two_bitmaps() {
         let Vector::Flat(FlatVector::Boolean {
             values,
             nulls: Some(valid),
-            len,
         }) = &out
         else {
             panic!("expected nullable Boolean result");
         };
-        assert_eq!(*len, n);
+        assert_eq!(values.len(), n);
         for row in [0, 1, 2, 3, n - 4, n - 3, n - 2, n - 1] {
             match row % 4 {
                 0 | 2 => assert!(!valid.is_set(row)),
@@ -265,12 +263,11 @@ fn compiled_masked_nullable_dictionary_equality_stays_within_two_bitmaps() {
         let Vector::Flat(FlatVector::Boolean {
             values,
             nulls: Some(valid),
-            len,
         }) = &out
         else {
             panic!("expected nullable Boolean result");
         };
-        assert_eq!(*len, n);
+        assert_eq!(values.len(), n);
         for row in [0, 1, 2, 3, 4, 5, 6, 7, n - 8, n - 7, n - 5, n - 3, n - 1] {
             if !active.is_selected(row) || matches!(row % 4, 0 | 2) {
                 assert!(!valid.is_set(row), "row {row} should be NULL");
@@ -309,12 +306,11 @@ fn compiled_large_dictionary_constant_equality_bounds_entry_scratch() {
         let Vector::Flat(FlatVector::Boolean {
             values,
             nulls: Some(valid),
-            len,
         }) = &out
         else {
             panic!("expected nullable Boolean result");
         };
-        assert_eq!(*len, n);
+        assert_eq!(values.len(), n);
         for row in [0, 1, 10, 11, dict_len - 1, dict_len, dict_len + 10, n - 1] {
             let code = row % dict_len;
             if code == 0 || code == dict_len - 1 {
@@ -354,12 +350,11 @@ fn compiled_large_dictionary_mixed_float_equality_bounds_scratch() {
         let Vector::Flat(FlatVector::Boolean {
             values,
             nulls: Some(valid),
-            len,
         }) = &out
         else {
             panic!("expected nullable Boolean result");
         };
-        assert_eq!(*len, n);
+        assert_eq!(values.len(), n);
         for row in [0, 1, 10, 11, dict_len - 1, dict_len, dict_len + 10, n - 1] {
             let code = row % dict_len;
             if code == 0 || code == dict_len - 1 {
@@ -400,12 +395,11 @@ fn masked_is_distinct_from_returns_flat_boolean_within_two_bitmaps() {
         let Vector::Flat(FlatVector::Boolean {
             values,
             nulls: Some(valid),
-            len,
         }) = &out
         else {
             panic!("expected flat Boolean result, got {out:?}");
         };
-        assert_eq!(*len, n);
+        assert_eq!(values.len(), n);
         for row in [0, 1, 2, 3, n - 2, n - 1] {
             if row % 2 == 0 {
                 assert!(valid.is_set(row), "active row {row} should be valid");
@@ -453,12 +447,11 @@ fn masked_is_distinct_from_returns_flat_boolean_within_two_bitmaps() {
         let Vector::Flat(FlatVector::Boolean {
             values,
             nulls: Some(valid),
-            len,
         }) = &out
         else {
             panic!("expected flat Boolean result");
         };
-        assert_eq!(*len, n);
+        assert_eq!(values.len(), n);
         for row in [0, 1, 2, 3, 4, 6, n - 4, n - 2, n - 1] {
             if row % 2 != 0 {
                 assert!(!valid.is_set(row), "inactive row {row} should be NULL");
@@ -656,7 +649,6 @@ fn dictionary_bitwise_nested_logical_decimal_and_masked_constant_admission() {
             values: Arc::new(FlatVector::Boolean {
                 values: Bitmap::from_bools(&[false, true]),
                 nulls: None,
-                len: 2,
             }),
             indices: AlignedBuffer::from_fn(rows, |i| (i % 2) as u32),
             nulls: None,
@@ -1713,7 +1705,6 @@ fn round27_guard_skips_settled_rows_and_admits_live_dictionary_decodes() {
         let flags = Vector::Flat(FlatVector::Boolean {
             values: Bitmap::from_bools(&[flag, flag]),
             nulls: None,
-            len: 2,
         });
         let batch = input(vec![
             ("flag", repeated(repeated(flags, 4), n)),
@@ -1902,7 +1893,6 @@ fn round27_filter_checks_only_referenced_input_bitmaps() {
     let flags = Vector::Flat(FlatVector::Boolean {
         values: mask.bitmap().unwrap().clone(),
         nulls: None,
-        len: n,
     });
     let batch = input(vec![("s", strings), ("flag", flags)]);
     let frame = eval::Frame {
@@ -1931,7 +1921,6 @@ fn round27_boolean_nullif_borrows_keep_mask_without_codes() {
     let flags = Vector::Flat(FlatVector::Boolean {
         values: every(n, 2).into_bitmap(),
         nulls: None,
-        len: n,
     });
     let batch = input(vec![("b", flags)]);
     for left in [

@@ -587,12 +587,11 @@ impl TableSource for BcolSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        _morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        let projection =
-            projection.map_or_else(|| (0..self.schema.len()).collect(), <[usize]>::to_vec);
+        let projection = req
+            .projection
+            .map_or_else(|| (0..self.schema.len()).collect(), <[usize]>::to_vec);
         let mut stats = ScanPlanStats {
             total_files: 1,
             total_row_groups: self.groups.len(),
@@ -600,7 +599,7 @@ impl TableSource for BcolSource {
         };
         let mut morsels = Vec::new();
         for group in &self.groups {
-            if self.prunes(group, filters) {
+            if self.prunes(group, req.filters) {
                 stats.pruned_row_groups += 1;
                 continue;
             }
@@ -781,15 +780,12 @@ impl TableSource for BcolDirectory {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let mut morsels = Vec::new();
         let mut stats = ScanPlanStats::default();
         for (file, source) in self.files.iter().enumerate() {
-            let (file_morsels, file_stats) =
-                source.plan_morsels(projection, filters, morsel_size)?;
+            let (file_morsels, file_stats) = source.plan_morsels(req)?;
             stats.total_files += file_stats.total_files;
             stats.pruned_files += file_stats.pruned_files;
             stats.total_row_groups += file_stats.total_row_groups;

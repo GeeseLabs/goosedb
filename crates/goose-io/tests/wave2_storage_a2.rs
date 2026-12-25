@@ -232,7 +232,13 @@ fn exact_bounds_and_nullable_constant_sum_read_only_page_indexes() {
         GooseFile::open_location(path.to_str().unwrap(), StorageCredentials::default()).unwrap();
     let read = |aggs: Vec<ScanAggSpec>, width: usize| {
         let src = db.open_table("t");
-        let (morsels, _) = src.plan_morsels(Some(&[0, 1]), &[], n as usize).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[0, 1]),
+                &[],
+                n as usize,
+            ))
+            .unwrap();
         let schema = Arc::new(Schema::new(
             (0..width)
                 .map(|i| Field::new(format!("p{i}"), DataType::Int64, true))

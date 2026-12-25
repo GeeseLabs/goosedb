@@ -210,9 +210,7 @@ impl TableSource for StatsTable {
 
     fn plan_morsels(
         &self,
-        _: Option<&[usize]>,
-        _: &[Expr],
-        _: usize,
+        _: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         panic!("planning attempted to scan {}", self.name)
     }

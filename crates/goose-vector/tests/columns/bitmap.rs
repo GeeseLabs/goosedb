@@ -94,9 +94,8 @@ fn selectivity_vector_u16_indices_and_bitmap_interoperate() {
     assert_eq!(idx_a, bm_a);
     assert_eq!(idx_a.active_count(), 5);
     assert_eq!(bm_a.active_count(), 5);
-    assert_eq!(idx_a.as_u16_indices(), Some(&[1u16, 4, 10, 42, 99][..]));
-    assert_eq!(bm_a.as_u16_indices(), Some(&[1u16, 4, 10, 42, 99][..]));
     assert_eq!(idx_a.to_indices(), vec![1u32, 4, 10, 42, 99]);
+    assert_eq!(bm_a.to_indices(), vec![1u32, 4, 10, 42, 99]);
     assert_eq!(
         idx_a.iter_selected().collect::<Vec<_>>(),
         vec![1, 4, 10, 42, 99]
@@ -112,11 +111,10 @@ fn selectivity_vector_u16_indices_and_bitmap_interoperate() {
     assert_eq!(allocs, 0);
     assert!(empty.is_empty_selection());
     assert_eq!(empty.active_count(), 0);
-    assert_eq!(empty.as_u16_indices(), Some(&[][..]));
+    assert!(empty.to_indices().is_empty());
 
     let all = SelectivityVector::from_sorted_u32_indices(4, &[0, 1, 2, 3]);
     assert!(all.is_all_selected());
-    assert_eq!(all.as_u16_indices(), None);
     assert_eq!(all.bitmap(), None);
 
     // Intersect, union, difference, and slice match across u16 and Bitmap.
@@ -129,32 +127,22 @@ fn selectivity_vector_u16_indices_and_bitmap_interoperate() {
 
     assert_eq!(idx_a.intersect(&idx_b), bm_a.intersect(&bm_b));
     assert_eq!(idx_a.intersect(&bm_b), bm_a.intersect(&idx_b));
-    assert_eq!(
-        idx_a.intersect(&idx_b).as_u16_indices(),
-        Some(&[4u16, 10, 99][..])
-    );
+    assert_eq!(idx_a.intersect(&idx_b).to_indices(), vec![4u32, 10, 99]);
     assert_eq!(idx_a.union(&idx_b), bm_a.union(&bm_b));
     assert_eq!(
-        idx_a.union(&idx_b).as_u16_indices(),
-        Some(&[1u16, 4, 10, 42, 50, 99][..])
+        idx_a.union(&idx_b).to_indices(),
+        vec![1u32, 4, 10, 42, 50, 99]
     );
     assert_eq!(idx_a.difference(&idx_b), bm_a.difference(&bm_b));
     assert_eq!(idx_a.difference(&bm_b), bm_a.difference(&idx_b));
-    assert_eq!(
-        idx_a.difference(&idx_b).as_u16_indices(),
-        Some(&[1u16, 42][..])
-    );
+    assert_eq!(idx_a.difference(&idx_b).to_indices(), vec![1u32, 42]);
     assert_eq!(idx_a.slice(4, 40), bm_a.slice(4, 40));
-    assert_eq!(
-        idx_a.slice(4, 40).as_u16_indices(),
-        Some(&[0u16, 6, 38][..])
-    );
+    assert_eq!(idx_a.slice(4, 40).to_indices(), vec![0u32, 6, 38]);
 
     // Max u16 boundary (65_536) uses u16 indices; > 65_536 falls back to Bitmap.
     let max_u16 = SelectivityVector::from_sorted_u32_indices(MAX_U16_SELECTION_LEN, &[0, 65_535]);
-    assert_eq!(max_u16.as_u16_indices(), Some(&[0u16, 65_535][..]));
+    assert_eq!(max_u16.to_indices(), vec![0u32, 65_535]);
     let large = SelectivityVector::from_sorted_u32_indices(70_000, &[0, 69_999]);
-    assert_eq!(large.as_u16_indices(), None);
     assert_eq!(large.active_count(), 2);
     assert_eq!(large.to_indices(), vec![0u32, 69_999]);
 

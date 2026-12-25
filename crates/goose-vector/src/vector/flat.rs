@@ -34,7 +34,6 @@ pub enum FlatVector {
     Boolean {
         values: Bitmap,
         nulls: Option<Bitmap>,
-        len: usize,
     },
     Int32 {
         values: AlignedBuffer<i32>,
@@ -142,27 +141,30 @@ fn sparse_live_bytes<T>(
     }
 }
 
-/// Repacks out-of-line UTF-8 string slabs when retained slab memory exceeds 64 KiB and live
-/// referenced out-of-line bytes account for less than 25% of the retained slab bytes.
-pub(crate) fn repack_sparse_utf8_opt(
-    views: &AlignedBuffer<StringView>,
+/// Repacks out-of-line `StringView`/`BinaryView` slabs when retained slab memory exceeds 64 KiB
+/// and live referenced out-of-line bytes account for less than 25% of the retained slab bytes.
+fn repack_sparse_byte_views_opt<V>(
+    views: &AlignedBuffer<V>,
     buffers: &Arc<Vec<StringBuffer>>,
     nulls: Option<&Bitmap>,
-) -> Option<FlatVector> {
+    as_view: impl Fn(&V) -> &StringView,
+    wrap_empty: impl FnOnce(AlignedBuffer<V>, Arc<Vec<StringBuffer>>, Option<Bitmap>) -> FlatVector,
+    mut repack_live: impl FnMut(&[V], usize) -> Option<FlatVector>,
+) -> Option<FlatVector>
+where
+    V: Copy + Default + Send + Sync + 'static,
+{
     let total_slab_bytes: usize = buffers.iter().map(|b| b.len()).sum();
     let slice = views.as_slice();
     let live_ool_bytes = sparse_live_bytes(slice, total_slab_bytes, nulls, 4, |v| {
-        if v.is_inline() { 0 } else { v.len as usize }
+        let sv = as_view(v);
+        if sv.is_inline() { 0 } else { sv.len as usize }
     })?;
     if live_ool_bytes == 0 {
         let clean_views = if let Some(n) = nulls {
             let mut out = MutableBuffer::with_capacity(slice.len());
             for (i, view) in slice.iter().enumerate() {
-                out.push(if n.is_set(i) {
-                    *view
-                } else {
-                    StringView::default()
-                });
+                out.push(if n.is_set(i) { *view } else { V::default() });
             }
             out.freeze()
         } else {
@@ -170,25 +172,47 @@ pub(crate) fn repack_sparse_utf8_opt(
                 .shrink_if_sparse(SPARSE_REPACK_MIN_BYTES)
                 .unwrap_or_else(|| views.clone())
         };
-        return Some(FlatVector::Utf8 {
-            views: clean_views,
-            buffers: Arc::new(Vec::new()),
-            nulls: nulls
+        return Some(wrap_empty(
+            clean_views,
+            Arc::new(Vec::new()),
+            nulls
                 .and_then(|n| n.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES))
                 .or_else(|| nulls.cloned()),
-        });
+        ));
     }
-    let mut builder = StringViewBuilder::with_capacity_and_bytes(slice.len(), live_ool_bytes);
-    for (i, view) in slice.iter().enumerate() {
-        if nulls.is_some_and(|n| !n.is_set(i)) {
-            builder.append_null();
-        } else {
-            builder
-                .try_append_str(view.try_as_str(buffers).ok()?)
-                .ok()?;
-        }
-    }
-    Some(builder.finish())
+    repack_live(slice, live_ool_bytes)
+}
+
+pub(crate) fn repack_sparse_utf8_opt(
+    views: &AlignedBuffer<StringView>,
+    buffers: &Arc<Vec<StringBuffer>>,
+    nulls: Option<&Bitmap>,
+) -> Option<FlatVector> {
+    repack_sparse_byte_views_opt(
+        views,
+        buffers,
+        nulls,
+        |v| v,
+        |views, buffers, nulls| FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+        },
+        |slice, live_ool_bytes| {
+            let mut builder =
+                StringViewBuilder::with_capacity_and_bytes(slice.len(), live_ool_bytes);
+            for (i, view) in slice.iter().enumerate() {
+                if nulls.is_some_and(|n| !n.is_set(i)) {
+                    builder.append_null();
+                } else {
+                    builder
+                        .try_append_str(view.try_as_str(buffers).ok()?)
+                        .ok()?;
+                }
+            }
+            Some(builder.finish())
+        },
+    )
 }
 
 pub(crate) fn repack_sparse_utf8(
@@ -208,23 +232,29 @@ fn repack_sparse_binary_opt(
     buffers: &Arc<Vec<StringBuffer>>,
     nulls: Option<&Bitmap>,
 ) -> Option<FlatVector> {
-    let total_bytes = buffers.iter().map(|b| b.len()).sum();
-    let live_bytes = sparse_live_bytes(views.as_slice(), total_bytes, nulls, 4, |view| {
-        if view.0.is_inline() {
-            0
-        } else {
-            view.0.len as usize
-        }
-    })?;
-    let mut builder = BinaryViewBuilder::with_capacity_and_bytes(views.len(), live_bytes);
-    for (row, view) in views.iter().enumerate() {
-        if nulls.is_some_and(|n| !n.is_set(row)) {
-            builder.append_null();
-        } else {
-            builder.try_append(view.0.as_bytes(buffers)).ok()?;
-        }
-    }
-    Some(builder.finish())
+    repack_sparse_byte_views_opt(
+        views,
+        buffers,
+        nulls,
+        |v| &v.0,
+        |views, buffers, nulls| FlatVector::Binary {
+            views,
+            buffers,
+            nulls,
+        },
+        |slice, live_ool_bytes| {
+            let mut builder =
+                BinaryViewBuilder::with_capacity_and_bytes(slice.len(), live_ool_bytes);
+            for (row, view) in slice.iter().enumerate() {
+                if nulls.is_some_and(|n| !n.is_set(row)) {
+                    builder.append_null();
+                } else {
+                    builder.try_append(view.0.as_bytes(buffers)).ok()?;
+                }
+            }
+            Some(builder.finish())
+        },
+    )
 }
 
 /// Repacks sparse `Variant` arenas when retained arena memory exceeds 64 KiB and live bytes account
@@ -281,39 +311,7 @@ pub(crate) fn take_aligned<T: Copy + Default + Send + Sync + 'static>(
 
 impl FlatVector {
     pub fn visit_allocations(&self, visit: &mut impl FnMut(usize, usize)) {
-        self.visit_backing::<false>(visit);
-    }
-
-    pub(crate) fn visit_backing<const EXCLUSIVE: bool>(
-        &self,
-        visit: &mut impl FnMut(usize, usize),
-    ) {
-        if let Some(n) = self.nulls() {
-            n.visit_backing::<EXCLUSIVE>(visit);
-        }
-        crate::match_primitive_types!(|Kind, Prim| {
-            match self {
-                #(FlatVector::Kind { values, .. } => values.visit_backing::<EXCLUSIVE>(visit),)*
-                FlatVector::Boolean { values, .. } => values.visit_backing::<EXCLUSIVE>(visit),
-                FlatVector::Decimal128 { values, .. } => values.visit_backing::<EXCLUSIVE>(visit),
-                FlatVector::Utf8 { views, buffers, .. } => {
-                    views.visit_backing::<EXCLUSIVE>(visit);
-                    if !EXCLUSIVE || Arc::strong_count(buffers) == 1 { for b in buffers.iter() {
-                        b.visit_backing::<EXCLUSIVE>(visit);
-                    }}
-                }
-                FlatVector::Binary { views, buffers, .. } => {
-                    views.visit_backing::<EXCLUSIVE>(visit);
-                    if !EXCLUSIVE || Arc::strong_count(buffers) == 1 { for b in buffers.iter() {
-                        b.visit_backing::<EXCLUSIVE>(visit);
-                    }}
-                }
-                FlatVector::Variant { slices, arena, .. } => {
-                    slices.visit_backing::<EXCLUSIVE>(visit);
-                    arena.visit_backing::<EXCLUSIVE>(visit);
-                }
-            }
-        })
+        self.visit_backing_classified(false, &mut |id, bytes, _| visit(id, bytes));
     }
 
     pub(crate) fn visit_backing_classified(
@@ -364,13 +362,12 @@ impl FlatVector {
                         nulls: n.unwrap_or_else(|| nulls.clone()),
                     })
                 })*
-                FlatVector::Boolean { values, nulls, len } => {
+                FlatVector::Boolean { values, nulls } => {
                     let v = values.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
                     let n = shrink_nulls(nulls);
                     (v.is_some() || n.is_some()).then(|| FlatVector::Boolean {
                         values: v.unwrap_or_else(|| values.clone()),
                         nulls: n.unwrap_or_else(|| nulls.clone()),
-                        len: *len,
                     })
                 }
                 FlatVector::Decimal128 {
@@ -443,7 +440,7 @@ impl FlatVector {
         crate::match_primitive_types!(|Kind, Prim| {
             match self {
                 #(FlatVector::Kind { values, .. } => values.len(),)*
-                FlatVector::Boolean { len, .. } => *len,
+                FlatVector::Boolean { values, .. } => values.len(),
                 FlatVector::Decimal128 { values, .. } => values.len(),
                 FlatVector::Utf8 { views, .. } => views.len(),
                 FlatVector::Binary { views, .. } => views.len(),
@@ -590,10 +587,9 @@ impl FlatVector {
         macroweave::splice!(
             Kind in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, Date32, TimestampMicros] {
                 match self {
-                    FlatVector::Boolean { values, nulls, .. } => FlatVector::Boolean {
+                    FlatVector::Boolean { values, nulls } => FlatVector::Boolean {
                         values: values.slice(offset, len),
                         nulls: nulls.as_ref().map(|n| n.slice(offset, len)),
-                        len,
                     },
                     #(
                         FlatVector::Kind { values, nulls } => FlatVector::Kind {
@@ -660,11 +656,12 @@ impl FlatVector {
         macroweave::splice!(
             Kind in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, Date32, TimestampMicros] {
                 match self {
-                    FlatVector::Boolean { values, len, .. } => {
+                    FlatVector::Boolean { values, .. } => {
+                        let len = values.len();
                         let mut mb = MutableBitmap::with_capacity(indices.len());
                         for &i in indices {
                             assert!(
-                                (i as usize) < *len,
+                                (i as usize) < len,
                                 "Boolean gather index {i} out of bounds"
                             );
                             mb.push(values.is_set(i as usize));
@@ -672,7 +669,6 @@ impl FlatVector {
                         FlatVector::Boolean {
                             values: mb.freeze(),
                             nulls,
-                            len: indices.len(),
                         }
                     }
                     #(

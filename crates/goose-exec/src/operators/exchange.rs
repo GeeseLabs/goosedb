@@ -593,7 +593,7 @@ pub fn scatter(
             let column = if let Some(rows) = &selected {
                 gathered = if pool.is_some() && prepaid == 0 {
                     column
-                        .gather_with_indices(rows, &mut None)
+                        .gather_with_indices(rows)
                         .map_err(ExecError::from_vector)?
                 } else {
                     column.take_shared(rows)

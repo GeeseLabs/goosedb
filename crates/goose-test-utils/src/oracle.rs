@@ -72,7 +72,11 @@ pub fn eval_oracle(
                 .clone()
                 .unwrap_or_else(|| (0..spec.schema.len()).collect());
             let (morsels, _) = ts
-                .plan_morsels(Some(&projection), &[], 65_536)
+                .plan_morsels(goose_vector::ScanPlanRequest::new(
+                    Some(&projection),
+                    &[],
+                    65_536,
+                ))
                 .map_err(TestUtilError::from_io)?;
             let mut rows = Vec::new();
             for m in &morsels {

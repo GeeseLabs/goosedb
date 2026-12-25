@@ -973,7 +973,6 @@ fn decode_int_range_col(
             Ok(Vector::Flat(FlatVector::Boolean {
                 values: vals.freeze(),
                 nulls: has_null.then(|| nulls.freeze()),
-                len,
             }))
         }
         DataType::Int8 => decode_prim!(Int8, i8),

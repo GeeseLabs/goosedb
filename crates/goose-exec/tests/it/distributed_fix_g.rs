@@ -378,11 +378,9 @@ impl TableSource for ReorderingStageSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[goose_ir::Expr],
-        batch_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats), IoError> {
-        self.inner.plan_morsels(projection, filters, batch_size)
+        self.inner.plan_morsels(req)
     }
 
     fn read_morsel(
@@ -425,11 +423,9 @@ impl TableSource for MultiBatchMorselSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[goose_ir::Expr],
-        batch_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats), IoError> {
-        self.inner.plan_morsels(projection, filters, batch_size)
+        self.inner.plan_morsels(req)
     }
 
     fn read_morsel(
@@ -466,8 +462,10 @@ impl SinkRuntime for ReplayReorderingProvider {
         &self,
         shuffle_uri: &str,
         credentials: Vec<WireGrantEntry>,
+        cancelled: Option<Arc<AtomicBool>>,
     ) -> exn::Result<Option<Arc<dyn ShuffleStore>>, IoError> {
-        self.inner.open_shuffle_store(shuffle_uri, credentials)
+        self.inner
+            .open_shuffle_store(shuffle_uri, credentials, cancelled)
     }
 
     fn new_run_id(&self) -> String {
@@ -530,25 +528,7 @@ impl WorkerStorageProvider for ReplayReorderingProvider {
         schema: &Schema,
         payload: &[u8],
         credentials: Vec<WireGrantEntry>,
-    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
-        if payload == b"fix_g_reordering_skew" {
-            return Ok(Arc::new(MemoryTableSource::new(
-                name,
-                schema.clone(),
-                self.sorted_batches.clone(),
-            )));
-        }
-        self.inner
-            .decode_stage_source(name, schema, payload, credentials)
-    }
-
-    fn decode_stage_source_for_attempt(
-        &self,
         replay_off_owner: bool,
-        name: &str,
-        schema: &Schema,
-        payload: &[u8],
-        credentials: Vec<WireGrantEntry>,
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
         if payload == b"fix_g_reordering_skew" {
             if replay_off_owner {
@@ -568,13 +548,8 @@ impl WorkerStorageProvider for ReplayReorderingProvider {
                 self.sorted_batches.clone(),
             )));
         }
-        self.inner.decode_stage_source_for_attempt(
-            replay_off_owner,
-            name,
-            schema,
-            payload,
-            credentials,
-        )
+        self.inner
+            .decode_stage_source(name, schema, payload, credentials, replay_off_owner)
     }
 
     fn execute_compaction_task_json(&self, task_json: &[u8]) -> exn::Result<Vec<u8>, IoError> {
@@ -897,6 +872,7 @@ impl SinkRuntime for NoCleanupSinkRuntime {
         &self,
         _shuffle_uri: &str,
         _credentials: Vec<WireGrantEntry>,
+        _cancelled: Option<Arc<AtomicBool>>,
     ) -> exn::Result<Option<Arc<dyn ShuffleStore>>, IoError> {
         Ok(None)
     }

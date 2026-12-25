@@ -36,7 +36,9 @@ fn v2_page_level_zone_map_pruning_skips_pages_and_saves_bytes() {
 
     // Full scan baseline.
     let src_full = db.open_table("t");
-    let (m_full, _) = src_full.plan_morsels(None, &[], 4096).unwrap();
+    let (m_full, _) = src_full
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
+        .unwrap();
     assert_eq!(m_full.len(), 1);
     let full_rows: usize = m_full
         .iter()
@@ -52,7 +54,11 @@ fn v2_page_level_zone_map_pruning_skips_pages_and_saves_bytes() {
     let src_sel = db.open_table("t");
     let filter = goose_ir::col("k").lt(Expr::Literal(ScalarValue::Int64(1000)));
     let (m_sel, _) = src_sel
-        .plan_morsels(None, std::slice::from_ref(&filter), 4096)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            std::slice::from_ref(&filter),
+            4096,
+        ))
         .unwrap();
     let sel_rows: usize = m_sel
         .iter()
@@ -121,7 +127,11 @@ fn v2_fsst_encoded_domain_eq_and_prefix_like_pushdown() {
     let src_eq = db.open_table("web");
     let eq_filter = goose_ir::col("url").eq(Expr::Literal(ScalarValue::Utf8(target_str.clone())));
     let (m_eq, _) = src_eq
-        .plan_morsels(None, std::slice::from_ref(&eq_filter), 4096)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            std::slice::from_ref(&eq_filter),
+            4096,
+        ))
         .unwrap();
     let eq_batches: Vec<RowVector> = m_eq
         .iter()
@@ -149,7 +159,11 @@ fn v2_fsst_encoded_domain_eq_and_prefix_like_pushdown() {
         data_type: DataType::Boolean,
     };
     let (m_pfx, _) = src_pfx
-        .plan_morsels(Some(&[0]), std::slice::from_ref(&pfx_filter), 4096)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0]),
+            std::slice::from_ref(&pfx_filter),
+            4096,
+        ))
         .unwrap();
     let pfx_count: usize = m_pfx
         .iter()
@@ -189,7 +203,11 @@ fn v2_dict_bitpack_predicate_and_page_crc_corruption() {
     let src = db.open_table("d");
     let filter = goose_ir::col("flag").eq(Expr::Literal(ScalarValue::Utf8("RAIL".into())));
     let (morsels, _) = src
-        .plan_morsels(None, std::slice::from_ref(&filter), 4096)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            std::slice::from_ref(&filter),
+            4096,
+        ))
         .unwrap();
     let rows: usize = morsels
         .iter()
@@ -204,7 +222,9 @@ fn v2_dict_bitpack_predicate_and_page_crc_corruption() {
     raw[page_off] ^= 0x40;
     std::fs::write(&path, raw).unwrap();
     let corrupted = inspect(&path).open_table("d");
-    let (morsels, _) = corrupted.plan_morsels(None, &[], 4096).unwrap();
+    let (morsels, _) = corrupted
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
+        .unwrap();
     let err = corrupted.read_morsel(&morsels[0], 4096).unwrap_err();
     assert_eq!(err.code, ErrorCode::DataCorruption);
     assert!(err.message.contains("checksum"));
@@ -230,7 +250,9 @@ fn v2_full_range_uint64_round_trips_through_plain_pages() {
     write_single(&path, &schema, std::slice::from_ref(&data));
     let src = inspect(&path).open_table("t");
     let collect = |filters: &[Expr]| {
-        let (morsels, _) = src.plan_morsels(None, filters, 4096).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, filters, 4096))
+            .unwrap();
         let mut rows = Vec::new();
         for m in &morsels {
             for b in src.read_morsel(m, 4096).unwrap() {
@@ -587,7 +609,9 @@ fn mixed_stripe_filter_on_non_paged_column_returns_matching_rows() {
 
     let src = inspect(&path).open_table("data");
     let filter = goose_ir::col("k").eq(Expr::Literal(ScalarValue::Int64(4_500)));
-    let (morsels, _) = src.plan_morsels(None, &[filter], 4096).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[filter], 4096))
+        .unwrap();
     let rows: Vec<RowVector> = morsels
         .iter()
         .flat_map(|m| src.read_morsel(m, 4096).unwrap())
@@ -638,7 +662,9 @@ fn table_level_hll_merges_accurately_across_stripes_and_timestamps_store_nanos()
 
     let target_ts = 1_700_000_000_000_000i64 + 19_999 * 100;
     let filter = goose_ir::col("ts").eq(Expr::Literal(ScalarValue::TimestampMicros(target_ts)));
-    let (morsels, _) = src.plan_morsels(None, &[filter], 4096).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[filter], 4096))
+        .unwrap();
     let matched: usize = morsels
         .iter()
         .flat_map(|m| src.read_morsel(m, 4096).unwrap())

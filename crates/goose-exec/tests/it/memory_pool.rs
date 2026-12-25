@@ -777,9 +777,7 @@ impl TableSource for CountedRange {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[goose_ir::Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<
         (Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats),
         goose_vector::IoError,
@@ -794,7 +792,7 @@ impl TableSource for CountedRange {
                 "previous branch still pins the query pool"
             );
         }
-        self.source.plan_morsels(projection, filters, morsel_size)
+        self.source.plan_morsels(req)
     }
 
     fn read_morsel(
@@ -2590,10 +2588,14 @@ fn one_large_scan_lends_unread_ranges_and_limits_retain_one_owner() {
         )],
     );
     let source = &catalog["ranges"];
-    let (empty, _) = source.plan_morsels(Some(&[]), &[], ROWS).unwrap();
+    let (empty, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[]), &[], ROWS))
+        .unwrap();
     assert_eq!(source.scan_tail_rows(&empty[0]), 0);
     assert!(source.split_scan_tail(&empty[0], 0).unwrap().is_none());
-    let (singles, _) = source.plan_morsels(None, &[], 1).unwrap();
+    let (singles, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
+        .unwrap();
     assert!(source.split_scan_tail(&singles[0], 0).unwrap().is_none());
     let mut cfg = ExecutionConfig::default()
         .with_num_drivers(4)
@@ -2673,11 +2675,9 @@ fn abandoned_tail_queues_stop_peers_and_release_prepaid_memory() {
         }
         fn plan_morsels(
             &self,
-            p: Option<&[usize]>,
-            f: &[goose_ir::Expr],
-            n: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-            self.inner.plan_morsels(p, f, n)
+            self.inner.plan_morsels(req)
         }
         fn scan_tail_rows(&self, m: &IoMorsel) -> usize {
             self.inner.scan_tail_rows(m)

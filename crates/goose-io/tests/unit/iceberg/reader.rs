@@ -105,7 +105,11 @@ fn manifest_nan_counts_preserve_matching_files() {
         let files = table.try_data_files().unwrap();
         assert_eq!(files[0].nan_value_counts[&1], n);
         let (parts, stats) = table
-            .plan_morsels(None, &[col("x").gt(lit(2.0f64))], 1024)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                None,
+                &[col("x").gt(lit(2.0f64))],
+                1024,
+            ))
             .unwrap();
         assert_eq!(parts.is_empty(), n == 0);
         assert_eq!(stats.pruned_files, usize::from(n == 0));
@@ -226,7 +230,9 @@ fn day_int_and_date_manifests_share_bounds_and_delete_keys() {
     let filter = |day| [col("d").eq(lit(ScalarValue::Date32(day)))];
     let check_rows = |src: &IcebergTableSource| {
         for day in [-2, 7] {
-            let (parts, stats) = src.plan_morsels(None, &filter(day), 1024).unwrap();
+            let (parts, stats) = src
+                .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filter(day), 1024))
+                .unwrap();
             assert_eq!(stats.pruned_files, 1);
             assert_eq!(parts.len(), 1);
             let rows: Vec<_> = src
@@ -329,7 +335,7 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
             goose_io::credentials::StorageCredentials::default().with_location_policy(data_only),
         );
     let denied = restricted
-        .plan_morsels(None, &[], 1024)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
         .expect_err("manifest outside the allowed root");
     assert_eq!(denied.code, goose_ir::ErrorCode::AccessDenied);
     assert!(
@@ -358,7 +364,9 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     assert_eq!(src.loaded_manifest_count(), 1);
     assert_eq!(src.loaded_delete_file_count(), 0);
     assert_eq!(src.parquet_footer_reads(), 0);
-    let (morsels, stats) = src.plan_morsels(None, &eu_filter, 1024).unwrap();
+    let (morsels, stats) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &eu_filter, 1024))
+        .unwrap();
     assert_eq!(stats.pruned_files, 1);
     assert_eq!(morsels.len(), 1);
     assert_eq!(src.loaded_manifest_count(), 1);
@@ -393,14 +401,18 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     assert_eq!(worker.integer_bounds("id"), None);
 
     // Repeat query on 'eu': must reuse the cached Parquet footer (zero new footer reads).
-    let (morsels2, _) = src.plan_morsels(None, &eu_filter, 1024).unwrap();
+    let (morsels2, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &eu_filter, 1024))
+        .unwrap();
     assert_eq!(morsels2.len(), 1);
     assert_eq!(src.parquet_footer_reads(), 1);
 
     // Now query region = 'us': lazily loads the 'us' data manifest, 'us' delete manifest,
     // and the 'us' Puffin DV, filtering out deleted row id=2!
     let us_filter = vec![col("region").eq(lit("us"))];
-    let (us_morsels, us_stats) = src.plan_morsels(None, &us_filter, 1024).unwrap();
+    let (us_morsels, us_stats) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &us_filter, 1024))
+        .unwrap();
     assert_eq!(us_stats.pruned_files, 1);
     assert_eq!(src.loaded_delete_file_count(), 1);
     assert_eq!(src.parquet_footer_reads(), 2);
@@ -711,11 +723,11 @@ fn page_candidates_keep_physical_offsets_for_identity_and_reordered_files() {
         writer.close().unwrap();
         let source = IcebergTableSource::open("t", &dir, None).unwrap();
         let (splits, _) = source
-            .plan_morsels(
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
                 None,
                 &[col("id").gte(lit(24_i64)), col("id").lt(lit(28_i64))],
                 3,
-            )
+            ))
             .unwrap();
         assert_eq!(splits.len(), 3);
         let actual = splits
@@ -775,7 +787,10 @@ fn surviving_groups_bound_split_size_and_preserve_delete_positions() {
     assert!(tail_bytes < direct.estimated_scan_input_bytes(None, &[]).unwrap());
     for (drivers, minimum, expected_splits) in [(3, 0, 6), (4, 0, 12), (2, 48, 4), (1, 48, 2)] {
         let (tasks, stats) = source
-            .plan_morsels_for_drivers(None, &[col("id").gte(lit(minimum))], &[], 8, drivers)
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(None, &[col("id").gte(lit(minimum))], 8)
+                    .with_drivers(drivers),
+            )
             .unwrap();
         assert_eq!(tasks.len(), expected_splits);
         if minimum == 48 {
@@ -858,7 +873,13 @@ fn parquet_replay_follows_storage_and_column_statistics() {
     ))));
     for (source, local) in [(&local, true), (&replay, true), (&remote, false)] {
         assert_eq!(source.host_page_cache(), local);
-        let (splits, _) = source.plan_morsels(Some(&[2, 0, 1]), &[], 1024).unwrap();
+        let (splits, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[2, 0, 1]),
+                &[],
+                1024,
+            ))
+            .unwrap();
         let first = &splits[0];
         assert_eq!(source.replayable_integer_bounds(first, 0), None);
         assert_eq!(
@@ -947,13 +968,21 @@ fn parquet_tail_preserves_unread_rows_bounds_and_deletes() {
         }
         writer.close().unwrap();
         let source = IcebergTableSource::open("t", dir.path(), None).unwrap();
-        let (keys, _) = source.plan_morsels(Some(&[1]), &[], 64).unwrap();
+        let (keys, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[1]), &[], 64))
+            .unwrap();
         assert_eq!(
             source.replayable_integer_bounds(&keys[1], 0),
             Some((1064, 1127))
         );
         let projection = if evolved { &[2, 0][..] } else { &[0][..] };
-        let (splits, _) = source.plan_morsels(Some(projection), &[], 23).unwrap();
+        let (splits, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(projection),
+                &[],
+                23,
+            ))
+            .unwrap();
         // The second range of the second group starts 23 rows into that group.
         let mut split = splits[4].clone();
         if evolved {
@@ -1193,7 +1222,11 @@ fn same_file_planned_compressed_bytes_include_filter_only_leaves() {
     for source in [&direct as &dyn TableSource, &snapshot] {
         for (projection, filters, inputs) in cases {
             let bytes = chunks(inputs);
-            let (ranges, stats) = source.plan_morsels(projection, filters, 1024).unwrap();
+            let (ranges, stats) = source
+                .plan_morsels(goose_vector::ScanPlanRequest::new(
+                    projection, filters, 1024,
+                ))
+                .unwrap();
             assert_eq!(ranges.len(), 2);
             assert_eq!(
                 ranges
@@ -1219,7 +1252,11 @@ fn same_file_planned_compressed_bytes_include_filter_only_leaves() {
     // the projection. The ticket covers all live row groups in this scan.
     for projection in [&[1][..], &[0, 1, 2][..]] {
         let (morsels, stats) = remote
-            .plan_morsels(Some(projection), &residual, 1024)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(projection),
+                &residual,
+                1024,
+            ))
             .unwrap();
         let ticket = morsels[0]
             .downcast_custom::<goose_io::ParquetMorsel>()
@@ -1448,7 +1485,9 @@ fn manifest_file_sizes_open_data_footers_without_size_probes() {
     IcebergTableWriter::write_table(&dir, &schema, &[batch], Some(partition), 1024, &[]).unwrap();
 
     let read_ids = |table: &IcebergTableSource| {
-        let (morsels, _) = table.plan_morsels(None, &[], 1024).unwrap();
+        let (morsels, _) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+            .unwrap();
         let mut ids = Vec::new();
         for morsel in &morsels {
             for batch in table.read_morsel(morsel, 1024).unwrap() {
@@ -1501,7 +1540,7 @@ fn manifest_file_sizes_open_data_footers_without_size_probes() {
     // decision per file, splitting each 1024-row group into two 512-row tasks.
     for (source, count) in [(&direct as &dyn TableSource, 6), (&local, 9)] {
         let (tasks, stats) = source
-            .plan_morsels_for_drivers(None, &[], &[], 512, 2)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 512).with_drivers(2))
             .unwrap();
         assert_eq!(tasks.len(), count);
         assert_eq!(stats.bytes_scanned, bytes);
@@ -1701,7 +1740,9 @@ fn staged_interleaved_iceberg_planning_overlaps_manifests_footers_and_reuses_tai
     // Filter matches every file's zone map range (`id >= 0`), exercising page-index planning
     // on every surviving Parquet file while proving tail_bytes avoids extra page-index GETs.
     let filters = vec![col("id").gte(lit(0i64))];
-    let (morsels, stats) = remote.plan_morsels(None, &filters, 1024).unwrap();
+    let (morsels, stats) = remote
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filters, 1024))
+        .unwrap();
     assert_eq!(stats.total_files, 24);
     assert_eq!(remote.loaded_manifest_count(), 6);
     assert_eq!(remote.parquet_footer_reads(), 24);
@@ -1791,7 +1832,9 @@ fn repeated_text_key_deletes_filter_parquet_and_goose_morsels() {
             IcebergTableSource::from_stage_scan("t", schema.clone(), scan, Default::default())
                 .unwrap();
         for grain in [200, 8] {
-            let (tasks, _) = source.plan_morsels(None, &[], grain).unwrap();
+            let (tasks, _) = source
+                .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], grain))
+                .unwrap();
             goose_io::test_utils::iceberg::reader::deletes::ROW_KEY_READS.set(0);
             let mut rows = Vec::new();
             for task in tasks {
@@ -1868,7 +1911,9 @@ fn missing_v1_counts_remain_unknown_until_the_manifest_is_loaded() {
         assert_eq!(table.planned_file_pruning(&[]).unwrap(), None);
         assert_eq!(table.planned_file_pruning(&filter).unwrap(), None);
         let (tasks, stats) = table
-            .plan_morsels_with_runtime_filters(None, &[], &empty, 1024)
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(None, &[], 1024).with_runtime_filters(&empty),
+            )
             .unwrap();
         assert!(tasks.is_empty());
         assert!(stats.file_counts_incomplete);
@@ -1886,7 +1931,9 @@ fn missing_v1_counts_remain_unknown_until_the_manifest_is_loaded() {
         Default::default(),
     )
     .unwrap();
-    let (_, stats) = worker.plan_morsels(None, &[], 1024).unwrap();
+    let (_, stats) = worker
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     assert!(stats.file_counts_incomplete);
     assert_eq!(table.loaded_manifest_count(), 0);
 
@@ -1899,7 +1946,9 @@ fn missing_v1_counts_remain_unknown_until_the_manifest_is_loaded() {
         })
     );
     let (_, stats) = table
-        .plan_morsels_with_runtime_filters(None, &[], &empty, 1024)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], 1024).with_runtime_filters(&empty),
+        )
         .unwrap();
     assert!(!stats.file_counts_incomplete);
     assert_eq!((stats.pruned_files, stats.total_files), (3, 3));
@@ -1923,7 +1972,10 @@ fn empty_manifest_has_known_zero_live_files() {
         Some(PlannedFilePruning::default())
     );
     let (_, stats) = table
-        .plan_morsels_with_runtime_filters(None, &[], &[RuntimeFilter::empty("x")], 1024)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], 1024)
+                .with_runtime_filters(&[RuntimeFilter::empty("x")]),
+        )
         .unwrap();
     assert!(!stats.file_counts_incomplete);
     assert_eq!((stats.pruned_files, stats.total_files), (0, 0));
@@ -1974,7 +2026,9 @@ fn legacy_mixed_manifest_counts_only_live_data_after_parsing() {
     let filter = [col("x").gt(lit(20_i32))];
     assert_eq!(table.planned_file_pruning(&[]).unwrap(), None);
     assert_eq!(table.planned_file_pruning(&filter).unwrap(), None);
-    let (_, stats) = table.plan_morsels(None, &filter, 1024).unwrap();
+    let (_, stats) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filter, 1024))
+        .unwrap();
     assert!(stats.file_counts_incomplete);
     assert_eq!(table.loaded_manifest_count(), 0);
 
@@ -1995,7 +2049,10 @@ fn legacy_mixed_manifest_counts_only_live_data_after_parsing() {
         })
     );
     let (_, stats) = table
-        .plan_morsels_with_runtime_filters(None, &[], &[RuntimeFilter::empty("x")], 1024)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], 1024)
+                .with_runtime_filters(&[RuntimeFilter::empty("x")]),
+        )
         .unwrap();
     assert!(!stats.file_counts_incomplete);
     assert_eq!((stats.pruned_files, stats.total_files), (3, 3));
@@ -2012,7 +2069,9 @@ fn contradictory_zero_file_count_with_positive_rows_is_incomplete_until_parsed()
     let filter = [col("x").gt(lit(20_i32))];
 
     assert_eq!(table.planned_file_pruning(&filter).unwrap(), None);
-    let (_, cold) = table.plan_morsels(None, &filter, 1024).unwrap();
+    let (_, cold) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filter, 1024))
+        .unwrap();
     assert!(cold.file_counts_incomplete);
     assert_eq!(table.loaded_manifest_count(), 0);
 
@@ -2025,7 +2084,9 @@ fn contradictory_zero_file_count_with_positive_rows_is_incomplete_until_parsed()
             pruned_files: 3,
         })
     );
-    let (_, warm) = table.plan_morsels(None, &filter, 1024).unwrap();
+    let (_, warm) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filter, 1024))
+        .unwrap();
     assert!(!warm.file_counts_incomplete);
     assert_eq!((warm.pruned_files, warm.total_files), (3, 3));
 }
@@ -2128,7 +2189,9 @@ fn negative_manifest_row_counts_round_trip_through_avro_as_incomplete_until_pars
     assert_eq!(reopened.manifest_list_ref()[idx].added_rows_count, Some(-1));
     let filter = [col("x").gt(lit(20_i32))];
     assert_eq!(reopened.planned_file_pruning(&filter).unwrap(), None);
-    let (_, cold) = reopened.plan_morsels(None, &filter, 1024).unwrap();
+    let (_, cold) = reopened
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filter, 1024))
+        .unwrap();
     assert!(cold.file_counts_incomplete);
     assert_eq!(reopened.loaded_manifest_count(), 0);
 
@@ -2141,7 +2204,9 @@ fn negative_manifest_row_counts_round_trip_through_avro_as_incomplete_until_pars
             pruned_files: 3,
         })
     );
-    let (_, warm) = reopened.plan_morsels(None, &filter, 1024).unwrap();
+    let (_, warm) = reopened
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filter, 1024))
+        .unwrap();
     assert!(!warm.file_counts_incomplete);
     assert_eq!((warm.pruned_files, warm.total_files), (3, 3));
 }
@@ -2196,7 +2261,10 @@ fn append_preserves_unknown_delete_totals_for_inherited_mixed_manifest() {
     }
     assert_eq!(appended.planned_file_pruning(&[]).unwrap(), None);
     let (_, stats) = appended
-        .plan_morsels_with_runtime_filters(None, &[], &[RuntimeFilter::empty("x")], 1024)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], 1024)
+                .with_runtime_filters(&[RuntimeFilter::empty("x")]),
+        )
         .unwrap();
     assert!(stats.file_counts_incomplete);
     assert_eq!(appended.try_delete_file_count().unwrap(), 2);
@@ -2262,10 +2330,16 @@ fn worker_local_empty_filter_counts_only_owned_files() {
     let empty = [RuntimeFilter::empty("x")];
     for (worker, local) in [&[][..], &empty[..]].into_iter().enumerate() {
         let (tasks, stats) = table
-            .plan_worker_files(None, &filter, local, 0, 1024, 1, &mut |files| {
-                assert_eq!(files.len(), 2);
-                Some(vec![worker == 0, worker == 1])
-            })
+            .plan_worker_files(
+                goose_vector::ScanPlanRequest::new(None, &filter, 1024)
+                    .with_runtime_filters(local)
+                    .with_drivers(1),
+                0,
+                &mut |files| {
+                    assert_eq!(files.len(), 2);
+                    Some(vec![worker == 0, worker == 1])
+                },
+            )
             .unwrap()
             .unwrap();
         assert_eq!(tasks.is_empty(), worker == 1);

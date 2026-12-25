@@ -78,7 +78,11 @@ fn high_selectivity_scan_preserves_selection_and_utf8_dict_while_flattening_deci
         data_type: DataType::Boolean,
     };
     let (morsels, _) = src
-        .plan_morsels(Some(&[1, 2]), &[filter_high], READ_BATCH_ROWS)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[1, 2]),
+            &[filter_high],
+            READ_BATCH_ROWS,
+        ))
         .unwrap();
     let mut high_batches = Vec::new();
     for m in &morsels {
@@ -120,7 +124,11 @@ fn high_selectivity_scan_preserves_selection_and_utf8_dict_while_flattening_deci
         data_type: DataType::Boolean,
     };
     let (morsels_low, _) = src
-        .plan_morsels(Some(&[1, 2]), &[filter_low], READ_BATCH_ROWS)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[1, 2]),
+            &[filter_low],
+            READ_BATCH_ROWS,
+        ))
         .unwrap();
     let mut low_batches = Vec::new();
     for m in &morsels_low {
@@ -264,7 +272,6 @@ fn sparse_selective_decode_matches_full_decode_across_encodings_and_nulls() {
             Vector::Flat(FlatVector::Boolean {
                 values: plain_bools.freeze(),
                 nulls: Some(plain_bool_nulls.freeze()),
-                len: rows,
             }),
             Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&const_i64s),
@@ -303,7 +310,11 @@ fn sparse_selective_decode_matches_full_decode_across_encodings_and_nulls() {
     };
     let proj: Vec<usize> = (1..schema.len()).collect();
     let (morsels, _) = src
-        .plan_morsels(Some(&proj), &[f1, f2], READ_BATCH_ROWS)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&proj),
+            &[f1, f2],
+            READ_BATCH_ROWS,
+        ))
         .unwrap();
     let mut out_batches = Vec::new();
     for m in &morsels {
@@ -415,7 +426,11 @@ fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
         data_type: DataType::Boolean,
     };
     let (morsels, _) = src
-        .plan_morsels(Some(&[0]), &[not_like], READ_BATCH_ROWS)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0]),
+            &[not_like],
+            READ_BATCH_ROWS,
+        ))
         .unwrap();
     let mut got_not_like = Vec::new();
     for m in &morsels {
@@ -431,7 +446,11 @@ fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
     assert_eq!(got_not_like, expected_not_like);
 
     let (morsels_like, _) = src
-        .plan_morsels(Some(&[0]), std::slice::from_ref(&like), READ_BATCH_ROWS)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0]),
+            std::slice::from_ref(&like),
+            READ_BATCH_ROWS,
+        ))
         .unwrap();
     let mut got_like = Vec::new();
     for m in &morsels_like {
@@ -448,7 +467,11 @@ fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
 
     // Projected LIKE '%special%requests%' verifies full decode + residual evaluation parity.
     let (morsels_proj, _) = src
-        .plan_morsels(Some(&[0, 1]), &[like], READ_BATCH_ROWS)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0, 1]),
+            &[like],
+            READ_BATCH_ROWS,
+        ))
         .unwrap();
     let mut got_proj = Vec::new();
     for m in &morsels_proj {
@@ -562,14 +585,18 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
     //    non-double-counted `total_pages`, and suppresses `replayable_integer_bounds`.
     let src_1 = db.open_table("items");
     let (m1, _) = src_1
-        .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 1)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], READ_BATCH_ROWS).with_drivers(1),
+        )
         .unwrap();
     assert_eq!(m1.len(), 1);
     assert!(src_1.replayable_integer_bounds(&m1[0], 0).is_some());
 
     let src_1_unfiltered = db.open_table("items");
     let (m1_u, _) = src_1_unfiltered
-        .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 1)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], READ_BATCH_ROWS).with_drivers(1),
+        )
         .unwrap();
     for m in &m1_u {
         let _ = src_1_unfiltered.read_morsel(m, READ_BATCH_ROWS).unwrap();
@@ -578,7 +605,9 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
 
     let src_8 = db.open_table("items");
     let (m8, _) = src_8
-        .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 8)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], READ_BATCH_ROWS).with_drivers(8),
+        )
         .unwrap();
     assert!(
         m8.len() >= 8,
@@ -640,12 +669,13 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
     };
     let src_f1 = db.open_table("items");
     let (mf1, _) = src_f1
-        .plan_morsels_for_drivers(
-            None,
-            std::slice::from_ref(&range_pred),
-            &[],
-            READ_BATCH_ROWS,
-            1,
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(
+                None,
+                std::slice::from_ref(&range_pred),
+                READ_BATCH_ROWS,
+            )
+            .with_drivers(1),
         )
         .unwrap();
     let mut rows_f1 = 0usize;
@@ -656,12 +686,13 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
     }
     let src_f8 = db.open_table("items");
     let (mf8, _) = src_f8
-        .plan_morsels_for_drivers(
-            None,
-            std::slice::from_ref(&range_pred),
-            &[],
-            READ_BATCH_ROWS,
-            8,
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(
+                None,
+                std::slice::from_ref(&range_pred),
+                READ_BATCH_ROWS,
+            )
+            .with_drivers(8),
         )
         .unwrap();
     assert!(mf8.len() >= 8);
@@ -704,7 +735,9 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
     };
     let src_eq = db.open_table("items");
     let (meq, _) = src_eq
-        .plan_morsels_for_drivers(None, &[eq_pred], &[], READ_BATCH_ROWS, 8)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[eq_pred], READ_BATCH_ROWS).with_drivers(8),
+        )
         .unwrap();
     assert_eq!(
         meq.len(),
@@ -815,7 +848,13 @@ fn plain_bytes_zero_copy_owned_and_selective_decode_handles_utf8_nulls_and_corru
     // 1. Full scan exercises zero-copy `decode_v2_plain_bytes_owned` + pooled `V2StripeDecomp`.
     let db = inspect(&path);
     let src = db.open_table("t");
-    let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[],
+            READ_BATCH_ROWS,
+        ))
+        .unwrap();
     let mut seen = 0usize;
     for m in &morsels {
         for b in src.read_morsel(m, READ_BATCH_ROWS).unwrap() {
@@ -862,7 +901,11 @@ fn plain_bytes_zero_copy_owned_and_selective_decode_handles_utf8_nulls_and_corru
         data_type: DataType::Boolean,
     };
     let (fmorsels, _) = src
-        .plan_morsels(None, &[sparse_pred], READ_BATCH_ROWS)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[sparse_pred],
+            READ_BATCH_ROWS,
+        ))
         .unwrap();
     let mut sparse_seen = 0usize;
     for m in &fmorsels {
@@ -1072,7 +1115,11 @@ fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
     let count_rows = |filters: &[Expr]| -> (usize, usize) {
         let src = inspect(&fact_path).open_table("fact");
         let (ms, stats) = src
-            .plan_morsels(Some(&[0]), filters, READ_BATCH_ROWS)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[0]),
+                filters,
+                READ_BATCH_ROWS,
+            ))
             .unwrap();
         let mut rows = 0usize;
         for m in &ms {

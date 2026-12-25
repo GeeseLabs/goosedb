@@ -153,7 +153,7 @@ fn eval_inset_fast(
     let Vector::Flat(flat) = vec else {
         return Ok(None);
     };
-    let active_bm = active.and_then(|s| s.as_bitmap());
+    let active_bm = active.and_then(|s| s.bitmap());
 
     match flat {
         FlatVector::Utf8 {

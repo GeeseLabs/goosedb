@@ -1330,12 +1330,12 @@ fn decode_stage_scans_for_worker(
                     DistributedError::internal("Worker has no WorkerStorageProvider configured")
                 })?;
                 provider
-                    .decode_stage_source_for_attempt(
-                        replay_off_owner,
+                    .decode_stage_source(
                         &scan.table_name,
                         &scan.schema,
                         &scan.payload,
                         scan.credentials.clone(),
+                        replay_off_owner,
                     )
                     .map_err(|e| DistributedError::from_io_exn(&e))?
             }

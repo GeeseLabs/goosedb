@@ -442,7 +442,7 @@ fn open_shuffle_cleanup_store(
         ));
     };
     let store = rt
-        .open_query_shuffle_store(&spec.shuffle_uri, spec.credentials.clone(), cancel)
+        .open_shuffle_store(&spec.shuffle_uri, spec.credentials.clone(), cancel)
         .map_err(DistributedError::from_io)?;
     if store.is_none() {
         exn::bail!(DistributedError::new(
@@ -3317,7 +3317,7 @@ impl Coordinator {
         } = super::stage_dag::StageDag::resolve_tcp(&plan, env, Self::can_overlap_pipeline(env))?;
         run_staged_sink(&stage_plan, sink_runtime, env.stages, |spec, run_id| {
             let credentials = sink_runtime
-                .try_sink_credentials_wire(spec)
+                .sink_credentials_wire(spec)
                 .map_err(|error| DistributedError::from_io_value(&error))?;
             let ((_, profile, _), outcomes, _) = Self::run_tcp_fragment(
                 &stage_plan,
@@ -3433,12 +3433,10 @@ fn maybe_build_stage_work_lease(
     let mut mode_a_stripe_level = false;
     let mut listed_files: Vec<(u64, u128)> = Vec::new();
     let _ = ts.plan_worker_files(
-        shared_projection,
-        &spec.filters,
-        &shared_filters,
+        goose_vector::ScanPlanRequest::new(shared_projection, &spec.filters, morsel_size)
+            .with_runtime_filters(&shared_filters)
+            .with_drivers(target_drivers),
         shared_filters.len(),
-        morsel_size,
-        target_drivers,
         &mut |files| {
             mode_a_listed = true;
             mode_a_stripe_level =
@@ -3514,12 +3512,10 @@ fn maybe_build_stage_work_lease(
     if !can_plan_morsels_locally {
         return None;
     }
-    let Ok((morsels, _)) = ts.plan_morsels_for_drivers(
-        shared_projection,
-        &spec.filters,
-        &shared_filters,
-        morsel_size,
-        target_drivers,
+    let Ok((morsels, _)) = ts.plan_morsels(
+        goose_vector::ScanPlanRequest::new(shared_projection, &spec.filters, morsel_size)
+            .with_runtime_filters(&shared_filters)
+            .with_drivers(target_drivers),
     ) else {
         return None;
     };

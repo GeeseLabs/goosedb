@@ -26,7 +26,6 @@ use goose_exec::PhysicalPlan;
 use goose_exec::execute_physical_plan;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
-use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -164,11 +163,9 @@ impl TableSource for StreamingSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.input.plan_morsels(projection, filters, size)
+        self.input.plan_morsels(req)
     }
 
     fn read_morsel(&self, _: &IoMorsel, _: usize) -> exn::Result<Vec<RowVector>, IoError> {

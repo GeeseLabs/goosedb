@@ -78,7 +78,11 @@ fn scan_all_rows(
     projection: Option<&[usize]>,
     filters: &[Expr],
 ) -> Vec<Vec<ScalarValue>> {
-    let (morsels, _) = src.plan_morsels(projection, filters, 4096).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            projection, filters, 4096,
+        ))
+        .unwrap();
     let mut rows = Vec::new();
     for m in &morsels {
         for batch in src.read_morsel(m, 1024).unwrap() {
@@ -1191,7 +1195,9 @@ fn all_parquet_decimal_encodings_preserve_nulls_sign_and_row_group_bounds() {
             ScalarValue::Null(DataType::Decimal(9, 2)),
             ScalarValue::Decimal128(258, 9, 2),
         ];
-        let (morsels, _) = source.plan_morsels(None, &[], 10).unwrap();
+        let (morsels, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 10))
+            .unwrap();
         let mut rows = Vec::new();
         for m in morsels {
             for b in source.read_morsel(&m, 2).unwrap() {
@@ -1240,7 +1246,11 @@ fn iceberg_decimal_identity_partition_and_bounds_round_trip() {
     .unwrap();
     let source = IcebergTableSource::open("prices", &dir, None).unwrap();
     let mut got = Vec::new();
-    for m in source.plan_morsels(None, &[], 2).unwrap().0 {
+    for m in source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 2))
+        .unwrap()
+        .0
+    {
         for b in source.read_morsel(&m, 2).unwrap() {
             for i in 0..b.num_rows {
                 got.push(b.column(0).get_scalar(i));
@@ -1832,7 +1842,7 @@ fn equality_delete_decoding_respects_container_memory_limit() {
     let err = {
         let _guard = tight.enter();
         let source = IcebergTableSource::open("eq_tight", &dir, None).unwrap();
-        source.plan_morsels(None, &[], 4)
+        source.plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4))
     };
     let err = err.expect_err("expected MemoryLimitExceeded under tight ContainerMemory");
     assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
@@ -2263,7 +2273,9 @@ fn adapted_iceberg_morsel_streams_incrementally_via_cursor() {
     std::fs::write(meta_dir.join("version-hint.text"), "1").unwrap();
 
     let source = IcebergTableSource::open("adapted_cursor", &table, None).unwrap();
-    let (morsels, _) = source.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     assert_eq!(morsels.len(), 1);
     let mut cursor = source
         .open_morsel_cursor(&morsels[0], 8, 1024 * 1024)
@@ -2546,7 +2558,9 @@ fn manifest_entry_count_overflow_does_not_bypass_truncation_check() {
         StorageCredentials::default(),
     )
     .unwrap();
-    let err = source.plan_morsels(None, &[], 1024).unwrap_err();
+    let err = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap_err();
     assert_eq!(err.code, goose_ir::ErrorCode::DataCorruption);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -3557,7 +3571,13 @@ fn publish_stored_table(dir: &Path, version: i32, entries: &[ManifestEntry]) {
 /// Sorted `id` values that pass `filter`, with the counts of pruned files and row groups.
 fn filtered_ids(source: &IcebergTableSource, filter: Expr) -> (Vec<i64>, usize, usize) {
     let filters = [filter];
-    let (_, stats) = source.plan_morsels(Some(&[0]), &filters, 4096).unwrap();
+    let (_, stats) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0]),
+            &filters,
+            4096,
+        ))
+        .unwrap();
     let mut ids: Vec<_> = scan_all_rows(source, Some(&[0]), &filters)
         .into_iter()
         .map(|row| match row[0] {
@@ -3755,7 +3775,7 @@ fn equality_deletes_match_stored_types_and_reject_nanoseconds() {
         publish_stored_table(&dir, 3, &entries);
         let source = IcebergTableSource::open("stored", &dir, None).unwrap();
         let rows = source
-            .plan_morsels(Some(&[0]), &[], 4096)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 4096))
             .and_then(|(morsels, _)| {
                 let mut rows = 0;
                 for morsel in &morsels {

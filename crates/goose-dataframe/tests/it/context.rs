@@ -390,9 +390,7 @@ fn session_context_drop_table_purge_deletes_owned_files_preserves_siblings_and_r
         }
         fn plan_morsels(
             &self,
-            _projection: Option<&[usize]>,
-            _filters: &[goose_ir::Expr],
-            _morsel_size: usize,
+            _req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<
             (Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats),
             goose_io::IoError,

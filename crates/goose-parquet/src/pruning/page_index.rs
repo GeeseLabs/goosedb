@@ -22,6 +22,7 @@ use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::IoError;
+use goose_vector::runtime_filter::IntFilterWidth;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 use parking_lot::Mutex;
 use parquet::file::metadata::ColumnChunkMetaData;
@@ -572,10 +573,9 @@ fn bounds_may_match(
             };
             match &filter.kind {
                 RuntimeFilterKind::Empty => false,
-                RuntimeFilterKind::Int32 { min, max, .. } => {
-                    integer_overlaps(i64::from(*min), i64::from(*max), true)
-                }
-                RuntimeFilterKind::Int64 { min, max, .. } => integer_overlaps(*min, *max, false),
+                RuntimeFilterKind::Int {
+                    width, min, max, ..
+                } => integer_overlaps(*min, *max, *width == IntFilterWidth::Int32),
                 RuntimeFilterKind::Range { min, max } => overlaps(min, max),
                 RuntimeFilterKind::Utf8 {
                     min: low,

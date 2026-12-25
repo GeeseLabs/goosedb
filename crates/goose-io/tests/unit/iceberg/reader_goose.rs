@@ -119,7 +119,11 @@ fn scan(
     goose_vector::ScanPlanStats,
     Vec<IoMorsel>,
 ) {
-    let (morsels, stats) = src.plan_morsels(projection, filters, 1024).unwrap();
+    let (morsels, stats) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            projection, filters, 1024,
+        ))
+        .unwrap();
     let mut rows = Vec::new();
     for morsel in &morsels {
         for batch in src.read_morsel(morsel, 1000).unwrap() {
@@ -873,7 +877,9 @@ fn deletes_keep_goose_files_on_cursor_fast_path() {
             range.filter(|&i| !deleted.contains(&(i as u64))).collect()
         };
 
-        let (morsels, _) = src.plan_morsels(Some(&[0]), &[], 1024).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 1024))
+            .unwrap();
         assert!(morsels.iter().all(|m| {
             m.downcast_custom::<IcebergGooseMorsel>()
                 .is_some_and(|g| g.adapt.is_none())
@@ -927,7 +933,9 @@ fn goose_splits_forward_narrow_decimal_outputs() {
     )
     .unwrap();
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
-    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     assert!(!morsels.is_empty());
     for morsel in &morsels {
         let narrow = morsel
@@ -973,7 +981,11 @@ fn renamed_goose_column_stays_on_fast_path() {
 
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
     let (morsels, _) = src
-        .plan_morsels(None, &[col("full_name").eq(lit("n7"))], 1024)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[col("full_name").eq(lit("n7"))],
+            1024,
+        ))
         .unwrap();
     assert!(morsels.iter().all(|m| {
         m.downcast_custom::<IcebergGooseMorsel>()
@@ -1028,7 +1040,11 @@ fn goose_files_of_one_scan_share_prefetch_hub_and_filter_feedback() {
     .unwrap();
     let filter = col("id").gte(lit(0_i64));
     let (morsels, _) = remote
-        .plan_morsels(None, std::slice::from_ref(&filter), 1024)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            std::slice::from_ref(&filter),
+            1024,
+        ))
         .unwrap();
     let inner: Vec<&IoMorsel> = morsels
         .iter()
@@ -1071,7 +1087,9 @@ fn goose_scan_tail_splits_at_page_boundaries() {
     )
     .unwrap();
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
-    let (morsels, _) = src.plan_morsels(Some(&[0, 1]), &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0, 1]), &[], 1024))
+        .unwrap();
     assert_eq!(morsels.len(), 1);
     let whole = &morsels[0];
     assert_eq!(src.scan_tail_rows(whole), 10_000);
@@ -1185,7 +1203,8 @@ fn iceberg_scan_input_bytes_follow_projection_and_pruning() {
     )
     .unwrap();
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
-    src.plan_morsels(None, &[], 1024).unwrap();
+    src.plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     let all = src.estimated_scan_input_bytes(None, &[]).unwrap();
     let files: u64 = src
         .try_data_files()
@@ -1260,7 +1279,11 @@ fn prefetched_ids(
 /// Plans `src` afresh for each read path and returns the sorted values of column `id_col`,
 /// asserting that whole reads, cursors and streams return the same rows.
 fn ids_by_every_read_path(src: &dyn TableSource, id_col: usize) -> Vec<i64> {
-    let plan = || src.plan_morsels(None, &[], 1024).unwrap().0;
+    let plan = || {
+        src.plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+            .unwrap()
+            .0
+    };
     let mut whole = Vec::new();
     for morsel in &plan() {
         whole.extend(src.read_morsel(morsel, 1024).unwrap());
@@ -1326,7 +1349,9 @@ fn local_parquet_files_scan_through_driver_uring_prefetchers() {
         .unwrap();
 
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
-    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     assert!(!morsels.is_empty() && morsels.iter().all(is_parquet_split));
     let mut prefetchers = src.create_local_prefetchers(2);
     assert_eq!(prefetchers.len(), if uring { 2 } else { 0 });
@@ -1373,7 +1398,9 @@ fn local_goose_files_scan_through_driver_uring_prefetchers() {
         src.create_local_prefetchers(2).is_empty(),
         "no data file is open before planning"
     );
-    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     assert!(
         morsels
             .iter()
@@ -1391,7 +1418,9 @@ fn local_goose_files_scan_through_driver_uring_prefetchers() {
     // Renamed and added columns adapt every split; `id` is now the second column.
     evolve_with_renamed_and_added_columns(&dir);
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
-    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     assert!(morsels.iter().any(|m| {
         m.downcast_custom::<IcebergGooseMorsel>()
             .is_some_and(|g| g.adapt.is_some())
@@ -1432,7 +1461,9 @@ fn pread_mode_scans_local_files_without_uring_prefetchers() {
 
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
     assert_eq!(ids_by_every_read_path(&src, 0), expected);
-    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     assert!(src.create_local_prefetchers(2).is_empty());
 
     let parquet_path = morsels
@@ -1489,7 +1520,11 @@ fn worker_file_owners_partition_files_before_any_is_opened() {
     // A worker that declines the listing has opened no data file.
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
     let declined = src
-        .plan_worker_files(None, &[], &[], 0, 1024, 4, &mut |_| None)
+        .plan_worker_files(
+            goose_vector::ScanPlanRequest::new(None, &[], 1024).with_drivers(4),
+            0,
+            &mut |_| None,
+        )
         .unwrap();
     assert!(declined.is_none());
     assert_eq!(src.parquet_footer_reads(), 0);
@@ -1501,25 +1536,29 @@ fn worker_file_owners_partition_files_before_any_is_opened() {
         let src = IcebergTableSource::open("t", &dir, None).unwrap();
         let mut owned = 0;
         let (morsels, stats) = src
-            .plan_worker_files(None, &[], &[], 0, 1024, 4, &mut |files| {
-                let mut names: Vec<&str> = files.iter().map(|&(name, _)| name).collect();
-                names.sort_unstable();
-                listings.push(
-                    names
+            .plan_worker_files(
+                goose_vector::ScanPlanRequest::new(None, &[], 1024).with_drivers(4),
+                0,
+                &mut |files| {
+                    let mut names: Vec<&str> = files.iter().map(|&(name, _)| name).collect();
+                    names.sort_unstable();
+                    listings.push(
+                        names
+                            .iter()
+                            .map(|name| (*name).to_owned())
+                            .collect::<Vec<_>>(),
+                    );
+                    let owners: Vec<bool> = files
                         .iter()
-                        .map(|name| (*name).to_owned())
-                        .collect::<Vec<_>>(),
-                );
-                let owners: Vec<bool> = files
-                    .iter()
-                    .map(|(name, bytes)| {
-                        assert!(*bytes > 0);
-                        names.binary_search(name).unwrap() % WORKERS == worker
-                    })
-                    .collect();
-                owned = owners.iter().filter(|&&own| own).count();
-                Some(owners)
-            })
+                        .map(|(name, bytes)| {
+                            assert!(*bytes > 0);
+                            names.binary_search(name).unwrap() % WORKERS == worker
+                        })
+                        .collect();
+                    owned = owners.iter().filter(|&&own| own).count();
+                    Some(owners)
+                },
+            )
             .unwrap()
             .expect("the listing is assigned");
         assert_eq!(owned, files / WORKERS);
@@ -1548,12 +1587,9 @@ fn worker_file_owners_partition_files_before_any_is_opened() {
     let mut listed = 0;
     let (morsels, _) = src
         .plan_worker_files(
-            None,
-            &[col("id").lt(lit(250_i64))],
-            &[],
+            goose_vector::ScanPlanRequest::new(None, &[col("id").lt(lit(250_i64))], 1024)
+                .with_drivers(4),
             0,
-            1024,
-            4,
             &mut |files| {
                 listed = files.len();
                 Some(vec![true; files.len()])

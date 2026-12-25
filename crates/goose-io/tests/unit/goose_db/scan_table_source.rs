@@ -73,12 +73,9 @@ fn worker_stripe_owners_probe_only_their_own_bloom_filters() {
         let before = src.scan_metrics().bytes_read;
         let (morsels, stats) = src
             .plan_worker_files(
-                None,
-                std::slice::from_ref(&filter),
-                &[],
+                goose_vector::ScanPlanRequest::new(None, std::slice::from_ref(&filter), 4096)
+                    .with_drivers(1),
                 0,
-                4096,
-                1,
                 &mut |listed| {
                     listings.push(
                         listed
@@ -185,7 +182,7 @@ fn sub_stripe_planned_bytes_conserve_non_divisible_stripe_total() {
         GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap();
     let src = file.open_table("split_bytes");
     let (morsels, stats) = src
-        .plan_morsels_for_drivers(None, &[], &[], 8_192, 8)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 8_192).with_drivers(8))
         .unwrap();
     assert!(morsels.len() > 1, "expected sub-stripe split");
     let range_sum: u64 = morsels

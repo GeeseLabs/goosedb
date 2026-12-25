@@ -168,7 +168,11 @@ struct Scan {
 /// Plans and reads `id` (column 0) under `filters`, returning sorted ids.
 fn scan(table: &dyn TableSource, filters: &[Expr], morsel_rows: usize) -> Scan {
     let (morsels, stats) = table
-        .plan_morsels(Some(&[0]), filters, morsel_rows)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0]),
+            filters,
+            morsel_rows,
+        ))
         .unwrap();
     let planned_bytes = morsels
         .iter()
@@ -809,7 +813,13 @@ fn iceberg_prunes_manifests_and_files_without_probing_known_sizes() {
     store.clear();
 
     let read_ids = |filters: &[Expr]| {
-        let (morsels, stats) = table.plan_morsels(Some(&[1]), filters, 1024).unwrap();
+        let (morsels, stats) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[1]),
+                filters,
+                1024,
+            ))
+            .unwrap();
         let mut ids = Vec::new();
         for morsel in &morsels {
             for batch in table.read_morsel(morsel, 1024).unwrap() {

@@ -202,9 +202,7 @@ impl TableSource for FilteringSource {
     }
     fn plan_morsels(
         &self,
-        _: Option<&[usize]>,
-        _: &[Expr],
-        _: usize,
+        _: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<goose_io::IoMorsel>, goose_io::ScanPlanStats), goose_io::IoError> {
         unreachable!()
     }

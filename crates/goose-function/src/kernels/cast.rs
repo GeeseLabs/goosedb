@@ -73,8 +73,8 @@ fn cast_lanes(
                 $(FlatVector::$variant { values, .. } => {
                     lanes!(values.len(), |i| CastValue::Integer(i128::from(values[i])));
                 })+
-                FlatVector::Boolean { values, len, .. } => {
-                    lanes!(*len, |i| CastValue::Boolean(values.is_set(i)));
+                FlatVector::Boolean { values, .. } => {
+                    lanes!(values.len(), |i| CastValue::Boolean(values.is_set(i)));
                 }
                 FlatVector::Float32 { values, .. } => {
                     lanes!(values.len(), |i| CastValue::Float32(values[i]));
@@ -486,7 +486,6 @@ pub fn cast_vector_with_active(
             FlatVector::Boolean {
                 values: values.freeze(),
                 nulls: has_null.then(|| validity.freeze()),
-                len,
             }
         }
         DataType::Decimal(precision, scale) => {

@@ -287,35 +287,13 @@ fn data_ranges_round_trip_bounds_and_reject_mismatched_types() {
     let range = DataRange::from_min_max(&decimal, Some(&lo), Some(&hi), true).unwrap();
     assert_eq!(range.data_type(), decimal);
     assert_eq!(range.to_min_max(), (Some(lo), Some(hi), true));
-    assert_eq!(
-        range.downcast::<Decimal128Type>(),
-        Some((
-            NullRange::new(Decimal128Range(-5, 7), true),
-            DecimalMeta::new(10, 2)
-        ))
-    );
 
-    // Date and integer ranges are disjoint even though both store `i32`.
+    // Date and integer ranges stay distinct even though both store `i32`.
     let ints = DataRange::Int32(NullRange::non_null((1, 2)));
     assert!(!ints.is_always_false_or_null());
-    assert!(ints.clone().downcast::<Date32Type>().is_none());
-    assert_eq!(
-        ints.downcast::<Int32Type>(),
-        Some((NullRange::non_null((1, 2)), ()))
-    );
+    assert_eq!(ints.data_type(), DataType::Int32);
     let dates = DataRange::Date32(NullRange::non_null((-719_162, 2_932_896)));
-    assert_eq!(
-        dates.downcast::<Date32Type>(),
-        Some((NullRange::non_null(Date32Range(-719_162, 2_932_896)), ()))
-    );
-    assert_eq!(
-        DataRange::Null.downcast::<TimestampMicrosType>(),
-        Some((NullRange::AllNull, ()))
-    );
-    assert_eq!(
-        DataRange::Null.downcast::<Decimal128Type>(),
-        Some((NullRange::AllNull, DecimalMeta::default()))
-    );
+    assert_eq!(dates.data_type(), DataType::Date32);
 
     let boolean = |lo, hi| DataRange::Boolean(NullRange::new((lo, hi), true));
     assert!(boolean(false, false).is_always_false_or_null());

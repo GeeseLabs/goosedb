@@ -788,7 +788,11 @@ impl RebaseTable {
         )
         .unwrap();
         let mut ids = Vec::new();
-        for morsel in source.plan_morsels(None, &[], 64).unwrap().0 {
+        for morsel in source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+            .unwrap()
+            .0
+        {
             for batch in source.read_morsel(&morsel, 64).unwrap() {
                 let batch = batch.compact();
                 for row in 0..batch.num_rows {
@@ -1149,7 +1153,11 @@ fn directory_catalog_append_rebases_on_stale_binding_and_rejects_spec_change() {
         IcebergTableSource::open_location("events", &loaded.pointer.metadata_location, None, creds)
             .unwrap();
     let mut ids = Vec::new();
-    for morsel in source.plan_morsels(None, &[], 64).unwrap().0 {
+    for morsel in source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+        .unwrap()
+        .0
+    {
         for batch in source.read_morsel(&morsel, 64).unwrap() {
             let batch = batch.compact();
             for row in 0..batch.num_rows {

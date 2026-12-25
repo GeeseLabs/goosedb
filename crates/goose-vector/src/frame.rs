@@ -40,6 +40,7 @@ use crate::bitmap::Bitmap;
 use crate::buffer::AlignedBuffer;
 use crate::buffer::AlignedSlab;
 use crate::buffer::CACHE_LINE_ALIGN;
+#[cfg(feature = "test-utils")]
 use crate::buffer::MutableAlignedSlab;
 use crate::buffer::MutableBuffer;
 use crate::error::VectorError;
@@ -149,7 +150,7 @@ fn read_u16(data: &[u8], pos: &mut usize) -> exn::Result<u16, VectorError> {
     Ok(u16::from_le_bytes(bytes.try_into().unwrap()))
 }
 
-fn read_u32(data: &[u8], pos: &mut usize) -> exn::Result<u32, VectorError> {
+pub(super) fn read_u32(data: &[u8], pos: &mut usize) -> exn::Result<u32, VectorError> {
     let bytes = read_bytes(data, pos, 4, "Unexpected EOF reading u32 in GooseFrame")?;
     Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
 }
@@ -494,7 +495,9 @@ impl<'a> BodyMount<'a> {
         }
         // SAFETY: `T: Pod` accepts every bit pattern, `abs_offset % 64 == 0`, and
         // `[abs_offset..abs_offset + byte_len)` is bounds-checked inside `self.slab`.
-        Ok(unsafe { AlignedBuffer::<T>::from_shared_slab(self.slab, abs_offset, expected_len) })
+        Ok(unsafe {
+            AlignedBuffer::<T>::from_shared_slab_internal(self.slab, abs_offset, expected_len)
+        })
     }
 
     fn mount_bitmap(
@@ -505,6 +508,73 @@ impl<'a> BodyMount<'a> {
         let num_words = bit_len.div_ceil(64);
         let words = self.mount_pod::<u64>(desc, num_words)?;
         Ok(Bitmap::from_raw_words(words, bit_len))
+    }
+
+    fn mount_byte_views<V: From<StringView> + Copy + Default + Send + Sync + 'static>(
+        &mut self,
+        meta: &[u8],
+        pos: &mut usize,
+        validate_utf8: bool,
+        num_rows: usize,
+        payload_repetitions: usize,
+        nulls: Option<&Bitmap>,
+    ) -> exn::Result<(AlignedBuffer<V>, Arc<Vec<StringBuffer>>), VectorError> {
+        let slices_desc = read_buf_desc(meta, pos)?;
+        let data_desc = read_buf_desc(meta, pos)?;
+        let slices = self.mount_pod::<VariantSlice>(slices_desc, num_rows)?;
+        let (data_abs_offset, data_byte_len) = self.claim_region(data_desc, None)?;
+        let data_bytes = &self.slab.as_slice()[data_abs_offset..data_abs_offset + data_byte_len];
+        let utf8 = if validate_utf8 {
+            unicode_suffix(data_bytes)?
+        } else {
+            None
+        };
+        let mut views = MutableBuffer::<V>::with_capacity(num_rows);
+        let mut external = false;
+        for (i, sl) in slices.as_slice().iter().enumerate() {
+            if nulls.is_some_and(|n| !n.is_set(i)) {
+                views.push(V::default());
+                continue;
+            }
+            let start = sl.offset as usize;
+            let len = sl.len as usize;
+            let end = start.checked_add(len).ok_or_else(|| {
+                VectorError::data_corruption("UTF-8 slice overflow in GooseFrame")
+            })?;
+            if end > data_byte_len {
+                exn::bail!(VectorError::data_corruption(
+                    "UTF-8 slice out of bounds in GooseFrame"
+                ));
+            }
+            if utf8.is_some_and(|(prefix, text)| {
+                !text.is_char_boundary(start.saturating_sub(prefix))
+                    || !text.is_char_boundary(end.saturating_sub(prefix))
+            }) {
+                exn::bail!(VectorError::data_corruption(
+                    "String length splits a UTF-8 character in GooseFrame"
+                ));
+            }
+            self.charge_logical_bytes(len, payload_repetitions)?;
+            let bytes = &data_bytes[start..end];
+            let view = if len <= StringView::INLINE_MAX {
+                StringView::new_inline(bytes)
+            } else {
+                external = true;
+                StringView::try_new_out_of_line(bytes, 0, sl.offset)?
+            };
+            views.push(view.into());
+        }
+        let buffers = if external {
+            let shared = AlignedBuffer::from_shared_slab_bytes_internal(
+                self.slab,
+                data_abs_offset,
+                data_byte_len,
+            );
+            vec![StringBuffer::Aligned(shared)]
+        } else {
+            Vec::new()
+        };
+        Ok((views.freeze(), Arc::new(buffers)))
     }
 
     fn mount_flat(
@@ -540,7 +610,6 @@ impl<'a> BodyMount<'a> {
                 FlatVector::Boolean {
                     values: self.mount_bitmap(desc, num_rows)?,
                     nulls,
-                    len: num_rows,
                 }
             }
             DataType::Int8 => mount_values!(Int8),
@@ -573,79 +642,34 @@ impl<'a> BodyMount<'a> {
                     nulls,
                 }
             }
-            DataType::Utf8 | DataType::Binary => {
-                let slices_desc = read_buf_desc(meta, pos)?;
-                let data_desc = read_buf_desc(meta, pos)?;
-                let slices = self.mount_pod::<VariantSlice>(slices_desc, num_rows)?;
-                let (data_abs_offset, data_byte_len) = self.claim_region(data_desc, None)?;
-                let data_bytes =
-                    &self.slab.as_slice()[data_abs_offset..data_abs_offset + data_byte_len];
-                let utf8 = if *dt == DataType::Utf8 {
-                    unicode_suffix(data_bytes)?
-                } else {
-                    None
-                };
-                let mut views = MutableBuffer::with_capacity(num_rows);
-                let mut external = false;
-                for (i, sl) in slices.as_slice().iter().enumerate() {
-                    if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                        views.push(StringView::default());
-                        continue;
-                    }
-                    let start = sl.offset as usize;
-                    let len = sl.len as usize;
-                    let end = start.checked_add(len).ok_or_else(|| {
-                        VectorError::data_corruption("UTF-8 slice overflow in GooseFrame")
-                    })?;
-                    if end > data_byte_len {
-                        exn::bail!(VectorError::data_corruption(
-                            "UTF-8 slice out of bounds in GooseFrame"
-                        ));
-                    }
-                    if utf8.is_some_and(|(prefix, text)| {
-                        !text.is_char_boundary(start.saturating_sub(prefix))
-                            || !text.is_char_boundary(end.saturating_sub(prefix))
-                    }) {
-                        exn::bail!(VectorError::data_corruption(
-                            "String length splits a UTF-8 character in GooseFrame"
-                        ));
-                    }
-                    self.charge_logical_bytes(len, payload_repetitions)?;
-                    let bytes = &data_bytes[start..end];
-                    views.push(if len <= StringView::INLINE_MAX {
-                        StringView::new_inline(bytes)
-                    } else {
-                        external = true;
-                        StringView::try_new_out_of_line(bytes, 0, sl.offset)?
-                    });
+            DataType::Utf8 => {
+                let (views, buffers) = self.mount_byte_views::<StringView>(
+                    meta,
+                    pos,
+                    true,
+                    num_rows,
+                    payload_repetitions,
+                    nulls.as_ref(),
+                )?;
+                FlatVector::Utf8 {
+                    views,
+                    buffers,
+                    nulls,
                 }
-                let buffers = if external {
-                    let shared = AlignedBuffer::from_shared_slab_bytes(
-                        self.slab,
-                        data_abs_offset,
-                        data_byte_len,
-                    );
-                    vec![StringBuffer::Aligned(shared)]
-                } else {
-                    Vec::new()
-                };
-                let buffers = Arc::new(buffers);
-                if *dt == DataType::Binary {
-                    let mut binary_views = MutableBuffer::with_capacity(num_rows);
-                    for view in views.iter().copied() {
-                        binary_views.push(BinaryView(view));
-                    }
-                    FlatVector::Binary {
-                        views: binary_views.freeze(),
-                        buffers,
-                        nulls,
-                    }
-                } else {
-                    FlatVector::Utf8 {
-                        views: views.freeze(),
-                        buffers,
-                        nulls,
-                    }
+            }
+            DataType::Binary => {
+                let (views, buffers) = self.mount_byte_views::<BinaryView>(
+                    meta,
+                    pos,
+                    false,
+                    num_rows,
+                    payload_repetitions,
+                    nulls.as_ref(),
+                )?;
+                FlatVector::Binary {
+                    views,
+                    buffers,
+                    nulls,
                 }
             }
             DataType::Variant => {
@@ -653,7 +677,7 @@ impl<'a> BodyMount<'a> {
                 let arena_desc = read_buf_desc(meta, pos)?;
                 let slices = self.mount_pod::<VariantSlice>(slices_desc, num_rows)?;
                 let (arena_abs_offset, arena_byte_len) = self.claim_region(arena_desc, None)?;
-                let arena = AlignedBuffer::from_shared_slab_bytes(
+                let arena = AlignedBuffer::from_shared_slab_bytes_internal(
                     self.slab,
                     arena_abs_offset,
                     arena_byte_len,
@@ -960,7 +984,7 @@ impl GooseFrame {
     }
 
     /// Upper bound on the serialized frame using an externally supplied schema.
-    pub fn encoded_size_bound_with_schema(schema: &Schema, batch: &RowVector) -> usize {
+    fn encoded_size_bound_with_schema(schema: &Schema, batch: &RowVector) -> usize {
         fn flattened(
             column: &Vector,
             dt: &DataType,
@@ -998,6 +1022,7 @@ impl GooseFrame {
     }
 
     /// Encodes a [`RowVector`] into a single 64-byte-aligned `GooseFrame` byte buffer.
+    #[cfg(feature = "test-utils")]
     pub fn encode_batch(batch: &RowVector) -> Vec<u8> {
         let mut out = Vec::new();
         Self::encode_batch_into(batch, &mut out);
@@ -1005,6 +1030,7 @@ impl GooseFrame {
     }
 
     /// Encodes a [`RowVector`] directly into a 64-byte-aligned [`AlignedSlab`].
+    #[cfg(feature = "test-utils")]
     pub fn encode_batch_aligned(batch: &RowVector) -> AlignedSlab {
         let bytes = Self::encode_batch(batch);
         MutableAlignedSlab::from_slice(&bytes).freeze()
@@ -1022,7 +1048,7 @@ impl GooseFrame {
         Self::try_encode_batch_with_schema_into(&batch.schema, batch, out)
     }
 
-    pub fn try_encode_batch_with_schema_into(
+    fn try_encode_batch_with_schema_into(
         schema: &Schema,
         batch: &RowVector,
         out: &mut Vec<u8>,
@@ -1111,7 +1137,7 @@ impl GooseFrame {
 
     /// Zero-copy mounts a [`RowVector`] while optionally reusing a shared `Arc<Schema>` when the
     /// frame's decoded schema matches.
-    pub fn mount_slab_with_schema(
+    pub(crate) fn mount_slab_with_schema(
         slab: AlignedSlab,
         shared_schema: Option<&Arc<Schema>>,
     ) -> exn::Result<RowVector, VectorError> {

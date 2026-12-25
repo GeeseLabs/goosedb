@@ -74,7 +74,9 @@ fn roaring64_deletion_vectors_skip_deleted_pages_and_mask_pushed_aggregates_and_
     let db =
         GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap();
     let src = db.open_table("t");
-    let (morsels, _) = src.plan_morsels(None, &[], 4096).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
+        .unwrap();
 
     // Delete the entire first 4096-row page plus every 7th row in the remaining pages.
     let mut dv = roaring::RoaringTreemap::new();
@@ -226,7 +228,9 @@ fn pushed_products_carry_across_pages_before_cancellation() {
     let db =
         GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap();
     let src = db.open_table("t");
-    let (morsels, _) = src.plan_morsels(None, &[], 8192).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 8192))
+        .unwrap();
     let spec = ScanAggSpec {
         op: ScanAggOp::SumAdjustedProduct {
             left_slot: 0,
@@ -323,7 +327,11 @@ fn filter_column_feeding_projection_or_pushed_aggregate_is_read_once() {
     let run_agg = |projection: &[usize], aggs: &[ScanAggSpec], scales: &[i8]| {
         let src = db.open_table("t");
         let (morsels, _) = src
-            .plan_morsels(Some(projection), std::slice::from_ref(&filter), 4096)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(projection),
+                std::slice::from_ref(&filter),
+                4096,
+            ))
             .unwrap();
         let partial = Arc::new(Schema::new(
             scales.iter().flat_map(|&s| wide(s)).collect::<Vec<_>>(),
@@ -386,7 +394,11 @@ fn filter_column_feeding_projection_or_pushed_aggregate_is_read_once() {
     // A projected filter column keeps the filter-stage selection and decodes each page once.
     let src = db.open_table("t");
     let (morsels, _) = src
-        .plan_morsels(Some(&[0, 1]), std::slice::from_ref(&filter), 4096)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0, 1]),
+            std::slice::from_ref(&filter),
+            4096,
+        ))
         .unwrap();
     let mut rows = Vec::new();
     for m in &morsels {
@@ -464,7 +476,9 @@ fn multi_page_utf8_dict_scan_shares_dict_arc_across_pages_and_decodes_small_larg
     let db =
         GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap();
     let drain_batches = |src: &dyn TableSource, filters: &[goose_ir::Expr]| -> Vec<RowVector> {
-        let (morsels, _) = src.plan_morsels(None, filters, 4096).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, filters, 4096))
+            .unwrap();
         let mut out = Vec::new();
         for m in &morsels {
             let mut cur = src

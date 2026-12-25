@@ -364,7 +364,11 @@ impl<'a> Client<'a> {
             IcebergTableSource::open_location(TABLE, &head, None, self.credentials.clone())
                 .unwrap();
         let mut ids = Vec::new();
-        for morsel in &source.plan_morsels(None, &[], 1024).unwrap().0 {
+        for morsel in &source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+            .unwrap()
+            .0
+        {
             for batch in source.read_morsel(morsel, 1024).unwrap() {
                 let batch = batch.compact();
                 ids.extend(

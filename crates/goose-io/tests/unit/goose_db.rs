@@ -231,7 +231,13 @@ fn rewrite_v3_raw_footer(path: &Path, raw_footer: &[u8]) {
 }
 
 fn scan(source: &GooseTableSource) -> Vec<RowVector> {
-    let (morsels, _) = source.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[],
+            READ_BATCH_ROWS,
+        ))
+        .unwrap();
     morsels
         .iter()
         .flat_map(|m| source.read_morsel(m, READ_BATCH_ROWS).unwrap())
@@ -402,7 +408,11 @@ fn projected_remote_ranges_and_stage_pruning() {
     let source = file.open_table("data");
     let filter = goose_ir::col("id").gt(Expr::Literal(ScalarValue::Int64(5)));
     let (morsels, plan) = source
-        .plan_morsels(Some(&[0]), std::slice::from_ref(&filter), READ_BATCH_ROWS)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0]),
+            std::slice::from_ref(&filter),
+            READ_BATCH_ROWS,
+        ))
         .unwrap();
     assert_eq!((plan.total_files, plan.pruned_files), (2, 1));
     let before = metrics.snapshot();
@@ -418,7 +428,13 @@ fn projected_remote_ranges_and_stage_pruning() {
     let encoded = source.encode_stage_source(&[filter]).unwrap().unwrap();
     let reopened =
         goose_io::stage_scan::decode_stage_source("data", &schema, &encoded, vec![]).unwrap();
-    let (_, stats) = reopened.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+    let (_, stats) = reopened
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[],
+            READ_BATCH_ROWS,
+        ))
+        .unwrap();
     assert_eq!((stats.total_files, stats.pruned_files), (2, 1));
 }
 
@@ -631,7 +647,13 @@ fn explicit_codecs_write_paged_pages_and_check_page_crc() {
             bytes[chunk.paged.data_offset as usize] ^= 0x80;
             std::fs::write(&path, bytes).unwrap();
             let corrupted = inspect(&path).open_table("data");
-            let (morsels, _) = corrupted.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+            let (morsels, _) = corrupted
+                .plan_morsels(goose_vector::ScanPlanRequest::new(
+                    None,
+                    &[],
+                    READ_BATCH_ROWS,
+                ))
+                .unwrap();
             let err = corrupted
                 .read_morsel(&morsels[0], READ_BATCH_ROWS)
                 .unwrap_err();
@@ -891,7 +913,11 @@ fn remote_dict_scan(path: &Path, filter: Expr) -> (usize, usize, u64, u64) {
                 ..Default::default()
             });
     let (morsels, _) = source
-        .plan_morsels(None, std::slice::from_ref(&filter), READ_BATCH_ROWS)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            std::slice::from_ref(&filter),
+            READ_BATCH_ROWS,
+        ))
         .unwrap();
     let metrics = store.metrics().unwrap();
     let before = metrics.snapshot();
@@ -1026,7 +1052,13 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
         );
         assert_eq!(chunk.logical_bytes(), 320_000);
         let src = db.open_table("data");
-        let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                None,
+                &[],
+                READ_BATCH_ROWS,
+            ))
+            .unwrap();
         assert!(
             src.read_morsel_streaming(&morsels[0], READ_BATCH_ROWS, 4096, &mut |_| panic!(
                 "over budget"
@@ -1056,7 +1088,13 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
     write_single(&path, &schema, std::slice::from_ref(&batch));
     let db = inspect(&path);
     let src = db.open_table("t");
-    let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[],
+            READ_BATCH_ROWS,
+        ))
+        .unwrap();
     let mut streamed_rows = 0usize;
     src.read_morsel_streaming(&morsels[0], READ_BATCH_ROWS, 65_536, &mut |b| {
         streamed_rows += b.active_rows();
@@ -1197,7 +1235,13 @@ fn native_types_round_trip_in_goose_encodings() {
             std::fs::write(&path, fragment.finish().unwrap().0.into_inner()).unwrap();
             let src = inspect(&path).open_table("data");
             assert_eq!(src.schema(), &schema);
-            let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+            let (morsels, _) = src
+                .plan_morsels(goose_vector::ScanPlanRequest::new(
+                    None,
+                    &[],
+                    READ_BATCH_ROWS,
+                ))
+                .unwrap();
             let actual = src.read_morsel(&morsels[0], READ_BATCH_ROWS).unwrap();
             for row in 0..expected.num_rows {
                 assert_eq!(
@@ -1296,7 +1340,9 @@ fn scan_values(
     filters: &[Expr],
     col: usize,
 ) -> (Vec<ScalarValue>, ScanPlanStats) {
-    let (morsels, stats) = src.plan_morsels(None, filters, 4096).unwrap();
+    let (morsels, stats) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, filters, 4096))
+        .unwrap();
     let mut out = Vec::new();
     for b in morsels
         .iter()

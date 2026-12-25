@@ -616,11 +616,11 @@ fn hive_schema_union_widens_before_filtering_hidden_columns() {
     assert_eq!(table.schema().field(0).data_type, DataType::Int64);
     assert_eq!(table.schema().field(1).name, "extra");
     let (morsels, _) = table
-        .plan_morsels(
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
             Some(&[1, 0]),
             &[col("id").eq(lit(ScalarValue::Int64(7)))],
             8,
-        )
+        ))
         .unwrap();
     let rows = morsels
         .iter()
@@ -635,11 +635,11 @@ fn hive_schema_union_widens_before_filtering_hidden_columns() {
         ]]
     );
     let (morsels, _) = table
-        .plan_morsels(
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
             Some(&[1]),
             &[col("id").eq(lit(ScalarValue::Int64(i64::from(i32::MAX) + 1)))],
             8,
-        )
+        ))
         .unwrap();
     let rows = morsels
         .iter()
@@ -728,7 +728,9 @@ fn hive_schema_union_widens_before_filtering_hidden_columns() {
         );
         assert_eq!(store.metrics().unwrap().snapshot().max_inflight, expected);
         let gets = store.metrics().unwrap().snapshot().get_requests;
-        let (morsels, _) = source.plan_morsels(Some(&[0]), &[], 16).unwrap();
+        let (morsels, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 16))
+            .unwrap();
         let rows: usize = morsels
             .iter()
             .flat_map(|m| source.read_morsel(m, 16).unwrap())
@@ -797,7 +799,9 @@ fn on_disk_bloom_skips_absent_equalities_with_overlapping_bounds() {
     };
     assert_eq!(input(101i32), 0);
     let full = table.estimated_scan_input_bytes(Some(&[0]), &[]).unwrap();
-    let (ranges, stats) = table.plan_morsels(Some(&[0]), &[], 1).unwrap();
+    let (ranges, stats) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 1))
+        .unwrap();
     let completed = ranges
         .iter()
         .map(|m| m.planned_scan_bytes().unwrap())
@@ -813,7 +817,13 @@ fn on_disk_bloom_skips_absent_equalities_with_overlapping_bounds() {
         let planned = table
             .estimated_scan_input_bytes(Some(&[0, 1]), &predicates)
             .unwrap();
-        let (ranges, _) = table.plan_morsels(Some(&[1]), &predicates, 1).unwrap();
+        let (ranges, _) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[1]),
+                &predicates,
+                1,
+            ))
+            .unwrap();
         let actual: u64 = ranges.iter().map(|r| r.planned_scan_bytes().unwrap()).sum();
         assert_eq!(actual, planned);
         measured += actual;
@@ -826,14 +836,24 @@ fn on_disk_bloom_skips_absent_equalities_with_overlapping_bounds() {
     let before_bloom = table
         .estimated_scan_input_bytes(Some(&[0, 1]), &predicates)
         .unwrap();
-    let (ranges, _) = table.plan_morsels(Some(&[1]), &predicates, 1).unwrap();
+    let (ranges, _) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[1]),
+            &predicates,
+            1,
+        ))
+        .unwrap();
     let after_bloom: u64 = ranges.iter().map(|r| r.planned_scan_bytes().unwrap()).sum();
     assert_eq!(after_bloom + measured / 2, before_bloom);
     assert!(input(0i32) > 0 && input(0i32) < full);
     assert_eq!(input(50i32), full);
     for (val, groups) in [(50i32, 2usize), (1i32, 1usize)] {
         let (morsels, stats) = table
-            .plan_morsels(None, &[col("v").eq(lit(val))], 100)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                None,
+                &[col("v").eq(lit(val))],
+                100,
+            ))
             .unwrap();
         assert_eq!(stats.pruned_row_groups, groups);
         assert_eq!(morsels.len(), 2 - groups);
@@ -846,7 +866,9 @@ fn on_disk_bloom_skips_absent_equalities_with_overlapping_bounds() {
         list: vec![lit(50_i32), lit(51_i32)],
         negated: false,
     };
-    let (morsels, stats) = remote.plan_morsels(None, &[predicate], 100).unwrap();
+    let (morsels, stats) = remote
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[predicate], 100))
+        .unwrap();
     assert!(morsels.is_empty());
     assert_eq!(stats.pruned_row_groups, 2);
     for table in [&table, &remote] {
@@ -858,7 +880,13 @@ fn on_disk_bloom_skips_absent_equalities_with_overlapping_bounds() {
                 negated: false,
             },
         ] {
-            let (morsels, _) = table.plan_morsels(Some(&[1]), &[predicate], 100).unwrap();
+            let (morsels, _) = table
+                .plan_morsels(goose_vector::ScanPlanRequest::new(
+                    Some(&[1]),
+                    &[predicate],
+                    100,
+                ))
+                .unwrap();
             let actual = morsels
                 .iter()
                 .flat_map(|m| table.read_morsel(m, 100).unwrap())
@@ -982,11 +1010,11 @@ fn on_disk_bloom_bails_out_on_unproductive_column_and_keeps_productive_column() 
 
     // End-to-end plan_morsels matches exact surviving row groups.
     let (morsels, stats) = table
-        .plan_morsels(
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
             None,
             &[col("mode").eq(lit("MAIL")), col("key").eq(lit(42i32))],
             100,
-        )
+        ))
         .unwrap();
     assert_eq!(stats.pruned_row_groups, GROUPS - 1);
     assert_eq!(morsels.len(), 1);
@@ -1168,7 +1196,11 @@ fn sparse_integer_domain_prunes_parquet_row_groups_without_expanding_literals() 
     .unwrap();
     for table in [plain, hive] {
         let (morsels, stats) = table
-            .plan_morsels_for_drivers(Some(&[0]), &[], std::slice::from_ref(&filter), 1024, 1)
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 1024)
+                    .with_runtime_filters(std::slice::from_ref(&filter))
+                    .with_drivers(1),
+            )
             .unwrap();
         assert_eq!((stats.total_row_groups, stats.pruned_row_groups), (3, 1));
         let rows: Vec<_> = morsels
@@ -2295,7 +2327,9 @@ fn remote_opens_skip_size_probes_and_read_every_row() {
         }));
 
         log.clear();
-        let (morsels, _) = table.plan_morsels(None, &[], 4096).unwrap();
+        let (morsels, _) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
+            .unwrap();
         let mut values = Vec::new();
         for morsel in &morsels {
             for batch in table.read_morsel(morsel, 4096).unwrap() {
@@ -2616,7 +2650,13 @@ mod object_store_scan {
             col("k").lt(lit(40_i32)),
         ];
         log.clear();
-        let (morsels, stats) = table.plan_morsels(Some(&[0]), &filters, ROWS).unwrap();
+        let (morsels, stats) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[0]),
+                &filters,
+                ROWS,
+            ))
+            .unwrap();
         assert_eq!(stats.pruned_row_groups, 0);
         let planning = reads(&log);
         let cf = &table.files_ref()[0];
@@ -2640,7 +2680,13 @@ mod object_store_scan {
 
         // Distributed scans plan the same inventory again from the cached indexes.
         log.clear();
-        let (replanned, _) = table.plan_morsels(Some(&[0]), &filters, ROWS).unwrap();
+        let (replanned, _) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[0]),
+                &filters,
+                ROWS,
+            ))
+            .unwrap();
         assert!(log.requests().is_empty(), "{:?}", log.requests());
         assert_eq!(replanned.len(), morsels.len());
 
@@ -2686,7 +2732,13 @@ mod object_store_scan {
         // upper bound needs its pages.
         let filters = [col("d").gte(lit(0_i32)), col("d").lt(lit(BOUND))];
         log.clear();
-        let (morsels, _) = table.plan_morsels(Some(&[0]), &filters, ROWS).unwrap();
+        let (morsels, _) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[0]),
+                &filters,
+                ROWS,
+            ))
+            .unwrap();
         let planning = reads(&log);
         let cf = &table.files_ref()[0];
         for rg in 0..GROUPS {
@@ -2758,7 +2810,13 @@ mod object_store_scan {
         // Two equality stages estimate 0.01 each: 8192 * 1e-4 < 1 surviving row per group,
         // so planning withholds the payload, while 10 rows per group actually survive.
         let filters = [col("a").eq(lit("X")), col("b").eq(lit("Y"))];
-        let (morsels, _) = table.plan_morsels(Some(&[0]), &filters, ROWS).unwrap();
+        let (morsels, _) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[0]),
+                &filters,
+                ROWS,
+            ))
+            .unwrap();
         assert_eq!(morsels.len(), GROUPS);
         log.clear();
         let ids = read_ids(&table, &morsels);
@@ -2841,7 +2899,13 @@ mod object_store_scan {
 
         // The value is in every row group's dictionary, so no probe rejects a morsel.
         let filters = [col("s").eq(lit("v0007"))];
-        let (morsels, _) = table.plan_morsels(Some(&[0]), &filters, ROWS).unwrap();
+        let (morsels, _) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[0]),
+                &filters,
+                ROWS,
+            ))
+            .unwrap();
         assert_eq!(morsels.len(), GROUPS);
         log.clear();
         let ids = read_ids(&table, &morsels);
@@ -2901,7 +2965,9 @@ mod object_store_scan {
             .collect();
 
         let filters = [col("k").eq(lit(1i64))];
-        let (morsels, _) = table.plan_morsels(Some(&[0]), &filters, 64).unwrap();
+        let (morsels, _) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &filters, 64))
+            .unwrap();
         assert_eq!(morsels.len(), 2);
         let extract_fb = |m: &goose_vector::IoMorsel| match m {
             goose_vector::IoMorsel::Custom(custom) => custom
@@ -2946,7 +3012,9 @@ fn local_lookahead_preserves_logical_progress_and_tail_budgets() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let table = goose_io::ParquetTableSource::open("data", vec![path]).unwrap();
-    let (whole, stats) = table.plan_morsels(Some(&[0]), &[], 128).unwrap();
+    let (whole, stats) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 128))
+        .unwrap();
     assert_eq!(whole.len(), 1);
     assert_eq!(whole[0].planned_scan_bytes(), Some(stats.bytes_scanned));
     assert_eq!(
@@ -3002,7 +3070,9 @@ fn local_lookahead_preserves_logical_progress_and_tail_budgets() {
     assert!(charges[0] > 0);
     assert_eq!(charges[0], charges[1]);
 
-    let (splits, _) = table.plan_morsels(Some(&[0]), &[], 32).unwrap();
+    let (splits, _) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 32))
+        .unwrap();
     assert_eq!(splits.len(), 4);
     for split in splits {
         assert_eq!(split.local_prefetch_bytes(), split.planned_scan_bytes());
@@ -3069,7 +3139,10 @@ fn parallel_local_open_plan_lazy_stats_and_cursor_metadata_parity() {
             );
         }
         let (filtered_morsels, filtered_stats) = table
-            .plan_morsels_for_drivers(Some(&[0, 2]), &filters, &[], 32, threads)
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(Some(&[0, 2]), &filters, 32)
+                    .with_drivers(threads),
+            )
             .unwrap();
         // Only the filtered column (0) should have initialized stats; untouched columns (1, 2) stay
         // lazy.
@@ -3116,7 +3189,9 @@ fn parallel_local_open_plan_lazy_stats_and_cursor_metadata_parity() {
             }
         }
         let (all_morsels, all_stats) = table
-            .plan_morsels_for_drivers(Some(&[0]), &[], &[], 32, threads)
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 32).with_drivers(threads),
+            )
             .unwrap();
         (
             filtered_stats,
@@ -3197,7 +3272,9 @@ fn page_index_skip_without_column_index_and_pruning_with_column_index() {
             .column_index_range()
             .is_none()
     );
-    let (u_morsels, _) = unindexed.plan_morsels(Some(&[0]), &filter, 512).unwrap();
+    let (u_morsels, _) = unindexed
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &filter, 512))
+        .unwrap();
     assert_eq!(u_morsels.len(), 1);
     assert!(
         unindexed.files()[0].index_cache_ref().is_empty(),
@@ -3217,7 +3294,9 @@ fn page_index_skip_without_column_index_and_pruning_with_column_index() {
             .column_index_range()
             .is_some()
     );
-    let (i_morsels, _) = indexed.plan_morsels(Some(&[0]), &filter, 512).unwrap();
+    let (i_morsels, _) = indexed
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &filter, 512))
+        .unwrap();
     assert_eq!(i_morsels.len(), 1);
     assert!(
         !indexed.files()[0].index_cache_ref().is_empty(),
@@ -3394,7 +3473,9 @@ fn hive_filters_run_before_file_reads_with_no_output_columns() {
         col("amount").gt(lit(100i64)),
     ];
     assert!(filters.iter().all(|f| table.supports_exact_filter(f)));
-    let (splits, stats) = table.plan_morsels(Some(&[]), &filters, 8).unwrap();
+    let (splits, stats) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[]), &filters, 8))
+        .unwrap();
     assert_eq!(
         (
             stats.total_files,
@@ -3413,7 +3494,9 @@ fn hive_filters_run_before_file_reads_with_no_output_columns() {
     let rf = RuntimeFilter::from_i32_keys("ds", &[ds, ds + 2]);
     assert!(table.supports_exact_runtime_filter(&rf));
     let (splits, stats) = table
-        .plan_morsels_with_runtime_filters(Some(&[]), &[], &[rf], 8)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(Some(&[]), &[], 8).with_runtime_filters(&[rf]),
+        )
         .unwrap();
     assert_eq!((splits.len(), stats.pruned_files), (2, 2));
 }
@@ -3466,12 +3549,20 @@ fn narrow_bloom_and_prefix_page_index_skip_scan_work() {
     // TRY_CAST is only a zone-map predicate. Its bounds exclude the first
     // group before any page index is loaded or decoder predicate is built.
     let above = goose_ir::try_cast(col("k"), goose_ir::DataType::Int64).gt(lit(510_i64));
-    let (_, stats) = table.plan_morsels(Some(&[0]), &[above], 256).unwrap();
+    let (_, stats) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0]),
+            &[above],
+            256,
+        ))
+        .unwrap();
     assert_eq!((stats.total_row_groups, stats.pruned_row_groups), (2, 1));
     assert!(table.files()[0].index_cache_ref().is_empty());
     let eq = binary(col("k"), BinaryOp::IsNotDistinctFrom, lit(111i64));
     assert!(table.supports_exact_filter(&eq));
-    let (splits, stats) = table.plan_morsels(Some(&[1]), &[eq], 32).unwrap();
+    let (splits, stats) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[1]), &[eq], 32))
+        .unwrap();
     // Both groups span the key. Only the second group stores odd values.
     assert_eq!((stats.total_row_groups, stats.pruned_row_groups), (2, 1));
     assert_eq!(splits.len(), 1);
@@ -3480,7 +3571,9 @@ fn narrow_bloom_and_prefix_page_index_skip_scan_work() {
         [ScalarValue::Utf8("p311".into())]
     );
     let prefix = scalar_fn(ScalarFunc::StartsWith, vec![col("s"), lit("p10")]);
-    let (splits, stats) = table.plan_morsels(Some(&[]), &[prefix], 32).unwrap();
+    let (splits, stats) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[]), &[prefix], 32))
+        .unwrap();
     assert_eq!((stats.total_row_groups, stats.pruned_row_groups), (2, 1));
     // Of eight pages in the surviving group only [96,128) gets a morsel.
     assert_eq!(splits.len(), 1);
@@ -3548,7 +3641,9 @@ fn parquet_split_sort_bounds_report_exact_row_group_values() {
     let path = dir.path().join("bounds.parquet");
     goose_io::write_parquet_file(&path, &schema, &[batch], 8).unwrap();
     let table = goose_io::parquet_reader::ParquetTableSource::open("t", vec![path]).unwrap();
-    let (splits, _) = table.plan_morsels(Some(&[2, 0, 1]), &[], 8).unwrap();
+    let (splits, _) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[2, 0, 1]), &[], 8))
+        .unwrap();
     assert_eq!(splits.len(), 4);
     let bounds = |split, output| table.split_sort_bounds(split, output, &mut |_| true);
     let ints = |lo: i64, hi: i64, nulls| SplitSortBounds {
@@ -3671,7 +3766,9 @@ fn parquet_split_sort_bounds_reject_truncated_bounds_and_keep_sql_order() {
     }
     writer.close().unwrap();
     let table = goose_io::parquet_reader::ParquetTableSource::open("t", vec![path]).unwrap();
-    let (splits, _) = table.plan_morsels(None, &[], 4).unwrap();
+    let (splits, _) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4))
+        .unwrap();
     assert_eq!(splits.len(), 2);
     let bounds = |split, output| table.split_sort_bounds(split, output, &mut |_| true);
     let exact = |lo: ScalarValue, hi: ScalarValue| {
@@ -3778,7 +3875,9 @@ fn parquet_split_sort_bounds_reserve_decoded_uuid_text() {
     writer.close().unwrap();
 
     let table = goose_io::parquet_reader::ParquetTableSource::open("t", vec![path]).unwrap();
-    let (splits, _) = table.plan_morsels(None, &[], 4).unwrap();
+    let (splits, _) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4))
+        .unwrap();
     assert_eq!(splits.len(), 1);
     let mut offered = Vec::new();
     let bounds = table.split_sort_bounds(&splits[0], 0, &mut |bytes| {
@@ -3861,7 +3960,9 @@ fn parquet_small_and_large_dictionary_pages_decode_identically_across_morsels() 
     goose_io::write_parquet_file(&path, &schema, &[batch], 4_096).unwrap();
 
     let src = ParquetTableSource::open("dict_t", vec![path]).unwrap();
-    let (morsels, _) = src.plan_morsels(None, &[], 1_024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1_024))
+        .unwrap();
     assert!(morsels.len() >= 2, "expected multiple row-group morsels");
 
     // Scan twice to exercise both bypass (<= 4096 compressed bytes) and global cache hit

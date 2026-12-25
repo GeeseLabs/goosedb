@@ -266,7 +266,7 @@ pub(super) fn run_table_source<'a>(
     // the scan succeeds.
     let early_stop_bytes = match &morsels {
         ScanMorsels::Fixed(fixed)
-            if budget.tracks_progress()
+            if budget.is_tracked()
                 && (has_limit
                     || crate::engine::steps::pipeline_has_early_stop(steps)
                     || matches!(sink_kind, PipelineSinkKind::Branch { .. })) =>

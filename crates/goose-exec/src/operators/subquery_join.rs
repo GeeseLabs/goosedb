@@ -520,7 +520,6 @@ impl<'a> SubqueryJoin<'a> {
                 columns.push(Vector::Flat(FlatVector::Boolean {
                     values: values.freeze(),
                     nulls: None,
-                    len: n,
                 }));
                 return RowVector::new_with_rows(self.schema.clone(), columns, n)
                     .map_err(ExecError::from_vector);
@@ -653,7 +652,6 @@ impl<'a> SubqueryJoin<'a> {
                 let valid = validity.freeze();
                 Vector::Flat(FlatVector::Boolean {
                     values: values.freeze(),
-                    len: n,
                     nulls: (!valid.all_set()).then_some(valid),
                 })
             };

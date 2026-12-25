@@ -300,7 +300,9 @@ fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
         "non-all-null NaN column must never report Exact(0)"
     );
     let filt = goose_ir::col("f").gt(Expr::Literal(ScalarValue::Float64(50.0)));
-    let (morsels, _) = fsrc.plan_morsels(None, &[filt], 4096).unwrap();
+    let (morsels, _) = fsrc
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[filt], 4096))
+        .unwrap();
     let mut found = Vec::new();
     for m in &morsels {
         for rv in fsrc.read_morsel(m, 4096).unwrap() {
@@ -385,7 +387,9 @@ fn large_binary_sub_blocks_byte_capped_stripes_pruning_and_projection() {
     // 1. Point lookup `WHERE id = 23` reads ONLY the single matching ~1 MiB sub-block!
     let src = db.open_table("blobs");
     let pred = goose_ir::col("id").eq(Expr::Literal(ScalarValue::Int64(23)));
-    let (morsels, _) = src.plan_morsels(None, &[pred], 4096).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[pred], 4096))
+        .unwrap();
     assert_eq!(morsels.len(), 1);
     let out = src.read_morsel(&morsels[0], 4096).unwrap();
     assert_eq!(out.len(), 1);
@@ -406,7 +410,9 @@ fn large_binary_sub_blocks_byte_capped_stripes_pruning_and_projection() {
 
     // 2. Projection excluding `blob` (`SELECT id`) never reads the blob column at all!
     let src_proj = db.open_table("blobs");
-    let (pmorsels, _) = src_proj.plan_morsels(Some(&[0]), &[], 4096).unwrap();
+    let (pmorsels, _) = src_proj
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 4096))
+        .unwrap();
     let mut count = 0usize;
     for m in &pmorsels {
         for b in src_proj.read_morsel(m, 4096).unwrap() {
@@ -452,7 +458,9 @@ fn overlapping_stripes_report_true_bounds_and_corrupt_lz4_trailer_never_overflow
     let s1_schema = s1.schema.clone();
     write_multi_stripe(&path, &s1_schema, &[s1, s2], GooseWriteOptions::default());
     let src = inspect(&path).open_table("k");
-    let (morsels, _) = src.plan_morsels(None, &[], 4096).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
+        .unwrap();
     assert_eq!(morsels.len(), 2);
     let b0 = src.replayable_integer_bounds(&morsels[0], 0).unwrap();
     let b1 = src.replayable_integer_bounds(&morsels[1], 0).unwrap();
@@ -743,14 +751,18 @@ fn bench_4096_x_1mib_large_binary_sub_blocks() {
     let file_len = std::fs::metadata(&path).unwrap().len();
     let src = db.open_table("blobs");
     let pred = goose_ir::col("id").eq(Expr::Literal(ScalarValue::Int64(2048)));
-    let (morsels, _) = src.plan_morsels(None, &[pred], 4096).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[pred], 4096))
+        .unwrap();
     assert_eq!(morsels.len(), 1);
     let out = src.read_morsel(&morsels[0], 4096).unwrap();
     assert_eq!(out[0].num_rows, 1);
     let pt = src.scan_metrics();
 
     let src_id = db.open_table("blobs");
-    let (id_morsels, _) = src_id.plan_morsels(Some(&[0]), &[], 4096).unwrap();
+    let (id_morsels, _) = src_id
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 4096))
+        .unwrap();
     let mut rows_seen = 0usize;
     for m in &id_morsels {
         for b in src_id.read_morsel(m, 4096).unwrap() {

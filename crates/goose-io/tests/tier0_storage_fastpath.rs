@@ -248,7 +248,11 @@ fn unordered_filter_fetches_sparse_payloads_in_one_round() {
     )
     .unwrap();
     let (morsels, stats) = ice
-        .plan_morsels(None, &[col("k").eq(lit(43i64))], ROWS)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            &[col("k").eq(lit(43i64))],
+            ROWS,
+        ))
         .unwrap();
     assert!(morsels.is_empty());
     assert_eq!(stats.pruned_row_groups, 1);
@@ -266,7 +270,9 @@ fn unordered_filter_fetches_sparse_payloads_in_one_round() {
             )
             .unwrap();
     let (morsels, stats) = ice
-        .plan_morsels_with_runtime_filters(None, &[], &[keys], ROWS)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(None, &[], ROWS).with_runtime_filters(&[keys]),
+        )
         .unwrap();
     assert!(morsels.is_empty());
     assert_eq!(stats.pruned_row_groups, 1);
@@ -306,7 +312,11 @@ fn unordered_filter_fetches_sparse_payloads_in_one_round() {
             predicates.push(col("v2").gt(lit(payload(2 * ROWS + 1023).as_str())));
         }
         let (morsels, _) = source
-            .plan_morsels(Some(&projection), &predicates, ROWS)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&projection),
+                &predicates,
+                ROWS,
+            ))
             .unwrap();
         let mut expected = (0..ROWS).filter(|&i| selected(i));
         for morsel in &morsels {
@@ -487,7 +497,11 @@ fn grouped_table(dense: bool) -> (ParquetTableSource, Arc<Store>, u64, u64) {
 fn duplicate_projection_of_a_page_filtered_column() {
     let (table, _, _, _) = grouped_table(false);
     let (morsels, _) = table
-        .plan_morsels(Some(&[1, 1]), &[col("v").eq(lit(1024i64))], ROWS)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[1, 1]),
+            &[col("v").eq(lit(1024i64))],
+            ROWS,
+        ))
         .unwrap();
     assert_eq!(morsels.len(), 8);
     for morsel in &morsels {
@@ -505,7 +519,11 @@ fn prefetch_after_warmup_follows_observed_page_selectivity() {
     for dense in [false, true] {
         let (table, store, start, end) = grouped_table(dense);
         let (morsels, _) = table
-            .plan_morsels(Some(&[1]), &[col("k").eq(lit(42i64))], ROWS)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[1]),
+                &[col("k").eq(lit(42i64))],
+                ROWS,
+            ))
             .unwrap();
         assert_eq!(morsels.len(), 8);
         store.spans.lock().unwrap().clear();

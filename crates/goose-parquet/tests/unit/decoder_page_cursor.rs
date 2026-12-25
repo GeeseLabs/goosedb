@@ -134,7 +134,6 @@ fn expand_plain_with_nulls_preserves_logical_types_and_checks_boolean_len() {
     let bool_dense = Vector::Flat(FlatVector::Boolean {
         values: short_bool.freeze(),
         nulls: None,
-        len: 1,
     });
     assert!(expand_plain_with_nulls(&bool_dense, &valid_bm, 4, &DataType::Boolean).is_err());
 }

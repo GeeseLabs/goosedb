@@ -375,26 +375,31 @@ fn drain(file: &GooseFile, stage: bool) -> exn::Result<Vec<String>, IoError> {
         let _ = source.distinct_estimate(&field.name);
     }
 
-    let (morsels, _) = source.plan_morsels(None, &[], 4_096)?;
+    let (morsels, _) = source.plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4_096))?;
     let mut rows = Vec::new();
     for morsel in &morsels {
         render(&source.read_morsel(morsel, 1_000)?, &mut rows, name);
     }
 
     let filter = goose_ir::col("id").gt(Expr::Literal(ScalarValue::Int64(10)));
-    let (morsels, _) = source.plan_morsels(Some(&[0]), std::slice::from_ref(&filter), 512)?;
+    let (morsels, _) = source.plan_morsels(goose_vector::ScanPlanRequest::new(
+        Some(&[0]),
+        std::slice::from_ref(&filter),
+        512,
+    ))?;
     for morsel in &morsels {
         source.read_morsel(morsel, 97)?;
     }
 
-    let (morsels, _) = source.plan_morsels(None, &[], 4_096)?;
+    let (morsels, _) = source.plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4_096))?;
     for morsel in &morsels {
         source.read_morsel_streaming(morsel, 333, 64 * 1024, &mut |_| Ok(true))?;
     }
 
     if stage && let Some(payload) = source.encode_stage_source(&[])? {
         let remote = decode_stage_source(name, &schema, &payload, Vec::new())?;
-        let (morsels, _) = remote.plan_morsels(None, &[], 4_096)?;
+        let (morsels, _) =
+            remote.plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4_096))?;
         for morsel in &morsels {
             remote.read_morsel(morsel, 1_000)?;
         }

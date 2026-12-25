@@ -133,7 +133,9 @@ fn read_rows(
     projection: Option<&[usize]>,
     filters: &[Expr],
 ) -> exn::Result<Vec<Vec<ScalarValue>>, IoError> {
-    let (morsels, _) = source.plan_morsels(projection, filters, BATCH_ROWS)?;
+    let (morsels, _) = source.plan_morsels(goose_vector::ScanPlanRequest::new(
+        projection, filters, BATCH_ROWS,
+    ))?;
     let mut rows = Vec::new();
     for morsel in &morsels {
         for b in source.read_morsel(morsel, BATCH_ROWS)? {

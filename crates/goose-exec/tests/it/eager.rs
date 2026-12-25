@@ -67,9 +67,7 @@ impl TableSource for MockStatsTable {
 
     fn plan_morsels(
         &self,
-        _projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _morsel_size: usize,
+        _req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         Ok((vec![], ScanPlanStats::default()))
     }
@@ -93,11 +91,14 @@ impl TableSource for MockStatsTable {
         Some(self.bytes)
     }
 
-    fn estimated_distinct_count(&self, column: &str) -> Option<u64> {
+    fn distinct_estimate(&self, column: &str) -> Option<Estimate<u64>> {
         self.ndvs
             .iter()
             .find(|(c, _)| *c == column)
-            .map(|(_, n)| *n)
+            .map(|(_, n)| Estimate::Point {
+                value: *n,
+                source: Provenance::Catalog,
+            })
     }
 }
 

@@ -375,8 +375,6 @@ fn selectivity_vector_write_indices_into_reuses_capacity_across_variants() {
     let from_bm = SelectivityVector::from_bitmap(bm);
     from_bm.write_indices_into(&mut out);
     assert_eq!(out, vec![0, 2, 3, 6]);
-    // Trigger cached u16 indices path and verify identical output + pointer reuse.
-    assert_eq!(from_bm.as_u16_indices(), Some(&[0u16, 2, 3, 6][..]));
     from_bm.write_indices_into(&mut out);
     assert_eq!(out, vec![0, 2, 3, 6]);
     assert_eq!(out.as_ptr(), initial_ptr);

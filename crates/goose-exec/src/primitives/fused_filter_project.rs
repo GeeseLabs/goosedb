@@ -489,7 +489,6 @@ impl CompactLaneOut {
                 Vector::Flat(FlatVector::Boolean {
                     values: Bitmap::from_raw_words(words.freeze(), kept_rows),
                     nulls,
-                    len: kept_rows,
                 })
             }
             CompactBuf::Int8(values) => Vector::Flat(FlatVector::Int8 {
@@ -829,7 +828,7 @@ impl FusedFilterProjectOp {
 
         let dense_sel_bm = batch.selection.as_ref().and_then(|sel| {
             if sel.active_count().saturating_mul(4) >= num_rows {
-                sel.as_bitmap()
+                sel.bitmap()
             } else {
                 None
             }

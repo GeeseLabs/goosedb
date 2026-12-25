@@ -155,7 +155,11 @@ pub fn split_count(
             let count = catalog
                 .get(&scan.table_name)
                 .ok_or(())?
-                .estimated_split_count(scan.projection.as_deref(), &scan.filters, size)
+                .estimated_split_count(goose_vector::ScanPlanRequest::new(
+                    scan.projection.as_deref(),
+                    &scan.filters,
+                    size,
+                ))
                 .map_err(|_| ())?;
             total = total.saturating_add(count);
         }

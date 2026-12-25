@@ -36,6 +36,7 @@ use goose_vector::MutableBuffer;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
+use goose_vector::ScanPlanRequest;
 use goose_vector::ScanPlanStats;
 use goose_vector::StringViewBuilder;
 use goose_vector::TableSource;
@@ -759,11 +760,9 @@ macro_rules! sample_source {
 
             fn plan_morsels(
                 &self,
-                projection: Option<&[usize]>,
-                _filters: &[Expr],
-                morsel_size: usize,
+                req: ScanPlanRequest<'_>,
             ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-                self.rows.plan(projection, morsel_size)
+                self.rows.plan(req.projection, req.morsel_size)
             }
 
             fn read_morsel(

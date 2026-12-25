@@ -578,11 +578,10 @@ pub(crate) fn runtime_filter_from_scan_key_set(
         bitset,
         sel,
     )?;
-    if is_bloom
-        && let RuntimeFilterKind::Int32 { bloom, .. } | RuntimeFilterKind::Int64 { bloom, .. } =
-            &mut rf.kind
-    {
-        *bloom = Some(Arc::new(BloomFilter::from_blocks(set.words.clone())));
+    if is_bloom && let RuntimeFilterKind::Int { membership, .. } = &mut rf.kind {
+        *membership = goose_vector::IntMembership::Bloom(Arc::new(BloomFilter::from_blocks(
+            set.words.clone(),
+        )));
     }
     Some(rf)
 }
@@ -638,7 +637,7 @@ impl CompiledScanBloom {
             let col = batch.columns.get(slot)?;
             goose_function::hash_key_column(col, &mut hashes, idx, width);
         }
-        let existing_bm = batch.selection.as_ref().and_then(|s| s.as_bitmap());
+        let existing_bm = batch.selection.as_ref().and_then(|s| s.bitmap());
         let num_words = len.div_ceil(64);
         let mut out_words = MutableBuffer::<u64>::with_capacity(num_words);
         let mut kept = 0usize;
@@ -870,86 +869,32 @@ impl TableSource for BloomFilteredTableSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, goose_vector::ScanPlanStats), IoError> {
-        self.inner.plan_morsels(projection, filters, morsel_size)
+        self.inner.plan_morsels(req)
     }
 
     fn estimated_split_count(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<usize, IoError> {
-        self.inner
-            .estimated_split_count(projection, filters, morsel_size)
-    }
-
-    fn plan_morsels_with_runtime_filters(
-        &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-    ) -> exn::Result<(Vec<IoMorsel>, goose_vector::ScanPlanStats), IoError> {
-        self.inner.plan_morsels_with_runtime_filters(
-            projection,
-            filters,
-            runtime_filters,
-            morsel_size,
-        )
-    }
-
-    fn plan_morsels_for_drivers(
-        &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-        drivers: usize,
-    ) -> exn::Result<(Vec<IoMorsel>, goose_vector::ScanPlanStats), IoError> {
-        self.inner.plan_morsels_for_drivers(
-            projection,
-            filters,
-            runtime_filters,
-            morsel_size,
-            drivers,
-        )
+        self.inner.estimated_split_count(req)
     }
 
     fn plan_local_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        morsel_size: usize,
-        drivers: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(ScanMorsels, goose_vector::ScanPlanStats), IoError> {
-        self.inner
-            .plan_local_morsels(projection, filters, runtime_filters, morsel_size, drivers)
+        self.inner.plan_local_morsels(req)
     }
 
     fn plan_worker_files(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
+        req: goose_vector::ScanPlanRequest<'_>,
         shared_filters: usize,
-        morsel_size: usize,
-        drivers: usize,
         assign: &mut goose_vector::source::FileOwners<'_>,
     ) -> exn::Result<Option<(Vec<IoMorsel>, goose_vector::ScanPlanStats)>, IoError> {
-        self.inner.plan_worker_files(
-            projection,
-            filters,
-            runtime_filters,
-            shared_filters,
-            morsel_size,
-            drivers,
-            assign,
-        )
+        self.inner.plan_worker_files(req, shared_filters, assign)
     }
 
     fn read_morsel_streaming(
@@ -1127,12 +1072,14 @@ impl MorselCursor for LeasedFileCursor {
                 continue;
             }
             let opened = self.source.plan_worker_files(
-                self.projection.as_deref(),
-                &self.filters,
-                &self.runtime_filters,
+                goose_vector::ScanPlanRequest::new(
+                    self.projection.as_deref(),
+                    &self.filters,
+                    self.morsel_size,
+                )
+                .with_runtime_filters(&self.runtime_filters)
+                .with_drivers(self.target_drivers),
                 self.shared_count,
-                self.morsel_size,
-                self.target_drivers,
                 &mut |files| (files.len() == mask.len()).then(|| mask.clone()),
             )?;
             let Some((morsels, _)) = opened else {
@@ -1280,16 +1227,14 @@ pub fn build_scan_source(
             .map(|rf| {
                 let kind = match &rf.kind {
                     RuntimeFilterKind::Empty => "empty",
-                    RuntimeFilterKind::Int32 {
-                        exact_bitset: Some(_),
-                        ..
-                    }
-                    | RuntimeFilterKind::Int64 {
-                        exact_bitset: Some(_),
+                    RuntimeFilterKind::Int {
+                        membership: goose_vector::IntMembership::Exact(_),
                         ..
                     } => "exact",
-                    RuntimeFilterKind::Int32 { bloom: Some(_), .. }
-                    | RuntimeFilterKind::Int64 { bloom: Some(_), .. }
+                    RuntimeFilterKind::Int {
+                        membership: goose_vector::IntMembership::Bloom(_),
+                        ..
+                    }
                     | RuntimeFilterKind::Utf8 { .. } => "bloom",
                     _ => "range",
                 };
@@ -1372,12 +1317,14 @@ pub fn build_scan_source(
                 let (slots, mut stats): (Vec<Mutex<Vec<IoMorsel>>>, goose_vector::ScanPlanStats) =
                     if !has_local_change {
                         let (planned, stats) = ts
-                            .plan_morsels_for_drivers(
-                                projection,
-                                &spec.filters,
-                                &runtime_filters,
-                                morsel_size,
-                                target_drivers,
+                            .plan_morsels(
+                                goose_vector::ScanPlanRequest::new(
+                                    projection,
+                                    &spec.filters,
+                                    morsel_size,
+                                )
+                                .with_runtime_filters(&runtime_filters)
+                                .with_drivers(target_drivers),
                             )
                             .map_err(ExecError::from_io)?;
                         let mut grouped: Vec<Vec<IoMorsel>> =
@@ -1388,21 +1335,25 @@ pub fn build_scan_source(
                         (grouped.into_iter().map(Mutex::new).collect(), stats)
                     } else {
                         let (shared_inv, _) = ts
-                            .plan_morsels_for_drivers(
-                                shared_projection,
-                                &spec.filters,
-                                shared_filters,
-                                morsel_size,
-                                target_drivers,
+                            .plan_morsels(
+                                goose_vector::ScanPlanRequest::new(
+                                    shared_projection,
+                                    &spec.filters,
+                                    morsel_size,
+                                )
+                                .with_runtime_filters(shared_filters)
+                                .with_drivers(target_drivers),
                             )
                             .map_err(ExecError::from_io)?;
                         let (pruned, pruned_stats) = ts
-                            .plan_morsels_for_drivers(
-                                projection,
-                                &spec.filters,
-                                &runtime_filters,
-                                morsel_size,
-                                target_drivers,
+                            .plan_morsels(
+                                goose_vector::ScanPlanRequest::new(
+                                    projection,
+                                    &spec.filters,
+                                    morsel_size,
+                                )
+                                .with_runtime_filters(&runtime_filters)
+                                .with_drivers(target_drivers),
                             )
                             .map_err(ExecError::from_io)?;
                         // Keep lease-slot ownership 100% consistent across workers whether or not
@@ -1499,12 +1450,14 @@ pub fn build_scan_source(
                                 Some(grouped)
                             } else {
                                 let (fallback, _) = ts
-                                    .plan_morsels_for_drivers(
-                                        projection,
-                                        &spec.filters,
-                                        shared_filters,
-                                        morsel_size,
-                                        target_drivers,
+                                    .plan_morsels(
+                                        goose_vector::ScanPlanRequest::new(
+                                            projection,
+                                            &spec.filters,
+                                            morsel_size,
+                                        )
+                                        .with_runtime_filters(shared_filters)
+                                        .with_drivers(target_drivers),
                                     )
                                     .map_err(ExecError::from_io)?;
                                 let fallback_matches = fallback.len() == total
@@ -1543,12 +1496,14 @@ pub fn build_scan_source(
                             // maps deterministically without dropping re-split morsels, and
                             // evaluate worker-local runtime filters in `StreamStep::RuntimeFilter`.
                             let (fallback, fallback_stats) = ts
-                                .plan_morsels_for_drivers(
-                                    projection,
-                                    &spec.filters,
-                                    shared_filters,
-                                    morsel_size,
-                                    target_drivers,
+                                .plan_morsels(
+                                    goose_vector::ScanPlanRequest::new(
+                                        projection,
+                                        &spec.filters,
+                                        morsel_size,
+                                    )
+                                    .with_runtime_filters(shared_filters)
+                                    .with_drivers(target_drivers),
                                 )
                                 .map_err(ExecError::from_io)?;
                             if runtime_filters.len() > shared_count {
@@ -1641,12 +1596,10 @@ pub fn build_scan_source(
     let owned_files = match ctx.worker_shard {
         Some((shard, width)) if places_ranges && width > 1 && ring.len() == width => ts
             .plan_worker_files(
-                projection,
-                &spec.filters,
-                &runtime_filters,
+                goose_vector::ScanPlanRequest::new(projection, &spec.filters, morsel_size)
+                    .with_runtime_filters(&runtime_filters)
+                    .with_drivers(target_drivers),
                 shared_count,
-                morsel_size,
-                target_drivers,
                 &mut |files| {
                     owned_whole_files(files, ring, shard, shared_cache, ctx.memory_pool.clone())
                         .unwrap_or_else(|error| {
@@ -1666,20 +1619,16 @@ pub fn build_scan_source(
         Some((morsels, stats)) => (ScanMorsels::Fixed(morsels), stats),
         None if ctx.worker_shard.is_none() && ctx.stage_split_policy.is_none() => ts
             .plan_local_morsels(
-                projection,
-                &spec.filters,
-                &runtime_filters,
-                morsel_size,
-                target_drivers,
+                goose_vector::ScanPlanRequest::new(projection, &spec.filters, morsel_size)
+                    .with_runtime_filters(&runtime_filters)
+                    .with_drivers(target_drivers),
             )
             .map_err(ExecError::from_io)?,
         None => ts
-            .plan_morsels_for_drivers(
-                projection,
-                &spec.filters,
-                &runtime_filters,
-                morsel_size,
-                target_drivers,
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(projection, &spec.filters, morsel_size)
+                    .with_runtime_filters(&runtime_filters)
+                    .with_drivers(target_drivers),
             )
             .map(|(morsels, stats)| (ScanMorsels::Fixed(morsels), stats))
             .map_err(ExecError::from_io)?,
@@ -1707,12 +1656,14 @@ pub fn build_scan_source(
             // A local rejection of a shared file only skips this shard's row groups.
             if shared_count < runtime_filters.len() || projection != shared_projection {
                 (shared_inventory, scan_stats) = ts
-                    .plan_morsels_for_drivers(
-                        shared_projection,
-                        &spec.filters,
-                        shared_filters,
-                        morsel_size,
-                        target_drivers,
+                    .plan_morsels(
+                        goose_vector::ScanPlanRequest::new(
+                            shared_projection,
+                            &spec.filters,
+                            morsel_size,
+                        )
+                        .with_runtime_filters(shared_filters)
+                        .with_drivers(target_drivers),
                     )
                     .map_err(ExecError::from_io)?;
                 &shared_inventory

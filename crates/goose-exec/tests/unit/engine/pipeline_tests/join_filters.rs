@@ -50,7 +50,9 @@ fn split_file_charges_local_pruning_to_owned_row_groups() {
     let source: Arc<dyn TableSource> =
         Arc::new(goose_io::IcebergTableSource::open("t", dir.path(), None).unwrap());
     // Price each whole row group independently of the workers' split boundaries.
-    let (groups, _) = source.plan_morsels(None, &[], 32).unwrap();
+    let (groups, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 32))
+        .unwrap();
     assert_eq!(groups.len(), 4);
     let catalog = [("t".to_owned(), source)].into_iter().collect();
     let plan = PhysicalPlan::Scan {
@@ -519,9 +521,7 @@ fn distributed_split_scan_preserves_total_bytes_for_partial_or_overhead_sources(
 
         fn plan_morsels(
             &self,
-            _projection: Option<&[usize]>,
-            _filters: &[goose_ir::Expr],
-            _morsel_size: usize,
+            _req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_vector::IoError> {
             let morsels = self
                 .weights
@@ -633,10 +633,15 @@ fn distributed_split_scan_preserves_total_bytes_for_partial_or_overhead_sources(
 
         fn plan_morsels(
             &self,
-            _projection: Option<&[usize]>,
-            _filters: &[goose_ir::Expr],
-            _morsel_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_vector::IoError> {
+            if req
+                .runtime_filters
+                .iter()
+                .any(|rf| matches!(rf.kind, goose_vector::RuntimeFilterKind::Empty))
+            {
+                return Ok((vec![], ScanPlanStats::default()));
+            }
             Ok((
                 vec![IoMorsel::Custom(Arc::new(WeightedSplit(Some(40))))],
                 ScanPlanStats {
@@ -646,30 +651,10 @@ fn distributed_split_scan_preserves_total_bytes_for_partial_or_overhead_sources(
             ))
         }
 
-        fn plan_morsels_with_runtime_filters(
-            &self,
-            projection: Option<&[usize]>,
-            filters: &[goose_ir::Expr],
-            runtime_filters: &[RuntimeFilter],
-            morsel_size: usize,
-        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_vector::IoError> {
-            if runtime_filters
-                .iter()
-                .any(|rf| matches!(rf.kind, goose_vector::RuntimeFilterKind::Empty))
-            {
-                return Ok((vec![], ScanPlanStats::default()));
-            }
-            self.plan_morsels(projection, filters, morsel_size)
-        }
-
         fn plan_worker_files(
             &self,
-            _projection: Option<&[usize]>,
-            _filters: &[goose_ir::Expr],
-            runtime_filters: &[RuntimeFilter],
+            req: goose_vector::ScanPlanRequest<'_>,
             _shared_filters: usize,
-            _morsel_size: usize,
-            _drivers: usize,
             assign: &mut goose_vector::source::FileOwners<'_>,
         ) -> exn::Result<Option<(Vec<IoMorsel>, ScanPlanStats)>, goose_vector::IoError> {
             if !self.whole_files {
@@ -680,7 +665,8 @@ fn distributed_split_scan_preserves_total_bytes_for_partial_or_overhead_sources(
             };
             self.whole_file_assignments
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if runtime_filters
+            if req
+                .runtime_filters
                 .iter()
                 .any(|rf| matches!(rf.kind, goose_vector::RuntimeFilterKind::Empty))
             {

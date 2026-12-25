@@ -162,9 +162,7 @@ fn single_huge_morsel_cooperatively_yields_between_batches_on_one_worker() {
         }
         fn plan_morsels(
             &self,
-            _projection: Option<&[usize]>,
-            _filters: &[goose_ir::Expr],
-            _morsel_size: usize,
+            _req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
             Ok((
                 vec![IoMorsel::custom(SingleGiantMorsel)],

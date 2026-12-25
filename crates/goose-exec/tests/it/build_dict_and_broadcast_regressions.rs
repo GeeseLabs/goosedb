@@ -809,48 +809,20 @@ fn work_lease_mode_a_stripe_listing_below_threshold_skips_mode_b() {
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            batch_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-            self.inner.plan_morsels(projection, filters, batch_size)
-        }
-        fn plan_morsels_for_drivers(
-            &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            runtime_filters: &[goose_vector::RuntimeFilter],
-            morsel_size: usize,
-            drivers: usize,
-        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-            self.mode_b_calls.fetch_add(1, Ordering::Relaxed);
-            self.inner.plan_morsels_for_drivers(
-                projection,
-                filters,
-                runtime_filters,
-                morsel_size,
-                drivers,
-            )
+            if req.drivers.is_some() {
+                self.mode_b_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.plan_morsels(req)
         }
         fn plan_worker_files(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            runtime_filters: &[goose_vector::RuntimeFilter],
+            req: goose_vector::ScanPlanRequest<'_>,
             shared_filters: usize,
-            morsel_size: usize,
-            drivers: usize,
             assign: &mut goose_vector::source::FileOwners<'_>,
         ) -> exn::Result<Option<(Vec<IoMorsel>, ScanPlanStats)>, IoError> {
-            self.inner.plan_worker_files(
-                projection,
-                filters,
-                runtime_filters,
-                shared_filters,
-                morsel_size,
-                drivers,
-                assign,
-            )
+            self.inner.plan_worker_files(req, shared_filters, assign)
         }
         fn read_morsel(
             &self,

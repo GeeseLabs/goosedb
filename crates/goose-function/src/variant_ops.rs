@@ -746,7 +746,6 @@ pub(crate) fn eval_json_valid(
     Ok(Vector::Flat(FlatVector::Boolean {
         values: vals.freeze(),
         nulls: nulls.map(MutableBitmap::freeze),
-        len,
     }))
 }
 
@@ -830,7 +829,6 @@ pub(crate) fn eval_array_contains(
     Ok(Vector::Flat(FlatVector::Boolean {
         values: vals.freeze(),
         nulls: nulls.map(MutableBitmap::freeze),
-        len,
     }))
 }
 
@@ -1477,6 +1475,5 @@ pub(crate) fn eval_arrays_overlap(
     Ok(Vector::Flat(FlatVector::Boolean {
         values: vals.freeze(),
         nulls: nulls.map(MutableBitmap::freeze),
-        len,
     }))
 }

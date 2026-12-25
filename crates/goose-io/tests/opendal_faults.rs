@@ -96,7 +96,11 @@ fn scan_recovers_after_interrupted_response() {
         let store = Arc::new(Store::default());
         for source in scan_faults::sources(dir.path(), store.clone()) {
             let scan = || -> exn::Result<usize, IoError> {
-                let (morsels, _) = source.plan_morsels(None, &[], scan_faults::ROWS)?;
+                let (morsels, _) = source.plan_morsels(goose_vector::ScanPlanRequest::new(
+                    None,
+                    &[],
+                    scan_faults::ROWS,
+                ))?;
                 let mut rows = 0;
                 source.arm_morsels(&morsels);
                 for m in &morsels {

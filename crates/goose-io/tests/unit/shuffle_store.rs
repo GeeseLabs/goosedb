@@ -67,7 +67,7 @@ fn query_shuffle_shares_host_slots_and_settles_reads_without_a_stat() {
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     let flag = Arc::new(AtomicBool::new(false));
     let store = goose_io::IoStorageProvider::default()
-        .open_query_shuffle_store(dir.to_str().unwrap(), vec![], Some(flag.clone()))
+        .open_shuffle_store(dir.to_str().unwrap(), vec![], Some(flag.clone()))
         .unwrap()
         .unwrap();
     let payload = vec![21; 12288];
@@ -145,7 +145,7 @@ fn cancel_job_interrupts_an_inflight_object_read_and_releases_its_permit() {
     let uri = format!("http://{}/shuffle", listener.local_addr().unwrap());
     let cancelled = Arc::new(AtomicBool::new(false));
     let store = goose_io::IoStorageProvider::default()
-        .open_query_shuffle_store(&uri, vec![], Some(cancelled.clone()))
+        .open_shuffle_store(&uri, vec![], Some(cancelled.clone()))
         .unwrap()
         .unwrap();
     let reader = std::thread::spawn(move || {

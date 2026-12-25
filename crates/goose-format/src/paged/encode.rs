@@ -771,10 +771,10 @@ pub fn write_paged_column(
             page_rows,
             encoding_choice,
         ),
-        FlatVector::Boolean { values, len, .. } => write_bool_column(
+        FlatVector::Boolean { values, .. } => write_bool_column(
             out,
             values,
-            *len,
+            values.len(),
             nulls.as_ref(),
             logical_bytes,
             codec_choice,

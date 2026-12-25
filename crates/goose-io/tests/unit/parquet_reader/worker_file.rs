@@ -74,7 +74,9 @@ fn fully_pruned_hive_stage_counts_each_file_once() {
     let filters = [goose_ir::col("year").eq(goose_ir::lit(2026_i64))];
     assert!(!source.partition_tests(&filters, &[]).is_empty());
     for predicates in [filters.as_slice(), &[]] {
-        let (morsels, stats) = source.plan_morsels(None, predicates, 4096).unwrap();
+        let (morsels, stats) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, predicates, 4096))
+            .unwrap();
         assert!(morsels.is_empty());
         assert_eq!(stats.total_files, 3);
         assert_eq!(stats.pruned_files, 3);
@@ -139,7 +141,11 @@ fn worker_file_owners_open_only_their_own_footers() {
     // A worker that declines the listing has read no footer.
     assert!(
         source
-            .plan_worker_files(None, &[], &[], 0, 4096, 4, &mut |_| None)
+            .plan_worker_files(
+                goose_vector::ScanPlanRequest::new(None, &[], 4096).with_drivers(4),
+                0,
+                &mut |_| None
+            )
             .unwrap()
             .is_none()
     );
@@ -157,16 +163,20 @@ fn worker_file_owners_open_only_their_own_footers() {
         let source = open();
         let mut owners = Vec::new();
         let (morsels, stats) = source
-            .plan_worker_files(None, &[], &[], 0, 4096, 4, &mut |listed| {
-                listings.push(
-                    listed
-                        .iter()
-                        .map(|&(name, bytes)| (name.to_owned(), bytes))
-                        .collect::<Vec<_>>(),
-                );
-                owners = (0..listed.len()).map(|i| i % WORKERS == worker).collect();
-                Some(owners.clone())
-            })
+            .plan_worker_files(
+                goose_vector::ScanPlanRequest::new(None, &[], 4096).with_drivers(4),
+                0,
+                &mut |listed| {
+                    listings.push(
+                        listed
+                            .iter()
+                            .map(|&(name, bytes)| (name.to_owned(), bytes))
+                            .collect::<Vec<_>>(),
+                    );
+                    owners = (0..listed.len()).map(|i| i % WORKERS == worker).collect();
+                    Some(owners.clone())
+                },
+            )
             .unwrap()
             .expect("the listing is assigned");
         let loaded: Vec<bool> = source
@@ -217,9 +227,11 @@ fn owned_lazy_groups_preserve_bounded_stride_and_parallelism() {
     let source = ParquetTableSource::from_stage_scan("t", scan, &[], Default::default()).unwrap();
     let owned = |rows, drivers, filters: &[goose_ir::Expr]| {
         source
-            .plan_worker_files(None, filters, &[], 0, rows, drivers, &mut |_| {
-                Some(vec![true])
-            })
+            .plan_worker_files(
+                goose_vector::ScanPlanRequest::new(None, filters, rows).with_drivers(drivers),
+                0,
+                &mut |_| Some(vec![true]),
+            )
             .unwrap()
             .unwrap()
             .0
@@ -246,7 +258,7 @@ fn owned_lazy_groups_preserve_bounded_stride_and_parallelism() {
         "only three surviving groups"
     );
     let (shared, _) = source
-        .plan_morsels_for_drivers(None, &[], &[], 50, 2)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 50).with_drivers(2))
         .unwrap();
     assert_eq!(shared.len(), 8, "preserve shared range ownership");
 }

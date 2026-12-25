@@ -720,7 +720,9 @@ fn check_promoted_truncate_rewrite(width: u32, id: i32, wrapped: i32, other: i64
                 .iter()
                 .any(|file| file.partition["part"].as_ref() == Some(&key))
         );
-        let (parts, _) = source.plan_morsels(None, &filters, 1024).unwrap();
+        let (parts, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filters, 1024))
+            .unwrap();
         assert_eq!(parts.len(), 1);
         let batches = source.read_morsel(&parts[0], 1024).unwrap();
         assert_eq!(
@@ -1340,7 +1342,11 @@ fn overwrite_rejects_redundant_partition_transforms_with_distinct_names() {
     let opened = IcebergTableSource::open("redundant_part", &table_dir, None).unwrap();
     let eq_filter = goose_ir::col("id").eq(goose_ir::lit(7_i64));
     let (planned, _) = opened
-        .plan_morsels(None, std::slice::from_ref(&eq_filter), 1024)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            None,
+            std::slice::from_ref(&eq_filter),
+            1024,
+        ))
         .unwrap();
     assert_eq!(planned.len(), 1);
     let batches = opened.read_morsel(&planned[0], 1024).unwrap();

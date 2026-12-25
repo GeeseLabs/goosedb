@@ -31,6 +31,7 @@ use goose_vector::FlatVector;
 use goose_vector::IoMorsel;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
+use goose_vector::ScanPlanRequest;
 use goose_vector::ScanPlanStats;
 use goose_vector::TableSource;
 use goose_vector::Vector;
@@ -360,17 +361,15 @@ impl TableSource for RangeTableSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        _filters: &[Expr],
-        morsel_size: usize,
+        req: ScanPlanRequest<'_>,
     ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        let project_value = match projection {
+        let project_value = match req.projection {
             None | Some([0]) => true,
             Some([]) => false,
             _ => exn::bail!(IoError::invalid_sql("Invalid range projection")),
         };
         // Keep plans bounded even when a LIMIT reads a small prefix of a very large range.
-        let width = (morsel_size.max(1) as u64).max(self.total_rows.div_ceil(4096));
+        let width = (req.morsel_size.max(1) as u64).max(self.total_rows.div_ceil(4096));
         let mut offset = 0;
         let mut morsels = Vec::new();
         while offset < self.total_rows {

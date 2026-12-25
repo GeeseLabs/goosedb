@@ -265,14 +265,6 @@ impl SinkRuntime for IoStorageProvider {
         &self,
         shuffle_uri: &str,
         credentials: Vec<goose_vector::WireGrantEntry>,
-    ) -> exn::Result<Option<Arc<dyn goose_vector::ShuffleStore>>, IoError> {
-        self.open_query_shuffle_store(shuffle_uri, credentials, None)
-    }
-
-    fn open_query_shuffle_store(
-        &self,
-        shuffle_uri: &str,
-        credentials: Vec<goose_vector::WireGrantEntry>,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> exn::Result<Option<Arc<dyn goose_vector::ShuffleStore>>, IoError> {
         let creds = self.worker_credentials(credentials)?;
@@ -308,14 +300,7 @@ impl SinkRuntime for IoStorageProvider {
         cleanup_staging_dir(staging_dir);
     }
 
-    fn sink_credentials_wire(&self, spec: &SinkSpec) -> Vec<WireGrantEntry> {
-        self.try_sink_credentials_wire(spec).unwrap_or_default()
-    }
-
-    fn try_sink_credentials_wire(
-        &self,
-        spec: &SinkSpec,
-    ) -> exn::Result<Vec<WireGrantEntry>, IoError> {
+    fn sink_credentials_wire(&self, spec: &SinkSpec) -> exn::Result<Vec<WireGrantEntry>, IoError> {
         if spec.options.iceberg_catalog.is_some() {
             if !crate::is_remote_uri(&spec.target_path) {
                 return Ok(Vec::new());
@@ -405,26 +390,18 @@ impl WorkerStorageProvider for IoStorageProvider {
         schema: &Schema,
         payload: &[u8],
         credentials: Vec<WireGrantEntry>,
-    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
-        crate::stage_scan::decode_stage_source_with_registry(
-            name,
-            schema,
-            payload,
-            credentials,
-            self.format_registry.as_deref(),
-            &self.credentials,
-        )
-    }
-
-    fn decode_stage_source_for_attempt(
-        &self,
         replay_off_owner: bool,
-        name: &str,
-        schema: &Schema,
-        payload: &[u8],
-        credentials: Vec<WireGrantEntry>,
     ) -> exn::Result<Arc<dyn TableSource>, IoError> {
-        let decode = || self.decode_stage_source(name, schema, payload, credentials);
+        let decode = || {
+            crate::stage_scan::decode_stage_source_with_registry(
+                name,
+                schema,
+                payload,
+                credentials,
+                self.format_registry.as_deref(),
+                &self.credentials,
+            )
+        };
         if replay_off_owner {
             crate::caching::REPLAY_SOURCE.sync_scope((), decode)
         } else {

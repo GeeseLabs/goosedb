@@ -159,7 +159,9 @@ fn csv_dialect_matches_across_inference_frames_and_workers() {
     let stdin =
         TextTableSource::open_input_bytes("t", data.to_vec().into(), None, options).unwrap();
     for src in [&file as &dyn TableSource, &stdin, worker.as_ref()] {
-        let (splits, _) = src.plan_morsels(None, &[], 128).unwrap();
+        let (splits, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 128))
+            .unwrap();
         let mut rows = vec![];
         for split in splits {
             for batch in src.read_morsel(&split, 128).unwrap() {
@@ -197,7 +199,9 @@ fn csv_whitespace_preserves_string_fields_and_nulls_numeric_fields() {
         Default::default(),
     )
     .unwrap();
-    let (morsels, _) = source.plan_morsels(None, &[], 100).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 100))
+        .unwrap();
     let actual = morsels
         .iter()
         .flat_map(|m| source.read_morsel(m, 100).unwrap())
@@ -234,7 +238,9 @@ fn fixed_text_stripes_emit_batches_within_the_scan_window() {
         let path = dir.join(name);
         std::fs::write(&path, input).unwrap();
         let src = TextTableSource::open_paths("events", vec![path]).unwrap();
-        let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+            .unwrap();
         assert_eq!(morsels.len(), 1);
         let mut values = Vec::new();
         src.read_morsel_streaming(&morsels[0], 1024, 1, &mut |batch| {
@@ -454,7 +460,9 @@ fn compressed_scan_charges_decompressed_bytes() {
         Default::default(),
     )
     .unwrap();
-    let (morsels, _) = source.plan_morsels(None, &[], 4096).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
+        .unwrap();
     assert_eq!(morsels.len(), 1);
     let budget = goose_vector::ScanByteBudget::new(Some(4096));
     let _budget = budget.enter();
@@ -539,7 +547,9 @@ fn compressed_text_streams_one_morsel_and_roundtrips_worker_source() {
         let wire = src.encode_stage_source(&[]).unwrap().unwrap();
         let worker =
             goose_io::stage_scan::decode_stage_source("rows", src.schema(), &wire, vec![]).unwrap();
-        let (morsels, _) = worker.plan_morsels(None, &[], 1).unwrap();
+        let (morsels, _) = worker
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
+            .unwrap();
         assert_eq!(morsels.len(), 1);
         let mut first = Vec::new();
         worker
@@ -564,7 +574,9 @@ fn reader_sniffs_compressed_json_with_bom_and_can_replay() {
     assert_eq!(src.format(), TextFormat::Jsonl);
     assert!(!src.supports_distributed_scan());
     assert!(src.encode_stage_source(&[]).unwrap().is_none());
-    let (morsels, _) = src.plan_morsels(None, &[], 1).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
+        .unwrap();
     for _ in 0..2 {
         let batches = src.read_morsel(&morsels[0], 1).unwrap();
         assert_eq!(batches[0].get_row(0), vec![ScalarValue::Int64(2)]);
@@ -597,7 +609,9 @@ fn sniffed_csv_worker_preserves_headerless_rows_and_custom_quotes() {
     let wire = src.encode_stage_source(&[]).unwrap().unwrap();
     let worker =
         goose_io::stage_scan::decode_stage_source("rows", src.schema(), &wire, vec![]).unwrap();
-    let (splits, _) = worker.plan_morsels(None, &[], 1).unwrap();
+    let (splits, _) = worker
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
+        .unwrap();
     assert_eq!(splits.len(), 3);
     let rows: Vec<_> = splits
         .iter()
@@ -647,7 +661,9 @@ fn dirty_text_records_are_atomic_across_inference_and_decoding() {
         std::fs::write(&file, bytes).unwrap();
         assert!(open(false).is_err());
         let src = open(true).unwrap();
-        let (splits, _) = src.plan_morsels(None, &[], 100).unwrap();
+        let (splits, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 100))
+            .unwrap();
         let batch = src.read_morsel(&splits[0], 100).unwrap();
         assert_eq!(batch[0].num_rows, 2);
         assert_eq!(
@@ -695,7 +711,9 @@ fn dirty_text_records_are_atomic_across_inference_and_decoding() {
             )
             .unwrap();
             for projection in [None, Some(&[][..]), Some(&[0][..])] {
-                let (splits, _) = src.plan_morsels(projection, &[], 10000).unwrap();
+                let (splits, _) = src
+                    .plan_morsels(goose_vector::ScanPlanRequest::new(projection, &[], 10000))
+                    .unwrap();
                 let result = src.read_morsel(&splits[0], 10000);
                 if ignore_errors {
                     assert_eq!(result.unwrap()[0].num_rows, SCHEMA_INFER_MAX_RECORDS + 1);
@@ -718,7 +736,9 @@ fn columns_sampled_across_files_keep_non_date_strings() {
     std::fs::write(&b, "v\nunknown\n").unwrap();
     let src = TextTableSource::open_paths("sample", vec![a, b]).unwrap();
     assert_eq!(src.schema().field(0).data_type, DataType::Utf8);
-    let (m, _) = src.plan_morsels(None, &[], 10).unwrap();
+    let (m, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 10))
+        .unwrap();
     assert_eq!(
         src.read_morsel(&m[1], 10).unwrap()[0].get_row(0)[0],
         ScalarValue::Utf8("unknown".into())
@@ -752,7 +772,7 @@ fn multi_file_text_schema_and_stripes_preserve_values() {
         assert_eq!(src.schema().fields[0].data_type, DataType::Float64);
         assert!(src.schema().fields[1].nullable && src.schema().fields[2].nullable);
         let plan = |rows| {
-            src.plan_morsels_for_drivers(None, &[], &[], rows, 2)
+            src.plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], rows).with_drivers(2))
                 .unwrap()
                 .0
         };
@@ -793,7 +813,13 @@ fn csv_multiline_quotes_and_multi_stripe_parallel_scan() {
     assert_eq!(src.schema().fields[3].data_type, DataType::Boolean);
     assert_eq!(src.schema().fields[4].data_type, DataType::Date32);
 
-    let (morsels, _) = src.plan_morsels(Some(&[0, 1, 2]), &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0, 1, 2]),
+            &[],
+            1024,
+        ))
+        .unwrap();
     assert!(
         morsels.len() >= 2,
         "expected multiple stripes, got {}",
@@ -850,7 +876,9 @@ fn jsonl_schema_inference_missing_keys_and_multi_stripe() {
     assert_eq!(extra_f.data_type, DataType::Utf8);
     assert!(extra_f.nullable);
 
-    let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
     assert!(morsels.len() >= 2);
     let mut total = 0usize;
     for m in &morsels {
@@ -912,7 +940,7 @@ fn hive_pruned_text_and_worker_plan_identical_driver_stripes() {
     let field = &src.schema().fields[src.schema().index_of("part").unwrap()];
     let filters = [goose_ir::col_ref(field).eq(goose_ir::lit("keep"))];
     let plan = src
-        .plan_morsels_for_drivers(None, &filters, &[], 1_000_000, 1)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filters, 1_000_000).with_drivers(1))
         .unwrap();
     assert_eq!(plan.1.pruned_files, 1);
     assert!(plan.0.len() > 1);
@@ -928,7 +956,7 @@ fn hive_pruned_text_and_worker_plan_identical_driver_stripes() {
     let worker =
         goose_io::stage_scan::decode_stage_source("events", src.schema(), &wire, vec![]).unwrap();
     let remote = worker
-        .plan_morsels_for_drivers(None, &filters, &[], 1_000_000, 1)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filters, 1_000_000).with_drivers(1))
         .unwrap();
     let planned = |ranges: &[goose_vector::IoMorsel]| {
         ranges
@@ -1015,9 +1043,15 @@ fn csv_local_drivers_claim_each_remote_byte_once() {
         assert!(store.ranges.lock().unwrap().is_empty());
     }
 
-    assert!(source.estimated_split_count(None, &[], 100).unwrap() > 1);
-    let (goose_vector::ScanMorsels::Deferred(cursor), stats) =
-        source.plan_local_morsels(None, &[], &[], 100, 4).unwrap()
+    assert!(
+        source
+            .estimated_split_count(goose_vector::ScanPlanRequest::new(None, &[], 100))
+            .unwrap()
+            > 1
+    );
+    let (goose_vector::ScanMorsels::Deferred(cursor), stats) = source
+        .plan_local_morsels(goose_vector::ScanPlanRequest::new(None, &[], 100).with_drivers(4))
+        .unwrap()
     else {
         panic!("expected a deferred CSV scan");
     };
@@ -1070,7 +1104,11 @@ fn csv_local_cursor_checks_cancellation_and_limits_during_record_framing() {
     std::fs::write(&path, &raw).unwrap();
     let mut source = TextTableSource::open_paths("csv", vec![path]).unwrap();
     *source.stripe_bytes_mut() = 8;
-    let cursor = || match source.plan_local_morsels(None, &[], &[], 100, 4).unwrap().0 {
+    let cursor = || match source
+        .plan_local_morsels(goose_vector::ScanPlanRequest::new(None, &[], 100).with_drivers(4))
+        .unwrap()
+        .0
+    {
         goose_vector::ScanMorsels::Deferred(cursor) => cursor,
         _ => panic!("expected a deferred CSV scan"),
     };
@@ -1121,7 +1159,9 @@ fn single_csv_driver_preserves_headerless_file_and_record_order() {
     .unwrap();
     *source.stripe_bytes_mut() = 5;
     let (goose_vector::ScanMorsels::Deferred(cursor), _) = source
-        .plan_local_morsels(Some(&[0]), &[], &[], 100, 4)
+        .plan_local_morsels(
+            goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 100).with_drivers(4),
+        )
         .unwrap()
     else {
         panic!("expected a deferred TSV scan");
@@ -1157,7 +1197,11 @@ fn json_array_and_pretty_objects_retain_records_across_scan_modes() {
         goose_io::stage_scan::decode_stage_source("file", file.schema(), &wire, vec![]).unwrap();
     for source in [&stdin as &dyn TableSource, &file, worker.as_ref()] {
         let (splits, _) = source
-            .plan_morsels(Some(&[source.schema().index_of("n").unwrap()]), &[], 1)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[source.schema().index_of("n").unwrap()]),
+                &[],
+                1,
+            ))
             .unwrap();
         let rows: Vec<_> = splits
             .iter()
@@ -1208,7 +1252,9 @@ fn mixed_json_sequence_retains_multiline_records_across_stripes_and_stdin() {
     let worker =
         goose_io::stage_scan::decode_stage_source("t", file.schema(), &wire, vec![]).unwrap();
     for source in [&stdin as &dyn TableSource, &file, worker.as_ref()] {
-        let (splits, _) = source.plan_morsels(Some(&[0]), &[], 1).unwrap();
+        let (splits, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 1))
+            .unwrap();
         let values: Vec<_> = splits
             .iter()
             .flat_map(|m| source.read_morsel(m, 1).unwrap())
@@ -1231,7 +1277,7 @@ fn mixed_json_sequence_retains_multiline_records_across_stripes_and_stdin() {
     )
     .unwrap();
     let (goose_vector::ScanMorsels::Deferred(cursor), _) = compressed
-        .plan_local_morsels(Some(&[0]), &[], &[], 1, 4)
+        .plan_local_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 1).with_drivers(4))
         .unwrap()
     else {
         panic!("expected deferred compressed parser")
@@ -1267,7 +1313,9 @@ fn json_suffix_recovers_line_errors_and_documents_consume_shared_scan_budget() {
         Default::default(),
     )
     .unwrap();
-    let (splits, _) = source.plan_morsels(None, &[], 10).unwrap();
+    let (splits, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 10))
+        .unwrap();
     let rows: Vec<_> = source
         .read_morsel(&splits[0], 10)
         .unwrap()
@@ -1282,7 +1330,9 @@ fn json_suffix_recovers_line_errors_and_documents_consume_shared_scan_budget() {
     let doc = br#"[{"n":1},{"n":2}]"#;
     std::fs::write(&path, doc).unwrap();
     let source = TextTableSource::open_paths("t", vec![path]).unwrap();
-    let (splits, _) = source.plan_morsels(None, &[], 10).unwrap();
+    let (splits, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 10))
+        .unwrap();
     let budget = goose_vector::ScanByteBudget::new(Some((2 * doc.len() - 1) as u64));
     let _entered = budget.enter();
     source.read_morsel(&splits[0], 10).unwrap();
@@ -1335,7 +1385,9 @@ fn compressed_and_positional_drivers_parse_bounded_blocks_once() {
                 .with_stripe_bytes(53);
             let id = source.schema().index_of("id").unwrap();
             let (goose_vector::ScanMorsels::Deferred(cursor), _) = source
-                .plan_local_morsels(Some(&[id]), &[], &[], 64, 4)
+                .plan_local_morsels(
+                    goose_vector::ScanPlanRequest::new(Some(&[id]), &[], 64).with_drivers(4),
+                )
                 .unwrap()
             else {
                 panic!("expected concurrent cursor");
@@ -1392,7 +1444,9 @@ fn unsampled_json_files_detect_array_framing_on_coordinator_and_worker() {
     let worker =
         goose_io::stage_scan::decode_stage_source("d", local.schema(), &wire, vec![]).unwrap();
     for source in [&local as &dyn TableSource, worker.as_ref()] {
-        let (splits, _) = source.plan_morsels(None, &[], 4).unwrap();
+        let (splits, _) = source
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4))
+            .unwrap();
         let mut ids = Vec::new();
         for split in splits {
             for batch in source.read_morsel(&split, 8).unwrap() {
@@ -1437,8 +1491,9 @@ fn compressed_csv_framing_respects_escapes_boundaries_and_record_budget() {
         .with_stripe_bytes(5)
     };
     let cursor = |source: &TextTableSource| {
-        let (goose_vector::ScanMorsels::Deferred(c), _) =
-            source.plan_local_morsels(None, &[], &[], 100, 16).unwrap()
+        let (goose_vector::ScanMorsels::Deferred(c), _) = source
+            .plan_local_morsels(goose_vector::ScanPlanRequest::new(None, &[], 100).with_drivers(16))
+            .unwrap()
         else {
             panic!("expected deferred blocks")
         };
@@ -1509,7 +1564,9 @@ fn local_text_inference_and_compressed_rows_share_the_spill_device_gate() {
         assert_eq!(open().err().unwrap().code, goose_ir::ErrorCode::Cancelled);
     }
     let source = open().unwrap();
-    let (morsels, _) = source.plan_morsels(None, &[], 4096).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
+        .unwrap();
     {
         let _slot = device.acquire(1).unwrap();
         let _deadline = goose_vector::QueryDeadline::after_ms(Some(25)).enter();
@@ -1618,7 +1675,9 @@ fn csv_lossless_inference_column_types_and_default_nullable() {
             ("iso_date", DataType::Date32, true),
         ]
     );
-    let (morsels, _) = source.plan_morsels(None, &[], 64).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+        .unwrap();
     let rows: Vec<_> = morsels
         .iter()
         .flat_map(|m| source.read_morsel(m, 64).unwrap())
@@ -1653,7 +1712,9 @@ fn csv_lossless_inference_column_types_and_default_nullable() {
     .unwrap();
     assert_eq!(typed.schema().field(0).data_type, DataType::Utf8);
     assert_eq!(typed.schema().field(1).data_type, DataType::Decimal(18, 4));
-    let (morsels, _) = typed.plan_morsels(None, &[], 64).unwrap();
+    let (morsels, _) = typed
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+        .unwrap();
     let batch = &typed.read_morsel(&morsels[0], 64).unwrap()[0];
     assert_eq!(batch.get_row(0)[0], ScalarValue::Utf8("02139".into()));
     assert_eq!(
@@ -1711,7 +1772,9 @@ fn csv_null_padding_default_false_and_errors_report_file_and_line() {
     )
     .unwrap()
     .with_stripe_bytes(16);
-    let (morsels, _) = source.plan_morsels(None, &[], 64).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+        .unwrap();
     let exec_err = morsels
         .iter()
         .try_for_each(|m| source.read_morsel(m, 64).map(|_| ()))
@@ -1733,7 +1796,9 @@ fn csv_null_padding_default_false_and_errors_report_file_and_line() {
         Default::default(),
     )
     .unwrap();
-    let (morsels, _) = padded.plan_morsels(None, &[], 64).unwrap();
+    let (morsels, _) = padded
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+        .unwrap();
     let rows: Vec<_> = morsels
         .iter()
         .flat_map(|m| padded.read_morsel(m, 64).unwrap())
@@ -1758,7 +1823,9 @@ fn csv_null_padding_default_false_and_errors_report_file_and_line() {
         Default::default(),
     )
     .unwrap();
-    let (morsels, _) = bad_type.plan_morsels(None, &[], 64).unwrap();
+    let (morsels, _) = bad_type
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+        .unwrap();
     let type_err = morsels
         .iter()
         .try_for_each(|m| bad_type.read_morsel(m, 64).map(|_| ()))
@@ -1770,11 +1837,15 @@ fn csv_null_padding_default_false_and_errors_report_file_and_line() {
 
     // 5. Distributed TextStageFile preserves stripe start lines for non-first stripes; legacy
     //    frames without start lines omit `at line` instead of fabricating `at line 1`.
-    let _ = source.plan_morsels(None, &[], 64).unwrap();
+    let _ = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+        .unwrap();
     let wire = source.encode_stage_source(&[]).unwrap().unwrap();
     let worker =
         goose_io::stage_scan::decode_stage_source("multi", source.schema(), &wire, vec![]).unwrap();
-    let (worker_morsels, _) = worker.plan_morsels(None, &[], 64).unwrap();
+    let (worker_morsels, _) = worker
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+        .unwrap();
     assert!(worker_morsels.len() >= 2, "expected multiple stripes");
     let worker_err = worker_morsels
         .iter()
@@ -1804,7 +1875,9 @@ fn csv_null_padding_default_false_and_errors_report_file_and_line() {
     let legacy_worker =
         goose_io::stage_scan::decode_stage_source("multi", source.schema(), &legacy_wire, vec![])
             .unwrap();
-    let (legacy_morsels, _) = legacy_worker.plan_morsels(None, &[], 64).unwrap();
+    let (legacy_morsels, _) = legacy_worker
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+        .unwrap();
     let legacy_err = legacy_morsels
         .iter()
         .try_for_each(|m| legacy_worker.read_morsel(m, 64).map(|_| ()))
@@ -1917,7 +1990,13 @@ fn csv_inferred_int_rejects_leading_zero_and_plus_beyond_sample_window() {
 
     // Both projected and unprojected (e.g. COUNT(*)) scans must fail with file:line + hint.
     for proj in [Some(vec![0]), Some(vec![])] {
-        let (morsels, _) = src.plan_morsels(proj.as_deref(), &[], 4096).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                proj.as_deref(),
+                &[],
+                4096,
+            ))
+            .unwrap();
         let err = morsels
             .iter()
             .try_for_each(|m| src.read_morsel_streaming(m, 4096, 1 << 20, &mut |_| Ok(true)))
@@ -1946,7 +2025,9 @@ fn csv_inferred_int_rejects_leading_zero_and_plus_beyond_sample_window() {
         Default::default(),
     )
     .unwrap();
-    let (morsels, _) = src_int.plan_morsels(Some(&[0]), &[], 4096).unwrap();
+    let (morsels, _) = src_int
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 4096))
+        .unwrap();
     let mut last_val = None;
     for m in &morsels {
         src_int
@@ -1973,7 +2054,9 @@ fn csv_inferred_int_rejects_leading_zero_and_plus_beyond_sample_window() {
         Default::default(),
     )
     .unwrap();
-    let (morsels, _) = src_str.plan_morsels(Some(&[0]), &[], 4096).unwrap();
+    let (morsels, _) = src_str
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 4096))
+        .unwrap();
     let mut last_str = None;
     for m in &morsels {
         src_str
@@ -2005,7 +2088,9 @@ fn csv_inferred_int_rejects_leading_zero_and_plus_beyond_sample_window() {
         )
         .unwrap();
         assert_eq!(s.schema().field(0).data_type, DataType::Int64);
-        let (ms, _) = s.plan_morsels(None, &[], 64).unwrap();
+        let (ms, _) = s
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+            .unwrap();
         let err = s
             .read_morsel_streaming(&ms[0], 64, 1 << 20, &mut |_| Ok(true))
             .unwrap_err();
@@ -2029,7 +2114,9 @@ fn csv_inferred_int_rejects_leading_zero_and_plus_beyond_sample_window() {
         Default::default(),
     )
     .unwrap();
-    let (ms, _) = zeros_src.plan_morsels(None, &[], 64).unwrap();
+    let (ms, _) = zeros_src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+        .unwrap();
     let mut vals = Vec::new();
     zeros_src
         .read_morsel_streaming(&ms[0], 64, 1 << 20, &mut |batch| {
@@ -2086,7 +2173,9 @@ fn csv_timestamp_accepts_hour_minute_without_seconds() {
         inferred.schema().field(1).data_type,
         DataType::TimestampMicros
     );
-    let (ms, _) = inferred.plan_morsels(None, &[], 64).unwrap();
+    let (ms, _) = inferred
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
+        .unwrap();
     let mut rows = Vec::new();
     inferred
         .read_morsel_streaming(&ms[0], 64, 1 << 20, &mut |batch| {

@@ -186,7 +186,6 @@ impl Column {
             Output::Bool(b) => FlatVector::Boolean {
                 values: b.freeze(),
                 nulls: n,
-                len: self.len,
             },
             Output::Int(b) => FlatVector::Int64 {
                 values: b.freeze(),

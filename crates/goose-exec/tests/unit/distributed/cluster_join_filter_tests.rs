@@ -235,22 +235,26 @@ impl TableSource for DistinctCounts {
     fn estimated_size_bytes(&self) -> Option<u64> {
         self.inner.estimated_size_bytes()
     }
-    fn estimated_distinct_count(&self, column: &str) -> Option<u64> {
-        self.ndv.get(column).copied()
+    fn distinct_estimate(&self, column: &str) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.ndv
+            .get(column)
+            .copied()
+            .map(|value| goose_ir::stats::Estimate::Point {
+                value,
+                source: goose_ir::stats::Provenance::Unspecified,
+            })
     }
     fn estimated_key_spread(&self, column: &str, _: &[Expr]) -> Option<f64> {
         self.spread.get(column).copied()
     }
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<
         (Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats),
         goose_vector::IoError,
     > {
-        self.inner.plan_morsels(projection, filters, size)
+        self.inner.plan_morsels(req)
     }
     fn read_morsel(
         &self,

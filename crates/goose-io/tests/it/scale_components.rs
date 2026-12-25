@@ -261,7 +261,9 @@ fn parquet_split_scan_tail_lookup_scales_across_many_files() {
         })
         .collect();
     let table = ParquetTableSource::open("t", paths).unwrap();
-    let (mut pending, _) = table.plan_morsels(None, &[], 1 << 20).unwrap();
+    let (mut pending, _) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1 << 20))
+        .unwrap();
     assert!(pending.len() >= FILES, "{} morsels", pending.len());
     let mut leaves = Vec::new();
     let mut splits = 0usize;

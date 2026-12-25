@@ -157,7 +157,11 @@ fn batch_index_reads_across_row_groups() {
         let baseline = metrics.snapshot();
         metrics.reset();
         let (morsels, stats) = table
-            .plan_morsels(Some(&[0]), &[col("k").eq(lit(4097i64))], 8192)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[0]),
+                &[col("k").eq(lit(4097i64))],
+                8192,
+            ))
             .unwrap();
         let io = metrics.snapshot();
         eprintln!(
@@ -215,7 +219,9 @@ fn dense_dictionary_reuses_values_until_payload_changes() {
     };
     let scan = || {
         let table = ParquetTableSource::open("t", vec![path.clone()]).unwrap();
-        let (splits, _) = table.plan_morsels(None, &[], 4096).unwrap();
+        let (splits, _) = table
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
+            .unwrap();
         table.read_morsel(&splits[0], 4096).unwrap()[0].columns[0].clone()
     };
     let original = "first_0000_string_longer_than_an_inline_view";

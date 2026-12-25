@@ -461,7 +461,11 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
     /// # Safety
     /// Every bit pattern in `slab[byte_offset..byte_offset + len * size_of::<T>()]` must be a
     /// valid `T` value.
-    pub unsafe fn from_shared_slab(slab: &AlignedSlab, byte_offset: usize, len: usize) -> Self {
+    pub(crate) unsafe fn from_shared_slab_internal(
+        slab: &AlignedSlab,
+        byte_offset: usize,
+        len: usize,
+    ) -> Self {
         let align = std::mem::align_of::<T>();
         // The slab base only guarantees cache-line alignment.
         assert!(
@@ -511,6 +515,17 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
             ptr,
             len,
         }
+    }
+
+    /// Test-only public wrapper around `Self::from_shared_slab_internal`.
+    ///
+    /// # Safety
+    /// Every bit pattern in `slab[byte_offset..byte_offset + len * size_of::<T>()]` must be a
+    /// valid `T` value.
+    #[cfg(feature = "test-utils")]
+    pub unsafe fn from_shared_slab(slab: &AlignedSlab, byte_offset: usize, len: usize) -> Self {
+        // SAFETY: caller upholds the identical slab validity contract.
+        unsafe { Self::from_shared_slab_internal(slab, byte_offset, len) }
     }
 
     pub fn from_slice(src: &[T]) -> Self {
@@ -646,26 +661,7 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
     }
 
     pub fn visit_allocation(&self, visit: &mut impl FnMut(usize, usize)) {
-        self.visit_backing::<false>(visit);
-    }
-
-    pub(crate) fn visit_backing<const EXCLUSIVE: bool>(
-        &self,
-        visit: &mut impl FnMut(usize, usize),
-    ) {
-        match &self.backing {
-            BufferBacking::Owned(raw) => {
-                let elem_size = std::mem::size_of::<T>();
-                if raw.cap != 0 && elem_size != 0 && (!EXCLUSIVE || Arc::strong_count(raw) == 1) {
-                    visit(raw.ptr.as_ptr() as usize, raw.layout.size());
-                }
-            }
-            BufferBacking::SharedSlab(slab) => {
-                if slab.cap != 0 && (!EXCLUSIVE || Arc::strong_count(slab) == 1) {
-                    visit(slab.ptr.as_ptr() as usize, slab.layout.size());
-                }
-            }
-        }
+        self.visit_backing_classified(false, &mut |id, bytes, _| visit(id, bytes));
     }
 
     pub(crate) fn visit_backing_classified(
@@ -707,9 +703,19 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
 
 impl AlignedBuffer<u8> {
     /// Safe zero-copy byte-slice mount from a shared 64-byte-aligned [`AlignedSlab`].
-    pub fn from_shared_slab_bytes(slab: &AlignedSlab, byte_offset: usize, len: usize) -> Self {
+    pub(crate) fn from_shared_slab_bytes_internal(
+        slab: &AlignedSlab,
+        byte_offset: usize,
+        len: usize,
+    ) -> Self {
         // SAFETY: every byte pattern is a valid `u8`.
-        unsafe { Self::from_shared_slab(slab, byte_offset, len) }
+        unsafe { Self::from_shared_slab_internal(slab, byte_offset, len) }
+    }
+
+    /// Test-only public wrapper around `Self::from_shared_slab_bytes_internal`.
+    #[cfg(feature = "test-utils")]
+    pub fn from_shared_slab_bytes(slab: &AlignedSlab, byte_offset: usize, len: usize) -> Self {
+        Self::from_shared_slab_bytes_internal(slab, byte_offset, len)
     }
 }
 

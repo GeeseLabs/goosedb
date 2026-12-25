@@ -110,7 +110,10 @@ fn goose_stage_payload_does_not_grow_with_stripes() {
     write_table(&small, 0, 20);
     write_table(&large, 0, 2_000);
     let (small, large) = (open(&[&small]), open(&[&large]));
-    let morsels = large.plan_morsels(None, &[], 1_024).unwrap().0;
+    let morsels = large
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1_024))
+        .unwrap()
+        .0;
     assert!(morsels.len() >= 2_000);
 
     // An unfiltered descriptor differs only in the digits of the file's length and checksum.

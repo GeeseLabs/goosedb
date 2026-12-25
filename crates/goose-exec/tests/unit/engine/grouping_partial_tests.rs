@@ -347,7 +347,9 @@ fn strided_probe_bypasses_date_sorted_shard_and_leaves_morsels_intact() {
         schema.as_ref().clone(),
         batches,
     ));
-    let (morsels, _) = table.plan_morsels(None, &[], morsel_rows).unwrap();
+    let (morsels, _) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], morsel_rows))
+        .unwrap();
     assert_eq!(morsels.len(), num_morsels);
 
     let aggr_exprs = vec![Expr::Aggregate {
@@ -457,11 +459,9 @@ fn strided_probe_caps_raw_rows_on_low_selectivity_and_rejects_medium_cardinality
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            morsel_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-            self.inner.plan_morsels(projection, filters, morsel_size)
+            self.inner.plan_morsels(req)
         }
         fn read_morsel(
             &self,
@@ -517,7 +517,9 @@ fn strided_probe_caps_raw_rows_on_low_selectivity_and_rejects_medium_cardinality
         inner: MemoryTableSource::new("sparse", schema.as_ref().clone(), batches),
         raw_rows_read: Arc::clone(&raw_read),
     });
-    let (morsels, _) = counting.plan_morsels(None, &[], morsel_rows).unwrap();
+    let (morsels, _) = counting
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], morsel_rows))
+        .unwrap();
     let aggr_exprs = vec![Expr::Aggregate {
         func: AggFunc::Count,
         args: vec![],

@@ -308,7 +308,6 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
     use goose_ir::col;
     use goose_vector::IoError;
     use goose_vector::IoMorsel;
-    use goose_vector::RuntimeFilter;
     use goose_vector::ScanPlanStats;
     use goose_vector::SpillRuntime;
     use goose_vector::TableSource;
@@ -339,9 +338,7 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            morsel_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
             let n = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
             assert!(
@@ -349,27 +346,7 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
                 "one-shot producer scanned {n} times (limit {})",
                 self.max_scans
             );
-            self.inner.plan_morsels(projection, filters, morsel_size)
-        }
-        fn plan_morsels_with_runtime_filters(
-            &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            runtime_filters: &[RuntimeFilter],
-            morsel_size: usize,
-        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-            let n = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
-            assert!(
-                n <= self.max_scans,
-                "one-shot producer scanned {n} times (limit {})",
-                self.max_scans
-            );
-            self.inner.plan_morsels_with_runtime_filters(
-                projection,
-                filters,
-                runtime_filters,
-                morsel_size,
-            )
+            self.inner.plan_morsels(req)
         }
         fn read_morsel(
             &self,
@@ -601,7 +578,6 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
     use goose_ir::col;
     use goose_vector::IoError;
     use goose_vector::IoMorsel;
-    use goose_vector::RuntimeFilter;
     use goose_vector::ScanPlanStats;
     use goose_vector::SpillRuntime;
     use goose_vector::TableSource;
@@ -631,29 +607,11 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            morsel_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
             let n = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
             assert_eq!(n, 1, "one-shot J2 producer must never be scanned twice");
-            self.inner.plan_morsels(projection, filters, morsel_size)
-        }
-        fn plan_morsels_with_runtime_filters(
-            &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            runtime_filters: &[RuntimeFilter],
-            morsel_size: usize,
-        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-            let n = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
-            assert_eq!(n, 1, "one-shot J2 producer must never be scanned twice");
-            self.inner.plan_morsels_with_runtime_filters(
-                projection,
-                filters,
-                runtime_filters,
-                morsel_size,
-            )
+            self.inner.plan_morsels(req)
         }
         fn read_morsel(
             &self,
@@ -934,26 +892,10 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            morsel_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-            self.inner.plan_morsels(projection, filters, morsel_size)
-        }
-        fn plan_morsels_with_runtime_filters(
-            &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            runtime_filters: &[RuntimeFilter],
-            morsel_size: usize,
-        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-            self.seen.lock().extend_from_slice(runtime_filters);
-            self.inner.plan_morsels_with_runtime_filters(
-                projection,
-                filters,
-                runtime_filters,
-                morsel_size,
-            )
+            self.seen.lock().extend_from_slice(req.runtime_filters);
+            self.inner.plan_morsels(req)
         }
         fn read_morsel(
             &self,

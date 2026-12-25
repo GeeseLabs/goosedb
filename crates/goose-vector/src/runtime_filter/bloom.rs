@@ -83,13 +83,17 @@ fn probe_mask(hash: u64) -> u64 {
     probe_mask_for_hash(hash)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BloomKeyMode {
+    Hashed,
+    Range(RangeBlock),
+}
+
 /// Cache-friendly 64-bit register-blocked Bloom filter (3 probes per 64-bit word).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BloomFilter {
-    blocks: Vec<u64>,
-    shared_blocks: Option<Arc<Vec<u64>>>,
-    mask: usize,
-    range_block: Option<RangeBlock>,
+    blocks: Arc<Vec<u64>>,
+    key_mode: BloomKeyMode,
     // Complete integer key set, when small enough to prune gaps in file metadata.
     sparse_keys: Vec<i64>,
 }
@@ -156,10 +160,8 @@ impl BloomFilter {
     pub fn from_built_blocks(blocks: Vec<u64>, range_block: Option<RangeBlock>) -> Self {
         assert!(blocks.len().is_power_of_two());
         Self {
-            mask: blocks.len() - 1,
-            blocks,
-            shared_blocks: None,
-            range_block,
+            blocks: Arc::new(blocks),
+            key_mode: range_block.map_or(BloomKeyMode::Hashed, BloomKeyMode::Range),
             sparse_keys: Vec::new(),
         }
     }
@@ -167,10 +169,8 @@ impl BloomFilter {
     pub fn with_expected_keys(expected_keys: usize) -> Self {
         let num_blocks = Self::block_count(expected_keys);
         Self {
-            blocks: vec![0u64; num_blocks],
-            shared_blocks: None,
-            mask: num_blocks - 1,
-            range_block: None,
+            blocks: Arc::new(vec![0u64; num_blocks]),
+            key_mode: BloomKeyMode::Hashed,
             sparse_keys: Vec::new(),
         }
     }
@@ -179,12 +179,15 @@ impl BloomFilter {
     pub fn from_blocks(words: Arc<Vec<u64>>) -> Self {
         assert!(words.len().is_power_of_two());
         Self {
-            mask: words.len() - 1,
-            blocks: Vec::new(),
-            shared_blocks: Some(words),
-            range_block: None,
+            blocks: words,
+            key_mode: BloomKeyMode::Hashed,
             sparse_keys: Vec::new(),
         }
+    }
+
+    #[inline(always)]
+    fn mask(&self) -> usize {
+        self.blocks.len() - 1
     }
 
     /// Block index and probe bits of `hash` in a ring of `len` (a power of two) words.
@@ -210,51 +213,52 @@ impl BloomFilter {
     }
 
     #[inline]
-    pub fn insert_hash(&mut self, h: u64) {
+    pub(crate) fn insert_hash(&mut self, h: u64) {
         debug_assert!(
-            self.range_block.is_none(),
+            matches!(self.key_mode, BloomKeyMode::Hashed),
             "cannot insert hashed keys into a range-blocked BloomFilter"
         );
-        if let Some(blocks) = self.shared_blocks.take() {
-            self.blocks = Arc::unwrap_or_clone(blocks);
-        }
-        Self::insert_block_hash(&mut self.blocks, h);
+        Self::insert_block_hash(Arc::make_mut(&mut self.blocks).as_mut_slice(), h);
     }
 
     #[inline]
     pub fn range_block(&self) -> Option<RangeBlock> {
-        self.range_block
+        match self.key_mode {
+            BloomKeyMode::Hashed => None,
+            BloomKeyMode::Range(rb) => Some(rb),
+        }
     }
 
     #[inline]
     pub fn blocks_slice(&self) -> &[u64] {
-        self.blocks().as_slice()
+        self.blocks.as_slice()
     }
 
     #[inline]
     pub fn might_contain_hash(&self, h: u64) -> bool {
         debug_assert!(
-            self.range_block.is_none(),
+            matches!(self.key_mode, BloomKeyMode::Hashed),
             "range-blocked BloomFilter must be probed via might_contain_i64"
         );
-        let idx = (h as usize) & self.mask;
+        let idx = (h as usize) & self.mask();
         let m = probe_mask(h);
-        (self.blocks()[idx] & m) == m
+        (self.blocks[idx] & m) == m
     }
 
     #[inline]
     pub fn might_contain_i64(&self, key: i64) -> bool {
         let h = hash_u64(key as u64);
-        let idx = if let Some(rb) = self.range_block {
-            let Some(idx) = rb.block_index(key) else {
-                return false;
-            };
-            idx
-        } else {
-            (h as usize) & self.mask
+        let idx = match self.key_mode {
+            BloomKeyMode::Range(rb) => {
+                let Some(idx) = rb.block_index(key) else {
+                    return false;
+                };
+                idx
+            }
+            BloomKeyMode::Hashed => (h as usize) & self.mask(),
         };
         let m = probe_mask(h);
-        (self.blocks()[idx] & m) == m
+        (self.blocks[idx] & m) == m
     }
 
     pub(super) fn from_integer_keys(
@@ -288,10 +292,6 @@ impl BloomFilter {
     }
 
     pub(super) fn allocated_bytes(&self) -> usize {
-        self.blocks().capacity() * size_of::<u64>() + self.sparse_keys.capacity() * size_of::<i64>()
-    }
-
-    fn blocks(&self) -> &Vec<u64> {
-        self.shared_blocks.as_deref().unwrap_or(&self.blocks)
+        self.blocks.capacity() * size_of::<u64>() + self.sparse_keys.capacity() * size_of::<i64>()
     }
 }

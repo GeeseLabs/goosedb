@@ -538,8 +538,12 @@ fn custom_morsel_table_source_executes_without_goose_io() {
             self
         }
 
-        fn waiting_for_io(&self) -> bool {
-            self.readiness_polls.fetch_add(1, Ordering::Relaxed) == 0
+        fn io_state(&self) -> goose_vector::MorselIoState {
+            if self.readiness_polls.fetch_add(1, Ordering::Relaxed) == 0 {
+                goose_vector::MorselIoState::Pending(None)
+            } else {
+                goose_vector::MorselIoState::Ready
+            }
         }
 
         fn estimated_rows(&self) -> usize {
@@ -603,11 +607,9 @@ fn custom_morsel_table_source_executes_without_goose_io() {
 
         fn plan_morsels(
             &self,
-            _projection: Option<&[usize]>,
-            _filters: &[Expr],
-            morsel_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-            let step = morsel_size.max(1);
+            let step = req.morsel_size.max(1);
             let mut morsels = Vec::new();
             let mut offset = 0usize;
             while offset < self.total_rows {
@@ -633,13 +635,9 @@ fn custom_morsel_table_source_executes_without_goose_io() {
 
         fn plan_local_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            _runtime_filters: &[goose_vector::RuntimeFilter],
-            morsel_size: usize,
-            _drivers: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(goose_vector::ScanMorsels, ScanPlanStats), IoError> {
-            let (morsels, stats) = self.plan_morsels(projection, filters, morsel_size)?;
+            let (morsels, stats) = self.plan_morsels(req)?;
             let cursor = RangeCursor(std::sync::Mutex::new(morsels.into_iter()));
             Ok((goose_vector::ScanMorsels::Deferred(Box::new(cursor)), stats))
         }
@@ -728,6 +726,7 @@ fn custom_morsel_table_source_executes_without_goose_io() {
             schema: &Schema,
             payload: &[u8],
             _credentials: Vec<goose_vector::WireGrantEntry>,
+            _replay_off_owner: bool,
         ) -> exn::Result<Arc<dyn TableSource>, IoError> {
             let bytes: [u8; 8] = payload
                 .try_into()

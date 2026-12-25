@@ -22,6 +22,7 @@ pub use goose_vector::CustomMorsel;
 pub use goose_vector::IoMorsel;
 pub use goose_vector::MemoryMorsel;
 use goose_vector::RowVector;
+pub use goose_vector::ScanPlanRequest;
 pub use goose_vector::ScanPlanStats;
 pub use goose_vector::SinkCommitInfo;
 pub use goose_vector::SinkDriverWriter;
@@ -350,7 +351,7 @@ impl CustomMorsel for ParquetMorsel {
         self.set_variant_paths(fields, outputs, Some);
     }
 
-    fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {
+    fn io_state(&self) -> goose_vector::MorselIoState {
         if self.object_store.is_none()
             || self.num_rows == 0
             || self
@@ -358,20 +359,14 @@ impl CustomMorsel for ParquetMorsel {
                 .iter()
                 .any(|filter| matches!(filter.kind, crate::RuntimeFilterKind::Empty))
         {
-            return None;
+            return goose_vector::MorselIoState::Ready;
         }
-        self.object_store
+        match self
+            .object_store
             .as_ref()
             .and_then(|ctx| ctx.prefetch_ticket.as_ref())
             .and_then(|ticket| ticket.pending_io_signal())
-    }
-
-    fn waiting_for_io(&self) -> bool {
-        self.pending_io_signal().is_some()
-    }
-
-    fn io_state(&self) -> goose_vector::MorselIoState {
-        match self.pending_io_signal() {
+        {
             Some(sig) => goose_vector::MorselIoState::Pending(Some(sig)),
             None => goose_vector::MorselIoState::Ready,
         }

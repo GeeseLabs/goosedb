@@ -23,12 +23,8 @@ use crate::buffer::MutableAlignedSlab;
 use crate::error::VectorError;
 use crate::frame::GooseFrame;
 use crate::frame::read_bytes;
+use crate::frame::read_u32;
 use crate::frame::write_u32;
-
-fn read_u32(data: &[u8], pos: &mut usize) -> exn::Result<u32, VectorError> {
-    let bytes = read_bytes(data, pos, 4, "Unexpected EOF reading u32")?;
-    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
-}
 
 /// Bit 31 in the leading `batch_count` header word marks a compressed chunk payload:
 /// `[batch_count | COMPRESSED_CHUNK_FLAG: u32 LE][uncompressed_len: u32 LE][compressed_frames]`.
@@ -122,10 +118,6 @@ impl RowVectorChunkEncoder {
         self.buf.capacity()
     }
 
-    pub fn batch_count(&self) -> u32 {
-        self.batch_count
-    }
-
     pub fn finish(self) -> Vec<u8> {
         self.finish_maybe_compressed(false)
     }
@@ -160,6 +152,7 @@ impl RowVectorChunkEncoder {
     }
 }
 
+#[cfg(feature = "test-utils")]
 pub fn encode_row_vector_chunk(batches: &[RowVector]) -> Vec<u8> {
     let mut chunk = RowVectorChunkEncoder::default();
     for batch in batches {
@@ -168,6 +161,7 @@ pub fn encode_row_vector_chunk(batches: &[RowVector]) -> Vec<u8> {
     chunk.finish()
 }
 
+#[cfg(feature = "test-utils")]
 pub fn encode_row_vector_chunk_compressed(batches: &[RowVector]) -> Vec<u8> {
     try_encode_row_vector_chunk_compressed(batches).expect("validated wire chunk dimensions")
 }

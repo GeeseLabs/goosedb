@@ -1112,7 +1112,6 @@ pub fn decode_rle_bool_values(
         return Ok(Vector::Flat(FlatVector::Boolean {
             values: Bitmap::new_all_unset(0),
             nulls: None,
-            len: 0,
         }));
     }
     if buf.len() < 4 {
@@ -1131,7 +1130,6 @@ pub fn decode_rle_bool_values(
     Ok(Vector::Flat(FlatVector::Boolean {
         values,
         nulls: None,
-        len: count,
     }))
 }
 
@@ -1191,7 +1189,6 @@ pub fn decode_plain_values(
             Ok(Vector::Flat(FlatVector::Boolean {
                 values: Bitmap::from_raw_words(words.freeze(), count),
                 nulls: None,
-                len: count,
             }))
         }
         DataType::Decimal(p, s) => decimal::plain(buf, count, col_meta, *p, *s),
@@ -1502,12 +1499,12 @@ pub fn expand_plain_with_nulls(
         }
         Vector::Flat(FlatVector::Float32 { values, .. }) => scatter_flat!(values, Float32),
         Vector::Flat(FlatVector::Float64 { values, .. }) => scatter_flat!(values, Float64),
-        Vector::Flat(FlatVector::Boolean { values, len, .. }) => {
+        Vector::Flat(FlatVector::Boolean { values, .. }) => {
             let mut out = MutableBitmap::with_capacity(page_rows);
             let mut v_idx = 0usize;
             for r in 0..page_rows {
                 if valid_bm.is_set(r) {
-                    if v_idx >= *len {
+                    if v_idx >= values.len() {
                         exn::bail!(IoError::data_corruption("Missing Parquet non-NULL value"));
                     }
                     out.push(values.is_set(v_idx));
@@ -1519,7 +1516,6 @@ pub fn expand_plain_with_nulls(
             Ok(Vector::Flat(FlatVector::Boolean {
                 values: out.freeze(),
                 nulls: Some(valid_bm.clone()),
-                len: page_rows,
             }))
         }
         Vector::Flat(FlatVector::Binary { views, buffers, .. }) => {

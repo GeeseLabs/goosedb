@@ -1253,7 +1253,6 @@ impl RowTupleStore {
                     });
                     Vector::Flat(FlatVector::Boolean {
                         values: vals.freeze(),
-                        len,
                         nulls,
                     })
                 }

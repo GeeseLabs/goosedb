@@ -57,7 +57,7 @@ pub fn select_boolean(
         && d.values.len() <= rows.active_count()
     {
         let selected = select_boolean(&d.values.to_vector(), expected, None)?;
-        return Ok(map_dictionary_selection(d, rows.as_bitmap(), &selected));
+        return Ok(map_dictionary_selection(d, rows.bitmap(), &selected));
     }
     let Some(input) = input.view::<goose_vector::BooleanType>() else {
         exn::bail!(VectorError::type_mismatch(format!(
@@ -202,7 +202,7 @@ pub(super) fn eval_logical(
             (!valid.all_set()).then_some(valid),
         )
     };
-    Ok(Vector::Flat(FlatVector::Boolean { values, nulls, len }))
+    Ok(Vector::Flat(FlatVector::Boolean { values, nulls }))
 }
 
 fn compare_constants(
@@ -248,11 +248,7 @@ pub fn eval_comparison_with_active(
     }
 
     let (bm, nulls) = eval_cmp_bitmaps_inner(lhs, op, rhs, active, false)?;
-    Ok(Vector::Flat(FlatVector::Boolean {
-        values: bm,
-        nulls,
-        len,
-    }))
+    Ok(Vector::Flat(FlatVector::Boolean { values: bm, nulls }))
 }
 
 /// Evaluates comparison directly into a `SelectivityVector` without allocating a Boolean Vector.
@@ -282,7 +278,7 @@ pub fn eval_cmp_selection_with_active(
             return Ok(SelectivityVector::empty(len));
         }
     }
-    let active_bm = active.and_then(|s| s.as_bitmap());
+    let active_bm = active.and_then(|s| s.bitmap());
 
     if let (Vector::Constant(lc), Vector::Constant(rc)) = (lhs, rhs) {
         if lc.value().is_null() || rc.value().is_null() {
@@ -349,7 +345,7 @@ fn map_dictionary_selection(
     if selected.is_empty_selection() {
         return SelectivityVector::empty(len);
     }
-    match selected.as_bitmap() {
+    match selected.bitmap() {
         None => combine_nulls(active, d.nulls.as_ref()).map_or_else(
             || SelectivityVector::all(len),
             SelectivityVector::from_bitmap,
@@ -447,7 +443,7 @@ pub fn eval_between_selection(
         if let (Some(lo), Some(hi)) = (bound(low), bound(high)) {
             let mask = eval_prim_slice_words(
                 values.as_slice(),
-                active.and_then(|s| s.as_bitmap()),
+                active.and_then(|s| s.bitmap()),
                 nulls.as_ref(),
                 true,
                 |v| v >= lo && v <= hi,
@@ -497,7 +493,7 @@ pub fn eval_between_selection(
             && low.data_type() == dt
             && high.data_type() == dt
         {
-            let mask = active.and_then(SelectivityVector::as_bitmap);
+            let mask = active.and_then(SelectivityVector::bitmap);
             if !d.values.is_empty()
                 && d.values.len() <= active.map_or(len, SelectivityVector::active_count)
                 && let Some(_entries) =
@@ -554,7 +550,7 @@ pub fn eval_between_selection(
         && !d.values.is_empty()
         && d.values.len() <= active.map_or(len, SelectivityVector::active_count)
     {
-        let mask = active.and_then(SelectivityVector::as_bitmap);
+        let mask = active.and_then(SelectivityVector::bitmap);
         let entry_bits = d.values.len().div_ceil(64) * size_of::<u64>();
         let needs_codes = !d.values.data_type().widens_to(&dt);
         let mut bytes = entry_bits * (1 + usize::from(needs_codes));
@@ -573,7 +569,7 @@ pub fn eval_between_selection(
         // Borrow lanes if the entry masks did not fit, or retry a failed
         // conversion in row order to report the first failing input.
     }
-    let active_bm = active.and_then(SelectivityVector::as_bitmap);
+    let active_bm = active.and_then(SelectivityVector::bitmap);
     let mut cast_scratch = EvalScratchGuard::default();
     let casted;
     let input = if vec.data_type() == dt {
@@ -1747,7 +1743,6 @@ pub fn eval_is_null(vec: &Vector, negated: bool) -> Vector {
             Vector::Flat(FlatVector::Boolean {
                 values: bm,
                 nulls: None,
-                len,
             })
         }
     }

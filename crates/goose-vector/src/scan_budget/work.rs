@@ -146,11 +146,19 @@ impl ScanPass {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ExpectedWork {
+    #[default]
+    Unplanned,
+    Unknown,
+    Known(usize),
+}
+
 // A new physical execution gets a distinct ID, including fallback from pipelined to batch.
 // Equivalent retries within that execution keep their stage and logical shard identifiers.
 #[derive(Debug, Default)]
 pub(super) struct ScanWork {
-    expected: Option<Option<usize>>,
+    expected: ExpectedWork,
     planned_bytes: Option<u64>,
     local: ScanInventory,
     stages: BTreeMap<(u64, u64), BTreeMap<u64, Arc<Shard>>>,
@@ -223,17 +231,15 @@ impl ScanWork {
         (
             done,
             self.planned_bytes.or_else(|| {
-                total.filter(|_| self.expected.flatten().is_some_and(|n| n as u64 == scans))
+                total.filter(
+                    |_| matches!(self.expected, ExpectedWork::Known(n) if n as u64 == scans),
+                )
             }),
         )
     }
 }
 
 impl ScanByteBudget {
-    pub fn tracks_progress(&self) -> bool {
-        self.1.is_some()
-    }
-
     pub fn with_scan_shard(
         mut self,
         execution: u64,
@@ -241,14 +247,14 @@ impl ScanByteBudget {
         shard: usize,
         width: usize,
     ) -> Self {
-        if let Some(p) = &self.1 {
+        if let Some(p) = &self.progress {
             let shared = p
                 .work
                 .lock()
                 .expect("query scan work")
                 .shard(execution, stage, shard as u64, width as u64)
                 .clone();
-            self.3 = Some(Arc::new(ShardAttempt {
+            self.shard_attempt = Some(Arc::new(ShardAttempt {
                 current: AtomicU64::default(),
                 plan: Mutex::default(),
                 shared,
@@ -265,39 +271,44 @@ impl ScanByteBudget {
         &self,
         inventory: impl FnOnce() -> Option<(usize, Option<u64>)>,
     ) {
-        if let Some(p) = &self.1 {
+        if let Some(p) = &self.progress {
             let mut work = p.work.lock().expect("query scan work");
             // Additional statement or independently planned root: no single whole-query total.
-            let plan = work.expected.is_none().then(inventory).flatten();
-            work.expected = Some(plan.map(|(count, _)| count));
+            let plan = matches!(work.expected, ExpectedWork::Unplanned)
+                .then(inventory)
+                .flatten();
+            work.expected = match plan {
+                Some((count, _)) => ExpectedWork::Known(count),
+                None => ExpectedWork::Unknown,
+            };
             work.planned_bytes = plan.and_then(|(_, bytes)| bytes);
         }
     }
 
     pub fn register_scan_ranges(&self, bytes: impl FnOnce() -> Option<u64>) {
-        if let Some(attempt) = &self.3 {
+        if let Some(attempt) = &self.shard_attempt {
             let mut plan = attempt.plan.lock().expect("attempt inventory");
             plan.add(bytes());
             attempt.shared.merge_plan(*plan);
-        } else if let Some(p) = &self.1 {
+        } else if let Some(p) = &self.progress {
             p.work.lock().expect("query scan work").local.add(bytes());
         }
     }
 
     pub fn complete_scan_range(&self, bytes: u64) {
-        if let Some(attempt) = &self.3 {
+        if let Some(attempt) = &self.shard_attempt {
             let old = attempt.current.fetch_add(bytes, Ordering::Relaxed);
             attempt
                 .shared
                 .completed
                 .fetch_max(old.saturating_add(bytes), Ordering::Relaxed);
-        } else if let Some(p) = &self.1 {
+        } else if let Some(p) = &self.progress {
             p.completed_scan_bytes.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
     pub fn scan_bytes(&self) -> (u64, Option<u64>) {
-        self.1.as_ref().map_or((0, None), |p| {
+        self.progress.as_ref().map_or((0, None), |p| {
             p.work
                 .lock()
                 .expect("query scan work")
@@ -307,7 +318,7 @@ impl ScanByteBudget {
 
     pub fn worker_snapshot(&self) -> WorkerScanSnapshot {
         let [done, rows, bytes, spilled] = self.worker_progress();
-        let shards = self.1.as_ref().map_or_else(Vec::new, |p| {
+        let shards = self.progress.as_ref().map_or_else(Vec::new, |p| {
             let work = p.work.lock().expect("query scan work");
             work.stages
                 .iter()
@@ -337,7 +348,7 @@ impl ScanByteBudget {
     }
 
     pub(super) fn merge_shards(&self, execution: u64, shards: &[ShardSnapshot]) {
-        if let Some(p) = &self.1 {
+        if let Some(p) = &self.progress {
             let mut work = p.work.lock().expect("query scan work");
             for &shard in shards {
                 work.merge(execution, shard);

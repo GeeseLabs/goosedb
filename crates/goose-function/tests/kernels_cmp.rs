@@ -818,7 +818,7 @@ fn comparisons_and_between_match_flat() {
                             eval_cmp_selection_with_active(fl, op, fr, active).unwrap(),
                             "{dt:?} {op:?} {active:?}"
                         );
-                        let mask = active.and_then(SelectivityVector::as_bitmap);
+                        let mask = active.and_then(SelectivityVector::bitmap);
                         assert_eq!(
                             eval_comparison_with_active(l, op, r, mask).unwrap(),
                             eval_comparison_with_active(fl, op, fr, mask).unwrap(),
@@ -851,7 +851,7 @@ fn casts_only_visit_referenced_active_codes() {
         for (v, active) in [(&input.slice(0, 2), None), (&input, Some(&mask))] {
             let k = Vector::new_constant(bound.clone(), v.len());
             for (l, r) in [(v, &k), (&k, v)] {
-                let rows = active.and_then(SelectivityVector::as_bitmap);
+                let rows = active.and_then(SelectivityVector::bitmap);
                 let result = eval_comparison_with_active(l, BinaryOp::Eq, r, rows).unwrap();
                 assert_eq!(
                     select_boolean(&result, true, None).unwrap().to_indices(),

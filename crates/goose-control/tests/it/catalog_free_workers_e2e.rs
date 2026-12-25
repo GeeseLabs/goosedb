@@ -1288,7 +1288,9 @@ fn goose_write_options_survive_local_and_distributed_appends() {
                 page_rows: None,
             }
         );
-        let (morsels, _) = src.plan_morsels(None, &[], 4096).unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4096))
+            .unwrap();
         let rows: Vec<u64> = morsels.iter().map(|m| m.estimated_rows() as u64).collect();
         assert_eq!(rows.iter().sum::<u64>(), expected_rows);
         assert!(rows.iter().all(|&n| n <= 4096));

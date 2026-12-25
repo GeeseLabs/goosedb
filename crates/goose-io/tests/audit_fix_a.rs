@@ -274,7 +274,9 @@ fn scan_window_checks_the_largest_page() {
     let file =
         GooseFile::open_location(path.to_str().unwrap(), StorageCredentials::default()).unwrap();
     let source = file.open_table("skew");
-    let (morsels, _) = source.plan_morsels(None, &[], 8192).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 8192))
+        .unwrap();
     let mut cursor = source
         .open_morsel_cursor(&morsels[0], 1024, 24 * 1024)
         .unwrap()
@@ -327,7 +329,9 @@ fn avro_bounds_expanded_records_and_decimal_coefficients() {
     let decimal = |scale| json!([{"name":"v","type":{"type":"bytes","logicalType":"decimal","precision":2,"scale":scale}}]);
     assert!(avro(&path, decimal(-1)).is_err());
     let source = avro(&path, decimal(0)).unwrap();
-    let (morsels, _) = source.plan_morsels(None, &[], 16).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 16))
+        .unwrap();
     assert!(source.read_morsel(&morsels[0], 16).is_err());
 }
 

@@ -199,7 +199,7 @@ pub(crate) fn eval_on_rows(
     match expr {
         Expr::Literal(sv) => literal_vector(sv, rows.len()),
         Expr::Column { .. } => eval_expr(expr, batch)?
-            .gather_with_indices(rows, &mut None)
+            .gather_with_indices(rows)
             .map_err(ExecError::from_vector),
         _ => {
             let program =

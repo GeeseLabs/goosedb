@@ -157,7 +157,7 @@ fn stage_typed_csv_as_parquet(
     let mut writer = goose_io::StreamingParquetWriter::new(parquet_tmp.path(), schema, 65_536)
         .map_err(CliError::from_io)?;
     let (morsels, _) = source
-        .plan_morsels(None, &[], 65_536)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 65_536))
         .map_err(CliError::from_io)?;
     for morsel in &morsels {
         for batch in source

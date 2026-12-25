@@ -503,24 +503,14 @@ impl CustomMorsel for GooseMorsel {
     fn estimated_storage_bytes(&self) -> Option<u64> {
         Some(self.estimated_bytes)
     }
-    fn pending_io_signal(&self) -> Option<(Arc<dyn goose_vector::IoWakeSignal>, u64)> {
-        if self.is_instant_count_star() {
-            return None;
-        }
-        self.prefetch()
-            .and_then(|t| PrefetchMorselTicket::pending_io_signal(t.as_ref()))
-    }
-
-    fn waiting_for_io(&self) -> bool {
-        if self.is_instant_count_star() {
-            return false;
-        }
-        self.prefetch()
-            .is_some_and(|t| PrefetchMorselTicket::waiting_for_io(t.as_ref()))
-    }
-
     fn io_state(&self) -> goose_vector::MorselIoState {
-        match self.pending_io_signal() {
+        if self.is_instant_count_star() {
+            return goose_vector::MorselIoState::Ready;
+        }
+        match self
+            .prefetch()
+            .and_then(|t| PrefetchMorselTicket::pending_io_signal(t.as_ref()))
+        {
             Some(sig) => goose_vector::MorselIoState::Pending(Some(sig)),
             None => goose_vector::MorselIoState::Ready,
         }

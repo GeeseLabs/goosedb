@@ -21,6 +21,8 @@ use goose_parquet::decoder::EarlyPredicate;
 use goose_parquet::filter::*;
 use goose_parquet::stats::ColumnStats;
 use goose_vector::BloomFilter;
+use goose_vector::runtime_filter::IntFilterWidth;
+use goose_vector::runtime_filter::IntMembership;
 use goose_vector::runtime_filter::RuntimeFilter;
 use goose_vector::runtime_filter::RuntimeFilterKind;
 
@@ -67,11 +69,11 @@ fn covered_range_only_runtime_filters_are_row_group_tautologies() {
     assert!(!is_rg_tautology(&runtime(&range), &int32, true, None));
 
     let mut bloom = range.clone();
-    bloom.kind = RuntimeFilterKind::Int32 {
+    bloom.kind = RuntimeFilterKind::Int {
+        width: IntFilterWidth::Int32,
         min: 0,
         max: 100,
-        exact_bitset: None,
-        bloom: Some(Arc::new(BloomFilter::from_blocks(Arc::new(vec![
+        membership: IntMembership::Bloom(Arc::new(BloomFilter::from_blocks(Arc::new(vec![
             u64::MAX;
             8
         ])))),
@@ -86,8 +88,9 @@ fn covered_range_only_runtime_filters_are_row_group_tautologies() {
     let exact = RuntimeFilter::from_i32_keys("k", &keys);
     assert!(matches!(
         exact.kind,
-        RuntimeFilterKind::Int32 {
-            exact_bitset: Some(_),
+        RuntimeFilterKind::Int {
+            width: IntFilterWidth::Int32,
+            membership: IntMembership::Exact(_),
             ..
         }
     ));

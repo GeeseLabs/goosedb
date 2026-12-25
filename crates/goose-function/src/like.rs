@@ -598,7 +598,6 @@ impl<'a> LiteralLikeMatcher<'a> {
         Some(Vector::Flat(FlatVector::Boolean {
             values,
             nulls: flat.nulls.cloned(),
-            len,
         }))
     }
 

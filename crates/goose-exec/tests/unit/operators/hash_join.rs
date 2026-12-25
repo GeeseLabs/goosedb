@@ -1298,11 +1298,11 @@ fn exact_rf_visits_constant_and_dictionary_batches_with_sparse_selection_in_smal
     assert!(nested_rf.is_exact());
     assert!(matches!(
         nested_rf.kind,
-        goose_vector::RuntimeFilterKind::Int64 {
+        goose_vector::RuntimeFilterKind::Int {
+            width: goose_vector::IntFilterWidth::Int64,
             min: 77,
             max: 77,
-            exact_bitset: Some(ref set),
-            ..
+            membership: goose_vector::IntMembership::Exact(ref set),
         } if set.cardinality() == 1
     ));
     assert!(nested_charge.bytes() <= 64);
@@ -1610,11 +1610,11 @@ mod multikey_rf_tests {
             .unwrap();
         assert_eq!(
             rf_lt.kind,
-            RuntimeFilterKind::Int32 {
-                min: i32::MIN,
+            RuntimeFilterKind::Int {
+                width: goose_vector::IntFilterWidth::Int32,
+                min: i64::from(i32::MIN),
                 max: 99,
-                exact_bitset: None,
-                bloom: None,
+                membership: goose_vector::IntMembership::RangeOnly,
             }
         );
         let rf_gt = ht
@@ -1622,11 +1622,11 @@ mod multikey_rf_tests {
             .unwrap();
         assert_eq!(
             rf_gt.kind,
-            RuntimeFilterKind::Int32 {
+            RuntimeFilterKind::Int {
+                width: goose_vector::IntFilterWidth::Int32,
                 min: 11,
-                max: i32::MAX,
-                exact_bitset: None,
-                bloom: None,
+                max: i64::from(i32::MAX),
+                membership: goose_vector::IntMembership::RangeOnly,
             }
         );
         // All-NULL build column => Empty RF (no probe row can satisfy inequality).
@@ -3300,11 +3300,9 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            morsel_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-            self.inner.plan_morsels(projection, filters, morsel_size)
+            self.inner.plan_morsels(req)
         }
         fn read_morsel(
             &self,

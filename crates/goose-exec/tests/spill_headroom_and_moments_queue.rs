@@ -29,6 +29,7 @@ use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::FrameBound;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SetOp;
@@ -36,8 +37,6 @@ use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFrame;
-use goose_ir::WindowFrameBound;
-use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
 use goose_ir::col_ref;
 use goose_test_utils::Comparison;
@@ -111,10 +110,9 @@ fn spilled_sliding_window_moments_matches_in_memory_and_scales_linearly() {
         "t".to_owned(),
         Arc::new(MemoryTableSource::new("t", schema.clone(), batches)) as Arc<dyn TableSource>,
     )]);
-    let frame = WindowFrame {
-        units: WindowFrameUnits::Rows,
-        start: WindowFrameBound::Preceding(32),
-        end: WindowFrameBound::CurrentRow,
+    let frame = WindowFrame::Rows {
+        start: FrameBound::Preceding(32),
+        end: FrameBound::CurrentRow,
     };
     let mut out_fields = schema.fields.clone();
     out_fields.push(Field::new("sd", DataType::Float64, true));
@@ -381,10 +379,9 @@ fn wide_unbounded_following_moment_frame_degrades_within_memory_pool() {
                 args: vec![col_ref(schema.field(1))],
                 partition_by: vec![],
                 order_by: vec![SortExpr::new(col_ref(schema.field(0)), true, false)],
-                frame: Some(WindowFrame {
-                    units: WindowFrameUnits::Rows,
-                    start: WindowFrameBound::CurrentRow,
-                    end: WindowFrameBound::UnboundedFollowing,
+                frame: Some(WindowFrame::Rows {
+                    start: FrameBound::CurrentRow,
+                    end: FrameBound::UnboundedFollowing,
                 }),
                 ignore_nulls: false,
                 filter: None,

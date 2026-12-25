@@ -1303,7 +1303,6 @@ pub fn eval_is_null_value(
             Ok(Vector::Flat(FlatVector::Boolean {
                 values: vals.freeze(),
                 nulls,
-                len,
             }))
         }
         VariantSource::Flat(_) => unreachable!(),

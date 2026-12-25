@@ -117,7 +117,11 @@ pub fn sample_filter_selectivity(source: &dyn TableSource, terms: &[Expr]) -> Op
         .into_iter()
         .collect();
     let (ranges, _) = source
-        .plan_morsels(Some(&projection), terms, MAX_SAMPLE_ROWS / SAMPLE_RANGES)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&projection),
+            terms,
+            MAX_SAMPLE_ROWS / SAMPLE_RANGES,
+        ))
         .ok()?;
     let surviving_rows: u64 = ranges.iter().map(|r| r.estimated_rows() as u64).sum();
     if surviving_rows == 0 {

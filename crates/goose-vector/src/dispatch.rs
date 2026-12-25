@@ -82,52 +82,6 @@ macro_rules! for_each_ord_int_flat {
     };
 }
 
-/// Dispatch a `&FlatVector` across all 10 numeric variants (`Int8`..`UInt64`, `Float32`,
-/// `Float64`).
-#[macro_export]
-macro_rules! for_each_numeric_flat {
-    ($vec:expr, |$values:pat_param, $nulls:pat_param| $body:expr, $other:expr $(,)?) => {
-        $crate::for_each_int_flat!(
-            $vec,
-            |$values, $nulls| $body,
-            match $vec {
-                $crate::FlatVector::Float32 {
-                    values: $values,
-                    nulls: $nulls,
-                } => $body,
-                $crate::FlatVector::Float64 {
-                    values: $values,
-                    nulls: $nulls,
-                } => $body,
-                _ => $other,
-            }
-        )
-    };
-}
-
-/// Dispatch a `&FlatVector` across all 12 fixed-width slice variants
-/// (`Int8`..`UInt64`, `Float32`, `Float64`, `Date32`, `TimestampMicros`).
-#[macro_export]
-macro_rules! for_each_fixed_flat {
-    ($vec:expr, |$values:pat_param, $nulls:pat_param| $body:expr, $other:expr $(,)?) => {
-        $crate::for_each_ord_int_flat!(
-            $vec,
-            |$values, $nulls| $body,
-            match $vec {
-                $crate::FlatVector::Float32 {
-                    values: $values,
-                    nulls: $nulls,
-                } => $body,
-                $crate::FlatVector::Float64 {
-                    values: $values,
-                    nulls: $nulls,
-                } => $body,
-                _ => $other,
-            }
-        )
-    };
-}
-
 /// Dispatch a pair of same-variant `&FlatVector`s across all 10 `Ord` integer and temporal
 /// variants (`Int8`..`UInt64`, `Date32`, `TimestampMicros`).
 #[macro_export]

@@ -24,7 +24,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use goose_ir::DataType;
-use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -739,9 +738,7 @@ impl TableSource for IcebergFilesTableSource {
 
     fn plan_morsels(
         &self,
-        projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _morsel_size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let mut morsels = Vec::with_capacity(self.manifest_list.len());
         let mut bytes_scanned = 0_u64;
@@ -761,7 +758,7 @@ impl TableSource for IcebergFilesTableSource {
                 bytes_scanned.saturating_add(u64::try_from(manifest.manifest_length).unwrap_or(0));
             morsels.push(IoMorsel::Custom(Arc::new(IcebergFilesMorsel {
                 manifest_idx,
-                projection: projection.map(<[usize]>::to_vec),
+                projection: req.projection.map(<[usize]>::to_vec),
                 estimated_rows: live_files,
             })));
         }

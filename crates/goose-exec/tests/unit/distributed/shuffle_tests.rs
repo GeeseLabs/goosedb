@@ -74,14 +74,12 @@ impl goose_vector::TableSource for GatedSource {
     }
     fn plan_morsels(
         &self,
-        p: Option<&[usize]>,
-        f: &[goose_ir::Expr],
-        size: usize,
+        req: goose_vector::ScanPlanRequest<'_>,
     ) -> exn::Result<
         (Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats),
         goose_vector::IoError,
     > {
-        self.inner.plan_morsels(p, f, size)
+        self.inner.plan_morsels(req)
     }
     fn read_morsel(
         &self,

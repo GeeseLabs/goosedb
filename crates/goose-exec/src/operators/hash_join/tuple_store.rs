@@ -2046,15 +2046,10 @@ impl ColOutput {
         };
         Ok(match self {
             Self::Null { len } => Vector::new_null(DataType::Null, len),
-            Self::Boolean { values, nulls } => {
-                let bm = values.freeze();
-                let len = bm.len();
-                Vector::Flat(FlatVector::Boolean {
-                    values: bm,
-                    nulls: freeze_nulls(nulls),
-                    len,
-                })
-            }
+            Self::Boolean { values, nulls } => Vector::Flat(FlatVector::Boolean {
+                values: values.freeze(),
+                nulls: freeze_nulls(nulls),
+            }),
             Self::Int8 { values, nulls } => Vector::Flat(FlatVector::Int8 {
                 values: values.freeze(),
                 nulls: freeze_nulls(nulls),

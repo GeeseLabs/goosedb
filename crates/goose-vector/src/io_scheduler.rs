@@ -305,17 +305,15 @@ impl WeightedIoLimiter {
         }
     }
 
-    /// Non-blocking owned admission for speculative prefetch. Yields to any queued demand waiter
-    /// and always reserves at least one slot (`available > 1`) so synchronous demand reads outside
-    /// the ring (e.g. `PreadFile`, spill writers) can always make forward progress without cycles.
-    pub fn try_acquire_speculative_owned(
+    fn try_acquire_owned_with_reserve(
         self: &Arc<Self>,
         tenant: &TenantTag,
         bytes: u64,
+        min_available: usize,
     ) -> Option<WeightedIoPermit<'static>> {
         let bytes = bytes.max(4096);
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.available <= 1 || !state.waiting.is_empty() {
+        if state.available < min_available || !state.waiting.is_empty() {
             return None;
         }
         state.clock.activate(tenant);
@@ -329,26 +327,43 @@ impl WeightedIoLimiter {
         })
     }
 
+    /// Non-blocking owned admission for speculative prefetch. Yields to any queued demand waiter
+    /// and always reserves at least one slot (`available > 1`) so synchronous demand reads outside
+    /// the ring (e.g. `PreadFile`, spill writers) can always make forward progress without cycles.
+    pub fn try_acquire_speculative_owned(
+        self: &Arc<Self>,
+        tenant: &TenantTag,
+        bytes: u64,
+    ) -> Option<WeightedIoPermit<'static>> {
+        self.try_acquire_owned_with_reserve(tenant, bytes, 2)
+    }
+
     /// Non-blocking owned admission for demand batches that can retry or drain before blocking.
     pub fn try_acquire_owned(
         self: &Arc<Self>,
         tenant: &TenantTag,
         bytes: u64,
     ) -> Option<WeightedIoPermit<'static>> {
-        let bytes = bytes.max(4096);
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.available == 0 || !state.waiting.is_empty() {
-            return None;
+        self.try_acquire_owned_with_reserve(tenant, bytes, 1)
+    }
+
+    fn wait_blocking_for_slot(
+        &self,
+        tenant: &TenantTag,
+        bytes: u64,
+        deadline: QueryDeadline,
+    ) -> exn::Result<(), IoError> {
+        if deadline.remaining_ms() == Some(0) {
+            return Err(expired().into());
         }
-        state.clock.activate(tenant);
-        state.available -= 1;
-        state.reserve(tenant.id(), bytes);
-        Some(WeightedIoPermit {
-            limiter: LimiterRef::Owned(Arc::clone(self)),
-            tenant: tenant.clone(),
-            bytes,
-            service: Some(bytes),
-        })
+        if let Some(mut waiter) = self.enqueue(tenant, bytes) {
+            waiter.notification.wait_blocking(deadline)?;
+            if deadline.remaining_ms() == Some(0) {
+                return Err(expired().into());
+            }
+            waiter.accepted = true;
+        }
+        Ok(())
     }
 
     /// Synchronous owned admission for kernel-asynchronous reads (e.g. `io_uring`) whose
@@ -359,17 +374,8 @@ impl WeightedIoLimiter {
         bytes: u64,
         deadline: QueryDeadline,
     ) -> exn::Result<WeightedIoPermit<'static>, IoError> {
-        if deadline.remaining_ms() == Some(0) {
-            return Err(expired().into());
-        }
         let bytes = bytes.max(4096);
-        if let Some(mut waiter) = self.enqueue(tenant, bytes) {
-            waiter.notification.wait_blocking(deadline)?;
-            if deadline.remaining_ms() == Some(0) {
-                return Err(expired().into());
-            }
-            waiter.accepted = true;
-        }
+        self.wait_blocking_for_slot(tenant, bytes, deadline)?;
         Ok(WeightedIoPermit {
             limiter: LimiterRef::Owned(Arc::clone(self)),
             tenant: tenant.clone(),
@@ -435,16 +441,7 @@ impl WeightedIoLimiter {
         bytes: u64,
         deadline: QueryDeadline,
     ) -> exn::Result<WeightedIoPermit<'_>, IoError> {
-        if deadline.remaining_ms() == Some(0) {
-            return Err(expired().into());
-        }
-        if let Some(mut waiter) = self.enqueue(tenant, bytes) {
-            waiter.notification.wait_blocking(deadline)?;
-            if deadline.remaining_ms() == Some(0) {
-                return Err(expired().into());
-            }
-            waiter.accepted = true;
-        }
+        self.wait_blocking_for_slot(tenant, bytes, deadline)?;
         Ok(self.permit(tenant, bytes))
     }
 
@@ -579,6 +576,7 @@ impl WeightedIoPermit<'_> {
 /// Independent physical resource queues sharing the same tenant arbitration.
 pub struct HostIoScheduler {
     object_capacity: usize,
+    #[cfg(feature = "test-utils")]
     network_capacity: usize,
     pub catalog: WeightedIoLimiter,
     pub objects: Arc<WeightedIoLimiter>,
@@ -594,15 +592,15 @@ pub struct DeviceQueues {
 
 impl HostIoScheduler {
     pub const DEFAULT_CAPACITY: usize = 128;
-    pub const OBJECT_CAPACITY_PER_CORE: usize = 16;
-    pub const MIN_OBJECT_CAPACITY: usize = 16;
-    pub const MAX_OBJECT_CAPACITY: usize = 4096;
-    pub const DISK_CAPACITY_PER_CORE: usize = 4;
-    pub const MIN_DISK_CAPACITY: usize = 4;
-    pub const MAX_DISK_CAPACITY: usize = 512;
-    pub const NETWORK_CAPACITY_PER_CORE: usize = 8;
-    pub const MIN_NETWORK_CAPACITY: usize = 8;
-    pub const MAX_NETWORK_CAPACITY: usize = 2048;
+    const OBJECT_CAPACITY_PER_CORE: usize = 16;
+    const MIN_OBJECT_CAPACITY: usize = 16;
+    const MAX_OBJECT_CAPACITY: usize = 4096;
+    const DISK_CAPACITY_PER_CORE: usize = 4;
+    const MIN_DISK_CAPACITY: usize = 4;
+    const MAX_DISK_CAPACITY: usize = 512;
+    const NETWORK_CAPACITY_PER_CORE: usize = 8;
+    const MIN_NETWORK_CAPACITY: usize = 8;
+    const MAX_NETWORK_CAPACITY: usize = 2048;
 
     /// High-latency object stores need wide concurrency that scales with node cores to saturate
     /// cloud NIC and S3 bandwidth (starting high on large nodes so tuning can dial downward).
@@ -634,6 +632,7 @@ impl HostIoScheduler {
         let network = network.max(1);
         Self {
             object_capacity: objects,
+            #[cfg(feature = "test-utils")]
             network_capacity: network,
             catalog: WeightedIoLimiter::new(network),
             objects: Arc::new(WeightedIoLimiter::new(objects)),
@@ -643,6 +642,7 @@ impl HostIoScheduler {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn for_cores(cores: usize) -> Self {
         Self::new(
             Self::default_object_capacity(cores),
@@ -672,10 +672,12 @@ impl HostIoScheduler {
         self.object_capacity
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn disk_capacity(&self) -> usize {
         self.devices.disk_capacity
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn network_capacity(&self) -> usize {
         self.network_capacity
     }
@@ -693,26 +695,32 @@ impl DeviceQueues {
         }
     }
 
-    /// Slots of device `id` that only spill I/O uses, once the shared queue of the device has
-    /// no free slot. Cache and scan traffic that saturates the device cannot stall a spill.
-    pub fn spill_reserve(&self, id: u64) -> Arc<WeightedIoLimiter> {
-        let mut reserves = self
-            .spill_reserves
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(queue) = reserves.get(&id).and_then(Weak::upgrade) {
+    fn get_or_create_queue(
+        queues: &Mutex<HashMap<u64, Weak<WeightedIoLimiter>>>,
+        id: u64,
+        capacity: usize,
+    ) -> Arc<WeightedIoLimiter> {
+        let mut map = queues.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(queue) = map.get(&id).and_then(Weak::upgrade) {
             return queue;
         }
-        reserves.retain(|_, queue| queue.strong_count() != 0);
-        let queue = Arc::new(WeightedIoLimiter::new(self.spill_reserve_capacity()));
-        reserves.insert(id, Arc::downgrade(&queue));
+        map.retain(|_, queue| queue.strong_count() != 0);
+        let queue = Arc::new(WeightedIoLimiter::new(capacity));
+        map.insert(id, Arc::downgrade(&queue));
         queue
     }
 
+    /// Slots of device `id` that only spill I/O uses, once the shared queue of the device has
+    /// no free slot. Cache and scan traffic that saturates the device cannot stall a spill.
+    pub fn spill_reserve(&self, id: u64) -> Arc<WeightedIoLimiter> {
+        Self::get_or_create_queue(&self.spill_reserves, id, self.spill_reserve_capacity())
+    }
+
     /// The number of reserved spill slots per device: a quarter of its capacity, at least two.
-    pub fn spill_reserve_capacity(&self) -> usize {
+    fn spill_reserve_capacity(&self) -> usize {
         (self.disk_capacity / 4).max(2)
     }
+
     pub fn active_devices(&self) -> Vec<(u64, Arc<WeightedIoLimiter>)> {
         let disks = self.disks.lock().unwrap_or_else(|e| e.into_inner());
         let mut active = disks
@@ -722,15 +730,9 @@ impl DeviceQueues {
         active.sort_unstable_by_key(|(id, _)| *id);
         active
     }
+
     pub fn disk(&self, id: u64) -> Arc<WeightedIoLimiter> {
-        let mut disks = self.disks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(queue) = disks.get(&id).and_then(Weak::upgrade) {
-            return queue;
-        }
-        disks.retain(|_, queue| queue.strong_count() != 0);
-        let queue = Arc::new(WeightedIoLimiter::new(self.disk_capacity));
-        disks.insert(id, Arc::downgrade(&queue));
-        queue
+        Self::get_or_create_queue(&self.disks, id, self.disk_capacity)
     }
 }
 impl Default for HostIoScheduler {

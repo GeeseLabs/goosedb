@@ -558,16 +558,13 @@ fn speculative_unique_bypass_prunes_dead_scan_cols_and_falls_back_soundly() {
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            target_batch_size: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
             self.recorded_projections
                 .lock()
                 .unwrap()
-                .push(projection.map(|p| p.to_vec()));
-            self.inner
-                .plan_morsels(projection, filters, target_batch_size)
+                .push(req.projection.map(|p| p.to_vec()));
+            self.inner.plan_morsels(req)
         }
         fn read_morsel(
             &self,

@@ -119,7 +119,10 @@ fn collect_table_rows(
     morsel_size: usize,
 ) -> Vec<Vec<ScalarValue>> {
     let (morsels, _) = src
-        .plan_morsels_with_runtime_filters(proj, filters, rfs, morsel_size)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(proj, filters, morsel_size)
+                .with_runtime_filters(rfs),
+        )
         .unwrap();
     let mut rows = Vec::new();
     for m in &morsels {
@@ -210,7 +213,9 @@ fn selective_scan_skips_payload_for_unmatched_row_groups() {
 fn reverse_consumption_outside_the_prefetch_window_preserves_every_row() {
     let (_dir, _store, source) = scan_fixture(2);
     let (morsels, _) = source
-        .plan_morsels_with_runtime_filters(Some(&[0, 3]), &[], &[], 500)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(Some(&[0, 3]), &[], 500).with_runtime_filters(&[]),
+        )
         .unwrap();
     assert_eq!(morsels.len(), 10);
     let mut ids = Vec::new();
@@ -249,7 +254,9 @@ fn dropping_remaining_morsels_cancels_a_pending_prefetch() {
         ParquetTableSource::open_with_object_store("t", vec![path], store.clone(), scan_options(2))
             .unwrap();
     let (morsels, _) = source
-        .plan_morsels_with_runtime_filters(Some(&[0, 4]), &[], &[], 500)
+        .plan_morsels(
+            goose_vector::ScanPlanRequest::new(Some(&[0, 4]), &[], 500).with_runtime_filters(&[]),
+        )
         .unwrap();
     assert_eq!(morsels.len(), 10);
     let batches = source.read_morsel(&morsels[0], 128).unwrap();
@@ -447,7 +454,9 @@ fn remote_boolean_fallback_reuses_footer_and_refetches_released_ticket() {
         .unwrap();
         store.reads.lock().unwrap().clear();
         let (morsels, _) = source
-            .plan_morsels_with_runtime_filters(Some(&[0]), &[], &[], 3)
+            .plan_morsels(
+                goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 3).with_runtime_filters(&[]),
+            )
             .unwrap();
         assert_eq!(morsels.len(), 1);
         let duplicate = morsels[0].clone();
@@ -519,7 +528,13 @@ fn local_and_remote_parquet_align_reordered_columns_and_fill_missing_values() {
         assert_eq!(source.schema().field(2).name, "new_col");
         assert!(source.schema().field(2).nullable);
         let collect = |filters: &[goose_ir::Expr]| {
-            let (morsels, stats) = source.plan_morsels(Some(&[2, 0, 1]), filters, 32).unwrap();
+            let (morsels, stats) = source
+                .plan_morsels(goose_vector::ScanPlanRequest::new(
+                    Some(&[2, 0, 1]),
+                    filters,
+                    32,
+                ))
+                .unwrap();
             let rows = morsels
                 .iter()
                 .flat_map(|m| source.read_morsel(m, 32).unwrap())
@@ -576,11 +591,13 @@ fn projected_payload_windows_reuse_readers_and_stop_on_consumer_request() {
         for stop in [false, true] {
             store.metrics().unwrap().reset();
             let (splits, _) = src
-                .plan_morsels_with_runtime_filters(
-                    Some(&[0, 4]),
-                    std::slice::from_ref(&filter),
-                    &[],
-                    8192,
+                .plan_morsels(
+                    goose_vector::ScanPlanRequest::new(
+                        Some(&[0, 4]),
+                        std::slice::from_ref(&filter),
+                        8192,
+                    )
+                    .with_runtime_filters(&[]),
                 )
                 .unwrap();
             let mut rows = Vec::new();
@@ -680,7 +697,11 @@ fn indexed_parquet_scan_fetches_only_pages_containing_surviving_rows() {
     for size in [256, 96] {
         store.reads.lock().unwrap().clear();
         let (morsels, _) = remote
-            .plan_morsels(Some(&[1]), std::slice::from_ref(&filter), size)
+            .plan_morsels(goose_vector::ScanPlanRequest::new(
+                Some(&[1]),
+                std::slice::from_ref(&filter),
+                size,
+            ))
             .unwrap();
         let cells = morsels
             .iter()
@@ -761,7 +782,9 @@ fn windowed_parquet_scan_retains_dictionary_across_callbacks() {
     let path = dir.join("dict.parquet");
     write_two_key_dictionary(&path, 8192, 512, 1);
     let source = ParquetTableSource::open("dict", vec![path]).unwrap();
-    let (splits, _) = source.plan_morsels(Some(&[0]), &[], 8192).unwrap();
+    let (splits, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 8192))
+        .unwrap();
     assert_eq!(splits.len(), 1);
     for stop in [false, true] {
         let mut count = 0;
@@ -794,7 +817,9 @@ fn long_rle_page_uses_forward_reader_for_a_bounded_subrange() {
     let path = dir.join("long.parquet");
     write_two_key_dictionary(&path, 131072, 131072, 4096);
     let source = ParquetTableSource::open("dict", vec![path]).unwrap();
-    let (splits, _) = source.plan_morsels(Some(&[0]), &[], 131072).unwrap();
+    let (splits, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 131072))
+        .unwrap();
     let mut segment = splits[0]
         .downcast_custom::<goose_io::ParquetMorsel>()
         .unwrap()
@@ -862,7 +887,11 @@ fn dictionary_first_probe_skips_all_data_pages_when_no_value_matches() {
     .unwrap();
     store.reads.lock().unwrap().clear();
     let (morsels, _) = source
-        .plan_morsels(Some(&[0]), &[col("code").eq(lit("missing"))], 8192)
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[0]),
+            &[col("code").eq(lit("missing"))],
+            8192,
+        ))
         .unwrap();
     // Planning can fetch out-of-footer page indexes. It must leave all
     // dictionary and data pages untouched until the morsel is pulled.
@@ -916,9 +945,13 @@ fn shared_object_admission_covers_footer_and_demand_reads() {
         )
     };
     let table = open().unwrap();
-    let (splits, _) = table.plan_morsels(Some(&[0]), &[], 256).unwrap();
+    let (splits, _) = table
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 256))
+        .unwrap();
     let local = ParquetTableSource::open("local", vec![path.clone()]).unwrap();
-    let (local_splits, _) = local.plan_morsels(Some(&[0]), &[], 256).unwrap();
+    let (local_splits, _) = local
+        .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 256))
+        .unwrap();
     let slots = goose_io::prefetch::global_io_semaphore();
     let counter = || {
         io.weighted_io

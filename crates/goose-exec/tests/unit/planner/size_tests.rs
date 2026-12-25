@@ -303,9 +303,7 @@ fn tight_memory_and_wide_cluster_reject_amplifying_broadcast_and_surface_cost_in
         }
         fn plan_morsels(
             &self,
-            _projection: Option<&[usize]>,
-            _filters: &[Expr],
-            _morsel_size: usize,
+            _req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<
             (Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats),
             goose_vector::IoError,

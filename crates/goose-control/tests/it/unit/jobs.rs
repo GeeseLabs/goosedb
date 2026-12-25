@@ -881,12 +881,10 @@ fn source_versions_resolve_without_holding_the_shared_job_lock() {
         }
         fn plan_morsels(
             &self,
-            projection: Option<&[usize]>,
-            predicates: &[goose_ir::Expr],
-            morsel_rows: usize,
+            req: goose_vector::ScanPlanRequest<'_>,
         ) -> exn::Result<(Vec<goose_io::IoMorsel>, goose_io::ScanPlanStats), goose_io::IoError>
         {
-            self.table.plan_morsels(projection, predicates, morsel_rows)
+            self.table.plan_morsels(req)
         }
         fn read_morsel(
             &self,

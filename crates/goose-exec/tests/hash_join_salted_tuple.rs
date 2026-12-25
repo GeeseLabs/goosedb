@@ -398,7 +398,6 @@ fn make_wide_build_batches(
             Vector::Flat(FlatVector::Boolean {
                 values: c_bool.freeze(),
                 nulls: Some(c_bool_n.freeze()),
-                len,
             }),
             Vector::Flat(FlatVector::Int8 {
                 values: AlignedBuffer::from_slice(&c_i8),

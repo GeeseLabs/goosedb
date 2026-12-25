@@ -4086,7 +4086,7 @@ impl LaneFilterEval {
         let num_regs = self.program.num_regs();
         let dense_active_bm = active.and_then(|sel| {
             if sel.active_count().saturating_mul(4) >= n {
-                sel.as_bitmap()
+                sel.bitmap()
             } else {
                 None
             }
@@ -4560,7 +4560,6 @@ impl MaterializedLaneOut {
             LaneOutBuf::Boolean(words) => Vector::Flat(FlatVector::Boolean {
                 values: Bitmap::from_raw_words(words.freeze(), num_rows),
                 nulls,
-                len: num_rows,
             }),
             LaneOutBuf::Int8(values) => Vector::Flat(FlatVector::Int8 {
                 values: values.freeze(),
@@ -4757,7 +4756,7 @@ impl LaneProjectEval {
         let num_regs = self.program.num_regs();
         let dense_sel_bm = batch.selection.as_ref().and_then(|sel| {
             if sel.active_count().saturating_mul(4) >= num_rows {
-                sel.as_bitmap()
+                sel.bitmap()
             } else {
                 None
             }
