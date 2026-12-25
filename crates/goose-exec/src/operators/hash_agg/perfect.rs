@@ -334,6 +334,7 @@ impl PerfectAggState {
         if retained.bytes() > target {
             retained.shrink(retained.bytes() - target);
         }
+        retained.flush_slack();
     }
 
     /// Phase 1: validates all active rows in `key_vecs` and fills `self.slots_buf` with packed

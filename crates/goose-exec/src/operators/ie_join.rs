@@ -699,6 +699,10 @@ struct PreparedSide {
 }
 
 impl PreparedSide {
+    fn into_batch(self) -> RowVector {
+        self.batch
+    }
+
     fn from_batch(
         batch: RowVector,
         equi_exprs: &[Expr],
@@ -708,8 +712,10 @@ impl PreparedSide {
     ) -> exn::Result<Self, ExecError> {
         // Reserve the incoming batch's deduplicated slabs before compacting or evaluating keys.
         let mut pre_charge = crate::spill_buffer::charge_batch(&batch, pool.clone(), label, None)?;
-        let dense = if batch.selection.is_some() {
-            let compacted = batch.compact();
+        let dense = if batch.selection.is_some()
+            || batch.approx_memory_bytes() > batch.decoded_bytes().saturating_mul(2)
+        {
+            let compacted = batch.into_compact();
             drop(pre_charge);
             pre_charge = crate::spill_buffer::charge_batch(&compacted, pool.clone(), label, None)?;
             compacted
@@ -766,73 +772,47 @@ impl PreparedSide {
             _charge: charge,
         })
     }
+}
 
-    fn concat(
-        schema: &Arc<Schema>,
-        pieces: Vec<PreparedSide>,
-        pool: Option<Arc<MemoryPool>>,
-        label: &'static str,
-    ) -> exn::Result<Option<Self>, ExecError> {
-        if pieces.is_empty() {
-            return Ok(None);
+/// Detached single-row equi-key anchor that identifies a logical equi-group across batch
+/// boundaries without pinning any parent batch slabs or peeking the next batch ahead of time.
+enum EquiGroupAnchor {
+    Global,
+    Null,
+    Keys(Vec<FlatVector>),
+}
+
+impl EquiGroupAnchor {
+    fn from_side(side: &PreparedSide, row: usize) -> exn::Result<Self, ExecError> {
+        if side.equi_keys.is_empty() {
+            return Ok(Self::Global);
         }
-        if pieces.len() == 1 {
-            return Ok(pieces.into_iter().next());
+        if any_null_in_tuple(&side.equi_keys, row) {
+            return Ok(Self::Null);
         }
-        let eq_n = pieces[0].equi_keys.len();
-        let iq_n = pieces[0].ineq_keys.len();
-        let est_bytes: usize = pieces.iter().map(|p| p.bytes).sum();
-        let mut pre_charge = MemoryReservation::new(pool.clone(), label);
-        pre_charge.try_grow(est_bytes)?;
-        let batches: Vec<RowVector> = pieces.iter().map(|p| p.batch.clone()).collect();
-        let batch = RowVector::concat(Arc::clone(schema), &batches)
-            .map_err(ExecError::from_vector)?
-            .into_compact();
-        let mut equi_keys = Vec::with_capacity(eq_n);
-        for k in 0..eq_n {
-            let dt = pieces[0].equi_keys[k].data_type();
-            let vecs: Vec<Vector> = pieces
-                .iter()
-                .map(|p| Vector::Flat(p.equi_keys[k].clone()))
-                .collect();
-            let refs: Vec<&Vector> = vecs.iter().collect();
-            equi_keys.push(
-                Vector::concat(&dt, &refs)
-                    .map_err(ExecError::from_vector)?
-                    .to_flat(),
-            );
+        let mut keys = Vec::with_capacity(side.equi_keys.len());
+        for k in &side.equi_keys {
+            let one = Vector::from_scalars(&k.data_type(), &[k.get_scalar(row)])
+                .map_err(ExecError::from_vector)?
+                .to_flat();
+            keys.push(one);
         }
-        let mut ineq_keys = Vec::with_capacity(iq_n);
-        for k in 0..iq_n {
-            let dt = pieces[0].ineq_keys[k].data_type();
-            let vecs: Vec<Vector> = pieces
-                .iter()
-                .map(|p| Vector::Flat(p.ineq_keys[k].clone()))
-                .collect();
-            let refs: Vec<&Vector> = vecs.iter().collect();
-            ineq_keys.push(
-                Vector::concat(&dt, &refs)
-                    .map_err(ExecError::from_vector)?
-                    .to_flat(),
-            );
+        Ok(Self::Keys(keys))
+    }
+
+    fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    fn matches(&self, side: &PreparedSide, row: usize) -> bool {
+        match self {
+            Self::Global => true,
+            Self::Null => any_null_in_tuple(&side.equi_keys, row),
+            Self::Keys(anchor) => {
+                !any_null_in_tuple(&side.equi_keys, row)
+                    && cmp_key_tuple_nonnull(anchor, 0, &side.equi_keys, row).is_eq()
+            }
         }
-        drop(pieces);
-        let (bytes, charge) = charge_prepared_side(
-            &batch,
-            &equi_keys,
-            &ineq_keys,
-            pool,
-            label,
-            Some(&mut pre_charge),
-        )?;
-        drop(pre_charge);
-        Ok(Some(Self {
-            batch,
-            equi_keys,
-            ineq_keys,
-            bytes,
-            _charge: charge,
-        }))
     }
 }
 
@@ -909,164 +889,74 @@ impl SortedSideCursor {
         }
     }
 
-    /// Reads up to `budget_bytes` of rows sharing the current equi-key (or all rows when
-    /// `equi_exprs.is_empty()`), returning `(piece, more_in_same_group)`.
-    /// Rows with any NULL in `equi_exprs` are returned in their own slice with `is_null_key =
-    /// true`.
+    /// Takes one bounded slice from `self.current` belonging to `anchor` without peeking or
+    /// concatenating subsequent batches.
+    fn take_piece_from_current(
+        &mut self,
+        anchor: &EquiGroupAnchor,
+        budget_bytes: usize,
+    ) -> exn::Result<(PreparedSide, bool), ExecError> {
+        let cur = self.current.as_ref().unwrap();
+        let n = cur.batch.num_rows;
+        let start = self.offset;
+        let mut end = start;
+        if matches!(anchor, EquiGroupAnchor::Global) {
+            end = n;
+        } else {
+            while end < n && anchor.matches(cur, end) {
+                end += 1;
+            }
+        }
+        let slice_len = end - start;
+        let est_row_bytes = (cur.bytes / n.max(1)).max(16);
+        let max_rows_fit = (budget_bytes / est_row_bytes).max(1);
+        let take_len = slice_len.min(max_rows_fit);
+        let piece = if start == 0 && take_len == n {
+            // Zero-copy ownership transfer of the whole current batch (0 extra reservation).
+            self.offset = n;
+            self.current.take().unwrap()
+        } else {
+            let sliced = cur.slice(start, take_len, self.pool.clone(), self.label)?;
+            self.offset = start + take_len;
+            if self.offset >= n {
+                self.current = None;
+            }
+            sliced
+        };
+        let more_in_group = take_len < slice_len || (end == n && !self.exhausted);
+        Ok((piece, more_in_group))
+    }
+
+    /// Reads the first bounded slice of the next equi-group (or global group when
+    /// `equi_exprs.is_empty()`), returning `(piece, anchor, may_have_more_in_group)`.
     fn next_group_piece(
         &mut self,
-        schema: &Arc<Schema>,
         budget_bytes: usize,
         check: &dyn Fn() -> exn::Result<(), ExecError>,
-    ) -> exn::Result<Option<(PreparedSide, bool, bool)>, ExecError> {
+    ) -> exn::Result<Option<(PreparedSide, EquiGroupAnchor, bool)>, ExecError> {
         if !self.ensure_current(check)? {
             return Ok(None);
         }
-        let has_equi = !self.equi_exprs.is_empty();
-        let first_is_null = has_equi && {
-            let cur = self.current.as_ref().unwrap();
-            any_null_in_tuple(&cur.equi_keys, self.offset)
-        };
-        let mut pieces: Vec<PreparedSide> = Vec::new();
-        let mut acc_bytes = 0usize;
-        let mut more_in_group = false;
+        let anchor = EquiGroupAnchor::from_side(self.current.as_ref().unwrap(), self.offset)?;
+        let (piece, more) = self.take_piece_from_current(&anchor, budget_bytes)?;
+        Ok(Some((piece, anchor, more)))
+    }
 
-        // Anchor first row's equi-key (stored in first piece) to detect group boundaries across
-        // batch transitions.
-        loop {
-            if !pieces.is_empty()
-                && !has_equi
-                && let Some(pool) = &self.pool
-                && pool.is_bounded()
-                && pool.available_bytes() < acc_bytes.saturating_mul(2)
-            {
-                more_in_group = !self.exhausted;
-                break;
-            }
-            if !self.ensure_current(check)? {
-                break;
-            }
-            let cur = self.current.as_ref().unwrap();
-            let n = cur.batch.num_rows;
-            let start = self.offset;
-            let mut end = start;
-            if !has_equi {
-                end = n;
-            } else if first_is_null {
-                while end < n && any_null_in_tuple(&cur.equi_keys, end) {
-                    end += 1;
-                }
-            } else {
-                let (anchor_keys, anchor_row) = match pieces.first() {
-                    Some(first) => (&first.equi_keys, 0usize),
-                    None => (&cur.equi_keys, start),
-                };
-                while end < n
-                    && !any_null_in_tuple(&cur.equi_keys, end)
-                    && cmp_key_tuple_nonnull(anchor_keys, anchor_row, &cur.equi_keys, end).is_eq()
-                {
-                    end += 1;
-                }
-            }
-            if end == start {
-                break;
-            }
-            let slice_len = end - start;
-            let est_row_bytes = (cur.bytes / n.max(1)).max(16);
-            let max_rows_fit = if acc_bytes == 0 {
-                // Always take at least 1 row (up to budget) so forward progress is guaranteed.
-                (budget_bytes / est_row_bytes).max(1)
-            } else {
-                budget_bytes.saturating_sub(acc_bytes) / est_row_bytes
-            };
-            if max_rows_fit == 0 {
-                more_in_group = true;
-                break;
-            }
-            let take_len = slice_len.min(max_rows_fit);
-            let slice_est = est_row_bytes.saturating_mul(take_len);
-            // When we already hold >= 1 piece, ensure the pool has headroom both for this
-            // piece AND for `PreparedSide::concat` (which allocates `acc_bytes + slice_est`
-            // before dropping `pieces`), otherwise stop cleanly and emit what we already have.
-            if !pieces.is_empty()
-                && let Some(pool) = &self.pool
-                && pool.is_bounded()
-            {
-                let concat_need = acc_bytes.saturating_add(slice_est);
-                let total_need = if start == 0 && take_len == n {
-                    concat_need
-                } else {
-                    concat_need.saturating_add(slice_est)
-                };
-                if pool.available_bytes() < total_need {
-                    more_in_group = true;
-                    break;
-                }
-            }
-            let piece = if start == 0 && take_len == n {
-                // Zero-copy ownership transfer of the whole current batch (0 extra reservation).
-                self.offset = n;
-                self.current.take().unwrap()
-            } else {
-                match cur.slice(start, take_len, self.pool.clone(), self.label) {
-                    Ok(piece) => {
-                        self.offset = start + take_len;
-                        if self.offset >= n {
-                            self.current = None;
-                        }
-                        piece
-                    }
-                    Err(err)
-                        if !pieces.is_empty()
-                            && err.code == goose_ir::ErrorCode::MemoryLimitExceeded =>
-                    {
-                        more_in_group = true;
-                        break;
-                    }
-                    Err(err) => return Err(err),
-                }
-            };
-            acc_bytes = acc_bytes.saturating_add(piece.bytes);
-            pieces.push(piece);
-            if take_len < slice_len {
-                more_in_group = true;
-                break;
-            }
-            if end < n {
-                // Hit a new equi-key inside the same batch.
-                break;
-            }
-            // Reached end of current batch; peek next batch to see if group continues.
-            if acc_bytes >= budget_bytes {
-                if !has_equi {
-                    // Single global group: defer reading the next batch until this piece is
-                    // consumed/spilled so `pieces` and `self.current` do not overlap in RAM.
-                    more_in_group = !self.exhausted;
-                } else if self.ensure_current(check)? {
-                    let next = self.current.as_ref().unwrap();
-                    let continues = if first_is_null {
-                        any_null_in_tuple(&next.equi_keys, self.offset)
-                    } else {
-                        let first = pieces.first().unwrap();
-                        !any_null_in_tuple(&next.equi_keys, self.offset)
-                            && cmp_key_tuple_nonnull(
-                                &first.equi_keys,
-                                0,
-                                &next.equi_keys,
-                                self.offset,
-                            )
-                            .is_eq()
-                    };
-                    more_in_group = continues;
-                }
-                break;
-            }
-        }
-        let Some(merged) = PreparedSide::concat(schema, pieces, self.pool.clone(), self.label)?
-        else {
+    /// Reads the next bounded slice belonging to `anchor`, returning `Ok(None)` without advancing
+    /// past the next group if the following batch begins a different equi-key.
+    fn next_continuation_piece(
+        &mut self,
+        anchor: &EquiGroupAnchor,
+        budget_bytes: usize,
+        check: &dyn Fn() -> exn::Result<(), ExecError>,
+    ) -> exn::Result<Option<(PreparedSide, bool)>, ExecError> {
+        if !self.ensure_current(check)? {
             return Ok(None);
-        };
-        Ok(Some((merged, first_is_null, more_in_group)))
+        }
+        if !anchor.matches(self.current.as_ref().unwrap(), self.offset) {
+            return Ok(None);
+        }
+        Ok(Some(self.take_piece_from_current(anchor, budget_bytes)?))
     }
 }
 
@@ -1589,64 +1479,65 @@ pub(crate) fn execute_ie_join(
     );
 
     // Collect the first group piece from each side and merge equi-groups in sorted order.
-    let mut l_state = l_cur.next_group_piece(&spec.left_schema, piece_budget, check)?;
-    let mut r_state = r_cur.next_group_piece(&spec.right_schema, piece_budget, check)?;
+    let mut l_state = l_cur.next_group_piece(piece_budget, check)?;
+    let mut r_state = r_cur.next_group_piece(piece_budget, check)?;
 
     loop {
         check()?;
-        let Some((l_first, l_is_null, l_more)) = l_state.take() else {
+        let Some((l_first, l_anchor, l_more)) = l_state.take() else {
             break;
         };
 
         // Left rows with NULL equi-keys never match any right row.
-        if l_is_null {
+        if l_anchor.is_null() {
             if matches!(spec.join_type, JoinType::Left | JoinType::LeftAnti) {
                 let all: Vec<u32> = (0..l_first.batch.num_rows as u32).collect();
                 emitter.emit_unmatched_left_rows(&l_first.batch, &all)?;
             }
-            l_state = l_cur.next_group_piece(&spec.left_schema, piece_budget, check)?;
+            drop(l_first);
+            l_state = l_cur.next_group_piece(piece_budget, check)?;
             continue;
         }
 
         // Advance right cursor past any equi-keys strictly smaller than `l_first`.
         if has_equi {
             loop {
-                let Some((ref r_piece, r_is_null, r_more)) = r_state else {
-                    break;
+                let action = match &r_state {
+                    None => None,
+                    Some((r_piece, r_anchor, _)) if r_anchor.is_null() => {
+                        if spec.plan.equi_right.len() == 1 || is_null_at(&r_piece.equi_keys[0], 0) {
+                            Some(false) // done with right side
+                        } else {
+                            Some(true) // drain this NULL group and advance
+                        }
+                    }
+                    Some((r_piece, _, _)) => {
+                        match cmp_key_tuple_nonnull(&l_first.equi_keys, 0, &r_piece.equi_keys, 0) {
+                            Ordering::Greater => Some(true),
+                            Ordering::Equal | Ordering::Less => None,
+                        }
+                    }
                 };
-                if r_is_null {
-                    // Only when there is a single equi-key column (or the first equi-key column
-                    // itself is NULL) does `ASC NULLS LAST` guarantee no further non-null right
-                    // equi-keys exist. For multi-column equi-keys, `(k1=1, k2=NULL)` precedes
-                    // `(k1=2, k2=10)`, so drain the current NULL group and keep advancing.
-                    if spec.plan.equi_right.len() == 1 || is_null_at(&r_piece.equi_keys[0], 0) {
+                match action {
+                    None => break,
+                    Some(false) => {
                         r_state = None;
                         break;
                     }
-                    let mut more = r_more;
-                    while more {
-                        match r_cur.next_group_piece(&spec.right_schema, piece_budget, check)? {
-                            Some((_, _, m)) => more = m,
-                            None => break,
-                        }
-                    }
-                    r_state = r_cur.next_group_piece(&spec.right_schema, piece_budget, check)?;
-                    continue;
-                }
-                match cmp_key_tuple_nonnull(&l_first.equi_keys, 0, &r_piece.equi_keys, 0) {
-                    Ordering::Greater => {
-                        // Drain all remaining pieces of this smaller right equi-group.
-                        let mut more = r_more;
+                    Some(true) => {
+                        let (r_piece, r_anchor, mut more) = r_state.take().unwrap();
+                        drop(r_piece);
                         while more {
-                            match r_cur.next_group_piece(&spec.right_schema, piece_budget, check)? {
-                                Some((_, _, m)) => more = m,
+                            match r_cur.next_continuation_piece(&r_anchor, piece_budget, check)? {
+                                Some((rp, m)) => {
+                                    drop(rp);
+                                    more = m;
+                                }
                                 None => break,
                             }
                         }
-                        r_state =
-                            r_cur.next_group_piece(&spec.right_schema, piece_budget, check)?;
+                        r_state = r_cur.next_group_piece(piece_budget, check)?;
                     }
-                    Ordering::Equal | Ordering::Less => break,
                 }
             }
         }
@@ -1654,8 +1545,8 @@ pub(crate) fn execute_ie_join(
         // Check whether right currently matches `l_first`'s equi-key.
         let right_matches = match &r_state {
             None => false,
-            Some((_, true, _)) => false,
-            Some((r_piece, false, _)) => {
+            Some((_, r_anchor, _)) if r_anchor.is_null() => false,
+            Some((r_piece, _, _)) => {
                 !has_equi
                     || cmp_key_tuple_nonnull(&l_first.equi_keys, 0, &r_piece.equi_keys, 0).is_eq()
             }
@@ -1665,33 +1556,39 @@ pub(crate) fn execute_ie_join(
             if matches!(spec.join_type, JoinType::Left | JoinType::LeftAnti) {
                 let all: Vec<u32> = (0..l_first.batch.num_rows as u32).collect();
                 emitter.emit_unmatched_left_rows(&l_first.batch, &all)?;
+                drop(l_first);
                 let mut more = l_more;
                 while more {
-                    if let Some((lp, _, m)) =
-                        l_cur.next_group_piece(&spec.left_schema, piece_budget, check)?
+                    if let Some((lp, m)) =
+                        l_cur.next_continuation_piece(&l_anchor, piece_budget, check)?
                     {
                         let rows: Vec<u32> = (0..lp.batch.num_rows as u32).collect();
                         emitter.emit_unmatched_left_rows(&lp.batch, &rows)?;
+                        drop(lp);
                         more = m;
                     } else {
                         break;
                     }
                 }
             } else {
+                drop(l_first);
                 let mut more = l_more;
                 while more {
-                    match l_cur.next_group_piece(&spec.left_schema, piece_budget, check)? {
-                        Some((_, _, m)) => more = m,
+                    match l_cur.next_continuation_piece(&l_anchor, piece_budget, check)? {
+                        Some((lp, m)) => {
+                            drop(lp);
+                            more = m;
+                        }
                         None => break,
                     }
                 }
             }
-            l_state = l_cur.next_group_piece(&spec.left_schema, piece_budget, check)?;
+            l_state = l_cur.next_group_piece(piece_budget, check)?;
             continue;
         }
 
         // Matching equi-group (or full join when `on.is_empty()`).
-        let (r_first, _, mut more_r) = r_state.take().unwrap();
+        let (r_first, r_anchor, mut more_r) = r_state.take().unwrap();
         if !more_r {
             // Fast streaming path: entire right group fits in one piece, so stream each left
             // piece one by one without buffering the whole left group in memory.
@@ -1711,13 +1608,11 @@ pub(crate) fn execute_ie_join(
                 )?;
                 emit_post_group_left(spec.join_type, &lp.batch, mb, &mut emitter)?;
                 drop(lp);
-                if more_l
-                    && let Some((next_lp, _, next_more)) =
-                        l_cur.next_group_piece(&spec.left_schema, piece_budget, check)?
-                {
-                    cur_l = Some((next_lp, next_more));
+                if more_l {
+                    cur_l = l_cur.next_continuation_piece(&l_anchor, piece_budget, check)?;
                 }
             }
+            drop(r_first);
         } else {
             // Multi-piece right group: spill/buffer left group batches so they can replay
             // against each bounded right piece with only a 1-bit-per-row matched bitmap in RAM.
@@ -1738,21 +1633,16 @@ pub(crate) fn execute_ie_join(
                 }
             };
             let mut left_piece_lens = vec![l_first.batch.num_rows];
-            let PreparedSide {
-                batch: l_first_batch,
-                ..
-            } = l_first;
-            left_spill.push(compact_for_spill(l_first_batch))?;
+            // Consume `l_first` by value so `l_first._charge` is released immediately before
+            // `left_spill` reserves the compacted batch.
+            left_spill.push(compact_for_spill(l_first.into_batch()))?;
             let mut more_l = l_more;
             while more_l {
-                if let Some((lp, _, m)) =
-                    l_cur.next_group_piece(&spec.left_schema, piece_budget, check)?
+                if let Some((lp, m)) =
+                    l_cur.next_continuation_piece(&l_anchor, piece_budget, check)?
                 {
                     left_piece_lens.push(lp.batch.num_rows);
-                    let PreparedSide {
-                        batch: lp_batch, ..
-                    } = lp;
-                    left_spill.push(compact_for_spill(lp_batch))?;
+                    left_spill.push(compact_for_spill(lp.into_batch()))?;
                     more_l = m;
                 } else {
                     break;
@@ -1805,8 +1695,8 @@ pub(crate) fn execute_ie_join(
                 }
                 drop(r_piece);
                 if more_r {
-                    match r_cur.next_group_piece(&spec.right_schema, piece_budget, check)? {
-                        Some((rp, _, m)) => {
+                    match r_cur.next_continuation_piece(&r_anchor, piece_budget, check)? {
+                        Some((rp, m)) => {
                             current_r = Some(rp);
                             more_r = m;
                         }
@@ -1823,10 +1713,11 @@ pub(crate) fn execute_ie_join(
                     bi += 1;
                 }
             }
+            drop(left_replay);
         }
 
-        l_state = l_cur.next_group_piece(&spec.left_schema, piece_budget, check)?;
-        r_state = r_cur.next_group_piece(&spec.right_schema, piece_budget, check)?;
+        l_state = l_cur.next_group_piece(piece_budget, check)?;
+        r_state = r_cur.next_group_piece(piece_budget, check)?;
     }
 
     drop(emitter);
