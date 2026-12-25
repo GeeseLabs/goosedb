@@ -1958,6 +1958,7 @@ impl HashAggExec {
                         let target =
                             perfect.estimated_bytes_after_packed_slots(self.est_entry_bytes);
                         if let Err(error) = res.try_resize(target) {
+                            perfect.release_probe(res);
                             return Ok(Ingest::Denied(error));
                         }
                     }

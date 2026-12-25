@@ -735,6 +735,11 @@ fn ie_join_tight_memory_pool_piecewise_and_spill_matches_exact() {
 
     let left_rows = collect_rows(&l_batches);
     let right_rows = collect_rows(&r_batches);
+    let big_l = RowVector::concat(Arc::new(left_schema.clone()), &l_batches)
+        .unwrap()
+        .into_compact();
+    let r_batches_for_big = r_batches[..2].to_vec();
+    let right_rows_small = collect_rows(&r_batches_for_big);
     let right_types: Vec<DataType> = right_schema
         .fields
         .iter()
@@ -845,6 +850,60 @@ fn ie_join_tight_memory_pool_piecewise_and_spill_matches_exact() {
     assert!(
         spill.bytes_spilled() > 0,
         "expected tight 192 KiB pool to trigger IEJoin spill"
+    );
+    assert!(pool.peak_bytes() <= pool.limit_bytes());
+    drop(spill);
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    // Single batch exceeding `pool_limit / 2` (~155 KiB batch in a 288 KiB pool):
+    // SharedSlabs deduplicates parent slabs on slice so the first piece never double-charges
+    // into OOM, and multi-piece concat headroom stays bounded.
+    let big_l_bytes = big_l.approx_memory_bytes();
+    let big_catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "l_big".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "l_big",
+                left_schema.clone(),
+                vec![big_l],
+            )) as Arc<dyn TableSource>,
+        ),
+        (
+            "r_big".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "r_big",
+                right_schema.clone(),
+                r_batches_for_big,
+            )) as Arc<dyn TableSource>,
+        ),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let spill: Arc<dyn SpillRuntime> = Arc::new(DiskSpillRuntime::new(dir.path().to_path_buf()));
+    let pool = MemoryPool::new(256 * 1024);
+    assert!(
+        big_l_bytes > pool.limit_bytes() / 2,
+        "test requires a single input batch ({big_l_bytes} B) exceeding pool_limit / 2 ({} B)",
+        pool.limit_bytes() / 2
+    );
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(64);
+    let ctx = ExecutionContext::local(&cfg, &big_catalog)
+        .with_memory_pool(Arc::clone(&pool))
+        .with_spill_runtime(Arc::clone(&spill));
+    let (actual_rows, prof) = execute_streaming_rows(&plan, &ctx);
+    assert!(profile_has_operator(&prof.root, "IEJoinExec"));
+    let expected_small = ref_join(
+        &left_rows,
+        &right_rows_small,
+        &right_types,
+        JoinType::Inner,
+        |l, r| l[1] >= r[1] && l[1] <= r[2],
+    );
+    assert_multiset_exact(
+        &actual_rows,
+        &expected_small,
+        "Large-batch (>pool/2) 256KiB Spill IEJoin Inner",
     );
     assert!(pool.peak_bytes() <= pool.limit_bytes());
     drop(spill);

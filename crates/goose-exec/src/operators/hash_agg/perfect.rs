@@ -325,6 +325,17 @@ impl PerfectAggState {
         Ok(())
     }
 
+    /// Release probe scratch buffers and shrink `retained` back to the persistent state footprint
+    /// so a denied batch does not starve smaller binary-split retries.
+    pub(super) fn release_probe(&mut self, retained: &mut MemoryReservation) {
+        self.slots_buf = Vec::new();
+        self.gids_buf = Vec::new();
+        let target = self.approx_memory_bytes();
+        if retained.bytes() > target {
+            retained.shrink(retained.bytes() - target);
+        }
+    }
+
     /// Phase 1: validates all active rows in `key_vecs` and fills `self.slots_buf` with packed
     /// mixed-radix slot indices `0..domain_size`. Does not commit groups or update
     /// accumulators, so callers can safely upgrade to `RowKeyStore` or deny the batch

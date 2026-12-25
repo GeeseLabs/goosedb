@@ -658,6 +658,38 @@ pub(crate) struct IeJoinExecSpec {
     pub(crate) metrics: Arc<crate::metrics::OperatorMetrics>,
 }
 
+fn charge_prepared_side(
+    batch: &RowVector,
+    equi_keys: &[FlatVector],
+    ineq_keys: &[FlatVector],
+    pool: Option<Arc<MemoryPool>>,
+    label: &'static str,
+    donor: Option<&mut MemoryReservation>,
+) -> exn::Result<(usize, MemoryReservation), ExecError> {
+    let mut charge = MemoryReservation::new(pool.clone(), label);
+    let mut slabs = crate::memory_pool::SharedSlabs::default();
+    batch.visit_allocations(|id, size| {
+        slabs.insert((id, size), size);
+    });
+    let mut key_bytes = 0usize;
+    for k in equi_keys.iter().chain(ineq_keys.iter()) {
+        k.visit_allocations(&mut |id, size| {
+            if slabs.insert((id, size), size).is_none() {
+                key_bytes = key_bytes.saturating_add(size);
+            }
+        });
+    }
+    let bytes = batch
+        .decoded_bytes()
+        .max(batch.num_rows.saturating_mul(8))
+        .saturating_add(key_bytes);
+    if pool.is_some() {
+        let private = batch.num_rows.saturating_mul(8).min(bytes);
+        charge.charge_batch(private, slabs, donor)?;
+    }
+    Ok((bytes, charge))
+}
+
 struct PreparedSide {
     batch: RowVector,
     equi_keys: Vec<FlatVector>,
@@ -674,15 +706,16 @@ impl PreparedSide {
         pool: Option<Arc<MemoryPool>>,
         label: &'static str,
     ) -> exn::Result<Self, ExecError> {
-        let mut charge = MemoryReservation::new(pool, label);
+        // Reserve the incoming batch's deduplicated slabs before compacting or evaluating keys.
+        let mut pre_charge = crate::spill_buffer::charge_batch(&batch, pool.clone(), label, None)?;
         let dense = if batch.selection.is_some() {
-            batch.compact()
+            let compacted = batch.compact();
+            drop(pre_charge);
+            pre_charge = crate::spill_buffer::charge_batch(&compacted, pool.clone(), label, None)?;
+            compacted
         } else {
             batch
         };
-        let key_est = (equi_exprs.len() + ineq_exprs.len()).saturating_mul(dense.num_rows * 8);
-        let est_bytes = dense.approx_memory_bytes().saturating_add(key_est);
-        charge.try_grow(est_bytes)?;
         let mut equi_keys = Vec::with_capacity(equi_exprs.len());
         for e in equi_exprs {
             equi_keys.push(eval_expr(e, &dense)?.to_flat());
@@ -691,11 +724,15 @@ impl PreparedSide {
         for e in ineq_exprs {
             ineq_keys.push(eval_expr(e, &dense)?.to_flat());
         }
-        let bytes = dense
-            .approx_memory_bytes()
-            .saturating_add(equi_keys.len().saturating_mul(dense.num_rows * 8))
-            .saturating_add(ineq_keys.len().saturating_mul(dense.num_rows * 8));
-        charge.try_resize(bytes)?;
+        let (bytes, charge) = charge_prepared_side(
+            &dense,
+            &equi_keys,
+            &ineq_keys,
+            pool,
+            label,
+            Some(&mut pre_charge),
+        )?;
+        drop(pre_charge);
         Ok(Self {
             batch: dense,
             equi_keys,
@@ -717,12 +754,10 @@ impl PreparedSide {
             self.equi_keys.iter().map(|v| v.slice(start, len)).collect();
         let ineq_keys: Vec<FlatVector> =
             self.ineq_keys.iter().map(|v| v.slice(start, len)).collect();
-        let bytes = batch
-            .approx_memory_bytes()
-            .saturating_add(equi_keys.len().saturating_mul(len * 8))
-            .saturating_add(ineq_keys.len().saturating_mul(len * 8));
-        let mut charge = MemoryReservation::new(pool, label);
-        charge.try_grow(bytes)?;
+        // `SharedSlabs` deduplicates parent slabs against `self._charge`, so zero-copy slicing
+        // costs ~0 extra reservation even when `self.batch` exceeds `pool_limit / 2`.
+        let (bytes, charge) =
+            charge_prepared_side(&batch, &equi_keys, &ineq_keys, pool, label, None)?;
         Ok(Self {
             batch,
             equi_keys,
@@ -747,8 +782,8 @@ impl PreparedSide {
         let eq_n = pieces[0].equi_keys.len();
         let iq_n = pieces[0].ineq_keys.len();
         let est_bytes: usize = pieces.iter().map(|p| p.bytes).sum();
-        let mut charge = MemoryReservation::new(pool, label);
-        charge.try_grow(est_bytes)?;
+        let mut pre_charge = MemoryReservation::new(pool.clone(), label);
+        pre_charge.try_grow(est_bytes)?;
         let batches: Vec<RowVector> = pieces.iter().map(|p| p.batch.clone()).collect();
         let batch = RowVector::concat(Arc::clone(schema), &batches)
             .map_err(ExecError::from_vector)?
@@ -781,12 +816,16 @@ impl PreparedSide {
                     .to_flat(),
             );
         }
-        let bytes = batch
-            .approx_memory_bytes()
-            .saturating_add(eq_n.saturating_mul(batch.num_rows * 8))
-            .saturating_add(iq_n.saturating_mul(batch.num_rows * 8));
         drop(pieces);
-        charge.try_resize(bytes)?;
+        let (bytes, charge) = charge_prepared_side(
+            &batch,
+            &equi_keys,
+            &ineq_keys,
+            pool,
+            label,
+            Some(&mut pre_charge),
+        )?;
+        drop(pre_charge);
         Ok(Some(Self {
             batch,
             equi_keys,
@@ -895,6 +934,15 @@ impl SortedSideCursor {
         // Anchor first row's equi-key (stored in first piece) to detect group boundaries across
         // batch transitions.
         loop {
+            if !pieces.is_empty()
+                && !has_equi
+                && let Some(pool) = &self.pool
+                && pool.is_bounded()
+                && pool.available_bytes() < acc_bytes.saturating_mul(2)
+            {
+                more_in_group = !self.exhausted;
+                break;
+            }
             if !self.ensure_current(check)? {
                 break;
             }
@@ -936,23 +984,50 @@ impl SortedSideCursor {
                 break;
             }
             let take_len = slice_len.min(max_rows_fit);
-            let piece = match cur.slice(start, take_len, self.pool.clone(), self.label) {
-                Ok(piece) => piece,
-                Err(err)
-                    if !pieces.is_empty()
-                        && err.code == goose_ir::ErrorCode::MemoryLimitExceeded =>
-                {
+            let slice_est = est_row_bytes.saturating_mul(take_len);
+            // When we already hold >= 1 piece, ensure the pool has headroom both for this
+            // piece AND for `PreparedSide::concat` (which allocates `acc_bytes + slice_est`
+            // before dropping `pieces`), otherwise stop cleanly and emit what we already have.
+            if !pieces.is_empty()
+                && let Some(pool) = &self.pool
+                && pool.is_bounded()
+            {
+                let concat_need = acc_bytes.saturating_add(slice_est);
+                let total_need = if start == 0 && take_len == n {
+                    concat_need
+                } else {
+                    concat_need.saturating_add(slice_est)
+                };
+                if pool.available_bytes() < total_need {
                     more_in_group = true;
                     break;
                 }
-                Err(err) => return Err(err),
+            }
+            let piece = if start == 0 && take_len == n {
+                // Zero-copy ownership transfer of the whole current batch (0 extra reservation).
+                self.offset = n;
+                self.current.take().unwrap()
+            } else {
+                match cur.slice(start, take_len, self.pool.clone(), self.label) {
+                    Ok(piece) => {
+                        self.offset = start + take_len;
+                        if self.offset >= n {
+                            self.current = None;
+                        }
+                        piece
+                    }
+                    Err(err)
+                        if !pieces.is_empty()
+                            && err.code == goose_ir::ErrorCode::MemoryLimitExceeded =>
+                    {
+                        more_in_group = true;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             acc_bytes = acc_bytes.saturating_add(piece.bytes);
             pieces.push(piece);
-            self.offset = start + take_len;
-            if self.offset >= n {
-                self.current = None;
-            }
             if take_len < slice_len {
                 more_in_group = true;
                 break;
@@ -963,11 +1038,13 @@ impl SortedSideCursor {
             }
             // Reached end of current batch; peek next batch to see if group continues.
             if acc_bytes >= budget_bytes {
-                if self.ensure_current(check)? {
+                if !has_equi {
+                    // Single global group: defer reading the next batch until this piece is
+                    // consumed/spilled so `pieces` and `self.current` do not overlap in RAM.
+                    more_in_group = !self.exhausted;
+                } else if self.ensure_current(check)? {
                     let next = self.current.as_ref().unwrap();
-                    let continues = if !has_equi {
-                        true
-                    } else if first_is_null {
+                    let continues = if first_is_null {
                         any_null_in_tuple(&next.equi_keys, self.offset)
                     } else {
                         let first = pieces.first().unwrap();
@@ -1457,7 +1534,8 @@ pub(crate) fn execute_ie_join(
         spec.spill.clone(),
         Arc::clone(&spec.metrics),
         "IEJoinOutput",
-    );
+    )
+    .split_budget(4);
     let piece_budget = spec
         .pool
         .as_ref()
@@ -1632,6 +1710,7 @@ pub(crate) fn execute_ie_join(
                     check,
                 )?;
                 emit_post_group_left(spec.join_type, &lp.batch, mb, &mut emitter)?;
+                drop(lp);
                 if more_l
                     && let Some((next_lp, _, next_more)) =
                         l_cur.next_group_piece(&spec.left_schema, piece_budget, check)?
@@ -1647,20 +1726,33 @@ pub(crate) fn execute_ie_join(
                 spec.spill.clone(),
                 Arc::clone(&spec.metrics),
                 "IEJoinLeftReplay",
-            );
+            )
+            .spill_output(true);
+            let compact_for_spill = |b: RowVector| {
+                // Compact slices whose backing slabs (e.g. StringView buffers) exceed their
+                // active decoded payload, preventing both RAM pinning and bloated disk frames.
+                if b.approx_memory_bytes() > b.decoded_bytes().saturating_mul(2) {
+                    b.into_compact()
+                } else {
+                    b
+                }
+            };
             let mut left_piece_lens = vec![l_first.batch.num_rows];
-            let l_first_batch = l_first.batch;
-            drop(l_first._charge);
-            left_spill.push(l_first_batch)?;
+            let PreparedSide {
+                batch: l_first_batch,
+                ..
+            } = l_first;
+            left_spill.push(compact_for_spill(l_first_batch))?;
             let mut more_l = l_more;
             while more_l {
                 if let Some((lp, _, m)) =
                     l_cur.next_group_piece(&spec.left_schema, piece_budget, check)?
                 {
                     left_piece_lens.push(lp.batch.num_rows);
-                    let lp_batch = lp.batch;
-                    drop(lp._charge);
-                    left_spill.push(lp_batch)?;
+                    let PreparedSide {
+                        batch: lp_batch, ..
+                    } = lp;
+                    left_spill.push(compact_for_spill(lp_batch))?;
                     more_l = m;
                 } else {
                     break;
@@ -1672,7 +1764,8 @@ pub(crate) fn execute_ie_join(
                     spec.spill.clone(),
                     Arc::clone(&spec.metrics),
                     "IEJoinLeftReplayMat",
-                ),
+                )
+                .spill_output(true),
                 check,
             )?;
             let mut matched_per_left: Vec<Option<MutableBitmap>> = left_piece_lens
@@ -1710,6 +1803,7 @@ pub(crate) fn execute_ie_join(
                     )?;
                     bi += 1;
                 }
+                drop(r_piece);
                 if more_r {
                     match r_cur.next_group_piece(&spec.right_schema, piece_budget, check)? {
                         Some((rp, _, m)) => {
