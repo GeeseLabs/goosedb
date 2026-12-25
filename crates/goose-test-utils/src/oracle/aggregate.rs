@@ -376,6 +376,10 @@ pub(super) fn eval_oracle_agg(
         }
         AggFunc::StddevSampCentered
         | AggFunc::StddevPop
+        | AggFunc::SkewnessSamp
+        | AggFunc::SkewnessPop
+        | AggFunc::KurtosisSamp
+        | AggFunc::KurtosisPop
         | AggFunc::VarSamp
         | AggFunc::VarPop
         | AggFunc::Corr
@@ -432,6 +436,26 @@ pub(super) fn eval_oracle_agg(
                 AggFunc::StddevSampCentered if n > 1.0 => (xx / (n - 1.0)).sqrt(),
                 AggFunc::StddevPop => (xx / n).sqrt(),
                 AggFunc::VarPop => xx / n,
+                f if f.uses_higher_moments() && xx > 0.0 => {
+                    let z = |power| {
+                        pairs
+                            .iter()
+                            .map(|p| ((p.0 - x) / (xx / n).sqrt()).powi(power))
+                            .sum::<f64>()
+                            / n
+                    };
+                    match f {
+                        AggFunc::SkewnessPop => z(3),
+                        AggFunc::SkewnessSamp if n >= 3.0 => {
+                            z(3) * (n * (n - 1.0)).sqrt() / (n - 2.0)
+                        }
+                        AggFunc::KurtosisPop => z(4) - 3.0,
+                        AggFunc::KurtosisSamp if n >= 4.0 => {
+                            (n - 1.0) * ((n + 1.0) * (z(4) - 3.0) + 6.0) / ((n - 2.0) * (n - 3.0))
+                        }
+                        _ => return Ok(ScalarValue::Null(out_dt)),
+                    }
+                }
                 AggFunc::CovarPop => xy / n,
                 AggFunc::VarSamp if n > 1.0 => xx / (n - 1.0),
                 AggFunc::CovarSamp if n > 1.0 => xy / (n - 1.0),

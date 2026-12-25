@@ -60,6 +60,8 @@ Character positions in `SUBSTR`, `LEFT`, `RIGHT`, and `LENGTH` count Unicode sca
 | `UPPER(s)` | `Utf8` | Converts Unicode characters to uppercase. |
 | `LOWER(s)` | `Utf8` | Converts Unicode characters to lowercase. |
 | `LENGTH(x)` / `CHAR_LENGTH(s)` | `Int64` | Counts Unicode scalar values for text inputs, or byte length for `Binary`. |
+| `ASCII(text)` | `Int32` | Returns the first Unicode code point or zero for empty text. |
+| `CHR(code)` | `Utf8` | Converts a nonzero Unicode scalar value to one character. Invalid values raise an error. |
 | `OCTET_LENGTH(x)` | `Int64` | Counts raw UTF-8 or binary bytes. |
 | `LEFT(s, n)` | `Utf8` | First `n` characters (`0` returns `""`; negative `n` drops `\|n\|` trailing characters). |
 | `RIGHT(s, n)` | `Utf8` | Last `n` characters (`0` returns `""`; negative `n` drops `\|n\|` leading characters). |
@@ -211,6 +213,9 @@ Every aggregate function accepts a `FILTER (WHERE predicate)` suffix. Standard s
 | `MODE() WITHIN GROUP (ORDER BY x)` | Type of `x` | Most frequent non-`NULL` value in the group. |
 | `STDDEV_SAMP(x)` / `STDDEV(x)` | `Float64` | Sample standard deviation. |
 | `STDDEV_POP(x)` | `Float64` | Population standard deviation. |
+| `SKEWNESS(x)` / `SKEWNESS_SAMP(x)` | `Float64` | Sample skewness. Requires three non-null values and positive variance. |
+| `KURTOSIS(x)` / `KURTOSIS_SAMP(x)` | `Float64` | Sample excess kurtosis. Requires four non-null values and positive variance. |
+| `SKEWNESS_POP(x)` / `KURTOSIS_POP(x)` | `Float64` | Population skewness or excess kurtosis. Returns `NULL` for empty or constant input. |
 | `VAR_SAMP(x)` / `VARIANCE(x)` | `Float64` | Sample variance. |
 | `VAR_POP(x)` | `Float64` | Population variance. |
 | `CORR(y, x)` | `Float64` | Pearson correlation coefficient over rows where both `y` and `x` are non-`NULL`. |

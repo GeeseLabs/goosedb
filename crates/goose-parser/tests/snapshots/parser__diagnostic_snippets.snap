@@ -13,7 +13,7 @@ SQL parse error: Expected SECRET or VIEW or SCHEMA or TABLE; did you mean 'TABLE
   |        ^^^^
 
 === EXPLAIN ANALYZ SELECT 1 ===
-SQL parse error: Expected SUMMARIZE or PIVOT or UNPIVOT or WITH or SELECT or VALUES or FROM or ( or CREATE or DROP or SHOW or ATTACH or DETACH or SET or USE or REGISTER or OPTIMIZE or ALTER or COPY or CALL or INSERT or DESCRIBE or DESC or DELETE or UPDATE or MERGE or TRUNCATE or BEGIN or COMMIT or ROLLBACK or START or SAVEPOINT or RELEASE; did you mean 'ANALYZE'? at line 1, column 9
+SQL parse error: Expected SUMMARIZE or PIVOT or UNPIVOT or WITH or SELECT or VALUES or FROM or ( or SET or RESET or SHOW or CREATE or DROP or ATTACH or DETACH or USE or REGISTER or OPTIMIZE or ALTER or COPY or CALL or INSERT or DESCRIBE or DESC or DELETE or UPDATE or MERGE or TRUNCATE or BEGIN or COMMIT or ROLLBACK or START or SAVEPOINT or RELEASE; did you mean 'ANALYZE'? at line 1, column 9
 1 | EXPLAIN ANALYZ SELECT 1
   |         ^^^^^^
 

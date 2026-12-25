@@ -146,6 +146,10 @@ pub enum AggFunc {
     Mode,
     /// Quantile estimate whose partial states merge to the same bits in any order.
     ApproxQuantile,
+    SkewnessSamp,
+    SkewnessPop,
+    KurtosisSamp,
+    KurtosisPop,
 }
 
 impl AggFunc {
@@ -164,17 +168,25 @@ impl AggFunc {
         matches!(self, Self::ArrayAgg)
     }
 
-    pub fn uses_moments(self) -> bool {
+    pub fn uses_higher_moments(self) -> bool {
         matches!(
             self,
-            Self::StddevSampCentered
-                | Self::StddevPop
-                | Self::VarSamp
-                | Self::VarPop
-                | Self::Corr
-                | Self::CovarPop
-                | Self::CovarSamp
+            Self::SkewnessSamp | Self::SkewnessPop | Self::KurtosisSamp | Self::KurtosisPop
         )
+    }
+
+    pub fn uses_moments(self) -> bool {
+        self.uses_higher_moments()
+            || matches!(
+                self,
+                Self::StddevSampCentered
+                    | Self::StddevPop
+                    | Self::VarSamp
+                    | Self::VarPop
+                    | Self::Corr
+                    | Self::CovarPop
+                    | Self::CovarSamp
+            )
     }
     pub fn uses_pairs(self) -> bool {
         matches!(self, Self::Corr | Self::CovarPop | Self::CovarSamp)
@@ -329,6 +341,8 @@ impl ScalarFunc {
             | Self::Sign
             | Self::Greatest
             | Self::Least
+            | Self::Ascii
+            | Self::Chr
             | Self::OctetLength
             | Self::Hex
             | Self::Unhex
@@ -511,6 +525,8 @@ scalar_functions! {
     ArraySort => "ARRAY_SORT",
     ArrayToString => "ARRAY_TO_STRING",
     ArraysOverlap => "ARRAYS_OVERLAP",
+    Ascii => "ASCII",
+    Chr => "CHR",
 }
 
 macro_rules! expr_bin_methods {
@@ -751,6 +767,7 @@ pub(super) fn round_decimal_scale(args: &[Expr], s: i8) -> i8 {
 pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
     match func {
         ScalarFunc::Upper
+        | ScalarFunc::Chr
         | ScalarFunc::Lower
         | ScalarFunc::Substring
         | ScalarFunc::Concat
@@ -819,6 +836,7 @@ pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
         | ScalarFunc::Xxhash64
         | ScalarFunc::WidthBucket => DataType::Int64,
         ScalarFunc::Length
+        | ScalarFunc::Ascii
         | ScalarFunc::OctetLength
         | ScalarFunc::ExtractYear
         | ScalarFunc::ExtractMonth

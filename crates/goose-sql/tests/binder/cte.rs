@@ -37,6 +37,28 @@ fn output_names(plan: &LogicalPlan) -> Vec<String> {
 }
 
 #[test]
+fn scalar_subquery_headers_use_the_inner_field_unless_aliased() {
+    let plan = bind(
+        "SELECT (SELECT 1 a), (SELECT 2 b) AS c, \
+         (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) \
+          SELECT SUM(n) FROM r)",
+    );
+    assert_eq!(output_names(&plan), ["a", "c", "SUM(n)"]);
+
+    let rollup = bind(
+        "SELECT a, (SELECT a), GROUPING(a) FROM (VALUES (1), (2)) t(a) \
+         GROUP BY ROLLUP(a) ORDER BY GROUPING(a), a NULLS FIRST",
+    );
+    assert_eq!(output_names(&rollup), ["a", "a", "GROUPING(a)"]);
+
+    let outer_order = bind("SELECT (SELECT 1 AS a) FROM (VALUES (2), (1)) t(a) ORDER BY a");
+    assert_eq!(output_names(&outer_order), ["a"]);
+
+    let dup_alias = bind_error("SELECT a, (SELECT 1) AS a FROM (VALUES (1)) t(a) ORDER BY a");
+    assert_eq!(dup_alias.code, ErrorCode::AmbiguousColumn);
+}
+
+#[test]
 fn only_referenced_definitions_are_bound() {
     let plan = bind(
         "WITH unused AS (SELECT x FROM v), y AS (SELECT 1 AS n), \

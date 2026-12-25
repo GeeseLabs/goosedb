@@ -44,6 +44,29 @@ fn partial_states_align_distinct_exact_origins_and_read_floating_states() {
 }
 
 #[test]
+fn higher_moments_merge_partial_states_with_exact_origins() {
+    for (func, expected) in [
+        (AggFunc::SkewnessSamp, 1.0076822196708368),
+        (AggFunc::SkewnessPop, 0.5817856007845573),
+        (AggFunc::KurtosisSamp, -0.49881023200475916),
+        (AggFunc::KurtosisPop, -1.2665080309339678),
+    ] {
+        let mut merged = Moments::new(func);
+        for pair in [[5, 11], [0, 0]] {
+            let mut part = Moments::new(func);
+            for offset in pair {
+                let x = ScalarValue::Int64((1 << 53) + offset);
+                assert!(part.add_values(&x, &x));
+            }
+            let bytes = part.encode();
+            assert!(Moments::decode_for(func, &bytes[..bytes.len() - 1]).is_err());
+            assert!(merged.merge(&Moments::decode_for(func, &bytes).unwrap()));
+        }
+        assert_eq!(merged.finish(func), Some(expected));
+    }
+}
+
+#[test]
 fn merging_singletons_keeps_large_representable_variance() {
     let mut left = Moments::default();
     let mut right = Moments::default();

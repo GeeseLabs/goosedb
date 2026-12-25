@@ -167,6 +167,7 @@ fn prefix_safe(window: &WindowExpr, input: &Schema) -> bool {
             matches!(window.args.as_slice(), [arg] if arg.data_type(input).is_ok_and(|ty| ty.is_float()))
         }
         Count | Min | Max | Avg | RowNumber | Rank | DenseRank | Lag | FirstValue => true,
+        StddevSamp | SkewnessSamp | SkewnessPop | KurtosisSamp | KurtosisPop => false,
         Lead | LastValue | NthValue | Ntile | PercentRank | CumeDist => false,
     };
     safe && window

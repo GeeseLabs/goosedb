@@ -34,6 +34,8 @@ pub enum CatalogStatement<Options, Name = String> {
         database: Name,
         namespace: Option<Name>,
     },
+    SetRecursionDepth(Option<String>),
+    ShowRecursionDepth,
     ShowDatabases,
     ShowSchemas {
         database: Option<Name>,

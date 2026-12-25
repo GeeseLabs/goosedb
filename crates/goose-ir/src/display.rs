@@ -129,6 +129,10 @@ impl fmt::Display for AggFunc {
             AggFunc::Max => "MAX",
             AggFunc::Avg => "AVG",
             AggFunc::StddevPop => "STDDEV_POP",
+            AggFunc::SkewnessSamp => "SKEWNESS_SAMP",
+            AggFunc::SkewnessPop => "SKEWNESS_POP",
+            AggFunc::KurtosisSamp => "KURTOSIS_SAMP",
+            AggFunc::KurtosisPop => "KURTOSIS_POP",
             AggFunc::VarSamp => "VAR_SAMP",
             AggFunc::VarPop => "VAR_POP",
             AggFunc::Corr => "CORR",
@@ -569,7 +573,10 @@ impl LogicalPlan {
                     .map(|(i, e)| {
                         let rendered = labels.expr(e).to_string();
                         match schema.fields.get(i) {
-                            Some(field) if field.name != e.output_name() => {
+                            Some(field)
+                                if matches!(e, Expr::ScalarSubquery(_))
+                                    || field.name != e.output_name() =>
+                            {
                                 format!("{rendered} AS {}", field.name)
                             }
                             _ => rendered,
@@ -609,7 +616,10 @@ impl LogicalPlan {
                         .map(|(i, e)| {
                             let rendered = labels.expr(e).to_string();
                             match schema.fields.get(offset + i) {
-                                Some(field) if field.name != e.output_name() => {
+                                Some(field)
+                                    if matches!(e, Expr::ScalarSubquery(_))
+                                        || field.name != e.output_name() =>
+                                {
                                     format!("{rendered} AS {}", field.name)
                                 }
                                 _ => rendered,

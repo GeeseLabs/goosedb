@@ -490,6 +490,8 @@ impl QueryPreview {
                         "RegisterTable"
                     }
                     ContextStatement::Use { .. } => "Use",
+                    ContextStatement::SetRecursionDepth(_) => "SetRecursionDepth",
+                    ContextStatement::ShowRecursionDepth => "ShowRecursionDepth",
                     ContextStatement::ShowDatabases => "ShowDatabases",
                     ContextStatement::ShowSchemas { .. } => "ShowSchemas",
                     ContextStatement::ShowViewsFrom { .. } => "ShowViews",

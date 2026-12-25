@@ -932,6 +932,11 @@ impl SessionContext {
     ) -> exn::Result<SqlOutput, DataFrameError> {
         let schema = statement.result_schema();
         let rows = match statement {
+            ContextStatement::ShowRecursionDepth => {
+                vec![vec![ScalarValue::UInt64(
+                    self.config.max_recursion_iterations,
+                )]]
+            }
             ContextStatement::ShowDatabases => {
                 let mut rows: Vec<Vec<ScalarValue>> = self
                     .runtime
@@ -1117,6 +1122,12 @@ impl SessionContext {
         }
         let schema = statement.result_schema();
         match statement {
+            ContextStatement::SetRecursionDepth(limit) => {
+                self.set_max_recursion_depth(
+                    limit.unwrap_or(goose_exec::config::DEFAULT_MAX_RECURSION_ITERATIONS),
+                );
+                self.read_context_statement(&ContextStatement::ShowRecursionDepth)
+            }
             ContextStatement::Use {
                 database,
                 namespace,

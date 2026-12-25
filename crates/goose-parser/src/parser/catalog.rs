@@ -18,6 +18,19 @@ use crate::catalog::ContextTarget;
 use crate::catalog::OptimizeKind;
 
 pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
+    let number = token_if(|t| t.kind == Kind::Number, "Expected a nonnegative integer");
+    let set_depth = rule! { "SET" ~ "LOCAL"? ~ "MAX_RECURSION_DEPTH" ~ ^"=" ~ "-"? ~ ^#number }
+        .map(|(_, _, _, _, sign, value)| {
+            let mut depth = value.value();
+            if sign.is_some() {
+                depth.insert(0, '-');
+            }
+            CatalogCommand::SetRecursionDepth(Some(depth))
+        });
+    let reset_depth =
+        rule! { "RESET" ~ "MAX_RECURSION_DEPTH" }.map(|_| CatalogCommand::SetRecursionDepth(None));
+    let show_depth =
+        rule! { "SHOW" ~ "MAX_RECURSION_DEPTH" }.map(|_| CatalogCommand::ShowRecursionDepth);
     let use_stmt =
         rule! { "USE" ~ ^#ident ~ ("." ~ ^#ident)? }.map(|(_, database, ns)| CatalogCommand::Use {
             database,
@@ -45,7 +58,7 @@ pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
     let path = storage::string;
     let register = rule! { "REGISTER" ~ ^"TABLE" ~ ^#table_name ~ ^"USING" ~ ^"ICEBERG" ~ ^"LOCATION" ~ ^#path }
         .map(|(_, _, name, _, _, _, location)| CatalogCommand::RegisterTable { name: name.0, location });
-    rule! { #restricted | #use_stmt | #dbs | #schemas | #views | #tables | #register | #optimize }
+    rule! { #set_depth | #reset_depth | #show_depth | #restricted | #use_stmt | #dbs | #schemas | #views | #tables | #register | #optimize }
         .parse(i)
 }
 

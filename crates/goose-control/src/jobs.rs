@@ -452,6 +452,7 @@ impl JobRequest {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobLimits {
+    pub max_recursion_depth: Option<u64>,
     pub memory_limit: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub max_scan_bytes: Option<u64>,
@@ -1804,6 +1805,10 @@ impl JobManager {
             if let Some(mode) = req.stage_execution_mode {
                 h.update(mode.as_str().as_bytes());
             }
+            if let Some(limit) = req.limits.max_recursion_depth {
+                h.update(b"max_recursion_depth");
+                h.update(&limit.to_le_bytes());
+            }
             if let Some(limit) = req.limits.max_inflight_reads {
                 h.update(b"max_inflight_reads");
                 h.update(&limit.get().to_le_bytes());
@@ -2621,6 +2626,9 @@ impl JobManager {
             session.set_write_origin(req.write_origin.clone());
             if let Some(mode) = req.stage_execution_mode {
                 session.set_stage_execution_mode(mode);
+            }
+            if let Some(limit) = req.limits.max_recursion_depth {
+                session.set_max_recursion_depth(limit);
             }
             if let Some(memory) = req.limits.memory_limit {
                 session.clamp_memory_limit(usize::try_from(memory).unwrap_or(usize::MAX));

@@ -271,7 +271,9 @@ fn record_error(
         }
         return Err(error);
     }
-    report_repl_error(&error, agent_mode)?;
+    if !error.reported {
+        report_repl_error(&error, agent_mode)?;
+    }
     first.get_or_insert_with(|| {
         let mut reported = (*error).clone();
         reported.reported = true;
@@ -796,6 +798,7 @@ impl Session {
                 }
                 let path = registry::expand_path(value);
                 let script = read_script(&path)?;
+                let mut first = None;
                 for entry in split_script_entries(&script) {
                     match entry {
                         ScriptEntry::Meta(line) => {
@@ -816,10 +819,13 @@ impl Session {
                                 execute,
                             );
                             self.settings.render.expanded = saved_expanded;
-                            result?;
+                            if let Err(error) = result {
+                                record_error(&mut first, error, self.settings.render.agent_mode)?;
+                            }
                         }
                     }
                 }
+                return first.map_or(Ok(false), Err);
             }
             registry::CommandId::Clear => {
                 if self.settings.render.terminal {

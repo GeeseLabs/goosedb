@@ -106,7 +106,7 @@ UNPIVOT quarterly_sales ON q1, q2, q3, q4 INTO NAME quarter VALUE revenue;
 ## CTEs, Set Operations & Subqueries
 
 - **CTEs & inline tables**: `WITH name [(cols)] AS (...)` common table expressions and typed `VALUES (...), ...` relations.
-- **Recursive CTEs**: `WITH RECURSIVE name [(cols)] AS (base UNION [ALL] step)` repeats `step` over the rows added by the previous iteration until it adds none. `UNION` drops rows already produced, so traversals of cyclic graphs terminate. `step` may read `name` once, outside aggregates, `DISTINCT`, window functions, subquery expressions and the nullable side of an outer join. Column types widen to fit both terms. A query fails after 10,000 iterations by default (`ExecutionConfig::max_recursion_iterations`). Distributed queries run the whole recursion on one worker.
+- **Recursive CTEs**: `WITH RECURSIVE name [(cols)] AS (base UNION [ALL] step)` repeats `step` over the rows added by the previous iteration until it adds none. `UNION` drops rows already produced, so traversals of cyclic graphs terminate. `step` may read `name` once, outside aggregates, `DISTINCT`, window functions, subquery expressions and the nullable side of an outer join. Column types widen to fit both terms. A query fails after 10,000 iterations by default (`ExecutionConfig::max_recursion_iterations`). Set a session limit with `SET max_recursion_depth = 20000`. Zero disables the iteration limit. Use `SHOW max_recursion_depth` to inspect it and `RESET max_recursion_depth` to restore the default. In a wire protocol transaction, `SET LOCAL` lasts until commit or rollback. In the embedded engine it applies to the session. Distributed queries run the whole recursion on one worker.
 
 ```sql
 WITH RECURSIVE reports(id, depth) AS (

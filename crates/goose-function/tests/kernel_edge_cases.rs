@@ -900,6 +900,43 @@ fn left_right_pad_repeat_and_split_part_handle_negative_and_huge_counts() {
 }
 
 #[test]
+fn unicode_code_points() {
+    use ScalarFunc::Ascii;
+    use ScalarFunc::Chr;
+    for (s, n) in [
+        ("", 0),
+        ("ABC", 65),
+        ("中文", 20013),
+        ("\u{10ffff}", 0x10ffff),
+    ] {
+        let code = ScalarValue::Int32(n);
+        assert_eq!(
+            call(Ascii, &[utf8(s)], &DataType::Int32),
+            Some(code.clone())
+        );
+        if n != 0 {
+            assert_eq!(
+                call(Chr, &[code], &DataType::Utf8),
+                Some(ScalarValue::Utf8(s.chars().take(1).collect()))
+            );
+        }
+    }
+    let codes = column(
+        &DataType::Int64,
+        &[int(0), int(65), ScalarValue::Null(DataType::Int64)],
+    );
+    let mask = selection(&[false, true, true]);
+    let text = reg()
+        .eval_scalar(Chr, &[&codes], Some(&mask), &DataType::Utf8, 3)
+        .unwrap();
+    assert_eq!(text.get_scalar(1), utf8("A"));
+    assert!(text.get_scalar(0).is_null() && text.get_scalar(2).is_null());
+    for n in [0, -1, 0xd800, 0xdfff, 0x110000, i64::MAX] {
+        assert_eq!(call(Chr, &[int(n)], &DataType::Utf8), None);
+    }
+}
+
+#[test]
 fn length_position_reverse_and_trim_use_characters() {
     let i64t = DataType::Int64;
     assert_eq!(

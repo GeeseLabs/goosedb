@@ -279,6 +279,7 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
         ".mode;\n.maxrows;\n.set max_width;\n.nullvalue;\n.headers;\n.timer;\n",
         ".perf;\n.explain;\n.set echo;\n.output;\n",
         ".mode tsv;\n.maxrows 1;\n.headers off;\n.nullvalue 'empty';\n",
+        "SET max_recursion_depth = 20000;\nSHOW max_recursion_depth;\nRESET max_recursion_depth;\n",
         ".output results.tsv;\nSELECT NULL AS n, 11 AS v;\n",
         ".once 'once file.tsv';\n.set echo on;\n\\i 'it''s a file.sql';\n.set echo off;\n",
         "SELECT v FROM (VALUES (33),(44),(55)) AS t(v) ORDER BY v;\n",
@@ -304,6 +305,7 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
             ),
             "{result}"
         );
+        assert!(result.contains("20000\n"), "{result}");
         assert!(result.contains("66\n"));
         assert!(!result.contains("Time: "));
         assert!(
@@ -657,6 +659,22 @@ fn piped_sql_stops_on_first_error() {
         assert!(result.stdout.is_empty());
         assert!(!result.stderr.is_empty());
     }
+}
+
+#[test]
+fn read_continues_after_statement_error() {
+    let home = CliFixture::new();
+    std::fs::write(
+        home.0.join("mixed.sql"),
+        "SELECT * FROM not_exist;\nSELECT 1 a;",
+    )
+    .unwrap();
+    let mut cli = command(&home.0);
+    cli.args(["sql", "--no-workspace", "--format", "jsonl"]);
+    let result = run_piped_script(cli, b".read mixed.sql\n");
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("not_exist"));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), r#"{"a":1}"#);
 }
 
 #[test]

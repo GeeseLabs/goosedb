@@ -552,6 +552,11 @@ fn build_prospective_scope(
     let mut prospective_cols = Vec::with_capacity(proj_exprs.len());
     let mut repeated_outputs = HashSet::new();
     for (idx, pe) in proj_exprs.iter().enumerate() {
+        // An unaliased scalar subquery borrows its inner column name only as a display
+        // header; it does not introduce an outer SELECT alias into ORDER BY / DISTINCT ON.
+        if !pe.aliased && matches!(&pe.expr, Expr::ScalarSubquery(_)) {
+            continue;
+        }
         let temp_id = next_column_id();
         prospective_slot_by_id.insert(temp_id, idx);
         let source_expr = &pe.expr;

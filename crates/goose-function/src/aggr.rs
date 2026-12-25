@@ -301,13 +301,22 @@ impl WindowDescriptor {
                     ))),
                 }
             }
-            WindowFunc::Avg => {
+            WindowFunc::Avg
+            | WindowFunc::StddevSamp
+            | WindowFunc::SkewnessSamp
+            | WindowFunc::SkewnessPop
+            | WindowFunc::KurtosisSamp
+            | WindowFunc::KurtosisPop => {
                 let [arg] = arg_types else {
-                    exn::bail!(FunctionError::invalid_sql("AVG requires 1 argument"));
+                    exn::bail!(FunctionError::invalid_sql(format!(
+                        "{} requires 1 argument",
+                        self.name
+                    )));
                 };
                 if !arg.is_numeric() && *arg != DataType::Null {
                     exn::bail!(FunctionError::type_mismatch(format!(
-                        "Unsupported window argument {arg} for AVG"
+                        "Unsupported window argument {arg} for {}",
+                        self.name
                     )));
                 }
                 Ok(DataType::Float64)

@@ -482,6 +482,7 @@ const DEFINITIONS: &[Definition] = &[
     setting("default_transaction_isolation", "read committed", false),
     setting(TRANSACTION_READ_ONLY, "off", false),
     setting("default_transaction_read_only", "off", false),
+    setting("max_recursion_depth", "10000", false),
     setting("statement_timeout", "0", false),
     setting("bytea_output", "hex", false),
     setting("extra_float_digits", "1", false),
@@ -495,13 +496,13 @@ fn definition(name: &str) -> Option<&'static Definition> {
         .find(|d| d.name.eq_ignore_ascii_case(name))
 }
 
-/// Session settings. Only `default_transaction_read_only` and `statement_timeout` affect
-/// execution. Values that would change how results are encoded are refused.
+/// Session settings. Values that would change how results are encoded are refused.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Settings {
     changed: Vec<(&'static str, String)>,
     pub read_only: bool,
     pub timeout_ms: Option<u64>,
+    pub max_recursion_depth: Option<u64>,
 }
 
 impl Settings {
@@ -536,6 +537,7 @@ impl Settings {
             return Ok(None);
         };
         let name = definition.name;
+        let is_reset = value.is_none();
         let value = value.unwrap_or(definition.default);
         let invalid = || {
             Err(PgError::new(
@@ -574,6 +576,13 @@ impl Settings {
                     stored = if on { "on" } else { "off" }.to_owned();
                 }
                 None => return invalid(),
+            },
+            "max_recursion_depth" => match value.parse::<u64>() {
+                Ok(limit) => {
+                    self.max_recursion_depth = (!is_reset).then_some(limit);
+                    stored = limit.to_string();
+                }
+                Err(_) => return invalid(),
             },
             "statement_timeout" => match milliseconds(value) {
                 Some(ms) => self.timeout_ms = (ms > 0).then_some(ms),

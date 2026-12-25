@@ -609,6 +609,26 @@ impl FuncRegistry {
                 true,
                 |args, active, _, _| string::eval_octet_length(args[0], active)
             ),
+            scalar_entry!(
+                Ascii,
+                Overloads {
+                    signatures: &[&[Utf8]],
+                    null_defaults: &[Utf8]
+                },
+                (1, Some(1)),
+                false,
+                |args, active, _, _| string::eval_ascii(args[0], active)
+            ),
+            scalar_entry!(
+                Chr,
+                Overloads {
+                    signatures: &[&[Int32], &[Int64]],
+                    null_defaults: &[Int64]
+                },
+                (1, Some(1)),
+                true,
+                |args, active, _, _| string::eval_chr(args[0], active)
+            ),
             scalar_entry!(Hex, HEX, (1, Some(1)), true, |args, active, _, _| {
                 string::eval_hex(args[0], active)
             }),
@@ -1189,6 +1209,10 @@ impl FuncRegistry {
             (AggFunc::Avg, "AVG", true),
             (AggFunc::StddevPop, "STDDEV_POP", true),
             (AggFunc::VarSamp, "VAR_SAMP", true),
+            (AggFunc::SkewnessSamp, "SKEWNESS_SAMP", true),
+            (AggFunc::SkewnessPop, "SKEWNESS_POP", true),
+            (AggFunc::KurtosisSamp, "KURTOSIS_SAMP", true),
+            (AggFunc::KurtosisPop, "KURTOSIS_POP", true),
             (AggFunc::VarPop, "VAR_POP", true),
             (AggFunc::Corr, "CORR", true),
             (AggFunc::CovarPop, "COVAR_POP", true),
@@ -1237,6 +1261,11 @@ impl FuncRegistry {
             (WindowFunc::Count, "COUNT", false),
             (WindowFunc::Sum, "SUM", true),
             (WindowFunc::Avg, "AVG", true),
+            (WindowFunc::StddevSamp, "STDDEV_SAMP", true),
+            (WindowFunc::SkewnessSamp, "SKEWNESS_SAMP", true),
+            (WindowFunc::SkewnessPop, "SKEWNESS_POP", true),
+            (WindowFunc::KurtosisSamp, "KURTOSIS_SAMP", true),
+            (WindowFunc::KurtosisPop, "KURTOSIS_POP", true),
             (WindowFunc::Min, "MIN", true),
             (WindowFunc::Max, "MAX", true),
             (WindowFunc::Lag, "LAG", true),
