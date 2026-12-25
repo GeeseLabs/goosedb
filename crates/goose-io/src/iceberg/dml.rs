@@ -48,6 +48,7 @@ use crate::iceberg::compact::SnapshotVersionIds;
 use crate::iceberg::compact::TrackedManifestEntry;
 use crate::iceberg::compact::assign_compaction_manifest_row_ids;
 use crate::iceberg::compact::partition_specs_map;
+use crate::iceberg::compact::retry_overtaken;
 use crate::iceberg::compact::validate_maintenance_layout;
 use crate::iceberg::compact::write_snapshot_manifests;
 use crate::iceberg::deletion_vector::encode_puffin_deletion_vectors_to_bytes;
@@ -55,7 +56,9 @@ use crate::iceberg::deletion_vector::read_puffin_deletion_vector;
 use crate::iceberg::deletion_vector::read_puffin_deletion_vector_from_store;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
+use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::metadata::IcebergSnapshot;
+use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
 use crate::iceberg::reader::eq_delete_applies;
@@ -160,6 +163,84 @@ fn is_puffin_dv(entry: &ManifestEntry) -> bool {
             || entry.data_file.content_offset.is_some())
 }
 
+/// Verifies that every snapshot strictly between `base_snapshot_id` and `current_snapshot_id`
+/// is a disjoint pure `append` on the unchanged schema, returning the intervening snapshot IDs.
+/// Fails closed with `CasConflict` on any non-append operation, schema change, missing ancestor,
+/// or cycle.
+fn validate_dml_rebase_over_appends(
+    metadata: &IcebergTableMetadata,
+    base_snapshot_id: i64,
+) -> exn::Result<HashSet<i64>, IoError> {
+    let Some(current_id) = metadata.current_snapshot_id else {
+        exn::bail!(IoError::cas_conflict(format!(
+            "Iceberg DML conflict: expected snapshot {base_snapshot_id}, found None"
+        )));
+    };
+    let Some(base_snap) = metadata
+        .snapshots
+        .iter()
+        .find(|s| s.snapshot_id == base_snapshot_id)
+    else {
+        exn::bail!(IoError::cas_conflict(format!(
+            "Iceberg DML conflict: base snapshot {base_snapshot_id} is no longer retained (head {current_id})"
+        )));
+    };
+    if base_snap.schema_id != Some(metadata.current_schema_id) {
+        exn::bail!(IoError::cas_conflict(format!(
+            "Iceberg DML conflict: schema evolved since base snapshot {base_snapshot_id}"
+        )));
+    }
+    let summary_zero = |snap: &IcebergSnapshot, key: &str| {
+        snap.summary
+            .get(key)
+            .is_none_or(|raw| raw.parse::<u64>() == Ok(0))
+    };
+    let mut intervening = HashSet::new();
+    let mut cursor = Some(current_id);
+    while let Some(snap_id) = cursor {
+        if snap_id == base_snapshot_id {
+            return Ok(intervening);
+        }
+        if !intervening.insert(snap_id) {
+            exn::bail!(IoError::cas_conflict(
+                "Iceberg DML conflict: cycle detected in snapshot lineage"
+            ));
+        }
+        let Some(snap) = metadata.snapshots.iter().find(|s| s.snapshot_id == snap_id) else {
+            exn::bail!(IoError::cas_conflict(format!(
+                "Iceberg DML conflict: ancestor snapshot {snap_id} missing from metadata"
+            )));
+        };
+        let is_pure_append = snap.summary.get("operation").map(String::as_str) == Some("append")
+            && summary_zero(snap, "deleted-data-files")
+            && summary_zero(snap, "added-delete-files")
+            && summary_zero(snap, "removed-delete-files")
+            && snap.schema_id == base_snap.schema_id;
+        if !is_pure_append {
+            exn::bail!(IoError::cas_conflict(format!(
+                "Iceberg DML conflict: concurrent snapshot {snap_id} is not a disjoint append \
+                 (base {base_snapshot_id}, head {current_id})"
+            )));
+        }
+        cursor = snap.parent_snapshot_id;
+    }
+    exn::bail!(IoError::cas_conflict(format!(
+        "Iceberg DML conflict: base snapshot {base_snapshot_id} is not an ancestor of head {current_id}"
+    )))
+}
+
+fn manifest_eligible_for_retention(m: &ManifestListEntry, is_v3: bool) -> bool {
+    let counts_valid = m.added_files_count >= 0
+        && m.existing_files_count >= 0
+        && m.deleted_files_count >= 0
+        && m.added_rows_count.is_some_and(|n| n >= 0)
+        && m.existing_rows_count.is_some_and(|n| n >= 0)
+        && m.deleted_rows_count >= 0
+        && (m.added_files_count > 0 || m.existing_files_count > 0);
+    let v3_row_id_ready = !is_v3 || m.content != 0 || m.first_row_id.is_some();
+    m.content <= 1 && m.manifest_length > 0 && counts_valid && v3_row_id_ready
+}
+
 fn commit_with_backend(
     backend: &CompactBackend,
     request: IcebergDmlRequest,
@@ -182,24 +263,48 @@ fn commit_with_backend(
             .retain_uncertain_uploads(worker_remote_uris.iter().map(String::as_str));
     };
 
+    retry_overtaken(|| commit_once(backend, &request, credentials)).inspect_err(|err| {
+        if matches!(
+            err.code,
+            goose_ir::ErrorCode::CasConflict | goose_ir::ErrorCode::CommitUnknown
+        ) {
+            retain_worker_uploads();
+        }
+    })
+}
+
+fn commit_once(
+    backend: &CompactBackend,
+    request: &IcebergDmlRequest,
+    credentials: &StorageCredentials,
+) -> exn::Result<Attempt<IcebergDmlReport>, IoError> {
     let mut loaded_table =
         backend.load_for_write("No Iceberg table found", &request.write_origin)?;
-    if loaded_table.metadata.current_snapshot_id != Some(request.base_snapshot_id) {
-        retain_worker_uploads();
-        exn::bail!(IoError::cas_conflict(format!(
-            "Iceberg DML conflict: expected snapshot {}, found {:?}",
-            request.base_snapshot_id, loaded_table.metadata.current_snapshot_id
-        )));
-    }
+    let intervening_snaps =
+        if loaded_table.metadata.current_snapshot_id != Some(request.base_snapshot_id) {
+            validate_dml_rebase_over_appends(&loaded_table.metadata, request.base_snapshot_id)?
+        } else {
+            HashSet::new()
+        };
     let metadata = &mut loaded_table.metadata;
     let prev_snap = metadata
-        .resolve_snapshot(Some(request.base_snapshot_id))?
-        .ok_or_else(|| IoError::internal("Base snapshot missing during DML commit"))?
+        .resolve_snapshot(None)?
+        .ok_or_else(|| IoError::internal("Head snapshot missing during DML commit"))?
         .clone();
     let active_schema = metadata.current_schema()?.clone();
     let (ir_schema, _) = iceberg_schema_to_ir(&active_schema)?;
     let partition_specs = partition_specs_map(metadata);
     let loaded = backend.load_snapshot_entries(metadata, &prev_snap)?;
+    if !intervening_snaps.is_empty()
+        && loaded.manifests.iter().any(|m| {
+            intervening_snaps.contains(&m.added_snapshot_id)
+                && (m.content != 0 || m.deleted_files_count != 0 || m.deleted_rows_count != 0)
+        })
+    {
+        exn::bail!(IoError::cas_conflict(
+            "Iceberg DML conflict: concurrent snapshot modified delete manifests or removed files"
+        ));
+    }
     let ids = SnapshotVersionIds::allocate(metadata, loaded_table.prev_ver)?;
     backend.normalize_local_location(metadata)?;
     let base_uri = metadata.location.clone();
@@ -234,10 +339,36 @@ fn commit_with_backend(
         .map(|d| backend.file_key(&base_uri, &d.entry.data_file.file_path))
         .collect();
     if requested_by_key.keys().any(|k| !live_keys.contains(k)) {
-        retain_worker_uploads();
         exn::bail!(IoError::cas_conflict(
             "Iceberg DML target data file is not live in base snapshot"
         ));
+    }
+    if !intervening_snaps.is_empty()
+        && loaded.data.iter().any(|d| {
+            let key = backend.file_key(&base_uri, &d.entry.data_file.file_path);
+            requested_by_key.contains_key(&key)
+                && d.entry
+                    .snapshot_id
+                    .is_some_and(|sid| intervening_snaps.contains(&sid))
+        })
+    {
+        exn::bail!(IoError::cas_conflict(
+            "Iceberg DML target data file was modified by a concurrent snapshot"
+        ));
+    }
+
+    let mut dirty_manifests: HashSet<usize> = loaded
+        .manifests
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| (!manifest_eligible_for_retention(m, ids.is_v3)).then_some(idx))
+        .collect();
+    for del in &loaded.deletes {
+        if del.legacy_mixed_manifest
+            && let Some(idx) = del.source_manifest
+        {
+            dirty_manifests.insert(idx);
+        }
     }
 
     let mut all_data = Vec::with_capacity(loaded.data.len());
@@ -286,6 +417,9 @@ fn commit_with_backend(
             merged.len() as f64 / record_count as f64
         };
         if !has_non_dv && merged.len() == record_count {
+            if let Some(idx) = item.source_manifest {
+                dirty_manifests.insert(idx);
+            }
             dropped_data_keys.insert(key);
             deleted_data_files += 1;
             files_removed += 1;
@@ -299,7 +433,7 @@ fn commit_with_backend(
                     metadata,
                     active_schema: &active_schema,
                     ir_schema: &ir_schema,
-                    base_snapshot_id: request.base_snapshot_id,
+                    base_snapshot_id: prev_snap.snapshot_id,
                     base_uri: &base_uri,
                     next_snap: ids.next_snap,
                     next_seq: ids.next_seq,
@@ -317,6 +451,9 @@ fn commit_with_backend(
                 item.entry.status = 0;
                 all_data.push(item);
                 continue;
+            }
+            if let Some(idx) = item.source_manifest {
+                dirty_manifests.insert(idx);
             }
             dropped_data_keys.insert(key);
             deleted_data_files += 1;
@@ -359,7 +496,7 @@ fn commit_with_backend(
     };
     let mut seen_remote_uris = HashSet::new();
     let mut inserted_rows = 0u64;
-    for (idx, staged) in request.added_files.into_iter().enumerate() {
+    for (idx, staged) in request.added_files.iter().enumerate() {
         if let Some(entry) =
             ingest_staged_file(&ingest_ctx, idx, staged, &mut seen_remote_uris, &mut guard)?
         {
@@ -373,7 +510,7 @@ fn commit_with_backend(
     }
 
     if deleted_rows == 0 && added_data.is_empty() && deleted_data_files == 0 {
-        return Ok(IcebergDmlReport {
+        return Ok(Attempt::Done(IcebergDmlReport {
             committed: false,
             base_snapshot_id: request.base_snapshot_id,
             new_snapshot_id: None,
@@ -382,7 +519,7 @@ fn commit_with_backend(
             dv_files_written: 0,
             cow_files_rewritten: 0,
             files_removed: 0,
-        });
+        }));
     }
 
     let sum_i64 = |iter: &mut dyn Iterator<Item = i64>, label: &str| -> exn::Result<i64, IoError> {
@@ -417,6 +554,7 @@ fn commit_with_backend(
         &replaced_dv_keys,
         &all_data,
         &partition_specs,
+        &mut dirty_manifests,
     );
     let removed_delete_files = delete_files_before.saturating_sub(surviving_deletes.len());
     let (dv_files_written, added_delete_entries) = write_pending_dvs(
@@ -450,6 +588,28 @@ fn commit_with_backend(
     )?;
 
     let snapshot_first_row_id = ids.is_v3.then_some(metadata.next_row_id.unwrap_or(0));
+    let retained_manifests: Vec<ManifestListEntry> = loaded
+        .manifests
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, m)| (!dirty_manifests.contains(&idx)).then_some(m))
+        .collect();
+    let rewrite_data: Vec<TrackedManifestEntry> = all_data
+        .iter()
+        .filter(|d| {
+            d.source_manifest
+                .is_none_or(|idx| dirty_manifests.contains(&idx))
+        })
+        .cloned()
+        .collect();
+    let rewrite_deletes: Vec<TrackedManifestEntry> = surviving_deletes
+        .iter()
+        .filter(|d| {
+            d.source_manifest
+                .is_none_or(|idx| dirty_manifests.contains(&idx))
+        })
+        .cloned()
+        .collect();
     let manifest_ctx = SnapshotManifestWriteCtx {
         base_uri: &base_uri,
         active_schema: &active_schema,
@@ -463,12 +623,14 @@ fn commit_with_backend(
         naming: ManifestFileNaming::DataOrDeletes,
     };
     let written_manifests =
-        write_snapshot_manifests(&manifest_ctx, &all_data, &surviving_deletes, &mut guard)?;
-    let (manifests, allocated_rows) = assign_compaction_manifest_row_ids(
+        write_snapshot_manifests(&manifest_ctx, &rewrite_data, &rewrite_deletes, &mut guard)?;
+    let (new_manifests, allocated_rows) = assign_compaction_manifest_row_ids(
         written_manifests,
         &mut metadata.next_row_id,
         ids.is_v3,
     )?;
+    let mut manifests = retained_manifests;
+    manifests.extend(new_manifests);
     let ml_rel = format!(
         "metadata/snap-{}-{commit_id}-manifest-list.avro",
         ids.next_snap
@@ -536,19 +698,13 @@ fn commit_with_backend(
         added_rows: allocated_rows,
     });
 
-    match guard
-        .commit_metadata(
-            metadata,
-            ids.next_ver,
-            Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
-            &request.write_origin,
-        )
-        .inspect_err(|err| {
-            if err.code == goose_ir::ErrorCode::CommitUnknown {
-                retain_worker_uploads();
-            }
-        })? {
-        Attempt::Done(()) => Ok(IcebergDmlReport {
+    match guard.commit_metadata(
+        metadata,
+        ids.next_ver,
+        Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
+        &request.write_origin,
+    )? {
+        Attempt::Done(()) => Ok(Attempt::Done(IcebergDmlReport {
             committed: true,
             base_snapshot_id: request.base_snapshot_id,
             new_snapshot_id: Some(ids.next_snap),
@@ -557,11 +713,8 @@ fn commit_with_backend(
             dv_files_written,
             cow_files_rewritten,
             files_removed,
-        }),
-        Attempt::Overtaken(err) => {
-            retain_worker_uploads();
-            Err(err)
-        }
+        })),
+        Attempt::Overtaken(err) => Ok(Attempt::Overtaken(err)),
     }
 }
 
@@ -641,6 +794,10 @@ fn load_existing_dv(
     Ok((bitmap, has_non_dv))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Retains surviving delete entries while marking any manifest that lost a delete entry dirty"
+)]
 fn retain_live_deletes(
     backend: &CompactBackend,
     base_uri: &str,
@@ -649,6 +806,7 @@ fn retain_live_deletes(
     replaced_dvs: &HashSet<FileRefKey>,
     all_data: &[TrackedManifestEntry],
     partition_specs: &HashMap<i32, PartitionSpec>,
+    dirty_manifests: &mut HashSet<usize>,
 ) -> Vec<TrackedManifestEntry> {
     let live_data: Vec<_> = all_data
         .iter()
@@ -682,10 +840,15 @@ fn retain_live_deletes(
                     .any(|(_, d_tf)| eq_delete_applies(&del_tf, d_tf, partition_specs)),
                 _ => true,
             };
-            keep.then(|| {
+            if keep {
                 del.entry.status = 0;
-                del
-            })
+                Some(del)
+            } else {
+                if let Some(idx) = del.source_manifest {
+                    dirty_manifests.insert(idx);
+                }
+                None
+            }
         })
         .collect()
 }
@@ -737,6 +900,7 @@ fn write_pending_dvs(
             spec_id,
             effective_seq: ids.next_seq,
             legacy_mixed_manifest: false,
+            source_manifest: None,
             entry: ManifestEntry {
                 status: 1,
                 snapshot_id: Some(ids.next_snap),

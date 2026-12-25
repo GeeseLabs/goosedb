@@ -549,6 +549,7 @@ pub(crate) fn validate_maintenance_layout(table: &Path) -> exn::Result<(), IoErr
 pub(crate) struct LoadedSnapshotEntries {
     pub(crate) data: Vec<TrackedManifestEntry>,
     pub(crate) deletes: Vec<TrackedManifestEntry>,
+    pub(crate) manifests: Vec<ManifestListEntry>,
     pub(crate) manifest_count: usize,
 }
 
@@ -558,6 +559,7 @@ pub(crate) struct TrackedManifestEntry {
     pub(crate) spec_id: i32,
     pub(crate) effective_seq: i64,
     pub(crate) legacy_mixed_manifest: bool,
+    pub(crate) source_manifest: Option<usize>,
 }
 
 impl TrackedManifestEntry {
@@ -616,7 +618,7 @@ pub(crate) enum Attempt<T> {
 
 /// Runs a maintenance action again on the current table each time another writer overtakes its
 /// commit, up to a bounded number of attempts.
-pub(super) fn retry_overtaken<T>(
+pub(crate) fn retry_overtaken<T>(
     mut action: impl FnMut() -> exn::Result<Attempt<T>, IoError>,
 ) -> exn::Result<T, IoError> {
     let mut attempt = 0;
@@ -949,12 +951,16 @@ impl CompactBackend {
             .iter()
             .map(|m| self.resolve_key(table_location, &m.manifest_path))
             .collect::<exn::Result<_, IoError>>()?;
-        for (manifest, mut entries) in mlist.iter().zip(map_manifest_files_with_schemas(
-            store,
-            keys,
-            &metadata.schemas,
-            Ok,
-        )?) {
+        for (manifest_idx, (manifest, mut entries)) in mlist
+            .iter()
+            .zip(map_manifest_files_with_schemas(
+                store,
+                keys,
+                &metadata.schemas,
+                Ok,
+            )?)
+            .enumerate()
+        {
             resolve_file_row_ids(&mut entries, manifest.content, manifest.first_row_id)?;
             // Group old and new files by the same typed tuple, including delete files.
             let spec = partition_spec(metadata, manifest.partition_spec_id)?;
@@ -1004,6 +1010,7 @@ impl CompactBackend {
                     spec_id: manifest.partition_spec_id,
                     effective_seq,
                     legacy_mixed_manifest: manifest.content == 0,
+                    source_manifest: Some(manifest_idx),
                     entry,
                 };
                 match wrapped.entry.data_file.content {
@@ -1017,10 +1024,12 @@ impl CompactBackend {
                 }
             }
         }
+        let manifest_count = mlist.len();
         Ok(LoadedSnapshotEntries {
             data,
             deletes,
-            manifest_count: mlist.len(),
+            manifests: mlist,
+            manifest_count,
         })
     }
 

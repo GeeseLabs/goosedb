@@ -67,7 +67,7 @@ fn validate_claimed_rows(claimed: u64, actual: i64) -> exn::Result<(), IoError> 
 pub(super) fn ingest_staged_file(
     ctx: &StagedIngestCtx<'_>,
     idx: usize,
-    staged: IcebergStagedFile,
+    staged: &IcebergStagedFile,
     seen_remote_uris: &mut HashSet<String>,
     guard: &mut ManifestWriteGuard<'_>,
 ) -> exn::Result<Option<TrackedManifestEntry>, IoError> {
@@ -111,8 +111,8 @@ pub(super) fn ingest_staged_file(
             (child_uri(ctx.base_uri, &rel), stats, len)
         }
         CompactBackend::Remote { store, .. } => {
-            if let Some(remote_uri) = staged.remote_uri {
-                let canonical = crate::canonicalize_remote_uri(&remote_uri)?;
+            if let Some(remote_uri) = staged.remote_uri.as_deref() {
+                let canonical = crate::canonicalize_remote_uri(remote_uri)?;
                 let canonical_base = crate::canonicalize_remote_uri(ctx.base_uri)?;
                 let data_prefix = format!("{}/data/", canonical_base.trim_end_matches('/'));
                 if !canonical.starts_with(&data_prefix) {
@@ -138,16 +138,16 @@ pub(super) fn ingest_staged_file(
                         "Duplicate remote staged DML file URI"
                     ));
                 }
-                let stats = staged.precomputed_stats.ok_or_else(|| {
+                let stats = staged.precomputed_stats.as_ref().ok_or_else(|| {
                     IoError::invalid_sql("Remote staged DML file requires precomputed_stats")
                 })?;
-                validate_precomputed_footer_stats(&stats, ctx.active_schema)?;
+                validate_precomputed_footer_stats(stats, ctx.active_schema)?;
                 validate_claimed_rows(staged.rows_written, stats.record_count)?;
                 validate_staged_partition_map(
                     &staged.partition_values,
                     ctx.active_schema,
                     ctx.part_spec,
-                    Some(&stats),
+                    Some(stats),
                 )?;
                 if stats.record_count == 0 {
                     exn::bail!(IoError::invalid_sql(
@@ -161,7 +161,7 @@ pub(super) fn ingest_staged_file(
                 }
                 let len = i64::try_from(staged.bytes_written)
                     .map_err(|_| IoError::overflow("Remote staged file size overflow"))?;
-                (canonical, stats, len)
+                (canonical, stats.clone(), len)
             } else {
                 let stats =
                     compute_data_file_stats(&staged.staged_path, ctx.ir_schema, ctx.active_schema)?;
@@ -198,6 +198,7 @@ pub(super) fn ingest_staged_file(
         spec_id: ctx.spec_id,
         effective_seq: ctx.next_seq,
         legacy_mixed_manifest: false,
+        source_manifest: None,
         entry: ManifestEntry {
             status: 1,
             snapshot_id: Some(ctx.next_snap),
@@ -208,7 +209,7 @@ pub(super) fn ingest_staged_file(
                 content: 0,
                 file_path: data_uri,
                 file_format: format.manifest_name().to_owned(),
-                partition: staged.partition_values,
+                partition: staged.partition_values.clone(),
                 record_count: stats.record_count,
                 file_size_in_bytes: file_len,
                 column_sizes: stats.column_sizes,
