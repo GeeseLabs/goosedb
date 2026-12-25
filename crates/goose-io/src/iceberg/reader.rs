@@ -892,7 +892,7 @@ impl IcebergTableSource {
         metadata: IcebergTableMetadata,
     ) -> exn::Result<Self, IoError> {
         let table_dir = if crate::is_remote_uri(metadata_location) {
-            if !crate::is_remote_uri(&metadata.location) {
+            if !crate::is_remote_uri(&metadata.location) && !metadata.snapshots.is_empty() {
                 exn::bail!(IoError::access_denied(
                     "Remote Iceberg table metadata cannot point to a local location"
                 ));
