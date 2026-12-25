@@ -549,6 +549,7 @@ impl SessionContext {
             }
         };
         policy.inherit_denied_locations(self.location_policy());
+        policy.inherit_remote_grants(self.location_policy());
         let mut runtime = match posture {
             TrustPosture::UntrustedProject { .. } => RuntimeContext::default(),
             _ => self

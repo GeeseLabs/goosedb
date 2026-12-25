@@ -26,6 +26,11 @@ use reqwest::dns::Resolve;
 use reqwest::dns::Resolving;
 
 use crate::IoError;
+use crate::grant;
+pub use crate::grant::GrantAccess;
+pub use crate::grant::GrantMode;
+pub use crate::grant::GrantTarget;
+pub use crate::grant::LocationGrant;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum LocalPathPolicy {
@@ -240,6 +245,7 @@ pub struct LocationPolicy {
     pub local: LocalPathPolicy,
     pub http: HttpUrlPolicy,
     denied: Option<Box<DeniedLocations>>,
+    grants: Option<Box<grant::LocationGrants>>,
 }
 
 impl LocationPolicy {
@@ -248,6 +254,7 @@ impl LocationPolicy {
             local,
             http,
             denied: None,
+            grants: None,
         }
     }
 
@@ -259,6 +266,77 @@ impl LocationPolicy {
     pub fn with_http(mut self, http: HttpUrlPolicy) -> Self {
         self.http = http;
         self
+    }
+
+    /// Attaches explicit per-location grants (`r:`, `m:`, `rw:`). Including any remote grant
+    /// activates remote allow-list enforcement so undeclared remote prefixes are rejected.
+    pub fn with_grants(mut self, grants: Vec<LocationGrant>) -> Self {
+        if !grants.is_empty() {
+            self.grants = Some(Box::new(grant::LocationGrants::from_grants(grants, false)));
+        }
+        self
+    }
+
+    /// Attaches explicit grants and enforces remote allow-listing even when zero remote grants
+    /// are configured (deny-by-default for all remote locations).
+    pub fn with_strict_remote_grants(mut self, grants: Vec<LocationGrant>) -> Self {
+        self.grants = Some(Box::new(grant::LocationGrants::from_grants(grants, true)));
+        self
+    }
+
+    pub fn extend_grants(&mut self, grants: impl IntoIterator<Item = LocationGrant>) {
+        let mut iter = grants.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        self.grants
+            .get_or_insert_with(Default::default)
+            .extend(iter);
+    }
+
+    #[doc(hidden)]
+    pub fn exclude_local_grant_roots(&mut self, excluded: &[PathBuf]) {
+        if excluded.is_empty() {
+            return;
+        }
+        if let Some(grants) = self.grants.as_deref_mut() {
+            grants.exclude_local_roots(excluded);
+        }
+    }
+
+    /// Inherits remote grant boundaries (without widening local filesystem access).
+    #[doc(hidden)]
+    pub fn inherit_remote_grants(&mut self, other: &Self) {
+        let Some(src) = other.grants.as_deref() else {
+            return;
+        };
+        if !src.enforce_remote {
+            return;
+        }
+        let remote_only: Vec<LocationGrant> = src
+            .entries
+            .iter()
+            .filter(|g| matches!(g.target, GrantTarget::Remote(_)))
+            .cloned()
+            .collect();
+        let dest = self.grants.get_or_insert_with(Default::default);
+        dest.enforce_remote = true;
+        dest.extend(remote_only);
+    }
+
+    pub fn grants(&self) -> &[LocationGrant] {
+        self.grants.as_deref().map_or(&[], |g| g.entries.as_slice())
+    }
+
+    #[doc(hidden)]
+    pub fn excluded_local_grant_roots(&self) -> &[PathBuf] {
+        self.grants
+            .as_deref()
+            .map_or(&[], |g| g.excluded_local_roots.as_slice())
+    }
+
+    pub fn has_remote_grant_enforcement(&self) -> bool {
+        self.grants.as_deref().is_some_and(|g| g.enforce_remote)
     }
 
     #[doc(hidden)]
@@ -355,6 +433,7 @@ impl LocationPolicy {
             local: LocalPathPolicy::Confined { roots },
             http: HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback,
             denied: None,
+            grants: None,
         }
     }
 
@@ -388,24 +467,71 @@ impl LocationPolicy {
         Ok(())
     }
 
+    fn check_remote_access(&self, location: &str, access: GrantAccess) -> exn::Result<(), IoError> {
+        self.check_denied_remote_uri(location)?;
+        let Some(grants) = self.grants.as_deref().filter(|g| g.enforce_remote) else {
+            return Ok(());
+        };
+        let normalized = normalize_remote_prefix(location)?;
+        if grants.permits_remote(&normalized, access) {
+            return Ok(());
+        }
+        exn::bail!(IoError::access_denied(format!(
+            "Remote location is outside the configured grants. {}",
+            grant::remediation_hint(access, location)
+        )));
+    }
+
+    fn check_local_read_path(
+        &self,
+        path: &Path,
+        location_for_hint: &str,
+    ) -> exn::Result<(), IoError> {
+        self.check_denied_local_path(path)?;
+        let LocalPathPolicy::Confined { roots } = &self.local else {
+            return Ok(());
+        };
+        let has_local_grants = self.grants.as_deref().is_some_and(|g| {
+            g.entries
+                .iter()
+                .any(|e| matches!(e.target, GrantTarget::Local(_)))
+        });
+        if roots.is_empty() && !has_local_grants {
+            exn::bail!(IoError::access_denied(format!(
+                "Local path is outside the configured roots. {}",
+                grant::remediation_hint(GrantAccess::Read, location_for_hint)
+            )));
+        }
+        let resolved = LocalPathPolicy::resolve_path(path)?;
+        if roots.iter().any(|root| resolved.starts_with(root))
+            || self
+                .grants
+                .as_deref()
+                .is_some_and(|g| g.permits_local_read(&resolved))
+        {
+            return Ok(());
+        }
+        exn::bail!(IoError::access_denied(format!(
+            "Local path is outside the configured roots. {}",
+            grant::remediation_hint(GrantAccess::Read, location_for_hint)
+        )));
+    }
+
     /// Checks a concrete (non-glob) read location against `self`, rejecting local paths outside
     /// confined roots without splitting `*`/`?` glob segments (preventing symlinked `*` bypasses).
     pub fn check_concrete_read_path(&self, location: &str) -> exn::Result<(), IoError> {
         self.check_stdin_and_http(location)?;
         if crate::is_remote_uri(location) {
-            self.check_denied_remote_uri(location)?;
-            return Ok(());
+            return self.check_remote_access(location, GrantAccess::Read);
         }
         let path = crate::local_path_from_location(location)?;
-        self.check_denied_local_path(&path)?;
-        self.local.check_path(&path)
+        self.check_local_read_path(&path, location)
     }
 
     pub fn check_read_path(&self, location: &str) -> exn::Result<(), IoError> {
         self.check_stdin_and_http(location)?;
         if crate::is_remote_uri(location) {
-            self.check_denied_remote_uri(location)?;
-            return Ok(());
+            return self.check_remote_access(location, GrantAccess::Read);
         }
         if crate::contains_glob(location) {
             let (root, pattern) = crate::glob_hive::split_glob_root(location);
@@ -417,35 +543,48 @@ impl LocationPolicy {
             {
                 exn::bail!(IoError::access_denied("Parent traversal in local glob"));
             }
-            self.check_denied_local_path(Path::new(&root))?;
-            return self.local.check_path(Path::new(&root));
+            return self.check_local_read_path(Path::new(&root), &root);
         }
         let path = crate::local_path_from_location(location)?;
-        self.check_denied_local_path(&path)?;
-        self.local.check_path(&path)
+        self.check_local_read_path(&path, location)
     }
 
     pub fn check_write_path(&self, location: &str) -> exn::Result<(), IoError> {
+        self.check_mutating_path(location, GrantAccess::Write)
+    }
+
+    /// Checks physical maintenance access (`OPTIMIZE` / compaction / snapshot expiration).
+    /// Permits both `MAINTAIN` (`m:`) and `READ+WRITE` (`rw:`) grants while denying `READ` (`r:`).
+    pub fn check_maintain_path(&self, location: &str) -> exn::Result<(), IoError> {
+        self.check_mutating_path(location, GrantAccess::Maintain)
+    }
+
+    fn check_mutating_path(&self, location: &str, access: GrantAccess) -> exn::Result<(), IoError> {
         self.check_stdin_and_http(location)?;
         if crate::is_remote_uri(location) {
-            self.check_denied_remote_uri(location)?;
+            self.check_remote_access(location, access)?;
         } else {
-            self.check_local_write_path(
+            self.check_local_mutating_path(
                 &crate::local_path_from_location(location)?,
                 crate::goose_db::is_goose_location(location),
+                access,
+                location,
             )?;
         }
         Ok(())
     }
 
     pub(crate) fn check_contained_write_path(&self, path: &Path) -> exn::Result<(), IoError> {
-        self.check_local_write_path(path, false)
+        let hint = path.to_string_lossy();
+        self.check_local_mutating_path(path, false, GrantAccess::Write, &hint)
     }
 
-    fn check_local_write_path(
+    fn check_local_mutating_path(
         &self,
         path: &Path,
         allow_goose_root_file: bool,
+        access: GrantAccess,
+        location_for_hint: &str,
     ) -> exn::Result<(), IoError> {
         let absolute = absolute_write_path(path)?;
         if absolute
@@ -474,9 +613,19 @@ impl LocationPolicy {
                 return Ok(());
             }
         }
-        exn::bail!(IoError::access_denied(
-            "Local path or its parent is outside the configured roots"
-        ));
+        if self
+            .grants
+            .as_deref()
+            .map(|g| g.permits_local_mutation(&absolute, &resolved, allow_goose_root_file, access))
+            .transpose()?
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        exn::bail!(IoError::access_denied(format!(
+            "Local path or its parent is outside the configured roots. {}",
+            grant::remediation_hint(access, location_for_hint)
+        )));
     }
 
     fn check_stdin_and_http(&self, location: &str) -> exn::Result<(), IoError> {
@@ -517,7 +666,7 @@ fn normalize_remote_path_segments(raw_path: &str) -> exn::Result<Vec<String>, Io
     Ok(normalized)
 }
 
-fn normalize_remote_prefix(uri: &str) -> exn::Result<String, IoError> {
+pub(crate) fn normalize_remote_prefix(uri: &str) -> exn::Result<String, IoError> {
     let trimmed = uri.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -585,7 +734,7 @@ fn normalize_remote_prefix(uri: &str) -> exn::Result<String, IoError> {
     })
 }
 
-fn split_az_uri(uri: &str) -> Option<(&str, Option<&str>, &str)> {
+pub(crate) fn split_az_uri(uri: &str) -> Option<(&str, Option<&str>, &str)> {
     let rest = uri.strip_prefix("az://")?;
     let (auth, path) = match rest.split_once('/') {
         Some((a, p)) => (a, p),

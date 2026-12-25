@@ -22,6 +22,7 @@ pub use global::IoGlobalContext;
 pub use global::IoRuntime;
 
 pub mod caching;
+pub mod grant;
 pub mod policy;
 pub use caching::CacheHint;
 pub use caching::CacheSettings;

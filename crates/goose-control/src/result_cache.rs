@@ -1395,6 +1395,17 @@ fn hash_location_policy(h: &mut blake3::Hasher, policy: &goose_io::LocationPolic
     for prefix in denied_remote {
         hash_str(h, &prefix);
     }
+    h.update(&[u8::from(policy.has_remote_grant_enforcement())]);
+    let grants = policy.grants();
+    h.update(&(grants.len() as u64).to_le_bytes());
+    for grant in grants {
+        hash_str(h, &grant.to_string());
+    }
+    let excluded = policy.excluded_local_grant_roots();
+    h.update(&(excluded.len() as u64).to_le_bytes());
+    for root in excluded {
+        hash_str(h, &root.to_string_lossy());
+    }
 }
 
 fn hash_access_policy(h: &mut blake3::Hasher, policy: Option<&crate::CatalogAccessPolicy>) {
