@@ -27,7 +27,7 @@ use goose_ir::TableStatistics;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
 use goose_optimizer::Optimizer;
-use goose_optimizer::rules::join_reorder::JoinCostModel;
+use goose_optimizer::rules::JoinCostModel;
 
 struct FixedStats {
     tables: HashMap<&'static str, u64>,

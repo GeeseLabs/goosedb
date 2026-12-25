@@ -14,8 +14,16 @@
 
 //! Equivalent predicate bases for small, ordinary inner-join components.
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 
-use super::*;
+use goose_ir::ColumnId;
+use goose_ir::LogicalPlan;
+use goose_ir::Schema;
+use goose_ir::col_ref;
+use goose_ir::stats::CardinalityEstimate;
+
+use super::EquiEdge;
+use super::admission_leaf;
 use crate::algebra::EquivClasses;
 
 type Slot = (usize, usize);

@@ -1472,7 +1472,7 @@ impl SessionContext {
     #[doc(hidden)]
     pub fn prepare_statistics(&self, plan: &LogicalPlan) -> exn::Result<(), DataFrameError> {
         let _context = self.enter_context();
-        for name in goose_optimizer::rules::cte::statistics_tables(plan) {
+        for name in plan.reachable_table_names() {
             if let Some(source) = self.resident_source(&name) {
                 source
                     .prepare_statistics()

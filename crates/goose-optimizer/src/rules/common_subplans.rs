@@ -14,27 +14,47 @@
 
 //! Materialize repeated deterministic relational subtrees within one query.
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::hash::Hasher;
 
 use goose_ir::CteDef;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::TableScanSpec;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
+use goose_ir::hash::Xxh3_64;
 use goose_ir::map_plan_children;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
 use goose_ir::stats::cardinality::distinct_tuple_bound;
 use goose_ir::stats::cardinality::estimate_cardinality;
 use goose_ir::stats::cardinality::source_column;
 use goose_ir::transform_plan_up;
 
-use super::bindings::canonical;
-use super::bindings::slot;
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
+use crate::support::bindings::canonical;
+use crate::support::bindings::map_columns;
+use crate::support::bindings::slot;
 
-pub struct CommonSubplans;
-pub(crate) struct PreReorderCommonSubplans;
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CommonSubplans {
+    pub pre_reorder: bool,
+}
+
+impl CommonSubplans {
+    pub const fn new() -> Self {
+        Self { pre_reorder: false }
+    }
+
+    pub(crate) const fn pre_reorder() -> Self {
+        Self { pre_reorder: true }
+    }
+}
 
 fn shareable(p: &LogicalPlan, allow_reorderable_joins: bool) -> bool {
     if let LogicalPlan::Window { window_exprs, .. } = p {
@@ -55,10 +75,8 @@ fn shareable(p: &LogicalPlan, allow_reorderable_joins: bool) -> bool {
         _ => false,
     }
 }
-fn xxh3_hash<T: std::hash::Hash>(value: &T) -> u64 {
-    use std::hash::Hasher;
-
-    let mut hash = goose_ir::hash::Xxh3_64::new();
+fn xxh3_hash<T: Hash>(value: &T) -> u64 {
+    let mut hash = Xxh3_64::new();
     value.hash(&mut hash);
     hash.finish()
 }
@@ -67,10 +85,6 @@ fn xxh3_hash<T: std::hash::Hash>(value: &T) -> u64 {
 /// The widened tree is a comparison key only. A consumer always reads the
 /// payload of an actual candidate that contains all its projected columns.
 fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
-    use goose_ir::JoinType;
-    use goose_ir::Schema;
-
-    use super::bindings::map_columns;
     let rebind = |e: &Expr, src: &Schema, slots: &[usize], dst: &Schema| {
         map_columns(e, |c| {
             let i = slots[slot(c, src)?];
@@ -115,7 +129,7 @@ fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
             ..
         } => {
             let (left_input, right_input) = (left.schema(), right.schema());
-            let (on, None) = super::bindings::split_join_condition_infallible(
+            let (on, None) = crate::support::bindings::split_join_condition_infallible(
                 condition.as_ref(),
                 &left_input,
                 &right_input,
@@ -145,10 +159,13 @@ fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
                         let mut out = keys
                             .iter()
                             .map(|(a, b)| {
-                                let ha =
-                                    xxh3_hash(&super::bindings::canonical_expr(a, &left_full)?);
-                                let hb =
-                                    xxh3_hash(&super::bindings::canonical_expr(b, &right_full)?);
+                                let ha = xxh3_hash(&crate::support::bindings::canonical_expr(
+                                    a, &left_full,
+                                )?);
+                                let hb = xxh3_hash(&crate::support::bindings::canonical_expr(
+                                    b,
+                                    &right_full,
+                                )?);
                                 Some(if flip { (hb, ha) } else { (ha, hb) })
                             })
                             .collect::<Option<Vec<_>>>()?;
@@ -175,10 +192,10 @@ fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
                 let mut keyed: Vec<((u64, u64), (Expr, Expr))> = keys
                     .into_iter()
                     .map(|(a, b)| {
-                        let ka = super::bindings::canonical_expr(&a, &left_full)
+                        let ka = crate::support::bindings::canonical_expr(&a, &left_full)
                             .map(|e| xxh3_hash(&e))
                             .unwrap_or(0);
-                        let kb = super::bindings::canonical_expr(&b, &right_full)
+                        let kb = crate::support::bindings::canonical_expr(&b, &right_full)
                             .map(|e| xxh3_hash(&e))
                             .unwrap_or(0);
                         ((ka, kb), (a, b))
@@ -215,23 +232,28 @@ fn filtered_scan(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>, Vec<Expr>)
     }
     let schema = input.schema();
     if let Some(indices) = &scan.projection {
-        let full = super::bindings::scan_schema(scan);
-        if !super::bindings::same_scan_slots(predicate, &schema, &full, indices) {
+        let full = crate::support::bindings::scan_schema(scan);
+        if !crate::support::bindings::same_scan_slots(predicate, &schema, &full, indices) {
             return None;
         }
     }
     let mut terms = goose_ir::split_conjunction(predicate.clone());
     let keys: std::collections::HashSet<_> = terms
         .iter()
-        .filter_map(|e| super::bindings::ExprKey::new(e, &schema))
+        .filter_map(|e| crate::support::bindings::ExprKey::new(e, &schema))
         .collect();
-    if !terms.iter().all(|e| super::bindings::total(e, &schema))
+    if !terms
+        .iter()
+        .all(|e| crate::support::bindings::total(e, &schema))
         || !scan
             .filters
             .iter()
             .cloned()
             .flat_map(goose_ir::split_conjunction)
-            .all(|e| super::bindings::ExprKey::new(&e, &schema).is_some_and(|k| keys.contains(&k)))
+            .all(|e| {
+                crate::support::bindings::ExprKey::new(&e, &schema)
+                    .is_some_and(|k| keys.contains(&k))
+            })
     {
         return None;
     }
@@ -351,10 +373,6 @@ impl<'a> Candidates<'a> {
         distinct: Option<&'a LogicalPlan>,
         allow_inner_joins: bool,
     ) -> u64 {
-        use std::hash::Hash;
-        use std::hash::Hasher;
-
-        use goose_ir::hash::Xxh3_64;
         let pos = self.ends.len();
         self.ends.push(pos);
         let mut hash = Xxh3_64::new();
@@ -389,7 +407,7 @@ impl<'a> Candidates<'a> {
             } = p
             && base_scan(left).is_some()
             && base_scan(right).is_some()
-            && super::bindings::split_join_condition_infallible(
+            && crate::support::bindings::split_join_condition_infallible(
                 condition.as_ref(),
                 &left.schema_ref(),
                 &right.schema_ref(),
@@ -417,7 +435,7 @@ impl<'a> Candidates<'a> {
                     kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                     ..
                 } => {
-                    let (on, residual) = super::bindings::split_join_condition_infallible(
+                    let (on, residual) = crate::support::bindings::split_join_condition_infallible(
                         condition.as_ref(),
                         &left.schema_ref(),
                         &right.schema_ref(),
@@ -533,7 +551,7 @@ fn optimize_common_subplans(
                 });
             if can_direct_ref {
                 *pos = ends[index];
-                return Ok(Transformed::yes(super::bindings::wrap_filter(
+                return Ok(Transformed::yes(crate::support::bindings::wrap_filter(
                     LogicalPlan::CteRef { id, schema },
                     residual.clone(),
                 )));
@@ -555,7 +573,7 @@ fn optimize_common_subplans(
                 .collect::<Option<Vec<_>>>();
             if let Some(exprs) = exprs {
                 *pos = ends[index];
-                return Ok(Transformed::yes(super::bindings::wrap_filter(
+                return Ok(Transformed::yes(crate::support::bindings::wrap_filter(
                     LogicalPlan::Project {
                         input: Box::new(LogicalPlan::CteRef {
                             id,
@@ -711,7 +729,7 @@ fn optimize_common_subplans(
         })?
         .data
     };
-    let wrapped = super::cte::wrap_or_merge_ctes(body, multi_defs);
+    let wrapped = super::inline_cte::wrap_or_merge_ctes(body, multi_defs);
     Ok((wrapped, true))
 }
 
@@ -719,30 +737,23 @@ impl OptimizerRule for CommonSubplans {
     fn name(&self) -> &'static str {
         "CommonSubplans"
     }
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        optimize_common_subplans(plan, None, true)
-    }
-    fn optimize_with_stats(
-        &self,
-        plan: LogicalPlan,
-        stats: Option<&dyn StatisticsProvider>,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        optimize_common_subplans(plan, stats, true)
-    }
-}
 
-impl OptimizerRule for PreReorderCommonSubplans {
-    fn name(&self) -> &'static str {
-        "CommonSubplans"
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(if self.pre_reorder {
+            BuiltinRuleId::PreReorderCommonSubplans
+        } else {
+            BuiltinRuleId::CommonSubplans
+        })
     }
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        optimize_common_subplans(plan, None, false)
-    }
-    fn optimize_with_stats(
+
+    fn optimize_with_memo_id(
         &self,
         plan: LogicalPlan,
+        _root_id: PlanId,
         stats: Option<&dyn StatisticsProvider>,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        optimize_common_subplans(plan, stats, false)
+        _memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
+        let (plan, changed) = optimize_common_subplans(plan, stats, !self.pre_reorder)?;
+        Ok((plan, changed, None))
     }
 }

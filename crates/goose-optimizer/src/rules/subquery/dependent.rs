@@ -37,9 +37,9 @@ use super::Pulled;
 use super::Rewrite;
 use super::conditional;
 use super::has_parent_reference;
-use crate::rules::bindings::resolved_col_ref;
-use crate::rules::bindings::same_physical_expr;
-use crate::rules::bindings::substitute_by_id;
+use crate::support::bindings::resolved_col_ref;
+use crate::support::bindings::same_physical_expr;
+use crate::support::bindings::substitute_by_id;
 
 pub struct DependentJoin {
     domain: LogicalPlan,

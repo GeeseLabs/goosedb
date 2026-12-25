@@ -18,20 +18,22 @@
 //! `HashLayout` / exchange cost awareness.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use goose_ir::LogicalPlan;
+use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::RowEstimate;
-use goose_ir::stats::combine_conjunctive_selectivities;
 
 use super::Context;
 use super::EquiEdge;
 use super::JoinTree;
 use super::PairPricing;
+use super::SubsetPricingInput;
 use super::join_step_work;
 use super::partitioned;
 use super::price_join_pairs;
+use super::price_subset_mask_rows;
 use super::price_subsets_with_residuals;
-use crate::cardinality::CardinalityEstimate;
 
 /// Maximum active nodes handled by the bitmask IDP loop (`u64` bitmask).
 const MAX_IDP_LEAVES: usize = 64;
@@ -71,59 +73,16 @@ fn estimate_subset_rows(
         orig_union |= active[i].orig_mask;
         cur &= cur - 1;
     }
-
-    let mut base = 1.0_f64;
-    let mut sel = 1.0_f64;
-    let mut u = orig_union;
-    while u != 0 {
-        let i = u.trailing_zeros() as usize;
-        let est = orig_ests[i];
-        base = base.max(est.base_rows);
-        sel *= (est.est_rows / est.base_rows.max(1.0)).clamp(1e-6, 1.0);
-        u &= u - 1;
-    }
-
-    let leaf_count = orig_union.count_ones() as usize;
-    let internal = orig_edges
-        .iter()
-        .filter(|e| {
-            orig_union & (1u64 << e.left_leaf) != 0 && orig_union & (1u64 << e.right_leaf) != 0
-        })
-        .count();
-    let extra = internal.saturating_sub(leaf_count.saturating_sub(1));
-
-    for pf in &pricing.factors {
-        let pair_mask = (1u64 << pf.edge.left_leaf) | (1u64 << pf.edge.right_leaf);
-        if (orig_union & pair_mask) == pair_mask {
-            sel *= pf.factor;
-        }
-    }
-
-    let mut res_sels: Vec<f64> = orig_residuals
-        .iter()
-        .filter(|&&(rmask, _)| rmask != 0 && (orig_union & rmask) == rmask)
-        .map(|&(_, s)| s)
-        .collect();
-    let residual_factor = if res_sels.is_empty() {
-        1.0
-    } else {
-        combine_conjunctive_selectivities(&mut res_sels)
+    let mut closed_pairs = Vec::new();
+    let input = SubsetPricingInput {
+        ests: orig_ests,
+        edges: orig_edges,
+        pricing,
+        residuals: orig_residuals,
+        check_cycles: false,
+        track_priced_keys: false,
     };
-
-    let point =
-        (base * sel * crate::cardinality::extra_key_selectivity(extra) * residual_factor).max(1.0);
-
-    // Respect high-risk fanout estimates when pricing unknown M:N joins.
-    pricing.risks.iter().fold(point, |largest, risk| {
-        if (orig_union & risk.pair) == risk.pair {
-            largest.max(goose_ir::stats::cardinality::price_join_uncertainty(
-                point,
-                std::iter::once(risk.estimate),
-            ))
-        } else {
-            largest
-        }
-    })
+    price_subset_mask_rows(orig_union, &input, &mut closed_pairs).rows
 }
 
 fn enumerate_connected_subsets(adj: &[u64], max_k: usize) -> Vec<Vec<u64>> {
@@ -197,30 +156,8 @@ fn distributed_step_exchange(
     }
     let l_bytes = (l_rows * l_width as f64).ceil() as u64;
     let r_bytes = (r_rows * r_width as f64).ceil() as u64;
-    let repart = goose_ir::stats::repartition_exchange_cost(
-        l_bytes.saturating_add(r_bytes),
-        pool.broadcast_threshold,
-        pool.workers,
-    );
-    let r_bcast = goose_ir::stats::broadcast_exchange_cost(
-        r_bytes,
-        l_bytes,
-        Some(repart),
-        pool.broadcast_threshold,
-        pool.workers,
-    );
-    let l_bcast = goose_ir::stats::broadcast_exchange_cost(
-        l_bytes,
-        r_bytes,
-        Some(repart),
-        pool.broadcast_threshold,
-        pool.workers,
-    );
-    [Some(repart), r_bcast, l_bcast]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(repart) as f64
+    pool.choose_exchange(l_bytes, r_bytes, false, false, true, false)
+        .1 as f64
 }
 
 /// Build a bushy, NDV-aware, layout-aware join tree for large connected components (`> 12` tables)
@@ -370,7 +307,6 @@ pub(crate) fn idp_tree(
             return super::greedy_tree(ests, edges, cx.trace);
         };
         if let Some(out) = cx.trace {
-            use std::fmt::Write;
             writeln!(
                 out.borrow_mut().text,
                 "idp step={step_num} contracted_size={chosen_size} cost={chosen_cost} rows={chosen_rows}"
@@ -445,25 +381,12 @@ pub(crate) fn idp_tree(
     }
 
     let super_ests: Vec<CardinalityEstimate> = active.iter().map(|a| a.est).collect();
-    let super_residuals: Vec<(usize, f64)> = residuals
-        .iter()
-        .filter_map(|&(orig_rmask, sel)| {
-            let mut smask = 0usize;
-            for (i, node) in active.iter().enumerate() {
-                if (node.orig_mask & orig_rmask) != 0 {
-                    smask |= 1usize << i;
-                }
-            }
-            (smask.count_ones() >= 2).then_some((smask, sel))
-        })
-        .collect();
-
     let (neighbors, mut rows, _) = price_subsets_with_residuals(
         &super_ests,
         &super_edges,
         &PairPricing::default(),
         None,
-        &super_residuals,
+        &[],
     );
     // Refine exact subset rows using the original full NDV `pricing` and `orig_residuals`.
     for (set, slot) in rows.iter_mut().enumerate().take(1usize << m).skip(1) {

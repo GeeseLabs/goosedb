@@ -35,9 +35,9 @@ use goose_ir::next_column_id;
 use goose_ir::sum;
 use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
+use goose_optimizer::rules::JoinReductions;
+use goose_optimizer::rules::MergeSameTableAggregates;
 use goose_optimizer::rules::SubqueryDecorrelation;
-use goose_optimizer::rules::fuse_aggregates::MergeSameTableAggregates;
-use goose_optimizer::rules::join_reductions::JoinReductions;
 use goose_optimizer::verify::Phase;
 use goose_optimizer::verify::verify_plan;
 
@@ -105,7 +105,9 @@ fn grouped_membership_rewrites_with_distinct_column_ids_and_is_idempotent() {
 
     verify_plan(&outer, Phase::Bound).unwrap();
 
-    let result = Optimizer::new().optimize_with_trace(outer).unwrap();
+    let result = Optimizer::new()
+        .optimize_with_trace_and_stats(outer, None)
+        .unwrap();
     assert!(
         result
             .trace

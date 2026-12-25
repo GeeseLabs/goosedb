@@ -14,6 +14,9 @@
 
 //! Scalar aggregate branches over the same scan each contribute exactly one row.
 //! Share the scan while preserving the three-valued selection on each argument.
+use std::collections::HashMap;
+use std::collections::HashSet;
+
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -35,26 +38,26 @@ use goose_ir::memo::ScopeId;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up_opt;
-use goose_ir::transform_plan_down_infallible;
 
-use super::bindings::ExprKey;
-use super::bindings::resolved_col_ref;
-use super::bindings::same_in_schema;
-use super::bindings::slot;
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
+use crate::support::bindings::ExprKey;
+use crate::support::bindings::canonical;
+use crate::support::bindings::map_columns;
+use crate::support::bindings::resolved_col_ref;
+use crate::support::bindings::same_in_schema;
+use crate::support::bindings::slot;
 
 pub struct MergeSameTableAggregates;
 impl OptimizerRule for MergeSameTableAggregates {
     fn name(&self) -> &'static str {
         "MergeSameTableAggregates"
     }
-    fn optimize(&self, p: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
-        let r = transform_plan_down_infallible(p, &mut |p| match fuse(&p) {
-            Some(plan) => Transformed::yes(plan),
-            None => Transformed::no(p),
-        });
-        Ok((r.data, r.transformed))
+
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::MergeSameTableAggregates)
     }
+
     fn optimize_with_memo_id(
         &self,
         plan: LogicalPlan,
@@ -139,31 +142,8 @@ fn plain(e: &Expr, schema: &Schema) -> Option<Expr> {
     })
     .map(|v| v.data)
 }
-fn branch(mut p: &LogicalPlan) -> Option<Branch> {
-    let mut probe = p;
-    while let LogicalPlan::Project { input, .. } = probe {
-        probe = input;
-    }
-    if !matches!(
-        probe,
-        LogicalPlan::Aggregate {
-            group_exprs,
-            grouping_sets,
-            default_groups,
-            ..
-        } if group_exprs.is_empty() && grouping_sets.is_empty() && default_groups.is_empty()
-    ) {
-        return None;
-    }
-    let mut outputs: Vec<usize> = (0..p.schema_ref().len()).collect();
-    while let LogicalPlan::Project { input, exprs, .. } = p {
-        let schema = input.schema();
-        outputs = outputs
-            .iter()
-            .map(|&i| slot(exprs.get(i)?, &schema))
-            .collect::<Option<_>>()?;
-        p = input;
-    }
+fn branch(p: &LogicalPlan) -> Option<Branch> {
+    let (p, outputs) = crate::support::bindings::peel_column_projects(p)?;
     let LogicalPlan::Aggregate {
         input,
         group_exprs,
@@ -197,7 +177,7 @@ fn branch(mut p: &LogicalPlan) -> Option<Branch> {
     let mut all = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for p in predicates.into_iter().rev() {
-        if !super::bindings::total(&p, &schema) {
+        if !crate::support::bindings::total(&p, &schema) {
             return None;
         }
         if seen.insert(ExprKey::new(&p, &schema)?) {
@@ -236,11 +216,6 @@ fn branch(mut p: &LogicalPlan) -> Option<Branch> {
     })
 }
 fn fuse(plan: &LogicalPlan) -> Option<LogicalPlan> {
-    use std::collections::HashMap;
-    use std::collections::HashSet;
-
-    use super::bindings::canonical;
-    use super::bindings::map_columns;
     fn scalar(p: &LogicalPlan) -> bool {
         match p {
             LogicalPlan::Aggregate {

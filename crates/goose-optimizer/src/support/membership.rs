@@ -21,13 +21,13 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::col_ref;
+use goose_ir::stats::cardinality::estimate_cardinality;
 
 use super::bindings::column_at;
 use super::bindings::column_id;
 use super::bindings::map_columns;
 use super::bindings::slot;
 use super::bindings::total;
-use crate::cardinality::estimate_cardinality;
 
 fn inner_first(
     probe: &LogicalPlan,

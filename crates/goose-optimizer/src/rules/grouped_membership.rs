@@ -23,31 +23,11 @@ use goose_ir::TableScanSpec;
 use goose_ir::col_ref;
 use goose_ir::sum;
 
-use super::bindings::slot;
-
-/// Resolve positional output lineage through projections containing only column reads.
-fn columns(mut p: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize>)> {
-    let mut cols: Vec<_> = (0..p.schema().len()).collect();
-    loop {
-        match p {
-            LogicalPlan::Project { input, exprs, .. } => {
-                let schema = input.schema();
-                let mapped = exprs
-                    .iter()
-                    .map(|e| slot(e, &schema))
-                    .collect::<Option<Vec<_>>>()?;
-                for c in &mut cols {
-                    *c = *mapped.get(*c)?;
-                }
-                p = input;
-            }
-            _ => return Some((p, cols)),
-        }
-    }
-}
+use crate::support::bindings::peel_column_projects;
+use crate::support::bindings::slot;
 
 fn scan_columns(plan: &LogicalPlan) -> Option<(&TableScanSpec, Vec<usize>)> {
-    let (base, mut cols) = columns(plan)?;
+    let (base, mut cols) = peel_column_projects(plan)?;
     let LogicalPlan::TableScan(scan) = base else {
         return None;
     };
@@ -77,7 +57,7 @@ fn equijoin(plan: &LogicalPlan, kind: JoinType) -> Option<Equijoin<'_>> {
             kind: goose_ir::JoinKind::Regular(join_type),
             ..
         } if *join_type == kind => {
-            let (on, None) = super::bindings::split_join_condition_infallible(
+            let (on, None) = crate::support::bindings::split_join_condition_infallible(
                 condition.as_ref(),
                 &left.schema_ref(),
                 &right.schema_ref(),
@@ -109,14 +89,26 @@ impl crate::OptimizerRule for GroupedMembership {
     fn name(&self) -> &'static str {
         "GroupedMembership"
     }
-    fn optimize(&self, p: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+
+    fn builtin_id(&self) -> Option<crate::BuiltinRuleId> {
+        Some(crate::BuiltinRuleId::GroupedMembership)
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        p: LogicalPlan,
+        root_id: goose_ir::memo::PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        _memo: &mut goose_ir::memo::PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<goose_ir::memo::PlanId>), goose_ir::IrError> {
         let result = goose_ir::transform_plan_up(p, &mut |node| {
             Ok(match reuse(&node) {
                 Some(new) => goose_ir::Transformed::yes(new),
                 None => goose_ir::Transformed::no(node),
             })
         })?;
-        Ok((result.data, result.transformed))
+        let out_id = (!result.transformed).then_some(root_id);
+        Ok((result.data, result.transformed, out_id))
     }
 }
 
@@ -140,7 +132,7 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
     {
         return None;
     }
-    let (root, output) = columns(input)?;
+    let (root, output) = peel_column_projects(input)?;
     let Equijoin { left, right, on } = equijoin(root, JoinType::Inner)?;
     for (fact, members, reverse) in [(left, right, false), (right, left, true)] {
         let Some(Equijoin {
@@ -151,7 +143,7 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
         else {
             continue;
         };
-        let (grouped, member_cols) = columns(membership)?;
+        let (grouped, member_cols) = peel_column_projects(membership)?;
         let LogicalPlan::Filter {
             input: reduced,
             predicate,

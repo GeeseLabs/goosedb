@@ -1,0 +1,46 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Aggregate: groupBy=[[f_grp, d_val]], aggr=[[]]
+│ facts: unique=[(f_grp, d_val)]
+└─ Join (Inner): on=[f_key = d_key]
+   │ facts: not_null=[f_key, d_key], equiv=[[f_key, d_key]]
+   ├─ TableScan: fact projection=[*]
+   └─ TableScan: dim projection=[*]
+
+== Optimization Passes ==
+[post-layout iter 2] EagerDistinctPushdown (APPLIED) [verify: ok]
+Aggregate: groupBy=[[f_grp, d_val]], aggr=[[]]
+│ facts: unique=[(f_grp, d_val)]
+└─ Project: [f_grp, d_val]
+   └─ Join (Inner): on=[f_key = d_key]
+      │ facts: not_null=[f_key, d_key], equiv=[[f_key, d_key]]
+      ├─ Aggregate: groupBy=[[f_key, f_grp]], aggr=[[]]
+      │  │ facts: unique=[(f_key, f_grp)]
+      │  └─ TableScan: fact projection=[*]
+      └─ TableScan: dim projection=[*]
+
+== Join Search Trace ==
+join component=0 path=two-table leaves=2
+leaf id=0 table=fact base=1000000 rows=1000000 base_evidence=exact(catalog):point=1000000 rows_evidence=exact(catalog):point=1000000
+leaf id=1 table=dim base=10000 rows=10000 base_evidence=exact(catalog):point=10000 rows_evidence=exact(catalog):point=10000
+edge left=0 right=1 keys=f_key=d_key
+chosen tree=(0,1)
+join component=0 path=two-table leaves=2
+leaf id=0 table=<subplan> base=1000000 rows=10000 base_evidence=exact(catalog):point=1000000 rows_evidence=derived:point=10000(unspecified):hi=1000000(bound:groups-by-source-rows)
+leaf id=1 table=dim base=10000 rows=10000 base_evidence=exact(catalog):point=10000 rows_evidence=exact(catalog):point=10000
+edge left=0 right=1 keys=f_key=d_key
+chosen tree=(0,1)
+
+== Final Logical Plan == [verify: ok]
+Aggregate: groupBy=[[f_grp, d_val]], aggr=[[]]
+│ facts: unique=[(f_grp, d_val)]
+└─ Project: [f_grp, d_val]
+   └─ Join (Inner): on=[f_key = d_key]
+      │ facts: not_null=[f_key, d_key], equiv=[[f_key, d_key]]
+      ├─ Aggregate: groupBy=[[f_key, f_grp]], aggr=[[]]
+      │  │ facts: unique=[(f_key, f_grp)]
+      │  └─ TableScan: fact projection=[*]
+      └─ TableScan: dim projection=[*]

@@ -22,9 +22,9 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
-use goose_ir::properties::column_slot;
 
 use super::bindings::column_at;
+use super::bindings::map_columns;
 use super::bindings::slot;
 use super::bindings::total;
 
@@ -35,23 +35,46 @@ pub fn strict(e: &Expr, s: &dyn Fn(&Expr) -> bool) -> bool {
         Expr::InList { expr, list, .. } => !list.is_empty() && strict(expr, s),
         // A NULL bound can be masked by FALSE on the other comparison.
         Expr::Between { expr, .. } => strict(expr, s),
-        Expr::ScalarFunction { func, args, .. } => {
-            use ScalarFunc::*;
-            match func {
-                Coalesce => args
-                    .iter()
-                    .all(|arg| matches!(arg, Expr::Literal(v) if v.is_null()) || strict(arg, s)),
-                // The binary || operator binds to ConcatStrict. CONCAT skips NULLs.
-                ConcatStrict | Like | Lower | Upper | Trim | Ltrim | Rtrim | Substring
-                | StartsWith | EndsWith | Contains | Length | Replace | SplitPart
-                | RegexpMatches | RegexpExtract | DateTrunc | DatePart | ExtractYear
-                | ExtractMonth | ExtractDay | ExtractEpoch | Abs | Ceil | Floor | Round | Sqrt
-                | Ln | Log10 | Exp | Power | JsonExtractScalar | JsonExtract => {
-                    args.iter().any(|arg| strict(arg, s))
-                }
-                _ => false,
-            }
-        }
+        Expr::ScalarFunction { func, args, .. } => match func {
+            ScalarFunc::Coalesce => args
+                .iter()
+                .all(|arg| matches!(arg, Expr::Literal(v) if v.is_null()) || strict(arg, s)),
+            // The binary || operator binds to ConcatStrict. CONCAT skips NULLs.
+            ScalarFunc::ConcatStrict
+            | ScalarFunc::Like
+            | ScalarFunc::Lower
+            | ScalarFunc::Upper
+            | ScalarFunc::Trim
+            | ScalarFunc::Ltrim
+            | ScalarFunc::Rtrim
+            | ScalarFunc::Substring
+            | ScalarFunc::StartsWith
+            | ScalarFunc::EndsWith
+            | ScalarFunc::Contains
+            | ScalarFunc::Length
+            | ScalarFunc::Replace
+            | ScalarFunc::SplitPart
+            | ScalarFunc::RegexpMatches
+            | ScalarFunc::RegexpExtract
+            | ScalarFunc::DateTrunc
+            | ScalarFunc::DatePart
+            | ScalarFunc::ExtractYear
+            | ScalarFunc::ExtractMonth
+            | ScalarFunc::ExtractDay
+            | ScalarFunc::ExtractEpoch
+            | ScalarFunc::Abs
+            | ScalarFunc::Ceil
+            | ScalarFunc::Floor
+            | ScalarFunc::Round
+            | ScalarFunc::Sqrt
+            | ScalarFunc::Ln
+            | ScalarFunc::Log10
+            | ScalarFunc::Exp
+            | ScalarFunc::Power
+            | ScalarFunc::JsonExtractScalar
+            | ScalarFunc::JsonExtract => args.iter().any(|arg| strict(arg, s)),
+            _ => false,
+        },
         Expr::TryCast { expr, .. } | Expr::Cast { expr, .. } | Expr::UnaryExpr { expr, .. } => {
             strict(expr, s)
         }
@@ -129,7 +152,7 @@ pub fn rejects(e: &Expr, s: &dyn Fn(&Expr) -> bool) -> bool {
 
 /// Resolve output slots positionally. An alias can change every ID and name,
 /// while a column projection can also reorder, duplicate or omit slots.
-pub fn projected_join(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize>)> {
+pub fn projected_join(plan: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize>)> {
     if !matches!(
         plan,
         LogicalPlan::Join {
@@ -139,31 +162,15 @@ pub fn projected_join(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize
     ) {
         return None;
     }
-    let mut slots: Vec<_> = (0..plan.schema_ref().len()).collect();
-    loop {
-        match plan {
-            LogicalPlan::Project {
-                input,
-                exprs,
-                schema,
-            } if exprs.len() == schema.len() => {
-                let source = input.schema_ref();
-                let step = exprs
-                    .iter()
-                    .map(|e| column_slot(e, &source))
-                    .collect::<Option<Vec<_>>>()?;
-                for i in &mut slots {
-                    *i = step[*i];
-                }
-                plan = input;
-            }
-            LogicalPlan::Join {
-                kind: goose_ir::JoinKind::Regular(_),
-                ..
-            } => return Some((plan, slots)),
-            _ => return None,
+    let (base, slots) = super::bindings::peel_column_projects(plan)?;
+    matches!(
+        base,
+        LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Regular(_),
+            ..
         }
-    }
+    )
+    .then_some((base, slots))
 }
 
 // Removing a padded row skips evaluation of the whole predicate, including
@@ -218,11 +225,7 @@ fn strengthen<'a>(
         return false;
     }
     let (ls, rs) = (left.schema_ref(), right.schema_ref());
-    if schema.len() != ls.len() + rs.len()
-        || ls
-            .fields
-            .iter()
-            .any(|f| rs.index_of_id(f.column_id()).is_some())
+    if schema.len() != ls.len() + rs.len() || !super::bindings::schemas_disjoint_bound_ids(&ls, &rs)
     {
         return false;
     }
@@ -375,8 +378,6 @@ fn push_inner_below_left_side(
     condition: Option<&Expr>,
     schema: &Schema,
 ) -> Option<LogicalPlan> {
-    use super::bindings::map_columns;
-
     let ProjectedLeft {
         a,
         b,

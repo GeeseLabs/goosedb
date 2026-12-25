@@ -1289,7 +1289,7 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
         .unwrap()
         .optimized_plan()
         .unwrap();
-    let est = goose_optimizer::cardinality::estimate_cardinality(&opt_cte_join, Some(&ctx));
+    let est = goose_ir::stats::cardinality::estimate_cardinality(&opt_cte_join, Some(&ctx));
     assert!(est.est_rows.is_finite());
     assert_eq!(
         collect_formatted(&ctx, cte_join_sql),

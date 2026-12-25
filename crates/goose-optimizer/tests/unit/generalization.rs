@@ -59,7 +59,7 @@ fn existential_inequalities_preserve_composite_domains_and_observable_pairs() {
             Some(binary(col("lv"), op, col("rv")).and(col("rn").gt(lit(1i64)))),
         );
         let distinct = LogicalPlan::distinct;
-        let rule = existential::ExistentialSelfJoin;
+        let rule = ExistentialSelfJoin;
         let (keys, changed) = rule
             .optimize(distinct(project(pairs.clone(), vec![col("rk"), col("ln")])))
             .unwrap();
@@ -115,9 +115,7 @@ fn aggregate_fusion_collects_bushy_joined_sources_across_other_leaves() {
         cross(scan("more", &["w"]), b),
     );
     let original = tree.schema();
-    let (result, changed) = fuse_aggregates::MergeSameTableAggregates
-        .optimize(tree)
-        .unwrap();
+    let (result, changed) = MergeSameTableAggregates.optimize(tree).unwrap();
     assert!(changed);
     assert_eq!(original, result.schema());
     assert_eq!(
@@ -169,9 +167,7 @@ fn aggregate_fusion_factors_common_conjuncts_and_preserves_partial_overlap() {
     );
     let cross = |l, r| join(l, r, JoinType::Cross, vec![], None);
     let tree = cross(cross(a, b), c);
-    let (result, changed) = fuse_aggregates::MergeSameTableAggregates
-        .optimize(tree)
-        .unwrap();
+    let (result, changed) = MergeSameTableAggregates.optimize(tree).unwrap();
     assert!(changed);
     assert_eq!(
         count_nodes(
@@ -342,7 +338,7 @@ fn shared_windows_and_sets_bind_self_join_columns_by_position() {
     assert_eq!(bindings::canonical(&a), bindings::canonical(&b));
     assert_ne!(bindings::canonical(&a), bindings::canonical(&opposite));
     let schema = a.schema();
-    let (m, changed) = common_subplans::CommonSubplans
+    let (m, changed) = CommonSubplans::new()
         .optimize(LogicalPlan::Union {
             inputs: vec![a, b],
             schema,
@@ -381,7 +377,7 @@ fn anti_moves_through_computed_projection_to_owning_input_and_stabilizes() {
         vec![(col("k"), col("b"))],
         None,
     );
-    let rule = join_reductions::JoinReductions;
+    let rule = JoinReductions;
     let (out, changed) = rule.optimize(tree).unwrap();
     assert!(changed);
     let LogicalPlan::Project { input, .. } = &out else {
@@ -467,7 +463,7 @@ fn shared_cte_filters_translate_alias_project_and_stacked_restrictions() {
             schema,
         }),
     };
-    let (next, changed) = cte::SharedCteFilters.optimize(root).unwrap();
+    let (next, changed) = SharedCteFilters.optimize(root).unwrap();
     assert!(changed);
     let LogicalPlan::WithCtes { ctes, .. } = &next else {
         panic!("with_ctes")
@@ -596,7 +592,7 @@ fn sparse_unfiltered_anti_build_allows_the_selective_inner_join_first() {
         vec![(col("probe"), col("allowed"))],
         None,
     );
-    let rule = join_reductions::JoinReductions;
+    let rule = JoinReductions;
     let (next, changed) = rule
         .optimize(goose_ir::test_support::bind_test_plan(tree))
         .unwrap();
@@ -787,9 +783,7 @@ fn unused_outer_join_requires_proof_on_every_fanout_path() {
                 None,
             );
             let query = project(outer, vec![col("a")]);
-            let (plan, _) = projection_pruning::ProjectionPruning
-                .optimize(query)
-                .unwrap();
+            let (plan, _) = ProjectionPruning::new().optimize(query).unwrap();
             assert_eq!(
                 count_nodes(&plan, |p| matches!(p, LogicalPlan::Join { .. })),
                 if one_build { 0 } else { 2 },

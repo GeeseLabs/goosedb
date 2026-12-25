@@ -16,9 +16,12 @@
 use std::borrow::Borrow;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
 use goose_ir::Expr;
+use goose_ir::JoinKind;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -27,12 +30,15 @@ use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::col_with_id;
 use goose_ir::combine_conjunction;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::physical_expr_eq;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::transform_expr_up_infallible;
 use goose_ir::transform_expr_up_opt;
 use goose_ir::transform_plan_exprs_opt;
 
-pub(super) fn column_id(e: &Expr) -> Option<ColumnId> {
+pub(crate) fn column_id(e: &Expr) -> Option<ColumnId> {
     if let Expr::Column { id, .. } = e
         && id.is_bound()
     {
@@ -42,7 +48,222 @@ pub(super) fn column_id(e: &Expr) -> Option<ColumnId> {
     }
 }
 
-pub(super) fn expr_has_subquery_or_outer(expr: &Expr) -> bool {
+/// Returns `true` when `node` carries no non-trivial scalar expressions that
+/// expression-only rules (`Canonicalize`, `ConstantFolding`) could simplify.
+pub(crate) fn skip_trivial_expr_node(node: &LogicalPlan) -> bool {
+    matches!(
+        node,
+        LogicalPlan::Limit { .. }
+            | LogicalPlan::WithCtes { .. }
+            | LogicalPlan::CteRef { .. }
+            | LogicalPlan::Union { .. }
+            | LogicalPlan::Values { .. }
+    ) || matches!(
+        node,
+        LogicalPlan::Join {
+            kind: JoinKind::Regular(_),
+            condition: None,
+            ..
+        }
+    ) || matches!(
+        node,
+        LogicalPlan::Project { exprs, .. }
+            if exprs
+                .iter()
+                .all(|e| matches!(e, Expr::Column { .. } | Expr::Literal(_)))
+    ) || matches!(
+        node,
+        LogicalPlan::Sort { exprs, .. }
+            if exprs
+                .iter()
+                .all(|s| matches!(&s.expr, Expr::Column { .. } | Expr::Literal(_)))
+    )
+}
+
+/// Resolves the input schema against which `node`'s own expressions bind using cached
+/// memo schemas on `node_id` and `child_ids`, avoiding redundant schema merges.
+pub(crate) fn memo_node_expr_schema(
+    node: &LogicalPlan,
+    node_id: PlanId,
+    child_ids: &[PlanId],
+    memo: &PlanMemo,
+) -> Arc<Schema> {
+    match node {
+        LogicalPlan::Join { .. } => {
+            let ls = memo.schema_of(child_ids[0]);
+            let rs = memo.schema_of(child_ids[1]);
+            let js = memo.schema_of(node_id);
+            if js.len() == ls.len() + rs.len()
+                && js.fields[..ls.len()] == ls.fields
+                && js.fields[ls.len()..] == rs.fields
+            {
+                js
+            } else {
+                Arc::new(ls.merge(&rs))
+            }
+        }
+        LogicalPlan::TableScan(_) => memo.schema_of(node_id),
+        _ if child_ids.len() == 1 => memo.schema_of(child_ids[0]),
+        _ => Arc::new(node.schema()),
+    }
+}
+
+/// Returns `true` when `value` is within the string/variant byte bound permitted for constant
+/// folding.
+pub(crate) fn is_small_literal(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::Utf8(text) => text.len() <= goose_function::MAX_STRING_BYTES,
+        ScalarValue::Variant(value) => value.as_bytes().len() <= goose_function::MAX_STRING_BYTES,
+        _ => true,
+    }
+}
+
+/// Visits every leaf conjunct of an `AND` tree in left-to-right order,
+/// short-circuiting as soon as `visit` returns `false`.
+#[stacksafe::stacksafe]
+pub(crate) fn all_conjuncts_ref<'a>(
+    expr: &'a Expr,
+    visit: &mut impl FnMut(&'a Expr) -> bool,
+) -> bool {
+    if let Expr::BinaryExpr {
+        left,
+        op: BinaryOp::And,
+        right,
+        ..
+    } = expr
+    {
+        all_conjuncts_ref(left, visit) && all_conjuncts_ref(right, visit)
+    } else {
+        visit(expr)
+    }
+}
+
+/// Visits every leaf conjunct of an `AND` tree in left-to-right order without cloning.
+pub(crate) fn for_each_conjunct_ref<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr)) {
+    all_conjuncts_ref(expr, &mut |part| {
+        visit(part);
+        true
+    });
+}
+
+/// Returns `true` when `plan` is a pure grouping `Aggregate` with non-empty `group_exprs`
+/// and no aggregate expressions, grouping sets, or default groups.
+pub(crate) fn is_grouping_only_aggregate(plan: &LogicalPlan) -> bool {
+    matches!(
+        plan,
+        LogicalPlan::Aggregate {
+            group_exprs,
+            grouping_sets,
+            aggr_exprs,
+            default_groups,
+            ..
+        } if !group_exprs.is_empty()
+            && grouping_sets.is_empty()
+            && aggr_exprs.is_empty()
+            && default_groups.is_empty()
+    )
+}
+
+/// Returns `true` when `plan` is a pure grouping `Aggregate` whose `group_exprs` resolve
+/// positionally `0..input.schema().len()` in order (row-level deduplication, independent of
+/// output field names/qualifiers).
+pub(crate) fn is_positional_distinct_aggregate(plan: &LogicalPlan) -> bool {
+    let LogicalPlan::Aggregate {
+        input,
+        group_exprs,
+        schema,
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    if !is_grouping_only_aggregate(plan) {
+        return false;
+    }
+    let input_schema = input.schema_ref();
+    if group_exprs.len() != input_schema.len() || schema.len() != input_schema.len() {
+        return false;
+    }
+    group_exprs.iter().enumerate().all(|(i, expr)| {
+        matches!(
+            expr,
+            Expr::Column {
+                id,
+                name,
+                qualifier,
+                ..
+            } if input_schema.resolve_column(*id, qualifier.as_deref(), name) == Some(i)
+        )
+    })
+}
+
+/// Returns `true` when every field in `schema` has a unique, bound [`ColumnId`].
+pub(crate) fn has_unique_bound_ids(schema: &Schema) -> bool {
+    schema
+        .fields
+        .iter()
+        .enumerate()
+        .all(|(i, f)| f.column_id().is_bound() && schema.index_of_id(f.column_id()) == Some(i))
+}
+
+/// Returns `true` when `left` and `right` share no bound [`ColumnId`].
+pub(crate) fn schemas_disjoint_bound_ids(left: &Schema, right: &Schema) -> bool {
+    left.fields
+        .iter()
+        .all(|f| !f.column_id().is_bound() || right.index_of_id(f.column_id()).is_none())
+}
+
+/// Returns `true` when the right side of a join with `kind` and `condition` is
+/// insensitive to duplicate rows (semi/anti/mark joins with deterministic predicates).
+pub(crate) fn is_duplicate_insensitive_join_right(
+    kind: &goose_ir::JoinKind,
+    condition: Option<&Expr>,
+) -> bool {
+    if !condition.is_none_or(Expr::is_deterministic_scalar) {
+        return false;
+    }
+    match kind {
+        goose_ir::JoinKind::Regular(
+            goose_ir::JoinType::LeftSemi
+            | goose_ir::JoinType::LeftAnti
+            | goose_ir::JoinType::LeftMark
+            | goose_ir::JoinType::LeftMarkIn,
+        ) => true,
+        goose_ir::JoinKind::MarkIn(spec) => {
+            spec.left_expr.is_deterministic_scalar() && spec.right_expr.is_deterministic_scalar()
+        }
+        _ => false,
+    }
+}
+
+/// Peels any stack of column-only `Project`s over `plan`, returning the underlying plan
+/// and the composed positional map from output slots to slots of that underlying plan.
+/// Returns `None` if a `Project` contains a non-column expression or an unresolvable column.
+pub(crate) fn peel_column_projects(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize>)> {
+    let mut slots: Vec<usize> = (0..plan.schema_ref().len()).collect();
+    while let LogicalPlan::Project {
+        input,
+        exprs,
+        schema,
+    } = plan
+    {
+        if exprs.len() != schema.len() {
+            return None;
+        }
+        let source = input.schema_ref();
+        let step = exprs
+            .iter()
+            .map(|e| goose_ir::properties::column_slot(e, &source))
+            .collect::<Option<Vec<_>>>()?;
+        for i in &mut slots {
+            *i = step[*i];
+        }
+        plan = input;
+    }
+    Some((plan, slots))
+}
+
+pub(crate) fn expr_has_subquery_or_outer(expr: &Expr) -> bool {
     expr.any_expr(&mut |node| {
         matches!(
             node,
@@ -54,7 +275,7 @@ pub(super) fn expr_has_subquery_or_outer(expr: &Expr) -> bool {
     })
 }
 
-pub(super) fn wrap_filter(input: LogicalPlan, predicates: Vec<Expr>) -> LogicalPlan {
+pub(crate) fn wrap_filter(input: LogicalPlan, predicates: Vec<Expr>) -> LogicalPlan {
     match combine_conjunction(predicates) {
         Some(predicate) => LogicalPlan::Filter {
             input: Box::new(input),
@@ -64,7 +285,7 @@ pub(super) fn wrap_filter(input: LogicalPlan, predicates: Vec<Expr>) -> LogicalP
     }
 }
 
-pub(super) fn push_child_filter(child: &mut LogicalPlan, predicates: Vec<Expr>) -> bool {
+pub(crate) fn push_child_filter(child: &mut LogicalPlan, predicates: Vec<Expr>) -> bool {
     let Some(predicate) = combine_conjunction(predicates) else {
         return false;
     };
@@ -76,7 +297,30 @@ pub(super) fn push_child_filter(child: &mut LogicalPlan, predicates: Vec<Expr>) 
     true
 }
 
-pub(super) fn substitute_by_id(expr: Expr, replacements: &HashMap<ColumnId, Expr>) -> Expr {
+/// Rebinds bound column references in `expr` using `map_id`, returning `(new_id, new_qualifier)`.
+/// When `new_qualifier` is `Some(q)`, updates `qualifier` only if the column already carried one.
+pub(crate) fn rebind_expr_ids(
+    expr: &mut Expr,
+    mut map_id: impl FnMut(ColumnId) -> Option<(ColumnId, Option<Option<String>>)>,
+) {
+    *expr = transform_expr_up_infallible(expr.take(), &mut |mut e| {
+        if let Expr::Column { id, qualifier, .. } = &mut e
+            && let Some((new_id, new_qual)) = map_id(*id)
+        {
+            *id = new_id;
+            if let Some(q) = new_qual
+                && qualifier.is_some()
+            {
+                *qualifier = q;
+            }
+            return Transformed::yes(e);
+        }
+        Transformed::no(e)
+    })
+    .data;
+}
+
+pub(crate) fn substitute_by_id(expr: Expr, replacements: &HashMap<ColumnId, Expr>) -> Expr {
     if replacements.is_empty() {
         return expr;
     }
@@ -99,7 +343,7 @@ std::thread_local! {
     pub static TEST_SLOT_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(super) fn count_slot_fields(_n: usize) {
+pub(crate) fn count_slot_fields(_n: usize) {
     #[cfg(feature = "test-utils")]
     TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + _n);
 }
@@ -110,12 +354,12 @@ pub fn slot(e: &Expr, schema: &Schema) -> Option<usize> {
 }
 
 /// Require the bare reference to resolve back to its original slot.
-pub(super) fn column_at(schema: &Schema, i: usize) -> Option<Expr> {
+pub(crate) fn column_at(schema: &Schema, i: usize) -> Option<Expr> {
     let e = col_ref(schema.fields.get(i)?);
     (slot(&e, schema) == Some(i)).then_some(e)
 }
 
-pub(super) fn resolved_col_ref(schema: &Schema, i: usize) -> Option<Expr> {
+pub(crate) fn resolved_col_ref(schema: &Schema, i: usize) -> Option<Expr> {
     count_slot_fields(schema.len());
     goose_ir::properties::resolved_col_ref(schema, i)
 }
@@ -133,7 +377,7 @@ pub fn single_slot(expr: &Expr, resolve: impl Fn(&Expr) -> Option<usize>) -> Opt
     (!invalid).then_some(found).flatten()
 }
 
-pub(super) fn map_columns(e: &Expr, mut map: impl FnMut(&Expr) -> Option<Expr>) -> Option<Expr> {
+pub(crate) fn map_columns(e: &Expr, mut map: impl FnMut(&Expr) -> Option<Expr>) -> Option<Expr> {
     transform_expr_up_opt(e.clone(), &mut |e| match &e {
         Expr::Column { .. } => Some(Transformed::yes(map(&e)?)),
         Expr::OuterColumn { .. }
@@ -170,7 +414,7 @@ pub struct ExprKey<T: Borrow<Expr> = Expr>(T);
 impl ExprKey {
     /// Preserve original names, qualifiers, cached types and literal encodings.
     /// Non-deterministic expressions never share an equivalence key.
-    pub(super) fn unbound(e: &Expr) -> Option<Self> {
+    pub(crate) fn unbound(e: &Expr) -> Option<Self> {
         e.intrinsic_properties().can_cse().then(|| Self(e.clone()))
     }
 
@@ -181,7 +425,7 @@ impl ExprKey {
         positional_key(e, schema, 0).map(Self)
     }
 
-    pub(super) fn with_index(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<Self> {
+    pub(crate) fn with_index(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<Self> {
         if !e.intrinsic_properties().can_cse() {
             return None;
         }
@@ -194,13 +438,13 @@ impl ExprKey {
 }
 
 impl<'a> ExprKey<Cow<'a, Expr>> {
-    pub(super) fn borrowed(e: &'a Expr) -> Option<Self> {
+    pub(crate) fn borrowed(e: &'a Expr) -> Option<Self> {
         e.intrinsic_properties()
             .can_cse()
             .then_some(Self(Cow::Borrowed(e)))
     }
 
-    pub(super) fn into_owned(self) -> ExprKey<Cow<'static, Expr>> {
+    pub(crate) fn into_owned(self) -> ExprKey<Cow<'static, Expr>> {
         ExprKey(Cow::Owned(self.0.into_owned()))
     }
 }
@@ -217,67 +461,16 @@ impl<T: Borrow<Expr>> PartialEq for ExprKey<T> {
     }
 }
 
-pub(super) fn same_in_schema(a: &Expr, b: &Expr, schema: &Schema) -> bool {
+pub(crate) fn same_in_schema(a: &Expr, b: &Expr, schema: &Schema) -> bool {
     ExprKey::new(a, schema)
         .zip(ExprKey::new(b, schema))
         .is_some_and(|(a, b)| a == b)
 }
 
 /// Structural equality ignores cached types, bound names and some literal encodings.
-/// Walk equal trees in the same order to compare those details too.
+/// Delegate directly to `goose_ir::memo::physical_expr_eq` for allocation-free comparison.
 pub fn same_physical_expr(a: &Expr, b: &Expr) -> bool {
-    use ScalarValue::*;
-    if a != b {
-        return false;
-    }
-    let mut nodes = Vec::new();
-    a.any_expr(&mut |e| {
-        nodes.push(e);
-        false
-    });
-    let mut nodes = nodes.into_iter();
-    !b.any_expr(&mut |b| {
-        let a = nodes.next().unwrap();
-        a.get_type() != b.get_type()
-            || match (a, b) {
-                (
-                    Expr::Column {
-                        id,
-                        qualifier,
-                        name,
-                        ..
-                    },
-                    Expr::Column {
-                        id: i,
-                        qualifier: q,
-                        name: n,
-                        ..
-                    },
-                )
-                | (
-                    Expr::OuterColumn {
-                        id,
-                        qualifier,
-                        name,
-                        ..
-                    },
-                    Expr::OuterColumn {
-                        id: i,
-                        qualifier: q,
-                        name: n,
-                        ..
-                    },
-                ) => (id, qualifier, name) != (i, q, n),
-                (Expr::Literal(x), Expr::Literal(y)) => match (x, y) {
-                    (Float32(x), Float32(y)) => x.to_bits() != y.to_bits(),
-                    (Float64(x), Float64(y)) => x.to_bits() != y.to_bits(),
-                    (Decimal128(v, p, s), Decimal128(w, q, t)) => (v, p, s) != (w, q, t),
-                    (Variant(x), Variant(y)) => x.as_bytes() != y.as_bytes(),
-                    _ => x != y,
-                },
-                _ => false,
-            }
-    })
+    physical_expr_eq(a, b)
 }
 
 // Structural plan equality can equate different observable encodings.
@@ -290,7 +483,7 @@ fn is_repr_sensitive(v: &ScalarValue) -> bool {
     }
 }
 
-pub(super) fn canonical_expr(e: &Expr, s: &Schema) -> Option<Expr> {
+pub(crate) fn canonical_expr(e: &Expr, s: &Schema) -> Option<Expr> {
     // Positional binding already rejects nested query scopes.
     let e = positional_key(e, s, 0)?;
     transform_expr_up_opt(e, &mut |mut e| match &mut e {
@@ -308,7 +501,7 @@ fn orders_full_rows(keys: &[SortExpr], input: &Schema) -> bool {
 }
 
 /// Scan filters bind to the full input before projection.
-pub(in crate::rules) fn scan_schema(s: &goose_ir::TableScanSpec) -> Schema {
+pub(crate) fn scan_schema(s: &goose_ir::TableScanSpec) -> Schema {
     let mut full = s.schema.clone();
     for f in &mut full.fields {
         if f.qualifier.is_none() {
@@ -320,7 +513,7 @@ pub(in crate::rules) fn scan_schema(s: &goose_ir::TableScanSpec) -> Schema {
 
 /// An ID absent from a projected scan can still name a different, hidden field
 /// in the full scan. Only copy a predicate when both lookups agree.
-pub(super) fn same_scan_slots(
+pub(crate) fn same_scan_slots(
     e: &Expr,
     projected: &Schema,
     full: &Schema,
@@ -336,48 +529,49 @@ pub(super) fn same_scan_slots(
 
 /// A structural equality key only. Its columns name positions, not SQL identifiers.
 pub fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
-    use LogicalPlan::*;
     let input_schema = match p {
-        TableScan(s) if s.limit.is_none() => scan_schema(s),
-        Values { rows, .. } if rows.iter().flatten().any(is_repr_sensitive) => return None,
-        CteRef { id, schema } => {
-            let mut schema = schema.clone();
-            for (i, f) in schema.fields.iter_mut().enumerate() {
-                f.id = ColumnId((i + 1) as u32);
-                f.name.clear();
-            }
-            return Some(CteRef { id: *id, schema });
+        LogicalPlan::TableScan(s) if s.limit.is_none() => scan_schema(s),
+        LogicalPlan::Values { rows, .. } if rows.iter().flatten().any(is_repr_sensitive) => {
+            return None;
         }
-        Values { schema, rows } => {
+        LogicalPlan::CteRef { id, schema } => {
             let mut schema = schema.clone();
             for (i, f) in schema.fields.iter_mut().enumerate() {
                 f.id = ColumnId((i + 1) as u32);
                 f.name.clear();
             }
-            return Some(Values {
+            return Some(LogicalPlan::CteRef { id: *id, schema });
+        }
+        LogicalPlan::Values { schema, rows } => {
+            let mut schema = schema.clone();
+            for (i, f) in schema.fields.iter_mut().enumerate() {
+                f.id = ColumnId((i + 1) as u32);
+                f.name.clear();
+            }
+            return Some(LogicalPlan::Values {
                 schema,
                 rows: rows.clone(),
             });
         }
-        WithCtes { .. } => return None,
-        Aggregate { default_groups, .. }
+        LogicalPlan::WithCtes { .. } => return None,
+        LogicalPlan::Aggregate { default_groups, .. }
             if default_groups.iter().flatten().any(is_repr_sensitive) =>
         {
             return None;
         }
-        Limit { input, .. }
-            if matches!(&**input, Values { .. })
-                || matches!(&**input, Sort { input, exprs } if orders_full_rows(exprs, &input.schema())) =>
+        LogicalPlan::Limit { input, .. }
+            if matches!(&**input, LogicalPlan::Values { .. })
+                || matches!(&**input, LogicalPlan::Sort { input, exprs } if orders_full_rows(exprs, &input.schema())) =>
         {
             input.schema()
         }
-        Sort { input, .. } => input.schema(),
-        Filter { input, .. }
-        | Project { input, .. }
-        | Aggregate { input, .. }
-        | Window { input, .. } => input.schema(),
-        Join { left, right, .. } => left.schema().merge(&right.schema()),
-        Union { .. } => Schema::empty(),
+        LogicalPlan::Sort { input, .. } => input.schema(),
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Window { input, .. } => input.schema(),
+        LogicalPlan::Join { left, right, .. } => left.schema().merge(&right.schema()),
+        LogicalPlan::Union { .. } => Schema::empty(),
         _ => return None,
     };
     let children = p
@@ -386,11 +580,11 @@ pub fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
         .map(canonical)
         .collect::<Option<Vec<_>>>()?;
     let mut key = p.with_new_children(children).ok()?;
-    if let Join {
+    if let LogicalPlan::Join {
         kind, condition, ..
     } = &mut key
     {
-        let Join { left, right, .. } = p else {
+        let LogicalPlan::Join { left, right, .. } = p else {
             unreachable!()
         };
         let (ls, rs) = (left.schema(), right.schema());
@@ -414,18 +608,18 @@ pub fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
         })?
         .data;
     }
-    if let TableScan(s) = &mut key {
+    if let LogicalPlan::TableScan(s) = &mut key {
         for (i, f) in s.schema.fields.iter_mut().enumerate() {
             f.id = ColumnId((i + 1) as u32);
         }
         return Some(key);
     }
     let schema = match &mut key {
-        Project { schema, .. }
-        | Aggregate { schema, .. }
-        | Window { schema, .. }
-        | Join { schema, .. }
-        | Union { schema, .. } => schema,
+        LogicalPlan::Project { schema, .. }
+        | LogicalPlan::Aggregate { schema, .. }
+        | LogicalPlan::Window { schema, .. }
+        | LogicalPlan::Join { schema, .. }
+        | LogicalPlan::Union { schema, .. } => schema,
         _ => return Some(key),
     };
     for (i, f) in schema.fields.iter_mut().enumerate() {

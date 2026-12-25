@@ -34,6 +34,7 @@ use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::join_condition;
+use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::RowEstimate;
 use goose_ir::stats::combine_conjunctive_selectivities;
 use goose_ir::stats::estimate_join_cardinality_with_ndvs;
@@ -43,7 +44,6 @@ use super::Context;
 use super::join_domain;
 use super::join_step_work;
 use super::split_reorder_condition;
-use crate::cardinality::CardinalityEstimate;
 
 const MAX_HYPERGRAPH_LEAVES: usize = 12;
 
@@ -281,7 +281,7 @@ fn compute_tes(ops: &mut [CollectedOp], owners: &HashMap<ColumnId, usize>) -> bo
                     let l_assoc_ok = match (b_kind, a_kind) {
                         (HyperOp::Inner, _) => true,
                         (HyperOp::Left, HyperOp::Left) => a_cond.as_ref().is_some_and(|c| {
-                            super::super::outer::rejects(c, &|e| {
+                            crate::support::outer::rejects(c, &|e| {
                                 expr_references_mask(e, b_right, owners)
                             })
                         }),
@@ -367,84 +367,56 @@ fn equi_key_column_ids(
     (left_ids, right_ids)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Distributed step pricing evaluates input sizes, existing hash keys, join keys, and pool topology"
-)]
+struct ExchangeInput<'a> {
+    rows: f64,
+    width: usize,
+    hash_keys: &'a [ColumnId],
+    join_keys: &'a [ColumnId],
+}
+
 fn step_exchange_bytes(
-    left_rows: f64,
-    left_width: usize,
-    left_hash_keys: &[ColumnId],
-    right_rows: f64,
-    right_width: usize,
-    right_hash_keys: &[ColumnId],
-    left_join_keys: &[ColumnId],
-    right_join_keys: &[ColumnId],
+    left: ExchangeInput<'_>,
+    right: ExchangeInput<'_>,
     kind: HyperOp,
     pool: super::JoinReorder,
 ) -> (f64, Vec<ColumnId>) {
     if pool.workers <= 1 {
         return (0.0, Vec::new());
     }
-    let l_bytes = (left_rows * left_width as f64).ceil() as u64;
-    let r_bytes = (right_rows * right_width as f64).ceil() as u64;
-    let l_aligned = !left_hash_keys.is_empty()
-        && !left_join_keys.is_empty()
-        && left_join_keys.iter().any(|k| left_hash_keys.contains(k));
-    let r_aligned = !right_hash_keys.is_empty()
-        && !right_join_keys.is_empty()
-        && right_join_keys.iter().any(|k| right_hash_keys.contains(k));
-    let repart_in =
-        (if l_aligned { 0 } else { l_bytes }).saturating_add(if r_aligned { 0 } else { r_bytes });
-    let repart = goose_ir::stats::repartition_exchange_cost(
-        repart_in,
-        pool.broadcast_threshold,
-        pool.workers,
-    );
-    let r_bcast = goose_ir::stats::broadcast_exchange_cost(
-        r_bytes,
+    let l_bytes = (left.rows * left.width as f64).ceil() as u64;
+    let r_bytes = (right.rows * right.width as f64).ceil() as u64;
+    let l_aligned = !left.hash_keys.is_empty()
+        && !left.join_keys.is_empty()
+        && left.join_keys.iter().any(|k| left.hash_keys.contains(k));
+    let r_aligned = !right.hash_keys.is_empty()
+        && !right.join_keys.is_empty()
+        && right.join_keys.iter().any(|k| right.hash_keys.contains(k));
+    let (strategy, cost) = pool.choose_exchange(
         l_bytes,
-        Some(repart),
-        pool.broadcast_threshold,
-        pool.workers,
+        r_bytes,
+        l_aligned,
+        r_aligned,
+        kind == HyperOp::Inner,
+        false,
     );
-    let l_bcast = if kind == HyperOp::Inner {
-        goose_ir::stats::broadcast_exchange_cost(
-            l_bytes,
-            r_bytes,
-            Some(repart),
-            pool.broadcast_threshold,
-            pool.workers,
-        )
-    } else {
-        None
-    };
-
-    let mut best = repart;
-    let mut out_keys = if kind == HyperOp::Inner {
-        let mut keys = left_join_keys.to_vec();
-        for k in right_join_keys {
-            if !keys.contains(k) {
-                keys.push(*k);
+    let out_keys = match strategy {
+        super::ExchangeStrategy::BroadcastRight => left.hash_keys.to_vec(),
+        super::ExchangeStrategy::BroadcastLeft => right.hash_keys.to_vec(),
+        super::ExchangeStrategy::Repartition => {
+            if kind == HyperOp::Inner {
+                let mut keys = left.join_keys.to_vec();
+                for k in right.join_keys {
+                    if !keys.contains(k) {
+                        keys.push(*k);
+                    }
+                }
+                keys
+            } else {
+                left.join_keys.to_vec()
             }
         }
-        keys
-    } else {
-        left_join_keys.to_vec()
     };
-    if let Some(rb) = r_bcast
-        && rb < best
-    {
-        best = rb;
-        out_keys = left_hash_keys.to_vec();
-    }
-    if let Some(lb) = l_bcast
-        && lb < best
-    {
-        best = lb;
-        out_keys = right_hash_keys.to_vec();
-    }
-    (best as f64, out_keys)
+    (cost as f64, out_keys)
 }
 
 struct HyperCostCtx<'a, 'c, 'p, 'q> {
@@ -548,14 +520,18 @@ fn evaluate_original_cost(
         let (ljk, rjk) =
             equi_key_column_ids(op.left_leaves, &[op_idx], cost_ctx.ops, cost_ctx.owners);
         let (net, out_keys) = step_exchange_bytes(
-            lr.est_rows,
-            lw,
-            &lk,
-            rr.est_rows,
-            rw,
-            &rk,
-            &ljk,
-            &rjk,
+            ExchangeInput {
+                rows: lr.est_rows,
+                width: lw,
+                hash_keys: &lk,
+                join_keys: &ljk,
+            },
+            ExchangeInput {
+                rows: rr.est_rows,
+                width: rw,
+                hash_keys: &rk,
+                join_keys: &rjk,
+            },
             op.kind,
             cost_ctx.cx.pool,
         );
@@ -802,14 +778,18 @@ pub(crate) fn try_reorder_hypergraph(
                                 * avg_width;
                         let (ljk, rjk) = equi_key_column_ids(s1, &crossing, &tree.ops, &owners);
                         let (net, hash_keys) = step_exchange_bytes(
-                            e1.rows.est_rows,
-                            e1.row_bytes,
-                            &e1.hash_keys,
-                            e2.rows.est_rows,
-                            e2.row_bytes,
-                            &e2.hash_keys,
-                            &ljk,
-                            &rjk,
+                            ExchangeInput {
+                                rows: e1.rows.est_rows,
+                                width: e1.row_bytes,
+                                hash_keys: &e1.hash_keys,
+                                join_keys: &ljk,
+                            },
+                            ExchangeInput {
+                                rows: e2.rows.est_rows,
+                                width: e2.row_bytes,
+                                hash_keys: &e2.hash_keys,
+                                join_keys: &rjk,
+                            },
                             kind,
                             cx.pool,
                         );

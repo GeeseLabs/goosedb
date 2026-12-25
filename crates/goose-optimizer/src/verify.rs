@@ -16,7 +16,6 @@
 //! builds run inside the optimizer.
 
 use std::fmt;
-use std::sync::OnceLock;
 
 use goose_ir::ColumnId;
 use goose_ir::DataType;
@@ -36,9 +35,9 @@ pub use goose_ir::verify::VerifyReport;
 
 /// Types one operator, function, aggregate, CASE or cast node with the same rules the
 /// binder used, taking each non-literal child at its stored type.
-pub struct RegistryTypeOracle;
+pub(crate) struct RegistryTypeOracle;
 
-fn is_literal(expr: &Expr) -> bool {
+pub(crate) fn is_literal_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) => true,
         Expr::UnaryExpr {
@@ -74,7 +73,7 @@ impl ExprTypeOracle for RegistryTypeOracle {
         let mut children: Vec<Expr> = Vec::new();
         let mut fields = Vec::new();
         let shallow = map_expr_children_infallible(node.clone(), |child| {
-            if is_literal(&child) {
+            if is_literal_expr(&child) {
                 return Transformed::no(child);
             }
             let slot = match children.iter().position(|seen| *seen == child) {
@@ -102,6 +101,24 @@ impl ExprTypeOracle for RegistryTypeOracle {
             .map_err(|error| IrError::type_mismatch(error.to_string()))?;
         Ok(Some(checked.get_type()))
     }
+}
+
+/// Returns `true` if every subexpression of `expr` whose result type is derived by
+/// [`RegistryTypeOracle`] still matches its stored `DataType`.
+pub(crate) fn expr_preserves_derived_types(expr: &Expr) -> bool {
+    let mut ok = true;
+    expr.any_expr(&mut |node| match RegistryTypeOracle.derive_type(node) {
+        Ok(Some(derived)) if derived != node.get_type() => {
+            ok = false;
+            true
+        }
+        Err(_) => {
+            ok = false;
+            true
+        }
+        _ => false,
+    });
+    ok
 }
 
 /// Verifies `plan` for `phase`, re-deriving every typed expression with the function registry.
@@ -183,24 +200,6 @@ pub fn verify_canonical(plan: &LogicalPlan) -> Result<(), CanonicalError> {
     verify_canonical_at(plan, plan_node_label(plan))
 }
 
-/// A rule defect that the debug-build checks tolerate until it is fixed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KnownViolation {
-    /// Name of the rule that introduces the violation.
-    pub rule: &'static str,
-    /// Part of the verification error, without column IDs.
-    pub error: &'static str,
-}
-
-static KNOWN_VIOLATIONS: OnceLock<&'static [KnownViolation]> = OnceLock::new();
-
-/// Registers the known rule defects of a test process. Debug builds then accept a plan
-/// that one of them breaks and skip the remaining checks of that optimization, whose
-/// later rules inherit the same inconsistency. Only the first registration takes effect.
-pub fn tolerate_known_violations(known: &'static [KnownViolation]) {
-    let _ = KNOWN_VIOLATIONS.set(known);
-}
-
 /// Per-pass verification gate (`-verify-each`). Enabled by default in debug/test
 /// builds and opt-in in release builds via [`crate::Optimizer::with_verify_each`].
 /// Verifies schema, `ColumnId`, nullability, and typing invariants after every
@@ -249,17 +248,8 @@ impl RuleChecks {
         if let Some(before) = before.filter(|_| changed)
             && let Err(error) = verify_plan(after, Phase::Bound)
         {
-            let message = error.to_string();
-            let known = KNOWN_VIOLATIONS.get().copied().unwrap_or_default();
-            if known
-                .iter()
-                .any(|k| k.rule == rule && message.contains(k.error))
-            {
-                self.enabled.set(false);
-                return Ok(());
-            }
             return Err(IrError::invalid_plan(format!(
-                "Optimizer rule {rule} produced an invalid plan: {message}\n\
+                "Optimizer rule {rule} produced an invalid plan: {error}\n\
                  --- plan before {rule} ---\n{}\n--- plan after {rule} ---\n{}",
                 before.display_tree(),
                 after.display_tree()

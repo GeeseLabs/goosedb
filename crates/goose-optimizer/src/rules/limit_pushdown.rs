@@ -19,14 +19,16 @@ use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
 use goose_ir::map_plan_children;
+use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::column_slot;
 
-use super::bindings::column_at;
-use super::bindings::map_columns;
-use super::bindings::slot;
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
+use crate::support::bindings::column_at;
+use crate::support::bindings::map_columns;
+use crate::support::bindings::slot;
 
 pub struct LimitPushdown;
 
@@ -35,22 +37,23 @@ impl OptimizerRule for LimitPushdown {
         "LimitPushdown"
     }
 
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let mut memo = PlanMemo::new();
-        self.optimize_with_memo(plan, None, &mut memo)
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::LimitPushdown)
     }
 
-    fn optimize_with_memo(
+    fn optimize_with_memo_id(
         &self,
         plan: LogicalPlan,
+        root_id: PlanId,
         _stats: Option<&dyn goose_ir::StatisticsProvider>,
         memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
         if !has_fetch_limit(&plan) {
-            return Ok((plan, false));
+            return Ok((plan, false, Some(root_id)));
         }
         let res = push_in_scope(plan, memo, ScopeId::EMPTY)?;
-        Ok((res.data, res.transformed))
+        let out_id = (!res.transformed).then_some(root_id);
+        Ok((res.data, res.transformed, out_id))
     }
 }
 
@@ -321,8 +324,11 @@ fn push_order(
                 {
                     return false;
                 }
-                let (on, _) =
-                    super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs);
+                let (on, _) = crate::support::bindings::split_join_condition_infallible(
+                    condition.as_ref(),
+                    &ls,
+                    &rs,
+                );
                 let nullable_keys: Vec<usize> = on
                     .iter()
                     .filter_map(|(l, r)| {

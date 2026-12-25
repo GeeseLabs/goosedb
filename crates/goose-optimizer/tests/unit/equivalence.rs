@@ -1727,7 +1727,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     use goose_ir::col_typed;
 
     // 1. Widening integer Cast under Project with a cast-level filter (`CAST(b32 AS BIGINT) > 5`)
-    //    must keep `opaque_single = true` so `enforced_in_scope` converges in 1 round.
+    //    must keep `opaque = true` so `enforced_in_scope` converges in 1 round.
     let l_scan = LogicalPlan::TableScan(TableScanSpec::new(
         "wl",
         Schema::new(vec![Field::new("a", DataType::Int64, true)]),
@@ -1977,7 +1977,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     );
 
     // 8. Chained projection over widened cast (`Project(b64 AS v, Project(CAST(b32 AS BIGINT) AS
-    //    b64))`) must preserve exact multi-range facts independently of `opaque_multi`.
+    //    b64))`) must preserve exact multi-range facts independently of `opaque`.
     let odd_i32: Vec<Expr> = (0..65i32).map(|i| lit(i * 2 + 1)).collect();
     let r_cast_src = filter(
         LogicalPlan::TableScan(TableScanSpec::new(
@@ -2065,8 +2065,12 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
                 .collect(),
         ),
     };
+    let widen_filter = filter(
+        widen_proj,
+        col_typed(None, "w0", DataType::Int64).gt(lit(0i64)),
+    );
     TEST_WIDEN_CALLS.with(|c| c.set(0));
-    let (_, widen_dup_changed) = EquivalencePropagation.optimize(widen_proj).unwrap();
+    let (_, widen_dup_changed) = EquivalencePropagation.optimize(widen_filter).unwrap();
     assert!(!widen_dup_changed);
     assert_eq!(
         TEST_WIDEN_CALLS.with(std::cell::Cell::get),

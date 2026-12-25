@@ -53,7 +53,7 @@ use super::is_subquery;
 use super::project;
 use super::restore;
 use super::split_correlation_predicates_in;
-use crate::rules::bindings::wrap_filter;
+use crate::support::bindings::wrap_filter;
 
 // Structural equality omits qualifiers, bound spellings and some literal
 // encodings. A lifted expression can use all of them across several scopes.
@@ -62,7 +62,7 @@ type FieldIdentity = (ColumnId, Option<String>, String, DataType);
 fn total_scalar(expr: &Expr, schema: &Schema) -> bool {
     !expr.any_expr(&mut |node| {
         matches!(node, Expr::OuterColumn { .. } | Expr::Aggregate { .. }) || is_subquery(node)
-    }) && crate::rules::bindings::total(expr, schema)
+    }) && crate::support::bindings::total(expr, schema)
 }
 
 /// Returns the canonical base scan of an uncorrelated, guaranteed-single-row,
@@ -76,7 +76,7 @@ fn fusible_infallible_scalar_agg_source(mut plan: &LogicalPlan) -> Option<Logica
         let schema = input.schema_ref();
         if exprs
             .iter()
-            .any(|e| crate::rules::bindings::slot(e, &schema).is_none())
+            .any(|e| crate::support::bindings::slot(e, &schema).is_none())
         {
             return None;
         }
@@ -136,12 +136,12 @@ fn fusible_infallible_scalar_agg_source(mut plan: &LogicalPlan) -> Option<Logica
     let LogicalPlan::TableScan(scan) = source else {
         return None;
     };
-    let full_schema = crate::rules::bindings::scan_schema(scan);
+    let full_schema = crate::support::bindings::scan_schema(scan);
     if scan.limit.is_none()
         && scan.key_sets.is_empty()
         && scan.filters.iter().all(|f| total_scalar(f, &full_schema))
     {
-        crate::rules::bindings::canonical(&LogicalPlan::TableScan(TableScanSpec::new(
+        crate::support::bindings::canonical(&LogicalPlan::TableScan(TableScanSpec::new(
             &scan.table_name,
             scan.schema.clone(),
         )))
@@ -367,34 +367,41 @@ fn simplify_case(mut node: Expr) -> Result<Transformed<Expr>, IrError> {
 }
 
 impl Rewrite {
+    fn with_shared_scalar_agg_sources<T>(
+        &mut self,
+        shared: HashSet<LogicalPlan>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let saved = std::mem::replace(&mut self.shared_scalar_agg_sources, shared);
+        let result = f(self);
+        self.shared_scalar_agg_sources = saved;
+        result
+    }
+
     #[stacksafe::stacksafe]
     pub(super) fn plan(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
         // Keep CTEs lifted inside a WITH block scoped to that WITH block so they can
         // legally reference its local CTE definitions in topological order.
         if let LogicalPlan::WithCtes { ctes, body } = &mut node {
             let saved = std::mem::take(&mut self.lifted_ctes);
-            let mut out_ctes = Vec::with_capacity(ctes.len());
-            for mut cte in std::mem::take(ctes) {
-                let rewritten = self.plan(cte.plan);
-                let cte_lifted = std::mem::take(&mut self.lifted_ctes);
-                match rewritten {
-                    Ok(plan) => {
-                        cte.plan = plan;
-                        out_ctes.extend(cte_lifted);
-                        out_ctes.push(cte);
-                    }
-                    Err(err) => {
-                        self.lifted_ctes = saved;
-                        return Err(err);
-                    }
+            let result = (|| -> Result<(), IrError> {
+                let mut out_ctes = Vec::with_capacity(ctes.len());
+                for mut cte in std::mem::take(ctes) {
+                    let plan = self.plan(cte.plan)?;
+                    let cte_lifted = std::mem::take(&mut self.lifted_ctes);
+                    cte.plan = plan;
+                    out_ctes.extend(cte_lifted);
+                    out_ctes.push(cte);
                 }
-            }
-            let body_result = self.plan(body.take());
-            let body_lifted = std::mem::take(&mut self.lifted_ctes);
+                let body_plan = self.plan(body.take())?;
+                let body_lifted = std::mem::take(&mut self.lifted_ctes);
+                **body = body_plan;
+                out_ctes.extend(body_lifted);
+                *ctes = super::super::inline_cte::topo_sort_ctes(out_ctes);
+                Ok(())
+            })();
             self.lifted_ctes = saved;
-            **body = body_result?;
-            out_ctes.extend(body_lifted);
-            *ctes = super::super::cte::topo_sort_ctes(out_ctes);
+            result?;
             return Ok(node);
         }
         if let LogicalPlan::Join {
@@ -493,8 +500,7 @@ impl Rewrite {
             LogicalPlan::Filter { input, predicate } if predicate.any_expr(&mut is_subquery) => {
                 let original = input.schema();
                 let shared = collect_shared_scalar_agg_sources(std::iter::once(&*predicate));
-                let saved = std::mem::replace(&mut self.shared_scalar_agg_sources, shared);
-                let result = (|| {
+                self.with_shared_scalar_agg_sources(shared, |this| {
                     let (with, plain): (Vec<_>, _) = split_conjunction(predicate.take())
                         .into_iter()
                         .partition(|e| e.any_expr(&mut is_subquery));
@@ -502,7 +508,7 @@ impl Rewrite {
                     for mut expr in with {
                         match &mut expr {
                             Expr::Exists { subquery, negated } => {
-                                base = self
+                                base = this
                                     .attach(
                                         base,
                                         subquery.take(),
@@ -519,8 +525,8 @@ impl Rewrite {
                                 subquery,
                                 negated: false,
                             } => {
-                                let probe = self.expr(expr.take(), &mut base)?;
-                                base = self
+                                let probe = this.expr(expr.take(), &mut base)?;
+                                base = this
                                     .attach(
                                         base,
                                         subquery.take(),
@@ -532,15 +538,13 @@ impl Rewrite {
                                     .0;
                             }
                             _ => {
-                                let rewritten = self.expr(expr, &mut base)?;
+                                let rewritten = this.expr(expr, &mut base)?;
                                 base = wrap_filter(base, vec![rewritten]);
                             }
                         }
                     }
                     Ok(restore(base, original))
-                })();
-                self.shared_scalar_agg_sources = saved;
-                result?
+                })?
             }
             LogicalPlan::Project {
                 input,
@@ -548,16 +552,16 @@ impl Rewrite {
                 schema,
             } if exprs.iter().any(|e| e.any_expr(&mut is_subquery)) => {
                 let shared = collect_shared_scalar_agg_sources(exprs.iter());
-                let saved = std::mem::replace(&mut self.shared_scalar_agg_sources, shared);
                 let mut base = input.take();
-                let out = std::mem::take(exprs)
-                    .into_iter()
-                    .map(|e| self.expr(e, &mut base))
-                    .collect::<Result<_, _>>();
-                self.shared_scalar_agg_sources = saved;
+                let out = self.with_shared_scalar_agg_sources(shared, |this| {
+                    std::mem::take(exprs)
+                        .into_iter()
+                        .map(|e| this.expr(e, &mut base))
+                        .collect::<Result<_, _>>()
+                })?;
                 LogicalPlan::Project {
                     input: Box::new(base),
-                    exprs: out?,
+                    exprs: out,
                     schema: std::mem::replace(schema, Schema::empty()),
                 }
             }
@@ -1024,10 +1028,7 @@ impl Rewrite {
         } else {
             (inner, None)
         };
-        let saved_shared = std::mem::take(&mut self.shared_scalar_agg_sources);
-        let inner = self.plan(inner);
-        self.shared_scalar_agg_sources = saved_shared;
-        let inner = inner?;
+        let inner = self.with_shared_scalar_agg_sources(HashSet::new(), |this| this.plan(inner))?;
         let inner = self.lift_subquery_ctes(inner, &mut left, guard)?;
         if kind != Kind::Exists && original.len() != 1 {
             return Err(IrError::invalid_sql(
@@ -1274,18 +1275,8 @@ impl Rewrite {
         defaults: &[Expr],
         valid: Option<Expr>,
     ) -> Result<(JoinType, Vec<Field>, Expr), IrError> {
-        let present = self.fresh();
-        let present_id = next_column_id();
-        let mut r_fields = right.schema().fields;
-        let mut exprs: Vec<_> = r_fields.iter().map(col_ref).collect();
-        let present_field = Field::new(&present, DataType::Boolean, false).with_id(present_id);
-        exprs.push(lit(true));
-        r_fields.push(present_field.clone());
-        *right = LogicalPlan::Project {
-            input: Box::new(right.take()),
-            exprs,
-            schema: Schema::new(r_fields),
-        };
+        let (marked, present_field) = self.mark_lateral_presence(right.take());
+        *right = marked;
         let missing = is_null(col_ref(&present_field));
         let valid = match valid {
             Some(guard) => conditional(

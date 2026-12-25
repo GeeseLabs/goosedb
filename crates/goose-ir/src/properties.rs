@@ -61,14 +61,12 @@ use crate::AsofJoinType;
 use crate::BinaryOp;
 use crate::DataType;
 use crate::Expr;
-use crate::IrError;
 use crate::JoinKind;
 use crate::JoinType;
 use crate::LogicalPlan;
 use crate::ScalarValue;
 use crate::Schema;
 use crate::SortExpr;
-use crate::Transformed;
 use crate::WindowExpr;
 use crate::WindowFunc;
 pub use crate::domain::NumericBound;
@@ -954,65 +952,6 @@ impl LogicalProperties {
                 })
             })
     }
-}
-
-/// Transform nodes bottom up using proven properties of their inputs. The rewrite must
-/// preserve the original result schema, multiplicities and values.
-pub fn rewrite_with_properties(
-    plan: LogicalPlan,
-    rewrite: &mut impl FnMut(
-        LogicalPlan,
-        &[LogicalProperties],
-    ) -> Result<Transformed<LogicalPlan>, IrError>,
-) -> Result<Transformed<LogicalPlan>, IrError> {
-    #[stacksafe::stacksafe]
-    fn visit(
-        plan: LogicalPlan,
-        scope: &HashMap<u64, LogicalProperties>,
-        rewrite: &mut impl FnMut(
-            LogicalPlan,
-            &[LogicalProperties],
-        ) -> Result<Transformed<LogicalPlan>, IrError>,
-    ) -> Result<(Transformed<LogicalPlan>, LogicalProperties), IrError> {
-        let mut inputs = Vec::new();
-        let mut local = if let LogicalPlan::WithCtes { ctes, .. } = &plan {
-            Some((
-                ctes.iter().map(|c| c.id).collect::<Vec<_>>().into_iter(),
-                scope.clone(),
-            ))
-        } else {
-            None
-        };
-        let children = crate::map_plan_children(plan, |child| {
-            let id = local.as_mut().and_then(|(ids, local)| {
-                let id = ids.next()?;
-                local.remove(&id);
-                Some(id)
-            });
-            let (changed, facts) = visit(
-                child,
-                local.as_ref().map_or(scope, |(_, scoped)| scoped),
-                rewrite,
-            )?;
-            if let Some((id, (_, local))) = id.zip(local.as_mut()) {
-                local.insert(id, facts.clone());
-            }
-            inputs.push(facts);
-            Ok(changed)
-        })?;
-        let facts = if let LogicalPlan::CteRef { id, schema } = &children.data {
-            scope
-                .get(id)
-                .unwrap_or(&LogicalProperties::default())
-                .for_cte_consumer(schema)
-        } else {
-            LogicalProperties::from_children(&children.data, inputs.clone())
-        };
-        let mut result = rewrite(children.data, &inputs)?;
-        result.transformed |= children.transformed;
-        Ok((result, facts))
-    }
-    visit(plan, &HashMap::new(), rewrite).map(|(plan, _)| plan)
 }
 
 /// SQL expression errors are observable when a rewrite changes an evaluation domain.

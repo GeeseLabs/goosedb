@@ -16,7 +16,20 @@
 //! feature for unit tests in `tests/unit.rs`. Default production builds never
 //! compile this module.
 
-use goose_ir::*;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::Schema;
+use goose_ir::StatisticsProvider;
+use goose_ir::TableScanSpec;
+use goose_ir::TableStatistics;
+use goose_ir::Transformed;
+use goose_ir::col_ref;
+use goose_ir::next_column_id;
+use goose_ir::stats;
+use goose_ir::transform_expr_up_infallible;
 
 #[derive(Default)]
 pub struct MockStats {
@@ -237,15 +250,15 @@ pub mod algebra {
 }
 
 pub mod bindings {
-    pub use crate::rules::bindings::ExprKey;
-    pub use crate::rules::bindings::TEST_SLOT_FIELDS;
-    pub use crate::rules::bindings::canonical;
-    pub use crate::rules::bindings::positional_key;
-    pub use crate::rules::bindings::same_physical_expr;
-    pub use crate::rules::bindings::single_slot;
-    pub use crate::rules::bindings::slot;
-    pub use crate::rules::bindings::split_join_condition_infallible;
-    pub use crate::rules::bindings::total;
+    pub use crate::support::bindings::ExprKey;
+    pub use crate::support::bindings::TEST_SLOT_FIELDS;
+    pub use crate::support::bindings::canonical;
+    pub use crate::support::bindings::positional_key;
+    pub use crate::support::bindings::same_physical_expr;
+    pub use crate::support::bindings::single_slot;
+    pub use crate::support::bindings::slot;
+    pub use crate::support::bindings::split_join_condition_infallible;
+    pub use crate::support::bindings::total;
 }
 
 pub mod canonicalize {
@@ -309,23 +322,30 @@ pub mod cte {
     use goose_ir::Expr;
     use goose_ir::LogicalPlan;
 
-    pub use crate::rules::cte::InlineCte;
-    pub use crate::rules::cte::SharedCteFilters;
-    pub use crate::rules::cte::statistics_tables;
-    pub use crate::rules::cte::test_counters::*;
+    pub use crate::rules::inline_cte::InlineCte;
+    pub use crate::rules::shared_cte_filters::SharedCteFilters;
+    pub fn statistics_tables(plan: &LogicalPlan) -> std::collections::BTreeSet<String> {
+        plan.reachable_table_names()
+    }
+    pub use crate::rules::shared_cte_filters::test_counters::TEST_CTE_COLLECT_NODES;
+    pub use crate::rules::shared_cte_filters::test_counters::TEST_CTE_DEDUP_COMPARISONS;
+    pub use crate::rules::shared_cte_filters::test_counters::TEST_CTE_REBOUND_COLUMNS;
+    pub use crate::rules::shared_cte_filters::test_counters::TEST_CTE_SITE_INTERVALS;
+    pub use crate::rules::shared_cte_filters::test_counters::TEST_REPLAY_FIELDS;
 
-    pub const MAX_CTE_PREDICATE_NODES: usize = crate::rules::cte::MAX_CTE_PREDICATE_NODES;
+    pub const MAX_CTE_PREDICATE_NODES: usize =
+        crate::rules::shared_cte_filters::MAX_CTE_PREDICATE_NODES;
 
     pub fn contains_cte(plan: &LogicalPlan) -> bool {
-        crate::rules::cte::contains_cte(plan)
+        crate::rules::inline_cte::contains_cte(plan)
     }
 
     pub fn expr_node_count(e: &Expr) -> usize {
-        crate::rules::cte::expr_node_count(e)
+        crate::rules::shared_cte_filters::expr_node_count(e)
     }
 
     pub fn topo_sort_ctes(ctes: Vec<CteDef>) -> Vec<CteDef> {
-        crate::rules::cte::topo_sort_ctes(ctes)
+        crate::rules::inline_cte::topo_sort_ctes(ctes)
     }
 
     pub fn visit_reachable(
@@ -333,15 +353,15 @@ pub mod cte {
         counts: &mut HashMap<u64, usize>,
         on_node: &mut impl FnMut(&LogicalPlan),
     ) {
-        crate::rules::cte::visit_reachable(plan, counts, on_node);
+        plan.visit_reachable(counts, on_node);
     }
 }
 
 pub mod disjunction {
-    pub use crate::rules::disjunction::TEST_EQUALITY_KEYS;
-    pub use crate::rules::disjunction::TEST_FOLD_EXPR_NODES;
-    pub use crate::rules::disjunction::fold_chain;
-    pub use crate::rules::disjunction::fold_equalities;
+    pub use crate::support::disjunction::TEST_EQUALITY_KEYS;
+    pub use crate::support::disjunction::TEST_FOLD_EXPR_NODES;
+    pub use crate::support::disjunction::fold_chain;
+    pub use crate::support::disjunction::fold_equalities;
 }
 
 pub mod equivalence {
@@ -352,8 +372,23 @@ pub mod equivalence {
 
     pub use crate::algebra::Scope;
     pub use crate::rules::EquivalencePropagation;
-    pub use crate::rules::equivalence::test_counters::*;
-    pub use crate::rules::equivalence::types::*;
+    pub use crate::rules::equivalence::test_counters::TEST_DIRECT_CONST_INTERVALS;
+    pub use crate::rules::equivalence::test_counters::TEST_ENFORCED_BRANCHES;
+    pub use crate::rules::equivalence::test_counters::TEST_ENFORCED_COPY_BYTES;
+    pub use crate::rules::equivalence::test_counters::TEST_ENFORCED_VISITS;
+    pub use crate::rules::equivalence::test_counters::TEST_FILTER_ACC_WORK;
+    pub use crate::rules::equivalence::test_counters::TEST_IMPLIES_CALLS;
+    pub use crate::rules::equivalence::test_counters::TEST_KEY_INTERVALS;
+    pub use crate::rules::equivalence::test_counters::TEST_KNOWN_INTERVALS;
+    pub use crate::rules::equivalence::test_counters::TEST_UNION_BRANCH_CHECKS;
+    pub use crate::rules::equivalence::test_counters::TEST_WIDEN_CALLS;
+    pub use crate::rules::equivalence::types::DirectConsts;
+    pub use crate::rules::equivalence::types::Enforced;
+    pub use crate::rules::equivalence::types::EnforcedState;
+    pub use crate::rules::equivalence::types::ExactDomainMap;
+    pub use crate::rules::equivalence::types::ExactSlotDomain;
+    pub use crate::rules::equivalence::types::ScopeLayer;
+    pub use crate::rules::equivalence::types::ScopeLog;
 
     pub const MAX_PROP_DOMAIN_RANGES: usize = crate::rules::equivalence::MAX_PROP_DOMAIN_RANGES;
 
@@ -417,14 +452,30 @@ pub mod join_reorder {
     pub use crate::rules::join_reorder::JoinReorder;
     pub use crate::rules::join_reorder::JoinTrace;
     pub use crate::rules::join_reorder::PricedSubset;
-    pub use crate::rules::join_reorder::types::*;
+    pub use crate::rules::join_reorder::types::Candidate;
+    pub use crate::rules::join_reorder::types::Context;
+    pub use crate::rules::join_reorder::types::EquiEdge;
+    pub use crate::rules::join_reorder::types::FactorModel;
+    pub use crate::rules::join_reorder::types::FanoutEdge;
+    pub use crate::rules::join_reorder::types::JoinCost;
+    pub use crate::rules::join_reorder::types::JoinTree;
+    pub use crate::rules::join_reorder::types::PairFactor;
+    pub use crate::rules::join_reorder::types::PairPricing;
+    pub use crate::rules::join_reorder::types::PairRisk;
+    pub use crate::rules::join_reorder::types::PlanNodes;
+    pub use crate::rules::join_reorder::types::SubsetSource;
 
     pub mod equivalent {
-        pub use crate::rules::join_reorder::equivalent::*;
+        pub use crate::rules::join_reorder::equivalent::bases;
+        pub use crate::rules::join_reorder::equivalent::common_rows;
     }
 
     pub mod partitioned {
-        pub use crate::rules::join_reorder::partitioned::*;
+        pub use crate::rules::join_reorder::partitioned::HashKeys;
+        pub use crate::rules::join_reorder::partitioned::HashLayout;
+        pub use crate::rules::join_reorder::partitioned::Layout;
+        pub use crate::rules::join_reorder::partitioned::estimated_delivery;
+        pub use crate::rules::join_reorder::partitioned::search;
     }
 
     pub trait JoinReorderTestExt {
@@ -452,7 +503,7 @@ pub mod join_reorder {
     }
 
     pub fn bare_column_id(expr: &Expr) -> Option<ColumnId> {
-        crate::rules::join_reorder::bare_column_id(expr)
+        crate::support::bindings::column_id(expr)
     }
 
     pub fn components(n: usize, edges: Vec<EquiEdge>) -> Vec<(Vec<usize>, Vec<EquiEdge>)> {
@@ -562,8 +613,8 @@ pub mod join_reorder {
 }
 
 pub mod membership {
-    pub use crate::rules::membership::commute;
-    pub use crate::rules::membership::place;
+    pub use crate::support::membership::commute;
+    pub use crate::support::membership::place;
 }
 
 pub mod narrow_join_project {
@@ -571,11 +622,11 @@ pub mod narrow_join_project {
 }
 
 pub mod outer {
-    pub use crate::rules::outer::inner_below_left;
-    pub use crate::rules::outer::projected_join;
-    pub use crate::rules::outer::rejects;
-    pub use crate::rules::outer::rewrite;
-    pub use crate::rules::outer::strict;
+    pub use crate::support::outer::inner_below_left;
+    pub use crate::support::outer::projected_join;
+    pub use crate::support::outer::rejects;
+    pub use crate::support::outer::rewrite;
+    pub use crate::support::outer::strict;
 }
 
 pub mod predicate_pushdown {
@@ -586,8 +637,24 @@ pub mod predicate_pushdown {
     use goose_ir::Transformed;
 
     pub use crate::rules::PredicatePushdown;
-    pub use crate::rules::predicate_pushdown::test_counters::*;
-    pub use crate::rules::predicate_pushdown::types::*;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_CROSS_INSIDE_STEPS;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_FACTOR_EXPR_NODES;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_FACTOR_KEYS;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_IMPLIED_PUSHDOWNS;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_JOIN_OUTPUT_LOOKUPS;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_MAPPED_PARTS;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_PARTITION_KEY_NODES;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_PARTITION_PROBES;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_PROJECT_PROPERTY_WALKS;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_PUSH_IMPLIED_CALLS;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_SCAN_FILTER_PROBES;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_SINGLE_RIGHT_DERIVATIONS;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_SUBSTITUTED_BYTES;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_UNION_COPY_BYTES;
+    pub use crate::rules::predicate_pushdown::test_counters::TEST_UNNEST_COLUMNS;
+    pub use crate::rules::predicate_pushdown::types::JoinColumns;
+    pub use crate::rules::predicate_pushdown::types::JoinSide;
+    pub use crate::rules::predicate_pushdown::types::PartitionKeys;
 
     pub const MAX_PROJECTED_PREDICATE_BYTES: usize =
         crate::rules::predicate_pushdown::MAX_PROJECTED_PREDICATE_BYTES;
@@ -668,8 +735,10 @@ pub mod projection_pruning {
     use goose_ir::LogicalPlan;
 
     pub use crate::rules::ProjectionPruning;
-    pub use crate::rules::projection_pruning::test_counters::*;
-    pub use crate::rules::projection_pruning::types::*;
+    pub use crate::rules::projection_pruning::test_counters::TEST_CTE_USE_VISITS;
+    pub use crate::rules::projection_pruning::test_counters::TEST_PRUNE_FIELD_COMPARISONS;
+    pub use crate::rules::projection_pruning::test_counters::TEST_PRUNE_VISITS;
+    pub use crate::rules::projection_pruning::types::CteUses;
 
     pub fn collect_cte_uses<'a>(
         plan: &'a LogicalPlan,
@@ -693,7 +762,7 @@ pub mod redundant_elim {
     use goose_ir::Schema;
 
     pub use crate::rules::RedundantElimination;
-    pub use crate::rules::redundant_elim::test_counters::*;
+    pub use crate::rules::redundant_elim::test_counters::TEST_UNION_INPUT_CHECKS;
 
     pub fn empty(schema: Schema) -> LogicalPlan {
         crate::rules::redundant_elim::empty(schema)
@@ -732,6 +801,14 @@ pub mod subquery {
         rewrite.share_outer(outer);
         rewrite.share_outer(outer);
         rewrite.lifted_ctes
+    }
+}
+
+pub mod trace {
+    use goose_ir::LogicalPlan;
+
+    pub fn display_tree_with_facts(plan: &LogicalPlan) -> String {
+        crate::trace::display_tree_with_facts(plan)
     }
 }
 

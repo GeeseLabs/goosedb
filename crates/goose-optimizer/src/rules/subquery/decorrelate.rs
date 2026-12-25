@@ -42,8 +42,8 @@ use super::correlation_key;
 use super::has_outer;
 use super::restore;
 use super::split_correlation_predicates_in;
-use crate::rules::bindings::wrap_filter;
 use crate::rules::predicate_pushdown::factor_common_conjuncts;
+use crate::support::bindings::wrap_filter;
 
 // `DependentJoin::required` routes these shapes to the binding domain before any predicate is
 // lifted, so meeting one here means the two passes disagree about the plan.

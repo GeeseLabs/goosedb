@@ -1,0 +1,919 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fmt::Write;
+
+use goose_ir::ColumnId;
+use goose_ir::Expr;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::StatisticsProvider;
+use goose_ir::stats::CardinalityEstimate;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
+use goose_ir::stats::RowEstimate;
+use goose_ir::stats::cardinality::JoinEstimate;
+use goose_ir::stats::cardinality::estimate_with_evidence;
+use goose_ir::stats::cardinality::foreign_key_overlap;
+use goose_ir::stats::cardinality::key_domain;
+use goose_ir::stats::cardinality::key_range;
+use goose_ir::stats::cardinality::price_join_uncertainty;
+use goose_ir::stats::cardinality::uncertain_join;
+use goose_ir::stats::estimate_join_cardinality_with_ndvs;
+use goose_ir::stats::estimate_predicate_selectivity;
+use goose_ir::stats::extra_key_selectivity;
+
+use super::EquiEdge;
+use super::FactorModel;
+use super::FanoutEdge;
+use super::JoinCost;
+use super::PairFactor;
+use super::PairPricing;
+use super::PairRisk;
+use super::SubsetSource;
+use super::equivalent;
+use super::split_reorder_condition;
+use crate::support::bindings::column_id;
+
+/// The price used for one enumerated subset, with independently supported row evidence.
+#[derive(Debug, Clone)]
+pub struct PricedSubset {
+    /// Output column names of a single leaf, in projection order.
+    pub leaf_columns: Option<Vec<String>>,
+    pub component: usize,
+    pub mask: usize,
+    pub cost_rows: Option<f64>,
+    pub point: Option<f64>,
+    pub upper: Option<f64>,
+    pub source: String,
+}
+
+/// Captures one search without inspecting its rendered output.
+#[derive(Debug, Clone, Default)]
+pub struct JoinTrace {
+    pub text: String,
+    pub subsets: Vec<PricedSubset>,
+    /// Physical scan identities by component and leaf. Aliases are display names only.
+    pub(crate) scan_components: Vec<Vec<Option<String>>>,
+}
+
+impl JoinTrace {
+    pub fn append_to(&self, out: &mut String, operators: &HashMap<String, Option<usize>>) {
+        out.push_str(&self.text);
+        for (component, leaves) in self.scan_components.iter().enumerate() {
+            let mut seen = HashSet::new();
+            let repeated: HashSet<_> = leaves
+                .iter()
+                .flatten()
+                .filter(|t| !seen.insert(*t))
+                .collect();
+            for (leaf, table) in leaves.iter().enumerate() {
+                if let Some(Some(id)) = table
+                    .as_ref()
+                    .filter(|t| !repeated.contains(t))
+                    .and_then(|t| operators.get(t))
+                {
+                    writeln!(
+                        out,
+                        "executed scan component={component} leaf={leaf} operator=[{id}]"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+}
+
+pub(super) enum SearchPath {
+    Binary,
+    Admission,
+    Enumerate,
+    Greedy,
+}
+
+impl SearchPath {
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Self::Binary => "two-table",
+            Self::Admission => "admission",
+            Self::Enumerate => "dynamic-programming",
+            Self::Greedy => "greedy",
+        }
+    }
+}
+
+impl SubsetSource {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Leaf => "leaf",
+            Self::UniformDefaultInputs => "default:max-base-selectivity-with-default-inputs",
+            Self::Uniform => "default:max-base-selectivity",
+            Self::Factors => "derived:join-factors",
+            Self::Mixed => "mixed:statistics-and-default",
+            Self::Uncertain => JoinEstimate::RISK_SOURCE,
+            Self::Disconnected => "unreachable:disconnected",
+        }
+    }
+}
+
+/// Hash join work in units of one cache-resident probe. Widths are decoded
+/// bytes from `Schema::nominal_row_bytes` (including 24 for Utf8, 32 for Variant).
+#[derive(Clone, Copy, Debug)]
+pub struct JoinCostModel {
+    pub llc_bytes: usize,
+    pub entry_overhead: usize,
+    pub copy_per_byte: f64,
+    pub miss_penalty: f64,
+}
+
+impl Default for JoinCostModel {
+    fn default() -> Self {
+        Self {
+            llc_bytes: 32 * 1024 * 1024,
+            // A 12-byte hash entry and an 8-byte directory slot at 1.5 slots per row.
+            entry_overhead: 24,
+            // Budget one probe unit per cache line copied and up to five per random lookup.
+            copy_per_byte: 1. / 64.,
+            miss_penalty: 4.,
+        }
+    }
+}
+
+impl JoinCostModel {
+    /// Price an equijoin. Probe payload is streamed and charged only when emitted.
+    pub fn estimate_hash_join_cost(
+        self,
+        build_rows: f64,
+        build_row_bytes: usize,
+        probe_rows: f64,
+        output_rows: f64,
+        output_row_bytes: usize,
+    ) -> f64 {
+        let build_rows = clamp_non_negative(build_rows);
+        let probe_rows = clamp_non_negative(probe_rows);
+        let output_rows = clamp_non_negative(output_rows);
+        let output_bytes = if output_rows == 0. || output_row_bytes == 0 {
+            0.
+        } else {
+            output_rows * output_row_bytes as f64
+        };
+        join_step_work(probe_rows, build_rows, output_rows)
+            + self.memory_work(build_rows, build_row_bytes, probe_rows, output_bytes)
+    }
+
+    fn memory_work(
+        self,
+        build_rows: f64,
+        build_row_bytes: usize,
+        probe_rows: f64,
+        output_bytes: f64,
+    ) -> f64 {
+        let build_rows = clamp_non_negative(build_rows);
+        let probe_rows = clamp_non_negative(probe_rows);
+        let output_bytes = clamp_non_negative(output_bytes);
+        let copy_per_byte = clamp_non_negative(self.copy_per_byte);
+        let miss_penalty = clamp_non_negative(self.miss_penalty);
+        let payload = if build_rows == 0. || build_row_bytes == 0 {
+            0.
+        } else {
+            build_rows * build_row_bytes as f64
+        };
+        let entry_bytes = if build_rows == 0. || self.entry_overhead == 0 {
+            0.
+        } else {
+            build_rows * self.entry_overhead as f64
+        };
+        let footprint = payload + entry_bytes;
+        let cache = self.llc_bytes.max(1) as f64;
+        // Guard against `Inf / Inf = NaN` when an extreme cardinality estimate overflows `f64`.
+        let miss = if footprint <= cache {
+            0.
+        } else if (footprint + cache).is_finite() {
+            (footprint - cache) / (footprint + cache)
+        } else {
+            1.
+        };
+        let copy_work = if copy_per_byte == 0. || (payload == 0. && output_bytes == 0.) {
+            0.
+        } else {
+            copy_per_byte * (payload + output_bytes)
+        };
+        let miss_work = if miss_penalty == 0. || probe_rows == 0. || miss == 0. {
+            0.
+        } else {
+            miss_penalty * probe_rows * miss
+        };
+        copy_work + miss_work
+    }
+}
+
+#[inline]
+fn clamp_non_negative(value: f64) -> f64 {
+    if value.is_nan() || value <= 0. {
+        0.
+    } else {
+        value
+    }
+}
+
+impl JoinCost {
+    pub fn join(self, right: Self, kind: JoinType, ndvs: &[(Option<u64>, Option<u64>)]) -> Self {
+        let mut rows = estimate_join_cardinality_with_ndvs(
+            self.rows,
+            right.rows,
+            kind,
+            ndvs.len(),
+            ndvs,
+            None,
+        );
+        // One measured endpoint gives an average fanout estimate, not a hard
+        // bound under skew. Use the strongest such direction, retaining any
+        // more selective estimate based on complete NDV pairs.
+        if kind == JoinType::Inner
+            && let Some(domain) = ndvs.iter().filter_map(|&(a, b)| a.xor(b)).max()
+        {
+            let pairs = (self.rows.est_rows * right.rows.est_rows / domain as f64).max(1.);
+            rows.est_rows = if ndvs.iter().any(|(a, b)| a.is_some() && b.is_some()) {
+                rows.est_rows.min(pairs)
+            } else {
+                pairs
+            };
+        }
+        Self {
+            work: self.work
+                + right.work
+                + join_step_work(self.rows.est_rows, right.rows.est_rows, rows.est_rows),
+            rows,
+        }
+    }
+
+    fn filtered(mut self, predicate: &Expr) -> Self {
+        self.rows.est_rows =
+            (self.rows.est_rows * estimate_predicate_selectivity(predicate)).max(1.);
+        self
+    }
+}
+
+pub(crate) fn join_domain(
+    plan: &LogicalPlan,
+    key: &Expr,
+    stats: Option<&dyn StatisticsProvider>,
+    ctes: &HashMap<u64, &LogicalPlan>,
+) -> Option<u64> {
+    key_domain(plan, key, ctes, |t, c| {
+        stats?.equi_join_distinct_estimate(t, c)
+    })?
+    .point()
+    .filter(|&n| n > 0)
+}
+
+/// Opacity limits enumeration only. Charge all three plans for the work inside
+/// retained joins, applying each residual after counting its candidate pairs.
+#[stacksafe::stacksafe]
+pub(crate) fn join_plan_cost(
+    plan: &LogicalPlan,
+    stats: Option<&dyn StatisticsProvider>,
+    ctes: &HashMap<u64, &LogicalPlan>,
+    estimates: &HashMap<u64, RowEstimate>,
+) -> JoinCost {
+    let child = |p| join_plan_cost(p, stats, ctes, estimates);
+    match plan {
+        LogicalPlan::Join {
+            left,
+            right,
+            condition,
+            kind: goose_ir::JoinKind::Regular(kind @ (JoinType::Inner | JoinType::Cross)),
+            ..
+        } => {
+            let build_schema = right.schema_ref();
+            let (on, filter) =
+                split_reorder_condition(condition.as_ref(), &left.schema_ref(), &build_schema);
+            let ndvs = on
+                .iter()
+                .map(|(a, b)| {
+                    (
+                        join_domain(left, a, stats, ctes),
+                        join_domain(right, b, stats, ctes),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let probe = child(left);
+            let build = child(right);
+            let (probe_rows, build_rows) = (probe.rows.est_rows, build.rows.est_rows);
+            let mut cost = probe.join(build, *kind, &ndvs);
+            if let Some(p) = filter {
+                cost = cost.filtered(&p);
+            }
+            // The row work above examines every candidate pair. Only surviving
+            // rows materialize, and a product without equality keys has no hash table.
+            if !on.is_empty() {
+                cost.work += JoinCostModel::default().memory_work(
+                    build_rows,
+                    build_schema.nominal_row_bytes(),
+                    probe_rows,
+                    cost.rows.est_rows * plan.schema_ref().nominal_row_bytes() as f64,
+                );
+            }
+            cost
+        }
+        LogicalPlan::Project { input, .. } => child(input),
+        LogicalPlan::Filter { input, predicate }
+            if !matches!(input.as_ref(), LogicalPlan::TableScan(_)) =>
+        {
+            child(input).filtered(predicate)
+        }
+        _ => JoinCost {
+            work: 0.,
+            rows: estimate_with_evidence(plan, stats, estimates, |id| ctes.get(&id).copied())
+                .cardinality(),
+        },
+    }
+}
+
+impl std::fmt::Display for FactorModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ForeignKey => "fk-overlap",
+            Self::ManyToMany => "many-to-many",
+            Self::Composite => "composite-domain",
+        })
+    }
+}
+
+impl PairPricing {
+    pub(super) fn write_risks(&self, out: &mut String, basis: usize) {
+        for risk in &self.risks {
+            let (mask, e) = (risk.pair, risk.estimate);
+            write!(out, "join estimate basis={basis} mask={mask} assumed_domain={} capped_floor={} floor_source={} risk={} risk_source={}", e.assumed_domain, e.capped_floor.costing_value(), e.capped_floor.source(), e.risk, JoinEstimate::RISK_SOURCE).unwrap();
+            if let Some(upper) = e.upper {
+                writeln!(
+                    out,
+                    " upper={} upper_source={}",
+                    upper.costing_value(),
+                    upper.source()
+                )
+                .unwrap();
+            } else {
+                out.push_str(" upper=unknown\n");
+            }
+        }
+    }
+}
+
+/// Returns `true` when `set` contains an alternative path between `pf.left_leaf` and
+/// `pf.right_leaf` that constrains both endpoints on columns distinct from the single M:N key
+/// `(ki, kj)` — i.e., a true multi-key join cycle rather than a redundant equivalence triangle.
+pub(super) fn has_independent_cycle(set: u64, pf: &FanoutEdge, edges: &[EquiEdge]) -> bool {
+    let mut visited = 1u64 << pf.left_leaf;
+    let target = 1u64 << pf.right_leaf;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for e in edges {
+            if (e.left_leaf == pf.left_leaf && e.right_leaf == pf.right_leaf)
+                || (e.left_leaf == pf.right_leaf && e.right_leaf == pf.left_leaf)
+            {
+                continue;
+            }
+            if set & (1u64 << e.left_leaf) == 0 || set & (1u64 << e.right_leaf) == 0 {
+                continue;
+            }
+            if let Some((ki, kj)) = pf.fanout_key_cols {
+                // Wrapping the fanout key in a predicate or cast still depends
+                // on that key. Such an edge cannot establish a second constraint.
+                let uses_key = |expr: &Expr, key: ColumnId| {
+                    expr.any_expr(&mut |node| column_id(node) == Some(key))
+                };
+                let touches_same_left = (e.left_leaf == pf.left_leaf && uses_key(&e.left_expr, ki))
+                    || (e.right_leaf == pf.left_leaf && uses_key(&e.right_expr, ki));
+                let touches_same_right = (e.left_leaf == pf.right_leaf
+                    && uses_key(&e.left_expr, kj))
+                    || (e.right_leaf == pf.right_leaf && uses_key(&e.right_expr, kj));
+                if touches_same_left || touches_same_right {
+                    continue;
+                }
+            }
+            if visited & (1u64 << e.left_leaf) != 0 && visited & (1u64 << e.right_leaf) == 0 {
+                visited |= 1u64 << e.right_leaf;
+                changed = true;
+            } else if visited & (1u64 << e.right_leaf) != 0 && visited & (1u64 << e.left_leaf) == 0
+            {
+                visited |= 1u64 << e.left_leaf;
+                changed = true;
+            }
+        }
+        if visited & target != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn uniform_join_estimate(ei: CardinalityEstimate, ej: CardinalityEstimate) -> f64 {
+    let uniform_sel = (ei.est_rows / ei.base_rows.max(1.)).clamp(1e-6, 1.)
+        * (ej.est_rows / ej.base_rows.max(1.)).clamp(1e-6, 1.);
+    (ei.base_rows.max(ej.base_rows) * uniform_sel).max(1.)
+}
+
+/// Select a single-key model from the distinct counts reported with its factor.
+pub(crate) fn single_key_factor(
+    ei: CardinalityEstimate,
+    ej: CardinalityEstimate,
+    left_ndv: Estimate<u64>,
+    right_ndv: Estimate<u64>,
+    ranges_overlap: impl FnOnce() -> bool,
+) -> Option<(f64, FactorModel)> {
+    let (a, b) = (left_ndv.costing_value(), right_ndv.costing_value());
+    let uniform = uniform_join_estimate(ei, ej);
+    if let Some(fk) = foreign_key_overlap(ei, ej, a, b, uniform)
+        .or_else(|| foreign_key_overlap(ej, ei, b, a, uniform))
+    {
+        let factor = (fk / uniform).clamp(0.05, 20.0);
+        return ((factor - 1.).abs() > 1e-3).then_some((factor, FactorModel::ForeignKey));
+    }
+    let (a, b) = (a as f64, b as f64);
+    if a * 2.0 < ei.base_rows && b * 2.0 < ej.base_rows {
+        // Without observed key populations and compatible ranges, the uniform
+        // frequency model has too little evidence to price extreme fanout.
+        const UNVERIFIED_FANOUT_CAP: f64 = 1_000.;
+        let fanout = ei.base_rows.min(ej.base_rows) / a.max(b).max(1.);
+        let observed = |ndv| {
+            matches!(
+                ndv,
+                Estimate::Exact { value: 1.., .. } | Estimate::Sketch { point: 1.., .. }
+            )
+        };
+        let factor = if fanout > UNVERIFIED_FANOUT_CAP
+            && observed(left_ndv)
+            && observed(right_ndv)
+            && ranges_overlap()
+        {
+            fanout
+        } else {
+            fanout.min(UNVERIFIED_FANOUT_CAP)
+        };
+        return (factor > 1.05).then_some((factor, FactorModel::ManyToMany));
+    }
+    None
+}
+
+fn retained_join(mut plan: &LogicalPlan) -> bool {
+    while let LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } = plan {
+        plan = input;
+    }
+    matches!(
+        plan,
+        LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
+            ..
+        }
+    )
+}
+
+/// Price equality keys using measured factors or an explicit model of the unknown domain.
+pub(super) fn price_join_pairs(
+    leaves: &[LogicalPlan],
+    estimates: &[CardinalityEstimate],
+    sources: &[RowEstimate],
+    edges: &[EquiEdge],
+    stats: Option<&dyn StatisticsProvider>,
+    cte_plans: &HashMap<u64, &LogicalPlan>,
+    capture: bool,
+) -> PairPricing {
+    let domain_sizes = equivalent::domain_sizes(leaves, edges, estimates);
+    let mut cte_props = HashMap::with_capacity(cte_plans.len());
+    let mut cte_ids: Vec<u64> = cte_plans.keys().copied().collect();
+    cte_ids.sort_unstable();
+    for id in cte_ids {
+        if let Some(plan) = cte_plans.get(&id) {
+            let props = goose_ir::properties::LogicalProperties::in_scope(plan, &cte_props);
+            cte_props.insert(id, props);
+        }
+    }
+    let leaf_props: Vec<goose_ir::properties::LogicalProperties> = leaves
+        .iter()
+        .map(|leaf| goose_ir::properties::LogicalProperties::in_scope(leaf, &cte_props))
+        .collect();
+    let mut risks = Vec::new();
+    let mut pairs = std::collections::BTreeMap::<(usize, usize), Vec<(&Expr, &Expr)>>::new();
+    for e in edges {
+        let (i, j, l, r) = if e.left_leaf < e.right_leaf {
+            (e.left_leaf, e.right_leaf, &e.left_expr, &e.right_expr)
+        } else {
+            (e.right_leaf, e.left_leaf, &e.right_expr, &e.left_expr)
+        };
+        pairs.entry((i, j)).or_default().push((l, r));
+    }
+    let factors = pairs
+        .into_iter()
+        .filter_map(|((i, j), keys)| {
+            let (ei, ej) = (estimates[i], estimates[j]);
+            let mut inputs = Vec::new();
+            let domains = |l: &Expr, r: &Expr| {
+                let lookup = |t: &str, c: &str| stats?.equi_join_distinct_estimate(t, c);
+                [
+                    key_domain(&leaves[i], l, cte_plans, lookup),
+                    key_domain(&leaves[j], r, cte_plans, lookup),
+                ]
+            };
+            let keys: Vec<_> = keys
+                .into_iter()
+                .map(|(l, r)| (l, r, domains(l, r)))
+                .collect();
+            let left_slots: Vec<usize> = keys
+                .iter()
+                .filter_map(|(l, _, _)| {
+                    goose_ir::properties::column_slot(l, &leaves[i].schema_ref())
+                })
+                .collect();
+            let right_slots: Vec<usize> = keys
+                .iter()
+                .filter_map(|(_, r, _)| {
+                    goose_ir::properties::column_slot(r, &leaves[j].schema_ref())
+                })
+                .collect();
+            let unique_left = leaf_props[i].unique_on(&left_slots);
+            let unique_right = leaf_props[j].unique_on(&right_slots);
+            let has_unique_side = unique_left || unique_right;
+            let limits = [i, j].map(|leaf| sources[leaf].output.upper_bound());
+            let tuple_size = ei.base_rows.min(ej.base_rows);
+            // A provably unique join side (e.g. GROUP BY / DISTINCT / single-row leaf)
+            // bounds per-row multiplicity to <= 1, ruling out unknown M:N fanout risk.
+            let uncertainty = if has_unique_side {
+                None
+            } else {
+                match keys.as_slice() {
+                    [(l, _, evidence)] => {
+                        let size = column_id(l)
+                            .and_then(|key| domain_sizes.get(&(i, key)).copied())
+                            .unwrap_or(tuple_size);
+                        uncertain_join(ei, ej, size, *evidence, limits)
+                    }
+                    // Marginal caps do not give a point for the joint tuple. With an
+                    // incomplete composite key, use the same prior on the tuple domain.
+                    keys if keys.iter().any(|(_, _, evidence)| {
+                        evidence
+                            .iter()
+                            .any(|n| n.and_then(Estimate::point).is_none())
+                    }) =>
+                    {
+                        uncertain_join(ei, ej, tuple_size, [None; 2], limits)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(estimate) = uncertainty {
+                // A cap below both base cardinalities indicates repeated keys
+                // on both sides. Keep ordinary dimension-key uncertainty intact.
+                let cycle_edge = match keys.as_slice() {
+                    [(l, r, _)] if estimate.capped_floor.source() == Provenance::KeyDomain => {
+                        column_id(l).zip(column_id(r)).map(|columns| FanoutEdge {
+                            left_leaf: i,
+                            right_leaf: j,
+                            fanout_key_cols: Some(columns),
+                        })
+                    }
+                    _ => None,
+                };
+                risks.push(PairRisk {
+                    pair: (1u64 << i) | (1u64 << j),
+                    input_base: ei.base_rows.max(ej.base_rows).max(1.),
+                    estimate,
+                    cycle_edge: cycle_edge
+                        .filter(|edge| has_independent_cycle(u64::MAX, edge, edges)),
+                });
+                return None;
+            }
+            let unique_side_bound = || {
+                if !has_unique_side {
+                    return None;
+                }
+                let uniform = uniform_join_estimate(ei, ej);
+                let bound = match (unique_left, unique_right) {
+                    (true, true) => ei.est_rows.min(ej.est_rows),
+                    (true, false) => ej.est_rows,
+                    (false, true) => ei.est_rows,
+                    (false, false) => return None,
+                }
+                .max(1.0);
+                (bound < uniform * 0.999).then(|| {
+                    (
+                        (bound / uniform).clamp(0.05, 1.0),
+                        FactorModel::ForeignKey,
+                        None,
+                    )
+                })
+            };
+            let mut ndvs = |l: &Expr, r: &Expr, values: [Option<Estimate<u64>>; 2]| {
+                let [Some(a), Some(b)] = values else {
+                    return None;
+                };
+                if capture {
+                    inputs.push((l.to_string(), r.to_string(), a, b));
+                }
+                Some((a, b))
+            };
+            let measured = if let [(l, r, values)] = keys.as_slice() {
+                ndvs(l, r, *values).and_then(|(a, b)| {
+                    let ranges_overlap = || {
+                        let Some(stats) = stats else {
+                            return false;
+                        };
+                        let pair = key_range(&leaves[i], l, cte_plans, stats)
+                            .zip(key_range(&leaves[j], r, cte_plans, stats));
+                        pair.is_some_and(|((a, b), (c, d))| {
+                            a.sql_partial_cmp(&d).is_some_and(|o| o.is_le())
+                                && c.sql_partial_cmp(&b).is_some_and(|o| o.is_le())
+                        })
+                    };
+                    let (factor, model) = single_key_factor(ei, ej, a, b, ranges_overlap)?;
+                    let cols = column_id(l).zip(column_id(r));
+                    Some((factor, model, cols))
+                })
+            } else {
+                let mut domain = 1.;
+                let mut left_keys = HashSet::new();
+                let mut right_keys = HashSet::new();
+                let mut ok = true;
+                for (l, r, values) in keys {
+                    let (Some(lid), Some(rid), Some((a, b))) =
+                        (column_id(l), column_id(r), ndvs(l, r, values))
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if !left_keys.insert(lid) || !right_keys.insert(rid) {
+                        ok = false;
+                        break;
+                    }
+                    let (a, b) = (a.costing_value(), b.costing_value());
+                    // A near-key often has dependent attributes. Avoid multiplying their domains.
+                    if a as f64 * 2. >= ei.base_rows || b as f64 * 2. >= ej.base_rows {
+                        ok = false;
+                        break;
+                    }
+                    domain *= a.max(b).max(1) as f64;
+                }
+                if ok {
+                    let ratio = ei.base_rows.min(ej.base_rows) / domain;
+                    // Keeping a bridge together can turn two edges to different
+                    // tables into one composite key. Retain measured fanout here
+                    // so the search does not build on a large intermediate.
+                    if ratio >= 1. && !retained_join(&leaves[i]) && !retained_join(&leaves[j]) {
+                        None
+                    } else {
+                        Some((ratio.max(0.05), FactorModel::Composite, None))
+                    }
+                } else {
+                    None
+                }
+            };
+            let (factor, model, fanout_key_cols) = measured.or_else(unique_side_bound)?;
+            Some(PairFactor {
+                pair: (1u64 << i) | (1u64 << j),
+                factor,
+                model,
+                inputs,
+                edge: FanoutEdge {
+                    left_leaf: i,
+                    right_leaf: j,
+                    fanout_key_cols: if model == FactorModel::ManyToMany {
+                        fanout_key_cols
+                    } else {
+                        None
+                    },
+                },
+            })
+        })
+        .collect();
+    PairPricing { factors, risks }
+}
+
+#[cfg(feature = "test-utils")]
+pub(crate) fn subset_estimates(
+    ests: &[CardinalityEstimate],
+    edges: &[EquiEdge],
+) -> (Vec<usize>, Vec<f64>) {
+    let (neighbors, rows, _) =
+        price_subsets_with_residuals(ests, edges, &PairPricing::default(), None, &[]);
+    (neighbors, rows)
+}
+
+#[cfg(feature = "test-utils")]
+pub(crate) fn price_subsets(
+    ests: &[CardinalityEstimate],
+    edges: &[EquiEdge],
+    pricing: &PairPricing,
+    sources: Option<&[RowEstimate]>,
+) -> (Vec<usize>, Vec<f64>, Vec<SubsetSource>) {
+    price_subsets_with_residuals(ests, edges, pricing, sources, &[])
+}
+
+pub(super) struct SubsetPricingInput<'a> {
+    pub ests: &'a [CardinalityEstimate],
+    pub edges: &'a [EquiEdge],
+    pub pricing: &'a PairPricing,
+    pub residuals: &'a [(u64, f64)],
+    pub check_cycles: bool,
+    pub track_priced_keys: bool,
+}
+
+pub(super) struct SubsetRowPrice {
+    pub rows: f64,
+    pub priced_keys: usize,
+    pub internal: usize,
+    pub extra: usize,
+    pub uncertain: bool,
+}
+
+pub(super) fn price_subset_mask_rows(
+    set_u64: u64,
+    input: &SubsetPricingInput<'_>,
+    closed_pairs: &mut Vec<u64>,
+) -> SubsetRowPrice {
+    let SubsetPricingInput {
+        ests,
+        edges,
+        pricing,
+        residuals,
+        check_cycles,
+        track_priced_keys,
+    } = *input;
+    let mut base = 1.0_f64;
+    let mut sel = 1.0_f64;
+    let mut u = set_u64;
+    while u != 0 {
+        let i = u.trailing_zeros() as usize;
+        let est = ests[i];
+        base = base.max(est.base_rows);
+        sel *= (est.est_rows / est.base_rows.max(1.0)).clamp(1e-6, 1.0);
+        u &= u - 1;
+    }
+    let leaf_count = set_u64.count_ones() as usize;
+    let internal = edges
+        .iter()
+        .filter(|e| set_u64 & (1u64 << e.left_leaf) != 0 && set_u64 & (1u64 << e.right_leaf) != 0)
+        .count();
+    let extra = internal.saturating_sub(leaf_count.saturating_sub(1));
+    let mut priced_keys = 0;
+    for pf in &pricing.factors {
+        if set_u64 & pf.pair == pf.pair {
+            if check_cycles
+                && pf.factor > 1.0
+                && extra > 0
+                && has_independent_cycle(set_u64, &pf.edge, edges)
+            {
+                continue;
+            }
+            sel *= pf.factor;
+            if track_priced_keys {
+                priced_keys += pf.inputs.len();
+            }
+        }
+    }
+    let mut residual_factor = 1.0_f64;
+    if !residuals.is_empty() {
+        let mut app: Vec<f64> = residuals
+            .iter()
+            .filter(|&&(rmask, _)| rmask != 0 && (set_u64 & rmask) == rmask)
+            .map(|&(_, s)| s)
+            .collect();
+        if !app.is_empty() {
+            residual_factor = goose_ir::stats::combine_conjunctive_selectivities(&mut app);
+        }
+    }
+    let point = (base * sel * extra_key_selectivity(extra) * residual_factor).max(1.0);
+    closed_pairs.clear();
+    let mut constrained_inputs = 0u64;
+    if check_cycles && extra > 0 {
+        for risk in &pricing.risks {
+            if set_u64 & risk.pair == risk.pair
+                && risk
+                    .cycle_edge
+                    .as_ref()
+                    .is_some_and(|edge| has_independent_cycle(set_u64, edge, edges))
+            {
+                closed_pairs.push(risk.pair);
+                if risk.input_base == base {
+                    constrained_inputs |= risk.pair;
+                }
+            }
+        }
+    }
+    let rows = pricing
+        .risks
+        .iter()
+        .filter(|risk| set_u64 & risk.pair == risk.pair && !closed_pairs.contains(&risk.pair))
+        .fold(point, |largest, risk| {
+            let basis = if check_cycles && risk.pair & constrained_inputs != 0 {
+                point * (risk.input_base / base)
+            } else {
+                point
+            };
+            largest.max(price_join_uncertainty(
+                basis,
+                std::iter::once(risk.estimate),
+            ))
+        });
+    SubsetRowPrice {
+        rows,
+        priced_keys,
+        internal,
+        extra,
+        uncertain: rows > point,
+    }
+}
+
+pub(crate) fn price_subsets_with_residuals(
+    ests: &[CardinalityEstimate],
+    edges: &[EquiEdge],
+    pricing: &PairPricing,
+    sources: Option<&[RowEstimate]>,
+    residuals: &[(u64, f64)],
+) -> (Vec<usize>, Vec<f64>, Vec<SubsetSource>) {
+    let size = 1usize << ests.len();
+    let mut origins = if sources.is_some() {
+        vec![SubsetSource::Leaf; size]
+    } else {
+        Vec::new()
+    };
+    let default_inputs =
+        sources
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (i, evidence)| {
+                if evidence.uses_default() {
+                    mask | (1 << i)
+                } else {
+                    mask
+                }
+            });
+    let mut adjacency = vec![0; ests.len()];
+    for edge in edges {
+        adjacency[edge.left_leaf] |= 1 << edge.right_leaf;
+        adjacency[edge.right_leaf] |= 1 << edge.left_leaf;
+    }
+    let mut neighbors = vec![0; size];
+    let mut rows = vec![0.; size];
+    let mut closed_pairs = Vec::new();
+    let input = SubsetPricingInput {
+        ests,
+        edges,
+        pricing,
+        residuals,
+        check_cycles: true,
+        track_priced_keys: sources.is_some(),
+    };
+    for set in 1..size {
+        let leaf = set.trailing_zeros() as usize;
+        let rest = set & (set - 1);
+        neighbors[set] = neighbors[rest] | adjacency[leaf];
+        if rest == 0 {
+            rows[set] = ests[leaf].est_rows;
+            continue;
+        }
+        let price = price_subset_mask_rows(set as u64, &input, &mut closed_pairs);
+        rows[set] = price.rows;
+        if sources.is_some() {
+            origins[set] = if price.uncertain {
+                SubsetSource::Uncertain
+            } else if price.priced_keys > 0
+                && (set & default_inputs != 0
+                    || price.priced_keys < price.internal
+                    || price.extra > 0)
+            {
+                SubsetSource::Mixed
+            } else if price.priced_keys > 0 {
+                SubsetSource::Factors
+            } else if set & default_inputs != 0 {
+                SubsetSource::UniformDefaultInputs
+            } else {
+                SubsetSource::Uniform
+            };
+        }
+    }
+    (neighbors, rows, origins)
+}
+
+/// The local cost ignores delivery, so a single winner per subset suffices.
+pub(super) fn join_work(rows: &[f64], left: usize, right: usize) -> f64 {
+    join_step_work(rows[left], rows[right], rows[left | right])
+}
+
+pub(crate) fn join_step_work(probe: f64, build: f64, pairs: f64) -> f64 {
+    probe + 2.75 * build + pairs
+}

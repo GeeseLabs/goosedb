@@ -26,7 +26,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_optimizer::OptimizerRule;
-use goose_optimizer::rules::join_reductions::JoinReductions;
+use goose_optimizer::rules::JoinReductions;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::sql_fixture::SqlFixture;

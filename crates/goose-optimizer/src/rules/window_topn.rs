@@ -20,11 +20,14 @@ use goose_ir::Transformed;
 use goose_ir::UnaryOp;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::NumericBound;
 use goose_ir::split_conjunction;
 use goose_ir::transform_plan_up;
 
+use crate::BuiltinRuleId;
 use crate::OptimizerRule;
 
 pub struct WindowTopNPushdown;
@@ -32,7 +35,18 @@ impl OptimizerRule for WindowTopNPushdown {
     fn name(&self) -> &'static str {
         "WindowTopNPushdown"
     }
-    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+
+    fn builtin_id(&self) -> Option<BuiltinRuleId> {
+        Some(BuiltinRuleId::WindowTopNPushdown)
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        _memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
         let result = transform_plan_up(plan, &mut |mut node| {
             let mut changed = false;
             if let LogicalPlan::Filter { input, predicate } = &mut node {
@@ -57,8 +71,9 @@ impl OptimizerRule for WindowTopNPushdown {
                     predicates = predicates
                         .iter()
                         .filter_map(|p| {
-                            super::bindings::map_columns(p, |column| {
-                                let expr = exprs.get(super::bindings::slot(column, schema)?)?;
+                            crate::support::bindings::map_columns(p, |column| {
+                                let expr =
+                                    exprs.get(crate::support::bindings::slot(column, schema)?)?;
                                 matches!(expr, Expr::Column { .. }).then(|| expr.clone())
                             })
                         })
@@ -90,9 +105,11 @@ impl OptimizerRule for WindowTopNPushdown {
                     let predicates = predicates
                         .iter()
                         .filter_map(|p| {
-                            super::bindings::map_columns(p, |c| {
+                            crate::support::bindings::map_columns(p, |c| {
                                 Some(goose_ir::col_ref(
-                                    schema.fields.get(super::bindings::slot(c, schema)?)?,
+                                    schema
+                                        .fields
+                                        .get(crate::support::bindings::slot(c, schema)?)?,
                                 ))
                             })
                         })
@@ -154,21 +171,38 @@ impl OptimizerRule for WindowTopNPushdown {
                 transformed: changed,
             })
         })?;
-        Ok((result.data, result.transformed))
+        let out_id = (!result.transformed).then_some(root_id);
+        Ok((result.data, result.transformed, out_id))
     }
 }
 
 fn prefix_safe(window: &WindowExpr, input: &Schema) -> bool {
-    use WindowFunc::*;
     // Integer and decimal SUM check the result on every row. AVG converts
     // the wide accumulator directly to Float64, including for decimal inputs.
     let safe = match window.func {
-        Sum => {
+        WindowFunc::Sum => {
             matches!(window.args.as_slice(), [arg] if arg.data_type(input).is_ok_and(|ty| ty.is_float()))
         }
-        Count | Min | Max | Avg | RowNumber | Rank | DenseRank | Lag | FirstValue => true,
-        StddevSamp | SkewnessSamp | SkewnessPop | KurtosisSamp | KurtosisPop => false,
-        Lead | LastValue | NthValue | Ntile | PercentRank | CumeDist => false,
+        WindowFunc::Count
+        | WindowFunc::Min
+        | WindowFunc::Max
+        | WindowFunc::Avg
+        | WindowFunc::RowNumber
+        | WindowFunc::Rank
+        | WindowFunc::DenseRank
+        | WindowFunc::Lag
+        | WindowFunc::FirstValue => true,
+        WindowFunc::StddevSamp
+        | WindowFunc::SkewnessSamp
+        | WindowFunc::SkewnessPop
+        | WindowFunc::KurtosisSamp
+        | WindowFunc::KurtosisPop => false,
+        WindowFunc::Lead
+        | WindowFunc::LastValue
+        | WindowFunc::NthValue
+        | WindowFunc::Ntile
+        | WindowFunc::PercentRank
+        | WindowFunc::CumeDist => false,
     };
     safe && window
         .args
@@ -191,7 +225,7 @@ pub(crate) fn rank_limit(expr: &Expr, rank: goose_ir::ColumnId) -> Option<usize>
             }
             e = expr;
         }
-        super::bindings::column_id(e) == Some(rank)
+        crate::support::bindings::column_id(e) == Some(rank)
     };
     let (expr, negated) = match expr {
         Expr::UnaryExpr {

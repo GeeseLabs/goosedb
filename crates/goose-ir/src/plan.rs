@@ -805,6 +805,61 @@ impl LogicalPlan {
             .is_err()
     }
 
+    /// Visits every nested subquery plan directly attached to this operator's expressions
+    /// without recursing into relational child plans.
+    pub fn visit_direct_subqueries(&self, visit: &mut impl FnMut(&Self)) {
+        self.any_direct_expr(&mut |expr| {
+            match expr {
+                Expr::ScalarSubquery(sub)
+                | Expr::Exists { subquery: sub, .. }
+                | Expr::InSubquery { subquery: sub, .. } => visit(sub),
+                _ => {}
+            }
+            false
+        });
+    }
+
+    /// Walks the reachable relational tree including nested expression subqueries and
+    /// referenced CTE definitions (in reverse dependency order so unused CTEs are skipped).
+    #[stacksafe::stacksafe]
+    pub fn visit_reachable(
+        &self,
+        uses: &mut std::collections::HashMap<u64, usize>,
+        visit: &mut impl FnMut(&Self),
+    ) {
+        visit(self);
+        match self {
+            Self::CteRef { id, .. } => {
+                *uses.entry(*id).or_default() += 1;
+            }
+            Self::WithCtes { ctes, body } => {
+                body.visit_reachable(uses, visit);
+                for cte in ctes.iter().rev() {
+                    if uses.get(&cte.id).copied().unwrap_or(0) > 0 {
+                        cte.plan.visit_reachable(uses, visit);
+                    }
+                }
+            }
+            _ => {
+                self.visit_direct_subqueries(&mut |sub| sub.visit_reachable(uses, visit));
+                for child in self.children() {
+                    child.visit_reachable(uses, visit);
+                }
+            }
+        }
+    }
+
+    /// Collects the names of all table scans reachable from this plan (skipping unused CTEs).
+    pub fn reachable_table_names(&self) -> BTreeSet<String> {
+        let mut tables = BTreeSet::new();
+        self.visit_reachable(&mut std::collections::HashMap::new(), &mut |node| {
+            if let Self::TableScan(scan) = node {
+                tables.insert(scan.table_name.clone());
+            }
+        });
+        tables
+    }
+
     /// Collect references to a given enclosing query, respecting nested lexical scopes.
     #[stacksafe::stacksafe]
     pub fn outer_references(&self, depth: usize, out: &mut HashSet<String>) {

@@ -36,7 +36,7 @@ use goose_ir::next_column_id;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::Provenance;
 use goose_optimizer::OptimizerRule;
-use goose_optimizer::rules::eager_distinct::EagerDistinctPushdown;
+use goose_optimizer::rules::EagerDistinctPushdown;
 use goose_optimizer::verify::Phase;
 use goose_optimizer::verify::verify_plan;
 

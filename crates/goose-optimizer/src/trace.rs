@@ -35,6 +35,7 @@ use goose_ir::memo::PlanMemo;
 use goose_ir::properties::LogicalProperties;
 use stacksafe::stacksafe;
 
+use crate::BuiltinRuleId;
 use crate::rules::join_reorder::JoinTrace;
 use crate::rules::join_reorder::PricedSubset;
 
@@ -217,11 +218,6 @@ impl OptimizationResult {
         std::mem::take(&mut self.memo)
     }
 
-    /// Borrow the optimizer's warm [`PlanMemo`] mutably for in-place physical planning.
-    pub fn memo_mut(&mut self) -> &mut PlanMemo {
-        &mut self.memo
-    }
-
     pub fn take_join_search(&mut self) -> JoinTrace {
         JoinTrace {
             text: std::mem::take(&mut self.join_trace),
@@ -374,7 +370,7 @@ struct FactsTree {
 
 /// Renders `plan` using the standard `├─`/`└─`/`│` layout with derived [`LogicalProperties`]
 /// annotations attached beneath every node that carries non-empty algebraic facts.
-pub fn display_tree_with_facts(plan: &LogicalPlan) -> String {
+pub(crate) fn display_tree_with_facts(plan: &LogicalPlan) -> String {
     let explain = plan.explain_tree();
     let (_, facts) = build_facts_tree(plan, &mut HashMap::new());
     let mut out = String::new();
@@ -383,7 +379,7 @@ pub fn display_tree_with_facts(plan: &LogicalPlan) -> String {
 }
 
 /// Formats root-level derived [`LogicalProperties`] for `plan` as a compact single-line summary.
-pub fn summarize_root_facts(plan: &LogicalPlan) -> String {
+pub(crate) fn summarize_root_facts(plan: &LogicalPlan) -> String {
     let props = LogicalProperties::derive(plan);
     let schema = props
         .schema
@@ -393,49 +389,37 @@ pub fn summarize_root_facts(plan: &LogicalPlan) -> String {
     format_logical_properties(&props, &schema, false)
 }
 
+/// Shared bottom-up `LogicalProperties` walker that handles `WithCtes` / `CteRef` scoping once
+/// and lets callers fold any side-channel output `T` (facts tree or plan inventory).
 #[stacksafe]
-fn build_facts_tree(
+fn walk_plan_with_props<T>(
     plan: &LogicalPlan,
     scoped: &mut HashMap<u64, LogicalProperties>,
-) -> (LogicalProperties, FactsTree) {
+    on_node: &mut impl FnMut(&LogicalPlan, &LogicalProperties, Vec<T>) -> T,
+) -> (LogicalProperties, T) {
     match plan {
         LogicalPlan::CteRef { id, schema } => {
             let props = scoped
                 .get(id)
                 .map(|p| p.for_cte_consumer(schema))
                 .unwrap_or_default();
-            let summary = format_logical_properties(&props, schema, false);
-            (
-                props,
-                FactsTree {
-                    summary,
-                    children: Vec::new(),
-                },
-            )
+            let value = on_node(plan, &props, Vec::new());
+            (props, value)
         }
         LogicalPlan::WithCtes { ctes, body } => {
             let mut restore = Vec::with_capacity(ctes.len());
             let mut safe = true;
-            let mut child_trees = Vec::with_capacity(ctes.len() + 1);
+            let mut child_values = Vec::with_capacity(ctes.len() + 1);
             for def in ctes {
                 restore.push((def.id, scoped.insert(def.id, LogicalProperties::default())));
-                let (p, tree) = build_facts_tree(&def.plan, scoped);
+                let (p, val) = walk_plan_with_props(&def.plan, scoped, on_node);
                 safe &= p.infallible;
                 scoped.insert(def.id, p);
-                // Matches `LogicalPlan::format_node`, which wraps each CTE in an
-                // `ExplainNode("CTE")`.
-                child_trees.push(FactsTree {
-                    summary: String::new(),
-                    children: vec![tree],
-                });
+                child_values.push(val);
             }
-            let (mut body_props, body_tree) = build_facts_tree(body, scoped);
+            let (mut body_props, body_val) = walk_plan_with_props(body, scoped, on_node);
             body_props.infallible &= safe;
-            // Matches `LogicalPlan::format_node`, which wraps body in an `ExplainNode("Body")`.
-            child_trees.push(FactsTree {
-                summary: String::new(),
-                children: vec![body_tree],
-            });
+            child_values.push(body_val);
             for (id, previous) in restore.into_iter().rev() {
                 if let Some(previous) = previous {
                     scoped.insert(id, previous);
@@ -443,53 +427,62 @@ fn build_facts_tree(
                     scoped.remove(&id);
                 }
             }
-            let schema = body_props
-                .schema
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(|| plan.schema());
-            let summary = format_logical_properties(&body_props, &schema, false);
-            (
-                body_props,
-                FactsTree {
-                    summary,
-                    children: child_trees,
-                },
-            )
+            let value = on_node(plan, &body_props, child_values);
+            (body_props, value)
         }
         _ => {
             let plan_children = plan.children();
             let mut child_props = Vec::with_capacity(plan_children.len());
-            let mut child_trees = Vec::with_capacity(plan_children.len());
+            let mut child_values = Vec::with_capacity(plan_children.len());
             for child in plan_children {
-                let (p, t) = build_facts_tree(child, scoped);
+                let (p, val) = walk_plan_with_props(child, scoped, on_node);
                 child_props.push(p);
-                child_trees.push(t);
+                child_values.push(val);
             }
             let props = LogicalProperties::from_children(plan, child_props);
-            let schema = props
-                .schema
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(|| plan.schema());
-            let has_exprs = matches!(
-                plan,
-                LogicalPlan::Filter { .. }
-                    | LogicalPlan::Project { .. }
-                    | LogicalPlan::Aggregate { .. }
-                    | LogicalPlan::Join { .. }
-                    | LogicalPlan::Window { .. }
-            );
-            let summary = format_logical_properties(&props, &schema, has_exprs);
-            (
-                props,
-                FactsTree {
-                    summary,
-                    children: child_trees,
-                },
-            )
+            let value = on_node(plan, &props, child_values);
+            (props, value)
         }
     }
+}
+
+fn build_facts_tree(
+    plan: &LogicalPlan,
+    scoped: &mut HashMap<u64, LogicalProperties>,
+) -> (LogicalProperties, FactsTree) {
+    walk_plan_with_props(plan, scoped, &mut |node, props, child_trees| {
+        let schema = match node {
+            LogicalPlan::CteRef { schema, .. } => std::borrow::Cow::Borrowed(schema),
+            _ => props
+                .schema
+                .as_deref()
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| std::borrow::Cow::Owned(node.schema())),
+        };
+        let has_exprs = matches!(
+            node,
+            LogicalPlan::Filter { .. }
+                | LogicalPlan::Project { .. }
+                | LogicalPlan::Aggregate { .. }
+                | LogicalPlan::Join { .. }
+                | LogicalPlan::Window { .. }
+        );
+        let summary = format_logical_properties(props, &schema, has_exprs);
+        let children = if matches!(node, LogicalPlan::WithCtes { .. }) {
+            // Matches `LogicalPlan::format_node`, which wraps each CTE in `ExplainNode("CTE")`
+            // and the body in `ExplainNode("Body")`.
+            child_trees
+                .into_iter()
+                .map(|tree| FactsTree {
+                    summary: String::new(),
+                    children: vec![tree],
+                })
+                .collect()
+        } else {
+            child_trees
+        };
+        FactsTree { summary, children }
+    })
 }
 
 #[stacksafe]
@@ -591,7 +584,7 @@ fn format_domain(domain: &ProvenDomain) -> Option<String> {
 }
 
 /// Formats derived [`LogicalProperties`] against `schema` as a deterministic, human-readable line.
-pub fn format_logical_properties(
+pub(crate) fn format_logical_properties(
     props: &LogicalProperties,
     schema: &Schema,
     show_fallible: bool,
@@ -725,127 +718,95 @@ fn collect_expr_subqueries(expr: &Expr, count: &mut usize) {
     });
 }
 
-#[stacksafe]
 fn inspect_plan(
     plan: &LogicalPlan,
     scoped: &mut HashMap<u64, LogicalProperties>,
     inv: &mut PlanInventory,
 ) -> LogicalProperties {
-    match plan {
-        LogicalPlan::Filter { input, predicate } => {
-            inv.filters += 1;
-            if matches!(input.as_ref(), LogicalPlan::Filter { .. }) {
-                inv.adjacent_filters += 1;
-            }
-            collect_expr_subqueries(predicate, &mut inv.subqueries);
-        }
-        LogicalPlan::Project { exprs, .. } => {
-            for e in exprs {
-                collect_expr_subqueries(e, &mut inv.subqueries);
-            }
-        }
-        LogicalPlan::Join {
-            left,
-            right,
-            kind,
-            condition,
-            ..
-        } => {
-            inv.joins += 1;
-            match kind.schema_join_type() {
-                JoinType::Inner if !kind.is_asof() => inv.inner_joins += 1,
-                JoinType::Left | JoinType::Right | JoinType::Full if !kind.is_asof() => {
-                    inv.outer_joins += 1;
+    let (props, ()) = walk_plan_with_props(plan, scoped, &mut |node, props, _: Vec<()>| {
+        match node {
+            LogicalPlan::Filter { input, predicate } => {
+                inv.filters += 1;
+                if matches!(input.as_ref(), LogicalPlan::Filter { .. }) {
+                    inv.adjacent_filters += 1;
                 }
-                _ => {}
+                collect_expr_subqueries(predicate, &mut inv.subqueries);
             }
-            if let Some(spec) = kind.as_mark_in() {
-                collect_expr_subqueries(&spec.left_expr, &mut inv.subqueries);
-                collect_expr_subqueries(&spec.right_expr, &mut inv.subqueries);
-            } else if let Some(spec) = kind.as_asof() {
-                collect_expr_subqueries(&spec.left_time, &mut inv.subqueries);
-                collect_expr_subqueries(&spec.right_time, &mut inv.subqueries);
-            }
-            if let Some(cond) = condition {
-                collect_expr_subqueries(cond, &mut inv.subqueries);
-                let (ls, rs) = (left.schema_ref(), right.schema_ref());
-                let (_, residual) =
-                    crate::rules::bindings::split_join_condition_infallible(Some(cond), &ls, &rs);
-                if residual.is_some() {
-                    inv.join_residual_filters += 1;
+            LogicalPlan::Project { exprs, .. } => {
+                for e in exprs {
+                    collect_expr_subqueries(e, &mut inv.subqueries);
                 }
             }
-        }
-        LogicalPlan::Aggregate {
-            group_exprs,
-            aggr_exprs,
-            ..
-        } => {
-            inv.aggregates += 1;
-            for e in group_exprs.iter().chain(aggr_exprs) {
-                collect_expr_subqueries(e, &mut inv.subqueries);
-            }
-        }
-        LogicalPlan::Window { .. } => inv.windows += 1,
-        LogicalPlan::Limit { .. } => inv.limits += 1,
-        LogicalPlan::Sort { .. } => inv.sorts += 1,
-        LogicalPlan::WithCtes { ctes, .. } => inv.ctes += ctes.len(),
-        _ => {}
-    }
-
-    let props = match plan {
-        LogicalPlan::CteRef { id, schema } => scoped
-            .get(id)
-            .map(|p| p.for_cte_consumer(schema))
-            .unwrap_or_default(),
-        LogicalPlan::WithCtes { ctes, body } => {
-            let mut restore = Vec::with_capacity(ctes.len());
-            let mut safe = true;
-            for def in ctes {
-                restore.push((def.id, scoped.insert(def.id, LogicalProperties::default())));
-                let p = inspect_plan(&def.plan, scoped, inv);
-                safe &= p.infallible;
-                scoped.insert(def.id, p);
-            }
-            let mut p = inspect_plan(body, scoped, inv);
-            p.infallible &= safe;
-            for (id, previous) in restore.into_iter().rev() {
-                if let Some(previous) = previous {
-                    scoped.insert(id, previous);
-                } else {
-                    scoped.remove(&id);
+            LogicalPlan::Join {
+                left,
+                right,
+                kind,
+                condition,
+                ..
+            } => {
+                inv.joins += 1;
+                match kind.schema_join_type() {
+                    JoinType::Inner if !kind.is_asof() => inv.inner_joins += 1,
+                    JoinType::Left | JoinType::Right | JoinType::Full if !kind.is_asof() => {
+                        inv.outer_joins += 1;
+                    }
+                    _ => {}
+                }
+                if let Some(spec) = kind.as_mark_in() {
+                    collect_expr_subqueries(&spec.left_expr, &mut inv.subqueries);
+                    collect_expr_subqueries(&spec.right_expr, &mut inv.subqueries);
+                } else if let Some(spec) = kind.as_asof() {
+                    collect_expr_subqueries(&spec.left_time, &mut inv.subqueries);
+                    collect_expr_subqueries(&spec.right_time, &mut inv.subqueries);
+                }
+                if let Some(cond) = condition {
+                    collect_expr_subqueries(cond, &mut inv.subqueries);
+                    let (ls, rs) = (left.schema_ref(), right.schema_ref());
+                    let (_, residual) = crate::support::bindings::split_join_condition_infallible(
+                        Some(cond),
+                        &ls,
+                        &rs,
+                    );
+                    if residual.is_some() {
+                        inv.join_residual_filters += 1;
+                    }
                 }
             }
-            p
+            LogicalPlan::Aggregate {
+                group_exprs,
+                aggr_exprs,
+                ..
+            } => {
+                inv.aggregates += 1;
+                for e in group_exprs.iter().chain(aggr_exprs) {
+                    collect_expr_subqueries(e, &mut inv.subqueries);
+                }
+            }
+            LogicalPlan::Window { .. } => inv.windows += 1,
+            LogicalPlan::Limit { .. } => inv.limits += 1,
+            LogicalPlan::Sort { .. } => inv.sorts += 1,
+            LogicalPlan::WithCtes { ctes, .. } => inv.ctes += ctes.len(),
+            _ => {}
         }
-        _ => {
-            let child_props = plan
-                .children()
-                .into_iter()
-                .map(|c| inspect_plan(c, scoped, inv))
-                .collect();
-            LogicalProperties::from_children(plan, child_props)
+        if props.equivalences.iter().any(|c| c.len() >= 2) {
+            inv.non_empty_equivalences = true;
         }
-    };
-
-    if props.equivalences.iter().any(|c| c.len() >= 2) {
-        inv.non_empty_equivalences = true;
-    }
-    if !props.constants.is_empty() {
-        inv.any_constants = true;
-    }
-    if props.domains.values().any(|d| format_domain(d).is_some()) {
-        inv.any_bounds = true;
-    }
-    if props.unique_keys.iter().next().is_some() {
-        inv.any_unique_keys = true;
-    }
+        if !props.constants.is_empty() {
+            inv.any_constants = true;
+        }
+        if props.domains.values().any(|d| format_domain(d).is_some()) {
+            inv.any_bounds = true;
+        }
+        if props.unique_keys.iter().next().is_some() {
+            inv.any_unique_keys = true;
+        }
+    });
     props
 }
 
-/// Produces a concrete diagnostic explaining why `rule_name` did not modify `plan`.
-pub fn diagnose_why_not(
-    rule_name: &str,
+/// Produces a concrete diagnostic explaining why a rule did not modify `plan`.
+pub(crate) fn diagnose_why_not(
+    rule_id: Option<BuiltinRuleId>,
     plan: &LogicalPlan,
     skipped: bool,
     has_stats: bool,
@@ -855,8 +816,8 @@ pub fn diagnose_why_not(
     }
     let mut inv = PlanInventory::default();
     let root_props = inspect_plan(plan, &mut HashMap::new(), &mut inv);
-    match rule_name {
-        "SubqueryDecorrelation" => {
+    match rule_id {
+        Some(BuiltinRuleId::SubqueryDecorrelation) => {
             if inv.subqueries == 0 {
                 "no subquery expressions in plan".to_owned()
             } else {
@@ -866,7 +827,7 @@ pub fn diagnose_why_not(
                 )
             }
         }
-        "InlineCte" => {
+        Some(BuiltinRuleId::InlineCte) => {
             if inv.ctes == 0 {
                 "no WithCtes nodes in plan".to_owned()
             } else {
@@ -876,30 +837,34 @@ pub fn diagnose_why_not(
                 )
             }
         }
-        "SharedCteFilters" => {
+        Some(BuiltinRuleId::SharedCteFilters) => {
             if inv.ctes == 0 {
                 "no WithCtes nodes in plan".to_owned()
             } else {
                 "no common filter predicates pushable across CTE consumers".to_owned()
             }
         }
-        "ConstantFolding" => "no foldable constant or simplifiable scalar expressions".to_owned(),
-        "Canonicalize" => "plan and scalar expressions are already in canonical form".to_owned(),
-        "MergeSameTableAggregates" => {
+        Some(BuiltinRuleId::ConstantFolding) => {
+            "no foldable constant or simplifiable scalar expressions".to_owned()
+        }
+        Some(BuiltinRuleId::Canonicalize) => {
+            "plan and scalar expressions are already in canonical form".to_owned()
+        }
+        Some(BuiltinRuleId::MergeSameTableAggregates) => {
             if inv.aggregates < 2 {
                 format!("fewer than 2 Aggregate nodes in plan ({})", inv.aggregates)
             } else {
                 "no compatible join of same-table aggregates matched merge preconditions".to_owned()
             }
         }
-        "FilterMerge" => {
+        Some(BuiltinRuleId::FilterMerge) => {
             if inv.adjacent_filters == 0 {
                 "no adjacent Filter(Filter(..)) nodes to merge".to_owned()
             } else {
                 "adjacent filters not eligible for merge".to_owned()
             }
         }
-        "JoinReductions" => {
+        Some(BuiltinRuleId::JoinReductions) => {
             if inv.joins == 0 {
                 "no Join nodes in plan".to_owned()
             } else if !inv.any_unique_keys {
@@ -914,7 +879,7 @@ pub fn diagnose_why_not(
                 )
             }
         }
-        "EquivalencePropagation" => {
+        Some(BuiltinRuleId::EquivalencePropagation) => {
             if !inv.non_empty_equivalences && !inv.any_constants && !inv.any_bounds {
                 "no proven non-null equalities, constants, or domain bounds in plan".to_owned()
             } else {
@@ -922,7 +887,7 @@ pub fn diagnose_why_not(
                     .to_owned()
             }
         }
-        "PredicatePushdown" => {
+        Some(BuiltinRuleId::PredicatePushdown) => {
             if inv.filters == 0 && inv.join_residual_filters == 0 {
                 "no Filter or residual Join predicates to push".to_owned()
             } else {
@@ -932,7 +897,7 @@ pub fn diagnose_why_not(
                 )
             }
         }
-        "WindowTopNPushdown" => {
+        Some(BuiltinRuleId::WindowTopNPushdown) => {
             if inv.windows == 0 {
                 "no Window nodes in plan".to_owned()
             } else {
@@ -942,7 +907,7 @@ pub fn diagnose_why_not(
                 )
             }
         }
-        "ReorderWindows" => {
+        Some(BuiltinRuleId::ReorderWindows) => {
             if inv.windows < 2 {
                 "fewer than 2 Window nodes in plan".to_owned()
             } else {
@@ -952,10 +917,10 @@ pub fn diagnose_why_not(
                 )
             }
         }
-        "ProjectionPruning" | "FinalProjectionPruning" => {
+        Some(BuiltinRuleId::ProjectionPruning | BuiltinRuleId::FinalProjectionPruning) => {
             "all projected and scanned columns are referenced or schemas already minimal".to_owned()
         }
-        "ExistentialSelfJoin" => {
+        Some(BuiltinRuleId::ExistentialSelfJoin) => {
             if inv.joins == 0 {
                 "no Join nodes in plan".to_owned()
             } else {
@@ -965,7 +930,7 @@ pub fn diagnose_why_not(
                 )
             }
         }
-        "LimitPushdown" => {
+        Some(BuiltinRuleId::LimitPushdown) => {
             if inv.limits == 0 {
                 "no Limit nodes in plan".to_owned()
             } else {
@@ -975,14 +940,14 @@ pub fn diagnose_why_not(
                 )
             }
         }
-        "PruneGroupByKeys" => {
+        Some(BuiltinRuleId::PruneGroupByKeys) => {
             if inv.aggregates == 0 {
                 "no Aggregate nodes in plan".to_owned()
             } else {
                 "no functionally determined GROUP BY keys found".to_owned()
             }
         }
-        "RedundantElimination" => {
+        Some(BuiltinRuleId::RedundantElimination) => {
             if inv.sorts == 0 && inv.aggregates == 0 && !root_props.is_contradictory() {
                 "no Sort, Aggregate, or empty-subtree simplification targets".to_owned()
             } else {
@@ -990,7 +955,7 @@ pub fn diagnose_why_not(
                     .to_owned()
             }
         }
-        "JoinReorder" => {
+        Some(BuiltinRuleId::JoinReorder) => {
             if inv.inner_joins < 2 {
                 format!(
                     "fewer than 2 reorderable Inner Join nodes in plan ({})",
@@ -1003,31 +968,41 @@ pub fn diagnose_why_not(
                 "current join order already selected as lowest cost".to_owned()
             }
         }
-        "GroupedMembership" => {
+        Some(BuiltinRuleId::GroupedMembership) => {
             if inv.joins == 0 || inv.aggregates == 0 {
                 "requires both Join and Aggregate nodes".to_owned()
             } else {
                 "no grouped membership join pattern matched".to_owned()
             }
         }
-        "IntersectInputs" => {
+        Some(BuiltinRuleId::IntersectInputs) => {
             if inv.joins == 0 {
                 "no Join nodes in plan".to_owned()
             } else {
                 "no eligible null-safe LeftSemi intersection input rewrite matched".to_owned()
             }
         }
-        "PreReorderCommonSubplans" | "CommonSubplans" => {
+        Some(BuiltinRuleId::PreReorderCommonSubplans | BuiltinRuleId::CommonSubplans) => {
             "no repeated eligible common subplans detected".to_owned()
         }
-        "NarrowJoinProject" => {
+        Some(BuiltinRuleId::NarrowJoinProject) => {
             if inv.joins == 0 {
                 "no Join nodes in plan".to_owned()
             } else {
                 "join output projections already narrow".to_owned()
             }
         }
-        _ => {
+        Some(BuiltinRuleId::EagerDistinctPushdown) => {
+            if !has_stats {
+                "no catalog statistics provided".to_owned()
+            } else if inv.aggregates == 0 || inv.inner_joins == 0 {
+                "requires both a DISTINCT Aggregate and an Inner Join".to_owned()
+            } else {
+                "no eligible DISTINCT-over-Inner-Join pattern satisfied cost and safety preconditions"
+                    .to_owned()
+            }
+        }
+        None => {
             let root = format_logical_properties(&root_props, &plan.schema(), false);
             if root.is_empty() {
                 "rule returned changed=false".to_owned()

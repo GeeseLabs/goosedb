@@ -23,24 +23,25 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::UnaryOp;
+use goose_ir::domain::DomainCut;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::NumericBound;
 use goose_ir::properties::expr_numeric_bound;
 use goose_ir::properties::expr_proven_numeric_bound;
 
 use super::bindings::slot;
-use super::predicate_pushdown::JoinColumns;
-use super::predicate_pushdown::JoinSide;
 use crate::algebra::BoundsCache;
 use crate::algebra::column_bounds;
 use crate::algebra::expr_bounds;
+use crate::rules::predicate_pushdown::JoinColumns;
+use crate::rules::predicate_pushdown::JoinSide;
 
 const MAX_ADDITIVE_TERMS: usize = 16;
 
 /// Cheap pre-filter for whether `expr` (or a conjunct inside it) is an exact
 /// integer equality with additive/subtractive/negated structure worth separating
 /// across a join boundary.
-pub(super) fn has_additive_equality(expr: &Expr) -> bool {
+pub(crate) fn has_additive_equality(expr: &Expr) -> bool {
     match expr {
         Expr::BinaryExpr {
             left,
@@ -185,7 +186,7 @@ fn expr_bounded_over_join(
 /// `a.x - b.y = 5` -> `a.x = b.y + 5`) into a separated `left_expr = right_expr`
 /// equality when both the original and rewritten expressions are proven
 /// overflow-free.
-pub(super) fn separate_additive_equality(
+pub(crate) fn separate_additive_equality(
     predicate: &Expr,
     left: &LogicalPlan,
     right: &LogicalPlan,
@@ -281,7 +282,7 @@ pub(super) fn separate_additive_equality(
     })
 }
 
-pub(super) fn safe_equality(
+pub(crate) fn safe_equality(
     predicate: &Expr,
     left: &LogicalPlan,
     right: &LogicalPlan,
@@ -313,7 +314,7 @@ pub(super) fn safe_equality(
     })
 }
 
-pub(in crate::rules) fn may_invert(predicate: &Expr, schema: &Schema, exprs: &[Expr]) -> bool {
+pub(crate) fn may_invert(predicate: &Expr, schema: &Schema, exprs: &[Expr]) -> bool {
     let output = match predicate {
         Expr::BinaryExpr {
             left, op, right, ..
@@ -360,7 +361,7 @@ pub(in crate::rules) fn may_invert(predicate: &Expr, schema: &Schema, exprs: &[E
     }
 }
 
-pub(in crate::rules) fn inverse(
+pub(crate) fn inverse(
     predicate: &Expr,
     schema: &Schema,
     exprs: &[Expr],
@@ -447,7 +448,7 @@ pub(in crate::rules) fn inverse(
     })
 }
 
-pub(super) fn date_offset<'a>(
+pub(crate) fn date_offset<'a>(
     expr: &'a Expr,
     source: &Schema,
     props: &LogicalProperties,
@@ -474,9 +475,7 @@ pub(super) fn date_offset<'a>(
     }
     let delta = i128::from(*n);
     let ranges = props.domain(slot(col, source)?)?.ranges();
-    use goose_ir::domain::DomainCut::After;
-    use goose_ir::domain::DomainCut::Before;
-    let (Before(ScalarValue::Date32(lo)), After(ScalarValue::Date32(hi))) =
+    let (DomainCut::Before(ScalarValue::Date32(lo)), DomainCut::After(ScalarValue::Date32(hi))) =
         (ranges.first()?.start(), ranges.last()?.end())
     else {
         return None;

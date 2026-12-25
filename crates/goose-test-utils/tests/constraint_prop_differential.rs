@@ -43,8 +43,8 @@ use goose_ir::try_cast;
 use goose_ir::variant::VariantValue;
 use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
+use goose_optimizer::rules::CommonSubplans;
 use goose_optimizer::rules::SubqueryDecorrelation;
-use goose_optimizer::rules::common_subplans::CommonSubplans;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
@@ -601,7 +601,7 @@ fn common_expand_preserves_signed_zero_in_values_and_project_literals() {
             inputs: vec![expand(-0.0), expand(0.0)],
             schema: out_schema.clone(),
         });
-        let shared = CommonSubplans.optimize(plan.clone()).unwrap().0;
+        let shared = CommonSubplans::new().optimize(plan.clone()).unwrap().0;
         assert_eq!(
             execute(&ctx, &shared).unwrap(),
             [["f64:0"], ["f64:8000000000000000"]]

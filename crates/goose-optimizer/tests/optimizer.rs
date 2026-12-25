@@ -278,7 +278,9 @@ fn test_cost_based_join_reorder_star_schema_and_outer_safety() {
     let proj_schema = root.schema();
 
     let optimizer = Optimizer::new();
-    let no_catalog = optimizer.optimize_with_trace(root.clone()).unwrap();
+    let no_catalog = optimizer
+        .optimize_with_trace_and_stats(root.clone(), None)
+        .unwrap();
     let risk_edges = no_catalog
         .join_trace
         .lines()
@@ -369,7 +371,9 @@ fn test_optimizer_rules_through_sink_preserve_output_and_prune_deep() {
     let proj = goose_ir::test_support::bind_test_plan(proj);
     let proj_schema = proj.schema();
 
-    let opt = Optimizer::new().optimize_with_trace(proj).unwrap();
+    let opt = Optimizer::new()
+        .optimize_with_trace_and_stats(proj, None)
+        .unwrap();
     let tree = spec.display_tree(&opt.plan);
     assert!(
         tree.contains("filters=[(o_totalprice > 150)]"),

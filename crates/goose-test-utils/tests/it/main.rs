@@ -13,8 +13,6 @@
 // limitations under the License.
 
 mod iceberg_partitions;
-#[path = "../common/known_violations.rs"]
-mod known_violations;
 #[path = "../common/sql_logic.rs"]
 mod sql_logic;
 
