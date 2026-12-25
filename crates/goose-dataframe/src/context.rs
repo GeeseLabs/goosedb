@@ -1248,6 +1248,20 @@ impl SessionContext {
         session
     }
 
+    /// Forks a session for executing a pre-bound direct DML statement outside the catalog lock,
+    /// preserving any statement-scoped `adhoc_sources` (table functions, URI scans, time-travel
+    /// scans, and metadata tables) created during binding.
+    #[doc(hidden)]
+    pub fn fork_for_direct_execution(
+        &self,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
+        let session = self.fork_for_discovery(cancel);
+        *session.adhoc_sources.write() = self.adhoc_sources.read().clone();
+        *session.adhoc_checked.lock() = self.adhoc_checked.lock().clone();
+        session
+    }
+
     /// Registers a driver for this session and future forks.
     pub fn register_format_driver(
         &mut self,

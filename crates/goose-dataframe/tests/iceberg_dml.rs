@@ -142,8 +142,8 @@ fn sql_delete_from_iceberg_sparse_dv_self_subquery_cow_drop_and_explain() {
     assert!(self_plan.contains("__goose_dml_self"), "{self_plan}");
 
     // Commit an external row (id=12, grp=99) via a separate session so `ctx`'s cached catalog
-    // reader is stale while disk is newer; self-referencing DELETE must see the consistent
-    // latest snapshot for BOTH target scan and subquery!
+    // reader is stale while disk is newer; qualified self-referencing `default.events` DELETE must
+    // rebind to `__goose_dml_self` and read the single consistent latest snapshot!
     let mut external = SessionContext::new();
     external
         .execute_etl_sql(&format!(
@@ -159,7 +159,7 @@ fn sql_delete_from_iceberg_sparse_dv_self_subquery_cow_drop_and_explain() {
     assert_eq!(
         ddl_status(
             &mut ctx,
-            "DELETE FROM events AS e WHERE e.grp IN (SELECT grp FROM events WHERE id IN (4, 12))"
+            "DELETE FROM events AS e WHERE e.grp IN (SELECT grp FROM default.events WHERE id IN (4, 12))"
         ),
         "Deleted 4 rows"
     );
@@ -226,5 +226,42 @@ fn sql_delete_from_iceberg_sparse_dv_self_subquery_cow_drop_and_explain() {
             .unwrap_err()
             .code,
         ErrorCode::AccessDenied
+    );
+
+    // 7. External schema drift (DROP COLUMN + ADD COLUMN) fails closed instead of misprojecting.
+    let drift_loc = dir.path().join("drift_events");
+    let mut drift_ctx = SessionContext::new();
+    drift_ctx
+        .execute_etl_sql(&format!(
+            "CREATE TABLE drift_events (id BIGINT, val BIGINT) USING ICEBERG LOCATION '{}'",
+            drift_loc.display()
+        ))
+        .unwrap();
+    drift_ctx
+        .execute_etl_sql("INSERT INTO drift_events VALUES (1, 100), (2, 1)")
+        .unwrap();
+    let mut ext_alter = SessionContext::new();
+    ext_alter
+        .execute_etl_sql(&format!(
+            "CREATE TABLE IF NOT EXISTS drift_events (id BIGINT, val BIGINT) \
+             USING ICEBERG LOCATION '{}'",
+            drift_loc.display()
+        ))
+        .unwrap();
+    ext_alter
+        .execute_etl_sql("ALTER TABLE drift_events DROP COLUMN id")
+        .unwrap();
+    ext_alter
+        .execute_etl_sql("ALTER TABLE drift_events ADD COLUMN tag BIGINT")
+        .unwrap();
+    let drift_err = drift_ctx
+        .execute_etl_sql("DELETE FROM drift_events WHERE id = 1")
+        .unwrap_err();
+    assert_eq!(drift_err.code, ErrorCode::InvalidSql);
+    assert!(drift_err.message.contains("schema changed"), "{drift_err}");
+    // Both original rows remain intact on disk.
+    assert_eq!(
+        query_ids(&mut ext_alter, "SELECT val FROM drift_events"),
+        vec![1, 100]
     );
 }

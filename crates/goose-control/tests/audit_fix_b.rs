@@ -652,9 +652,14 @@ async fn control_plane_executes_delete_explain_cache_invalidation_and_read_scope
     assert!(explain.explain_text.is_some());
     assert!(!explain.committed_for_test());
 
-    // DELETE commits, bumps memory_epoch (invalidating result cache), and refreshes catalog.
+    // DELETE with adhoc table-function subquery (`range`) works on ControlPlane, bumps
+    // memory_epoch (invalidating result cache), and refreshes catalog without dropping
+    // registrations.
     let del = control
-        .execute_sql("DELETE FROM events WHERE id = 2", None)
+        .execute_sql(
+            "DELETE FROM events WHERE id IN (SELECT range FROM range(2, 3))",
+            None,
+        )
         .unwrap();
     assert!(del.committed_for_test());
     assert_eq!(
@@ -663,6 +668,25 @@ async fn control_plane_executes_delete_explain_cache_invalidation_and_read_scope
             .unwrap()
             .rows,
         vec![vec![json!(1)], vec![json!(3)]]
+    );
+
+    // Post-DELETE external INSERT is still picked up by refresh_query_sources (registrations kept).
+    let mut external = goose_dataframe::internal::SessionContext::new();
+    external
+        .execute_etl_sql(&format!(
+            "CREATE TABLE IF NOT EXISTS events (id BIGINT, grp BIGINT) USING ICEBERG LOCATION '{}'",
+            table_loc.display()
+        ))
+        .unwrap();
+    external
+        .execute_etl_sql("INSERT INTO events VALUES (99, 990)")
+        .unwrap();
+    assert_eq!(
+        control
+            .execute_sql("SELECT id FROM events ORDER BY id", Some(10))
+            .unwrap()
+            .rows,
+        vec![vec![json!(1)], vec![json!(3)], vec![json!(99)]]
     );
 
     // EXPLAIN FORMAT JSON DELETE returns materialized plan row cleanly.
@@ -675,15 +699,41 @@ async fn control_plane_executes_delete_explain_cache_invalidation_and_read_scope
     assert!(json_explain.explain_text.is_some());
     assert_eq!(json_explain.rows.len(), 1);
 
-    // Write-only principal without query:read is denied DELETE that reads tables.
+    // Write-only principal without query:read is denied BEFORE column binding (no schema leak).
     let mut write_only = control.clone();
     let mut principal = goose_io::auth::Principal::operator();
     principal.scopes = ["query:write".to_owned()].into();
     *write_only.principal_mut_for_test() = Arc::new(principal);
     let err = write_only
-        .execute_sql("DELETE FROM events WHERE id = 1", None)
+        .execute_sql("DELETE FROM events WHERE __probe__ = 1", None)
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AccessDenied);
+    assert!(!err.message.contains("grp"), "{err}");
+
+    // Read-only workspace (`defaults.read_only = true`) rejects DELETE with AccessDenied.
+    let ro_control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    });
+    ro_control
+        .execute_sql(
+            &format!(
+                "CREATE TABLE IF NOT EXISTS ro_events (id BIGINT, grp BIGINT) \
+                 USING ICEBERG LOCATION '{}'",
+                table_loc.display()
+            ),
+            None,
+        )
+        .unwrap();
+    let ro_spec: goose_io::workspace::WorkspaceSpec =
+        serde_json::from_value(json!({"version": 1, "defaults": {"read_only": true}})).unwrap();
+    ro_control
+        .apply_workspace(&ro_spec, goose_io::workspace::TrustPosture::TrustedHost)
+        .unwrap();
+    let ro_err = ro_control
+        .execute_sql("DELETE FROM ro_events WHERE id = 1", None)
+        .unwrap_err();
+    assert_eq!(ro_err.code, ErrorCode::AccessDenied);
 
     // Multi-statement script pre-flight (`check_job_script`) and execution handle CREATE + DELETE.
     let script_loc = dir.path().join("script_events");

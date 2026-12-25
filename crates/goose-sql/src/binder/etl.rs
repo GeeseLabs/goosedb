@@ -276,6 +276,7 @@ impl SqlBinder<'_> {
         alias: Option<&crate::syntax::ast::Ident>,
         selection: Option<&crate::syntax::ast::Expr>,
     ) -> exn::Result<SqlStatement, SqlError> {
+        self.provider.validate_source_read()?;
         let table_name = self.resolve_table_reference(name)?;
         let target = self.resolve_insert_target(&table_name)?;
         if target.format != SinkFormat::Iceberg {

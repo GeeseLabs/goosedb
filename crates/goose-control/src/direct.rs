@@ -258,7 +258,7 @@ impl ControlPlane {
                 let mut forked = self
                     .catalog
                     .read_session()
-                    .fork_for_discovery(cancel.cloned());
+                    .fork_for_direct_execution(cancel.cloned());
                 let outcome = forked
                     .execute_delete_outcome(table.clone(), file_col, pos_col, plan, explain)
                     .map_err(|err| self.adapt_stateless_error(ControlError::from_dataframe(err)))?;
@@ -287,14 +287,45 @@ impl ControlPlane {
                         let committed = outcome.committed;
                         if committed {
                             let opt_target = outcome.target.as_optimize_location();
-                            let mut state = self.catalog.write_state();
-                            state.registrations.retain(|name, record| {
-                                name != &table
-                                    && !goose_io::same_storage_location(
-                                        &record.location,
+                            let staged = ControlCatalog::from_session(
+                                self.catalog.read_session().registration_context(),
+                            );
+                            let matching_names: Vec<String> = self
+                                .catalog
+                                .read_state()
+                                .registrations
+                                .iter()
+                                .filter(|(_, stamp)| {
+                                    goose_io::same_storage_location(
+                                        &stamp.location,
                                         &opt_target.location,
                                     )
-                            });
+                                })
+                                .map(|(name, _)| name.clone())
+                                .collect();
+                            let unpinned: Vec<TableRecord> = matching_names
+                                .iter()
+                                .filter_map(|name| self.catalog.get_table(name))
+                                .filter(|record| record.pinned_snapshot_id().is_none())
+                                .collect();
+                            let mut refreshed_records = Vec::new();
+                            for record in &unpinned {
+                                match staged.refresh_source(record) {
+                                    Ok(Some(fresh)) => refreshed_records.push(fresh),
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        log::warn!(
+                                            "DELETE committed but registration refresh failed for '{}': {error}",
+                                            record.name
+                                        );
+                                    }
+                                }
+                            }
+                            if !refreshed_records.is_empty() {
+                                self.catalog
+                                    .install_refreshed_sources(&staged, refreshed_records);
+                            }
+                            let mut state = self.catalog.write_state();
                             state.memory_epoch = state.memory_epoch.wrapping_add(1);
                             let refreshed = state.session.refresh_optimized_target(&opt_target);
                             state.session.clear_adhoc_sources();

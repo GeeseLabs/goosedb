@@ -105,35 +105,52 @@ impl Drop for TempCatalogGuard<'_> {
 }
 
 /// Recursively rewrites the DML target `TableScan` (carrying both synthetic locator columns) to
-/// `target_alias`, and any other scan of `table_name` (including inside `ScalarSubquery`,
-/// `InSubquery`, `Exists`, and expanded views) to `subquery_alias` so every scan reads the exact
-/// same pinned snapshot.
+/// `target_alias` while capturing its bound visible schema, and rewrites any other scan targeting
+/// the same physical Iceberg table (including qualified aliases like `default.t` / `mount.t` and
+/// scans inside `ScalarSubquery`, `InSubquery`, `Exists`, and expanded views) to `subquery_alias`
+/// so every scan reads the exact same pinned snapshot.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Recursive helper threads target/subquery aliases and match counters without allocating a context struct"
+    reason = "Recursive helper threads target/subquery aliases, matcher closure, and output accumulators"
 )]
-fn rebind_dml_scans_inner(
+fn rebind_dml_scans_inner<F>(
     plan: LogicalPlan,
     table_name: &str,
     file_col: &str,
     pos_col: &str,
     target_alias: &str,
     subquery_alias: &str,
+    is_same_target: &mut F,
     target_matches: &mut usize,
     self_ref_matches: &mut usize,
-) -> LogicalPlan {
+    bound_visible: &mut Option<Vec<goose_ir::Field>>,
+) -> LogicalPlan
+where
+    F: FnMut(&str) -> bool,
+{
     transform_plan_up_infallible(plan, &mut |mut node| {
-        if let LogicalPlan::TableScan(ref mut spec) = node
-            && spec.table_name == table_name
-        {
-            if spec.schema.index_of(file_col).is_some() && spec.schema.index_of(pos_col).is_some() {
+        if let LogicalPlan::TableScan(ref mut spec) = node {
+            if spec.table_name == table_name
+                && spec.schema.index_of(file_col).is_some()
+                && spec.schema.index_of(pos_col).is_some()
+            {
                 *target_matches += 1;
+                let visible = spec
+                    .schema
+                    .fields
+                    .iter()
+                    .filter(|f| f.name != file_col && f.name != pos_col)
+                    .cloned()
+                    .collect();
+                *bound_visible = Some(visible);
                 spec.table_name = target_alias.to_owned();
-            } else {
+                return Transformed::yes(node);
+            }
+            if is_same_target(&spec.table_name) {
                 *self_ref_matches += 1;
                 spec.table_name = subquery_alias.to_owned();
+                return Transformed::yes(node);
             }
-            return Transformed::yes(node);
         }
         transform_plan_exprs_infallible(node, &mut |expr| {
             transform_expr_up_infallible(expr, &mut |mut e| match &mut e {
@@ -147,8 +164,10 @@ fn rebind_dml_scans_inner(
                         pos_col,
                         target_alias,
                         subquery_alias,
+                        is_same_target,
                         target_matches,
                         self_ref_matches,
+                        bound_visible,
                     );
                     Transformed::yes(e)
                 }
@@ -159,16 +178,21 @@ fn rebind_dml_scans_inner(
     .data
 }
 
-fn rebind_dml_scans(
+fn rebind_dml_scans<F>(
     plan: LogicalPlan,
     table_name: &str,
     file_col: &str,
     pos_col: &str,
     target_alias: &str,
     subquery_alias: &str,
-) -> exn::Result<(LogicalPlan, usize), DataFrameError> {
+    mut is_same_target: F,
+) -> exn::Result<(LogicalPlan, usize, Vec<goose_ir::Field>), DataFrameError>
+where
+    F: FnMut(&str) -> bool,
+{
     let mut target_matches = 0usize;
     let mut self_ref_matches = 0usize;
+    let mut bound_visible = None;
     let rewritten = rebind_dml_scans_inner(
         plan,
         table_name,
@@ -176,15 +200,22 @@ fn rebind_dml_scans(
         pos_col,
         target_alias,
         subquery_alias,
+        &mut is_same_target,
         &mut target_matches,
         &mut self_ref_matches,
+        &mut bound_visible,
     );
     if target_matches != 1 {
         exn::bail!(DataFrameError::internal(format!(
             "Expected exactly 1 DML target scan for '{table_name}', found {target_matches}"
         )));
     }
-    Ok((rewritten, self_ref_matches))
+    let visible = bound_visible.ok_or_else(|| {
+        DataFrameError::internal(format!(
+            "Missing bound schema for DML target '{table_name}'"
+        ))
+    })?;
+    Ok((rewritten, self_ref_matches, visible))
 }
 
 fn borrow_utf8_row(col: &Vector, row: usize) -> Option<&str> {
@@ -440,7 +471,7 @@ impl SessionContext {
     ) -> exn::Result<DeleteOutcome, DataFrameError> {
         let _context = self.enter_context();
         let is_explain = explain.is_some();
-        if !is_explain && self.read_only {
+        if !is_explain && self.is_read_only() {
             exn::bail!(DataFrameError::access_denied(
                 "Mutating SQL is disabled for this session"
             ));
@@ -477,14 +508,50 @@ impl SessionContext {
 
         let target_alias = self.next_temp_alias("__goose_dml_target", None);
         let subquery_alias = self.next_temp_alias("__goose_dml_self", Some(&target_alias));
-        let (rewritten_plan, self_ref_matches) = rebind_dml_scans(
+        let target_loc_for_match = target.location.clone();
+        let (rewritten_plan, self_ref_matches, bound_visible) = rebind_dml_scans(
             plan,
             &table,
             &file_col,
             &pos_col,
             &target_alias,
             &subquery_alias,
+            |scan_name| {
+                if scan_name == table {
+                    return true;
+                }
+                if let Some(src) = self.registered_source(scan_name) {
+                    return self.registered_target(scan_name).is_some()
+                        && src
+                            .as_any()
+                            .downcast_ref::<IcebergTableSource>()
+                            .is_some_and(|ice| {
+                                goose_io::same_storage_location(
+                                    ice.table_location(),
+                                    &target_loc_for_match,
+                                )
+                            });
+                }
+                self.resolve_iceberg_dml_target(scan_name, false)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|other| {
+                        goose_io::same_storage_location(&other.location, &target_loc_for_match)
+                    })
+            },
         )?;
+
+        let live_schema = goose_vector::TableSource::schema(&live_src);
+        if bound_visible.len() != live_schema.fields.len()
+            || bound_visible
+                .iter()
+                .zip(&live_schema.fields)
+                .any(|(b, l)| b.name != l.name || b.data_type != l.data_type)
+        {
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "Target table '{table}' schema changed since statement binding; retry statement"
+            )));
+        }
 
         let self_ref_src = if self_ref_matches > 0 {
             let self_open = resolved_meta.as_deref().unwrap_or(open_path);
