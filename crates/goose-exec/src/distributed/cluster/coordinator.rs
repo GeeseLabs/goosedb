@@ -1210,8 +1210,13 @@ impl Coordinator {
         let job_id = NEXT_DISTRIBUTED_ID.fetch_add(1, Ordering::Relaxed);
         match &config.execution_mode {
             ExecutionMode::Local => {
-                let query_spill = effective_sink_runtime
+                // Open internal query spill with the operator-level coordinator runtime so user
+                // internal-storage denials on `sink_runtime_override` never self-deny spill.
+                let internal_runtime = self
+                    .sink_runtime
                     .as_ref()
+                    .or(effective_sink_runtime.as_ref());
+                let query_spill = internal_runtime
                     .map(|rt| rt.open_spill_runtime())
                     .transpose()
                     .map_err(DistributedError::from_io)?
@@ -1276,9 +1281,13 @@ impl Coordinator {
                 let shuffle_used = Arc::new(AtomicBool::new(resolved_shuffle.always().is_some()));
                 let overflow_dispatched = Arc::new(AtomicBool::new(false));
                 let completed_cleanly = Arc::new(AtomicBool::new(false));
+                let internal_runtime = self
+                    .sink_runtime
+                    .as_ref()
+                    .or(effective_sink_runtime.as_ref());
                 let shuffle_cleanup_store = open_shuffle_cleanup_store(
                     &resolved_shuffle,
-                    effective_sink_runtime.as_ref(),
+                    internal_runtime,
                     cancel.clone(),
                 )?;
                 let _shuffle_cleanup = ShuffleJobCleanupGuard {

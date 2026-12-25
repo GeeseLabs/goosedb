@@ -848,6 +848,9 @@ impl SessionContext {
                         if entry.is_dir && self.is_active_namespace_root(mount, &entry.uri)? {
                             continue;
                         }
+                        if self.location_policy().check_read_path(&entry.uri).is_err() {
+                            continue;
+                        }
                         if let Some(name) = entry.uri.trim_end_matches('/').rsplit('/').next() {
                             add(name, entry.is_dir);
                         }

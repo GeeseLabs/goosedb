@@ -708,8 +708,16 @@ impl OpenDalObjectStore {
                 let mut builder = opendal::services::Azblob::default().container(container);
                 if let Some(grant) = grant {
                     // Scoped/vended grant: strictly isolate from host AZURE_STORAGE_* env vars.
-                    let acct =
-                        prop(&["adls.account-name", "azure.account-name"]).or(account.as_deref());
+                    let grant_acct = prop(&["adls.account-name", "azure.account-name"]);
+                    if let (Some(uri_acct), Some(ga)) = (account.as_deref(), grant_acct)
+                        && !uri_acct.eq_ignore_ascii_case(ga)
+                    {
+                        exn::bail!(IoError::access_denied(format!(
+                            "Azure URI account for '{}' conflicts with scoped grant account-name",
+                            redact_uri(raw_key)
+                        )));
+                    }
+                    let acct = grant_acct.or(account.as_deref());
                     if let Some(acct_name) = acct {
                         builder = builder.account_name(acct_name);
                     }

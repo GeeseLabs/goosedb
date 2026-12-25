@@ -987,7 +987,12 @@ impl ControlPlane {
             .read_session()
             .fork()
             .with_runtime_context(Arc::default());
-        session.set_location_policy(goose_io::LocationPolicy::default());
+        let (denied_local, denied_remote) = self.internal_storage_denials();
+        session.set_location_policy(
+            goose_io::LocationPolicy::default()
+                .with_denied_local_roots(denied_local)
+                .with_denied_remote_prefixes(denied_remote),
+        );
         use goose_io::mounts::MountKind;
         use goose_io::workspace::CatalogSpec;
         use goose_io::workspace::TrustPosture;

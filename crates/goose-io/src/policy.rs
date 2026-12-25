@@ -315,6 +315,27 @@ impl LocationPolicy {
         denied.remote_prefixes.dedup();
     }
 
+    /// Inherits already-normalized denial entries from `other` without re-normalizing
+    /// percent-escapes or filesystem paths.
+    #[doc(hidden)]
+    pub fn inherit_denied_locations(&mut self, other: &Self) {
+        let Some(src) = other.denied.as_deref() else {
+            return;
+        };
+        if src.local_roots.is_empty() && src.remote_prefixes.is_empty() {
+            return;
+        }
+        let denied = self.denied.get_or_insert_with(Default::default);
+        denied.local_roots.extend(src.local_roots.iter().cloned());
+        denied.local_roots.sort();
+        denied.local_roots.dedup();
+        denied
+            .remote_prefixes
+            .extend(src.remote_prefixes.iter().cloned());
+        denied.remote_prefixes.sort();
+        denied.remote_prefixes.dedup();
+    }
+
     #[doc(hidden)]
     pub fn denied_local_roots(&self) -> &[PathBuf] {
         self.denied
@@ -357,9 +378,8 @@ impl LocationPolicy {
             return Ok(());
         }
         let loc = normalize_remote_prefix(location)?;
-        for prefix in denied {
-            let root = normalize_remote_prefix(prefix)?;
-            if remote_uri_within(&root, &loc) {
+        for root in denied {
+            if remote_uri_within(root, &loc) {
                 exn::bail!(IoError::access_denied(
                     "Access to coordinator internal storage is denied"
                 ));
@@ -495,6 +515,7 @@ fn normalize_remote_prefix(uri: &str) -> exn::Result<String, IoError> {
         let host = url
             .host_str()
             .ok_or_else(|| IoError::access_denied("HTTP URI missing host"))?
+            .trim_end_matches('.')
             .to_ascii_lowercase();
         let authority = match url.port() {
             Some(port) => format!("{host}:{port}"),
@@ -551,9 +572,42 @@ fn normalize_remote_prefix(uri: &str) -> exn::Result<String, IoError> {
     })
 }
 
+fn split_az_uri(uri: &str) -> Option<(&str, Option<&str>, &str)> {
+    let rest = uri.strip_prefix("az://")?;
+    let (auth, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, p),
+        None => (rest, ""),
+    };
+    let (container, account) = match auth.split_once('@') {
+        Some((c, a)) if !a.is_empty() => (c, Some(a)),
+        Some((c, _)) => (c, None),
+        None => (auth, None),
+    };
+    Some((container, account, path))
+}
+
 fn remote_uri_within(root: &str, candidate: &str) -> bool {
     if root.is_empty() || candidate.is_empty() {
         return false;
+    }
+    if let (Some((r_cont, r_acct, r_path)), Some((c_cont, c_acct, c_path))) =
+        (split_az_uri(root), split_az_uri(candidate))
+    {
+        if r_cont != c_cont {
+            return false;
+        }
+        // Fail closed when either side omits `@account` (e.g. `az://cont/...` vs
+        // `abfss://cont@acct.dfs.core.windows.net/...`).
+        if let (Some(ra), Some(ca)) = (r_acct, c_acct)
+            && ra != ca
+        {
+            return false;
+        }
+        return r_path.is_empty()
+            || c_path == r_path
+            || c_path
+                .strip_prefix(r_path)
+                .is_some_and(|rest| rest.starts_with('/'));
     }
     candidate == root
         || candidate

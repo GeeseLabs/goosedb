@@ -144,6 +144,12 @@ impl RuntimeContext {
             .filter(|w| w.posture != TrustPosture::TrustedHost)
             .map(|w| &w.policy)
     }
+
+    pub(in crate::context) fn sync_workspace_denials(&mut self, source: &LocationPolicy) {
+        if let Some(bound) = self.bound.as_mut() {
+            Arc::make_mut(bound).policy.inherit_denied_locations(source);
+        }
+    }
 }
 
 fn location(uri: &str, posture: &TrustPosture) -> exn::Result<String, IoError> {
@@ -213,10 +219,7 @@ impl Binding<'_> {
         let mut confined;
         let policy = if remote {
             confined = LocationPolicy::confined(Vec::new());
-            confined.extend_denied_locations(
-                self.policy.denied_local_roots(),
-                self.policy.denied_remote_prefixes(),
-            );
+            confined.inherit_denied_locations(self.policy);
             &confined
         } else {
             self.policy
@@ -540,10 +543,7 @@ impl SessionContext {
                 LocationPolicy::confined(vec![root])
             }
         };
-        policy.extend_denied_locations(
-            self.location_policy.denied_local_roots(),
-            self.location_policy.denied_remote_prefixes(),
-        );
+        policy.inherit_denied_locations(self.location_policy());
         let mut runtime = match posture {
             TrustPosture::UntrustedProject { .. } => RuntimeContext::default(),
             _ => self

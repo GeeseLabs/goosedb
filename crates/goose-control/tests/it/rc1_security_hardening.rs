@@ -532,4 +532,91 @@ uri = "{}"
         show_res.is_ok(),
         "SHOW TABLES on public mount containing denied _goose_state subdir must succeed: {show_res:?}"
     );
+
+    // P1-1: A durable sink query (`COPY TO`) on a coordinator with a configured `spill_dir`
+    // must open internal spill via the operator-level runtime rather than self-denying, while
+    // writing directly into the denied `spill_dir` remains rejected.
+    let spill_dir = dir.path().join("internal_spill");
+    std::fs::create_dir_all(&spill_dir).unwrap();
+    let spill_control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        num_threads: 1,
+        allow_local_paths: true,
+        spill_dir: Some(spill_dir.clone()),
+        ..Default::default()
+    });
+    let spill_overlay = spill_control.session_overlay();
+    let copy_ok_path = public_dir.join("out.parquet");
+    let copy_ok = spill_overlay.execute_sql(
+        &format!("COPY (SELECT 1 AS a) TO '{}'", copy_ok_path.display()),
+        None,
+    );
+    assert!(
+        copy_ok.is_ok(),
+        "durable COPY TO authorized mount must not self-deny internal spill: {copy_ok:?}"
+    );
+    let copy_denied_path = spill_dir.join("escape.parquet");
+    let copy_denied = spill_overlay.execute_sql(
+        &format!("COPY (SELECT 1 AS a) TO '{}'", copy_denied_path.display()),
+        None,
+    );
+    assert!(
+        copy_denied.is_err(),
+        "COPY TO coordinator internal spill_dir must be denied"
+    );
+
+    // P0-1: A RemoteUntrusted workspace overlay must still inherit coordinator internal storage
+    // denials even when `set_location_policy` is applied after workspace binding.
+    let mut remote_session = goose_dataframe::SessionContext::new();
+    remote_session
+        .apply_workspace(
+            &goose_io::workspace::WorkspaceSpec::default(),
+            goose_io::workspace::TrustPosture::RemoteUntrusted,
+        )
+        .unwrap();
+    remote_session.set_location_policy(
+        goose_io::LocationPolicy::default()
+            .with_denied_local_roots(vec![internal_state.clone()])
+            .with_denied_remote_prefixes(vec![
+                "https://internal.example.com/_goose_state".into(),
+                "abfss://cont@myacct.dfs.core.windows.net/_goose_state".into(),
+                "s3://bucket/dir%252f_secret".into(),
+            ]),
+    );
+    let remote_pol = remote_session.location_policy();
+    assert!(
+        remote_pol
+            .check_read_path("https://internal.example.com/_goose_state/job.parquet")
+            .is_err(),
+        "RemoteUntrusted workspace must not mask coordinator remote denials"
+    );
+    // P1-2: Trailing dot FQDN on HTTP(S) host must not bypass denied remote prefix.
+    assert!(
+        remote_pol
+            .check_read_path("https://internal.example.com./_goose_state/job.parquet")
+            .is_err(),
+        "HTTP(S) trailing-dot FQDN must not bypass denied remote prefix"
+    );
+    // P1-3: Azure accountless `az://cont/...` must fail-closed against `abfss://cont@acct...`.
+    assert!(
+        remote_pol
+            .check_read_path("az://cont/_goose_state/job.parquet")
+            .is_err(),
+        "accountless az:// URI must not bypass abfss://...@acct denial"
+    );
+    let rev_az = goose_io::LocationPolicy::default()
+        .with_denied_remote_prefixes(vec!["az://cont/_goose_state".into()]);
+    assert!(
+        rev_az
+            .check_read_path("abfss://cont@myacct.dfs.core.windows.net/_goose_state/job.parquet")
+            .is_err(),
+        "abfss://...@acct URI must not bypass accountless az:// denial"
+    );
+    // P2: Pre-normalized `%25` literal must not double-decode into a `/` false match.
+    assert!(
+        remote_pol
+            .check_read_path("s3://bucket/dir/_secret/file.parquet")
+            .is_ok(),
+        "percent-encoded %252f denied prefix must not double-decode to match /"
+    );
 }
