@@ -41,14 +41,14 @@ pub enum PhysicalType {
     Binary,
 }
 
-pub const NANOS_PER_MICRO: i64 = 1_000;
-pub const HLL_P: u32 = 10;
-pub const HLL_REGISTERS: usize = 1 << HLL_P;
+const NANOS_PER_MICRO: i64 = 1_000;
+pub(crate) const HLL_P: u32 = 10;
+pub(crate) const HLL_REGISTERS: usize = 1 << HLL_P;
 /// Maximum byte length stored in stripe/table string or binary min/max bounds (matches `PGI1`).
-pub const MAX_SCALAR_BYTES_LEN: usize = 64;
+pub(crate) const MAX_SCALAR_BYTES_LEN: usize = 64;
 
 #[inline]
-pub fn micros_to_nanos(micros: i64) -> Result<i64, IoError> {
+pub(crate) fn micros_to_nanos(micros: i64) -> Result<i64, IoError> {
     micros.checked_mul(NANOS_PER_MICRO).ok_or_else(|| {
         IoError::overflow(format!(
             "Timestamp {micros} us exceeds i64 Unix nanosecond range"
@@ -64,7 +64,7 @@ pub fn nanos_to_micros(nanos: i64) -> i64 {
 
 /// Canonical minimal 64-bit physical type chosen for an IR `DataType` on `.goose` disk.
 #[inline]
-pub fn physical_type_for_ir(dt: &DataType) -> PhysicalType {
+pub(crate) fn physical_type_for_ir(dt: &DataType) -> PhysicalType {
     match dt {
         DataType::Null => PhysicalType::Null,
         DataType::Boolean => PhysicalType::Boolean,
@@ -88,7 +88,7 @@ pub fn physical_type_for_ir(dt: &DataType) -> PhysicalType {
 
 /// Whether a column chunk of IR type `dt` may store physical type `pt`. A decimal chunk of any
 /// precision stores `Int64` when all of its values fit, and `Int128` otherwise.
-pub fn physical_type_compatible_with_ir(pt: PhysicalType, dt: &DataType) -> bool {
+pub(crate) fn physical_type_compatible_with_ir(pt: PhysicalType, dt: &DataType) -> bool {
     match dt {
         DataType::Decimal(..) => pt == PhysicalType::Int128 || pt == PhysicalType::Int64,
         _ => pt == physical_type_for_ir(dt),
@@ -454,11 +454,11 @@ const SCALAR_BINARY_TRUNC_LOWER: u8 = 18;
 const SCALAR_UTF8_TRUNC_UPPER: u8 = 19;
 const SCALAR_BINARY_TRUNC_UPPER: u8 = 20;
 
-pub fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..s.floor_char_boundary(max_bytes)]
 }
 
-pub fn utf8_prefix_upper(s: &str) -> Option<String> {
+pub(crate) fn utf8_prefix_upper(s: &str) -> Option<String> {
     let prefix = truncate_utf8_prefix(s, MAX_SCALAR_BYTES_LEN);
     for (i, c) in prefix.char_indices().rev() {
         let next = match c {
@@ -475,7 +475,7 @@ pub fn utf8_prefix_upper(s: &str) -> Option<String> {
     None
 }
 
-pub fn binary_prefix_upper(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn binary_prefix_upper(bytes: &[u8]) -> Option<Vec<u8>> {
     let prefix = &bytes[..MAX_SCALAR_BYTES_LEN];
     let i = prefix.iter().rposition(|&b| b != u8::MAX)?;
     let mut upper = prefix[..=i].to_vec();
@@ -485,7 +485,7 @@ pub fn binary_prefix_upper(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// Encode a stripe/table bound using at most 64 payload bytes for byte strings.
 /// A shortened upper bound uses the ordinary scalar tag so readers can also prune with it.
-pub fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<Vec<u8>, IoError> {
+pub(crate) fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<Vec<u8>, IoError> {
     let mut out = Vec::new();
     match val {
         ScalarValue::Boolean(v) => {
@@ -589,7 +589,10 @@ pub fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<Vec<u8>,
 ///
 /// Returns `Ok(None)` for empty slices, truncated upper bounds, or unknown future scalar tags
 /// (forward-compatible conservative pruning degradation).
-pub fn decode_scalar_bound(bytes: &[u8], is_upper: bool) -> Result<Option<ScalarValue>, IoError> {
+pub(crate) fn decode_scalar_bound(
+    bytes: &[u8],
+    is_upper: bool,
+) -> Result<Option<ScalarValue>, IoError> {
     let Some((&tag, rest)) = bytes.split_first() else {
         return Ok(None);
     };

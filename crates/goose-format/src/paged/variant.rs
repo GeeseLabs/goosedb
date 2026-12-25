@@ -37,19 +37,22 @@ use goose_vector::RowVector;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
+use super::ColumnDecodeContext;
+use super::PageCodec;
 use super::PageDecodeScratch;
 use super::PageEncoding;
 use super::PageEntry;
+use super::PageLayout;
 use super::bitpack::encode_null_header;
 use super::decode_bytes::SharedDict;
 use super::decode_bytes::decode_dict_vector;
-use super::decode_v2_page;
-use super::decode_v2_page_selected;
-use super::encode::encode_i64_for_body;
+use super::decode_page;
+use super::decode_page_selected;
 use super::encode::page_len;
 use super::encode_bytes::encode_dict_codes_body;
 use super::encode_bytes::encode_dict_sidecar;
 use super::encode_bytes::encode_utf8_plain_body;
+use super::int_like::encode_i64_for_body;
 use crate::IoError;
 
 const MAX_COLUMNS: usize = 8;
@@ -382,30 +385,22 @@ pub(super) fn decode(
             _ => exn::bail!(invalid()),
         };
         let lane = PageEntry {
-            encoding,
+            layout: PageLayout::Single {
+                encoding,
+                codec: PageCodec::None,
+            },
             ..entry.clone()
         };
         let scalar = Field::new(key, ty, true);
+        let ctx = ColumnDecodeContext {
+            field: &scalar,
+            narrow_decimal_i64: false,
+            dict: dictionary.as_ref(),
+            fsst: None,
+        };
         let values = match active {
-            Some(rows) => decode_v2_page_selected(
-                body,
-                &lane,
-                &scalar,
-                false,
-                dictionary.as_ref(),
-                None,
-                rows,
-                scratch,
-            )?,
-            None => decode_v2_page(
-                body,
-                &lane,
-                &scalar,
-                false,
-                dictionary.as_ref(),
-                None,
-                scratch,
-            )?,
+            Some(rows) => decode_page_selected(body, &lane, ctx, rows, scratch)?,
+            None => decode_page(body, &lane, ctx, scratch)?,
         };
         let values = if dictionary.is_some() {
             Vector::Flat(values.to_flat())
@@ -435,13 +430,20 @@ pub(super) fn decode(
             previous = Some(row);
         }
         let frame = PageEntry {
-            encoding: PageEncoding::Frame,
+            layout: PageLayout::Single {
+                encoding: PageEncoding::Frame,
+                codec: PageCodec::None,
+            },
             num_rows: u32::from(count),
             ..entry.clone()
         };
-        Some(decode_v2_page(
-            raw, &frame, field, false, None, None, scratch,
-        )?)
+        let frame_ctx = ColumnDecodeContext {
+            field,
+            narrow_decimal_i64: false,
+            dict: None,
+            fsst: None,
+        };
+        Some(decode_page(raw, &frame, frame_ctx, scratch)?)
     };
 
     let len = active.map_or(n, <[u32]>::len);

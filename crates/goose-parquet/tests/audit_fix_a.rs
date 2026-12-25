@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use bytes::Bytes;
-use goose_parquet::metadata::MAX_PARQUET_FOOTER_BYTES;
 use goose_parquet::metadata::read_with_scratch;
+use goose_parquet::test_utils::MAX_PARQUET_FOOTER_BYTES;
 
 #[test]
 fn oversized_footer_never_reaches_the_general_reader() {

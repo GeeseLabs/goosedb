@@ -20,6 +20,7 @@ use std::fs::File;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use goose_function::stats::can_prune_with_filters;
 use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_ir::split_conjunction;
@@ -39,6 +40,7 @@ use crate::ColumnChunkSlice;
 use crate::FileChunkReader;
 use crate::chunk::RangeSource;
 use crate::decoder::CachedFilterCol;
+use crate::decoder::MorselWindow;
 use crate::decoder::fallback::decode_fallback_payload_column;
 use crate::decoder::fallback::open_slice_column_reader;
 use crate::decoder::{self};
@@ -49,7 +51,6 @@ use crate::pruning::IndexFile;
 use crate::pruning::bloom;
 use crate::pruning::page_index::PageIndexCache;
 use crate::pruning::page_index::PageScanPlan;
-use crate::stats::can_prune_with_filters;
 use crate::variant::ArrowRows;
 use crate::variant::ArrowScanCache;
 use crate::variant::{self};
@@ -284,12 +285,14 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> ParquetReader<R> {
                 for batch in variant::read_arrow_rows(
                     self.source.clone(),
                     &window,
-                    &self.metadata,
-                    Some(&self.arrow),
-                    &projection,
-                    &output,
-                    options.batch_size,
-                    None,
+                    &variant::ArrowReadSpec {
+                        metadata: &self.metadata,
+                        cache: Some(&self.arrow),
+                        proj_indices: &projection,
+                        proj_schema: &output,
+                        batch_size: options.batch_size,
+                        selected: None,
+                    },
                 )? {
                     batches.push(batch.compact());
                 }
@@ -356,9 +359,11 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> FlatGroup<'_, R> {
             self.group,
             col,
             dt,
-            0,
-            self.rows,
-            active,
+            MorselWindow {
+                start: 0,
+                rows: self.rows,
+                active,
+            },
             |start, len| self.chunk(col, active, start, len),
         )? {
             return Ok(values);
@@ -405,9 +410,11 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> FlatGroup<'_, R> {
                 self.group,
                 col,
                 dt,
-                0,
-                self.rows,
-                input,
+                MorselWindow {
+                    start: 0,
+                    rows: self.rows,
+                    active: input,
+                },
                 &stage.preds,
                 keep,
                 |start, len| self.chunk(col, input, start, len),

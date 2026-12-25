@@ -40,8 +40,8 @@ use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::reader::SerializedPageReader;
 use parquet::schema::types::ColumnDescriptor;
 
+use super::plain::next_plain_byte_array_range;
 use super::rle_bitpack::IdBlock;
-use super::rle_bitpack::next_plain_byte_array_range;
 use super::rle_bitpack::visit_dict_range;
 use crate::ColumnChunkSlice;
 use crate::decoder::MAX_NATIVE_PAGE_BYTES;
@@ -596,7 +596,8 @@ pub fn decode_column_chunk(
         };
     }
 
-    if let DataType::Decimal(p, s) = *dt {
+    if let DataType::Decimal(precision, scale) = *dt {
+        let spec = DecimalSpec { precision, scale };
         return match reader {
             ColumnReader::Int32ColumnReader(r) => read_decimal_column(
                 r,
@@ -604,8 +605,7 @@ pub fn decode_column_chunk(
                 def_levels,
                 max_def,
                 chunk,
-                p,
-                s,
+                spec,
                 |v| Ok(i128::from(*v)),
             ),
             ColumnReader::Int64ColumnReader(r) => read_decimal_column(
@@ -614,8 +614,7 @@ pub fn decode_column_chunk(
                 def_levels,
                 max_def,
                 chunk,
-                p,
-                s,
+                spec,
                 |v| Ok(i128::from(*v)),
             ),
             ColumnReader::ByteArrayColumnReader(r) => read_decimal_column(
@@ -624,8 +623,7 @@ pub fn decode_column_chunk(
                 def_levels,
                 max_def,
                 chunk,
-                p,
-                s,
+                spec,
                 |v| goose_ir::decimal::from_be_bytes(v.data()),
             ),
             ColumnReader::FixedLenByteArrayColumnReader(r) => read_decimal_column(
@@ -634,8 +632,7 @@ pub fn decode_column_chunk(
                 def_levels,
                 max_def,
                 chunk,
-                p,
-                s,
+                spec,
                 |v| goose_ir::decimal::from_be_bytes(v.data()),
             ),
             _ => Err(exn::Exn::new(IoError::data_corruption(
@@ -889,20 +886,22 @@ where
     )))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Parquet fallback decimal reader accepts borrowed scratch buffers and decimal metadata"
-)]
+#[derive(Clone, Copy)]
+struct DecimalSpec {
+    precision: u8,
+    scale: i8,
+}
+
 fn read_decimal_column<T: parquet::data_type::DataType>(
     reader: &mut parquet::column::reader::ColumnReaderImpl<T>,
     values: &mut Vec<T::T>,
     def_levels: &mut Vec<i16>,
     max_def: i16,
     chunk: usize,
-    precision: u8,
-    scale: i8,
+    spec: DecimalSpec,
     decode: impl Fn(&T::T) -> Result<i128, goose_ir::IrError>,
 ) -> exn::Result<Vector, IoError> {
+    let DecimalSpec { precision, scale } = spec;
     let (rows, non_nulls) =
         read_exact_records(reader, values, def_levels, max_def, chunk, "decimal")?;
     let mut coeffs = MutableBuffer::with_capacity(rows);

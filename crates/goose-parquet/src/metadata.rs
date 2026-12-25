@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use bytes::Bytes;
+use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -30,9 +31,8 @@ use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescriptor;
 
 use crate::ColumnChunkSlice;
-use crate::endpoints::FooterExactness;
-use crate::schema::*;
-use crate::stats::ColumnStats;
+use crate::schema::ScalarEncoding;
+use crate::schema::scalar_encoding;
 
 /// Bytes read from the end of a Parquet object to find its footer. Typical footers fit, so one
 /// request returns the trailer and the whole `FileMetaData`.
@@ -43,9 +43,9 @@ pub const PARQUET_TRAILER_BYTES: u64 = 8;
 pub const PARQUET_MIN_FILE_BYTES: u64 = 4 + PARQUET_TRAILER_BYTES;
 /// Hard ceiling on a Parquet footer size to prevent unbounded memory allocations on untrusted
 /// files.
-pub const MAX_PARQUET_FOOTER_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_PARQUET_FOOTER_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum plausible rows in a single Parquet row group (Parquet page value counts are `i32`).
-pub const MAX_ROW_GROUP_ROWS: usize = i32::MAX as usize;
+pub(crate) const MAX_ROW_GROUP_ROWS: usize = i32::MAX as usize;
 
 /// Validate a tail containing the trailer and return the footer size including the trailer.
 pub fn footer_length(
@@ -92,41 +92,8 @@ pub fn read_with_scratch(
     label: impl std::fmt::Display,
     scratch: &mut Vec<u8>,
     prefetch_bytes: usize,
-    read_exact: impl FnMut(u64, &mut [u8]) -> exn::Result<(), IoError>,
-) -> exn::Result<ParquetMetaData, IoError> {
-    read_footer(reader, label, scratch, prefetch_bytes, read_exact, None).map(|(meta, _)| meta)
-}
-
-/// [`read_with_scratch`], also returning the statistics exactness flags decoded from the
-/// same footer bytes as the metadata. The flags are `None` when the general metadata
-/// reader parsed the footer or the flags are malformed. `interrupt` is polled while the
-/// flags are decoded, and its error is returned.
-pub fn read_with_scratch_and_exactness(
-    reader: &impl parquet::file::reader::ChunkReader,
-    label: impl std::fmt::Display,
-    scratch: &mut Vec<u8>,
-    prefetch_bytes: usize,
-    read_exact: impl FnMut(u64, &mut [u8]) -> exn::Result<(), IoError>,
-    interrupt: &dyn Fn() -> exn::Result<(), IoError>,
-) -> exn::Result<(ParquetMetaData, Option<FooterExactness>), IoError> {
-    read_footer(
-        reader,
-        label,
-        scratch,
-        prefetch_bytes,
-        read_exact,
-        Some(interrupt),
-    )
-}
-
-fn read_footer(
-    reader: &impl parquet::file::reader::ChunkReader,
-    label: impl std::fmt::Display,
-    scratch: &mut Vec<u8>,
-    prefetch_bytes: usize,
     mut read_exact: impl FnMut(u64, &mut [u8]) -> exn::Result<(), IoError>,
-    exactness: Option<&dyn Fn() -> exn::Result<(), IoError>>,
-) -> exn::Result<(ParquetMetaData, Option<FooterExactness>), IoError> {
+) -> exn::Result<ParquetMetaData, IoError> {
     // Limit the retained allocation across files in a parallel scan.
     const MAX_REUSED_FOOTER_BYTES: u64 = 64 * 1024 * 1024;
     let file_size = reader.len();
@@ -150,18 +117,15 @@ fn read_footer(
                 read_exact(file_size - total, &mut scratch[..prefix])?;
             }
             let footer = &scratch[start..start + footer_len];
-            let metadata = ParquetMetaDataReader::decode_metadata(footer).map_err(map_err)?;
-            let exactness = match exactness {
-                Some(interrupt) => FooterExactness::decode_interruptible(footer, interrupt)?,
-                None => None,
-            };
-            return Ok((metadata, exactness));
+            return ParquetMetaDataReader::decode_metadata(footer)
+                .map_err(map_err)
+                .map_err(Into::into);
         }
     }
-    let metadata = ParquetMetaDataReader::new()
+    ParquetMetaDataReader::new()
         .parse_and_finish(reader)
-        .map_err(map_err)?;
-    Ok((metadata, None))
+        .map_err(map_err)
+        .map_err(Into::into)
 }
 
 pub fn decode_parquet_footer_metadata(
@@ -281,7 +245,7 @@ pub fn extract_rg_stats_with_metadata(
         .collect()
 }
 
-pub fn extract_rg_col_stats(
+pub(crate) fn extract_rg_col_stats(
     rg: &RowGroupMetaData,
     file_col_idx: usize,
     dt: &DataType,
@@ -445,7 +409,11 @@ pub fn row_group_rows(meta: &RowGroupMetaData) -> exn::Result<usize, IoError> {
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod test_utils {
-    use super::*;
+    use goose_ir::DataType;
+    use goose_ir::ScalarValue;
+    use parquet::basic::ColumnOrder;
+    use parquet::file::statistics::Statistics;
+    use parquet::schema::types::ColumnDescriptor;
 
     pub fn is_column_order_compatible(order: ColumnOrder, descr: &ColumnDescriptor) -> bool {
         super::is_column_order_compatible(order, descr)

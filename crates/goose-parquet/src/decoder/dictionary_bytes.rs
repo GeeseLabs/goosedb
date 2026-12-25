@@ -111,7 +111,7 @@ fn visit_bytes(
 ) -> exn::Result<(), IoError> {
     let mut pos = 0;
     for _ in 0..values {
-        let (start, end) = super::rle_bitpack::next_plain_byte_array_range(
+        let (start, end) = super::plain::next_plain_byte_array_range(
             bytes,
             &mut pos,
             "Truncated Parquet dictionary length",
@@ -128,13 +128,7 @@ fn checked_text<'a>(
     start: usize,
     end: usize,
 ) -> exn::Result<&'a str, IoError> {
-    super::rle_bitpack::checked_plain_utf8(
-        page,
-        bytes,
-        start,
-        end,
-        "Invalid Parquet dictionary UTF-8",
-    )
+    super::plain::checked_plain_utf8(page, bytes, start, end, "Invalid Parquet dictionary UTF-8")
 }
 
 /// Each end offset needs one word under the native page-size limit. The next value
@@ -217,7 +211,7 @@ pub fn eval_plain_bytes(
                 if !keep {
                     break;
                 }
-                keep = matcher(header_end, text).map_err(super::from_function_error)? != *negated;
+                keep = matcher(header_end, text).map_err(from_function_error)? != *negated;
             }
         }
         passed += usize::from(keep);
@@ -232,4 +226,9 @@ pub fn eval_plain_bytes(
         _ if passed == 0 => SelectivityVector::empty(values),
         _ => SelectivityVector::from_bitmap(valid.freeze()),
     }))
+}
+
+fn from_function_error(error: exn::Exn<goose_function::FunctionError>) -> exn::Exn<IoError> {
+    let cause = IoError::new(error.code, error.message.clone());
+    error.raise(cause)
 }

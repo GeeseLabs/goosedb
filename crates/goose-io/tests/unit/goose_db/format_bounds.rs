@@ -67,8 +67,12 @@ fn staged_goose_time_requires_complete_bounds_within_one_day() {
     for (min_missing, max_missing) in [(true, false), (false, true), (true, true)] {
         rewrite_v3_footer(&path, |f| {
             let summary = &mut f.column_summaries[0];
-            summary.min_incomplete = min_missing;
-            summary.max_incomplete = max_missing;
+            if min_missing {
+                summary.min = SummaryBound::Incomplete;
+            }
+            if max_missing {
+                summary.max = SummaryBound::Incomplete;
+            }
         });
         reject(&path);
     }
@@ -155,8 +159,8 @@ fn fuzz_corrupted_rkyv_footer_never_panics() {
 
 #[test]
 fn long_scalar_bounds_enclose_the_original() {
-    use goose_io::goose_format::schema::decode_scalar_bound;
-    use goose_io::goose_format::schema::encode_scalar_bound;
+    use goose_io::goose_format::test_utils::decode_scalar_bound;
+    use goose_io::goose_format::test_utils::encode_scalar_bound;
 
     let check = |value: ScalarValue, expected: Option<ScalarValue>| {
         let bound = |upper| {
@@ -221,9 +225,9 @@ fn long_scalar_bounds_enclose_the_original() {
 
 #[test]
 fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
-    use goose_io::goose_format::schema::MAX_SCALAR_BYTES_LEN;
-    use goose_io::goose_format::schema::decode_scalar_bound;
-    use goose_io::goose_format::schema::encode_scalar_bound;
+    use goose_io::goose_format::test_utils::MAX_SCALAR_BYTES_LEN;
+    use goose_io::goose_format::test_utils::decode_scalar_bound;
+    use goose_io::goose_format::test_utils::encode_scalar_bound;
 
     // 1. Unknown future scalar tag returns Ok(None) (conservative skip-pruning) instead of error.
     assert_eq!(decode_scalar_bound(&[0xEE, 1, 2, 3], false).unwrap(), None);
@@ -265,8 +269,8 @@ fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
     write_multi_stripe(&spath, &sschema, &[b1, b2], GooseWriteOptions::default());
     let db = inspect(&spath);
     let summary = &db.view().column_summaries[0];
-    assert!(summary.min.is_some());
-    assert_eq!(summary.max, expected_max);
+    assert!(summary.min_value().is_some());
+    assert_eq!(summary.max_value().cloned(), expected_max);
     let src = db.open_table("t");
     assert_eq!(src.column_stats("s").unwrap().max_value, expected_max);
     let (_, stats) = scan_values(&src, &[goose_ir::col("s").eq(utf8_lit("zzzz~"))], 0);
@@ -377,9 +381,9 @@ fn large_binary_sub_blocks_byte_capped_stripes_pruning_and_projection() {
         blob_pm.data_len,
     )
     .unwrap();
-    assert_eq!(pi.pages[0].encoding, PageEncoding::SubBlocks);
-    assert!(pi.pages[0].sub_blocks.len() > 1);
-    for sb in &pi.pages[0].sub_blocks {
+    assert_eq!(pi.pages[0].encoding(), PageEncoding::SubBlocks);
+    assert!(pi.pages[0].sub_blocks().len() > 1);
+    for sb in pi.pages[0].sub_blocks() {
         assert!(sb.num_rows >= 1);
         assert!(sb.uncompressed_len <= (2 << 20));
     }
@@ -583,8 +587,8 @@ fn minimal_64bit_physical_types_and_sort_keys_roundtrip() {
 #[test]
 fn sub_blocks_reject_aliasing_duplicates_and_oom() {
     use goose_io::goose_format::paged::PageCodec;
-    use goose_io::goose_format::paged::PageEncoding;
     use goose_io::goose_format::paged::PageEntry;
+    use goose_io::goose_format::paged::PageLayout;
     use goose_io::goose_format::paged::PageMinMax;
     use goose_io::goose_format::paged::SubBlockEntry;
 
@@ -597,27 +601,28 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom() {
             crc32: 0,
             num_rows: 4,
             null_count: 0,
-            encoding: PageEncoding::SubBlocks,
-            codec: PageCodec::None,
+            layout: PageLayout::SubBlocks(
+                vec![
+                    SubBlockEntry {
+                        rel_offset: 0,
+                        compressed_len: 32,
+                        uncompressed_len: 32,
+                        crc32: 0,
+                        num_rows: 2,
+                        codec: PageCodec::None,
+                    },
+                    SubBlockEntry {
+                        rel_offset: 0, // overlaps sub-block 0!
+                        compressed_len: 32,
+                        uncompressed_len: 32,
+                        crc32: 0,
+                        num_rows: 2,
+                        codec: PageCodec::None,
+                    },
+                ]
+                .into_boxed_slice(),
+            ),
             min_max: PageMinMax::None,
-            sub_blocks: vec![
-                SubBlockEntry {
-                    rel_offset: 0,
-                    compressed_len: 32,
-                    uncompressed_len: 32,
-                    crc32: 0,
-                    num_rows: 2,
-                    codec: PageCodec::None,
-                },
-                SubBlockEntry {
-                    rel_offset: 0, // overlaps sub-block 0!
-                    compressed_len: 32,
-                    uncompressed_len: 32,
-                    crc32: 0,
-                    num_rows: 2,
-                    codec: PageCodec::None,
-                },
-            ],
         }],
     };
     let err = PageIndex::decode(&aliased.encode().unwrap(), 1, 32).unwrap_err();
@@ -632,35 +637,36 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom() {
             crc32: 0,
             num_rows: 3,
             null_count: 0,
-            encoding: PageEncoding::SubBlocks,
-            codec: PageCodec::None,
+            layout: PageLayout::SubBlocks(
+                vec![
+                    SubBlockEntry {
+                        rel_offset: 0,
+                        compressed_len: 32,
+                        uncompressed_len: 60 << 20,
+                        crc32: 0,
+                        num_rows: 1,
+                        codec: PageCodec::Zstd,
+                    },
+                    SubBlockEntry {
+                        rel_offset: 32,
+                        compressed_len: 32,
+                        uncompressed_len: 60 << 20,
+                        crc32: 0,
+                        num_rows: 1,
+                        codec: PageCodec::Zstd,
+                    },
+                    SubBlockEntry {
+                        rel_offset: 64,
+                        compressed_len: 32,
+                        uncompressed_len: 60 << 20,
+                        crc32: 0,
+                        num_rows: 1,
+                        codec: PageCodec::Zstd,
+                    },
+                ]
+                .into_boxed_slice(),
+            ),
             min_max: PageMinMax::None,
-            sub_blocks: vec![
-                SubBlockEntry {
-                    rel_offset: 0,
-                    compressed_len: 32,
-                    uncompressed_len: 60 << 20,
-                    crc32: 0,
-                    num_rows: 1,
-                    codec: PageCodec::Zstd,
-                },
-                SubBlockEntry {
-                    rel_offset: 32,
-                    compressed_len: 32,
-                    uncompressed_len: 60 << 20,
-                    crc32: 0,
-                    num_rows: 1,
-                    codec: PageCodec::Zstd,
-                },
-                SubBlockEntry {
-                    rel_offset: 64,
-                    compressed_len: 32,
-                    uncompressed_len: 60 << 20,
-                    crc32: 0,
-                    num_rows: 1,
-                    codec: PageCodec::Zstd,
-                },
-            ],
         }],
     };
     let err = PageIndex::decode(&oom_bomb.encode().unwrap(), 1, 96).unwrap_err();
@@ -675,17 +681,18 @@ fn sub_blocks_reject_aliasing_duplicates_and_oom() {
             crc32: 0,
             num_rows: 2,
             null_count: 0,
-            encoding: PageEncoding::SubBlocks,
-            codec: PageCodec::None,
+            layout: PageLayout::SubBlocks(
+                vec![SubBlockEntry {
+                    rel_offset: 0,
+                    compressed_len: 16,
+                    uncompressed_len: 16,
+                    crc32: 0,
+                    num_rows: 2,
+                    codec: PageCodec::None,
+                }]
+                .into_boxed_slice(),
+            ),
             min_max: PageMinMax::None,
-            sub_blocks: vec![SubBlockEntry {
-                rel_offset: 0,
-                compressed_len: 16,
-                uncompressed_len: 16,
-                crc32: 0,
-                num_rows: 2,
-                codec: PageCodec::None,
-            }],
         }],
     }
     .encode()

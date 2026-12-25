@@ -43,7 +43,7 @@ use super::bitpack::unpack_bits_with;
 use super::bitpack::unpack_u64_lanes;
 use super::bitpack::unpack_u64_selected;
 use super::decode::PageDecodeScratch;
-use super::encode::IntLikeKind;
+use super::int_like::IntLikeKind;
 use crate::IoError;
 
 fn read_dict_entries(
@@ -83,13 +83,13 @@ pub fn decode_dict_vector(
     narrow_decimal_i64: bool,
 ) -> Result<Vector, IoError> {
     let Some((header, body)) = bytes.split_first_chunk::<4>() else {
-        exn::bail!(IoError::data_corruption("Truncated Goose v2 dictionary"));
+        exn::bail!(IoError::data_corruption("Truncated Goose dictionary"));
     };
     let header = u32::from_le_bytes(*header);
     let count = (header & !DICT_ENTRIES_ZSTD) as usize;
     if count > MAX_DICT_CARD {
         exn::bail!(IoError::data_corruption(
-            "Goose v2 dictionary exceeds max cardinality"
+            "Goose dictionary exceeds max cardinality"
         ));
     }
     let inflated;
@@ -104,7 +104,7 @@ pub fn decode_dict_vector(
             let mut b = StringViewBuilder::with_capacity(count);
             read_dict_entries(body, count, "Utf8", |entry| {
                 let s = std::str::from_utf8(entry)
-                    .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose v2 dict"))?;
+                    .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose dict"))?;
                 b.try_append_str(s).map_err(IoError::from_vector)?;
                 Ok(())
             })?;
@@ -126,7 +126,7 @@ pub fn decode_dict_vector(
                 ),
                 _ => (
                     IntLikeKind::from_data_type(dt).ok_or_else(|| {
-                        IoError::data_corruption("Unsupported data type for Goose v2 dict")
+                        IoError::data_corruption("Unsupported data type for Goose dict")
                     })?,
                     "Invalid integer dict length",
                 ),
@@ -151,13 +151,13 @@ pub fn decode_dict_vector(
 fn inflate_dict_entries(src: &[u8]) -> Result<Vec<u8>, IoError> {
     let Some((raw_len, frame)) = src.split_first_chunk::<4>() else {
         exn::bail!(IoError::data_corruption(
-            "Truncated Goose v2 compressed dictionary"
+            "Truncated Goose compressed dictionary"
         ));
     };
     let raw_len = u32::from_le_bytes(*raw_len) as usize;
     if raw_len > MAX_ZSTD_DICT_ENTRY_BYTES {
         exn::bail!(IoError::data_corruption(
-            "Goose v2 compressed dictionary exceeds the size limit"
+            "Goose compressed dictionary exceeds the size limit"
         ));
     }
     let mut dec = zstd::bulk::Decompressor::new()
@@ -167,11 +167,11 @@ fn inflate_dict_entries(src: &[u8]) -> Result<Vec<u8>, IoError> {
     ));
     let mut out = Vec::with_capacity(raw_len);
     let n = dec.decompress_to_buffer(frame, &mut out).map_err(|e| {
-        IoError::data_corruption(format!("Invalid Goose v2 compressed dictionary: {e}"))
+        IoError::data_corruption(format!("Invalid Goose compressed dictionary: {e}"))
     })?;
     if n != raw_len {
         exn::bail!(IoError::data_corruption(
-            "Goose v2 compressed dictionary decoded length mismatch"
+            "Goose compressed dictionary decoded length mismatch"
         ));
     }
     Ok(out)
@@ -198,25 +198,6 @@ fn dict_codes_body(body: &[u8], num_rows: usize) -> Result<(u8, &[u8]), IoError>
         exn::bail!(IoError::data_corruption("Truncated DictBitPack codes"));
     }
     Ok((bw, packed))
-}
-
-/// Reads the `bw`-bit code (`1..=32`) at `row`. A 32-bit code starting at bit offset `<= 7` spans
-/// at most 39 bits, so one little-endian 64-bit window always covers it; bytes past the end of
-/// `packed` read as zero.
-#[inline]
-fn read_packed_code(packed: &[u8], row: usize, bw: usize) -> u32 {
-    let bit = row * bw;
-    let byte = bit >> 3;
-    let word = match packed.get(byte..byte + 8) {
-        Some(w) => u64::from_le_bytes(w.try_into().unwrap()),
-        None => {
-            let tail = packed.get(byte..).unwrap_or_default();
-            let mut w = [0u8; 8];
-            w[..tail.len()].copy_from_slice(tail);
-            u64::from_le_bytes(w)
-        }
-    };
-    ((word >> (bit & 7)) & ((1u64 << bw) - 1)) as u32
 }
 
 /// Fails when a decoded code does not index the dictionary. Codes narrower than the dictionary
@@ -410,7 +391,6 @@ pub fn decode_dict_codes(
     body: &[u8],
     num_rows: usize,
     dict_len: usize,
-    _tmp: &mut Vec<u64>,
 ) -> Result<AlignedBuffer<u32>, IoError> {
     let (bw, packed) = dict_codes_body(body, num_rows)?;
     let mut buf = MutableBuffer::<u32>::with_capacity(num_rows);
@@ -434,9 +414,10 @@ pub fn decode_dict_codes(
             }
         }
         _ => {
+            let mask = low_bits_mask(bw);
             let bw = usize::from(bw);
             for (row, dst) in out.iter_mut().enumerate() {
-                *dst = read_packed_code(packed, row, bw);
+                *dst = read_packed_bits(packed, row * bw, mask) as u32;
             }
         }
     }
@@ -450,7 +431,6 @@ pub fn decode_dict_codes_selected(
     num_rows: usize,
     dict_len: usize,
     active_rows: &[u32],
-    _tmp: &mut Vec<u64>,
 ) -> Result<AlignedBuffer<u32>, IoError> {
     let (bw, packed) = dict_codes_body(body, num_rows)?;
     let mut buf = MutableBuffer::<u32>::with_capacity(active_rows.len());
@@ -472,9 +452,10 @@ pub fn decode_dict_codes_selected(
             }
         }
         _ => {
+            let mask = low_bits_mask(bw);
             let bw = usize::from(bw);
             for (dst, &r) in out.iter_mut().zip(active_rows) {
-                *dst = read_packed_code(packed, r as usize, bw);
+                *dst = read_packed_bits(packed, r as usize * bw, mask) as u32;
             }
         }
     }
@@ -513,16 +494,16 @@ fn parse_plain_bytes_header(body: &[u8], num_rows: usize) -> Result<(usize, u8, 
 }
 
 /// Validates UTF-8 (once on the whole buffer via SWAR `is_ascii()` / `from_utf8` when non-null)
-/// and builds `StringView`s pointing at `slab_base + pos` without per-row copies.
-/// Returns `(views, data_start, used_out_of_line_slab)`.
-fn build_plain_byte_views(
+/// and builds `V` (`StringView` or `BinaryView`) directly pointing at `slab_base + pos` without
+/// per-row or secondary buffer copies. Returns `(views, data_start, used_out_of_line_slab)`.
+fn build_plain_byte_views<V: Copy + Default + From<StringView> + Send + Sync + 'static>(
     body: &[u8],
     slab_base: usize,
     num_rows: usize,
     nulls: Option<&Bitmap>,
     is_utf8: bool,
     tmp: &mut Vec<u64>,
-) -> Result<(AlignedBuffer<StringView>, usize, bool), IoError> {
+) -> Result<(AlignedBuffer<V>, usize, bool), IoError> {
     let (min_l, bw, data_start) = parse_plain_bytes_header(body, num_rows)?;
     let data = &body[data_start..];
     // UTF-8 validation mode:
@@ -533,15 +514,15 @@ fn build_plain_byte_views(
         0
     } else if nulls.is_none() {
         std::str::from_utf8(data)
-            .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose v2 page"))?;
+            .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose page"))?;
         1
     } else {
         2
     };
 
     #[inline(always)]
-    fn push_view(
-        views: &mut MutableBuffer<StringView>,
+    fn push_view<V: Copy + Default + From<StringView> + Send + Sync + 'static>(
+        views: &mut MutableBuffer<V>,
         used_slab: &mut bool,
         data: &[u8],
         (pos, end): (usize, usize),
@@ -549,21 +530,21 @@ fn build_plain_byte_views(
     ) -> Result<(), IoError> {
         let slice = &data[pos..end];
         if slice.len() <= StringView::INLINE_MAX {
-            views.push(StringView::new_inline(slice));
+            views.push(V::from(StringView::new_inline(slice)));
         } else {
             *used_slab = true;
             let off = u32::try_from(slab_base + pos)
                 .map_err(|_| IoError::overflow("Plain string buffer offset exceeds u32"))?;
-            views.push(
+            views.push(V::from(
                 StringView::try_new_out_of_line(slice, 0, off).map_err(IoError::from_vector)?,
-            );
+            ));
         }
         Ok(())
     }
 
     #[inline(always)]
-    fn push_checked_view(
-        views: &mut MutableBuffer<StringView>,
+    fn push_checked_view<V: Copy + Default + From<StringView> + Send + Sync + 'static>(
+        views: &mut MutableBuffer<V>,
         used_slab: &mut bool,
         data: &[u8],
         (pos, end): (usize, usize),
@@ -572,20 +553,20 @@ fn build_plain_byte_views(
         utf8_mode: u8,
     ) -> Result<(), IoError> {
         if is_null {
-            views.push(StringView::default());
+            views.push(V::default());
             return Ok(());
         }
         if utf8_mode == 1 {
             if end < data.len() && (data[end] & 0xC0) == 0x80 {
-                exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
+                exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose page"));
             }
         } else if utf8_mode == 2 && std::str::from_utf8(&data[pos..end]).is_err() {
-            exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
+            exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose page"));
         }
         push_view(views, used_slab, data, (pos, end), slab_base)
     }
 
-    let mut views = MutableBuffer::<StringView>::with_capacity(num_rows);
+    let mut views = MutableBuffer::<V>::with_capacity(num_rows);
     let mut used_slab = false;
     let mut pos = 0usize;
 
@@ -656,53 +637,44 @@ fn build_plain_byte_views(
     Ok((views.freeze(), data_start, used_slab))
 }
 
-fn finish_byte_views_vector(
-    views: AlignedBuffer<StringView>,
-    buffers: Arc<Vec<StringBuffer>>,
-    nulls: Option<Bitmap>,
-    is_utf8: bool,
-) -> Vector {
-    if is_utf8 {
-        Vector::Flat(FlatVector::Utf8 {
-            views,
-            buffers,
-            nulls,
-        })
-    } else {
-        let mut bviews = MutableBuffer::<BinaryView>::with_capacity(views.len());
-        for &v in views.as_slice() {
-            bviews.push(BinaryView(v));
-        }
-        Vector::Flat(FlatVector::Binary {
-            views: bviews.freeze(),
-            buffers,
-            nulls,
-        })
-    }
-}
-
-pub fn decode_plain_bytes_to_vector(
+pub(super) fn decode_plain_bytes_to_vector(
     body: &[u8],
     num_rows: usize,
     nulls: Option<Bitmap>,
     is_utf8: bool,
     tmp: &mut Vec<u64>,
 ) -> Result<Vector, IoError> {
-    let (views, data_start, used_slab) =
-        build_plain_byte_views(body, 0, num_rows, nulls.as_ref(), is_utf8, tmp)?;
-    let buffers = if used_slab {
-        Arc::new(vec![StringBuffer::Owned(Arc::new(
-            body[data_start..].to_vec(),
-        ))])
-    } else {
-        Arc::new(Vec::new())
+    let buffers_for = |used_slab: bool, data_start: usize| {
+        if used_slab {
+            Arc::new(vec![StringBuffer::Owned(Arc::new(
+                body[data_start..].to_vec(),
+            ))])
+        } else {
+            Arc::new(Vec::new())
+        }
     };
-    Ok(finish_byte_views_vector(views, buffers, nulls, is_utf8))
+    if is_utf8 {
+        let (views, data_start, used_slab) =
+            build_plain_byte_views::<StringView>(body, 0, num_rows, nulls.as_ref(), true, tmp)?;
+        Ok(Vector::Flat(FlatVector::Utf8 {
+            views,
+            buffers: buffers_for(used_slab, data_start),
+            nulls,
+        }))
+    } else {
+        let (views, data_start, used_slab) =
+            build_plain_byte_views::<BinaryView>(body, 0, num_rows, nulls.as_ref(), false, tmp)?;
+        Ok(Vector::Flat(FlatVector::Binary {
+            views,
+            buffers: buffers_for(used_slab, data_start),
+            nulls,
+        }))
+    }
 }
 
 /// Zero-copy decoder for an owned decompressed `PageEncoding::Plain` Utf8/Binary page: transfers
 /// ownership of `raw` directly into `StringBuffer::Owned` with zero payload copying.
-pub fn decode_v2_plain_bytes_owned(
+pub fn decode_plain_bytes_owned(
     raw: Vec<u8>,
     num_rows: usize,
     data_type: &DataType,
@@ -724,58 +696,82 @@ pub fn decode_v2_plain_bytes_owned(
     }
     let body = &raw[body_start..];
     let (_, _, data_start) = parse_plain_bytes_header(body, num_rows)?;
-    let (views, _, used_slab) = build_plain_byte_views(
-        body,
-        body_start + data_start,
-        num_rows,
-        nulls.as_ref(),
-        is_utf8,
-        &mut scratch.tmp_u64,
-    )?;
-    let buffers = if used_slab {
-        Arc::new(vec![StringBuffer::Owned(Arc::new(raw))])
+    let slab_base = body_start + data_start;
+    if is_utf8 {
+        let (views, _, used_slab) = build_plain_byte_views::<StringView>(
+            body,
+            slab_base,
+            num_rows,
+            nulls.as_ref(),
+            true,
+            &mut scratch.tmp_u64,
+        )?;
+        let buffers = if used_slab {
+            Arc::new(vec![StringBuffer::Owned(Arc::new(raw))])
+        } else {
+            Arc::new(Vec::new())
+        };
+        Ok(Vector::Flat(FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+        }))
     } else {
-        Arc::new(Vec::new())
-    };
-    Ok(finish_byte_views_vector(views, buffers, nulls, is_utf8))
+        let (views, _, used_slab) = build_plain_byte_views::<BinaryView>(
+            body,
+            slab_base,
+            num_rows,
+            nulls.as_ref(),
+            false,
+            &mut scratch.tmp_u64,
+        )?;
+        let buffers = if used_slab {
+            Arc::new(vec![StringBuffer::Owned(Arc::new(raw))])
+        } else {
+            Arc::new(Vec::new())
+        };
+        Ok(Vector::Flat(FlatVector::Binary {
+            views,
+            buffers,
+            nulls,
+        }))
+    }
 }
 
-/// Selective decoder for `PageEncoding::Plain` Utf8/Binary pages: skips UTF-8 validation and
-/// materialization of inactive rows, packing only surviving out-of-line bytes into a compact slab.
-pub fn decode_plain_bytes_selected_to_vector(
+fn build_plain_byte_views_selected<V: Copy + Default + From<StringView> + Send + Sync + 'static>(
     body: &[u8],
     num_rows: usize,
-    nulls: Option<Bitmap>,
+    nulls: Option<&Bitmap>,
     active_rows: &[u32],
     is_utf8: bool,
     tmp: &mut Vec<u64>,
-) -> Result<Vector, IoError> {
+) -> Result<(AlignedBuffer<V>, Arc<Vec<StringBuffer>>), IoError> {
     let (min_l, bw, data_start) = parse_plain_bytes_header(body, num_rows)?;
     let data = &body[data_start..];
     let whole_ascii = !is_utf8 || data.is_ascii();
     let out_rows = active_rows.len();
-    let mut views = MutableBuffer::<StringView>::with_capacity(out_rows);
+    let mut views = MutableBuffer::<V>::with_capacity(out_rows);
     let mut slab: Vec<u8> = Vec::new();
 
     macro_rules! push_slice {
         ($out_idx:expr, $slice:expr) => {{
-            if nulls.as_ref().is_some_and(|n| !n.is_set($out_idx)) {
-                views.push(StringView::default());
+            if nulls.is_some_and(|n| !n.is_set($out_idx)) {
+                views.push(V::default());
             } else {
                 let s: &[u8] = $slice;
                 if !whole_ascii && std::str::from_utf8(s).is_err() {
-                    exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
+                    exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose page"));
                 }
                 if s.len() <= StringView::INLINE_MAX {
-                    views.push(StringView::new_inline(s));
+                    views.push(V::from(StringView::new_inline(s)));
                 } else {
                     let off = u32::try_from(slab.len()).map_err(|_| {
                         IoError::overflow("Selective string buffer offset exceeds u32")
                     })?;
                     slab.extend_from_slice(s);
-                    views.push(
+                    views.push(V::from(
                         StringView::try_new_out_of_line(s, 0, off).map_err(IoError::from_vector)?,
-                    );
+                    ));
                 }
             }
         }};
@@ -818,12 +814,48 @@ pub fn decode_plain_bytes_selected_to_vector(
     } else {
         Arc::new(vec![StringBuffer::Owned(Arc::new(slab))])
     };
-    Ok(finish_byte_views_vector(
-        views.freeze(),
-        buffers,
-        nulls,
-        is_utf8,
-    ))
+    Ok((views.freeze(), buffers))
+}
+
+/// Selective decoder for `PageEncoding::Plain` Utf8/Binary pages: skips UTF-8 validation and
+/// materialization of inactive rows, packing only surviving out-of-line bytes into a compact slab.
+pub(super) fn decode_plain_bytes_selected_to_vector(
+    body: &[u8],
+    num_rows: usize,
+    nulls: Option<Bitmap>,
+    active_rows: &[u32],
+    is_utf8: bool,
+    tmp: &mut Vec<u64>,
+) -> Result<Vector, IoError> {
+    if is_utf8 {
+        let (views, buffers) = build_plain_byte_views_selected::<StringView>(
+            body,
+            num_rows,
+            nulls.as_ref(),
+            active_rows,
+            true,
+            tmp,
+        )?;
+        Ok(Vector::Flat(FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+        }))
+    } else {
+        let (views, buffers) = build_plain_byte_views_selected::<BinaryView>(
+            body,
+            num_rows,
+            nulls.as_ref(),
+            active_rows,
+            false,
+            tmp,
+        )?;
+        Ok(Vector::Flat(FlatVector::Binary {
+            views,
+            buffers,
+            nulls,
+        }))
+    }
 }
 
 /// Decoded stripe-level dictionary paired with a single shared `Arc<FlatVector>` for
@@ -886,8 +918,8 @@ impl SharedDict {
     }
 }
 
-/// Decodes an uncompressed Goose v2 page directly into a `goose_vector::Vector`.
-pub fn materialize_dict_vector(
+/// Decodes an uncompressed Goose page directly into a `goose_vector::Vector`.
+pub(super) fn materialize_dict_vector(
     dict: &SharedDict,
     indices: AlignedBuffer<u32>,
     nulls: Option<Bitmap>,

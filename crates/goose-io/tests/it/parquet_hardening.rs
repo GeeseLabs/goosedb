@@ -27,8 +27,9 @@ use goose_io::adaptive_encoder::AdaptiveEncoderConfig;
 use goose_io::adaptive_encoder::AdaptiveParquetWriter;
 use goose_io::parquet_decoder::CachedFilterCol;
 use goose_io::parquet_decoder::EarlyPredicate;
-use goose_io::parquet_decoder::filter_column_morsel;
-use goose_io::parquet_decoder::gather_payload_column;
+use goose_io::parquet_decoder::MorselWindow;
+use goose_io::parquet_decoder::test_utils::filter_column_morsel;
+use goose_io::parquet_decoder::test_utils::gather_payload_column;
 use goose_io::pread::PreadFile;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -247,9 +248,11 @@ fn bitset_matches_keep_logical_positions_across_null_pages() {
                             meta,
                             0,
                             &DataType::Int64,
-                            39,
-                            1862,
-                            selected,
+                            MorselWindow {
+                                start: 39,
+                                rows: 1862,
+                                active: selected,
+                            },
                             std::slice::from_ref(&pred),
                             keep,
                         )
@@ -365,9 +368,11 @@ fn nullable_dictionary_keeps_cache_aligned_across_page_transitions() {
                     meta,
                     0,
                     &DataType::Int64,
-                    17,
-                    265,
-                    Some(&selected),
+                    MorselWindow {
+                        start: 17,
+                        rows: 265,
+                        active: Some(&selected),
+                    },
                     &predicates,
                     keep_values,
                 )
@@ -399,9 +404,11 @@ fn nullable_dictionary_keeps_cache_aligned_across_page_transitions() {
             meta,
             0,
             &DataType::Int64,
-            108,
-            120,
-            Some(&[0, 3, 4, 84, 119]),
+            MorselWindow {
+                start: 108,
+                rows: 120,
+                active: Some(&[0, 3, 4, 84, 119]),
+            },
         )
         .unwrap()
         .unwrap();
@@ -472,9 +479,19 @@ fn dictionary_gather_handles_empty_and_single_entry_dictionaries() {
                 ScalarValue::Null(dt.clone())
             };
             for selected in [None, Some(&[0, 45, 46, 112][..])] {
-                let vec = gather_payload_column(&pread, meta, col, &dt, 18, 113, selected)
-                    .unwrap()
-                    .unwrap();
+                let vec = gather_payload_column(
+                    &pread,
+                    meta,
+                    col,
+                    &dt,
+                    MorselWindow {
+                        start: 18,
+                        rows: 113,
+                        active: selected,
+                    },
+                )
+                .unwrap()
+                .unwrap();
                 assert_eq!(vec.len(), selected.map_or(113, |s| s.len()));
                 assert!((0..vec.len()).all(|i| vec.get_scalar(i) == expected));
             }
@@ -883,9 +900,11 @@ fn literal_like_on_dictionary_and_plain_pages_preserves_nulls_and_unicode() {
                         reader.metadata().row_group(0),
                         0,
                         &DataType::Utf8,
-                        0,
-                        6,
-                        active,
+                        MorselWindow {
+                            start: 0,
+                            rows: 6,
+                            active,
+                        },
                         std::slice::from_ref(&filter),
                         false,
                     )
@@ -1050,10 +1069,21 @@ fn float_dictionary_and_plain_predicates_agree_at_special_values() {
                 ),
             ];
             for (predicate, expected) in predicates {
-                let (rows, cached) =
-                    filter_column_morsel(&pread, rg, col_idx, &dt, 0, 12, None, &[predicate], true)
-                        .unwrap()
-                        .unwrap();
+                let (rows, cached) = filter_column_morsel(
+                    &pread,
+                    rg,
+                    col_idx,
+                    &dt,
+                    MorselWindow {
+                        start: 0,
+                        rows: 12,
+                        active: None,
+                    },
+                    &[predicate],
+                    true,
+                )
+                .unwrap()
+                .unwrap();
                 assert_eq!(rows, expected);
                 if !rows.is_empty() {
                     assert_eq!(
@@ -1063,9 +1093,19 @@ fn float_dictionary_and_plain_predicates_agree_at_special_values() {
                 }
             }
 
-            let values = gather_payload_column(&pread, rg, col_idx, &dt, 0, 12, Some(&[0, 1, 7]))
-                .unwrap()
-                .unwrap();
+            let values = gather_payload_column(
+                &pread,
+                rg,
+                col_idx,
+                &dt,
+                MorselWindow {
+                    start: 0,
+                    rows: 12,
+                    active: Some(&[0, 1, 7]),
+                },
+            )
+            .unwrap()
+            .unwrap();
             match (values.get_scalar(0), values.get_scalar(1)) {
                 (ScalarValue::Float32(negative), ScalarValue::Float32(positive)) => {
                     assert_eq!(negative.to_bits(), (-0.0f32).to_bits());
@@ -1184,9 +1224,11 @@ fn sparse_then_dense_dictionary_pages_keep_values_in_row_order() {
         reader.metadata().row_group(0),
         0,
         &DataType::Int32,
-        0,
-        256,
-        Some(&active),
+        MorselWindow {
+            start: 0,
+            rows: 256,
+            active: Some(&active),
+        },
         &[EarlyPredicate::Cmp {
             op: BinaryOp::Gt,
             lit: ScalarValue::Int32(6),
@@ -1275,9 +1317,19 @@ fn native_decimals_filter_and_gather_nullable_plain_and_dictionary_pages() {
                         ScalarValue::Decimal128(coeff(i), precision, 2)
                     }
                 };
-                let v = gather_payload_column(&pread, meta, 0, &ty, start, 143, Some(&active))
-                    .unwrap()
-                    .unwrap();
+                let v = gather_payload_column(
+                    &pread,
+                    meta,
+                    0,
+                    &ty,
+                    MorselWindow {
+                        start,
+                        rows: 143,
+                        active: Some(&active),
+                    },
+                )
+                .unwrap()
+                .unwrap();
                 assert_eq!(
                     (0..v.len()).map(|r| v.get_scalar(r)).collect::<Vec<_>>(),
                     active.iter().copied().map(value).collect::<Vec<_>>()
@@ -1295,9 +1347,11 @@ fn native_decimals_filter_and_gather_nullable_plain_and_dictionary_pages() {
                             meta,
                             0,
                             &ty,
-                            start,
-                            143,
-                            selected,
+                            MorselWindow {
+                                start,
+                                rows: 143,
+                                active: selected,
+                            },
                             std::slice::from_ref(&pred),
                             true,
                         )
@@ -1312,11 +1366,19 @@ fn native_decimals_filter_and_gather_nullable_plain_and_dictionary_pages() {
                         assert_eq!(rows, expected);
                         let decoded = match cache {
                             Some(c) => c.narrow_to(&rows, &ty).unwrap(),
-                            None => {
-                                gather_payload_column(&pread, meta, 0, &ty, start, 143, Some(&rows))
-                                    .unwrap()
-                                    .unwrap()
-                            }
+                            None => gather_payload_column(
+                                &pread,
+                                meta,
+                                0,
+                                &ty,
+                                MorselWindow {
+                                    start,
+                                    rows: 143,
+                                    active: Some(&rows),
+                                },
+                            )
+                            .unwrap()
+                            .unwrap(),
                         };
                         assert_eq!(
                             (0..decoded.len())
@@ -1347,9 +1409,11 @@ fn native_decimals_filter_and_gather_nullable_plain_and_dictionary_pages() {
                         meta,
                         0,
                         &ty,
-                        start,
-                        143,
-                        Some(&active),
+                        MorselWindow {
+                            start,
+                            rows: 143,
+                            active: Some(&active),
+                        },
                         filters,
                         true,
                     )
@@ -1415,8 +1479,6 @@ fn row_group_morsels_adapt_to_surviving_groups_and_driver_count() {
 
 #[test]
 fn native_boolean_column_decodes_plain_and_rle_with_nulls() {
-    use goose_io::parquet_decoder::filter_column_morsel;
-    use goose_io::parquet_decoder::gather_payload_column;
     use goose_io::parquet_decoder::supports_native_col;
     use parquet::file::properties::WriterVersion;
 
@@ -1474,9 +1536,11 @@ fn native_boolean_column_decodes_plain_and_rle_with_nulls() {
             meta,
             0,
             &DataType::Boolean,
-            start,
-            110,
-            Some(&active),
+            MorselWindow {
+                start,
+                rows: 110,
+                active: Some(&active),
+            },
         )
         .unwrap()
         .unwrap();
@@ -1494,9 +1558,11 @@ fn native_boolean_column_decodes_plain_and_rle_with_nulls() {
             meta,
             0,
             &DataType::Boolean,
-            start,
-            110,
-            None,
+            MorselWindow {
+                start,
+                rows: 110,
+                active: None,
+            },
             &[EarlyPredicate::Cmp {
                 op: goose_ir::BinaryOp::Eq,
                 lit: ScalarValue::Boolean(true),
@@ -1549,9 +1615,11 @@ fn dense_selected_decimal_dictionary_uses_page_relative_rows() {
             meta,
             0,
             &DataType::Decimal(15, 2),
-            start,
-            96,
-            Some(&selected),
+            MorselWindow {
+                start,
+                rows: 96,
+                active: Some(&selected),
+            },
         )
         .unwrap()
         .unwrap();
@@ -1593,7 +1661,17 @@ fn projected_decimal_dictionary_validates_selected_coefficients() {
     let meta = reader.metadata().row_group(0);
     assert!(meta.column(0).dictionary_page_offset().is_some());
     let gather = |ids: &[u32]| {
-        gather_payload_column(&pread, meta, 0, &DataType::Decimal(2, 1), 0, 256, Some(ids))
+        gather_payload_column(
+            &pread,
+            meta,
+            0,
+            &DataType::Decimal(2, 1),
+            MorselWindow {
+                start: 0,
+                rows: 256,
+                active: Some(ids),
+            },
+        )
     };
     let valid = (0..128).collect::<Vec<_>>();
     let selected = gather(&valid).unwrap().unwrap();
@@ -1652,9 +1730,19 @@ fn compressed_long_text_views_survive_decoder_scratch_reuse() {
     let reader = SerializedFileReader::new(File::open(&fixture.0).unwrap()).unwrap();
     let meta = reader.metadata().row_group(0);
     let read = || {
-        gather_payload_column(&file, meta, 0, &DataType::Utf8, 0, rows.len(), None)
-            .unwrap()
-            .unwrap()
+        gather_payload_column(
+            &file,
+            meta,
+            0,
+            &DataType::Utf8,
+            MorselWindow {
+                start: 0,
+                rows: rows.len(),
+                active: None,
+            },
+        )
+        .unwrap()
+        .unwrap()
     };
     let first = read();
     drop(read());

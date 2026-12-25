@@ -20,14 +20,14 @@ use std::ops::Range;
 use exn::Result;
 use goose_ir::DataType;
 use goose_ir::days_from_civil;
-use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::IoError;
-use goose_vector::MutableBuffer;
-use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
+use super::fixed_values;
 use super::random;
+use super::scaled_rows;
+use super::string_flat_vector;
 
 const REGION: u64 = 1;
 const NATION: u64 = 2;
@@ -311,26 +311,18 @@ pub(super) fn columns(table: &str) -> Option<Columns> {
     })
 }
 
-fn scaled_rows(sf: f64, rows_at_sf1: u64) -> u64 {
-    if sf == 0.0 {
-        0
-    } else {
-        ((rows_at_sf1 as f64 * sf).round() as u64).max(1)
-    }
-}
-
 fn order_rows(sf: f64) -> u64 {
-    scaled_rows(sf, 1_500_000)
+    scaled_rows(1_500_000, sf)
 }
 
 pub(super) fn row_count(table: &str, sf: f64) -> u64 {
     match table {
         "region" => u64::from(sf != 0.0) * REGIONS.len() as u64,
         "nation" => u64::from(sf != 0.0) * NATIONS.len() as u64,
-        "supplier" => scaled_rows(sf, 10_000),
-        "customer" => scaled_rows(sf, 150_000),
-        "part" => scaled_rows(sf, 200_000),
-        "partsupp" => scaled_rows(sf, 200_000) * 4,
+        "supplier" => scaled_rows(10_000, sf),
+        "customer" => scaled_rows(150_000, sf),
+        "part" => scaled_rows(200_000, sf),
+        "partsupp" => scaled_rows(200_000, sf) * 4,
         "orders" => order_rows(sf),
         "lineitem" => {
             let orders = order_rows(sf);
@@ -347,34 +339,23 @@ const ORDER_BY_LINE: [usize; 32] = [
     0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7,
 ];
 
-fn buffer<T: Copy + Default + Send + Sync + 'static>(
-    rows: Range<u64>,
-    value: impl Fn(u64) -> T,
-) -> AlignedBuffer<T> {
-    let mut values = MutableBuffer::with_capacity((rows.end - rows.start) as usize);
-    for row in rows {
-        values.push(value(row));
-    }
-    values.freeze()
-}
-
 fn ints(rows: Range<u64>, value: impl Fn(u64) -> i32) -> Vector {
     Vector::Flat(FlatVector::Int32 {
-        values: buffer(rows, value),
+        values: fixed_values(rows, value),
         nulls: None,
     })
 }
 
 fn keys(rows: Range<u64>, value: impl Fn(u64) -> u64) -> Vector {
     Vector::Flat(FlatVector::Int64 {
-        values: buffer(rows, |row| value(row) as i64),
+        values: fixed_values(rows, |row| value(row) as i64),
         nulls: None,
     })
 }
 
 fn decimal(rows: Range<u64>, coefficient: impl Fn(u64) -> i64) -> Vector {
     Vector::Flat(FlatVector::Decimal128 {
-        values: buffer(rows, |row| i128::from(coefficient(row))),
+        values: fixed_values(rows, |row| i128::from(coefficient(row))),
         precision: 15,
         scale: 2,
         nulls: None,
@@ -383,22 +364,13 @@ fn decimal(rows: Range<u64>, coefficient: impl Fn(u64) -> i64) -> Vector {
 
 fn dates(rows: Range<u64>, value: impl Fn(u64) -> i32) -> Vector {
     Vector::Flat(FlatVector::Date32 {
-        values: buffer(rows, value),
+        values: fixed_values(rows, value),
         nulls: None,
     })
 }
 
 fn text(rows: Range<u64>, value: impl Fn(u64, &mut String)) -> Result<Vector, IoError> {
-    let mut builder = StringViewBuilder::with_capacity((rows.end - rows.start) as usize);
-    let mut scratch = String::new();
-    for row in rows {
-        scratch.clear();
-        value(row, &mut scratch);
-        builder
-            .try_append_str(&scratch)
-            .map_err(IoError::from_vector)?;
-    }
-    Ok(Vector::Flat(builder.finish()))
+    Ok(Vector::Flat(string_flat_vector(rows, value)?))
 }
 
 fn order_key(row: u64) -> u64 {
@@ -428,9 +400,9 @@ impl Generator {
             seed,
             sf,
             orders: order_rows(sf),
-            customers: scaled_rows(sf, 150_000),
-            parts: scaled_rows(sf, 200_000),
-            suppliers: scaled_rows(sf, 10_000),
+            customers: scaled_rows(150_000, sf),
+            parts: scaled_rows(200_000, sf),
+            suppliers: scaled_rows(10_000, sf),
             first_order_day,
             order_days: (days_from_civil(1998, 8, 2) - first_order_day + 1) as u64,
             current_day: days_from_civil(1995, 6, 17),
@@ -716,7 +688,7 @@ pub(super) fn column(
             s.push_str(g.word(ORDERS, row, 5, &PRIORITIES))
         })?,
         ("orders", 6) => {
-            let clerks = scaled_rows(g.sf, 1_000);
+            let clerks = scaled_rows(1_000, g.sf);
             text(rows, |row, s| {
                 write!(s, "Clerk#{:09}", 1 + g.pick(ORDERS, row, 6, clerks)).unwrap()
             })?
@@ -792,3 +764,80 @@ pub fn order_line_ranges(sf: f64, seed: u64) -> impl Iterator<Item = Range<u64>>
     let generator = Generator::new(sf, seed);
     (0..generator.orders).map(move |order| generator.order_lines(order))
 }
+
+/// Decision-support queries with fixed validation parameters, in query-number order.
+pub(super) const QUERIES: &[(&str, &str)] = &[
+    ("Pricing summary", include_str!("tpch_sql/q01.sql")),
+    ("Lowest-cost suppliers", include_str!("tpch_sql/q02.sql")),
+    (
+        "Revenue from unshipped orders",
+        include_str!("tpch_sql/q03.sql"),
+    ),
+    (
+        "Order priority and late receipt",
+        include_str!("tpch_sql/q04.sql"),
+    ),
+    (
+        "Revenue from local suppliers",
+        include_str!("tpch_sql/q05.sql"),
+    ),
+    (
+        "Discount revenue forecast",
+        include_str!("tpch_sql/q06.sql"),
+    ),
+    ("Bilateral trade volume", include_str!("tpch_sql/q07.sql")),
+    ("Market share by year", include_str!("tpch_sql/q08.sql")),
+    (
+        "Product profit by nation and year",
+        include_str!("tpch_sql/q09.sql"),
+    ),
+    (
+        "Customers with the highest returned revenue",
+        include_str!("tpch_sql/q10.sql"),
+    ),
+    ("High-value inventory", include_str!("tpch_sql/q11.sql")),
+    (
+        "Ship modes and order priority",
+        include_str!("tpch_sql/q12.sql"),
+    ),
+    (
+        "Distribution of orders per customer",
+        include_str!("tpch_sql/q13.sql"),
+    ),
+    (
+        "Promotional revenue share",
+        include_str!("tpch_sql/q14.sql"),
+    ),
+    (
+        "Highest-revenue suppliers",
+        include_str!("tpch_sql/q15.sql"),
+    ),
+    (
+        "Suppliers per eligible part group",
+        include_str!("tpch_sql/q16.sql"),
+    ),
+    (
+        "Revenue from small-quantity orders",
+        include_str!("tpch_sql/q17.sql"),
+    ),
+    (
+        "High-volume customer orders",
+        include_str!("tpch_sql/q18.sql"),
+    ),
+    (
+        "Revenue by brand and package ranges",
+        include_str!("tpch_sql/q19.sql"),
+    ),
+    (
+        "Suppliers with promotional inventory",
+        include_str!("tpch_sql/q20.sql"),
+    ),
+    (
+        "Suppliers responsible for late orders",
+        include_str!("tpch_sql/q21.sql"),
+    ),
+    (
+        "Potential customers by calling code",
+        include_str!("tpch_sql/q22.sql"),
+    ),
+];

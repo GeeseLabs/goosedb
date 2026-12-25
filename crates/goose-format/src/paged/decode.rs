@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use exn::Result;
+use goose_function::predicate::EarlyPredicate;
+use goose_function::predicate::eval_early_predicates;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -28,14 +30,14 @@ use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
+use super::PAGE_ROWS;
 use super::PageEncoding;
-use super::V2_PAGE_ROWS;
 use super::alp::decode_alp_f32_selected;
 use super::alp::decode_alp_f32_to_buffer;
 use super::alp::decode_alp_f64_selected;
 use super::alp::decode_alp_f64_to_buffer;
-use super::bitpack::V2PageDecompressor;
-use super::bitpack::V2StripeDecomp;
+use super::bitpack::PageDecompressor;
+use super::bitpack::StripeDecomp;
 use super::bitpack::bitmap_from_le_bytes;
 use super::bitpack::decode_null_header;
 use super::bitpack::decode_null_header_selected;
@@ -49,20 +51,21 @@ use super::bitpack::zigzag_decode;
 use super::decode_bytes::SharedDict;
 use super::decode_bytes::decode_dict_codes;
 use super::decode_bytes::decode_dict_codes_selected;
+use super::decode_bytes::decode_plain_bytes_owned;
 use super::decode_bytes::decode_plain_bytes_selected_to_vector;
 use super::decode_bytes::decode_plain_bytes_to_vector;
-use super::decode_bytes::decode_v2_plain_bytes_owned;
 use super::decode_bytes::materialize_dict_vector;
 use super::decode_bytes::select_dict_codes;
-use super::encode::IntLikeFill;
-use super::encode::IntLikeKind;
 use super::index::PageEntry;
 use super::index::SubBlockEntry;
+use super::int_like::IntLikeFill;
+use super::int_like::IntLikeKind;
 use super::pfor::decode_pfor_selected;
 use super::pfor::decode_pfor_to_vector;
 use super::pfor::eval_pfor_predicates;
 use super::pfor::pfor_supports_predicate;
 use crate::IoError;
+use crate::fsst::FsstPageRef;
 use crate::fsst::FsstTable;
 use crate::fsst::decode_utf8_fsst_selected_to_vector;
 use crate::fsst::decode_utf8_fsst_to_vector;
@@ -70,8 +73,7 @@ use crate::fsst::eval_fsst_eq_page;
 use crate::fsst::eval_fsst_like_page;
 use crate::fsst::eval_fsst_prefix_page;
 use crate::fsst::literal_like_prefix;
-use crate::predicate::EarlyPredicate;
-use crate::predicate::eval_early_predicates;
+use crate::skip_index::predicates_reject_nulls;
 
 fn check_packed_bytes(
     body_len: usize,
@@ -249,12 +251,30 @@ impl Default for PageDecodeScratch {
 impl PageDecodeScratch {
     pub fn new() -> Self {
         Self {
-            tmp_u64: Vec::with_capacity(V2_PAGE_ROWS),
-            tmp_i64: Vec::with_capacity(V2_PAGE_ROWS),
+            tmp_u64: Vec::with_capacity(PAGE_ROWS),
+            tmp_i64: Vec::with_capacity(PAGE_ROWS),
             fsst_slab: Vec::new(),
-            fsst_spans: Vec::with_capacity(V2_PAGE_ROWS),
+            fsst_spans: Vec::with_capacity(PAGE_ROWS),
         }
     }
+}
+
+/// Column schema and stripe-level sidecars shared across every page decode of a column chunk.
+#[derive(Clone, Copy)]
+pub struct ColumnDecodeContext<'a> {
+    pub field: &'a Field,
+    pub narrow_decimal_i64: bool,
+    pub dict: Option<&'a SharedDict>,
+    pub fsst: Option<&'a FsstTable>,
+}
+
+/// Per-page predicate evaluation inputs bundled for [`eval_page_predicates`].
+#[derive(Clone, Copy)]
+pub struct PagePredicates<'a> {
+    pub preds: &'a [EarlyPredicate],
+    pub dict_match_mask: Option<&'a [bool]>,
+    pub initial_active: Option<&'a SelectivityVector>,
+    pub need_output_vector: bool,
 }
 
 /// Decodes a single compressed sub-block from a `PageEncoding::SubBlocks` page.
@@ -262,8 +282,8 @@ pub fn decode_sub_block_raw(
     compressed: &[u8],
     sb: &SubBlockEntry,
     field: &Field,
-    decomp: &mut V2PageDecompressor,
-    decomp_ctx: &mut V2StripeDecomp,
+    decomp: &mut PageDecompressor,
+    decomp_ctx: &mut StripeDecomp,
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
     if !matches!(field.data_type, DataType::Utf8 | DataType::Binary) {
@@ -282,22 +302,23 @@ pub fn decode_sub_block_raw(
         sb.codec,
         decomp_ctx,
     )?;
-    decode_v2_plain_bytes_owned(raw, sb.num_rows as usize, &field.data_type, scratch)
+    decode_plain_bytes_owned(raw, sb.num_rows as usize, &field.data_type, scratch)
 }
 
 /// Decodes a whole `PageEncoding::SubBlocks` page from its stored (compressed) bytes. Each
 /// sub-block is decompressed with the column's decompressor, so a Zstd dictionary applies,
-/// and with the caller's pooled `V2StripeDecomp` state.
-pub fn decode_v2_sub_blocks(
+/// and with the caller's pooled [`StripeDecomp`] state.
+pub fn decode_sub_blocks(
     raw: &[u8],
     entry: &PageEntry,
     field: &Field,
-    decomp: &mut V2PageDecompressor,
-    decomp_ctx: &mut V2StripeDecomp,
+    decomp: &mut PageDecompressor,
+    decomp_ctx: &mut StripeDecomp,
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
-    let mut parts = Vec::with_capacity(entry.sub_blocks.len());
-    for sb in &entry.sub_blocks {
+    let sub_blocks = entry.sub_blocks();
+    let mut parts = Vec::with_capacity(sub_blocks.len());
+    for sb in sub_blocks {
         let start = sb.rel_offset as usize;
         let end = start
             .checked_add(sb.compressed_len as usize)
@@ -727,22 +748,16 @@ fn decode_plain_page(
 }
 
 #[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Unified page decoder shares full and selective decoding without extra allocation"
-)]
-fn decode_v2_page_inner(
+fn decode_page_inner(
     raw: &[u8],
     entry: &PageEntry,
-    field: &Field,
-    narrow_decimal_i64: bool,
-    dict: Option<&SharedDict>,
-    fsst: Option<&FsstTable>,
+    ctx: ColumnDecodeContext<'_>,
     active_rows: Option<&[u32]>,
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
-    if entry.encoding == PageEncoding::VariantShredded {
-        return super::variant::decode(raw, entry, field, active_rows, scratch);
+    let encoding = entry.encoding();
+    if encoding == PageEncoding::VariantShredded {
+        return super::variant::decode(raw, entry, ctx.field, active_rows, scratch);
     }
     let num_rows = entry.num_rows as usize;
     let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
@@ -752,40 +767,34 @@ fn decode_v2_page_inner(
     };
     if all_null {
         return Ok(Vector::Constant(ConstantVector::new(
-            ScalarValue::Null(field.data_type.clone()),
+            ScalarValue::Null(ctx.field.data_type.clone()),
             out_rows,
         )));
     }
     let body = &raw[body_start..];
-    let int_kind = int_like_kind(field, narrow_decimal_i64);
+    let int_kind = int_like_kind(ctx.field, ctx.narrow_decimal_i64);
 
-    match entry.encoding {
+    match encoding {
         PageEncoding::Constant => decode_constant_page(
             body,
             out_rows,
-            &field.data_type,
+            &ctx.field.data_type,
             int_kind,
             nulls,
             &mut scratch.tmp_i64,
         ),
         PageEncoding::DictBitPack => {
-            let dict_vec = dict.ok_or_else(|| {
+            let dict_vec = ctx.dict.ok_or_else(|| {
                 IoError::data_corruption("Missing dictionary for DictBitPack page")
             })?;
             let indices = match active_rows {
-                None => decode_dict_codes(body, num_rows, dict_vec.len(), &mut scratch.tmp_u64)?,
-                Some(rows) => decode_dict_codes_selected(
-                    body,
-                    num_rows,
-                    dict_vec.len(),
-                    rows,
-                    &mut scratch.tmp_u64,
-                )?,
+                None => decode_dict_codes(body, num_rows, dict_vec.len())?,
+                Some(rows) => decode_dict_codes_selected(body, num_rows, dict_vec.len(), rows)?,
             };
             Ok(materialize_dict_vector(dict_vec, indices, nulls))
         }
         PageEncoding::ForBitPack => {
-            if field.data_type == DataType::UInt64 {
+            if ctx.field.data_type == DataType::UInt64 {
                 if body.len() < 9 {
                     exn::bail!(IoError::data_corruption("Truncated UInt64 FOR page"));
                 }
@@ -828,7 +837,7 @@ fn decode_v2_page_inner(
                 Some(rows) => decode_pfor_selected(body, num_rows, rows, kind, nulls),
             }
         }
-        PageEncoding::AlpFloat => match &field.data_type {
+        PageEncoding::AlpFloat => match &ctx.field.data_type {
             DataType::Float32 => {
                 let buf = match active_rows {
                     None => decode_alp_f32_to_buffer(body, num_rows)?,
@@ -864,11 +873,12 @@ fn decode_v2_page_inner(
             Ok(kind.vector_from_i64(&scratch.tmp_i64, nulls))
         }
         PageEncoding::Fsst => {
-            if field.data_type != DataType::Utf8 {
+            if ctx.field.data_type != DataType::Utf8 {
                 exn::bail!(IoError::data_corruption("FSST page on non-Utf8 column"));
             }
-            let tbl =
-                fsst.ok_or_else(|| IoError::data_corruption("Missing FSST table for FSST page"))?;
+            let tbl = ctx
+                .fsst
+                .ok_or_else(|| IoError::data_corruption("Missing FSST table for FSST page"))?;
             match active_rows {
                 None => {
                     decode_utf8_fsst_to_vector(body, num_rows, nulls, tbl, &mut scratch.tmp_u64)
@@ -887,7 +897,7 @@ fn decode_v2_page_inner(
             body,
             num_rows,
             active_rows,
-            &field.data_type,
+            &ctx.field.data_type,
             int_kind,
             nulls,
             scratch,
@@ -896,7 +906,7 @@ fn decode_v2_page_inner(
             body,
             num_rows,
             active_rows,
-            &field.data_type,
+            &ctx.field.data_type,
             int_kind,
             nulls,
         ),
@@ -906,118 +916,88 @@ fn decode_v2_page_inner(
     }
 }
 
-pub fn decode_v2_page(
+pub fn decode_page(
     raw: &[u8],
     entry: &PageEntry,
-    field: &Field,
-    narrow_decimal_i64: bool,
-    dict: Option<&SharedDict>,
-    fsst: Option<&FsstTable>,
+    ctx: ColumnDecodeContext<'_>,
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
     let num_rows = entry.num_rows as usize;
-    if entry.encoding == PageEncoding::SubBlocks {
+    let encoding = entry.encoding();
+    if encoding == PageEncoding::SubBlocks {
         exn::bail!(IoError::internal(
-            "SubBlocks pages decode through decode_v2_sub_blocks with the column decompressor"
+            "SubBlocks pages decode through decode_sub_blocks with the column decompressor"
         ));
     }
-    if entry.encoding == PageEncoding::Frame {
+    if encoding == PageEncoding::Frame {
         let mut slab = MutableBuffer::with_capacity(raw.len());
         slab.extend_from_slice(raw);
         let mut one = GooseFrame::mount_slab(goose_vector::MutableAlignedSlab::from(slab).freeze())
             .map_err(IoError::from_vector)?;
         if one.num_rows != num_rows
             || one.schema.len() != 1
-            || one.schema.field(0).data_type != field.data_type
+            || one.schema.field(0).data_type != ctx.field.data_type
         {
             exn::bail!(IoError::data_corruption(
-                "Goose v2 Frame page schema/rows mismatch"
+                "Goose Frame page schema/rows mismatch"
             ));
         }
         return Ok(one.columns.remove(0));
     }
-    decode_v2_page_inner(
-        raw,
-        entry,
-        field,
-        narrow_decimal_i64,
-        dict,
-        fsst,
-        None,
-        scratch,
-    )
+    decode_page_inner(raw, entry, ctx, None, scratch)
 }
 
-/// Decodes ONLY the sorted row positions in `active_rows` from an uncompressed Goose v2 page
+/// Decodes ONLY the sorted row positions in `active_rows` from an uncompressed Goose page
 /// directly into a dense `active_rows.len()`-row `goose_vector::Vector`.
 ///
 /// For random-access encodings (`Constant`, `DictBitPack`, `ForBitPack`, `Plain` fixed-width/bool,
 /// `Fsst`), skips unpacking and materializing filtered-out rows. Sequential encodings
 /// (`DeltaBitPack`, `Rle`, `SubBlocks`, `Frame`, and plain variable-width) decode the page and
 /// gather `active_rows`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Selective page decoder mirrors decode_v2_page with explicit active row indices"
-)]
-pub fn decode_v2_page_selected(
+pub fn decode_page_selected(
     raw: &[u8],
     entry: &PageEntry,
-    field: &Field,
-    narrow_decimal_i64: bool,
-    dict: Option<&SharedDict>,
-    fsst: Option<&FsstTable>,
+    ctx: ColumnDecodeContext<'_>,
     active_rows: &[u32],
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
     if matches!(
-        entry.encoding,
+        entry.encoding(),
         PageEncoding::DeltaBitPack
             | PageEncoding::Rle
             | PageEncoding::SubBlocks
             | PageEncoding::Frame
     ) {
-        let full = decode_v2_page(raw, entry, field, narrow_decimal_i64, dict, fsst, scratch)?;
+        let full = decode_page(raw, entry, ctx, scratch)?;
         return Ok(full.take(active_rows));
     }
-    decode_v2_page_inner(
-        raw,
-        entry,
-        field,
-        narrow_decimal_i64,
-        dict,
-        fsst,
-        Some(active_rows),
-        scratch,
-    )
+    decode_page_inner(raw, entry, ctx, Some(active_rows), scratch)
 }
 
-/// Evaluates `EarlyPredicate`s on a Goose v2 page, using encoded-domain fast paths for FSST
+/// Evaluates [`EarlyPredicate`]s on a Goose page, using encoded-domain fast paths for FSST
 /// (`Eq`, prefix `Like`, and slab-matched `Like`/`NotLike`) and DictBitPack (dictionary-level
 /// bitmask cached per stripe, with sparse active-row unpacking) before falling back to selective
 /// or full page decode. Returns `(selection, optional_decoded_vector)`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Page predicate evaluator takes explicit metadata and scratch buffers without extra allocation"
-)]
-pub fn eval_v2_page_predicates(
+pub fn eval_page_predicates(
     raw: &[u8],
     entry: &PageEntry,
-    field: &Field,
-    narrow_decimal_i64: bool,
-    dict: Option<&SharedDict>,
-    dict_match_mask: Option<&[bool]>,
-    fsst: Option<&FsstTable>,
-    preds: &[EarlyPredicate],
-    initial_active: Option<&SelectivityVector>,
-    need_output_vector: bool,
+    ctx: ColumnDecodeContext<'_>,
+    eval: PagePredicates<'_>,
     scratch: &mut PageDecodeScratch,
 ) -> Result<(SelectivityVector, Option<Vector>), IoError> {
     let num_rows = entry.num_rows as usize;
+    let encoding = entry.encoding();
+    let PagePredicates {
+        preds,
+        dict_match_mask,
+        initial_active,
+        need_output_vector,
+    } = eval;
 
     // Fast path 1: FSST encoded-domain Eq, prefix LIKE, and zero-StringView slab LIKE/NOT LIKE.
-    if entry.encoding == PageEncoding::Fsst
-        && field.data_type == DataType::Utf8
-        && let Some(tbl) = fsst
+    if encoding == PageEncoding::Fsst
+        && ctx.field.data_type == DataType::Utf8
+        && let Some(tbl) = ctx.fsst
     {
         let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
         if !all_null {
@@ -1025,20 +1005,20 @@ pub fn eval_v2_page_predicates(
             let mut cur_sel: Option<SelectivityVector> = initial_active.cloned();
             let mut residual: Vec<&EarlyPredicate> = Vec::new();
             for pred in preds {
+                let page = FsstPageRef {
+                    body,
+                    num_rows,
+                    nulls: nulls.as_ref(),
+                    initial_active: cur_sel.as_ref(),
+                    fsst: tbl,
+                };
                 match pred {
                     EarlyPredicate::Cmp {
                         op: BinaryOp::Eq,
                         lit: ScalarValue::Utf8(target),
                     } => {
-                        let next = eval_fsst_eq_page(
-                            body,
-                            num_rows,
-                            nulls.as_ref(),
-                            cur_sel.as_ref(),
-                            tbl,
-                            target.as_bytes(),
-                            &mut scratch.tmp_u64,
-                        )?;
+                        let next =
+                            eval_fsst_eq_page(page, target.as_bytes(), &mut scratch.tmp_u64)?;
                         if next.active_count() == 0 {
                             return Ok((next, None));
                         }
@@ -1046,32 +1026,13 @@ pub fn eval_v2_page_predicates(
                     }
                     EarlyPredicate::Like(pat) => {
                         if let Some(prefix) = literal_like_prefix(pat) {
-                            let next = eval_fsst_prefix_page(
-                                body,
-                                num_rows,
-                                nulls.as_ref(),
-                                cur_sel.as_ref(),
-                                tbl,
-                                prefix,
-                                &mut scratch.tmp_u64,
-                            )?;
+                            let next = eval_fsst_prefix_page(page, prefix, &mut scratch.tmp_u64)?;
                             if next.active_count() == 0 {
                                 return Ok((next, None));
                             }
                             cur_sel = Some(next);
                         } else if !need_output_vector {
-                            let next = eval_fsst_like_page(
-                                body,
-                                num_rows,
-                                nulls.as_ref(),
-                                cur_sel.as_ref(),
-                                tbl,
-                                pat,
-                                false,
-                                &mut scratch.tmp_u64,
-                                &mut scratch.fsst_slab,
-                                &mut scratch.fsst_spans,
-                            )?;
+                            let next = eval_fsst_like_page(page, pat, false, scratch)?;
                             if next.active_count() == 0 {
                                 return Ok((next, None));
                             }
@@ -1081,18 +1042,7 @@ pub fn eval_v2_page_predicates(
                         }
                     }
                     EarlyPredicate::NotLike(pat) if !need_output_vector => {
-                        let next = eval_fsst_like_page(
-                            body,
-                            num_rows,
-                            nulls.as_ref(),
-                            cur_sel.as_ref(),
-                            tbl,
-                            pat,
-                            true,
-                            &mut scratch.tmp_u64,
-                            &mut scratch.fsst_slab,
-                            &mut scratch.fsst_spans,
-                        )?;
+                        let next = eval_fsst_like_page(page, pat, true, scratch)?;
                         if next.active_count() == 0 {
                             return Ok((next, None));
                         }
@@ -1125,8 +1075,8 @@ pub fn eval_v2_page_predicates(
 
     // Fast path 2: DictBitPack pages select rows through the stripe dictionary's predicate mask,
     // a 64-row word at a time, and decode codes only when an output vector is needed.
-    if entry.encoding == PageEncoding::DictBitPack
-        && let (Some(dict_vec), Some(mask)) = (dict, dict_match_mask)
+    if encoding == PageEncoding::DictBitPack
+        && let (Some(dict_vec), Some(mask)) = (ctx.dict, dict_match_mask)
     {
         let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
         if !all_null {
@@ -1141,8 +1091,7 @@ pub fn eval_v2_page_predicates(
                 &mut scratch.tmp_u64,
             )?;
             let vec = if need_output_vector && sel.active_count() > 0 {
-                let indices =
-                    decode_dict_codes(body, num_rows, dict_vec.len(), &mut scratch.tmp_u64)?;
+                let indices = decode_dict_codes(body, num_rows, dict_vec.len())?;
                 Some(materialize_dict_vector(dict_vec, indices, nulls))
             } else {
                 None
@@ -1153,8 +1102,8 @@ pub fn eval_v2_page_predicates(
 
     // Fast path 3: PFOR pages answer integer comparisons, `BETWEEN`, `IN` lists and NULL tests
     // on the packed lanes, patching only exception rows.
-    if entry.encoding == PageEncoding::PforFastLanes1024
-        && let Some(kind) = int_like_kind(field, narrow_decimal_i64)
+    if encoding == PageEncoding::PforFastLanes1024
+        && let Some(kind) = int_like_kind(ctx.field, ctx.narrow_decimal_i64)
             .filter(|&kind| preds.iter().any(|p| pfor_supports_predicate(kind, p)))
     {
         let (nulls, body_start, all_null) = decode_null_header(raw, num_rows)?;
@@ -1179,16 +1128,7 @@ pub fn eval_v2_page_predicates(
         }
         if active_cnt.saturating_mul(4) < num_rows {
             let active_rows = active.to_indices();
-            let dense_vec = decode_v2_page_selected(
-                raw,
-                entry,
-                field,
-                narrow_decimal_i64,
-                dict,
-                fsst,
-                &active_rows,
-                scratch,
-            )?;
+            let dense_vec = decode_page_selected(raw, entry, ctx, &active_rows, scratch)?;
             let dense_sel = eval_early_predicates(preds, &dense_vec, None)?;
             let mut bits = MutableBitmap::new_all_unset(num_rows);
             for (slot, &row_idx) in active_rows.iter().enumerate() {
@@ -1201,7 +1141,7 @@ pub fn eval_v2_page_predicates(
     }
 
     // General path: decode page directly to Vector and run eval_early_predicates.
-    let vec = decode_v2_page(raw, entry, field, narrow_decimal_i64, dict, fsst, scratch)?;
+    let vec = decode_page(raw, entry, ctx, scratch)?;
     let sel = eval_early_predicates(preds, &vec, initial_active)?;
     let keep = need_output_vector && sel.active_count() > 0;
     Ok((sel, keep.then_some(vec)))
@@ -1218,12 +1158,7 @@ pub fn precompute_dict_pred_mask(
     dict_vec: &Vector,
     preds: &[EarlyPredicate],
 ) -> Result<Option<Vec<bool>>, IoError> {
-    let null_selecting = |p: &EarlyPredicate| match p {
-        EarlyPredicate::IsNull => true,
-        EarlyPredicate::Cmp { op, .. } => !op.is_comparison(),
-        _ => false,
-    };
-    if preds.is_empty() || preds.iter().any(null_selecting) {
+    if !predicates_reject_nulls(preds) {
         return Ok(None);
     }
     let non_null_preds: Vec<EarlyPredicate> = preds

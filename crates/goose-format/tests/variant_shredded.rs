@@ -16,18 +16,19 @@ use std::hint::black_box;
 use std::io::Cursor;
 
 use goose_format::EncoderProfile;
-use goose_format::codec::CodecChoice;
-use goose_format::codec::ColumnCodec;
-use goose_format::encoding::EncodingChoice;
+use goose_format::paged::ColumnDecodeContext;
 use goose_format::paged::PageDecodeScratch;
+use goose_format::paged::PageDecompressor;
 use goose_format::paged::PageEncoding;
 use goose_format::paged::PageEntry;
 use goose_format::paged::PageIndex;
-use goose_format::paged::V2PageDecompressor;
-use goose_format::paged::V2StripeDecomp;
-use goose_format::paged::decode_v2_page;
-use goose_format::paged::decode_v2_page_selected;
-use goose_format::paged::write_paged_column;
+use goose_format::paged::StripeDecomp;
+use goose_format::paged::decode_page;
+use goose_format::paged::decode_page_selected;
+use goose_format::test_utils::CodecChoice;
+use goose_format::test_utils::ColumnCodec;
+use goose_format::test_utils::EncodingChoice;
+use goose_format::test_utils::write_paged_column;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::VariantBuilder;
@@ -137,28 +138,26 @@ fn write(vector: &Vector, encoding: EncodingChoice, codec: CodecChoice) -> Page 
 impl Page {
     fn read(&self, selected: Option<&[u32]>) -> Vector {
         let mut scratch = PageDecodeScratch::new();
-        let mut decomp = V2PageDecompressor::new(None).unwrap();
-        let mut ctx = V2StripeDecomp::new();
+        let mut decomp = PageDecompressor::new(None).unwrap();
+        let mut ctx = StripeDecomp::new();
         let raw = decomp
             .decompress(
                 &self.bytes,
                 self.entry.uncompressed_len as usize,
-                self.entry.codec,
+                self.entry.codec(),
                 &mut ctx,
             )
             .unwrap();
+        let field = field();
+        let decode_ctx = ColumnDecodeContext {
+            field: &field,
+            narrow_decimal_i64: false,
+            dict: None,
+            fsst: None,
+        };
         match selected {
-            Some(rows) => decode_v2_page_selected(
-                raw,
-                &self.entry,
-                &field(),
-                false,
-                None,
-                None,
-                rows,
-                &mut scratch,
-            ),
-            None => decode_v2_page(raw, &self.entry, &field(), false, None, None, &mut scratch),
+            Some(rows) => decode_page_selected(raw, &self.entry, decode_ctx, rows, &mut scratch),
+            None => decode_page(raw, &self.entry, decode_ctx, &mut scratch),
         }
         .unwrap()
     }
@@ -169,8 +168,8 @@ fn typed_lanes_merge_with_sparse_residuals() {
     let input = objects(true);
     let frame = write(&input, EncodingChoice::Frame, CodecChoice::Auto);
     let page = write(&input, EncodingChoice::Auto, CodecChoice::Auto);
-    assert_eq!(frame.entry.encoding, PageEncoding::Frame);
-    assert_eq!(page.entry.encoding, PageEncoding::VariantShredded);
+    assert_eq!(frame.entry.encoding(), PageEncoding::Frame);
+    assert_eq!(page.entry.encoding(), PageEncoding::VariantShredded);
     assert!(page.bytes.len() < frame.bytes.len());
     assert_eq!(page.entry.null_count, 1);
     let rows = [0, 1, 2, 3, 4, 5, 6, 103, 1024, 4095];
@@ -247,7 +246,7 @@ fn frame_wins_for_non_objects_and_misleading_samples() {
             EncodingChoice::Auto,
             CodecChoice::Explicit(ColumnCodec::Uncompressed),
         );
-        assert_eq!(page.entry.encoding, PageEncoding::Frame);
+        assert_eq!(page.entry.encoding(), PageEncoding::Frame);
         let selected = page.read(Some(&[1, 4095]));
         assert_eq!(selected.get_scalar(0), input.get_scalar(1));
         assert_eq!(selected.get_scalar(1), input.get_scalar(4095));
@@ -262,36 +261,21 @@ fn shredded_without_residual_rejects_invalid_headers() {
         EncodingChoice::Auto,
         CodecChoice::Explicit(ColumnCodec::Uncompressed),
     );
-    assert_eq!(page.entry.encoding, PageEncoding::VariantShredded);
+    assert_eq!(page.entry.encoding(), PageEncoding::VariantShredded);
     assert_eq!(page.read(Some(&[309])).get_scalar(0), input.get_scalar(309));
     let mut scratch = PageDecodeScratch::new();
+    let field = field();
+    let ctx = ColumnDecodeContext {
+        field: &field,
+        narrow_decimal_i64: false,
+        dict: None,
+        fsst: None,
+    };
     for len in [0, 1, 4, page.bytes.len() - 1] {
-        assert!(
-            decode_v2_page(
-                &page.bytes[..len],
-                &page.entry,
-                &field(),
-                false,
-                None,
-                None,
-                &mut scratch
-            )
-            .is_err()
-        );
+        assert!(decode_page(&page.bytes[..len], &page.entry, ctx, &mut scratch).is_err());
     }
     page.bytes[1] = 255;
-    assert!(
-        decode_v2_page(
-            &page.bytes,
-            &page.entry,
-            &field(),
-            false,
-            None,
-            None,
-            &mut scratch
-        )
-        .is_err()
-    );
+    assert!(decode_page(&page.bytes, &page.entry, ctx, &mut scratch).is_err());
 }
 
 #[test]
@@ -319,7 +303,7 @@ fn variant_shredded_release() {
         };
         eprintln!(
             "{:?} stored={} frame/stored={:.2} write={write_rate:.0} full={:.0} selected={:.0} rows/s",
-            page.entry.encoding,
+            page.entry.encoding(),
             page.bytes.len(),
             frame.bytes.len() as f64 / page.bytes.len() as f64,
             rate(None),

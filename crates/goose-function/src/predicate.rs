@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Format-agnostic single-column early predicates and active-row evaluators shared across storage
+//! format decoders and skip-index pruners.
+
+use std::hash::Hash;
+
 use goose_ir::BinaryOp;
 use goose_ir::ScalarValue;
 use goose_ir::hash::TableSet;
@@ -37,11 +42,12 @@ pub enum EarlyPredicate {
     NotLike(String),
 }
 
-fn from_function_error(error: exn::Exn<goose_function::FunctionError>) -> exn::Exn<IoError> {
+fn from_function_error(error: exn::Exn<crate::FunctionError>) -> exn::Exn<IoError> {
     let cause = IoError::new(error.code, error.message.clone());
     error.raise(cause)
 }
 
+/// Evaluates `preds` in order on `vec`, intersecting with `initial_active` when supplied.
 pub fn eval_early_predicates(
     preds: &[EarlyPredicate],
     vec: &Vector,
@@ -76,9 +82,8 @@ pub fn eval_early_predicates(
                 let input = vec
                     .view::<goose_vector::Utf8Type>()
                     .ok_or_else(|| IoError::type_mismatch("LIKE requires a UTF8 column"))?;
-                let result =
-                    goose_function::string::match_literal_like(input, pattern, false, sel.as_ref())
-                        .map_err(from_function_error)?;
+                let result = crate::string::match_literal_like(input, pattern, false, sel.as_ref())
+                    .map_err(from_function_error)?;
                 let Vector::Flat(FlatVector::Boolean { values, nulls, .. }) = result else {
                     return Err(exn::Exn::new(IoError::internal(
                         "LIKE kernel returned a non-boolean mask",
@@ -98,11 +103,11 @@ pub fn eval_early_predicates(
             }
             EarlyPredicate::Cmp { op, lit } => {
                 let rhs = Vector::new_constant(lit.clone(), len);
-                goose_function::eval_cmp_selection_with_active(vec, *op, &rhs, sel.as_ref())
+                crate::eval_cmp_selection_with_active(vec, *op, &rhs, sel.as_ref())
                     .map_err(IoError::from_vector)?
             }
             EarlyPredicate::Between { low, high } => {
-                goose_function::eval_between_selection(vec, low, high, sel.as_ref())
+                crate::eval_between_selection(vec, low, high, sel.as_ref())
                     .map_err(IoError::from_vector)?
             }
             EarlyPredicate::InSet(vals) => {
@@ -114,7 +119,7 @@ pub fn eval_early_predicates(
                     let mut union_sel: Option<SelectivityVector> = None;
                     for sv in vals {
                         let rhs = Vector::new_constant(sv.clone(), len);
-                        let part = goose_function::eval_cmp_selection_with_active(
+                        let part = crate::eval_cmp_selection_with_active(
                             vec,
                             BinaryOp::Eq,
                             &rhs,
@@ -139,6 +144,45 @@ pub fn eval_early_predicates(
     }
 
     Ok(sel.unwrap_or_else(|| SelectivityVector::all(len)))
+}
+
+/// True when no key of the complete sorted join-key set `keys` falls inside `[lo, hi]`, so
+/// interior gaps between sparse keys can prune units covered by the filter's outer bounds.
+pub fn sparse_keys_exclude(keys: &[i64], lo: i64, hi: i64) -> bool {
+    lo <= hi
+        && keys
+            .get(keys.partition_point(|k| *k < lo))
+            .is_none_or(|k| *k > hi)
+}
+
+/// Scalar-bound wrapper over [`sparse_keys_exclude`] for `Int32` and `Int64` metadata bounds.
+/// Missing, incompatible, or reversed bounds never exclude a unit.
+pub fn sparse_keys_exclude_scalars(keys: &[i64], low: &ScalarValue, high: &ScalarValue) -> bool {
+    let (lo, hi) = match (low, high) {
+        (ScalarValue::Int32(a), ScalarValue::Int32(b)) => (i64::from(*a), i64::from(*b)),
+        (ScalarValue::Int64(a), ScalarValue::Int64(b)) => (*a, *b),
+        _ => return false,
+    };
+    sparse_keys_exclude(keys, lo, hi)
+}
+
+fn eval_inset_targets<T: Copy + Eq + Hash>(
+    len: usize,
+    active_bm: Option<&Bitmap>,
+    nulls_bm: Option<&Bitmap>,
+    targets: Vec<T>,
+    mut get: impl FnMut(usize) -> T,
+) -> SelectivityVector {
+    if targets.is_empty() {
+        return SelectivityVector::empty(len);
+    }
+    let bm = if targets.len() <= 8 {
+        eval_words_mask(len, active_bm, nulls_bm, |i| targets.contains(&get(i)))
+    } else {
+        let set: TableSet<T> = targets.into_iter().collect();
+        eval_words_mask(len, active_bm, nulls_bm, |i| set.contains(&get(i)))
+    };
+    SelectivityVector::from_bitmap(bm)
 }
 
 fn eval_inset_fast(
@@ -169,22 +213,14 @@ fn eval_inset_fast(
                     _ => return Ok(None),
                 }
             }
-            if targets.is_empty() {
-                return Ok(Some(SelectivityVector::empty(len)));
-            }
             let vs = views.as_slice();
-            let bm = if targets.len() <= 8 {
-                eval_words_mask(len, active_bm, nulls.as_ref(), |i| {
-                    let s = vs[i].as_str(buffers);
-                    targets.contains(&s)
-                })
-            } else {
-                let set: TableSet<&str> = targets.into_iter().collect();
-                eval_words_mask(len, active_bm, nulls.as_ref(), |i| {
-                    set.contains(vs[i].as_str(buffers))
-                })
-            };
-            Ok(Some(SelectivityVector::from_bitmap(bm)))
+            Ok(Some(eval_inset_targets(
+                len,
+                active_bm,
+                nulls.as_ref(),
+                targets,
+                |i| vs[i].as_str(buffers),
+            )))
         }
         FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
             let mut targets: Vec<i32> = Vec::with_capacity(vals.len());
@@ -200,45 +236,33 @@ fn eval_inset_fast(
                     _ => return Ok(None),
                 }
             }
-            if targets.is_empty() {
-                return Ok(Some(SelectivityVector::empty(len)));
-            }
             let slice = values.as_slice();
-            let bm = if targets.len() <= 8 {
-                eval_words_mask(len, active_bm, nulls.as_ref(), |i| {
-                    let v = slice[i];
-                    targets.contains(&v)
-                })
-            } else {
-                let set: TableSet<i32> = targets.into_iter().collect();
-                eval_words_mask(len, active_bm, nulls.as_ref(), |i| set.contains(&slice[i]))
-            };
-            Ok(Some(SelectivityVector::from_bitmap(bm)))
+            Ok(Some(eval_inset_targets(
+                len,
+                active_bm,
+                nulls.as_ref(),
+                targets,
+                |i| slice[i],
+            )))
         }
         FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
             let mut targets: Vec<i64> = Vec::with_capacity(vals.len());
             for sv in vals {
                 match sv {
                     ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => targets.push(*x),
-                    ScalarValue::Int32(x) | ScalarValue::Date32(x) => targets.push(*x as i64),
+                    ScalarValue::Int32(x) | ScalarValue::Date32(x) => targets.push(i64::from(*x)),
                     ScalarValue::Null(_) => {}
                     _ => return Ok(None),
                 }
             }
-            if targets.is_empty() {
-                return Ok(Some(SelectivityVector::empty(len)));
-            }
             let slice = values.as_slice();
-            let bm = if targets.len() <= 8 {
-                eval_words_mask(len, active_bm, nulls.as_ref(), |i| {
-                    let v = slice[i];
-                    targets.contains(&v)
-                })
-            } else {
-                let set: TableSet<i64> = targets.into_iter().collect();
-                eval_words_mask(len, active_bm, nulls.as_ref(), |i| set.contains(&slice[i]))
-            };
-            Ok(Some(SelectivityVector::from_bitmap(bm)))
+            Ok(Some(eval_inset_targets(
+                len,
+                active_bm,
+                nulls.as_ref(),
+                targets,
+                |i| slice[i],
+            )))
         }
         _ => Ok(None),
     }

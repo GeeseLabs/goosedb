@@ -553,14 +553,16 @@ fn test_zstd_native_fast_page_scanner_filter_and_gather() {
     let rg_meta = reader.metadata().row_group(0);
 
     // Verify native FastPageScanner handles ZSTD(3) directly (returns Some, not fallback None!)
-    let (act1, cached1) = goose_io::parquet_decoder::filter_column_morsel(
+    let (act1, cached1) = goose_io::parquet_decoder::test_utils::filter_column_morsel(
         &pread,
         rg_meta,
         1,
         &DataType::Utf8,
-        0,
-        n,
-        None,
+        goose_io::parquet_decoder::MorselWindow {
+            start: 0,
+            rows: n,
+            active: None,
+        },
         &[EarlyPredicate::InSet(vec![ScalarValue::Utf8(
             "CITY_1".into(),
         )])],
@@ -570,14 +572,16 @@ fn test_zstd_native_fast_page_scanner_filter_and_gather() {
     .expect("ZSTD dictionary column must use native FastPageScanner");
     assert!(!act1.is_empty());
 
-    let (act2, cached2) = goose_io::parquet_decoder::filter_column_morsel(
+    let (act2, cached2) = goose_io::parquet_decoder::test_utils::filter_column_morsel(
         &pread,
         rg_meta,
         0,
         &DataType::Int64,
-        0,
-        n,
-        Some(&act1),
+        goose_io::parquet_decoder::MorselWindow {
+            start: 0,
+            rows: n,
+            active: Some(&act1),
+        },
         &[EarlyPredicate::Between {
             low: ScalarValue::Int64(200),
             high: ScalarValue::Int64(250),
@@ -589,14 +593,16 @@ fn test_zstd_native_fast_page_scanner_filter_and_gather() {
 
     let v_city = cached1.unwrap().narrow_to(&act2, &DataType::Utf8).unwrap();
     let v_id = cached2.unwrap().narrow_to(&act2, &DataType::Int64).unwrap();
-    let v_score = goose_io::parquet_decoder::gather_payload_column(
+    let v_score = goose_io::parquet_decoder::test_utils::gather_payload_column(
         &pread,
         rg_meta,
         2,
         &DataType::Float64,
-        0,
-        n,
-        Some(&act2),
+        goose_io::parquet_decoder::MorselWindow {
+            start: 0,
+            rows: n,
+            active: Some(&act2),
+        },
     )
     .unwrap()
     .expect("ZSTD payload gather must use native FastPageScanner");
@@ -611,14 +617,16 @@ fn test_zstd_native_fast_page_scanner_filter_and_gather() {
 
     // Also test deferred ZSTD dictionary gather (city is dict-encoded, gathered directly as
     // payload!)
-    let g_city = goose_io::parquet_decoder::gather_payload_column(
+    let g_city = goose_io::parquet_decoder::test_utils::gather_payload_column(
         &pread,
         rg_meta,
         1,
         &DataType::Utf8,
-        500,
-        500,
-        Some(&[1u32, 11, 250, 499]),
+        goose_io::parquet_decoder::MorselWindow {
+            start: 500,
+            rows: 500,
+            active: Some(&[1u32, 11, 250, 499]),
+        },
     )
     .unwrap()
     .expect("ZSTD deferred dict payload gather must use native FastPageScanner");
@@ -667,14 +675,16 @@ fn test_zstd_native_fast_page_scanner_filter_and_gather() {
     let mp_rg = mp_reader.metadata().row_group(0);
     // Morsel starts at row 350 -> skips pages 0..3 without decompressing, then triggers
     // deferred dict!
-    let g_mp = goose_io::parquet_decoder::gather_payload_column(
+    let g_mp = goose_io::parquet_decoder::test_utils::gather_payload_column(
         &mp_pread,
         mp_rg,
         0,
         &DataType::Utf8,
-        350,
-        150,
-        Some(&[0u32, 17, 149]),
+        goose_io::parquet_decoder::MorselWindow {
+            start: 350,
+            rows: 150,
+            active: Some(&[0u32, 17, 149]),
+        },
     )
     .unwrap()
     .expect("Multi-page skipped ZSTD deferred dict must use native FastPageScanner");

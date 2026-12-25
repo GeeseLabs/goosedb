@@ -77,6 +77,7 @@ use crate::object_store::CoalesceOptions;
 use crate::object_store::validate_range_batch;
 use crate::object_store::validate_range_len;
 use crate::parquet_decoder::CachedFilterCol;
+use crate::parquet_decoder::MorselWindow;
 use crate::parquet_decoder::dictionary_may_match;
 use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_decoder::filter_column_morsel_with_loader;
@@ -1092,9 +1093,11 @@ impl ParquetMorselCursor {
                     rg,
                     col_idx,
                     dt,
-                    page.rows.start,
-                    page.rows.len(),
-                    None,
+                    MorselWindow {
+                        start: page.rows.start,
+                        rows: page.rows.len(),
+                        active: None,
+                    },
                     |_, _| Ok(slice),
                     Some(&PayloadDictionary {
                         cursor: self,
@@ -1484,9 +1487,11 @@ impl ParquetMorselCursor {
                         self.rg_meta(),
                         idx,
                         &dt,
-                        self.morsel.start_row_in_rg,
-                        self.morsel.num_rows,
-                        active_ref,
+                        MorselWindow {
+                            start: self.morsel.start_row_in_rg,
+                            rows: self.morsel.num_rows,
+                            active: active_ref,
+                        },
                         &stage_preds,
                         keep_values,
                         |start, len| {
@@ -1725,9 +1730,11 @@ impl ParquetMorselCursor {
                             self.rg_meta(),
                             idx,
                             dt,
-                            self.morsel.start_row_in_rg,
-                            self.morsel.num_rows,
-                            active_ref,
+                            MorselWindow {
+                                start: self.morsel.start_row_in_rg,
+                                rows: self.morsel.num_rows,
+                                active: active_ref,
+                            },
                             |start, len| {
                                 self.load_resident_or_local(idx, active_ref, start, len, None)
                             },
@@ -1937,9 +1944,11 @@ impl ParquetMorselCursor {
                                     self.rg_meta(),
                                     col_idx,
                                     &dt,
-                                    base,
-                                    count,
-                                    selected,
+                                    MorselWindow {
+                                        start: base,
+                                        rows: count,
+                                        active: selected,
+                                    },
                                     |_, _| Ok(chunk_clone),
                                     Some(&PayloadDictionary {
                                         cursor: self,

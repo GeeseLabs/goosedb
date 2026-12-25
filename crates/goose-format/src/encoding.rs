@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Column payload encodings used before block compression.
+//! Column payload encodings and compression options for `.goose` files.
 
 use exn::Result;
 use goose_ir::DataType;
@@ -22,6 +22,59 @@ use goose_vector::StringView;
 use goose_vector::Vector;
 
 use crate::IoError;
+
+/// Zstd level for `zstd` pages when the column does not request `zstd(N)`.
+pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+
+/// Page codec requested by a `COMPRESSION` option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnCodec {
+    Uncompressed,
+    Lz4,
+    Snappy,
+    Zstd { level: i32 },
+}
+
+/// Per-column `COMPRESSION` option. `Auto` lets each page writer choose its default codec.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CodecChoice {
+    #[default]
+    Auto,
+    Explicit(ColumnCodec),
+}
+
+impl CodecChoice {
+    pub fn parse(option: Option<&str>) -> Result<Self, IoError> {
+        let Some(name) = option.map(|s| s.trim().to_ascii_lowercase()) else {
+            return Ok(Self::Auto);
+        };
+        let choice = match name.as_str() {
+            "auto" => return Ok(Self::Auto),
+            "uncompressed" | "none" => ColumnCodec::Uncompressed,
+            "lz4" => ColumnCodec::Lz4,
+            "snappy" => ColumnCodec::Snappy,
+            "zstd" => ColumnCodec::Zstd {
+                level: DEFAULT_ZSTD_LEVEL,
+            },
+            _ => {
+                let level = name
+                    .strip_prefix("zstd(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .ok_or_else(|| {
+                        IoError::invalid_sql(format!("Unknown Goose compression '{name}'"))
+                    })?;
+                if !(1..=22).contains(&level) {
+                    exn::bail!(IoError::invalid_sql(
+                        "Goose Zstd level must be between 1 and 22"
+                    ));
+                }
+                ColumnCodec::Zstd { level }
+            }
+        };
+        Ok(Self::Explicit(choice))
+    }
+}
 
 /// Per-column `ENCODING` option. `Auto` lets the writer pick a page encoding by sampling;
 /// every other choice requests one `PageEncoding` for the column's non-constant pages.
@@ -92,7 +145,7 @@ impl EncodingChoice {
     }
 }
 
-pub fn fixed_bytes(ty: &DataType, rows: usize) -> usize {
+pub(crate) fn fixed_bytes(ty: &DataType, rows: usize) -> usize {
     match ty {
         DataType::Null => 0,
         DataType::Boolean => rows.div_ceil(8),
@@ -114,7 +167,7 @@ fn scalar_payload(value: &ScalarValue) -> usize {
     }
 }
 
-pub fn lane_payload(vector: &Vector, row: usize) -> usize {
+pub(crate) fn lane_payload(vector: &Vector, row: usize) -> usize {
     match vector.decoded_row(row) {
         None => 0,
         Some(goose_vector::DecodedRow::Constant(v)) => scalar_payload(v),

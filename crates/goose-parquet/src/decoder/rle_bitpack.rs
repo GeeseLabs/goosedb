@@ -12,46 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use goose_vector::Bitmap;
+use goose_vector::FlatVector;
+use goose_vector::IoError;
+use goose_vector::MutableBuffer;
+use goose_vector::Vector;
+
+use super::RleStream;
+use super::thrift_scan::read_thrift_varint_u64;
 
 #[inline(always)]
 fn read_varint_u64(data: &[u8], pos: &mut usize) -> exn::Result<u64, IoError> {
-    if *pos >= data.len() {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Unexpected EOF reading Parquet RLE header",
-        )));
-    }
-    let b0 = data[*pos];
-    *pos += 1;
-    if (b0 & 0x80) == 0 {
-        return Ok(b0 as u64);
-    }
-    let mut header = (b0 & 0x7F) as u64;
-    let mut shift = 7u32;
-    loop {
-        if *pos >= data.len() {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Unexpected EOF reading Parquet RLE header",
-            )));
-        }
-        let b = data[*pos];
-        *pos += 1;
-        if shift == 63 && b > 1 {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Overflow reading Parquet RLE header",
-            )));
-        }
-        header |= ((b & 0x7F) as u64) << shift;
-        if (b & 0x80) == 0 {
-            return Ok(header);
-        }
-        shift += 7;
-        if shift >= 64 {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Overflow reading Parquet RLE header",
-            )));
-        }
-    }
+    read_thrift_varint_u64(data, pos)
+        .map_err(|_| exn::Exn::new(IoError::data_corruption("Invalid Parquet RLE header")))
 }
 
 fn bitpacked_run_bounds(
@@ -484,6 +457,7 @@ fn append_ids(out: &mut Vec<u32>, count: usize, block: IdBlock<'_>) {
 }
 
 /// Decodes Parquet RLE / Bit-Packing Hybrid values into `out` (`count` elements).
+#[cfg(feature = "test-utils")]
 pub fn decode_rle_hybrid_u32(
     data: &[u8],
     bit_width: u8,
@@ -507,21 +481,27 @@ fn slice_max_u32(vals: &[u32]) -> u32 {
     m
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Packed-run dense gather operates directly on morsel selection bounds"
-)]
+struct PackedRowCursor<'a> {
+    at: usize,
+    rows: &'a [u32],
+    first_row: usize,
+    page_base: usize,
+}
+
+impl PackedRowCursor<'_> {
+    #[inline(always)]
+    fn physical(&self, row: u32) -> usize {
+        self.first_row + row as usize - self.page_base
+    }
+}
+
 fn append_dense_packed_run<const BW: usize, const CHECK: bool>(
     bytes: &[u8],
     len: usize,
     dict_len: usize,
-    at: &mut usize,
-    rows: &mut &[u32],
-    first_row: usize,
-    page_base: usize,
+    cursor: &mut PackedRowCursor<'_>,
     out: &mut MutableBuffer<u32>,
 ) -> exn::Result<(), IoError> {
-    let physical = |row: u32| first_row + row as usize - page_base;
     let unpack_group = |group: usize| -> [u32; 8] {
         let tail = &bytes[group * BW..];
         if tail.len() >= BW {
@@ -543,9 +523,9 @@ fn append_dense_packed_run<const BW: usize, const CHECK: bool>(
     let mut bw2_has_three = 0u64;
 
     while g < blocks_end {
-        let end = *at + 32;
+        let end = cursor.at + 32;
         let block_bytes = &bytes[g * BW..(g + 4) * BW];
-        if rows.len() >= 32 && physical(rows[31]) == end - 1 {
+        if cursor.rows.len() >= 32 && cursor.physical(cursor.rows[31]) == end - 1 {
             if CHECK && BW == 2 && dict_len == 3 {
                 let w = u64::from_le_bytes(block_bytes.try_into().unwrap());
                 bw2_has_three |= w & (w >> 1) & 0x5555_5555_5555_5555;
@@ -558,8 +538,8 @@ fn append_dense_packed_run<const BW: usize, const CHECK: bool>(
                 }
                 out.extend_from_slice(&vals);
             }
-            *rows = &rows[32..];
-            *at = end;
+            cursor.rows = &cursor.rows[32..];
+            cursor.at = end;
         } else {
             // Block contains >= 1 filtered-out row. Still validate all 32 logical codes
             // when CHECK is true, but skip writing unselected 8-row groups.
@@ -571,25 +551,25 @@ fn append_dense_packed_run<const BW: usize, const CHECK: bool>(
             if CHECK && !(BW == 2 && dict_len == 3) {
                 run_max = run_max.max(slice_max_u32(&vals));
             }
-            let mut chunk_at = *at;
+            let mut chunk_at = cursor.at;
             for chunk in vals.as_chunks::<8>().0 {
                 let chunk_end = chunk_at + 8;
-                if rows.len() >= 8 && physical(rows[7]) == chunk_end - 1 {
+                if cursor.rows.len() >= 8 && cursor.physical(cursor.rows[7]) == chunk_end - 1 {
                     out.extend_from_slice(chunk);
-                    *rows = &rows[8..];
+                    cursor.rows = &cursor.rows[8..];
                 } else {
-                    while let Some((&row, rest)) = rows.split_first() {
-                        let index = physical(row);
+                    while let Some((&row, rest)) = cursor.rows.split_first() {
+                        let index = cursor.physical(row);
                         if index >= chunk_end {
                             break;
                         }
                         out.push(chunk[index - chunk_at]);
-                        *rows = rest;
+                        cursor.rows = rest;
                     }
                 }
                 chunk_at = chunk_end;
             }
-            *at = end;
+            cursor.at = end;
         }
         g += 4;
     }
@@ -599,21 +579,21 @@ fn append_dense_packed_run<const BW: usize, const CHECK: bool>(
         if CHECK {
             run_max = run_max.max(slice_max_u32(&vals));
         }
-        let end = *at + 8;
-        if rows.len() >= 8 && physical(rows[7]) == end - 1 {
+        let end = cursor.at + 8;
+        if cursor.rows.len() >= 8 && cursor.physical(cursor.rows[7]) == end - 1 {
             out.extend_from_slice(&vals);
-            *rows = &rows[8..];
+            cursor.rows = &cursor.rows[8..];
         } else {
-            while let Some((&row, rest)) = rows.split_first() {
-                let index = physical(row);
+            while let Some((&row, rest)) = cursor.rows.split_first() {
+                let index = cursor.physical(row);
                 if index >= end {
                     break;
                 }
-                out.push(vals[index - *at]);
-                *rows = rest;
+                out.push(vals[index - cursor.at]);
+                cursor.rows = rest;
             }
         }
-        *at = end;
+        cursor.at = end;
         g += 1;
     }
 
@@ -624,16 +604,16 @@ fn append_dense_packed_run<const BW: usize, const CHECK: bool>(
         if CHECK {
             run_max = run_max.max(slice_max_u32(slice));
         }
-        let end = *at + rem;
-        while let Some((&row, rest)) = rows.split_first() {
-            let index = physical(row);
+        let end = cursor.at + rem;
+        while let Some((&row, rest)) = cursor.rows.split_first() {
+            let index = cursor.physical(row);
             if index >= end {
                 break;
             }
-            out.push(slice[index - *at]);
-            *rows = rest;
+            out.push(slice[index - cursor.at]);
+            cursor.rows = rest;
         }
-        *at = end;
+        cursor.at = end;
     }
 
     if CHECK {
@@ -649,54 +629,67 @@ fn append_dense_packed_run<const BW: usize, const CHECK: bool>(
 
 /// Decode high-survival pages directly into the selected result. A fully kept
 /// group takes one contiguous append. Only groups containing a hole gather by row.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Page decoding uses morsel-relative selections and row-group-relative page bounds"
-)]
 pub fn append_dense_dict_ids(
-    data: &[u8],
-    bit_width: u8,
-    count: usize,
-    dict_len: usize,
-    mut rows: &[u32],
+    stream: RleStream<'_>,
+    rows: &[u32],
     first_row: usize,
     page_base: usize,
     out: &mut MutableBuffer<u32>,
 ) -> exn::Result<(), IoError> {
     out.reserve(rows.len());
-    let physical = |row: u32| first_row + row as usize - page_base;
-    let needs_check = bit_width <= 32 && (1_u64 << bit_width) > dict_len as u64;
-    let mut at = 0usize;
-    visit_hybrid_runs(data, bit_width, count, |run, len| {
-        match run {
-            HybridRun::Repeated(id) => {
-                if needs_check {
-                    check_dict_id(id, dict_len)?;
+    let needs_check =
+        stream.bit_width <= 32 && (1_u64 << stream.bit_width) > stream.dict_len as u64;
+    let mut cursor = PackedRowCursor {
+        at: 0,
+        rows,
+        first_row,
+        page_base,
+    };
+    visit_hybrid_runs(
+        stream.data,
+        stream.bit_width,
+        stream.non_null_count,
+        |run, len| {
+            match run {
+                HybridRun::Repeated(id) => {
+                    if needs_check {
+                        check_dict_id(id, stream.dict_len)?;
+                    }
+                    let kept = cursor
+                        .rows
+                        .partition_point(|&row| cursor.physical(row) < cursor.at + len);
+                    out.resize(out.len() + kept, id);
+                    cursor.rows = &cursor.rows[kept..];
+                    cursor.at += len;
                 }
-                let kept = rows.partition_point(|&row| physical(row) < at + len);
-                out.resize(out.len() + kept, id);
-                rows = &rows[kept..];
-                at += len;
-            }
-            HybridRun::Packed(bytes) => {
-                if needs_check {
-                    dispatch_bw!(bit_width, |BW| {
-                        append_dense_packed_run::<BW, true>(
-                            bytes, len, dict_len, &mut at, &mut rows, first_row, page_base, out,
-                        )
-                    })?;
-                } else {
-                    dispatch_bw!(bit_width, |BW| {
-                        append_dense_packed_run::<BW, false>(
-                            bytes, len, dict_len, &mut at, &mut rows, first_row, page_base, out,
-                        )
-                    })?;
+                HybridRun::Packed(bytes) => {
+                    if needs_check {
+                        dispatch_bw!(stream.bit_width, |BW| {
+                            append_dense_packed_run::<BW, true>(
+                                bytes,
+                                len,
+                                stream.dict_len,
+                                &mut cursor,
+                                out,
+                            )
+                        })?;
+                    } else {
+                        dispatch_bw!(stream.bit_width, |BW| {
+                            append_dense_packed_run::<BW, false>(
+                                bytes,
+                                len,
+                                stream.dict_len,
+                                &mut cursor,
+                                out,
+                            )
+                        })?;
+                    }
                 }
             }
-        }
-        Ok(true)
-    })?;
-    if !rows.is_empty() {
+            Ok(true)
+        },
+    )?;
+    if !cursor.rows.is_empty() {
         exn::bail!(IoError::data_corruption(
             "Parquet selection exceeds page row count"
         ));
@@ -738,68 +731,37 @@ pub fn decode_dict_ids(
 /// Visits ONLY the sorted active morsel rows `act_slice` in an RLE / Bit-Packing Hybrid stream
 /// (`valid_bm.is_none()`) in `O(|act_slice| + num_runs)` time via direct bit-offset random access
 /// inside bit-packed runs.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The decoder passes page bounds and output buffers without allocating a context"
-)]
 pub fn visit_rle_sparse(
-    data: &[u8],
-    bit_width: u8,
-    total_rows: usize,
+    stream: RleStream<'_>,
     morsel_start: usize,
     page_row_base: usize,
     act_slice: &[u32],
-    dict_len: usize,
     on_id: impl FnMut(u32, u32),
 ) -> exn::Result<(), IoError> {
     if act_slice.is_empty() {
         return Ok(());
     }
-    if bit_width > 32 {
+    if stream.bit_width > 32 {
         exn::bail!(IoError::data_corruption(format!(
-            "Invalid RLE bit_width {bit_width}"
+            "Invalid RLE bit_width {}",
+            stream.bit_width
         )));
     }
-    if (1_u64 << bit_width) > dict_len as u64 {
-        visit_rle_sparse_inner::<true>(
-            data,
-            bit_width,
-            total_rows,
-            morsel_start,
-            page_row_base,
-            act_slice,
-            dict_len,
-            on_id,
-        )
+    if (1_u64 << stream.bit_width) > stream.dict_len as u64 {
+        visit_rle_sparse_inner::<true>(stream, morsel_start, page_row_base, act_slice, on_id)
     } else {
-        visit_rle_sparse_inner::<false>(
-            data,
-            bit_width,
-            total_rows,
-            morsel_start,
-            page_row_base,
-            act_slice,
-            dict_len,
-            on_id,
-        )
+        visit_rle_sparse_inner::<false>(stream, morsel_start, page_row_base, act_slice, on_id)
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The decoder passes page bounds and output buffers without allocating a context"
-)]
 fn visit_rle_sparse_inner<const CHECK: bool>(
-    data: &[u8],
-    bit_width: u8,
-    total_rows: usize,
+    stream: RleStream<'_>,
     morsel_start: usize,
     page_row_base: usize,
     act_slice: &[u32],
-    dict_len: usize,
     mut on_id: impl FnMut(u32, u32),
 ) -> exn::Result<(), IoError> {
-    let bw = usize::from(bit_width);
+    let bw = usize::from(stream.bit_width);
     let mask: u64 = if bw == 32 {
         u32::MAX as u64
     } else {
@@ -807,72 +769,79 @@ fn visit_rle_sparse_inner<const CHECK: bool>(
     };
     let mut run_row = 0usize;
     let mut ai = 0usize;
-    visit_hybrid_runs(data, bit_width, total_rows, |run, run_len| {
-        let run_end = run_row + run_len;
-        let first_p = (morsel_start + act_slice[ai] as usize) - page_row_base;
-        if first_p >= run_end {
+    visit_hybrid_runs(
+        stream.data,
+        stream.bit_width,
+        stream.non_null_count,
+        |run, run_len| {
+            let run_end = run_row + run_len;
+            let first_p = (morsel_start + act_slice[ai] as usize) - page_row_base;
+            if first_p >= run_end {
+                run_row = run_end;
+                return Ok(true);
+            }
+            match run {
+                HybridRun::Repeated(val_u32) => {
+                    if CHECK {
+                        check_dict_id(val_u32, stream.dict_len)?;
+                    }
+                    while ai < act_slice.len() {
+                        let m_row = act_slice[ai];
+                        let p_row = (morsel_start + m_row as usize) - page_row_base;
+                        if p_row >= run_end {
+                            break;
+                        }
+                        on_id(m_row, val_u32);
+                        ai += 1;
+                    }
+                }
+                HybridRun::Packed(run_slice) => {
+                    let slice_len = run_slice.len();
+                    let safe_rel_end = if slice_len >= 8 {
+                        let max_bit_off = (slice_len - 8).saturating_mul(8).saturating_add(7);
+                        (max_bit_off / bw).saturating_add(1)
+                    } else {
+                        0
+                    };
+                    let safe_p_end = run_row.saturating_add(safe_rel_end).min(run_end);
+                    while ai < act_slice.len() {
+                        let m_row = act_slice[ai];
+                        let p_row = (morsel_start + m_row as usize) - page_row_base;
+                        if p_row >= safe_p_end {
+                            break;
+                        }
+                        let bit_off = (p_row - run_row) * bw;
+                        let byte_off = bit_off >> 3;
+                        let w = u64::from_le_bytes(
+                            run_slice[byte_off..byte_off + 8].try_into().unwrap(),
+                        );
+                        let val_u32 = ((w >> (bit_off & 7)) & mask) as u32;
+                        if CHECK {
+                            check_dict_id(val_u32, stream.dict_len)?;
+                        }
+                        on_id(m_row, val_u32);
+                        ai += 1;
+                    }
+                    while ai < act_slice.len() {
+                        let m_row = act_slice[ai];
+                        let p_row = (morsel_start + m_row as usize) - page_row_base;
+                        if p_row >= run_end {
+                            break;
+                        }
+                        let val_u32 =
+                            extract_bitpacked_single(run_slice, p_row - run_row, bw, mask)?;
+                        if CHECK {
+                            check_dict_id(val_u32, stream.dict_len)?;
+                        }
+                        on_id(m_row, val_u32);
+                        ai += 1;
+                    }
+                }
+            }
             run_row = run_end;
-            return Ok(true);
-        }
-        match run {
-            HybridRun::Repeated(val_u32) => {
-                if CHECK {
-                    check_dict_id(val_u32, dict_len)?;
-                }
-                while ai < act_slice.len() {
-                    let m_row = act_slice[ai];
-                    let p_row = (morsel_start + m_row as usize) - page_row_base;
-                    if p_row >= run_end {
-                        break;
-                    }
-                    on_id(m_row, val_u32);
-                    ai += 1;
-                }
-            }
-            HybridRun::Packed(run_slice) => {
-                let slice_len = run_slice.len();
-                let safe_rel_end = if slice_len >= 8 {
-                    let max_bit_off = (slice_len - 8).saturating_mul(8).saturating_add(7);
-                    (max_bit_off / bw).saturating_add(1)
-                } else {
-                    0
-                };
-                let safe_p_end = run_row.saturating_add(safe_rel_end).min(run_end);
-                while ai < act_slice.len() {
-                    let m_row = act_slice[ai];
-                    let p_row = (morsel_start + m_row as usize) - page_row_base;
-                    if p_row >= safe_p_end {
-                        break;
-                    }
-                    let bit_off = (p_row - run_row) * bw;
-                    let byte_off = bit_off >> 3;
-                    let w =
-                        u64::from_le_bytes(run_slice[byte_off..byte_off + 8].try_into().unwrap());
-                    let val_u32 = ((w >> (bit_off & 7)) & mask) as u32;
-                    if CHECK {
-                        check_dict_id(val_u32, dict_len)?;
-                    }
-                    on_id(m_row, val_u32);
-                    ai += 1;
-                }
-                while ai < act_slice.len() {
-                    let m_row = act_slice[ai];
-                    let p_row = (morsel_start + m_row as usize) - page_row_base;
-                    if p_row >= run_end {
-                        break;
-                    }
-                    let val_u32 = extract_bitpacked_single(run_slice, p_row - run_row, bw, mask)?;
-                    if CHECK {
-                        check_dict_id(val_u32, dict_len)?;
-                    }
-                    on_id(m_row, val_u32);
-                    ai += 1;
-                }
-            }
-        }
-        run_row = run_end;
-        Ok(ai < act_slice.len())
-    })?;
+            Ok(ai < act_slice.len())
+        },
+    )?;
     if ai != act_slice.len() {
         exn::bail!(IoError::data_corruption(
             "Unexpected EOF reading Parquet RLE stream"
@@ -1068,7 +1037,6 @@ fn decode_rle_bitpack_1_bitmap(data: &[u8], count: usize) -> exn::Result<(usize,
 pub fn decode_def_levels_1(
     data: &[u8],
     count: usize,
-    _scratch: &mut Vec<u32>,
 ) -> exn::Result<(usize, Option<Bitmap>), IoError> {
     if count == 0 {
         return Ok((0, None));
@@ -1103,11 +1071,7 @@ pub fn decode_def_levels_1(
     Ok((non_null, Some(bitmap)))
 }
 
-pub fn decode_rle_bool_values(
-    buf: &[u8],
-    count: usize,
-    _scratch: &mut Vec<u32>,
-) -> exn::Result<Vector, IoError> {
+pub fn decode_rle_bool_values(buf: &[u8], count: usize) -> exn::Result<Vector, IoError> {
     if count == 0 {
         return Ok(Vector::Flat(FlatVector::Boolean {
             values: Bitmap::new_all_unset(0),
@@ -1132,417 +1096,3 @@ pub fn decode_rle_bool_values(
         nulls: None,
     }))
 }
-
-pub fn decode_plain_values(
-    buf: &[u8],
-    count: usize,
-    dt: &DataType,
-    col_meta: &ColumnChunkMetaData,
-) -> exn::Result<Vector, IoError> {
-    if let Some(encoding) = crate::schema::scalar_encoding(col_meta.column_descr())? {
-        let width = encoding.width();
-        let len = count
-            .checked_mul(width)
-            .ok_or_else(|| IoError::data_corruption("Converted Parquet PLAIN size overflow"))?;
-        let bytes = buf
-            .get(..len)
-            .ok_or_else(|| IoError::data_corruption("Truncated converted Parquet PLAIN page"))?;
-        if matches!(encoding, crate::schema::ScalarEncoding::Uuid) {
-            let mut strings = StringViewBuilder::with_capacity(count);
-            for value in bytes.chunks_exact(width) {
-                let uuid = crate::schema::uuid_text(value)?;
-                let text = std::str::from_utf8(&uuid).expect("hex is ASCII");
-                strings.try_append_str(text).map_err(crate::from_vector)?;
-            }
-            return Ok(Vector::Flat(strings.finish()));
-        }
-        let values = bytes
-            .chunks_exact(width)
-            .map(|v| encoding.decode(v))
-            .collect::<exn::Result<Vec<_>, IoError>>()?;
-        return Vector::from_scalars(dt, &values).map_err(crate::from_vector);
-    }
-    if let Some(storage) = parquet_integer_storage(dt) {
-        return decode_parquet_integer(decode_plain_values(buf, count, &storage, col_meta)?, dt);
-    }
-    match dt {
-        DataType::Boolean => {
-            let need = count.div_ceil(8);
-            if buf.len() < need {
-                return Err(exn::Exn::new(IoError::data_corruption(format!(
-                    "Truncated PLAIN Boolean buffer: {} < {need}",
-                    buf.len()
-                ))));
-            }
-            let num_words = count.div_ceil(64);
-            let mut words = MutableBuffer::<u64>::with_capacity(num_words);
-            let mut off = 0usize;
-            for _ in 0..num_words {
-                let mut w = 0u64;
-                let take = (need - off).min(8);
-                for b in 0..take {
-                    w |= u64::from(buf[off + b]) << (b * 8);
-                }
-                words.push(w);
-                off += take;
-            }
-            Ok(Vector::Flat(FlatVector::Boolean {
-                values: Bitmap::from_raw_words(words.freeze(), count),
-                nulls: None,
-            }))
-        }
-        DataType::Decimal(p, s) => decimal::plain(buf, count, col_meta, *p, *s),
-        DataType::Int32 | DataType::Date32 => decode_plain_fixed::<i32>(buf, count, dt, "Int32"),
-        DataType::Int64 | DataType::TimestampMicros => {
-            decode_plain_fixed::<i64>(buf, count, dt, "Int64")
-        }
-        DataType::Float32 => decode_plain_fixed::<f32>(buf, count, dt, "Float32"),
-        DataType::Float64 => decode_plain_fixed::<f64>(buf, count, dt, "Float64"),
-        DataType::Binary => {
-            let mut out = BinaryViewBuilder::with_capacity(count.min(buf.len()));
-            if col_meta.column_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY {
-                let width = usize::try_from(col_meta.column_descr().type_length())
-                    .ok()
-                    .filter(|n| *n != 0)
-                    .ok_or_else(|| IoError::data_corruption("Invalid fixed-length binary size"))?;
-                let size = width
-                    .checked_mul(count)
-                    .ok_or_else(|| IoError::data_corruption("Fixed-length binary size overflow"))?;
-                let data = buf.get(..size).ok_or_else(|| {
-                    IoError::data_corruption("Truncated fixed-length binary page")
-                })?;
-                for value in data.chunks_exact(width) {
-                    out.try_append(value).map_err(crate::from_vector)?;
-                }
-            } else {
-                let mut pos = 0;
-                for _ in 0..count {
-                    let (start, end) = next_plain_byte_array_range(
-                        buf,
-                        &mut pos,
-                        "Truncated binary length",
-                        "Truncated binary payload",
-                    )?;
-                    out.try_append(&buf[start..end])
-                        .map_err(crate::from_vector)?;
-                }
-            }
-            Ok(Vector::Flat(out.finish()))
-        }
-        DataType::Utf8 => gather_plain_utf8(buf, count, None, 0..count),
-        other => Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Unsupported PLAIN type {other:?}"
-        )))),
-    }
-}
-
-/// PLAIN text lengths and UTF-8 must be valid even for rejected rows, but only
-/// requested rows need StringViews and backing bytes. Targets are page-local.
-pub fn gather_plain_utf8(
-    buf: &[u8],
-    rows: usize,
-    valid: Option<&Bitmap>,
-    targets: impl ExactSizeIterator<Item = usize>,
-) -> exn::Result<Vector, IoError> {
-    let mut out = StringViewBuilder::with_capacity(targets.len());
-    visit_plain_utf8(buf, rows, valid, targets, |value| {
-        if let Some((_, text)) = value {
-            out.try_append_str(text).map_err(crate::from_vector)?;
-        } else {
-            out.append_null();
-        }
-        Ok(())
-    })?;
-    Ok(Vector::Flat(out.finish()))
-}
-
-#[inline(always)]
-pub(super) fn next_plain_byte_array_range(
-    buf: &[u8],
-    pos: &mut usize,
-    len_err: &'static str,
-    payload_err: &'static str,
-) -> exn::Result<(usize, usize), IoError> {
-    let len = buf
-        .get(*pos..)
-        .and_then(|s| s.first_chunk::<4>())
-        .ok_or_else(|| IoError::data_corruption(len_err))?;
-    let start = *pos + 4;
-    let end = start
-        .checked_add(u32::from_le_bytes(*len) as usize)
-        .filter(|&e| e <= buf.len())
-        .ok_or_else(|| IoError::data_corruption(payload_err))?;
-    *pos = end;
-    Ok((start, end))
-}
-
-#[inline(always)]
-pub(super) fn checked_plain_utf8<'a>(
-    page: Option<&'a str>,
-    bytes: &'a [u8],
-    start: usize,
-    end: usize,
-    err_prefix: &'static str,
-) -> exn::Result<&'a str, IoError> {
-    if let Some(s) = page.and_then(|p| p.get(start..end)) {
-        return Ok(s);
-    }
-    std::str::from_utf8(&bytes[start..end])
-        .map_err(|e| exn::Exn::new(IoError::data_corruption(format!("{err_prefix}: {e}"))))
-}
-
-/// Validate every encoded value, including those omitted by the selection.
-fn visit_plain_utf8(
-    buf: &[u8],
-    rows: usize,
-    valid: Option<&Bitmap>,
-    targets: impl ExactSizeIterator<Item = usize>,
-    mut emit: impl FnMut(Option<(usize, &str)>) -> exn::Result<(), IoError>,
-) -> exn::Result<(), IoError> {
-    if valid.map_or(rows, Bitmap::count_ones) > buf.len() / 4 {
-        exn::bail!(IoError::data_corruption(
-            "Truncated PLAIN BYTE_ARRAY lengths"
-        ));
-    }
-    let mut targets = targets.peekable();
-    // Short ASCII lengths are valid UTF-8 too. One pass validates a whole page
-    // in this common case; check each value boundary before borrowing its str.
-    let text = std::str::from_utf8(buf).ok();
-    let mut pos = 0usize;
-    for row in 0..rows {
-        let keep = targets.next_if_eq(&row).is_some();
-        if valid.is_some_and(|mask| !mask.is_set(row)) {
-            if keep {
-                emit(None)?;
-            }
-            continue;
-        }
-        let (start, end) = next_plain_byte_array_range(
-            buf,
-            &mut pos,
-            "Truncated PLAIN BYTE_ARRAY len",
-            "Truncated PLAIN BYTE_ARRAY payload",
-        )?;
-        let s = checked_plain_utf8(text, buf, start, end, "Invalid UTF-8 in parquet PLAIN page")?;
-        if keep {
-            emit(Some((start, s)))?;
-        }
-    }
-    Ok(())
-}
-
-/// Build offsets into an owned decompression buffer. Only compressed dense pages
-/// whose strings occupy most of the buffer are retained in this representation.
-pub(super) fn plain_text_views(
-    buf: &[u8],
-    rows: usize,
-    valid: Option<&Bitmap>,
-    page_offset: usize,
-) -> exn::Result<(MutableBuffer<goose_vector::StringView>, usize), IoError> {
-    use goose_vector::StringView;
-    let mut live_bytes = 0;
-    let mut views = MutableBuffer::with_capacity(rows);
-    visit_plain_utf8(buf, rows, valid, 0..rows, |value| {
-        let view = match value {
-            Some((_, text)) if text.len() <= StringView::INLINE_MAX => {
-                StringView::new_inline(text.as_bytes())
-            }
-            Some((pos, text)) => {
-                live_bytes += text.len();
-                let offset = u32::try_from(page_offset + pos).map_err(|_| {
-                    IoError::data_corruption("Parquet string offset exceeds 32 bits")
-                })?;
-                StringView::try_new_out_of_line(text.as_bytes(), 0, offset)
-                    .map_err(crate::from_vector)?
-            }
-            None => StringView::default(),
-        };
-        views.push(view);
-        Ok(())
-    })?;
-    Ok((views, live_bytes))
-}
-
-/// Keep the decompression allocation only when at least half of its capacity
-/// backs out-of-line views. Otherwise compact only the already-validated
-/// out-of-line payloads into an exact-sized buffer without re-parsing UTF-8.
-pub fn dense_text_page(
-    page: &mut Vec<u8>,
-    values: std::ops::Range<usize>,
-    rows: usize,
-    nulls: Option<Bitmap>,
-) -> exn::Result<Vector, IoError> {
-    use goose_vector::StringView;
-    let payload = &page[values.clone()];
-    let (mut views, live_bytes) = plain_text_views(payload, rows, nulls.as_ref(), values.start)?;
-    let buffers = if live_bytes == 0 {
-        Vec::new()
-    } else if live_bytes < page.capacity().div_ceil(2) {
-        let mut compact = Vec::with_capacity(live_bytes);
-        for view in views.as_mut_slice() {
-            if !view.is_inline() {
-                let (_, offset) = view.out_of_line_loc();
-                let start = offset as usize;
-                let end = start + view.len as usize;
-                let bytes = &page[start..end];
-                let new_off = u32::try_from(compact.len()).map_err(|_| {
-                    IoError::data_corruption("Parquet string offset exceeds 32 bits")
-                })?;
-                compact.extend_from_slice(bytes);
-                *view = StringView::new_out_of_line(bytes, 0, new_off);
-            }
-        }
-        vec![compact.into()]
-    } else {
-        let mut backing = std::mem::take(page);
-        backing.truncate(values.end);
-        vec![backing.into()]
-    };
-    Ok(Vector::Flat(FlatVector::Utf8 {
-        views: views.freeze(),
-        buffers: Arc::new(buffers),
-        nulls,
-    }))
-}
-
-fn decode_plain_fixed<T: FixedLe>(
-    buf: &[u8],
-    count: usize,
-    dt: &DataType,
-    label: &str,
-) -> exn::Result<Vector, IoError> {
-    let need = count
-        .checked_mul(T::SIZE)
-        .ok_or_else(|| IoError::data_corruption("Parquet PLAIN size overflow"))?;
-    if buf.len() < need {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Truncated PLAIN {label} buffer: {} < {need}",
-            buf.len()
-        ))));
-    }
-    let mut sink = BufferedSink::<T>::with_capacity(count);
-    sink.extend_from_raw_le(buf, count);
-    Ok(sink.finish(None, dt))
-}
-
-pub struct ParsedDataPage<'a> {
-    pub page_rows: usize,
-    pub non_null_count: usize,
-    pub valid_bm: Option<Bitmap>,
-    pub encoding: Encoding,
-    pub values_buf: &'a [u8],
-}
-
-#[inline]
-fn scatter_valid<T: Copy + Default + Send + Sync + 'static>(
-    dense: &[T],
-    valid_bm: &Bitmap,
-    page_rows: usize,
-) -> exn::Result<AlignedBuffer<T>, IoError> {
-    let mut out = MutableBuffer::with_capacity(page_rows);
-    let mut values = dense.iter();
-    for row in 0..page_rows {
-        out.push(if valid_bm.is_set(row) {
-            *values
-                .next()
-                .ok_or_else(|| IoError::data_corruption("Missing Parquet non-NULL value"))?
-        } else {
-            T::default()
-        });
-    }
-    Ok(out.freeze())
-}
-
-pub fn expand_plain_with_nulls(
-    dense_non_null: &Vector,
-    valid_bm: &Bitmap,
-    page_rows: usize,
-    dt: &DataType,
-) -> exn::Result<Vector, IoError> {
-    if dense_non_null.data_type() != *dt {
-        exn::bail!(IoError::data_corruption(
-            "Parquet PLAIN vector type disagrees with column type"
-        ));
-    }
-    macro_rules! scatter_flat {
-        ($values:expr, $kind:ident) => {
-            Ok(Vector::Flat(FlatVector::$kind {
-                values: scatter_valid($values.as_slice(), valid_bm, page_rows)?,
-                nulls: Some(valid_bm.clone()),
-            }))
-        };
-    }
-
-    match dense_non_null {
-        Vector::Flat(FlatVector::Decimal128 {
-            values,
-            precision,
-            scale,
-            ..
-        }) => Ok(Vector::Flat(FlatVector::Decimal128 {
-            values: scatter_valid(values.as_slice(), valid_bm, page_rows)?,
-            precision: *precision,
-            scale: *scale,
-            nulls: Some(valid_bm.clone()),
-        })),
-        Vector::Flat(FlatVector::Int8 { values, .. }) => scatter_flat!(values, Int8),
-        Vector::Flat(FlatVector::Int16 { values, .. }) => scatter_flat!(values, Int16),
-        Vector::Flat(FlatVector::UInt8 { values, .. }) => scatter_flat!(values, UInt8),
-        Vector::Flat(FlatVector::UInt16 { values, .. }) => scatter_flat!(values, UInt16),
-        Vector::Flat(FlatVector::UInt32 { values, .. }) => scatter_flat!(values, UInt32),
-        Vector::Flat(FlatVector::UInt64 { values, .. }) => scatter_flat!(values, UInt64),
-        Vector::Flat(FlatVector::Int32 { values, .. }) => scatter_flat!(values, Int32),
-        Vector::Flat(FlatVector::Date32 { values, .. }) => scatter_flat!(values, Date32),
-        Vector::Flat(FlatVector::Int64 { values, .. }) => scatter_flat!(values, Int64),
-        Vector::Flat(FlatVector::TimestampMicros { values, .. }) => {
-            scatter_flat!(values, TimestampMicros)
-        }
-        Vector::Flat(FlatVector::Float32 { values, .. }) => scatter_flat!(values, Float32),
-        Vector::Flat(FlatVector::Float64 { values, .. }) => scatter_flat!(values, Float64),
-        Vector::Flat(FlatVector::Boolean { values, .. }) => {
-            let mut out = MutableBitmap::with_capacity(page_rows);
-            let mut v_idx = 0usize;
-            for r in 0..page_rows {
-                if valid_bm.is_set(r) {
-                    if v_idx >= values.len() {
-                        exn::bail!(IoError::data_corruption("Missing Parquet non-NULL value"));
-                    }
-                    out.push(values.is_set(v_idx));
-                    v_idx += 1;
-                } else {
-                    out.push(false);
-                }
-            }
-            Ok(Vector::Flat(FlatVector::Boolean {
-                values: out.freeze(),
-                nulls: Some(valid_bm.clone()),
-            }))
-        }
-        Vector::Flat(FlatVector::Binary { views, buffers, .. }) => {
-            Ok(Vector::Flat(FlatVector::Binary {
-                views: scatter_valid(views.as_slice(), valid_bm, page_rows)?,
-                buffers: Arc::clone(buffers),
-                nulls: Some(valid_bm.clone()),
-            }))
-        }
-        Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => {
-            Ok(Vector::Flat(FlatVector::Utf8 {
-                views: scatter_valid(views.as_slice(), valid_bm, page_rows)?,
-                buffers: Arc::clone(buffers),
-                nulls: Some(valid_bm.clone()),
-            }))
-        }
-        _ => unreachable!(),
-    }
-}
-
-pub fn attach_nulls_if_any(vec: Vector, nulls: Option<Bitmap>) -> Vector {
-    match (vec, nulls) {
-        (Vector::Flat(flat), Some(nb)) => Vector::Flat(flat.with_validity(Some(nb))),
-        (vec, _) => vec,
-    }
-}
-
-// ============================================================================
-// In-place PLAIN & Lazy-Dict typed filtering helpers
-// ============================================================================

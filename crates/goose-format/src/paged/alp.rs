@@ -45,6 +45,10 @@ use exn::Result;
 use goose_vector::Bitmap;
 use goose_vector::MutableBuffer;
 
+use super::bitpack::bit_width_u64;
+use super::bitpack::low_bits_mask;
+use super::bitpack::pack_u64_lanes;
+use super::bitpack::read_packed_bits;
 use crate::IoError;
 
 /// Number of interleaved bit-packing lanes.
@@ -259,16 +263,6 @@ impl<T: AlpFloat> Factors<T> {
 }
 
 #[inline]
-fn bit_width(v: u64) -> u8 {
-    (u64::BITS - v.leading_zeros()) as u8
-}
-
-#[inline]
-fn low_mask(bw: u8) -> u64 {
-    if bw >= 64 { u64::MAX } else { (1u64 << bw) - 1 }
-}
-
-#[inline]
 fn header_len<T: AlpFloat>() -> usize {
     4 + T::MIN_ENC_BYTES + 2
 }
@@ -366,7 +360,7 @@ fn choose_exponents<T: AlpFloat>(vals: &[T], nulls: Option<&Bitmap>, start: usiz
                 }
             }
             let bw = if min <= max {
-                bit_width((max as u64).wrapping_sub(min as u64))
+                bit_width_u64((max as u64).wrapping_sub(min as u64))
             } else {
                 0
             };
@@ -415,25 +409,7 @@ fn pack_deltas(deltas: &[u64], bw: u8, out: &mut Vec<u8>) {
             out.extend_from_slice(&w.to_le_bytes()[..partial]);
         }
     }
-    pack_sequential(tail, bw, out);
-}
-
-/// LSB-first sequential packing of fewer than [`LANES`] trailing values.
-fn pack_sequential(vals: &[u64], bw: u8, out: &mut Vec<u8>) {
-    let mut acc = 0u128;
-    let mut bits = 0u32;
-    for &v in vals {
-        acc |= u128::from(v) << bits;
-        bits += u32::from(bw);
-        while bits >= 8 {
-            out.push(acc as u8);
-            acc >>= 8;
-            bits -= 8;
-        }
-    }
-    if bits > 0 {
-        out.push(acc as u8);
-    }
+    pack_u64_lanes(tail, bw, out);
 }
 
 fn try_encode_body<T: AlpFloat>(
@@ -478,7 +454,7 @@ fn try_encode_body<T: AlpFloat>(
         min = 0;
         max = 0;
     }
-    let bw = bit_width((max as u64).wrapping_sub(min as u64));
+    let bw = bit_width_u64((max as u64).wrapping_sub(min as u64));
     let layout = PackedLayout::new(n, bw);
     let total = header_len::<T>() + layout.total_len() + exc_rows.len() * (2 + T::RAW_BYTES);
     if total >= n * T::BAIL_BYTES_PER_VALUE {
@@ -595,9 +571,13 @@ impl ParsedBody<'_> {
             if off + bw_usize > 64 {
                 v |= self.lane_word(k + 1, lane) << (64 - off);
             }
-            v & low_mask(bw)
+            v & low_bits_mask(bw)
         } else {
-            read_bits(self.tail, (row - self.layout.blocks * LANES) * bw_usize, bw)
+            read_packed_bits(
+                self.tail,
+                (row - self.layout.blocks * LANES) * bw_usize,
+                low_bits_mask(bw),
+            )
         }
     }
 
@@ -623,18 +603,6 @@ impl ParsedBody<'_> {
         }
         w
     }
-}
-
-/// Reads `bw` bits starting at `bit_pos` from an LSB-first stream; bits past the end read as 0.
-#[inline]
-fn read_bits(src: &[u8], bit_pos: usize, bw: u8) -> u64 {
-    let at = bit_pos / 8;
-    let mut buf = [0u8; 16];
-    if at < src.len() {
-        let end = (at + 9).min(src.len());
-        buf[..end - at].copy_from_slice(&src[at..end]);
-    }
-    ((u128::from_le_bytes(buf) >> (bit_pos % 8)) as u64) & low_mask(bw)
 }
 
 fn corrupt<T: AlpFloat>(what: &str) -> IoError {
@@ -702,7 +670,7 @@ fn decode_body<T: AlpFloat>(body: &[u8], num_rows: usize) -> Result<MutableBuffe
         dst.fill(T::reconstruct(min_enc, fac, inv));
     } else {
         let bw_usize = usize::from(bw);
-        let mask = low_mask(bw);
+        let mask = low_bits_mask(bw);
         let (full_rows, rest) = parsed.lanes.as_chunks::<LANE_ROW_BYTES>();
         let partial = parsed.layout.partial_bytes();
         let partial_row = if partial > 0 {
@@ -742,7 +710,7 @@ fn decode_body<T: AlpFloat>(body: &[u8], num_rows: usize) -> Result<MutableBuffe
             }
         }
         for (t, out) in tail_dst.iter_mut().enumerate() {
-            let delta = read_bits(parsed.tail, t * bw_usize, bw);
+            let delta = read_packed_bits(parsed.tail, t * bw_usize, mask);
             *out = T::reconstruct(min_enc.wrapping_add(delta as i64), fac, inv);
         }
     }

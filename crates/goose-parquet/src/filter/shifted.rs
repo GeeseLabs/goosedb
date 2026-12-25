@@ -49,19 +49,18 @@ pub struct Shift<'a> {
 }
 impl<'a> Shift<'a> {
     pub fn parse(expr: &'a Expr) -> Option<Self> {
-        use Expr::*;
-        let BinaryExpr {
+        let Expr::BinaryExpr {
             left, op, right, ..
         } = expr
         else {
             return None;
         };
         let (arithmetic, comparison, bound) = match (left.as_ref(), right.as_ref()) {
-            (a, Literal(b)) if op.is_comparison() => (a, *op, signed(b)?),
-            (Literal(b), a) => (a, op.flip_comparison()?, signed(b)?),
+            (a, Expr::Literal(b)) if op.is_comparison() => (a, *op, signed(b)?),
+            (Expr::Literal(b), a) => (a, op.flip_comparison()?, signed(b)?),
             _ => return None,
         };
-        let BinaryExpr {
+        let Expr::BinaryExpr {
             left,
             op,
             right,
@@ -71,9 +70,9 @@ impl<'a> Shift<'a> {
             return None;
         };
         let (column, delta) = match (left.as_ref(), op, right.as_ref()) {
-            (c @ Column { .. }, BinaryOp::Add, Literal(v))
-            | (Literal(v), BinaryOp::Add, c @ Column { .. }) => (c, signed(v)?),
-            (c @ Column { .. }, BinaryOp::Sub, Literal(v)) => (c, -signed(v)?),
+            (c @ Expr::Column { .. }, BinaryOp::Add, Expr::Literal(v))
+            | (Expr::Literal(v), BinaryOp::Add, c @ Expr::Column { .. }) => (c, signed(v)?),
+            (c @ Expr::Column { .. }, BinaryOp::Sub, Expr::Literal(v)) => (c, -signed(v)?),
             _ => return None,
         };
         Some(Self {

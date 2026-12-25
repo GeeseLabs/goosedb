@@ -301,43 +301,7 @@ impl GooseFile {
     }
 }
 
-pub(super) fn to_format_predicate(
-    value: crate::parquet_decoder::EarlyPredicate,
-) -> goose_format::predicate::EarlyPredicate {
-    use goose_format::predicate::EarlyPredicate as Output;
-
-    use crate::parquet_decoder::EarlyPredicate as Input;
-    match value {
-        Input::IsNull => Output::IsNull,
-        Input::IsNotNull => Output::IsNotNull,
-        Input::Runtime(filter) => Output::Runtime(filter),
-        Input::Cmp { op, lit } => Output::Cmp { op, lit },
-        Input::Between { low, high } => Output::Between { low, high },
-        Input::InSet(values) => Output::InSet(values),
-        Input::Like(pattern) => Output::Like(pattern),
-        Input::NotLike(pattern) => Output::NotLike(pattern),
-    }
-}
-
-pub(super) fn to_io_column_stats(stats: goose_format::ColumnStats) -> crate::stats::ColumnStats {
-    crate::stats::ColumnStats {
-        min: stats.min,
-        max: stats.max,
-        null_count: stats.null_count,
-        nan_count: None,
-    }
-}
-
 pub(crate) type ColumnSummaries = Vec<(u32, u64, crate::stats::ColumnStats)>;
-
-pub(super) fn to_io_column_summaries(
-    summaries: goose_format::catalog::ColumnSummaries,
-) -> ColumnSummaries {
-    summaries
-        .into_iter()
-        .map(|(id, bytes, stats)| (id, bytes, to_io_column_stats(stats)))
-        .collect()
-}
 
 impl GooseTableSource {
     /// Opens a single `.goose` file as a [`GooseTableSource`].
@@ -430,10 +394,10 @@ impl GooseTableSource {
     /// File-level column statistics; see [`catalog::summarize_columns`].
     pub(crate) fn column_summaries(&self) -> Result<ColumnSummaries, IoError> {
         let f = self.single_file()?;
-        Ok(to_io_column_summaries(catalog::summarize_columns(
+        Ok(catalog::summarize_columns(
             &f.file.schema,
             &f.file.column_summaries,
-        )))
+        ))
     }
 
     /// `(stripe_id, num_rows)` of each stripe in row order for a single `.goose` file.
@@ -461,13 +425,7 @@ impl GooseTableSource {
             .enumerate()
             .map(|(c, field)| {
                 (c < sv.num_columns())
-                    .then(|| {
-                        sv.column(c)
-                            .ok()?
-                            .stats(&field.data_type)
-                            .ok()
-                            .map(to_io_column_stats)
-                    })
+                    .then(|| sv.column(c).ok()?.stats(&field.data_type).ok())
                     .flatten()
             })
             .collect())

@@ -18,6 +18,8 @@ use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_parquet::IoError;
 use goose_parquet::decoder::EarlyPredicate;
+use goose_parquet::decoder::test_utils::PageSlice;
+use goose_parquet::decoder::test_utils::RleStream;
 use goose_parquet::decoder::test_utils::compiled_pred::*;
 use goose_parquet::decoder::test_utils::filter::*;
 use goose_parquet::decoder::test_utils::gather::*;
@@ -178,7 +180,7 @@ fn repeated_runs_reject_values_wider_than_the_bit_width() {
         assert!(decode_rle_hybrid_u32(&run, width, 5, &mut decoded).is_err());
     }
     // A definition level of 2 is neither NULL nor valid at max level 1.
-    assert!(decode_def_levels_1(&[0x0A, 0x02], 5, &mut decoded).is_err());
+    assert!(decode_def_levels_1(&[0x0A, 0x02], 5).is_err());
     assert!(decode_dict_ids(&[0x0A, 0x09], 3, 5, 8, &mut decoded).is_err());
 }
 
@@ -204,9 +206,15 @@ fn hybrid_sparse_dense_and_materialized_decoders_agree() {
 
         // The page starts after the morsel. Keep both runs and holes near
         // group boundaries. Preserve previously gathered pages in the output.
+        let stream = RleStream {
+            data: &data,
+            bit_width: width,
+            non_null_count: 30,
+            dict_len: 8,
+        };
         let dense: Vec<u32> = (3..33).filter(|r| ![5, 14, 21].contains(r)).collect();
         let mut gathered = MutableBuffer::filled(123, 1);
-        append_dense_dict_ids(&data, width, 30, 8, &dense, 17, 20, &mut gathered).unwrap();
+        append_dense_dict_ids(stream, &dense, 17, 20, &mut gathered).unwrap();
         assert_eq!(gathered[0], 123);
         assert_eq!(
             &gathered[1..],
@@ -218,7 +226,7 @@ fn hybrid_sparse_dense_and_materialized_decoders_agree() {
 
         let active = [0, 5, 8, 9, 17, 22, 27];
         let mut sparse = Vec::new();
-        visit_rle_sparse(&data, width, 30, 2, 0, &active, 8, |row, id| {
+        visit_rle_sparse(stream, 2, 0, &active, |row, id| {
             sparse.push((row, id));
         })
         .unwrap();
@@ -227,14 +235,17 @@ fn hybrid_sparse_dense_and_materialized_decoders_agree() {
         let mut rows = Vec::new();
         let mut ids = Vec::new();
         filter_rle_dict_dense(
-            &data,
-            width,
-            30,
-            3,
-            30,
-            0,
+            stream,
+            PageSlice {
+                morsel_start: 0,
+                page_row_base: 0,
+                local_start: 3,
+                local_end: 30,
+                ov_start: 0,
+                ov_end: 27,
+                active: None,
+            },
             &[0b1010_1011],
-            8,
             &mut rows,
             Some(&mut ids),
         )
@@ -414,8 +425,24 @@ fn hybrid_dictionary_decoders_return_errors_for_invalid_runs_and_ids() {
     // A filter may hide the corrupt row, but the high-survival path
     // validates all logical codes. Padding beyond those rows is ignored.
     let mut gathered = MutableBuffer::new();
-    assert!(append_dense_dict_ids(&invalid_id, 1, 3, 1, &[0, 1], 0, 0, &mut gathered).is_err());
-    append_dense_dict_ids(&invalid_id, 1, 2, 1, &[0, 1], 0, 0, &mut gathered).unwrap();
+    let bad_stream = RleStream {
+        data: &invalid_id,
+        bit_width: 1,
+        non_null_count: 3,
+        dict_len: 1,
+    };
+    assert!(append_dense_dict_ids(bad_stream, &[0, 1], 0, 0, &mut gathered).is_err());
+    append_dense_dict_ids(
+        RleStream {
+            non_null_count: 2,
+            ..bad_stream
+        },
+        &[0, 1],
+        0,
+        0,
+        &mut gathered,
+    )
+    .unwrap();
 
     let mut oversized_run = Vec::new();
     encode_varint(u64::MAX, &mut oversized_run);
@@ -424,10 +451,25 @@ fn hybrid_dictionary_decoders_return_errors_for_invalid_runs_and_ids() {
     invalid_header[9] = 0x02;
     for data in [&invalid_id[..], &oversized_run, &invalid_header, &[3], &[]] {
         let mut output = Vec::new();
+        let stream = RleStream {
+            data,
+            bit_width: 1,
+            non_null_count: 3,
+            dict_len: 1,
+        };
+        let slice = PageSlice {
+            morsel_start: 0,
+            page_row_base: 0,
+            local_start: 0,
+            local_end: 3,
+            ov_start: 0,
+            ov_end: 3,
+            active: None,
+        };
         assert!(decode_dict_ids(data, 1, 3, 1, &mut output).is_err());
-        assert!(visit_rle_sparse(data, 1, 3, 0, 0, &[2], 1, |_, _| {}).is_err());
+        assert!(visit_rle_sparse(stream, 0, 0, &[2], |_, _| {}).is_err());
         let mut rows = Vec::new();
-        assert!(filter_rle_dict_dense(data, 1, 3, 0, 3, 0, &[1], 1, &mut rows, None).is_err());
+        assert!(filter_rle_dict_dense(stream, slice, &[1], &mut rows, None).is_err());
         let mut sink = BufferedSink::<i32>::with_capacity(3);
         assert!(gather_rle_raw_dict_dense(data, 1, 3, 0, 3, &[0; 4], &mut sink).is_err());
     }
@@ -438,13 +480,25 @@ fn hybrid_dictionary_decoders_return_errors_for_invalid_runs_and_ids() {
     // Invalid bit widths (> 32, including >= 64) must return errors rather than overflow
     // shifts.
     for bad_width in [33u8, 64, 255] {
+        let stream = RleStream {
+            data: &[],
+            bit_width: bad_width,
+            non_null_count: 4,
+            dict_len: 8,
+        };
+        let slice = PageSlice {
+            morsel_start: 0,
+            page_row_base: 0,
+            local_start: 0,
+            local_end: 4,
+            ov_start: 0,
+            ov_end: 4,
+            active: None,
+        };
         assert!(decode_rle_hybrid_u32(&[], bad_width, 4, &mut Vec::new()).is_err());
         assert!(decode_dict_ids(&[], bad_width, 4, 8, &mut Vec::new()).is_err());
-        assert!(visit_rle_sparse(&[], bad_width, 4, 0, 0, &[0], 8, |_, _| {}).is_err());
-        assert!(
-            filter_rle_dict_dense(&[], bad_width, 4, 0, 4, 0, &[1], 8, &mut Vec::new(), None)
-                .is_err()
-        );
+        assert!(visit_rle_sparse(stream, 0, 0, &[0], |_, _| {}).is_err());
+        assert!(filter_rle_dict_dense(stream, slice, &[1], &mut Vec::new(), None).is_err());
         let mut sink = BufferedSink::<i32>::with_capacity(4);
         assert!(gather_rle_raw_dict_dense(&[], bad_width, 4, 0, 4, &[0; 32], &mut sink).is_err());
     }
@@ -487,31 +541,29 @@ fn visit_dict_range_slices_all_group_boundaries_and_checks_bounds() {
 
         // Check filter (both with and without kept IDs) and raw gather agree on every slice.
         let pass_word = 0b0101_0110u64;
+        let stream = RleStream {
+            data: &data,
+            bit_width: bw,
+            non_null_count: total,
+            dict_len: 8,
+        };
+        let slice = PageSlice {
+            morsel_start: 0,
+            page_row_base: 0,
+            local_start: lo,
+            local_end: hi,
+            ov_start: 10,
+            ov_end: 10 + (hi - lo),
+            active: None,
+        };
         let mut rows_only = Vec::new();
-        filter_rle_dict_dense(
-            &data,
-            bw,
-            total,
-            lo,
-            hi,
-            10,
-            &[pass_word],
-            8,
-            &mut rows_only,
-            None,
-        )
-        .unwrap();
+        filter_rle_dict_dense(stream, slice, &[pass_word], &mut rows_only, None).unwrap();
         let mut rows_with_ids = Vec::new();
         let mut kept_ids = Vec::new();
         filter_rle_dict_dense(
-            &data,
-            bw,
-            total,
-            lo,
-            hi,
-            10,
+            stream,
+            slice,
             &[pass_word],
-            8,
             &mut rows_with_ids,
             Some(&mut kept_ids),
         )
@@ -808,8 +860,7 @@ fn reference_decode_def_levels_1(
 
 fn assert_def_levels_match_reference(data: &[u8], count: usize, expected_bits: &[bool]) {
     assert_eq!(expected_bits.len(), count);
-    let mut scratch = Vec::new();
-    let (got_nn, got_bm) = decode_def_levels_1(data, count, &mut scratch).unwrap();
+    let (got_nn, got_bm) = decode_def_levels_1(data, count).unwrap();
     let (ref_nn, ref_bm) = reference_decode_def_levels_1(data, count).unwrap();
     let expected_nn = expected_bits.iter().filter(|&&b| b).count();
     assert_eq!(got_nn, expected_nn, "non_null mismatch for count={count}");
@@ -846,7 +897,7 @@ fn assert_def_levels_match_reference(data: &[u8], count: usize, expected_bits: &
     let mut bool_buf = Vec::with_capacity(4 + data.len());
     bool_buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
     bool_buf.extend_from_slice(data);
-    let vec = decode_rle_bool_values(&bool_buf, count, &mut scratch).unwrap();
+    let vec = decode_rle_bool_values(&bool_buf, count).unwrap();
     let Vector::Flat(FlatVector::Boolean { values, nulls }) = vec else {
         panic!("expected FlatVector::Boolean");
     };
@@ -1032,24 +1083,23 @@ fn decode_def_levels_1_mixed_rle_and_bitpack_all_bit_offsets() {
 
 #[test]
 fn decode_def_levels_1_error_handling_matches_reference() {
-    let mut scratch = Vec::new();
     // Empty input with non-zero count
-    assert!(decode_def_levels_1(&[], 1, &mut scratch).is_err());
+    assert!(decode_def_levels_1(&[], 1).is_err());
     // Truncated RLE value byte
-    assert!(decode_def_levels_1(&[4u8], 2, &mut scratch).is_err());
+    assert!(decode_def_levels_1(&[4u8], 2).is_err());
     // Truncated bit-packed payload (header says 2 groups = 2 bytes, only 1 byte present)
-    assert!(decode_def_levels_1(&[(2u8 << 1) | 1, 0xFF], 16, &mut scratch).is_err());
+    assert!(decode_def_levels_1(&[(2u8 << 1) | 1, 0xFF], 16).is_err());
     // Oversized count rejected with zero allocation on both def-levels and required RLE
     // BOOLEAN pages (e.g., malformed `num_values = i32::MAX` or `usize::MAX`).
     let huge = goose_parquet::decoder::test_utils::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() + 1;
     let mut valid_rle = Vec::new();
     write_rle_run(&mut valid_rle, 1, huge);
-    assert!(decode_def_levels_1(&valid_rle, huge, &mut scratch).is_err());
+    assert!(decode_def_levels_1(&valid_rle, huge).is_err());
 
     let malformed_bool_page = [2u8, 0, 0, 0, 2, 1];
-    assert!(decode_rle_bool_values(&malformed_bool_page, huge, &mut scratch).is_err());
-    assert!(decode_rle_bool_values(&malformed_bool_page, i32::MAX as usize, &mut scratch).is_err());
-    assert!(decode_rle_bool_values(&malformed_bool_page, usize::MAX, &mut scratch).is_err());
+    assert!(decode_rle_bool_values(&malformed_bool_page, huge).is_err());
+    assert!(decode_rle_bool_values(&malformed_bool_page, i32::MAX as usize).is_err());
+    assert!(decode_rle_bool_values(&malformed_bool_page, usize::MAX).is_err());
 }
 
 #[test]
@@ -1066,7 +1116,19 @@ fn append_dense_dict_ids_handles_subchunk_holes_across_32_row_blocks() {
         .map(|i| (i + 10) as u32)
         .collect();
     let mut out = MutableBuffer::with_capacity(rows.len());
-    append_dense_dict_ids(&packed, 3, count, 7, &rows, 100, 110, &mut out).unwrap();
+    append_dense_dict_ids(
+        RleStream {
+            data: &packed,
+            bit_width: 3,
+            non_null_count: count,
+            dict_len: 7,
+        },
+        &rows,
+        100,
+        110,
+        &mut out,
+    )
+    .unwrap();
     let expected: Vec<u32> = (0..count)
         .filter(|i| !holes.contains(i))
         .map(|i| expected_ids[i])
@@ -1100,7 +1162,19 @@ fn append_dense_dict_ids_specialized_widths_and_oob_validation() {
             .map(|i| i as u32)
             .collect();
         let mut out = MutableBuffer::with_capacity(rows.len());
-        append_dense_dict_ids(&packed, bw, count, dict_len, &rows, 0, 0, &mut out).unwrap();
+        append_dense_dict_ids(
+            RleStream {
+                data: &packed,
+                bit_width: bw,
+                non_null_count: count,
+                dict_len,
+            },
+            &rows,
+            0,
+            0,
+            &mut out,
+        )
+        .unwrap();
         let expected: Vec<u32> = (0..count)
             .filter(|i| !holes.contains(i))
             .map(|i| expected_ids[i])
@@ -1130,7 +1204,21 @@ fn append_dense_dict_ids_specialized_widths_and_oob_validation() {
     encode_bitpacked_run(&bad_ids, 2, &mut packed);
     let rows: Vec<u32> = (0..64).filter(|&i| i != 35).map(|i| i as u32).collect();
     let mut out = MutableBuffer::with_capacity(rows.len());
-    assert!(append_dense_dict_ids(&packed, 2, 64, 3, &rows, 0, 0, &mut out).is_err());
+    assert!(
+        append_dense_dict_ids(
+            RleStream {
+                data: &packed,
+                bit_width: 2,
+                non_null_count: 64,
+                dict_len: 3,
+            },
+            &rows,
+            0,
+            0,
+            &mut out,
+        )
+        .is_err()
+    );
 
     // Also reject code 3 inside a fully kept 32-row contiguous block.
     let mut bad_full = vec![1u32; 64];
@@ -1139,7 +1227,21 @@ fn append_dense_dict_ids_specialized_widths_and_oob_validation() {
     encode_bitpacked_run(&bad_full, 2, &mut packed_full);
     let all_rows: Vec<u32> = (0..64).map(|i| i as u32).collect();
     let mut out_full = MutableBuffer::with_capacity(64);
-    assert!(append_dense_dict_ids(&packed_full, 2, 64, 3, &all_rows, 0, 0, &mut out_full).is_err());
+    assert!(
+        append_dense_dict_ids(
+            RleStream {
+                data: &packed_full,
+                bit_width: 2,
+                non_null_count: 64,
+                dict_len: 3,
+            },
+            &all_rows,
+            0,
+            0,
+            &mut out_full,
+        )
+        .is_err()
+    );
 
     // Truncated bit-packed runs for every specialized width (1, 2, 4, 6, 8, 12) must return
     // DataCorruption from both `append_dense_dict_ids` and `visit_dict_range` (never panic or
@@ -1160,8 +1262,19 @@ fn append_dense_dict_ids_specialized_widths_and_oob_validation() {
         for cut in [1usize, (4 * usize::from(bw)).min(full_run.len() - 1)] {
             let trunc = &full_run[..full_run.len() - cut];
             let mut out_t = MutableBuffer::with_capacity(64);
-            let err = append_dense_dict_ids(trunc, bw, 64, dict_len, &rows64, 0, 0, &mut out_t)
-                .expect_err("truncated run must error in append_dense_dict_ids");
+            let err = append_dense_dict_ids(
+                RleStream {
+                    data: trunc,
+                    bit_width: bw,
+                    non_null_count: 64,
+                    dict_len,
+                },
+                &rows64,
+                0,
+                0,
+                &mut out_t,
+            )
+            .expect_err("truncated run must error in append_dense_dict_ids");
             assert_eq!(err.code, ErrorCode::DataCorruption, "bw={bw} cut={cut}");
             let err_v = visit_dict_range(trunc, bw, 64, 0, 64, dict_len, |_| {})
                 .expect_err("truncated run must error in visit_dict_range");
@@ -1177,15 +1290,29 @@ fn append_dense_dict_ids_specialized_widths_and_oob_validation() {
         let exact_tail = &run35[..header_len + min_bytes];
         let rows35: Vec<u32> = (0..35).map(|i| i as u32).collect();
         let mut out35 = MutableBuffer::with_capacity(35);
-        append_dense_dict_ids(exact_tail, bw, 35, dict_len, &rows35, 0, 0, &mut out35).unwrap();
+        append_dense_dict_ids(
+            RleStream {
+                data: exact_tail,
+                bit_width: bw,
+                non_null_count: 35,
+                dict_len,
+            },
+            &rows35,
+            0,
+            0,
+            &mut out35,
+        )
+        .unwrap();
         assert_eq!(out35.as_slice(), ids35.as_slice(), "exact tail bw={bw}");
         // Dropping 1 more byte below meaningful bits must fail cleanly.
         let mut out35_bad = MutableBuffer::with_capacity(35);
         let err35 = append_dense_dict_ids(
-            &exact_tail[..exact_tail.len() - 1],
-            bw,
-            35,
-            dict_len,
+            RleStream {
+                data: &exact_tail[..exact_tail.len() - 1],
+                bit_width: bw,
+                non_null_count: 35,
+                dict_len,
+            },
             &rows35,
             0,
             0,

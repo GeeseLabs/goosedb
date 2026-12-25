@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_function::stats::ColumnStats;
+use goose_function::stats::can_prune_with_filters;
+use goose_function::stats::planning_stats;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -20,7 +23,6 @@ use goose_ir::col;
 use goose_ir::domain::ObservedDomain;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::lit;
-use goose_parquet::stats::*;
 
 #[test]
 fn floating_row_groups_require_complete_nan_counts() {

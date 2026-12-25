@@ -16,14 +16,14 @@
 use std::collections::BTreeMap;
 
 use exn::Result;
+use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::DataRange;
 use rkyv::rancor::Error;
 
 use crate::IoError;
-use crate::codec::CodecChoice;
+use crate::encoding::CodecChoice;
 use crate::encoding::EncodingChoice;
 use crate::encoding::fixed_bytes;
 use crate::paged;
@@ -53,62 +53,6 @@ use crate::stripe::StripeBatch;
 use crate::stripe::StripeMeta;
 use crate::stripe::StripeOptions;
 use crate::stripe::StripeSizing;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ColumnStats {
-    pub min: Option<ScalarValue>,
-    pub max: Option<ScalarValue>,
-    pub null_count: Option<u64>,
-}
-
-impl ColumnStats {
-    pub fn exact(val: ScalarValue) -> Self {
-        Self {
-            min: Some(val.clone()),
-            max: Some(val),
-            null_count: Some(0),
-        }
-    }
-
-    pub fn merge(&self, other: &Self) -> Self {
-        let min = match (&self.min, &other.min) {
-            (Some(a), Some(b)) => Some(if a <= b { a.clone() } else { b.clone() }),
-            (Some(a), None) | (None, Some(a)) => Some(a.clone()),
-            (None, None) => None,
-        };
-        let max = match (&self.max, &other.max) {
-            (Some(a), Some(b)) => Some(if a >= b { a.clone() } else { b.clone() }),
-            (Some(a), None) | (None, Some(a)) => Some(a.clone()),
-            (None, None) => None,
-        };
-        let null_count = match (self.null_count, other.null_count) {
-            (Some(a), Some(b)) => Some(a + b),
-            _ => None,
-        };
-        Self {
-            min,
-            max,
-            null_count,
-        }
-    }
-
-    /// Converts column min/max/null statistics into a [`DataRange`] for unified `eval_range`
-    /// pruning through `goose-function`.
-    pub fn to_data_range(&self, data_type: &DataType) -> Option<DataRange> {
-        let contains_null = self.null_count.is_none_or(|c| c > 0);
-        if self.min.is_none() && self.max.is_none() {
-            return None;
-        }
-        // Physical upper bounds may omit NaNs. SQL orders
-        // NaN last, so a finite maximum alone cannot exclude it during pruning.
-        let max = match (data_type, self.max.as_ref()) {
-            (DataType::Float32, Some(_)) => Some(&ScalarValue::Float32(f32::NAN)),
-            (DataType::Float64, Some(_)) => Some(&ScalarValue::Float64(f64::NAN)),
-            (_, max) => max,
-        };
-        DataRange::from_min_max(data_type, self.min.as_ref(), max, contains_null)
-    }
-}
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
@@ -143,7 +87,12 @@ pub struct WriteOptions {
 }
 
 impl WriteOptions {
-    pub fn prepare(&self, schema: &Schema) -> Result<StripeOptions, IoError> {
+    /// Validates these write options against `schema` without producing internal stripe options.
+    pub fn validate(&self, schema: &Schema) -> Result<(), IoError> {
+        self.prepare(schema).map(|_| ())
+    }
+
+    pub(crate) fn prepare(&self, schema: &Schema) -> Result<StripeOptions, IoError> {
         fn dimension(value: u64, key: &str) -> Result<usize, IoError> {
             usize::try_from(value)
                 .ok()
@@ -191,7 +140,7 @@ impl WriteOptions {
             Some(_) => exn::bail!(IoError::invalid_sql(
                 "Goose page_rows must be between 1 and 1048576"
             )),
-            None => paged::V2_PAGE_ROWS,
+            None => paged::PAGE_ROWS,
         };
         Ok(StripeOptions {
             profile: self.profile,
@@ -203,19 +152,25 @@ impl WriteOptions {
     }
 }
 
-pub type Extensions = Vec<(String, Vec<u8>)>;
+pub(crate) mod internal_types {
+    pub type Extensions = Vec<(String, Vec<u8>)>;
 
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-#[rkyv(derive(Debug))]
-pub struct TableColumnSummary {
-    pub null_count: u64,
-    pub storage_bytes: u64,
-    pub logical_bytes: u64,
-    pub min_scalar: Vec<u8>,
-    pub max_scalar: Vec<u8>,
-    pub hll_registers: Vec<u8>,
-    pub exact_distinct: Option<u64>,
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    #[rkyv(derive(Debug))]
+    pub struct TableColumnSummary {
+        pub null_count: u64,
+        pub storage_bytes: u64,
+        pub logical_bytes: u64,
+        pub min_scalar: Vec<u8>,
+        pub max_scalar: Vec<u8>,
+        pub hll_registers: Vec<u8>,
+        pub exact_distinct: Option<u64>,
+    }
 }
+
+pub(crate) use internal_types::ArchivedTableColumnSummary;
+pub(crate) use internal_types::Extensions;
+pub(crate) use internal_types::TableColumnSummary;
 
 pub(crate) const MAX_STRIPES: usize = 1_048_576;
 pub(crate) const MAX_FIELDS: usize = 131_072;
@@ -232,34 +187,122 @@ fn scalar_exceeds_bound_len(v: &ScalarValue) -> bool {
     }
 }
 
-/// Pre-aggregated table-level column summary, merged across snapshot + delta appends.
+/// Tri-state table-level bound merged across stripes. Prevents the illegal combination of a
+/// present bound alongside an incomplete flag.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum SummaryBound {
+    /// No non-null values observed yet.
+    #[default]
+    Unset,
+    /// Every non-null stripe contributed a valid bound and this is their extremum.
+    Known(ScalarValue),
+    /// At least one non-all-null stripe lacked a valid bound (e.g. NaN float, Variant, or
+    /// truncated string upper bound), so the merged extremum is unknown.
+    Incomplete,
+}
+
+impl SummaryBound {
+    #[inline]
+    pub fn known(&self) -> Option<&ScalarValue> {
+        match self {
+            Self::Known(v) => Some(v),
+            Self::Unset | Self::Incomplete => None,
+        }
+    }
+
+    fn from_archived(bound: Option<ScalarValue>, has_non_null: bool) -> Self {
+        match bound {
+            Some(v) => Self::Known(v),
+            None if has_non_null => Self::Incomplete,
+            None => Self::Unset,
+        }
+    }
+
+    fn merge_min(&mut self, other: &Self) {
+        match (&*self, other) {
+            (Self::Incomplete, _) | (_, Self::Unset) => {}
+            (_, Self::Incomplete) => *self = Self::Incomplete,
+            (Self::Unset, Self::Known(b)) => *self = Self::Known(b.clone()),
+            (Self::Known(a), Self::Known(b)) => {
+                if b.partial_cmp(a).is_some_and(|o| o.is_lt()) {
+                    *self = Self::Known(b.clone());
+                }
+            }
+        }
+    }
+
+    fn merge_max(&mut self, other: &Self) {
+        match (&*self, other) {
+            (Self::Incomplete, _) | (_, Self::Unset) => {}
+            (_, Self::Incomplete) => *self = Self::Incomplete,
+            (Self::Unset, Self::Known(b)) => *self = Self::Known(b.clone()),
+            (Self::Known(a), Self::Known(b)) => {
+                if b.partial_cmp(a).is_some_and(|o| o.is_gt()) {
+                    *self = Self::Known(b.clone());
+                }
+            }
+        }
+    }
+
+    fn record_min(&mut self, value: Option<&ScalarValue>) {
+        match (&*self, value) {
+            (Self::Incomplete, _) => {}
+            (_, None) => *self = Self::Incomplete,
+            (Self::Unset, Some(b)) => *self = Self::Known(b.clone()),
+            (Self::Known(a), Some(b)) => {
+                if b.partial_cmp(a).is_some_and(|o| o.is_lt()) {
+                    *self = Self::Known(b.clone());
+                }
+            }
+        }
+    }
+
+    fn record_max(&mut self, value: Option<&ScalarValue>) {
+        match (&*self, value) {
+            (Self::Incomplete, _) => {}
+            (_, None) => *self = Self::Incomplete,
+            (Self::Unset, Some(b)) => *self = Self::Known(b.clone()),
+            (Self::Known(a), Some(b)) => {
+                if b.partial_cmp(a).is_some_and(|o| o.is_gt()) {
+                    *self = Self::Known(b.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Pre-aggregated table-level column summary, merged across stripes and files.
 #[derive(Clone, Debug, Default)]
 pub struct MergedColumnSummary {
     pub null_count: u64,
     pub storage_bytes: u64,
     pub logical_bytes: u64,
-    pub min: Option<ScalarValue>,
-    pub max: Option<ScalarValue>,
-    /// True if any non-all-null stripe lacked a valid lower bound (e.g. NaN float / Variant).
-    pub min_incomplete: bool,
-    /// True if any non-all-null stripe lacked a valid upper bound (e.g. NaN / Variant / >64B
-    /// string).
-    pub max_incomplete: bool,
+    pub min: SummaryBound,
+    pub max: SummaryBound,
     /// True if at least one non-null value exists across merged stripes.
     pub has_non_null: bool,
     pub hll: Option<TableHll>,
     pub exact_distinct: Option<u64>,
-    pub all_stripes_exact_const: bool,
     pub recorded_stripes: u32,
 }
 
 impl MergedColumnSummary {
+    #[inline]
+    pub fn min_value(&self) -> Option<&ScalarValue> {
+        self.min.known()
+    }
+
+    #[inline]
+    pub fn max_value(&self) -> Option<&ScalarValue> {
+        self.max.known()
+    }
+
     fn recompute_exact_distinct(&mut self) {
         self.exact_distinct = if !self.has_non_null {
             Some(0)
-        } else if !self.min_incomplete && !self.max_incomplete {
+        } else {
             match (&self.min, &self.max) {
-                (Some(lo), Some(hi))
+                (SummaryBound::Known(lo), SummaryBound::Known(hi))
                     if !matches!(lo, ScalarValue::Float32(_) | ScalarValue::Float64(_))
                         && !scalar_exceeds_bound_len(lo)
                         && lo == hi =>
@@ -268,10 +311,7 @@ impl MergedColumnSummary {
                 }
                 _ => None,
             }
-        } else {
-            None
         };
-        self.all_stripes_exact_const = self.exact_distinct.is_some();
     }
 
     fn from_archive(
@@ -289,8 +329,6 @@ impl MergedColumnSummary {
         let min = decode_bound(&s.min_scalar, false)?;
         let max = decode_bound(&s.max_scalar, true)?;
         validate_minmax_bounds(min.as_ref(), max.as_ref(), data_type)?;
-        let min_incomplete = has_non_null && min.is_none();
-        let max_incomplete = has_non_null && max.is_none();
         let hll = TableHll::from_registers(&s.hll_registers);
         let exact_distinct = s
             .exact_distinct
@@ -301,14 +339,11 @@ impl MergedColumnSummary {
             null_count,
             storage_bytes: s.storage_bytes.to_native(),
             logical_bytes: s.logical_bytes.to_native(),
-            min,
-            max,
-            min_incomplete,
-            max_incomplete,
+            min: SummaryBound::from_archived(min, has_non_null),
+            max: SummaryBound::from_archived(max, has_non_null),
             has_non_null,
             hll,
             exact_distinct,
-            all_stripes_exact_const: exact_distinct.is_some_and(|v| v <= 1),
             recorded_stripes: if total_rows > 0 { 1 } else { 0 },
         })
     }
@@ -322,35 +357,9 @@ impl MergedColumnSummary {
         self.storage_bytes = self.storage_bytes.saturating_add(other.storage_bytes);
         self.logical_bytes = self.logical_bytes.saturating_add(other.logical_bytes);
         self.has_non_null |= other.has_non_null;
-        self.min_incomplete |= other.min_incomplete;
-        self.max_incomplete |= other.max_incomplete;
         self.recorded_stripes = self.recorded_stripes.saturating_add(other.recorded_stripes);
-        if self.min_incomplete {
-            self.min = None;
-        } else {
-            match (&self.min, &other.min) {
-                (Some(a), Some(b)) => {
-                    if b.partial_cmp(a).is_some_and(|o| o.is_lt()) {
-                        self.min = Some(b.clone());
-                    }
-                }
-                (None, Some(b)) => self.min = Some(b.clone()),
-                _ => {}
-            }
-        }
-        if self.max_incomplete {
-            self.max = None;
-        } else {
-            match (&self.max, &other.max) {
-                (Some(a), Some(b)) => {
-                    if b.partial_cmp(a).is_some_and(|o| o.is_gt()) {
-                        self.max = Some(b.clone());
-                    }
-                }
-                (None, Some(b)) => self.max = Some(b.clone()),
-                _ => {}
-            }
-        }
+        self.min.merge_min(&other.min);
+        self.max.merge_max(&other.max);
         if let Some(other_hll) = &other.hll {
             match &mut self.hll {
                 Some(h) => h.merge_slice(&other_hll.regs),
@@ -359,7 +368,6 @@ impl MergedColumnSummary {
         }
         if self_was_empty {
             self.exact_distinct = other.exact_distinct;
-            self.all_stripes_exact_const = other.all_stripes_exact_const;
         } else if !other_was_empty {
             self.recompute_exact_distinct();
         }
@@ -379,38 +387,8 @@ impl MergedColumnSummary {
         let stripe_has_non_null = stripe_rows > col.null_count;
         self.has_non_null |= stripe_has_non_null;
         if stripe_has_non_null {
-            match &col.min {
-                None => {
-                    self.min_incomplete = true;
-                    self.min = None;
-                }
-                Some(b) if !self.min_incomplete => {
-                    if self
-                        .min
-                        .as_ref()
-                        .is_none_or(|a| b.partial_cmp(a).is_some_and(|o| o.is_lt()))
-                    {
-                        self.min = Some(b.clone());
-                    }
-                }
-                Some(_) => {}
-            }
-            match &col.max {
-                None => {
-                    self.max_incomplete = true;
-                    self.max = None;
-                }
-                Some(b) if !self.max_incomplete => {
-                    if self
-                        .max
-                        .as_ref()
-                        .is_none_or(|a| b.partial_cmp(a).is_some_and(|o| o.is_gt()))
-                    {
-                        self.max = Some(b.clone());
-                    }
-                }
-                Some(_) => {}
-            }
+            self.min.record_min(col.min.as_ref());
+            self.max.record_max(col.max.as_ref());
         }
         if let Some(regs) = hll_regs {
             match &mut self.hll {
@@ -423,7 +401,6 @@ impl MergedColumnSummary {
             && (v > 0 || !stripe_has_non_null)
         {
             self.exact_distinct = Some(v);
-            self.all_stripes_exact_const = v <= 1;
             return;
         }
         self.recompute_exact_distinct();
@@ -436,15 +413,13 @@ impl MergedColumnSummary {
             logical_bytes: self.logical_bytes,
             min_scalar: self
                 .min
-                .as_ref()
-                .filter(|_| !self.min_incomplete)
+                .known()
                 .map(|v| encode_scalar_bound(v, false))
                 .transpose()?
                 .unwrap_or_default(),
             max_scalar: self
                 .max
-                .as_ref()
-                .filter(|_| !self.max_incomplete)
+                .known()
                 .map(|v| encode_scalar_bound(v, true))
                 .transpose()?
                 .unwrap_or_default(),
@@ -555,7 +530,7 @@ impl<'a> StripeView<'a> {
         Ok(())
     }
 
-    pub fn to_owned_meta(self, schema: &Schema) -> Result<StripeMeta, IoError> {
+    pub(crate) fn to_owned_meta(self, schema: &Schema) -> Result<StripeMeta, IoError> {
         let num_rows = self.num_rows();
         if num_rows == 0 || num_rows > MAX_STRIPE_ROWS as u64 || self.num_columns() != schema.len()
         {
@@ -678,6 +653,7 @@ impl<'a> ColumnChunkView<'a> {
             min,
             max,
             null_count: Some(self.null_count()),
+            nan_count: None,
         })
     }
 
@@ -756,8 +732,6 @@ impl<'a> ColumnChunkView<'a> {
             page_count: b.paged_page_count[i].to_native(),
             physical_type: rkyv::deserialize::<PhysicalType, Error>(&b.paged_physical_type[i])
                 .map_err(invalid_archive)?,
-            page_dict_masks: None,
-            bloom_filter: None,
         };
         meta.validate_range(self.data_start, self.committed_end)?;
         Ok(meta)
@@ -821,7 +795,7 @@ impl<'a> ColumnChunkView<'a> {
     }
 }
 
-pub fn validate_minmax_bounds(
+pub(crate) fn validate_minmax_bounds(
     min: Option<&ScalarValue>,
     max: Option<&ScalarValue>,
     data_type: &DataType,
@@ -942,8 +916,7 @@ pub(crate) fn decode_summaries(
 }
 
 #[derive(Clone, Debug)]
-pub struct OwnedTableEntry {
-    pub name: String,
+pub(crate) struct OwnedTableEntry {
     pub schema: GooseSchema,
     pub next_stripe_id: u64,
     pub total_rows: u64,
@@ -956,9 +929,8 @@ pub struct OwnedTableEntry {
 }
 
 impl OwnedTableEntry {
-    pub fn new(name: &str, schema: &Schema, options: WriteOptions) -> Self {
+    pub fn new(schema: &Schema, options: WriteOptions) -> Self {
         Self {
-            name: name.to_owned(),
             schema: GooseSchema::from_ir(schema),
             next_stripe_id: 0,
             total_rows: 0,
@@ -1136,7 +1108,7 @@ pub(crate) fn encode_stripes(
 
 /// Table metadata key marking field IDs a writer assigned from an external schema (such as an
 /// Apache Iceberg table's) rather than by column position.
-pub const ASSIGNED_FIELD_IDS_KEY: &str = "goose.assigned-field-ids";
+pub(crate) const ASSIGNED_FIELD_IDS_KEY: &str = "goose.assigned-field-ids";
 
 /// `(field_id, storage_bytes, bounds and null count)` of each column of a table.
 pub type ColumnSummaries = Vec<(u32, u64, ColumnStats)>;
@@ -1178,15 +1150,14 @@ pub fn summarize_columns(
             let stats = ColumnStats {
                 min: summary
                     .min
-                    .as_ref()
-                    .filter(|_| !summary.min_incomplete)
+                    .known()
                     .and_then(|v| normalize_summary_bound(v, false)),
                 max: summary
                     .max
-                    .as_ref()
-                    .filter(|_| !summary.max_incomplete)
+                    .known()
                     .and_then(|v| normalize_summary_bound(v, true)),
                 null_count: Some(summary.null_count),
+                nan_count: None,
             };
             (field.id, summary.storage_bytes, stats)
         })

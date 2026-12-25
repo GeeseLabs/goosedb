@@ -17,17 +17,17 @@ use std::ops::Range;
 use goose_ir::DataType;
 use goose_ir::IrError;
 use goose_ir::VariantBuilder;
-use goose_vector::AlignedBuffer;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::FlatVector;
 use goose_vector::IoError;
-use goose_vector::MutableBuffer;
-use goose_vector::StringViewBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
 use super::SampleDataset;
+use super::fixed_values;
 use super::random;
+use super::scaled_rows;
+use super::string_flat_vector;
 
 pub(super) const TELEMETRY_TABLES: &[&str] = &["users", "sessions", "events"];
 pub(super) const MARKET_TABLES: &[&str] = &["instruments", "quotes", "trades"];
@@ -123,22 +123,13 @@ pub(super) fn columns(
 
 pub(super) fn row_count(dataset: SampleDataset, table: &str, sf: f64) -> u64 {
     match (dataset, table) {
-        (SampleDataset::Telemetry, "users") => scaled(USERS_AT_SCALE_ONE, sf),
-        (SampleDataset::Telemetry, "sessions") => scaled(SESSIONS_AT_SCALE_ONE, sf),
-        (SampleDataset::Telemetry, "events") => scaled(EVENTS_AT_SCALE_ONE, sf),
+        (SampleDataset::Telemetry, "users") => scaled_rows(USERS_AT_SCALE_ONE, sf),
+        (SampleDataset::Telemetry, "sessions") => scaled_rows(SESSIONS_AT_SCALE_ONE, sf),
+        (SampleDataset::Telemetry, "events") => scaled_rows(EVENTS_AT_SCALE_ONE, sf),
         (SampleDataset::Market, "instruments") if sf > 0.0 => INSTRUMENT_COUNT,
-        (SampleDataset::Market, "quotes") => scaled(QUOTES_AT_SCALE_ONE, sf),
-        (SampleDataset::Market, "trades") => scaled(TRADES_AT_SCALE_ONE, sf),
+        (SampleDataset::Market, "quotes") => scaled_rows(QUOTES_AT_SCALE_ONE, sf),
+        (SampleDataset::Market, "trades") => scaled_rows(TRADES_AT_SCALE_ONE, sf),
         _ => 0,
-    }
-}
-
-// Keep each populated dataset's parent tables nonempty at every positive scale.
-fn scaled(count: u64, sf: f64) -> u64 {
-    if sf == 0.0 {
-        0
-    } else {
-        ((count as f64 * sf).round() as u64).max(1)
     }
 }
 
@@ -151,17 +142,6 @@ macro_rules! primitive {
     };
 }
 
-fn fixed_values<T: Copy + Default + Send + Sync + 'static>(
-    rows: Range<u64>,
-    mut value: impl FnMut(u64) -> T,
-) -> AlignedBuffer<T> {
-    let mut out = MutableBuffer::with_capacity((rows.end - rows.start) as usize);
-    for row in rows {
-        out.push(value(row));
-    }
-    out.freeze()
-}
-
 fn pick<T: Copy>(items: &[T], hash: u64) -> T {
     items[(hash % items.len() as u64) as usize]
 }
@@ -170,12 +150,7 @@ fn strings(
     rows: Range<u64>,
     value: impl Fn(u64) -> &'static str,
 ) -> exn::Result<FlatVector, IoError> {
-    let mut out = StringViewBuilder::with_capacity((rows.end - rows.start) as usize);
-    for row in rows {
-        out.try_append_str(value(row))
-            .map_err(IoError::from_vector)?;
-    }
-    Ok(out.finish())
+    string_flat_vector(rows, |row, out| out.push_str(value(row)))
 }
 
 fn session_ids(
@@ -364,7 +339,7 @@ fn sessions(
     Ok(match index {
         0 => session_ids(seed, rows, |row| row)?,
         1 => {
-            let users = scaled(USERS_AT_SCALE_ONE, sf);
+            let users = scaled_rows(USERS_AT_SCALE_ONE, sf);
             primitive!(Int64, rows, |row| {
                 (random(seed, SESSIONS_TAG, row, 1) % users) as i64 + 1
             })
@@ -379,7 +354,7 @@ fn sessions(
 }
 
 fn events(index: usize, sf: f64, seed: u64, rows: Range<u64>) -> exn::Result<FlatVector, IoError> {
-    let sessions = scaled(SESSIONS_AT_SCALE_ONE, sf);
+    let sessions = scaled_rows(SESSIONS_AT_SCALE_ONE, sf);
     Ok(match index {
         0 => primitive!(Int64, rows, |row| row as i64 + 1),
         1 => session_ids(seed, rows, |row| row % sessions)?,
@@ -402,17 +377,12 @@ fn events(index: usize, sf: f64, seed: u64, rows: Range<u64>) -> exn::Result<Fla
 fn instruments(index: usize, seed: u64, rows: Range<u64>) -> exn::Result<FlatVector, IoError> {
     Ok(match index {
         0 => primitive!(Int32, rows, |row| row as i32 + 1),
-        1 => {
-            let mut out = StringViewBuilder::with_capacity((rows.end - rows.start) as usize);
-            for row in rows {
-                let prefix = b'A' + (row / 10) as u8;
-                let digit = b'0' + (row % 10) as u8;
-                let bytes = [b'B', b'R', prefix, digit];
-                let symbol = std::str::from_utf8(&bytes).expect("ASCII instrument symbol");
-                out.try_append_str(symbol).map_err(IoError::from_vector)?;
-            }
-            out.finish()
-        }
+        1 => string_flat_vector(rows, |row, out| {
+            let prefix = b'A' + (row / 10) as u8;
+            let digit = b'0' + (row % 10) as u8;
+            let bytes = [b'B', b'R', prefix, digit];
+            out.push_str(std::str::from_utf8(&bytes).expect("ASCII instrument symbol"));
+        })?,
         2 => strings(rows, |row| {
             pick(VENUES, random(seed, INSTRUMENTS_TAG, row, 2))
         })?,
@@ -435,8 +405,8 @@ fn quotes(index: usize, seed: u64, rows: Range<u64>) -> exn::Result<FlatVector, 
 }
 
 fn trades(index: usize, sf: f64, seed: u64, rows: Range<u64>) -> exn::Result<FlatVector, IoError> {
-    let quotes = scaled(QUOTES_AT_SCALE_ONE, sf);
-    let trades = scaled(TRADES_AT_SCALE_ONE, sf);
+    let quotes = scaled_rows(QUOTES_AT_SCALE_ONE, sf);
+    let trades = scaled_rows(TRADES_AT_SCALE_ONE, sf);
     Ok(match index {
         0 => primitive!(TimestampMicros, rows, |row| {
             quote_time(trade_position(row, quotes, trades)) + QUOTE_INTERVAL_MICROS / 2

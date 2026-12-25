@@ -15,21 +15,22 @@
 use std::io::Cursor;
 
 use goose_format::EncoderProfile;
-use goose_format::codec::CodecChoice;
-use goose_format::codec::ColumnCodec;
-use goose_format::encoding::EncodingChoice;
 use goose_format::fsst::FsstTable;
-use goose_format::fsst::decode_utf8_fsst_to_vector;
-use goose_format::fsst::encode_utf8_fsst_rows;
+use goose_format::paged::ColumnDecodeContext;
 use goose_format::paged::PageDecodeScratch;
 use goose_format::paged::PageEncoding;
 use goose_format::paged::PageIndex;
-use goose_format::paged::decode_v2_page;
-use goose_format::paged::decode_v2_page_selected;
-use goose_format::paged::write_paged_column;
+use goose_format::paged::decode_page;
+use goose_format::paged::decode_page_selected;
+use goose_format::test_utils::CodecChoice;
+use goose_format::test_utils::ColumnCodec;
+use goose_format::test_utils::EncodingChoice;
 use goose_format::test_utils::PackedLanes;
 use goose_format::test_utils::decode_fastlanes_1024;
+use goose_format::test_utils::decode_utf8_fsst_to_vector;
+use goose_format::test_utils::encode_utf8_fsst_rows;
 use goose_format::test_utils::pack_fastlanes_1024;
+use goose_format::test_utils::write_paged_column;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -70,7 +71,7 @@ fn check_pages(
     assert_eq!(index.pages.len(), usize::from(rows != 0));
     for page in index.pages {
         assert_eq!(
-            page.encoding,
+            page.encoding(),
             if rows == 1 {
                 PageEncoding::Constant
             } else {
@@ -80,14 +81,18 @@ fn check_pages(
         let start = meta.data_offset as usize + page.rel_offset as usize;
         let raw = &bytes[start..start + page.compressed_len as usize];
         let mut scratch = PageDecodeScratch::new();
-        let full = decode_v2_page(raw, &page, &field, false, None, None, &mut scratch).unwrap();
+        let ctx = ColumnDecodeContext {
+            field: &field,
+            narrow_decimal_i64: false,
+            dict: None,
+            fsst: None,
+        };
+        let full = decode_page(raw, &page, ctx, &mut scratch).unwrap();
         assert_eq!(full.len(), rows);
         let active: Vec<_> = (0..rows as u32)
             .filter(|i| i % 13 == 0 || *i == rows as u32 - 1)
             .collect();
-        let selected =
-            decode_v2_page_selected(raw, &page, &field, false, None, None, &active, &mut scratch)
-                .unwrap();
+        let selected = decode_page_selected(raw, &page, ctx, &active, &mut scratch).unwrap();
         assert_eq!(selected.len(), active.len());
         let check = |actual: ScalarValue, row: usize| match (actual, &values[row]) {
             (ScalarValue::Float64(v), ScalarValue::Float64(want)) => {

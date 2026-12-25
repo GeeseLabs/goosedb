@@ -32,7 +32,11 @@ workspace = true
 # `test-utils` through dev-dependencies; run `cargo test -p goose-io --features test-utils`
 # to include the simulated-store integration tests on their own.
 credential-test-fixtures = []
-test-utils = ["goose-vector/test-utils"]
+test-utils = [
+  "goose-format/test-utils",
+  "goose-parquet/test-utils",
+  "goose-vector/test-utils",
+]
 
 [dependencies]
 anyhow = { workspace = true }

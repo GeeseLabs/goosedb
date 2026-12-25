@@ -43,9 +43,9 @@ pub mod metadata;
 pub mod pruning;
 pub mod reader;
 pub mod schema;
-pub mod stats;
 pub mod variant;
 
+use std::error::Error;
 use std::io;
 
 pub use chunk::ByteRange;
@@ -68,8 +68,7 @@ pub fn parquet_error_to_io(error: ParquetError) -> IoError {
     decode_error_to_io("Parquet read failed", &error)
 }
 
-fn decode_error_to_io(context: &str, error: &(dyn std::error::Error + 'static)) -> IoError {
-    use std::error::Error;
+fn decode_error_to_io(context: &str, error: &(dyn Error + 'static)) -> IoError {
     let mut cause: Option<&dyn Error> = Some(error);
     while let Some(current) = cause {
         if let Some(typed) = current.downcast_ref::<IoError>() {
@@ -82,4 +81,33 @@ fn decode_error_to_io(context: &str, error: &(dyn std::error::Error + 'static)) 
         }
     }
     IoError::data_corruption(format!("{context}: {error}"))
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod test_utils {
+    use goose_function::stats::ColumnStats;
+    use goose_ir::BinaryOp;
+    use goose_ir::ScalarValue;
+    use goose_vector::runtime_filter::RuntimeFilter;
+
+    use crate::IoError;
+
+    pub const MAX_PARQUET_FOOTER_BYTES: u64 = crate::metadata::MAX_PARQUET_FOOTER_BYTES;
+
+    pub fn int96_to_micros(words: &[u32]) -> exn::Result<i64, IoError> {
+        crate::schema::int96_to_micros(words)
+    }
+
+    pub fn estimate_rf_rg_selectivity(rf: &RuntimeFilter, col_stats: Option<&ColumnStats>) -> f64 {
+        crate::filter::estimate_rf_rg_selectivity(rf, col_stats)
+    }
+
+    pub fn estimate_cmp_rg_selectivity(
+        op: BinaryOp,
+        lit: &ScalarValue,
+        col_stats: Option<&ColumnStats>,
+    ) -> Option<f64> {
+        crate::filter::estimate_cmp_rg_selectivity(op, lit, col_stats)
+    }
 }

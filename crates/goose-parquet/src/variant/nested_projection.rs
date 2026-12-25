@@ -26,6 +26,7 @@ use goose_vector::Vector;
 use parquet::arrow::ProjectionMask;
 use parquet::basic::ConvertedType;
 use parquet::basic::Repetition;
+use parquet::basic::Type as Physical;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::schema::types::SchemaDescriptor;
@@ -169,7 +170,6 @@ fn parse_filter(expr: &Expr, schema: &Schema, roots: &[TypePtr]) -> Option<Struc
 }
 
 fn total_leaf_cast(mut node: &Type, path: &[String], target: &DataType) -> bool {
-    use parquet::basic::Type as Physical;
     for key in path {
         if !is_plain_struct(node) {
             return false;

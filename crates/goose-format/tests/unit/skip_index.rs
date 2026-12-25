@@ -13,9 +13,16 @@
 // limitations under the License.
 
 mod tests {
-    use goose_format::predicate::EarlyPredicate;
-    use goose_format::skip_index::*;
+    use goose_format::skip_index::bloom_can_prune;
+    use goose_format::skip_index::bloom_excludes;
+    use goose_format::skip_index::pages_with_selected_codes;
+    use goose_format::skip_index::predicates_reject_nulls;
     use goose_format::test_utils::MAX_BLOOM_KEYS;
+    use goose_format::test_utils::MAX_PAGE_DICT_MASK_CODES;
+    use goose_format::test_utils::build_flat_bloom;
+    use goose_format::test_utils::build_page_dict_masks;
+    use goose_format::test_utils::build_stripe_bloom;
+    use goose_function::predicate::EarlyPredicate;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
     use goose_ir::ScalarValue;

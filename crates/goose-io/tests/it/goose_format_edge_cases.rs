@@ -22,11 +22,11 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_format::file::DATA_START;
 use goose_format::file::FILE_HEADER_BYTES;
 use goose_format::file::FILE_TRAILER_BYTES;
 use goose_format::file::FILE_VERSION;
 use goose_format::file::FileTrailer;
+use goose_format::test_utils::DATA_START;
 use goose_io::GooseColumnWriteOptions;
 use goose_io::GooseFile;
 use goose_io::GooseFileWriter;

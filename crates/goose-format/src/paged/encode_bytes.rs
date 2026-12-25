@@ -36,6 +36,7 @@ use super::bitpack::bit_width_u64;
 use super::bitpack::compress_page;
 use super::bitpack::encode_null_header;
 use super::bitpack::pack_u64_lanes;
+use super::encode::PagePayload;
 use super::encode::PageSink;
 use super::encode::PagedColumnWriteResult;
 use super::encode::WriteColOpts;
@@ -44,14 +45,15 @@ use super::encode::sample_page_ranges;
 use super::encode::write_block_span;
 use super::encode::zstd_level;
 use super::index::PageEntry;
+use super::index::PageLayout;
 use super::index::PageMinMax;
 use super::index::SubBlockEntry;
 use super::zstd_dict::ZstdDictBudget;
 use super::zstd_dict::ZstdDictPageCompressor;
 use super::zstd_dict::train_zstd_dict;
 use crate::IoError;
-use crate::codec::CodecChoice;
-use crate::codec::DEFAULT_ZSTD_LEVEL;
+use crate::encoding::CodecChoice;
+use crate::encoding::DEFAULT_ZSTD_LEVEL;
 use crate::encoding::EncodingChoice;
 use crate::fsst::FsstTable;
 use crate::fsst::encode_utf8_fsst_rows;
@@ -673,10 +675,8 @@ pub fn write_bytes_column<'a>(
                 crc32: page_hasher.finalize(),
                 num_rows: len as u32,
                 null_count: pnulls,
-                encoding: PageEncoding::SubBlocks,
-                codec: PageCodec::None,
+                layout: PageLayout::SubBlocks(sub_blocks.into_boxed_slice()),
                 min_max,
-                sub_blocks,
             })?;
             continue;
         }
@@ -718,11 +718,18 @@ pub fn write_bytes_column<'a>(
             }
             (chosen_enc, chosen_codec)
         };
+        let payload = PagePayload {
+            raw: &raw,
+            encoding: page_enc,
+            num_rows: len,
+            null_count: pnulls,
+            min_max,
+        };
         match zstd_dict_pages.as_mut() {
             Some(pages) if page_codec == PageCodec::ZstdDict => {
-                pages.push_page(&mut sink, out, &raw, page_enc, len, pnulls, min_max)?;
+                pages.push_page(&mut sink, out, payload)?;
             }
-            _ => sink.push(out, &raw, page_enc, page_codec, len, pnulls, min_max)?,
+            _ => sink.push(out, payload, page_codec)?,
         }
     }
 
@@ -789,10 +796,8 @@ pub fn write_bytes_column<'a>(
     Ok(PagedColumnWriteResult {
         meta: PagedColumnMeta {
             dict: dict_span,
-            bloom_filter,
             fsst: fsst_span,
             zstd_dict: zstd_dict_span,
-            page_dict_masks,
             ..summary.meta(PhysicalType::Binary)
         },
         uncompressed_len: summary.uncompressed_len,
@@ -802,5 +807,7 @@ pub fn write_bytes_column<'a>(
         min: stripe_min.map(to_scalar),
         max: stripe_max.map(to_scalar),
         hll,
+        page_dict_masks,
+        bloom_filter,
     })
 }

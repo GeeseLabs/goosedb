@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -25,6 +22,8 @@ use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
 use parquet::bloom_filter::SbbfPushDecoder;
 
+pub use super::ADAPTIVE_BAILOUT_PROBES;
+use super::AtomicProbeBailout;
 use super::IndexFile;
 use crate::ByteRange;
 use crate::IoError;
@@ -39,64 +38,42 @@ const MAX_BLOOM_FILTER_BYTES: u64 = 4 * 1024 * 1024;
 /// per surviving group while planning.
 const MAX_BLOOM_PROBES: usize = 64;
 
-/// Number of consecutive surviving row groups with zero Bloom-filter prunes for a
-/// column within one file before skipping further on-disk Bloom reads for that column.
-/// Avoids thousands of synchronous QD1 reads on low-cardinality columns whose filter
-/// values appear in every row group while preserving pruning on selective columns.
-pub const ADAPTIVE_BAILOUT_PROBES: usize = 16;
-
-#[derive(Debug, Default)]
-struct ColumnBloomState {
-    probes: AtomicUsize,
-    pruned: AtomicUsize,
-}
-
 /// Shared adaptive state tracking whether on-disk Bloom filter reads are pruning
 /// row groups for each predicate column.
 #[derive(Debug, Default)]
 pub struct BloomProbeState {
-    columns: Vec<ColumnBloomState>,
+    columns: Vec<AtomicProbeBailout>,
 }
 
 impl BloomProbeState {
     pub fn for_columns(num_columns: usize) -> Self {
         Self {
             columns: (0..num_columns)
-                .map(|_| ColumnBloomState::default())
+                .map(|_| AtomicProbeBailout::default())
                 .collect(),
         }
     }
 
     #[inline]
     fn is_disabled(&self, root: usize) -> bool {
-        self.columns.get(root).is_some_and(|st| {
-            st.probes.load(Ordering::Acquire) >= ADAPTIVE_BAILOUT_PROBES
-                && st.pruned.load(Ordering::Acquire) == 0
-        })
+        self.columns
+            .get(root)
+            .is_some_and(|st| st.is_disabled(ADAPTIVE_BAILOUT_PROBES))
     }
 
     #[inline]
     fn record_probe(&self, root: usize, excluded: bool) {
         if let Some(st) = self.columns.get(root) {
-            // Publish `pruned` before `probes` so concurrent readers never observe
-            // `probes >= ADAPTIVE_BAILOUT_PROBES` with a stale `pruned == 0`.
-            if excluded {
-                st.pruned.fetch_add(1, Ordering::Release);
-            }
-            st.probes.fetch_add(1, Ordering::Release);
+            st.record(excluded);
         }
     }
 
     pub fn probes(&self, root: usize) -> usize {
-        self.columns
-            .get(root)
-            .map_or(0, |st| st.probes.load(Ordering::Acquire))
+        self.columns.get(root).map_or(0, AtomicProbeBailout::probes)
     }
 
     pub fn pruned(&self, root: usize) -> usize {
-        self.columns
-            .get(root)
-            .map_or(0, |st| st.pruned.load(Ordering::Acquire))
+        self.columns.get(root).map_or(0, AtomicProbeBailout::pruned)
     }
 }
 

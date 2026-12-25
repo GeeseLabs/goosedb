@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use exn::Result;
-use goose_format::predicate::EarlyPredicate;
+use goose_function::predicate::EarlyPredicate;
 #[cfg(feature = "test-utils")]
 use goose_ir::Schema;
 

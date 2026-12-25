@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use goose_parquet::stats::ColumnStats;
-pub use goose_parquet::stats::can_prune_with_filters;
-pub(crate) use goose_parquet::stats::can_prune_with_stats;
-pub(crate) use goose_parquet::stats::integer_domain_span;
-pub(crate) use goose_parquet::stats::planning_stats;
+pub use goose_function::stats::ColumnStats;
+pub use goose_function::stats::can_prune_with_filters;
+pub(crate) use goose_function::stats::can_prune_with_stats;
+pub(crate) use goose_function::stats::integer_domain_span;
+pub(crate) use goose_function::stats::planning_stats;
 
 /// Accumulates [`goose_vector::TableSource::estimated_key_spread`] over storage units.
 #[derive(Default)]

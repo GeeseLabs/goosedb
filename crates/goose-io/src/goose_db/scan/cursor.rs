@@ -44,7 +44,7 @@ pub mod aggregate {
     use crate::goose_db::paged::PageEncoding;
     use crate::goose_db::paged::PageEntry;
     use crate::goose_db::paged::PageMinMax;
-    use crate::goose_db::paged::V2StripeDecomp;
+    use crate::goose_db::paged::StripeDecomp;
     use crate::goose_db::scan::GoosePushedAggPlan;
 
     pub const WIDE_DECIMAL_RADIX: i128 = 10_000_000_000_000_000_000;
@@ -223,7 +223,9 @@ pub mod aggregate {
         let value = match op {
             ScanAggOp::MinCol { .. } => min,
             ScanAggOp::MaxCol { .. } => max,
-            ScanAggOp::SumCol { .. } if entry.encoding == PageEncoding::Constant && min == max => {
+            ScanAggOp::SumCol { .. }
+                if entry.encoding() == PageEncoding::Constant && min == max =>
+            {
                 min.checked_mul(i128::from(n))?
             }
             _ => return None,
@@ -268,7 +270,7 @@ pub mod aggregate {
                 .scratch_pool
                 .lock()
                 .pop()
-                .unwrap_or_else(|| (PageDecodeScratch::new(), V2StripeDecomp::new()));
+                .unwrap_or_else(|| (PageDecodeScratch::new(), StripeDecomp::new()));
 
             let active_pages = std::mem::take(&mut self.active_pages);
             for (slot, (p_idx, sel, mut decoded_cols)) in active_pages.into_iter().enumerate() {
@@ -685,7 +687,7 @@ use aggregate::build_empty_pushed_agg_batch;
 use bytes::Bytes;
 use exn::Result;
 use fastant::Instant;
-use goose_format::predicate::eval_early_predicates;
+use goose_function::predicate::eval_early_predicates;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
@@ -716,20 +718,22 @@ use super::prefetch::verified_page_dict_mask;
 use super::prefetch::wanted_page_dict_mask;
 use crate::IoError;
 use crate::goose_db::fsst::FsstTable;
+use crate::goose_db::paged::ColumnDecodeContext;
 use crate::goose_db::paged::PageCodec;
 use crate::goose_db::paged::PageDecodeScratch;
+use crate::goose_db::paged::PageDecompressor;
 use crate::goose_db::paged::PageEncoding;
 use crate::goose_db::paged::PageIndex;
+use crate::goose_db::paged::PagePredicates;
 use crate::goose_db::paged::SharedDict;
-use crate::goose_db::paged::V2PageDecompressor;
-use crate::goose_db::paged::V2StripeDecomp;
+use crate::goose_db::paged::StripeDecomp;
 use crate::goose_db::paged::decode_dict_vector;
+use crate::goose_db::paged::decode_page;
+use crate::goose_db::paged::decode_page_selected;
+use crate::goose_db::paged::decode_plain_bytes_owned;
 use crate::goose_db::paged::decode_sub_block_raw;
-use crate::goose_db::paged::decode_v2_page;
-use crate::goose_db::paged::decode_v2_page_selected;
-use crate::goose_db::paged::decode_v2_plain_bytes_owned;
-use crate::goose_db::paged::decode_v2_sub_blocks;
-use crate::goose_db::paged::eval_v2_page_predicates;
+use crate::goose_db::paged::decode_sub_blocks;
+use crate::goose_db::paged::eval_page_predicates;
 use crate::goose_db::paged::page_pruned_by_predicates;
 use crate::goose_db::paged::precompute_dict_pred_mask;
 use crate::goose_db::root::LocationReader;
@@ -864,7 +868,7 @@ const MIN_CACHED_DICT_BYTES: usize = 4096;
 
 struct V2ColMeta {
     shared: Arc<SharedColMeta>,
-    decomp: V2PageDecompressor,
+    decomp: PageDecompressor,
     prefetched_data: Option<Bytes>,
     narrow_dict: Option<SharedDict>,
 }
@@ -1372,7 +1376,7 @@ impl GooseMorselCursor {
                 }
                 if let Some(shared) = &guard[i] {
                     let shared = Arc::clone(shared);
-                    let decomp = V2PageDecompressor::new(shared.raw_zdict.as_deref())?;
+                    let decomp = PageDecompressor::new(shared.raw_zdict.as_deref())?;
                     let prefetched_data = shared.prefetched_data.clone().or_else(|| {
                         let slice = self.get_prefetched_slice(i)?;
                         let dl = usize::try_from(self.columns[i].paged.data_len).ok()?;
@@ -1523,7 +1527,7 @@ impl GooseMorselCursor {
             Some(bytes) => Some(Arc::new(FsstTable::deserialize(bytes)?)),
             None => None,
         };
-        let decomp = V2PageDecompressor::new(zdict_bytes.as_deref())?;
+        let decomp = PageDecompressor::new(zdict_bytes.as_deref())?;
         let shared = Arc::new(SharedColMeta {
             index,
             dict,
@@ -1682,7 +1686,7 @@ impl GooseMorselCursor {
             for (entry_idx, stage) in self.stages.iter().enumerate() {
                 if let Some(meta) = &self.col_metas[stage.local_col] {
                     let page = &meta.shared.index.pages[p_idx];
-                    let no_selected_code = page.encoding == PageEncoding::DictBitPack
+                    let no_selected_code = page.encoding() == PageEncoding::DictBitPack
                         && self.pred_dict_pages[entry_idx]
                             .as_ref()
                             .is_some_and(|pages| !pages[p_idx]);
@@ -1753,7 +1757,7 @@ impl GooseMorselCursor {
         p_idx: usize,
         sparse_indices: Option<&[u32]>,
         scratch: &mut PageDecodeScratch,
-        decomp_ctx: &mut V2StripeDecomp,
+        decomp_ctx: &mut StripeDecomp,
     ) -> Result<Vector, IoError> {
         let decode_field = self.decode_field_for(col_idx);
         let orig_nullable = self.morsel.schema.field(col_idx).nullable;
@@ -1780,31 +1784,22 @@ impl GooseMorselCursor {
         let entry = &meta.shared.index.pages[p_idx];
         let narrow_flag = meta.shared.narrow_decimal_i64
             && matches!(decode_field.data_type, DataType::Decimal(..));
+        let decode_ctx = ColumnDecodeContext {
+            field: &decode_field,
+            narrow_decimal_i64: narrow_flag,
+            dict: payload_dict,
+            fsst: meta.shared.fsst.as_deref(),
+        };
         let vec = match &self.payload_raw[col_idx]
             .as_ref()
             .expect("loaded payload slots")[slot]
         {
             PayloadSlotData::Decompressed(raw) => {
                 let vec = match sparse_indices {
-                    Some(active_rows) => decode_v2_page_selected(
-                        raw,
-                        entry,
-                        &decode_field,
-                        narrow_flag,
-                        payload_dict,
-                        meta.shared.fsst.as_deref(),
-                        active_rows,
-                        scratch,
-                    )?,
-                    None => decode_v2_page(
-                        raw,
-                        entry,
-                        &decode_field,
-                        narrow_flag,
-                        payload_dict,
-                        meta.shared.fsst.as_deref(),
-                        scratch,
-                    )?,
+                    Some(active_rows) => {
+                        decode_page_selected(raw, entry, decode_ctx, active_rows, scratch)?
+                    }
+                    None => decode_page(raw, entry, decode_ctx, scratch)?,
                 };
                 reject_unexpected_nulls(&vec, orig_nullable)?;
                 vec
@@ -1813,8 +1808,8 @@ impl GooseMorselCursor {
                 if crc32fast::hash(bytes) != entry.crc32 {
                     exn::bail!(IoError::data_corruption("Invalid Goose page checksum"));
                 }
-                let vec = if entry.encoding == PageEncoding::SubBlocks {
-                    let full = decode_v2_sub_blocks(
+                let vec = if entry.encoding() == PageEncoding::SubBlocks {
+                    let full = decode_sub_blocks(
                         bytes,
                         entry,
                         &decode_field,
@@ -1830,30 +1825,21 @@ impl GooseMorselCursor {
                     let raw = meta.decomp.decompress(
                         bytes,
                         entry.uncompressed_len as usize,
-                        entry.codec,
+                        entry.codec(),
                         decomp_ctx,
                     )?;
-                    decode_v2_page_selected(
-                        raw,
-                        entry,
-                        &decode_field,
-                        narrow_flag,
-                        payload_dict,
-                        meta.shared.fsst.as_deref(),
-                        active_rows,
-                        scratch,
-                    )?
-                } else if entry.encoding == PageEncoding::Plain
+                    decode_page_selected(raw, entry, decode_ctx, active_rows, scratch)?
+                } else if entry.encoding() == PageEncoding::Plain
                     && matches!(decode_field.data_type, DataType::Utf8 | DataType::Binary)
-                    && entry.codec != PageCodec::None
+                    && entry.codec() != PageCodec::None
                 {
                     let owned = meta.decomp.decompress_owned(
                         bytes,
                         entry.uncompressed_len as usize,
-                        entry.codec,
+                        entry.codec(),
                         decomp_ctx,
                     )?;
-                    decode_v2_plain_bytes_owned(
+                    decode_plain_bytes_owned(
                         owned,
                         entry.num_rows as usize,
                         &decode_field.data_type,
@@ -1863,26 +1849,19 @@ impl GooseMorselCursor {
                     let raw = meta.decomp.decompress(
                         bytes,
                         entry.uncompressed_len as usize,
-                        entry.codec,
+                        entry.codec(),
                         decomp_ctx,
                     )?;
-                    decode_v2_page(
-                        raw,
-                        entry,
-                        &decode_field,
-                        narrow_flag,
-                        payload_dict,
-                        meta.shared.fsst.as_deref(),
-                        scratch,
-                    )?
+                    decode_page(raw, entry, decode_ctx, scratch)?
                 };
                 reject_unexpected_nulls(&vec, orig_nullable)?;
                 vec
             }
             PayloadSlotData::SubBlocks(sb_bytes) => {
                 let mut sb_iter = sb_bytes.iter().peekable();
-                let mut parts = Vec::with_capacity(entry.sub_blocks.len());
-                for (sb_idx, sb) in entry.sub_blocks.iter().enumerate() {
+                let sub_blocks = entry.sub_blocks();
+                let mut parts = Vec::with_capacity(sub_blocks.len());
+                for (sb_idx, sb) in sub_blocks.iter().enumerate() {
                     if let Some((_, bytes)) = sb_iter.next_if(|&&(idx, _)| idx == sb_idx) {
                         let part = decode_sub_block_raw(
                             bytes,
@@ -2121,7 +2100,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                             let before = self.active_pages.len();
                             self.active_pages.retain(|(p_idx, _, _)| {
                                 let entry = &pages[*p_idx];
-                                entry.encoding != PageEncoding::DictBitPack
+                                entry.encoding() != PageEncoding::DictBitPack
                                     && entry.null_count < entry.num_rows
                             });
                             self.morsel.source_ctx.scan_metrics.pruned_pages.fetch_add(
@@ -2210,9 +2189,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 .scratch_pool
                                 .lock()
                                 .pop()
-                                .unwrap_or_else(|| {
-                                    (PageDecodeScratch::new(), V2StripeDecomp::new())
-                                });
+                                .unwrap_or_else(|| (PageDecodeScratch::new(), StripeDecomp::new()));
 
                             let field = self.morsel.schema.field(col_idx).clone();
                             let need_out = self.output_needed_set[col_idx]
@@ -2266,10 +2243,10 @@ impl MorselBatchCursor for GooseMorselCursor {
                                             "Invalid Goose page checksum"
                                         ));
                                     }
-                                    let (sel, opt_vec) = if entry.encoding
+                                    let (sel, opt_vec) = if entry.encoding()
                                         == PageEncoding::SubBlocks
                                     {
-                                        let vec = decode_v2_sub_blocks(
+                                        let vec = decode_sub_blocks(
                                             &bytes,
                                             entry,
                                             &field,
@@ -2291,7 +2268,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                         let raw = meta.decomp.decompress(
                                             &bytes,
                                             entry.uncompressed_len as usize,
-                                            entry.codec,
+                                            entry.codec(),
                                             &mut pooled.1,
                                         )?;
                                         let eff_dict = meta
@@ -2299,21 +2276,26 @@ impl MorselBatchCursor for GooseMorselCursor {
                                             .dict
                                             .as_ref()
                                             .filter(|dv| dv.data_type() == field.data_type);
-                                        let (sel, opt_vec) = eval_v2_page_predicates(
+                                        let decode_ctx = ColumnDecodeContext {
+                                            field: &field,
+                                            narrow_decimal_i64: meta.shared.narrow_decimal_i64,
+                                            dict: eff_dict,
+                                            fsst: meta.shared.fsst.as_deref(),
+                                        };
+                                        let (sel, opt_vec) = eval_page_predicates(
                                             raw,
                                             entry,
-                                            &field,
-                                            meta.shared.narrow_decimal_i64,
-                                            eff_dict,
-                                            dict_mask.as_deref(),
-                                            meta.shared.fsst.as_deref(),
-                                            &preds,
-                                            cur_sel.as_ref(),
-                                            need_out,
+                                            decode_ctx,
+                                            PagePredicates {
+                                                preds: &preds,
+                                                dict_match_mask: dict_mask.as_deref(),
+                                                initial_active: cur_sel.as_ref(),
+                                                need_output_vector: need_out,
+                                            },
                                             &mut pooled.0,
                                         )?;
                                         if retain && sel.active_count() > 0 {
-                                            let kept = if entry.codec == PageCodec::None {
+                                            let kept = if entry.codec() == PageCodec::None {
                                                 bytes.clone()
                                             } else {
                                                 Bytes::copy_from_slice(raw)
@@ -2479,7 +2461,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                             slots.push(PayloadSlotData::FullPage(Bytes::new()));
                                             continue;
                                         }
-                                        let use_selective_sb = e.encoding
+                                        let use_selective_sb = e.encoding()
                                             == PageEncoding::SubBlocks
                                             && sel.as_ref().is_some_and(|s| {
                                                 s.active_count() < e.num_rows as usize
@@ -2487,7 +2469,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                         if use_selective_sb {
                                             let s = sel.as_ref().expect("selective sub-blocks");
                                             let mut sb_row_start = 0usize;
-                                            for (sb_idx, sb) in e.sub_blocks.iter().enumerate() {
+                                            for (sb_idx, sb) in e.sub_blocks().iter().enumerate() {
                                                 let sb_rows = sb.num_rows as usize;
                                                 let any_hit = (sb_row_start
                                                     ..sb_row_start + sb_rows)
@@ -2633,7 +2615,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                         .scratch_pool
                         .lock()
                         .pop()
-                        .unwrap_or_else(|| (PageDecodeScratch::new(), V2StripeDecomp::new()));
+                        .unwrap_or_else(|| (PageDecodeScratch::new(), StripeDecomp::new()));
 
                     while slot_cursor < self.active_pages.len() {
                         let slot = slot_cursor;

@@ -22,11 +22,11 @@ use goose_ir::BinaryOp;
 use goose_ir::ScalarValue;
 use goose_parquet::filter::FilterStage;
 use goose_parquet::filter::defer_sparse_stage;
-use goose_parquet::filter::estimate_cmp_rg_selectivity;
-use goose_parquet::filter::estimate_rf_rg_selectivity;
 use goose_parquet::filter::is_unprojected_advisory_stage;
 use goose_parquet::filter::reorder_stages_with_feedback;
 use goose_parquet::filter::scan_runtime_filters;
+use goose_parquet::test_utils::estimate_cmp_rg_selectivity;
+use goose_parquet::test_utils::estimate_rf_rg_selectivity;
 
 #[test]
 fn stage_rows_bound_unloaded_files_only_with_recorded_counts() {

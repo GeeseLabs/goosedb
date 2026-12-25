@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use exn::Result;
-use goose_format::predicate::EarlyPredicate;
+use goose_function::predicate::EarlyPredicate;
 use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::IoMorsel;
@@ -45,7 +45,7 @@ use super::prefetch::check_coalesce_whole_col;
 use super::prefetch::estimate_col_selectivity;
 use super::with_goose_delete_positions;
 use crate::IoError;
-use crate::goose_db::paged::V2_PAGE_ROWS;
+use crate::goose_db::paged::PAGE_ROWS;
 use crate::goose_db::root::LocationReader;
 use crate::goose_db::skip_index::bloom_can_prune;
 use crate::goose_db::skip_index::bloom_excludes;
@@ -130,7 +130,7 @@ impl TableSource for GooseTableSource {
                     .ok()?
                     .stats(&self.schema.field(index).data_type)
                     .ok()?;
-                spread.add(sv.num_rows(), &crate::goose_db::to_io_column_stats(stats))?;
+                spread.add(sv.num_rows(), &stats)?;
             }
         }
         spread.finish()
@@ -149,13 +149,13 @@ impl TableSource for GooseTableSource {
             fp.u64(sum.storage_bytes);
             fp.u64(sum.logical_bytes);
             fp.u64(sum.null_count);
-            if let Some(min) = &sum.min {
+            if let Some(min) = sum.min_value() {
                 fp.u64(1);
                 fp.str(&format!("{min:?}"));
             } else {
                 fp.u64(0);
             }
-            if let Some(max) = &sum.max {
+            if let Some(max) = sum.max_value() {
                 fp.u64(1);
                 fp.str(&format!("{max:?}"));
             } else {
@@ -232,8 +232,8 @@ impl TableSource for GooseTableSource {
                 let mut stats = crate::stats::planning_stats(std::iter::once(Some((
                     self.total_rows,
                     crate::stats::ColumnStats {
-                        min: sum.min.clone(),
-                        max: sum.max.clone(),
+                        min: sum.min_value().cloned(),
+                        max: sum.max_value().cloned(),
                         null_count: Some(sum.null_count),
                         nan_count: None,
                     },
@@ -777,7 +777,7 @@ impl GooseTableSource {
             }
         }
         let page_count = page_count?;
-        let page_rows = self.write_options.page_rows.unwrap_or(V2_PAGE_ROWS);
+        let page_rows = self.write_options.page_rows.unwrap_or(PAGE_ROWS);
         if page_rows == 0 || gm.num_rows.div_ceil(page_rows) != page_count {
             return None;
         }
@@ -895,18 +895,7 @@ impl GooseTableSource {
             &self.schema,
             runtime_filters,
             &eligible,
-        )
-        .into_iter()
-        .map(|(index, preds)| {
-            (
-                index,
-                preds
-                    .into_iter()
-                    .map(crate::goose_db::to_format_predicate)
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect::<Vec<_>>();
+        );
         let projection = projection
             .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..self.schema.len()).collect());

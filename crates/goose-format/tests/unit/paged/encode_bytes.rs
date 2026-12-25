@@ -16,26 +16,27 @@ mod tests {
     use std::io::Cursor;
 
     use goose_format::catalog::EncoderProfile;
-    use goose_format::codec::CodecChoice;
-    use goose_format::codec::DEFAULT_ZSTD_LEVEL;
-    use goose_format::encoding::EncodingChoice;
     use goose_format::fsst::FsstTable;
+    use goose_format::paged::ColumnDecodeContext;
+    use goose_format::paged::PAGE_ROWS;
     use goose_format::paged::PageCodec;
     use goose_format::paged::PageDecodeScratch;
+    use goose_format::paged::PageDecompressor;
     use goose_format::paged::PageEncoding;
     use goose_format::paged::PageEntry;
     use goose_format::paged::PageIndex;
+    use goose_format::paged::PagePredicates;
     use goose_format::paged::SharedDict;
-    use goose_format::paged::V2_PAGE_ROWS;
-    use goose_format::paged::V2PageDecompressor;
-    use goose_format::paged::V2StripeDecomp;
+    use goose_format::paged::StripeDecomp;
     use goose_format::paged::decode_dict_vector;
-    use goose_format::paged::decode_v2_page;
-    use goose_format::paged::eval_v2_page_predicates;
+    use goose_format::paged::decode_page;
+    use goose_format::paged::eval_page_predicates;
     use goose_format::paged::precompute_dict_pred_mask;
-    use goose_format::predicate::EarlyPredicate;
     use goose_format::skip_index::pages_with_selected_codes;
     use goose_format::stripe::DistinctCount;
+    use goose_format::test_utils::CodecChoice;
+    use goose_format::test_utils::DEFAULT_ZSTD_LEVEL;
+    use goose_format::test_utils::EncodingChoice;
     use goose_format::test_utils::PagedColumnWriteResult;
     use goose_format::test_utils::WriteColOpts;
     use goose_format::test_utils::compress_page;
@@ -46,6 +47,7 @@ mod tests {
     use goose_format::test_utils::sample_page_ranges;
     use goose_format::test_utils::spread_sample_too_distinct;
     use goose_format::test_utils::write_bytes_column;
+    use goose_function::predicate::EarlyPredicate;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
     use goose_ir::Field;
@@ -85,8 +87,8 @@ mod tests {
         fn raw_pages(&self) -> Vec<(PageEntry, Vec<u8>)> {
             let meta = &self.result.meta;
             let zstd_dict = meta.zstd_dict.as_ref().map(|s| self.span(s));
-            let mut decomp = V2PageDecompressor::new(zstd_dict).unwrap();
-            let mut ctx = V2StripeDecomp::new();
+            let mut decomp = PageDecompressor::new(zstd_dict).unwrap();
+            let mut ctx = StripeDecomp::new();
             self.pages()
                 .into_iter()
                 .map(|entry| {
@@ -97,7 +99,7 @@ mod tests {
                         .decompress(
                             stored,
                             entry.uncompressed_len as usize,
-                            entry.codec,
+                            entry.codec(),
                             &mut ctx,
                         )
                         .unwrap()
@@ -113,18 +115,15 @@ mod tests {
             let dict = self.dict().map(SharedDict::from_vector);
             let fsst = self.fsst();
             let mut scratch = PageDecodeScratch::new();
+            let ctx = ColumnDecodeContext {
+                field: &field,
+                narrow_decimal_i64: false,
+                dict: dict.as_ref(),
+                fsst: fsst.as_ref(),
+            };
             let mut rows = Vec::new();
             for (entry, raw) in self.raw_pages() {
-                let page = decode_v2_page(
-                    &raw,
-                    &entry,
-                    &field,
-                    false,
-                    dict.as_ref(),
-                    fsst.as_ref(),
-                    &mut scratch,
-                )
-                .unwrap();
+                let page = decode_page(&raw, &entry, ctx, &mut scratch).unwrap();
                 rows.extend((0..page.len()).map(|r| match page.get_scalar(r) {
                     ScalarValue::Utf8(s) => s.into_bytes(),
                     ScalarValue::Binary(b) => b,
@@ -138,8 +137,8 @@ mod tests {
         fn page_kinds(&self) -> Vec<(PageEncoding, PageCodec)> {
             let mut kinds = Vec::new();
             for p in self.pages() {
-                if !kinds.contains(&(p.encoding, p.codec)) {
-                    kinds.push((p.encoding, p.codec));
+                if !kinds.contains(&(p.encoding(), p.codec())) {
+                    kinds.push((p.encoding(), p.codec()));
                 }
             }
             kinds
@@ -292,7 +291,7 @@ mod tests {
         let rows: Vec<String> = (0..65_536)
             .map(|i| names[(i * 37) % 10_000].clone())
             .collect();
-        let written = write_utf8(&rows, V2_PAGE_ROWS);
+        let written = write_utf8(&rows, PAGE_ROWS);
         assert_eq!(
             written.page_kinds(),
             [(PageEncoding::DictBitPack, PageCodec::None)]
@@ -327,7 +326,7 @@ mod tests {
             None
         ));
 
-        let written = write_utf8(&mid, V2_PAGE_ROWS);
+        let written = write_utf8(&mid, PAGE_ROWS);
         assert_eq!(
             written.page_kinds(),
             [(PageEncoding::DictBitPack, PageCodec::None)]
@@ -338,7 +337,7 @@ mod tests {
         );
         assert_eq!(written.rows(), bytes_of(&mid));
 
-        let written = write_utf8(&unique, V2_PAGE_ROWS);
+        let written = write_utf8(&unique, PAGE_ROWS);
         assert!(written.result.meta.dict.is_none());
         assert_eq!(written.rows(), bytes_of(&unique));
     }
@@ -358,7 +357,7 @@ mod tests {
         let clustered: Vec<String> = (0..ROWS).map(|i| value(i * DISTINCT / ROWS)).collect();
 
         for rows in [&shuffled, &clustered] {
-            let written = write_utf8(rows, V2_PAGE_ROWS);
+            let written = write_utf8(rows, PAGE_ROWS);
             assert_eq!(
                 written.page_kinds(),
                 [(PageEncoding::DictBitPack, PageCodec::None)]
@@ -371,15 +370,15 @@ mod tests {
             );
             assert_eq!(written.rows(), bytes_of(rows));
             // 16 pages need two bitmap bytes per row, so 12,000 codes share 2,048 buckets.
-            let masks = written.result.meta.page_dict_masks.clone().unwrap();
+            let masks = written.result.page_dict_masks.clone().unwrap();
             assert_eq!(masks.len(), 2_048 * 2);
         }
 
         // In clustered data the bucketed bitmap skips most pages for an equality predicate and
         // never skips a page holding the value.
-        let written = write_utf8(&clustered, V2_PAGE_ROWS);
+        let written = write_utf8(&clustered, PAGE_ROWS);
         let dict = written.dict().unwrap();
-        let masks = written.result.meta.page_dict_masks.clone().unwrap();
+        let masks = written.result.page_dict_masks.clone().unwrap();
         for k in (0..DISTINCT).step_by(331) {
             let target = value(k);
             let pred = EarlyPredicate::Cmp {
@@ -390,7 +389,7 @@ mod tests {
             let pages = pages_with_selected_codes(&masks, &selected, 16).unwrap();
             for (row, s) in clustered.iter().enumerate() {
                 if *s == target {
-                    assert!(pages[row / V2_PAGE_ROWS], "{target} row {row}");
+                    assert!(pages[row / PAGE_ROWS], "{target} row {row}");
                 }
             }
             let read = pages.iter().filter(|&&p| p).count();
@@ -404,9 +403,9 @@ mod tests {
             let values: Vec<String> = (0..rows)
                 .map(|i| format!("{:016x}", (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)))
                 .collect();
-            let written = write_utf8(&values, V2_PAGE_ROWS);
+            let written = write_utf8(&values, PAGE_ROWS);
             assert!(written.result.meta.dict.is_none(), "{rows}");
-            assert!(written.result.meta.page_dict_masks.is_none(), "{rows}");
+            assert!(written.result.page_dict_masks.is_none(), "{rows}");
             assert_eq!(written.rows(), bytes_of(&values));
         }
     }
@@ -433,7 +432,7 @@ mod tests {
 
         // Zstd shrinks the sampled pages more than 3.125x, which used to rule out FSST.
         let (mut plain, mut zstd) = (0usize, 0usize);
-        for (st, ln) in sample_page_ranges(rows.len(), V2_PAGE_ROWS) {
+        for (st, ln) in sample_page_ranges(rows.len(), PAGE_ROWS) {
             let mut buf = Vec::new();
             encode_plain_page(st, ln, None, &|i| Some(rows[i].as_bytes()), &mut buf);
             plain += buf.len();
@@ -443,7 +442,7 @@ mod tests {
         }
         assert!(zstd * 100 < plain * 32, "zstd {zstd} of plain {plain}");
 
-        let written = write_utf8(&rows, V2_PAGE_ROWS);
+        let written = write_utf8(&rows, PAGE_ROWS);
         assert_eq!(
             written.page_kinds(),
             [(PageEncoding::Fsst, PageCodec::None)]
@@ -469,22 +468,23 @@ mod tests {
         ];
         for (pred, needle) in &preds {
             let mut matched = Vec::new();
+            let decode_ctx = ColumnDecodeContext {
+                field: &field,
+                narrow_decimal_i64: false,
+                dict: None,
+                fsst: Some(&tbl),
+            };
+            let page_preds = PagePredicates {
+                preds: std::slice::from_ref(pred),
+                dict_match_mask: None,
+                initial_active: None,
+                need_output_vector: false,
+            };
             for (page, (entry, raw)) in written.raw_pages().into_iter().enumerate() {
-                let (sel, _) = eval_v2_page_predicates(
-                    &raw,
-                    &entry,
-                    &field,
-                    false,
-                    None,
-                    None,
-                    Some(&tbl),
-                    std::slice::from_ref(pred),
-                    None,
-                    false,
-                    &mut scratch,
-                )
-                .unwrap();
-                let base = page * V2_PAGE_ROWS;
+                let (sel, _) =
+                    eval_page_predicates(&raw, &entry, decode_ctx, page_preds, &mut scratch)
+                        .unwrap();
+                let base = page * PAGE_ROWS;
                 matched.extend(
                     (0..entry.num_rows as usize)
                         .filter(|&r| sel.is_selected(r))
@@ -557,17 +557,17 @@ mod tests {
         let entry = written
             .pages()
             .into_iter()
-            .find(|p| p.codec == PageCodec::ZstdDict)
+            .find(|p| p.codec() == PageCodec::ZstdDict)
             .unwrap();
         let start = (meta.data_offset + u64::from(entry.rel_offset)) as usize;
         let stored = &written.bytes[start..start + entry.compressed_len as usize];
-        let err = V2PageDecompressor::new(None)
+        let err = PageDecompressor::new(None)
             .unwrap()
             .decompress(
                 stored,
                 entry.uncompressed_len as usize,
-                entry.codec,
-                &mut V2StripeDecomp::new(),
+                entry.codec(),
+                &mut StripeDecomp::new(),
             )
             .err()
             .unwrap();
@@ -605,7 +605,7 @@ mod tests {
             .collect();
         const METHODS: [&str; 4] = ["GET", "GET", "POST", "PUT"];
         const STATUS: [u16; 5] = [200, 200, 200, 304, 404];
-        let rows: Vec<String> = (0..16 * V2_PAGE_ROWS)
+        let rows: Vec<String> = (0..16 * PAGE_ROWS)
             .map(|_| {
                 let r = xorshift(&mut state);
                 format!(
@@ -620,7 +620,7 @@ mod tests {
             })
             .collect();
 
-        let written = write_utf8(&rows, V2_PAGE_ROWS);
+        let written = write_utf8(&rows, PAGE_ROWS);
         let meta = &written.result.meta;
         assert!(meta.fsst.is_none() && meta.dict.is_none());
         assert!(
@@ -633,14 +633,8 @@ mod tests {
         // The pages and their dictionary take under 95% of per-page Zstd of the same rows.
         let mut zstd_bytes = 0usize;
         let mut buf = Vec::new();
-        for st in (0..rows.len()).step_by(V2_PAGE_ROWS) {
-            encode_plain_page(
-                st,
-                V2_PAGE_ROWS,
-                None,
-                &|i| Some(rows[i].as_bytes()),
-                &mut buf,
-            );
+        for st in (0..rows.len()).step_by(PAGE_ROWS) {
+            encode_plain_page(st, PAGE_ROWS, None, &|i| Some(rows[i].as_bytes()), &mut buf);
             zstd_bytes += compress_page(&buf, PageCodec::Zstd, DEFAULT_ZSTD_LEVEL, None)
                 .unwrap()
                 .len();
@@ -673,7 +667,7 @@ mod tests {
                 row
             })
             .collect();
-        let written = write_column(&rows, false, V2_PAGE_ROWS);
+        let written = write_column(&rows, false, PAGE_ROWS);
         assert!(written.result.meta.zstd_dict.is_none());
         assert_eq!(
             written.page_kinds(),

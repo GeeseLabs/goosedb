@@ -22,6 +22,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
+use bytes::Bytes;
 use exn::Result;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -31,73 +32,118 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
-use super::catalog::MergedColumnSummary;
 use super::catalog::OwnedTableEntry;
-use super::codec::CodecChoice;
+use super::encoding::CodecChoice;
 use super::encoding::EncodingChoice;
 use super::encoding::fixed_bytes;
 use super::encoding::lane_payload;
 use super::io_error;
 use super::paged::PagedColumnMeta;
+use super::paged::write_block_span;
 use super::paged::write_paged_column;
 use super::schema::TableHll;
 use crate::EncoderProfile;
 use crate::IoError;
-use crate::catalog::Extensions;
-use crate::schema::PhysicalType;
 
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-#[rkyv(derive(Debug))]
-pub struct ScalarPool {
-    pub offsets: Vec<u32>,
-    pub data: Vec<u8>,
+pub(crate) mod internal_types {
+    use std::collections::BTreeMap;
+
+    use super::BlockSpan;
+    use super::ColumnChunkMeta;
+    use crate::EncoderProfile;
+    use crate::catalog::Extensions;
+    use crate::encoding::CodecChoice;
+    use crate::encoding::EncodingChoice;
+    use crate::schema::PhysicalType;
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    #[rkyv(derive(Debug))]
+    pub struct ScalarPool {
+        pub offsets: Vec<u32>,
+        pub data: Vec<u8>,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    #[rkyv(derive(Debug))]
+    pub struct IndexedBlockSpan {
+        pub chunk_idx: u32,
+        pub span: BlockSpan,
+    }
+
+    /// Chunk vectors are column-major. Sparse spans are sorted by chunk index.
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    #[rkyv(derive(Debug))]
+    pub struct StripeBatch {
+        pub num_columns: u32,
+        pub stripe_ids: Vec<u64>,
+        pub stripe_rows: Vec<u64>,
+        pub uncompressed_len: Vec<u64>,
+        pub logical_bytes: Vec<u64>,
+        pub null_count: Vec<u64>,
+        pub distinct_kind: Vec<DistinctKind>,
+        pub distinct_value: Vec<u64>,
+        pub paged_data_offset: Vec<u64>,
+        pub paged_data_len: Vec<u64>,
+        pub paged_page_index: Vec<BlockSpan>,
+        pub paged_page_count: Vec<u32>,
+        pub paged_physical_type: Vec<PhysicalType>,
+        pub min_scalars: ScalarPool,
+        pub max_scalars: ScalarPool,
+        pub dict_spans: Vec<IndexedBlockSpan>,
+        pub fsst_spans: Vec<IndexedBlockSpan>,
+        pub zstd_dict_spans: Vec<IndexedBlockSpan>,
+        pub bloom_spans: Vec<IndexedBlockSpan>,
+        pub page_dict_mask_spans: Vec<IndexedBlockSpan>,
+        pub chunk_metadata: Vec<(u32, String, String)>,
+        pub extensions: Extensions,
+    }
+
+    #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+    #[rkyv(derive(Debug))]
+    pub enum DistinctKind {
+        Unknown,
+        Exact,
+        Approximate,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct StripeSizing {
+        pub target_stripe_bytes: usize,
+        pub target_column_chunk_bytes: usize,
+        pub(super) exact_rows: Option<usize>,
+    }
+
+    #[derive(Clone)]
+    pub struct StripeOptions {
+        pub profile: EncoderProfile,
+        pub codec: CodecChoice,
+        pub column_options: BTreeMap<String, (EncodingChoice, CodecChoice)>,
+        pub sizing: StripeSizing,
+        pub page_rows: usize,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct StripeMeta {
+        pub stripe_id: u64,
+        pub num_rows: u64,
+        pub columns: Vec<ColumnChunkMeta>,
+    }
 }
 
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-#[rkyv(derive(Debug))]
-pub struct IndexedBlockSpan {
-    pub chunk_idx: u32,
-    pub span: BlockSpan,
-}
-
-/// Chunk vectors are column-major. Sparse spans are sorted by chunk index.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-#[rkyv(derive(Debug))]
-pub struct StripeBatch {
-    pub num_columns: u32,
-    pub stripe_ids: Vec<u64>,
-    pub stripe_rows: Vec<u64>,
-    pub uncompressed_len: Vec<u64>,
-    pub logical_bytes: Vec<u64>,
-    pub null_count: Vec<u64>,
-    pub distinct_kind: Vec<DistinctKind>,
-    pub distinct_value: Vec<u64>,
-    pub paged_data_offset: Vec<u64>,
-    pub paged_data_len: Vec<u64>,
-    pub paged_page_index: Vec<BlockSpan>,
-    pub paged_page_count: Vec<u32>,
-    pub paged_physical_type: Vec<PhysicalType>,
-    pub min_scalars: ScalarPool,
-    pub max_scalars: ScalarPool,
-    pub dict_spans: Vec<IndexedBlockSpan>,
-    pub fsst_spans: Vec<IndexedBlockSpan>,
-    pub zstd_dict_spans: Vec<IndexedBlockSpan>,
-    pub bloom_spans: Vec<IndexedBlockSpan>,
-    pub page_dict_mask_spans: Vec<IndexedBlockSpan>,
-    pub chunk_metadata: Vec<(u32, String, String)>,
-    pub extensions: Extensions,
-}
-
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-#[rkyv(derive(Debug))]
-pub enum DistinctKind {
-    Unknown,
-    Exact,
-    Approximate,
-}
+pub(crate) use internal_types::ArchivedDistinctKind;
+pub(crate) use internal_types::ArchivedIndexedBlockSpan;
+pub(crate) use internal_types::ArchivedScalarPool;
+pub(crate) use internal_types::ArchivedStripeBatch;
+pub(crate) use internal_types::DistinctKind;
+pub(crate) use internal_types::IndexedBlockSpan;
+pub(crate) use internal_types::ScalarPool;
+pub(crate) use internal_types::StripeBatch;
+pub(crate) use internal_types::StripeMeta;
+pub(crate) use internal_types::StripeOptions;
+pub(crate) use internal_types::StripeSizing;
 
 impl ArchivedBlockSpan {
-    pub fn to_native(&self) -> BlockSpan {
+    pub(crate) fn to_native(&self) -> BlockSpan {
         BlockSpan {
             offset: self.offset.to_native(),
             compressed_len: self.compressed_len.to_native(),
@@ -108,7 +154,7 @@ impl ArchivedBlockSpan {
 }
 
 pub const READ_BATCH_ROWS: usize = 65_536;
-pub const MAX_STRIPE_ROWS: usize = 1_048_576;
+pub(crate) const MAX_STRIPE_ROWS: usize = 1_048_576;
 const STRIPE_ALIGNMENT: usize = 4096;
 const HARD_MAX_STRIPE_BYTES: usize = 64 << 20;
 /// Rows the writer sizes at once when no stripe boundary can fall among them, so buffering a
@@ -117,13 +163,6 @@ const SIZING_CHUNK_ROWS: usize = STRIPE_ALIGNMENT;
 /// Fewest stripe rows whose column chunks encode on parallel threads; smaller stripes encode
 /// faster than threads start.
 const MIN_PARALLEL_ENCODE_ROWS: usize = 4096;
-
-#[derive(Clone, Copy, Debug)]
-pub struct StripeSizing {
-    pub target_stripe_bytes: usize,
-    pub target_column_chunk_bytes: usize,
-    exact_rows: Option<usize>,
-}
 
 impl Default for StripeSizing {
     fn default() -> Self {
@@ -183,15 +222,6 @@ impl StripeSizing {
     }
 }
 
-#[derive(Clone)]
-pub struct StripeOptions {
-    pub profile: EncoderProfile,
-    pub codec: CodecChoice,
-    pub column_options: BTreeMap<String, (EncodingChoice, CodecChoice)>,
-    pub sizing: StripeSizing,
-    pub page_rows: usize,
-}
-
 impl Default for StripeOptions {
     fn default() -> Self {
         Self {
@@ -199,7 +229,7 @@ impl Default for StripeOptions {
             codec: CodecChoice::default(),
             column_options: BTreeMap::new(),
             sizing: StripeSizing::default(),
-            page_rows: super::paged::V2_PAGE_ROWS,
+            page_rows: super::paged::PAGE_ROWS,
         }
     }
 }
@@ -208,13 +238,6 @@ impl Default for StripeOptions {
 pub enum DistinctCount {
     Exact(u64),
     Approximate(u64),
-}
-
-#[derive(Clone, Debug)]
-pub struct StripeMeta {
-    pub stripe_id: u64,
-    pub num_rows: u64,
-    pub columns: Vec<ColumnChunkMeta>,
 }
 
 #[derive(Clone, Debug)]
@@ -310,7 +333,7 @@ impl Drop for EncodeThreads<'_> {
     }
 }
 
-pub fn write_stripe(
+pub(crate) fn write_stripe(
     out: &mut (impl Seek + Write),
     schema: &Schema,
     batch: &RowVector,
@@ -330,7 +353,7 @@ pub fn write_stripe(
 /// Bloom filters. With `threads > 1` the chunks encode concurrently into memory and each is
 /// written once it and every earlier chunk are ready, so the bytes match a sequential write and
 /// the first failing column, in column order, determines the error.
-pub fn write_stripe_with_threads(
+pub(crate) fn write_stripe_with_threads(
     out: &mut (impl Seek + Write),
     schema: &Schema,
     batch: &RowVector,
@@ -345,11 +368,13 @@ pub fn write_stripe_with_threads(
     }
     let mut columns = Vec::with_capacity(num_cols);
     let mut hlls = Vec::with_capacity(num_cols);
+    let mut pending_blooms: Vec<Option<Bytes>> = Vec::with_capacity(num_cols);
     if threads <= 1 || num_cols <= 1 {
         for (field, vector) in schema.fields.iter().zip(&batch.columns) {
-            let (column, hll) = encode_column(out, field, vector, options)?;
+            let (column, hll, bloom) = encode_column(out, field, vector, options)?;
             columns.push(column);
             hlls.push(hll);
+            pending_blooms.push(bloom);
         }
     } else {
         let next = AtomicUsize::new(0);
@@ -388,12 +413,13 @@ pub fn write_stripe_with_threads(
                 for (idx, res) in &rx {
                     ready[idx] = Some(res);
                     while let Some(res) = ready.get_mut(written).and_then(Option::take) {
-                        let (bytes, (mut column, hll)) = res?;
+                        let (bytes, (mut column, hll, bloom)) = res?;
                         let base = out.stream_position().map_err(io_error)?;
                         out.write_all(&bytes).map_err(io_error)?;
                         relocate(&mut column, base);
                         columns.push(column);
                         hlls.push(hll);
+                        pending_blooms.push(bloom);
                         written += 1;
                     }
                 }
@@ -410,9 +436,9 @@ pub fn write_stripe_with_threads(
     }
     // The stripe's Bloom filters follow its column chunks so planning can read them with one
     // request, and only when a predicate probes them.
-    for col in &mut columns {
-        if let Some(bytes) = col.paged.bloom_filter.take() {
-            col.bloom = Some(write_span(out, &bytes)?);
+    for (col, bloom) in columns.iter_mut().zip(pending_blooms) {
+        if let Some(bytes) = bloom {
+            col.bloom = Some(write_block_span(out, &bytes)?);
         }
     }
     Ok((
@@ -428,14 +454,14 @@ pub fn write_stripe_with_threads(
 /// Encodes one column chunk at the current position of `out`. Any page-level dictionary bitmap
 /// is written immediately after the column's `page_index` (outside the `[data .. page_index]`
 /// unfiltered whole-column span, yet adjacent to `[dict .. page_index]` so filtered scans fetch
-/// them in one range read with zero gap bridging). The chunk's Bloom filter stays in
-/// `paged.bloom_filter` until the stripe writes its filter region.
+/// them in one range read with zero gap bridging). The chunk's Bloom filter is returned to the
+/// caller so the stripe writes all filters together in its trailing filter region.
 fn encode_column(
     out: &mut (impl Seek + Write),
     field: &Field,
     vector: &Vector,
     options: &StripeOptions,
-) -> Result<(ColumnChunkMeta, Option<TableHll>), IoError> {
+) -> Result<(ColumnChunkMeta, Option<TableHll>, Option<Bytes>), IoError> {
     if vector.data_type() != field.data_type {
         exn::bail!(IoError::type_mismatch(format!(
             "Invalid type for Goose column '{}'",
@@ -456,11 +482,10 @@ fn encode_column(
         options.profile,
         options.page_rows,
     )?;
-    let mut paged = res.meta;
-    let page_dict_mask = paged
+    let page_dict_mask = res
         .page_dict_masks
-        .take()
-        .map(|bytes| write_span(out, &bytes))
+        .as_deref()
+        .map(|bytes| write_block_span(out, bytes))
         .transpose()?;
     let column = ColumnChunkMeta {
         uncompressed_len: res.uncompressed_len,
@@ -469,12 +494,12 @@ fn encode_column(
         distinct_count: res.distinct_count,
         min: res.min,
         max: res.max,
-        paged,
+        paged: res.meta,
         bloom: None,
         page_dict_mask,
         metadata: BTreeMap::new(),
     };
-    Ok((column, res.hll))
+    Ok((column, res.hll, res.bloom_filter))
 }
 
 /// Moves the spans of a chunk encoded at offset zero to start at `base`.
@@ -493,20 +518,6 @@ fn relocate(col: &mut ColumnChunkMeta, base: u64) {
     {
         span.offset += base;
     }
-}
-
-/// Appends `bytes` as one uncompressed checksummed block.
-fn write_span(out: &mut (impl Seek + Write), bytes: &[u8]) -> Result<BlockSpan, IoError> {
-    let offset = out.stream_position().map_err(io_error)?;
-    let len = u32::try_from(bytes.len())
-        .map_err(|_| IoError::overflow("Goose skip index exceeds 4 GiB"))?;
-    out.write_all(bytes).map_err(io_error)?;
-    Ok(BlockSpan {
-        offset,
-        compressed_len: len,
-        uncompressed_len: len,
-        crc32: crc32fast::hash(bytes),
-    })
 }
 
 /// Payload bytes of rows `start..end` of `vector` and whether any of them is NULL. Only
@@ -532,53 +543,6 @@ struct ColumnSize {
     has_nulls: bool,
 }
 
-/// Accumulates stripes during a write/append transaction and tracks delta summaries
-/// so append-only commits can emit delta rkyv without rewriting existing stripes.
-pub struct StripeDeltaCollector {
-    pub next_stripe_id: u64,
-    pub stripes: Vec<StripeMeta>,
-    pub summaries: Vec<MergedColumnSummary>,
-    pub added_rows: u64,
-    pub added_storage_bytes: u64,
-}
-
-impl StripeDeltaCollector {
-    pub fn new(start_stripe_id: u64, num_cols: usize) -> Self {
-        Self {
-            next_stripe_id: start_stripe_id,
-            stripes: Vec::new(),
-            summaries: vec![MergedColumnSummary::default(); num_cols],
-            added_rows: 0,
-            added_storage_bytes: 0,
-        }
-    }
-
-    pub fn push(
-        &mut self,
-        mut stripe: StripeMeta,
-        hlls: &[Option<TableHll>],
-    ) -> Result<(), IoError> {
-        stripe.stripe_id = self.next_stripe_id;
-        self.next_stripe_id = self
-            .next_stripe_id
-            .checked_add(1)
-            .ok_or_else(|| IoError::overflow("Goose stripe ID overflow"))?;
-        self.added_rows = self.added_rows.saturating_add(stripe.num_rows);
-        for (idx, col) in stripe.columns.iter().enumerate() {
-            self.added_storage_bytes = self.added_storage_bytes.saturating_add(col.storage_bytes());
-            if let Some(summary) = self.summaries.get_mut(idx) {
-                let regs = hlls
-                    .get(idx)
-                    .and_then(|o| o.as_ref())
-                    .map(|h| h.regs.as_slice());
-                summary.record_stripe_col(col, stripe.num_rows, regs);
-            }
-        }
-        self.stripes.push(stripe);
-        Ok(())
-    }
-}
-
 /// Checks whether a physical column vector type is compatible with a Goose table field.
 ///
 /// Mirrors physical-vs-logical decimal narrowing (`Int64` backing `Decimal(p <= 18, _)`)
@@ -590,7 +554,7 @@ fn column_type_compatible(actual: &DataType, dst: &Field) -> bool {
         || matches!((actual, &dst.data_type), (DataType::Int64, DataType::Decimal(p, _)) if *p <= 18)
 }
 
-pub struct StripeWriter {
+pub(crate) struct StripeWriter {
     schema: Arc<Schema>,
     pending: Vec<RowVector>,
     pending_rows: usize,
@@ -601,7 +565,7 @@ pub struct StripeWriter {
 }
 
 impl StripeWriter {
-    pub fn new(schema: &Schema, options: StripeOptions) -> Self {
+    pub(crate) fn new(schema: &Schema, options: StripeOptions) -> Self {
         Self {
             schema: Arc::new(schema.clone()),
             pending: Vec::new(),
@@ -613,49 +577,15 @@ impl StripeWriter {
     }
 
     /// Estimated size of the rows buffered for the next stripe.
-    pub fn pending_bytes(&self) -> usize {
+    pub(crate) fn pending_bytes(&self) -> usize {
         self.pending_bytes
     }
 
-    pub fn push_to_table(
+    pub(crate) fn push_to_table(
         &mut self,
         out: &mut (impl Seek + Write),
         table: &mut OwnedTableEntry,
         batch: &RowVector,
-    ) -> Result<(), IoError> {
-        self.push_with(out, batch, |stripe, hlls| table.push_stripe(stripe, hlls))
-    }
-
-    pub fn flush_to_table(
-        &mut self,
-        out: &mut (impl Seek + Write),
-        table: &mut OwnedTableEntry,
-    ) -> Result<(), IoError> {
-        self.flush_with(out, |stripe, hlls| table.push_stripe(stripe, hlls))
-    }
-
-    pub fn push_to_delta(
-        &mut self,
-        out: &mut (impl Seek + Write),
-        collector: &mut StripeDeltaCollector,
-        batch: &RowVector,
-    ) -> Result<(), IoError> {
-        self.push_with(out, batch, |stripe, hlls| collector.push(stripe, hlls))
-    }
-
-    pub fn flush_to_delta(
-        &mut self,
-        out: &mut (impl Seek + Write),
-        collector: &mut StripeDeltaCollector,
-    ) -> Result<(), IoError> {
-        self.flush_with(out, |stripe, hlls| collector.push(stripe, hlls))
-    }
-
-    fn push_with(
-        &mut self,
-        out: &mut (impl Seek + Write),
-        batch: &RowVector,
-        mut emit: impl FnMut(StripeMeta, &[Option<TableHll>]) -> Result<(), IoError>,
     ) -> Result<(), IoError> {
         if batch.columns.len() != self.schema.len()
             || batch
@@ -706,7 +636,7 @@ impl StripeWriter {
                     if row > start {
                         self.pending.push(batch.slice(start, row - start));
                     }
-                    self.flush_with(out, &mut emit)?;
+                    self.flush_to_table(out, table)?;
                     start = row;
                     break;
                 }
@@ -720,7 +650,7 @@ impl StripeWriter {
                     .should_flush(rows, total, largest_column)
                 {
                     self.pending.push(batch.slice(start, row - start));
-                    self.flush_with(out, &mut emit)?;
+                    self.flush_to_table(out, table)?;
                     start = row;
                     break;
                 }
@@ -765,16 +695,16 @@ impl StripeWriter {
         (total, largest_column)
     }
 
-    fn flush_with(
+    pub(crate) fn flush_to_table(
         &mut self,
         out: &mut (impl Seek + Write),
-        mut emit: impl FnMut(StripeMeta, &[Option<TableHll>]) -> Result<(), IoError>,
+        table: &mut OwnedTableEntry,
     ) -> Result<(), IoError> {
         if self.pending_rows > 0 {
             let batch = RowVector::concat(self.schema.clone(), &self.pending)
                 .map_err(IoError::from_vector)?;
             let (stripe, hlls) = write_stripe(out, &self.schema, &batch, &self.options)?;
-            emit(stripe, &hlls)?;
+            table.push_stripe(stripe, &hlls)?;
             self.pending.clear();
             self.pending_rows = 0;
             self.pending_bytes = 0;
@@ -786,7 +716,42 @@ impl StripeWriter {
 
 #[cfg(feature = "test-utils")]
 pub(crate) mod test_utils {
-    use super::*;
+    use std::io::Seek;
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+
+    use exn::Result;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_vector::RowVector;
+
+    pub use super::internal_types::StripeMeta;
+    pub use super::internal_types::StripeOptions;
+    pub use super::internal_types::StripeSizing;
+    use crate::IoError;
+    use crate::schema::TableHll;
+
+    pub const MAX_STRIPE_ROWS: usize = super::MAX_STRIPE_ROWS;
+
+    pub fn write_stripe(
+        out: &mut (impl Seek + Write),
+        schema: &Schema,
+        batch: &RowVector,
+        options: &StripeOptions,
+    ) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
+        super::write_stripe(out, schema, batch, options)
+    }
+
+    pub fn write_stripe_with_threads(
+        out: &mut (impl Seek + Write),
+        schema: &Schema,
+        batch: &RowVector,
+        options: &StripeOptions,
+        threads: usize,
+    ) -> Result<(StripeMeta, Vec<Option<TableHll>>), IoError> {
+        super::write_stripe_with_threads(out, schema, batch, options, threads)
+    }
 
     pub struct EncodeThreads<'a>(super::EncodeThreads<'a>);
 

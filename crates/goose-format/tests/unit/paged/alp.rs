@@ -13,7 +13,12 @@
 // limitations under the License.
 
 mod tests {
-    use goose_format::paged::alp::*;
+    use goose_format::test_utils::decode_alp_f32_selected;
+    use goose_format::test_utils::decode_alp_f32_to_buffer;
+    use goose_format::test_utils::decode_alp_f64_selected;
+    use goose_format::test_utils::decode_alp_f64_to_buffer;
+    use goose_format::test_utils::try_encode_alp_f32_body;
+    use goose_format::test_utils::try_encode_alp_f64_body;
     use goose_vector::Bitmap;
 
     const LANES: usize = 16;

@@ -16,7 +16,6 @@
 
 mod modern;
 mod tpch;
-mod tpch_queries;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -28,6 +27,7 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::Schema;
 use goose_ir::sample_bits;
+use goose_vector::AlignedBuffer;
 use goose_vector::CustomMorsel;
 use goose_vector::FlatVector;
 use goose_vector::IoError;
@@ -119,7 +119,7 @@ pub fn decode_stage_source(name: &str, payload: &[u8]) -> Result<Arc<dyn TableSo
 }
 
 pub const DEFAULT_SAMPLE_SEED: u64 = 0x5450_4348_3230_3236;
-pub const MAX_SAMPLE_SCALE_FACTOR: f64 = 1_000.0;
+const MAX_SAMPLE_SCALE_FACTOR: f64 = 1_000.0;
 const SAMPLE_URI_SCHEME: &str = "sample://";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,7 +177,7 @@ impl SampleDataset {
 
     fn queries(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Tpch => tpch_queries::QUERIES,
+            Self::Tpch => tpch::QUERIES,
             Self::Telemetry => modern::TELEMETRY_QUERIES,
             Self::Market => modern::MARKET_QUERIES,
         }
@@ -336,9 +336,46 @@ impl SampleMountSpec {
     }
 }
 
-fn random(seed: u64, table_tag: u64, row: u64, col_tag: u64) -> u64 {
+pub(crate) fn random(seed: u64, table_tag: u64, row: u64, col_tag: u64) -> u64 {
     let stream = sample_bits(seed ^ (table_tag << 32 | col_tag));
     sample_bits(stream.wrapping_add(row))
+}
+
+/// Scales a scale-factor-1 row count, keeping populated parent tables nonempty at every positive
+/// scale factor.
+pub(crate) fn scaled_rows(count_at_sf1: u64, sf: f64) -> u64 {
+    if sf == 0.0 {
+        0
+    } else {
+        ((count_at_sf1 as f64 * sf).round() as u64).max(1)
+    }
+}
+
+pub(crate) fn fixed_values<T: Copy + Default + Send + Sync + 'static>(
+    rows: std::ops::Range<u64>,
+    mut value: impl FnMut(u64) -> T,
+) -> AlignedBuffer<T> {
+    let mut out = MutableBuffer::with_capacity((rows.end - rows.start) as usize);
+    for row in rows {
+        out.push(value(row));
+    }
+    out.freeze()
+}
+
+pub(crate) fn string_flat_vector(
+    rows: std::ops::Range<u64>,
+    mut write: impl FnMut(u64, &mut String),
+) -> Result<FlatVector, IoError> {
+    let mut builder = StringViewBuilder::with_capacity((rows.end - rows.start) as usize);
+    let mut scratch = String::new();
+    for row in rows {
+        scratch.clear();
+        write(row, &mut scratch);
+        builder
+            .try_append_str(&scratch)
+            .map_err(IoError::from_vector)?;
+    }
+    Ok(builder.finish())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -444,34 +481,33 @@ impl SampleMetadataSource {
     }
 
     pub(crate) fn from_stage(name: &str, scan: SampleMetadataStageScan) -> Self {
-        use DataType::Float64;
-        use DataType::Int32;
-        use DataType::Int64;
-        use DataType::Utf8;
-        use SampleMetadataStageScan::Datasets;
-        use SampleMetadataStageScan::Queries;
-        use SampleMetadataStageScan::TpchQueries;
         let columns: &[(&str, DataType)] = match scan {
-            TpchQueries => &[("query_nr", Int32), ("query", Utf8)],
-            Datasets => &[
-                ("dataset", Utf8),
-                ("tables", Utf8),
-                ("default_sf", Float64),
-                ("rows_at_sf1", Int64),
-                ("description", Utf8),
+            SampleMetadataStageScan::TpchQueries => {
+                &[("query_nr", DataType::Int32), ("query", DataType::Utf8)]
+            }
+            SampleMetadataStageScan::Datasets => &[
+                ("dataset", DataType::Utf8),
+                ("tables", DataType::Utf8),
+                ("default_sf", DataType::Float64),
+                ("rows_at_sf1", DataType::Int64),
+                ("description", DataType::Utf8),
             ],
-            Queries(_) => &[
-                ("dataset", Utf8),
-                ("query_nr", Int32),
-                ("title", Utf8),
-                ("query", Utf8),
+            SampleMetadataStageScan::Queries(_) => &[
+                ("dataset", DataType::Utf8),
+                ("query_nr", DataType::Int32),
+                ("title", DataType::Utf8),
+                ("query", DataType::Utf8),
             ],
         };
         let (key, len) = match scan {
-            TpchQueries => ("tpch_queries", SampleDataset::Tpch.queries().len()),
-            Datasets => ("sample_datasets", SampleDataset::ALL.len()),
-            Queries(Some(dataset)) => ("sample_queries", dataset.queries().len()),
-            Queries(None) => (
+            SampleMetadataStageScan::TpchQueries => {
+                ("tpch_queries", SampleDataset::Tpch.queries().len())
+            }
+            SampleMetadataStageScan::Datasets => ("sample_datasets", SampleDataset::ALL.len()),
+            SampleMetadataStageScan::Queries(Some(dataset)) => {
+                ("sample_queries", dataset.queries().len())
+            }
+            SampleMetadataStageScan::Queries(None) => (
                 "sample_queries",
                 SampleDataset::ALL
                     .iter()
@@ -484,86 +520,71 @@ impl SampleMetadataSource {
     }
 
     fn column(&self, index: usize, start: u64, len: usize) -> Result<Vector, IoError> {
-        use SampleMetadataStageScan::Datasets;
-        use SampleMetadataStageScan::Queries;
-        use SampleMetadataStageScan::TpchQueries;
-        let rows = start as usize..start as usize + len;
+        let rows = start..start + len as u64;
         Ok(match (self.scan, index) {
-            (Datasets, 0) => metadata_strings(rows, |row, out| {
-                out.push_str(SampleDataset::ALL[row].as_str())
-            })?,
-            (Datasets, 1) => metadata_strings(rows, |row, out| {
-                for (i, table) in SampleDataset::ALL[row].tables().iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
+            (SampleMetadataStageScan::Datasets, 0) => {
+                Vector::Flat(string_flat_vector(rows, |row, out| {
+                    out.push_str(SampleDataset::ALL[row as usize].as_str())
+                })?)
+            }
+            (SampleMetadataStageScan::Datasets, 1) => {
+                Vector::Flat(string_flat_vector(rows, |row, out| {
+                    for (i, table) in SampleDataset::ALL[row as usize].tables().iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(table);
                     }
-                    out.push_str(table);
-                }
-            })?,
-            (Datasets, 2) => Vector::Flat(FlatVector::Float64 {
-                values: metadata_values(rows, |row| SampleDataset::ALL[row].default_sf()).freeze(),
+                })?)
+            }
+            (SampleMetadataStageScan::Datasets, 2) => Vector::Flat(FlatVector::Float64 {
+                values: fixed_values(rows, |row| SampleDataset::ALL[row as usize].default_sf()),
                 nulls: None,
             }),
-            (Datasets, 3) => Vector::Flat(FlatVector::Int64 {
-                values: metadata_values(rows, |row| SampleDataset::ALL[row].rows_at_sf1() as i64)
-                    .freeze(),
+            (SampleMetadataStageScan::Datasets, 3) => Vector::Flat(FlatVector::Int64 {
+                values: fixed_values(rows, |row| {
+                    SampleDataset::ALL[row as usize].rows_at_sf1() as i64
+                }),
                 nulls: None,
             }),
-            (Datasets, 4) => metadata_strings(rows, |row, out| {
-                out.push_str(SampleDataset::ALL[row].description())
-            })?,
-            (TpchQueries, 0) => Vector::Flat(FlatVector::Int32 {
-                values: metadata_values(rows, |row| row as i32 + 1).freeze(),
+            (SampleMetadataStageScan::Datasets, 4) => {
+                Vector::Flat(string_flat_vector(rows, |row, out| {
+                    out.push_str(SampleDataset::ALL[row as usize].description())
+                })?)
+            }
+            (SampleMetadataStageScan::TpchQueries, 0) => Vector::Flat(FlatVector::Int32 {
+                values: fixed_values(rows, |row| row as i32 + 1),
                 nulls: None,
             }),
-            (TpchQueries, 1) => metadata_strings(rows, |row, out| {
-                out.push_str(SampleDataset::Tpch.queries()[row].1)
-            })?,
-            (Queries(dataset), 0) => metadata_strings(rows, move |row, out| {
-                out.push_str(query_row(dataset, row).0.as_str())
-            })?,
-            (Queries(dataset), 1) => Vector::Flat(FlatVector::Int32 {
-                values: metadata_values(rows, |row| query_row(dataset, row).1 as i32 + 1).freeze(),
+            (SampleMetadataStageScan::TpchQueries, 1) => {
+                Vector::Flat(string_flat_vector(rows, |row, out| {
+                    out.push_str(SampleDataset::Tpch.queries()[row as usize].1)
+                })?)
+            }
+            (SampleMetadataStageScan::Queries(dataset), 0) => {
+                Vector::Flat(string_flat_vector(rows, move |row, out| {
+                    out.push_str(query_row(dataset, row as usize).0.as_str())
+                })?)
+            }
+            (SampleMetadataStageScan::Queries(dataset), 1) => Vector::Flat(FlatVector::Int32 {
+                values: fixed_values(rows, |row| query_row(dataset, row as usize).1 as i32 + 1),
                 nulls: None,
             }),
-            (Queries(dataset), 2) => metadata_strings(rows, move |row, out| {
-                let (dataset, query) = query_row(dataset, row);
-                out.push_str(dataset.queries()[query].0);
-            })?,
-            (Queries(dataset), 3) => metadata_strings(rows, move |row, out| {
-                let (dataset, query) = query_row(dataset, row);
-                out.push_str(dataset.queries()[query].1);
-            })?,
+            (SampleMetadataStageScan::Queries(dataset), 2) => {
+                Vector::Flat(string_flat_vector(rows, move |row, out| {
+                    let (dataset, query) = query_row(dataset, row as usize);
+                    out.push_str(dataset.queries()[query].0);
+                })?)
+            }
+            (SampleMetadataStageScan::Queries(dataset), 3) => {
+                Vector::Flat(string_flat_vector(rows, move |row, out| {
+                    let (dataset, query) = query_row(dataset, row as usize);
+                    out.push_str(dataset.queries()[query].1);
+                })?)
+            }
             _ => exn::bail!(IoError::invalid_sql("Invalid sample metadata projection")),
         })
     }
-}
-
-fn metadata_strings(
-    rows: std::ops::Range<usize>,
-    mut value: impl FnMut(usize, &mut String),
-) -> Result<Vector, IoError> {
-    let mut builder = StringViewBuilder::with_capacity(rows.len());
-    let mut scratch = String::new();
-    for row in rows {
-        scratch.clear();
-        value(row, &mut scratch);
-        builder
-            .try_append_str(&scratch)
-            .map_err(IoError::from_vector)?;
-    }
-    Ok(Vector::Flat(builder.finish()))
-}
-
-fn metadata_values<T: Copy + Default + Send + Sync + 'static>(
-    rows: std::ops::Range<usize>,
-    value: impl FnMut(usize) -> T,
-) -> MutableBuffer<T> {
-    let mut values = MutableBuffer::with_capacity(rows.len());
-    for value in rows.map(value) {
-        values.push(value);
-    }
-    values
 }
 
 fn query_row(dataset: Option<SampleDataset>, mut row: usize) -> (SampleDataset, usize) {

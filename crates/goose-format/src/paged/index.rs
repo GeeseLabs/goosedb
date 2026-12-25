@@ -190,6 +190,16 @@ pub struct SubBlockEntry {
     pub codec: PageCodec,
 }
 
+/// Physical storage layout of a single `PGI1` page entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageLayout {
+    Single {
+        encoding: PageEncoding,
+        codec: PageCodec,
+    },
+    SubBlocks(Box<[SubBlockEntry]>),
+}
+
 #[derive(Clone, Debug)]
 pub struct PageEntry {
     pub rel_offset: u32,
@@ -198,10 +208,34 @@ pub struct PageEntry {
     pub crc32: u32,
     pub num_rows: u32,
     pub null_count: u32,
-    pub encoding: PageEncoding,
-    pub codec: PageCodec,
+    pub layout: PageLayout,
     pub min_max: PageMinMax,
-    pub sub_blocks: Vec<SubBlockEntry>,
+}
+
+impl PageEntry {
+    #[inline]
+    pub fn encoding(&self) -> PageEncoding {
+        match self.layout {
+            PageLayout::Single { encoding, .. } => encoding,
+            PageLayout::SubBlocks(_) => PageEncoding::SubBlocks,
+        }
+    }
+
+    #[inline]
+    pub fn codec(&self) -> PageCodec {
+        match self.layout {
+            PageLayout::Single { codec, .. } => codec,
+            PageLayout::SubBlocks(_) => PageCodec::None,
+        }
+    }
+
+    #[inline]
+    pub fn sub_blocks(&self) -> &[SubBlockEntry] {
+        match &self.layout {
+            PageLayout::Single { .. } => &[],
+            PageLayout::SubBlocks(sub_blocks) => sub_blocks,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -213,7 +247,10 @@ impl PageIndex {
     /// Serializes the index. Fails instead of writing a page whose stats block, and therefore its
     /// required sub-block directory, does not fit the format's `u16` length field.
     pub fn encode(&self) -> Result<Vec<u8>, IoError> {
-        let has_sub_blocks = self.pages.iter().any(|p| !p.sub_blocks.is_empty());
+        let has_sub_blocks = self
+            .pages
+            .iter()
+            .any(|p| matches!(p.layout, PageLayout::SubBlocks(_)));
         let incompat_flags = if has_sub_blocks {
             PAGE_INDEX_INCOMPAT_SUB_BLOCKS
         } else {
@@ -235,8 +272,8 @@ impl PageIndex {
             out.extend_from_slice(&p.crc32.to_le_bytes());
             out.extend_from_slice(&p.num_rows.to_le_bytes());
             out.extend_from_slice(&p.null_count.to_le_bytes());
-            out.push(p.encoding as u8);
-            out.push(p.codec as u8);
+            out.push(p.encoding() as u8);
+            out.push(p.codec() as u8);
             stats_block.clear();
             if !matches!(p.min_max, PageMinMax::None) {
                 tlv_buf.clear();
@@ -249,22 +286,23 @@ impl PageIndex {
                     stats_block.extend_from_slice(&tlv_buf);
                 }
             }
-            if !p.sub_blocks.is_empty() {
-                let payload_len = 2 + p.sub_blocks.len() * SUB_BLOCK_ENTRY_BYTES;
-                let (Ok(sub_cnt), Ok(stat_len)) = (
-                    u16::try_from(p.sub_blocks.len()),
-                    u16::try_from(payload_len),
-                ) else {
+            if let PageLayout::SubBlocks(sub_blocks) = &p.layout
+                && !sub_blocks.is_empty()
+            {
+                let payload_len = 2 + sub_blocks.len() * SUB_BLOCK_ENTRY_BYTES;
+                let (Ok(sub_cnt), Ok(stat_len)) =
+                    (u16::try_from(sub_blocks.len()), u16::try_from(payload_len))
+                else {
                     exn::bail!(IoError::internal(format!(
                         "Goose page has {} sub-blocks; the page index directory holds at most {}",
-                        p.sub_blocks.len(),
+                        sub_blocks.len(),
                         (usize::from(u16::MAX) - 2) / SUB_BLOCK_ENTRY_BYTES
                     )));
                 };
                 stats_block.push(STAT_KIND_SUB_BLOCKS);
                 stats_block.extend_from_slice(&stat_len.to_le_bytes());
                 stats_block.extend_from_slice(&sub_cnt.to_le_bytes());
-                for sb in &p.sub_blocks {
+                for sb in sub_blocks {
                     stats_block.extend_from_slice(&sb.rel_offset.to_le_bytes());
                     stats_block.extend_from_slice(&sb.compressed_len.to_le_bytes());
                     stats_block.extend_from_slice(&sb.uncompressed_len.to_le_bytes());
@@ -484,6 +522,11 @@ impl PageIndex {
                     "Unexpected sub-blocks metadata on non-SubBlocks page"
                 ));
             }
+            let layout = if encoding == PageEncoding::SubBlocks {
+                PageLayout::SubBlocks(sub_blocks.into_boxed_slice())
+            } else {
+                PageLayout::Single { encoding, codec }
+            };
             pages.push(PageEntry {
                 rel_offset,
                 compressed_len,
@@ -491,10 +534,8 @@ impl PageIndex {
                 crc32,
                 num_rows,
                 null_count,
-                encoding,
-                codec,
+                layout,
                 min_max,
-                sub_blocks,
             });
         }
         if pos != src.len() {
