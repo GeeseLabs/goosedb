@@ -473,14 +473,14 @@ fn write_function(out: &mut String, func: &Function) -> Option<()> {
         write_order_by(out, &func.within_group)?;
         out.push(')');
     }
-    if let Some(nt) = &func.null_treatment {
-        out.push(' ');
-        write_null_treatment(out, nt);
-    }
     if let Some(filter) = &func.filter {
         out.push_str(" FILTER (WHERE ");
         write_expr(out, filter)?;
         out.push(')');
+    }
+    if let Some(nt) = &func.null_treatment {
+        out.push(' ');
+        write_null_treatment(out, nt);
     }
     if let Some(over) = &func.over {
         write_window_type(out, over)?;

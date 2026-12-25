@@ -40,7 +40,7 @@ struct Component {
     count: UntypedExpr,
 }
 
-fn unit_name(unit: TemporalUnit) -> &'static str {
+pub(in crate::binder) fn unit_name(unit: TemporalUnit) -> &'static str {
     match unit {
         TemporalUnit::Microsecond => "microsecond",
         TemporalUnit::Millisecond => "millisecond",
@@ -81,13 +81,11 @@ impl Component {
             TemporalUnit::Month => (TemporalUnit::Month, 1),
             TemporalUnit::Quarter => (TemporalUnit::Month, 3),
             TemporalUnit::Year => (TemporalUnit::Month, 12),
-            TemporalUnit::Microsecond => (TemporalUnit::Microsecond, 1),
-            TemporalUnit::Millisecond => (TemporalUnit::Microsecond, 1_000),
-            TemporalUnit::Second => (TemporalUnit::Microsecond, 1_000_000),
-            TemporalUnit::Minute => (TemporalUnit::Microsecond, 60_000_000),
-            TemporalUnit::Hour => (TemporalUnit::Microsecond, 3_600_000_000),
-            TemporalUnit::Day => (TemporalUnit::Microsecond, 86_400_000_000),
-            TemporalUnit::Week => (TemporalUnit::Microsecond, 7 * 86_400_000_000),
+            unit => (
+                TemporalUnit::Microsecond,
+                goose_function::temporal::fixed_unit_micros(unit)
+                    .expect("non-calendar temporal unit has fixed microseconds"),
+            ),
         }
     }
 
@@ -150,14 +148,16 @@ impl Width {
         }
     }
 
-    pub(in crate::binder) fn into_parts(self) -> exn::Result<(String, UntypedExpr), SqlError> {
+    pub(in crate::binder) fn into_parts(
+        self,
+    ) -> exn::Result<(TemporalUnit, UntypedExpr), SqlError> {
         let component = match (self.calendar, self.fixed) {
             (Some(c), None) | (None, Some(c)) => c,
             _ => exn::bail!(SqlError::invalid_sql(
                 "A stride cannot mix calendar months with fixed durations"
             )),
         };
-        Ok((unit_name(component.unit).to_owned(), component.count))
+        Ok((component.unit, component.count))
     }
 
     fn negated(mut self) -> Self {

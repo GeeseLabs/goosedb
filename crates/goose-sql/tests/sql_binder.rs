@@ -1266,6 +1266,56 @@ fn copy_and_create_promote_options_only_for_custom_formats() {
 }
 
 #[test]
+fn empty_create_table_reconciles_conflict_with_overwrite_option() {
+    let mut catalog = custom_catalog();
+    let SqlStatement::CreateTable { conflict, .. } = sql_to_plan(
+        "CREATE TABLE fresh (n BIGINT) USING ICEBERG LOCATION '/tmp/fresh' WITH (overwrite = true)",
+        &catalog,
+    )
+    .unwrap() else {
+        panic!("expected CreateTable");
+    };
+    assert_eq!(conflict, CreateConflict::Replace);
+
+    let SqlStatement::CreateTable { conflict, .. } = sql_to_plan(
+        "CREATE OR REPLACE TABLE fresh (n BIGINT) USING ICEBERG LOCATION '/tmp/fresh' WITH (overwrite = false)",
+        &catalog,
+    )
+    .unwrap() else {
+        panic!("expected CreateTable");
+    };
+    assert_eq!(conflict, CreateConflict::Error);
+
+    let err = sql_to_plan(
+        "CREATE TABLE IF NOT EXISTS fresh (n BIGINT) USING ICEBERG LOCATION '/tmp/fresh' WITH (overwrite = true)",
+        &catalog,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql);
+    assert!(err.message.contains("IF NOT EXISTS"));
+
+    catalog.tables.insert(
+        "existing".into(),
+        Schema::new(vec![Field::new("n", DataType::Int64, true)]),
+    );
+    let SqlStatement::CreateTable { conflict, .. } = sql_to_plan(
+        "CREATE TABLE existing (n BIGINT) USING ICEBERG LOCATION '/tmp/existing' WITH (overwrite = true)",
+        &catalog,
+    )
+    .unwrap() else {
+        panic!("expected CreateTable");
+    };
+    assert_eq!(conflict, CreateConflict::Replace);
+    assert!(
+        sql_to_plan(
+            "CREATE OR REPLACE TABLE existing (n BIGINT) USING ICEBERG LOCATION '/tmp/existing' WITH (overwrite = false)",
+            &catalog,
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn fallback_create_uses_explicit_format_options_over_the_warehouse_default() {
     let mut catalog = custom_catalog();
     catalog.default_format = Some(SinkFormat::Goose);

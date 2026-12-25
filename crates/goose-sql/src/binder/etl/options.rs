@@ -28,6 +28,7 @@ use goose_parser::SourceSpan;
 
 use crate::SqlError;
 use crate::binder::PropertyNullHandling;
+use crate::binder::is_null_option;
 use crate::binder::parse_scalar_properties;
 use crate::binder::scope::IdentRef;
 use crate::syntax::ast;
@@ -449,7 +450,7 @@ impl EtlOptionBuilder {
 
     pub(super) fn is_sink_option(prop: &SqlOption) -> bool {
         let key = prop.key_text();
-        if key == "write.format.default" && is_null(&prop.value) {
+        if key == "write.format.default" && is_null_option(&prop.value) {
             return false;
         }
         option_slot(&key).is_some()
@@ -653,11 +654,6 @@ pub(super) fn normalize_partition_cols<'a>(
         }
     }
     Ok(out)
-}
-
-fn is_null(value: &OptionValue) -> bool {
-    matches!(value, OptionValue::Scalar(OptionAtom::Identifier(id))
-        if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("null"))
 }
 
 fn column_setting(name: &str) -> Option<ColumnSetting> {

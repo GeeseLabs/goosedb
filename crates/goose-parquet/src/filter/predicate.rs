@@ -91,7 +91,7 @@ impl ColumnPredicate {
                 goose_function::eval_between_selection(input, low, high, active)
                     .map_err(IoError::from_vector)?,
             ),
-            Self::Distinct(lit) => goose_function::cmp::eval_distinct_selection(
+            Self::Distinct(lit) => goose_function::eval_distinct_selection(
                 BinaryOp::IsDistinctFrom,
                 input,
                 &Vector::new_constant(lit.clone(), len),

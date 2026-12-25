@@ -464,8 +464,7 @@ pub fn compare(
     // A true scalar comparison can return the parent's mask without a second bitmap.
     if matches!((lhs, rhs), (Vector::Constant(_), Vector::Constant(_))) {
         let scalar = if op.is_distinct_comparison() {
-            goose_function::cmp::eval_distinct(op, lhs, rhs, None)
-                .map_err(ExecError::from_function)?
+            goose_function::eval_distinct(op, lhs, rhs, None).map_err(ExecError::from_function)?
         } else {
             goose_function::eval_comparison(lhs, op, rhs).map_err(ExecError::from_vector)?
         };
@@ -484,7 +483,7 @@ pub fn compare(
                 bits
             };
         selection(need, || {
-            goose_function::cmp::eval_distinct_selection(op, lhs, rhs, active)
+            goose_function::eval_distinct_selection(op, lhs, rhs, active)
                 .map_err(ExecError::from_function)
         })
     } else {

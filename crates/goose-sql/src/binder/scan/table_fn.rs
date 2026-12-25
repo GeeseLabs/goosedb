@@ -120,9 +120,6 @@ impl SqlBinder<'_> {
                 let (unit, quantity) = self
                     .lower_interval(interval, &scope, &SelectAliases::new())?
                     .into_parts()?;
-                if goose_ir::types::TemporalUnit::parse(&unit).is_none() {
-                    exn::bail!(SqlError::invalid_sql("Unsupported range interval unit"));
-                }
                 let quantity = goose_function::type_check(quantity, &Schema::empty())
                     .map_err(SqlError::from_function)?;
                 let Some(ScalarValue::Int64(mut step)) = registry.eval_constant_expr(&quantity)
@@ -136,7 +133,7 @@ impl SqlBinder<'_> {
                         SqlError::invalid_sql("Range interval quantity overflows BIGINT")
                     })?;
                 }
-                (step, Some(unit.to_ascii_lowercase()))
+                (step, Some(crate::binder::expr::unit_name(unit).to_owned()))
             } else {
                 (1, Some("day".into()))
             }

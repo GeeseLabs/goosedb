@@ -66,6 +66,14 @@ pub(super) enum PropertyNullHandling {
     Reject(&'static str),
 }
 
+pub(super) fn is_null_option(value: &crate::syntax::ast::OptionValue) -> bool {
+    matches!(
+        value,
+        crate::syntax::ast::OptionValue::Scalar(crate::syntax::ast::OptionAtom::Identifier(id))
+            if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("null")
+    )
+}
+
 pub(super) fn parse_scalar_properties(
     options: Vec<crate::syntax::ast::SqlOption>,
     kind: &str,
@@ -80,12 +88,7 @@ pub(super) fn parse_scalar_properties(
                     .with_span(option.span)
             );
         }
-        let is_null = matches!(
-            &option.value,
-            crate::syntax::ast::OptionValue::Scalar(crate::syntax::ast::OptionAtom::Identifier(id))
-                if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("null")
-        );
-        if is_null {
+        if is_null_option(&option.value) {
             match null_handling {
                 PropertyNullHandling::Remove => {
                     entries.insert(key, None);

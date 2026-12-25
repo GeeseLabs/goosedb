@@ -60,10 +60,8 @@ impl StructFilter {
             Some(&active),
         )
         .and_then(|value| match &self.cast {
-            Some((target, true)) => {
-                goose_function::cast::eval_try_cast(&value, Some(&active), target)
-            }
-            Some((target, false)) => goose_function::cast::eval_cast(&value, Some(&active), target),
+            Some((target, true)) => goose_function::eval_try_cast(&value, Some(&active), target),
+            Some((target, false)) => goose_function::eval_cast(&value, Some(&active), target),
             None => Ok(value),
         })
         .map_err(|error| {

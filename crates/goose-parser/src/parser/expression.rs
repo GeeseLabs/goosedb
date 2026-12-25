@@ -190,6 +190,10 @@ fn special_function(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     rule! {#position | #round | #extract | #substring | #trim_function}.parse(i)
 }
 fn trim_function(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
+    enum PlainTail {
+        From(Box<Expr>),
+        Comma(Box<Expr>),
+    }
     let side = rule! {"BOTH"|"LEADING"|"TRAILING"}.map(|t| {
         if t.word("BOTH") {
             TrimWhereField::Both
@@ -200,13 +204,25 @@ fn trim_function(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
         }
     });
     let from = || rule! {"FROM" ~ ^#boxed}.map(|(_, v)| v);
-    let from_only = from().map(|expr| (None, expr));
-    let with_from = rule! {#boxed ~ #from()}.map(|(chars, expr)| (Some(chars), expr));
-    let comma_chars = rule! {"," ~ ^#boxed}.map(|(_, chars)| chars);
-    let positional = rule! {#boxed ~ #comma_chars?}.map(|(expr, chars)| (chars, expr));
-    let body = rule! {#from_only | #with_from | #positional};
-    rule! {"TRIM" ~ "(" ~ #side? ~ ^#body ~ ^")"}
-        .map(|(_, _, trim_where, (characters, expr), _)| ExprKind::Trim {
+    let sided_from = from().map(|expr| (None, expr));
+    let sided_expr = rule! {#boxed ~ #from()?}.map(|(first, target)| match target {
+        Some(expr) => (Some(first), expr),
+        None => (None, first),
+    });
+    let sided = rule! {#side ~ ^(#sided_from | #sided_expr)}
+        .map(|(trim_where, (characters, expr))| (Some(trim_where), characters, expr));
+    let plain_from = from().map(|expr| (None, None, expr));
+    let plain_from_tail = from().map(PlainTail::From);
+    let plain_comma_tail = rule! {"," ~ ^#boxed}.map(|(_, chars)| PlainTail::Comma(chars));
+    let plain_tail = rule! {#plain_from_tail | #plain_comma_tail};
+    let plain_expr = rule! {#boxed ~ #plain_tail?}.map(|(first, tail)| match tail {
+        Some(PlainTail::From(expr)) => (None, Some(first), expr),
+        Some(PlainTail::Comma(chars)) => (None, Some(chars), first),
+        None => (None, None, first),
+    });
+    let plain = rule! {#plain_from | #plain_expr};
+    rule! {"TRIM" ~ "(" ~ ^(#sided | #plain) ~ ^")"}
+        .map(|(_, _, (trim_where, characters, expr), _)| ExprKind::Trim {
             expr,
             trim_where,
             characters,

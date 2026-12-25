@@ -22,17 +22,16 @@ use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::OperatorMetrics;
 use goose_exec::test_utils::operators::project::ProjectOp;
-use goose_function::arith::eval_binary_arith;
-use goose_function::eval_abs;
-use goose_function::eval_unary_neg;
-use goose_function::kernels::eval_bit_not;
+use goose_function::FuncRegistry;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
+use goose_ir::UnaryOp;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::DictionaryVector;
@@ -48,7 +47,7 @@ fn eval_binary_arith_masked(
     rhs: &Vector,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, goose_function::FunctionError> {
-    eval_binary_arith(op, lhs, rhs, active, &DataType::Null)
+    FuncRegistry::get().eval_binary(op, lhs, rhs, active, &DataType::Null)
 }
 
 fn vec_scalars(v: &Vector) -> Vec<V> {
@@ -263,13 +262,38 @@ fn dictionary_arith_and_sparse_active_and_64lane_overflow() {
         assert_eq!(vec_scalars(&dd), vec_scalars(&ff));
     }
 
+    let reg = FuncRegistry::get();
     for (dict_res, flat_res) in [
         (
-            eval_unary_neg(&d_vec).unwrap(),
-            eval_unary_neg(&f_vec).unwrap(),
+            reg.eval_unary(UnaryOp::Neg, &d_vec, None, &DataType::Int64)
+                .unwrap(),
+            reg.eval_unary(UnaryOp::Neg, &f_vec, None, &DataType::Int64)
+                .unwrap(),
         ),
-        (eval_abs(&d_vec).unwrap(), eval_abs(&f_vec).unwrap()),
-        (eval_bit_not(&d_vec).unwrap(), eval_bit_not(&f_vec).unwrap()),
+        (
+            reg.eval_scalar(
+                ScalarFunc::Abs,
+                &[&d_vec],
+                None,
+                &DataType::Int64,
+                d_vec.len(),
+            )
+            .unwrap(),
+            reg.eval_scalar(
+                ScalarFunc::Abs,
+                &[&f_vec],
+                None,
+                &DataType::Int64,
+                f_vec.len(),
+            )
+            .unwrap(),
+        ),
+        (
+            reg.eval_unary(UnaryOp::BitNot, &d_vec, None, &DataType::Int64)
+                .unwrap(),
+            reg.eval_unary(UnaryOp::BitNot, &f_vec, None, &DataType::Int64)
+                .unwrap(),
+        ),
     ] {
         assert!(matches!(dict_res, Vector::Dictionary(_)));
         assert_eq!(vec_scalars(&dict_res), vec_scalars(&flat_res));

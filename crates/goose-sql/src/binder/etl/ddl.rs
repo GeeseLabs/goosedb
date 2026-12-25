@@ -97,7 +97,7 @@ impl SqlBinder<'_> {
                 message: format!("Table '{name}' already exists; skipped"),
             });
         }
-        let or_replace = options.write_mode == SinkWriteMode::Overwrite;
+        let or_replace = conflict == CreateConflict::Replace;
         if !or_replace && already_exists {
             exn::bail!(SqlError::invalid_sql(format!(
                 "Table '{name}' already exists"
@@ -244,7 +244,6 @@ impl SqlBinder<'_> {
             order_by,
         } = create;
         let or_replace = conflict == CreateConflict::Replace;
-        let if_not_exists = conflict == CreateConflict::Ignore;
         if !order_by.is_empty() && (temporary || matches!(source, CreateSource::Columns(_))) {
             exn::bail!(SqlError::invalid_sql(
                 "Storage ORDER BY requires persistent CREATE TABLE AS SELECT"
@@ -300,6 +299,20 @@ impl SqlBinder<'_> {
             )
         });
         options.apply(raw_options, "CREATE TABLE")?;
+        let or_replace = options.write_mode == SinkWriteMode::Overwrite;
+        if conflict == CreateConflict::Ignore && or_replace {
+            exn::bail!(SqlError::invalid_sql(
+                "CREATE TABLE IF NOT EXISTS cannot be combined with OVERWRITE = TRUE"
+            ));
+        }
+        let conflict = if or_replace {
+            CreateConflict::Replace
+        } else if conflict == CreateConflict::Replace {
+            CreateConflict::Error
+        } else {
+            conflict
+        };
+        let if_not_exists = conflict == CreateConflict::Ignore;
         if temporary {
             options.format = SinkFormat::Memory;
         } else if matches!(source, CreateSource::Columns(_)) && !options.format_explicit {

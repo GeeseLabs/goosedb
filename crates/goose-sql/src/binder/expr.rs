@@ -32,6 +32,7 @@ use goose_ir::UntypedExpr;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
 use goose_ir::parse_date32;
+pub(in crate::binder) use interval::unit_name;
 use stacksafe::stacksafe;
 
 use super::SqlBinder;

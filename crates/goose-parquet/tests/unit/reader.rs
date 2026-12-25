@@ -395,7 +395,7 @@ fn typed_struct_filters_match_full_variant_reads() {
             None,
         )
         .unwrap();
-        let typed = goose_function::try_cast_vector(&value, &dt).unwrap();
+        let typed = goose_function::eval_try_cast(&value, None, &dt).unwrap();
         let reference = (0..3)
             .filter(|&i| {
                 typed

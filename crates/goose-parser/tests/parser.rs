@@ -800,6 +800,8 @@ fn view_ddl_and_storage_order() {
             .contains("OR REPLACE and IF NOT EXISTS")
     );
     assert!(parse("SELECT TRIM('a' FROM x, 'b')").is_err());
+    assert!(parse("SELECT TRIM(LEADING x, 'b')").is_err());
+    assert!(parse("SELECT TRIM(LEADING FROM x, 'b')").is_err());
     assert_eq!(
         &sql[v.query_sql_span.start..v.query_sql_span.end],
         "SELECT 1, 2"
