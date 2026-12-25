@@ -381,6 +381,11 @@ fn stage_dml_batches_inner(
         ));
     }
     let write_row_id = has_trailing_row_id && meta.format_version >= 3;
+    if write_row_id && (schema.index_of("_row_id").is_some() || meta.field_ids.contains(&ROW_ID)) {
+        exn::bail!(IoError::cas_conflict(
+            "Reserved Iceberg lineage field conflicts with user schema: _row_id"
+        ));
+    }
     let write_schema = if write_row_id {
         let mut fields = schema.fields.clone();
         fields.push(goose_ir::Field::new(
