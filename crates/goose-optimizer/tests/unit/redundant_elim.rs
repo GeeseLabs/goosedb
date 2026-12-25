@@ -110,7 +110,7 @@ fn mixed_bound_and_unbound_schema_is_not_rebased() {
     .gt(goose_ir::lit(0_i64));
     scan.filters.push(pred.clone());
     let input = goose_optimizer::test_utils::filter(LogicalPlan::TableScan(scan), pred);
-    raw.fields[1].id = Some(goose_ir::ColumnId(2));
+    raw.fields[1].id = goose_ir::ColumnId(2);
     let plan = LogicalPlan::Project {
         input: Box::new(input.clone()),
         exprs: input.schema().fields.iter().map(col_ref).collect(),

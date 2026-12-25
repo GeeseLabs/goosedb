@@ -21,7 +21,6 @@ pub mod temporal;
 pub mod types;
 
 pub use types::ColumnId;
-pub use types::ColumnIdGenerator;
 pub use types::DataType;
 pub use types::Field;
 pub use types::Schema;

@@ -49,7 +49,7 @@ fn short_number_text(raw: &str) -> Option<&str> {
 
 pub enum Column {
     Siblings {
-        paths: goose_ir::variant::json::FieldProjection,
+        paths: goose_ir::variant::json::LeafProjection,
         values: Vec<Column>,
         ranges: Vec<(usize, usize)>,
     },
@@ -94,7 +94,7 @@ impl Column {
             return Self::leaf(leaf, cap);
         }
         Self::Siblings {
-            paths: goose_ir::variant::json::FieldProjection::leaves(
+            paths: goose_ir::variant::json::LeafProjection::new(
                 leaves.iter().map(|leaf| leaf.path.as_ref()),
             ),
             values: leaves

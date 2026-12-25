@@ -143,7 +143,7 @@ fn rebase_scan(
     let rebind = |schema: &mut Schema| {
         for field in &mut schema.fields {
             if let Some(id) = bindings.get(&field.column_id()) {
-                field.id = Some(*id);
+                field.id = *id;
             }
         }
     };

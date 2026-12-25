@@ -812,9 +812,9 @@ fn prune_with_id(
         ) && {
             let s = memo.schema_of(id);
             !s.fields.is_empty()
-                && s.fields.iter().all(|f| {
-                    f.id.is_some_and(|cid| cid.is_bound() && required.contains(&cid))
-                })
+                && s.fields
+                    .iter()
+                    .all(|f| f.id.is_bound() && required.contains(&f.id))
         }
     });
     if can_memo_all
@@ -995,12 +995,12 @@ fn prune_inner(
         } => {
             let before = window_exprs.len();
             let base_len = old_schema.len().saturating_sub(window_exprs.len());
-            let old_win_meta: Vec<(String, Option<goose_ir::ColumnId>)> = (0..window_exprs.len())
+            let old_win_meta: Vec<(String, goose_ir::ColumnId)> = (0..window_exprs.len())
                 .map(|idx| {
-                    old_schema
-                        .fields
-                        .get(base_len + idx)
-                        .map_or_else(|| (String::new(), None), |f| (f.name.clone(), f.id))
+                    old_schema.fields.get(base_len + idx).map_or_else(
+                        || (String::new(), goose_ir::ColumnId::UNBOUND),
+                        |f| (f.name.clone(), f.id),
+                    )
                 })
                 .collect();
             let keep_flags =
@@ -1044,7 +1044,7 @@ fn prune_inner(
             let fields = kept_windows
                 .iter()
                 .zip(kept_win_meta)
-                .map(|(w, (name, id))| Ok(w.field(name, &new_schema)?.with_id_opt(id)))
+                .map(|(w, (name, id))| Ok(w.field(name, &new_schema)?.with_id(id)))
                 .collect::<Result<Vec<_>, IrError>>()?;
             new_schema.fields.extend(fields);
             let changed =

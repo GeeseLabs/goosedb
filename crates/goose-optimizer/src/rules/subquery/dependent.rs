@@ -308,7 +308,7 @@ impl DependentJoin {
                     return Ok(Transformed::yes(col_ref(field)));
                 }
                 Ok(Transformed::yes(Expr::OuterColumn {
-                    id: field.id.unwrap_or_default(),
+                    id: field.id,
                     qualifier: field.qualifier.clone(),
                     name: field.name.clone(),
                     data_type: field.data_type.clone(),

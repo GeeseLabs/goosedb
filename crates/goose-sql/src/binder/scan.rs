@@ -1634,7 +1634,7 @@ pub(super) fn rename_table_columns(
         let expr = col_ref(f);
         if let Some(alias) = names.get(i) {
             f.name = declared_name(&alias.name);
-            f.id = Some(next_column_id());
+            f.id = next_column_id();
         }
         exprs.push(expr);
     }

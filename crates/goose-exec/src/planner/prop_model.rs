@@ -113,8 +113,8 @@ impl PropKey {
     pub fn to_slot(&self, schema: &Schema) -> Option<usize> {
         match self {
             Self::Column(id) if id.is_bound() => {
-                let first = schema.fields.iter().position(|f| f.id == Some(*id))?;
-                let dup = schema.fields[first + 1..].iter().any(|f| f.id == Some(*id));
+                let first = schema.fields.iter().position(|f| f.id == *id)?;
+                let dup = schema.fields[first + 1..].iter().any(|f| f.id == *id);
                 (!dup).then_some(first)
             }
             Self::Column(_) => None,
@@ -1169,7 +1169,7 @@ fn enrich_join_inner_dist(
 }
 
 fn prop_key_in_schema(key: &PropKey, schema: &Schema) -> bool {
-    let all_fields_bound = !schema.is_empty() && schema.fields.iter().all(|f| f.id.is_some());
+    let all_fields_bound = !schema.is_empty() && schema.fields.iter().all(|f| f.id.is_bound());
     match key {
         PropKey::Column(_) => key.to_slot(schema).is_some(),
         PropKey::Expr(ce) => !ce.expr().any_expr(&mut |e| match e {
@@ -1179,9 +1179,8 @@ fn prop_key_in_schema(key: &PropKey, schema: &Schema) -> bool {
                 name,
                 ..
             } => {
-                let strict_id_missing = id.is_bound()
-                    && all_fields_bound
-                    && !schema.fields.iter().any(|f| f.id == Some(*id));
+                let strict_id_missing =
+                    id.is_bound() && all_fields_bound && !schema.fields.iter().any(|f| f.id == *id);
                 strict_id_missing
                     || schema
                         .resolve_column(*id, qualifier.as_deref(), name)

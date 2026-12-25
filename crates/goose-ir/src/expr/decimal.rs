@@ -34,7 +34,7 @@ pub fn arithmetic_type(a: &DataType, op: BinaryOp, b: &DataType) -> Option<DataT
         return if matches!(a, DataType::Decimal(..)) || matches!(b, DataType::Decimal(..)) {
             Some(DataType::Decimal(38, 0))
         } else {
-            DataType::coerce(a, b)
+            DataType::super_type(a, b)
         };
     }
     if op == BinaryOp::Div
@@ -49,7 +49,7 @@ pub fn arithmetic_type(a: &DataType, op: BinaryOp, b: &DataType) -> Option<DataT
         return Some(DataType::Float64);
     }
     if op.is_bitwise() {
-        return DataType::coerce(a, b).filter(|dt| dt.is_integer() || *dt == DataType::Null);
+        return DataType::super_type(a, b).filter(|dt| dt.is_integer() || *dt == DataType::Null);
     }
     if [a, b]
         .iter()
@@ -58,7 +58,7 @@ pub fn arithmetic_type(a: &DataType, op: BinaryOp, b: &DataType) -> Option<DataT
         return None;
     }
     if !matches!(a, DataType::Decimal(..)) && !matches!(b, DataType::Decimal(..)) {
-        return DataType::coerce(a, b);
+        return DataType::super_type(a, b);
     }
     if a.is_float() || b.is_float() {
         return Some(DataType::Float64);

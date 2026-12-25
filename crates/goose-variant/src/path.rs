@@ -16,6 +16,8 @@
 
 use goose_common::error::IrError;
 
+use super::json::decode_unicode_escape;
+
 /// One navigation step in a [`VariantPath`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PathSegment {
@@ -193,35 +195,26 @@ impl VariantPath {
     }
 }
 
+enum QuoteError {
+    Unterminated,
+    InvalidEscape,
+}
+
 fn parse_lenient_quoted(
     trimmed: &str,
     quote_pos: usize,
     quote: u8,
     input: &str,
 ) -> Result<(String, usize), IrError> {
-    let bytes = trimmed.as_bytes();
-    let mut i = quote_pos + 1;
-    let mut field = String::new();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            let mut rest = &trimmed[i + 1..];
-            field.push(lenient_escape(&mut rest).ok_or_else(|| {
-                IrError::invalid_sql(format!("Invalid escape in variant path '{input}'"))
-            })?);
-            i = trimmed.len() - rest.len();
-            continue;
-        }
-        if b == quote {
-            return Ok((field, i + 1));
-        }
-        let ch = trimmed[i..].chars().next().unwrap();
-        field.push(ch);
-        i += ch.len_utf8();
+    match decode_quoted_key(&trimmed[quote_pos + 1..], quote as char, false) {
+        Ok((field, rest)) => Ok((field, trimmed.len() - rest.len())),
+        Err(QuoteError::InvalidEscape) => Err(IrError::invalid_sql(format!(
+            "Invalid escape in variant path '{input}'"
+        ))),
+        Err(QuoteError::Unterminated) => Err(IrError::invalid_sql(format!(
+            "Unterminated quoted key in variant path '{input}'"
+        ))),
     }
-    Err(IrError::invalid_sql(format!(
-        "Unterminated quoted key in variant path '{input}'"
-    )))
 }
 
 fn strict_quoted_field(remaining: &str, quote: char) -> Option<(String, &str)> {
@@ -229,68 +222,52 @@ fn strict_quoted_field(remaining: &str, quote: char) -> Option<(String, &str)> {
     Some((field, rest.strip_prefix(']')?))
 }
 
-fn strict_quoted_chars(mut remaining: &str, quote: char) -> Option<(String, &str)> {
+fn strict_quoted_chars(remaining: &str, quote: char) -> Option<(String, &str)> {
+    decode_quoted_key(remaining, quote, true).ok()
+}
+
+/// Decodes a quoted key body starting right after the opening `quote`.
+///
+/// In strict mode, only JSON escapes (plus `\'` when `quote == '\''`) are permitted and unescaped
+/// control characters are rejected. In lenient mode, JSON escapes decode identically while any
+/// other escaped character stands for itself (as in `\'` and `\.`).
+fn decode_quoted_key(
+    mut remaining: &str,
+    quote: char,
+    strict: bool,
+) -> Result<(String, &str), QuoteError> {
     let mut field = String::new();
     while let Some(ch) = remaining.chars().next() {
         remaining = &remaining[ch.len_utf8()..];
         match ch {
-            ch if ch == quote => return Some((field, remaining)),
+            ch if ch == quote => return Ok((field, remaining)),
             '\\' => {
-                let escaped = remaining.chars().next()?;
+                let Some(escaped) = remaining.chars().next() else {
+                    return Err(QuoteError::Unterminated);
+                };
                 remaining = &remaining[escaped.len_utf8()..];
-                match escaped {
-                    '\'' if quote == '\'' => field.push(escaped),
-                    '\\' | '"' | '/' => field.push(escaped),
-                    'b' => field.push('\x08'),
-                    'f' => field.push('\x0c'),
-                    'n' => field.push('\n'),
-                    'r' => field.push('\r'),
-                    't' => field.push('\t'),
-                    'u' => field.push(strict_unicode(&mut remaining)?),
-                    _ => return None,
-                }
+                let decoded = match escaped {
+                    'b' => '\x08',
+                    'f' => '\x0c',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'u' => {
+                        let (ch, consumed) = decode_unicode_escape(remaining.as_bytes())
+                            .map_err(|_| QuoteError::InvalidEscape)?;
+                        remaining = &remaining[consumed..];
+                        ch
+                    }
+                    '\'' if strict && quote == '\'' => '\'',
+                    '\\' | '"' | '/' if strict => escaped,
+                    other if !strict => other,
+                    _ => return Err(QuoteError::InvalidEscape),
+                };
+                field.push(decoded);
             }
-            ch if ch.is_control() => return None,
+            ch if strict && ch.is_control() => return Err(QuoteError::InvalidEscape),
             ch => field.push(ch),
         }
     }
-    None
-}
-
-/// Decodes one escape after `\` in a quoted key of [`VariantPath::parse`]. JSON escapes
-/// decode as in object keys, so `$["a\nb"]` and `$["\u00e9"]` name the keys a parsed
-/// document stores. Any other character stands for itself, as in `\'` and `\.`.
-fn lenient_escape(remaining: &mut &str) -> Option<char> {
-    let escaped = remaining.chars().next()?;
-    *remaining = &remaining[escaped.len_utf8()..];
-    Some(match escaped {
-        'b' => '\x08',
-        'f' => '\x0c',
-        'n' => '\n',
-        'r' => '\r',
-        't' => '\t',
-        'u' => strict_unicode(remaining)?,
-        other => other,
-    })
-}
-
-fn strict_unicode(remaining: &mut &str) -> Option<char> {
-    fn hex4(text: &mut &str) -> Option<u32> {
-        let digits = text.get(..4)?;
-        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        *text = &text[4..];
-        u32::from_str_radix(digits, 16).ok()
-    }
-    let first = hex4(remaining)?;
-    if (0xd800..=0xdbff).contains(&first) {
-        *remaining = remaining.strip_prefix("\\u")?;
-        let last = hex4(remaining)?;
-        if !(0xdc00..=0xdfff).contains(&last) {
-            return None;
-        }
-        return char::from_u32(0x1_0000 + ((first - 0xd800) << 10) + (last - 0xdc00));
-    }
-    char::from_u32(first)
+    Err(QuoteError::Unterminated)
 }

@@ -113,7 +113,7 @@ fn scan_does_not_redirect_a_missing_id_to_a_hidden_column() {
     let LogicalPlan::TableScan(scan) = &mut input else {
         panic!()
     };
-    scan.schema.fields[0].id = Some(goose_ir::ColumnId(17));
+    scan.schema.fields[0].id = goose_ir::ColumnId(17);
     scan.projection = Some(vec![1]);
     let plan = filter(input, missing_x("r").eq(lit(1i64)));
     assert_eq!(

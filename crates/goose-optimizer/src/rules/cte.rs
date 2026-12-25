@@ -326,7 +326,7 @@ fn rebind_inlined_scan_inner(
                     }
                     for field in &mut schema.fields {
                         if let Some((new_id, new_qual)) = bindings.get(&field.column_id()) {
-                            field.id = Some(*new_id);
+                            field.id = *new_id;
                             field.qualifier = new_qual.clone();
                         }
                     }
@@ -349,7 +349,7 @@ fn rebind_inlined_scan_inner(
             }
             for field in &mut scan.schema.fields {
                 if let Some((new_id, new_qual)) = bindings.get(&field.column_id()) {
-                    field.id = Some(*new_id);
+                    field.id = *new_id;
                     field.qualifier = new_qual.clone();
                 }
             }

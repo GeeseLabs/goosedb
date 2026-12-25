@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::fmt;
+use std::fmt::Write as _;
 
 /// High-level semantic category for machine classification, retry routing, and observability.
 #[derive(
@@ -222,7 +223,7 @@ impl ErrorReport {
     }
 
     /// Compact single-line origin tag for CLI/log headers, e.g. `stage=2, attempt=1, worker=w0`.
-    pub fn origin_summary(&self) -> Option<String> {
+    fn origin_summary(&self) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(q) = &self.context.query_id {
             parts.push(format!("query={q}"));
@@ -253,15 +254,16 @@ impl ErrorReport {
             self.code, self.category, self.retryable, self.message
         );
         if let Some(origin) = self.origin_summary() {
-            out.push_str(&format!("\n  origin: {origin}"));
+            let _ = write!(out, "\n  origin: {origin}");
         }
         for (idx, frame) in self.causes.iter().enumerate() {
             match &frame.location {
-                Some(loc) => out.push_str(&format!(
-                    "\n  #{idx} [{}] {} ({loc})",
-                    frame.code, frame.message
-                )),
-                None => out.push_str(&format!("\n  #{idx} [{}] {}", frame.code, frame.message)),
+                Some(loc) => {
+                    let _ = write!(out, "\n  #{idx} [{}] {} ({loc})", frame.code, frame.message);
+                }
+                None => {
+                    let _ = write!(out, "\n  #{idx} [{}] {}", frame.code, frame.message);
+                }
             }
         }
         if self.truncated {
@@ -305,11 +307,11 @@ impl ErrorReport {
             }
             if let Some(s) = bounded.context.stage_id {
                 sep(&mut out);
-                out.push_str(&format!("\"stage_id\":{s}"));
+                let _ = write!(out, "\"stage_id\":{s}");
             }
             if let Some(a) = bounded.context.attempt {
                 sep(&mut out);
-                out.push_str(&format!("\"attempt\":{a}"));
+                let _ = write!(out, "\"attempt\":{a}");
             }
             if let Some(w) = &bounded.context.worker_id {
                 sep(&mut out);
@@ -355,7 +357,6 @@ fn push_json_str(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                use std::fmt::Write;
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -390,186 +391,110 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
-/// Compact 1-byte machine-readable error classification shared across wire RPCs,
-/// HTTP status mapping and cluster retry/eviction policies.
-#[non_exhaustive]
-#[repr(u8)]
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
-)]
-pub enum ErrorCode {
-    InvalidSql = 1,
-    TableNotFound = 2,
-    AmbiguousColumn = 3,
-    TypeMismatch = 4,
-    Overflow = 5,
-    DivisionByZero = 6,
-    AuthRequired = 7,
-    CasConflict = 8,
-    Cancelled = 9,
-    MemoryLimitExceeded = 10,
-    Transport = 11,
-    DataCorruption = 12,
-    Expired = 13,
-    Internal = 14,
-    AccessDenied = 15,
-    QuotaExceeded = 16,
-    Timeout = 17,
-    InvalidRequest = 18,
-    Conflict = 19,
-    CommitUnknown = 20,
-}
-
-impl ErrorCode {
-    /// Complete ordered list of all defined error codes.
-    pub const ALL: &'static [Self] = &[
-        Self::InvalidSql,
-        Self::TableNotFound,
-        Self::AmbiguousColumn,
-        Self::TypeMismatch,
-        Self::Overflow,
-        Self::DivisionByZero,
-        Self::AuthRequired,
-        Self::CasConflict,
-        Self::Cancelled,
-        Self::MemoryLimitExceeded,
-        Self::Transport,
-        Self::DataCorruption,
-        Self::Expired,
-        Self::Internal,
-        Self::AccessDenied,
-        Self::QuotaExceeded,
-        Self::Timeout,
-        Self::InvalidRequest,
-        Self::Conflict,
-        Self::CommitUnknown,
-    ];
-
-    #[inline]
-    pub const fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    #[inline]
-    pub const fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            1 => Some(Self::InvalidSql),
-            2 => Some(Self::TableNotFound),
-            3 => Some(Self::AmbiguousColumn),
-            4 => Some(Self::TypeMismatch),
-            5 => Some(Self::Overflow),
-            6 => Some(Self::DivisionByZero),
-            7 => Some(Self::AuthRequired),
-            8 => Some(Self::CasConflict),
-            9 => Some(Self::Cancelled),
-            10 => Some(Self::MemoryLimitExceeded),
-            11 => Some(Self::Transport),
-            12 => Some(Self::DataCorruption),
-            13 => Some(Self::Expired),
-            14 => Some(Self::Internal),
-            15 => Some(Self::AccessDenied),
-            16 => Some(Self::QuotaExceeded),
-            17 => Some(Self::Timeout),
-            18 => Some(Self::InvalidRequest),
-            19 => Some(Self::Conflict),
-            20 => Some(Self::CommitUnknown),
-            _ => None,
+macro_rules! define_error_codes {
+    ($( $variant:ident = $num:literal => ($name:literal, $category:ident, $http:literal), )+ ) => {
+        /// Compact 1-byte machine-readable error classification shared across wire RPCs,
+        /// HTTP status mapping and cluster retry/eviction policies.
+        #[non_exhaustive]
+        #[repr(u8)]
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            PartialEq,
+            Eq,
+            Hash,
+            rkyv::Archive,
+            rkyv::Serialize,
+            rkyv::Deserialize,
+        )]
+        pub enum ErrorCode {
+            $( $variant = $num, )+
         }
-    }
 
-    /// High-level semantic error category shared across RPC, HTTP, and SDK clients.
-    pub const fn category(self) -> ErrorCategory {
-        match self {
-            Self::InvalidSql
-            | Self::InvalidRequest
-            | Self::TableNotFound
-            | Self::AmbiguousColumn
-            | Self::TypeMismatch
-            | Self::Overflow
-            | Self::DivisionByZero
-            | Self::AuthRequired
-            | Self::AccessDenied
-            | Self::Expired
-            | Self::Conflict => ErrorCategory::User,
-            Self::MemoryLimitExceeded | Self::QuotaExceeded | Self::Timeout => {
-                ErrorCategory::Resource
+        impl ErrorCode {
+            /// Complete ordered list of all defined error codes.
+            pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
+
+            #[inline]
+            pub const fn as_u8(self) -> u8 {
+                self as u8
             }
-            Self::Transport | Self::CasConflict | Self::Cancelled => ErrorCategory::Transient,
-            Self::DataCorruption | Self::CommitUnknown => ErrorCategory::Storage,
-            Self::Internal => ErrorCategory::Internal,
+
+            #[inline]
+            pub const fn from_u8(value: u8) -> Option<Self> {
+                match value {
+                    $( $num => Some(Self::$variant), )+
+                    _ => None,
+                }
+            }
+
+            /// High-level semantic error category shared across RPC, HTTP, and SDK clients.
+            pub const fn category(self) -> ErrorCategory {
+                match self {
+                    $( Self::$variant => ErrorCategory::$category, )+
+                }
+            }
+
+            /// Whether retrying the same operation on a fresh connection/attempt is generally safe.
+            ///
+            /// `CommitUnknown` is explicitly non-retryable because the prior write may already
+            /// have taken effect on storage; retrying blindly risks duplicate writes.
+            pub const fn is_retryable(self) -> bool {
+                matches!(
+                    self,
+                    Self::Transport | Self::CasConflict | Self::QuotaExceeded
+                )
+            }
+
+            /// Whether a value-level evaluation failure can become NULL inside TRY.
+            pub const fn is_try_recoverable(self) -> bool {
+                matches!(
+                    self,
+                    Self::DivisionByZero | Self::Overflow | Self::TypeMismatch | Self::InvalidSql
+                )
+            }
+
+            pub const fn http_status(self) -> u16 {
+                match self {
+                    $( Self::$variant => $http, )+
+                }
+            }
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $name, )+
+                }
+            }
+
+            pub fn from_str_name(name: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|code| code.as_str() == name)
+            }
         }
-    }
-
-    /// Whether retrying the same operation on a fresh connection/attempt is generally safe.
-    ///
-    /// `CommitUnknown` is explicitly non-retryable because the prior write may already have
-    /// taken effect on storage; retrying blindly risks duplicate writes.
-    pub const fn is_retryable(self) -> bool {
-        matches!(
-            self,
-            Self::Transport | Self::CasConflict | Self::QuotaExceeded
-        )
-    }
-
-    /// Whether a value-level evaluation failure can become NULL inside TRY.
-    pub const fn is_try_recoverable(self) -> bool {
-        matches!(
-            self,
-            Self::DivisionByZero | Self::Overflow | Self::TypeMismatch | Self::InvalidSql
-        )
-    }
-
-    pub const fn http_status(self) -> u16 {
-        match self {
-            Self::InvalidSql
-            | Self::InvalidRequest
-            | Self::AmbiguousColumn
-            | Self::TypeMismatch
-            | Self::Overflow
-            | Self::DivisionByZero => 400,
-            Self::AuthRequired => 401,
-            Self::AccessDenied => 403,
-            Self::QuotaExceeded => 429,
-            Self::TableNotFound => 404,
-            Self::CasConflict | Self::Conflict | Self::Cancelled => 409,
-            Self::Expired => 410,
-            Self::Transport => 503,
-            Self::Timeout => 504,
-            Self::MemoryLimitExceeded => 507,
-            Self::DataCorruption | Self::CommitUnknown | Self::Internal => 500,
-        }
-    }
+    };
 }
 
-impl ErrorCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidSql => "invalid_sql",
-            Self::InvalidRequest => "invalid_request",
-            Self::TableNotFound => "table_not_found",
-            Self::AmbiguousColumn => "ambiguous_column",
-            Self::TypeMismatch => "type_mismatch",
-            Self::Overflow => "overflow",
-            Self::DivisionByZero => "division_by_zero",
-            Self::AuthRequired => "auth_required",
-            Self::AccessDenied => "access_denied",
-            Self::QuotaExceeded => "quota_exceeded",
-            Self::CasConflict => "cas_conflict",
-            Self::Conflict => "conflict",
-            Self::Cancelled => "cancelled",
-            Self::Timeout => "timeout",
-            Self::MemoryLimitExceeded => "memory_limit_exceeded",
-            Self::Transport => "transport",
-            Self::DataCorruption => "data_corruption",
-            Self::Expired => "expired",
-            Self::Internal => "internal",
-            Self::CommitUnknown => "commit_unknown",
-        }
-    }
-
-    pub fn from_str_name(name: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|code| code.as_str() == name)
-    }
+define_error_codes! {
+    InvalidSql          = 1  => ("invalid_sql",           User,      400),
+    TableNotFound       = 2  => ("table_not_found",       User,      404),
+    AmbiguousColumn     = 3  => ("ambiguous_column",      User,      400),
+    TypeMismatch        = 4  => ("type_mismatch",         User,      400),
+    Overflow            = 5  => ("overflow",              User,      400),
+    DivisionByZero      = 6  => ("division_by_zero",      User,      400),
+    AuthRequired        = 7  => ("auth_required",         User,      401),
+    CasConflict         = 8  => ("cas_conflict",          Transient, 409),
+    Cancelled           = 9  => ("cancelled",             Transient, 409),
+    MemoryLimitExceeded = 10 => ("memory_limit_exceeded", Resource,  507),
+    Transport           = 11 => ("transport",             Transient, 503),
+    DataCorruption      = 12 => ("data_corruption",       Storage,   500),
+    Expired             = 13 => ("expired",               User,      410),
+    Internal            = 14 => ("internal",              Internal,  500),
+    AccessDenied        = 15 => ("access_denied",         User,      403),
+    QuotaExceeded       = 16 => ("quota_exceeded",        Resource,  429),
+    Timeout             = 17 => ("timeout",               Resource,  504),
+    InvalidRequest      = 18 => ("invalid_request",       User,      400),
+    Conflict            = 19 => ("conflict",              User,      409),
+    CommitUnknown       = 20 => ("commit_unknown",        Storage,   500),
 }
 
 impl fmt::Display for ErrorCode {

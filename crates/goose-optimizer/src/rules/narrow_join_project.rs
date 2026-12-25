@@ -193,13 +193,11 @@ fn unwrap_passthrough_project(
 }
 
 fn has_unique_column_resolution(schema: &Schema) -> bool {
-    schema.fields.iter().enumerate().all(|(idx, f)| {
-        schema.resolve_column(
-            f.id.unwrap_or(goose_ir::ColumnId::UNBOUND),
-            f.qualifier.as_deref(),
-            &f.name,
-        ) == Some(idx)
-    })
+    schema
+        .fields
+        .iter()
+        .enumerate()
+        .all(|(idx, f)| schema.resolve_column(f.id, f.qualifier.as_deref(), &f.name) == Some(idx))
 }
 
 /// Pre-evaluates pure, infallible single-side disjuncts of a `Filter` over an `Inner` join

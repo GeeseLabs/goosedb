@@ -177,7 +177,6 @@ pub use tree::try_transform_plan_down;
 pub use tree::try_transform_plan_exprs;
 pub use tree::try_transform_plan_up;
 pub use types::ColumnId;
-pub use types::ColumnIdGenerator;
 pub use types::DataType;
 pub use types::Field;
 pub use types::ScalarValue;

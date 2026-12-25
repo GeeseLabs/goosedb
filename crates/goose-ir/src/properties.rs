@@ -83,8 +83,8 @@ pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     #[cfg(any(feature = "test-utils", debug_assertions))]
     TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + schema.len());
     let i = schema.resolve_column(*id, qualifier.as_deref(), name)?;
-    if id.is_bound() && schema.fields[i].id == Some(*id) {
-        let dup = schema.fields[i + 1..].iter().any(|f| f.id == Some(*id));
+    if id.is_bound() && schema.fields[i].id == *id {
+        let dup = schema.fields[i + 1..].iter().any(|f| f.id == *id);
         return (!dup).then_some(i);
     }
     let ambiguous = if let Some(q) = qualifier.as_deref() {
@@ -222,7 +222,7 @@ impl<'a> SchemaSlotIndex<'a> {
         } else {
             *names.by_name.get(name)?
         };
-        (!id.is_bound() || self.schema.field(slot.first).id.is_none()).then_some(slot)
+        (!id.is_bound() || !self.schema.field(slot.first).id.is_bound()).then_some(slot)
     }
 
     /// Same first match as [`Schema::resolve_column`], including ID-less fallback.
@@ -275,8 +275,11 @@ pub fn cte_replay_slots(producer: &Schema, consumer: &Schema) -> Vec<Option<usiz
                 .iter()
                 .all(|c| producer.index_of_id(c.column_id()).is_none())
         } else {
-            let producer_ids: std::collections::HashSet<_> =
-                producer.fields.iter().filter_map(|f| f.id).collect();
+            let producer_ids: std::collections::HashSet<_> = producer
+                .fields
+                .iter()
+                .filter_map(|f| f.id.bound())
+                .collect();
             consumer
                 .fields
                 .iter()

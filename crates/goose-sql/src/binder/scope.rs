@@ -293,12 +293,12 @@ pub(super) fn assign_project_ids(projs: &[NamedExpr], fields: &mut [Field]) {
             && id.is_bound()
             && seen.insert(*id)
         {
-            field.id = Some(*id);
+            field.id = *id;
             continue;
         }
         let fresh = next_column_id();
         seen.insert(fresh);
-        field.id = Some(fresh);
+        field.id = fresh;
     }
 }
 

@@ -85,7 +85,7 @@ fn window_stage(
     let mut schema =
         WindowExpr::stage_schema(&exprs, names, partition_limit, &input.schema()).unwrap();
     for f in &mut schema.fields[base_len..] {
-        f.id = Some(next_column_id());
+        f.id = next_column_id();
     }
     LogicalPlan::Window {
         input: Box::new(input),

@@ -235,7 +235,7 @@ fn invalid(context: &'static str) -> impl Fn(goose_ir::IrError) -> VerifyErrorKi
 /// When every field in `schema` carries a bound `ColumnId`, a bound column reference
 /// whose `ColumnId` is absent from `schema` is rejected without falling back to bare name.
 fn resolve(context: &'static str, expr: &Expr, schema: &Schema) -> Check {
-    let all_fields_bound = !schema.is_empty() && schema.fields.iter().all(|f| f.id.is_some());
+    let all_fields_bound = !schema.is_empty() && schema.fields.iter().all(|f| f.id.is_bound());
     let mut missing = None;
     expr.any_expr(&mut |e| match e {
         Expr::Column {
@@ -244,9 +244,8 @@ fn resolve(context: &'static str, expr: &Expr, schema: &Schema) -> Check {
             name,
             ..
         } => {
-            let strict_id_missing = id.is_bound()
-                && all_fields_bound
-                && !schema.fields.iter().any(|f| f.id == Some(*id));
+            let strict_id_missing =
+                id.is_bound() && all_fields_bound && !schema.fields.iter().any(|f| f.id == *id);
             if strict_id_missing
                 || schema
                     .resolve_column(*id, qualifier.as_deref(), name)

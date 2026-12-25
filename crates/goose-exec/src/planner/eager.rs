@@ -135,8 +135,8 @@ fn expand(
     let mut schema =
         goose_ir::plan::expand_schema(&base.schema(), &sets, &names).map_err(ExecError::from)?;
     for f in &mut schema.fields {
-        if !f.column_id().is_bound() {
-            f.id = Some(next_column_id());
+        if !f.id.is_bound() {
+            f.id = next_column_id();
         }
     }
     Ok(Some(PhysicalPlan::Expand {

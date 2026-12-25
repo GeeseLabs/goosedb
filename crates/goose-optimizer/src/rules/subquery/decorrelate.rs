@@ -535,7 +535,7 @@ impl Rewrite {
         let mut ranked_schema =
             goose_ir::WindowExpr::stage_schema(&window_exprs, &[&rank_name], top, &schema)?;
         let rank = ranked_schema.fields.last_mut().expect("rank output");
-        rank.id = Some(next_column_id());
+        rank.id = next_column_id();
         let rank = col_ref(rank);
         let mut bounds = Vec::new();
         if skip > 0 {

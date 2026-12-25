@@ -75,7 +75,7 @@ impl Entry {
     }
 
     #[inline]
-    pub fn set_offset(&mut self, offset: usize) {
+    pub(crate) fn set_offset(&mut self, offset: usize) {
         *self = Self::new(self.tag(), offset);
     }
 
@@ -206,7 +206,7 @@ impl Entry {
     /// Fixed payload byte width for fixed-size scalar tags; `None` for inline/varlen/container
     /// tags.
     #[inline]
-    pub const fn fixed_payload_len(self) -> Option<usize> {
+    pub(crate) const fn fixed_payload_len(self) -> Option<usize> {
         match self.tag() {
             Self::TAG_INT8 | Self::TAG_UINT8 => Some(1),
             Self::TAG_INT16 | Self::TAG_UINT16 => Some(2),

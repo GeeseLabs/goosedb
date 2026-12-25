@@ -341,7 +341,7 @@ pub fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
         CteRef { id, schema } => {
             let mut schema = schema.clone();
             for (i, f) in schema.fields.iter_mut().enumerate() {
-                f.id = Some(ColumnId((i + 1) as u32));
+                f.id = ColumnId((i + 1) as u32);
                 f.name.clear();
             }
             return Some(CteRef { id: *id, schema });
@@ -349,7 +349,7 @@ pub fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
         Values { schema, rows } => {
             let mut schema = schema.clone();
             for (i, f) in schema.fields.iter_mut().enumerate() {
-                f.id = Some(ColumnId((i + 1) as u32));
+                f.id = ColumnId((i + 1) as u32);
                 f.name.clear();
             }
             return Some(Values {
@@ -414,7 +414,7 @@ pub fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
     }
     if let TableScan(s) = &mut key {
         for (i, f) in s.schema.fields.iter_mut().enumerate() {
-            f.id = Some(ColumnId((i + 1) as u32));
+            f.id = ColumnId((i + 1) as u32);
         }
         return Some(key);
     }
@@ -427,7 +427,7 @@ pub fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
         _ => return Some(key),
     };
     for (i, f) in schema.fields.iter_mut().enumerate() {
-        f.id = Some(ColumnId((i + 1) as u32));
+        f.id = ColumnId((i + 1) as u32);
         f.name.clear();
     }
     Some(key)
@@ -439,7 +439,7 @@ pub fn total(e: &Expr, s: &Schema) -> bool {
 fn unique_bound_slot_all_bound(schema: &Schema, id: ColumnId) -> Result<Option<usize>, ()> {
     let mut found = None;
     for (i, f) in schema.fields.iter().enumerate() {
-        if f.id == Some(id) {
+        if f.id == id {
             if found.is_some() {
                 return Err(());
             }
@@ -539,14 +539,8 @@ fn try_split_simple_bound_equi_join(
     right_schema: &Schema,
     require_same_type: bool,
 ) -> Option<Vec<(Expr, Expr)>> {
-    if !left_schema
-        .fields
-        .iter()
-        .all(|f| f.id.is_some_and(ColumnId::is_bound))
-        || !right_schema
-            .fields
-            .iter()
-            .all(|f| f.id.is_some_and(ColumnId::is_bound))
+    if !left_schema.fields.iter().all(|f| f.id.is_bound())
+        || !right_schema.fields.iter().all(|f| f.id.is_bound())
     {
         return None;
     }
@@ -567,14 +561,8 @@ pub(crate) fn is_simple_bound_equi_join_safe(
     right_schema: &Schema,
     require_same_type: bool,
 ) -> bool {
-    if !left_schema
-        .fields
-        .iter()
-        .all(|f| f.id.is_some_and(ColumnId::is_bound))
-        || !right_schema
-            .fields
-            .iter()
-            .all(|f| f.id.is_some_and(ColumnId::is_bound))
+    if !left_schema.fields.iter().all(|f| f.id.is_bound())
+        || !right_schema.fields.iter().all(|f| f.id.is_bound())
     {
         return false;
     }

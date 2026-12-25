@@ -1400,7 +1400,7 @@ fn coerce_join_keys(
             keys.push((l.clone(), r.clone()));
             continue;
         }
-        let common = DataType::coerce(&a, &b)
+        let common = DataType::super_type(&a, &b)
             .ok_or_else(|| ExecError::internal(format!("Incompatible join keys {a} and {b}")))?;
         if a.is_wide_integer_float_pair(&b) {
             // Never cast Int64 to Float64: f64 loses precision for |k| > 2^53.

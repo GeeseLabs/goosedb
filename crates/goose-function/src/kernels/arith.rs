@@ -915,7 +915,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
             return integer_true_division(lhs, rhs);
         }
     }
-    let common = DataType::coerce(&lt, &rt);
+    let common = DataType::super_type(&lt, &rt);
     if op.is_bitwise()
         && !common
             .as_ref()
@@ -1702,10 +1702,10 @@ fn eval_scalar_arith(
     r: &ScalarValue,
 ) -> exn::Result<ScalarValue, VectorError> {
     if l.is_null() || r.is_null() {
-        let dt = DataType::coerce(&l.data_type(), &r.data_type()).unwrap_or(DataType::Null);
+        let dt = DataType::super_type(&l.data_type(), &r.data_type()).unwrap_or(DataType::Null);
         return Ok(ScalarValue::Null(dt));
     }
-    let dt = DataType::coerce(&l.data_type(), &r.data_type())
+    let dt = DataType::super_type(&l.data_type(), &r.data_type())
         .ok_or_else(|| VectorError::type_mismatch(format!("Cannot apply {op} to {l} and {r}")))?;
     let lc = l.cast_to(&dt).map_err(VectorError::from)?;
     let rc = r.cast_to(&dt).map_err(VectorError::from)?;
