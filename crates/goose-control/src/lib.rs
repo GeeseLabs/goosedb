@@ -206,6 +206,7 @@ pub use workspace_api::workspace_sha256_hex;
 pub struct ControlPlaneConfig {
     pub allow_local_paths: bool,
     pub allowed_local_roots: Vec<PathBuf>,
+    pub location_grants: Vec<goose_io::policy::LocationGrant>,
     pub cors_allow_origins: Vec<String>,
     pub mode: String,
     /// Host explicitly advertised to direct workers for shared query scan budgets.
@@ -285,6 +286,7 @@ impl Default for ControlPlaneConfig {
         Self {
             allow_local_paths: false,
             allowed_local_roots: Vec::new(),
+            location_grants: Vec::new(),
             cors_allow_origins: Vec::new(),
             mode: "serve".into(),
             coordinator_advertise_host: None,
@@ -394,6 +396,7 @@ impl QueryExecutionResponse {
 struct InstanceBaseline {
     runtime: Arc<goose_dataframe::internal::RuntimeContext>,
     local_roots: Vec<(String, PathBuf)>,
+    remote_mounts: Vec<(String, String)>,
     tables: Option<SessionContext>,
 }
 
@@ -555,7 +558,7 @@ impl ControlPlane {
         exec_cfg.shuffle_mode = cfg.shuffle_mode;
         exec_cfg.shuffle_wire_compression = cfg.shuffle_wire_compression;
         exec_cfg.shuffle_uri = effective_shuffle_uri.clone();
-        let location_policy = if cfg.allow_local_paths {
+        let mut location_policy = if cfg.allow_local_paths {
             let mut policy = goose_io::LocationPolicy::default();
             if !matches!(cfg.mode.as_str(), "cli" | "sql") {
                 policy.http = goose_io::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback;
@@ -571,6 +574,9 @@ impl ControlPlane {
                 .collect();
             goose_io::LocationPolicy::confined(roots)
         };
+        if !cfg.location_grants.is_empty() {
+            location_policy = location_policy.with_grants(cfg.location_grants.clone());
+        }
         let catalog = ControlCatalog::new(exec_cfg).with_location_policy(location_policy);
         if !cfg.default_storage_credentials.is_empty() {
             catalog.set_default_storage_credentials(cfg.default_storage_credentials.clone());
@@ -1004,11 +1010,11 @@ impl ControlPlane {
             .fork()
             .with_runtime_context(Arc::default());
         let (denied_local, denied_remote) = self.internal_storage_denials();
-        session.set_location_policy(
-            goose_io::LocationPolicy::default()
-                .with_denied_local_roots(denied_local)
-                .with_denied_remote_prefixes(denied_remote),
-        );
+        let mut baseline_policy = goose_io::LocationPolicy::default()
+            .with_denied_local_roots(denied_local)
+            .with_denied_remote_prefixes(denied_remote);
+        baseline_policy.inherit_remote_grants(self.catalog.read_session().location_policy());
+        session.set_location_policy(baseline_policy);
         use goose_io::mounts::MountKind;
         use goose_io::workspace::CatalogSpec;
         use goose_io::workspace::TrustPosture;
@@ -1042,22 +1048,26 @@ impl ControlPlane {
             .map_err(ControlError::from_dataframe)?;
         let runtime = session.runtime_context();
         let mut local_roots = Vec::new();
+        let mut remote_mounts = Vec::new();
         for mount in runtime.mounts().iter() {
-            if matches!(mount.kind, MountKind::Directory | MountKind::Iceberg)
-                && !goose_io::is_remote_uri(&mount.source)
-            {
-                let path = goose_io::local_path_from_location(&mount.source)
-                    .map_err(ControlError::from_io)?;
-                local_roots.push((
-                    mount.alias.clone(),
-                    goose_io::LocalPathPolicy::resolve_path(&path)
-                        .map_err(ControlError::from_io)?,
-                ));
+            if matches!(mount.kind, MountKind::Directory | MountKind::Iceberg) {
+                if goose_io::is_remote_uri(&mount.source) {
+                    remote_mounts.push((mount.alias.clone(), mount.source.clone()));
+                } else {
+                    let path = goose_io::local_path_from_location(&mount.source)
+                        .map_err(ControlError::from_io)?;
+                    local_roots.push((
+                        mount.alias.clone(),
+                        goose_io::LocalPathPolicy::resolve_path(&path)
+                            .map_err(ControlError::from_io)?,
+                    ));
+                }
             }
         }
         Ok(InstanceBaseline {
             runtime,
             local_roots,
+            remote_mounts,
             tables: Some(session),
         })
     }
@@ -1162,25 +1172,27 @@ impl ControlPlane {
                     excluded_local_roots.push(resolved);
                 }
             }
-            baseline
-                .local_roots
-                .iter()
-                .filter(|(alias, root)| {
-                    let root_str = root.to_string_lossy();
-                    policy
-                        .authorize(
-                            &self.principal,
-                            TableAccess::Select,
-                            &TableResource {
-                                table_name: "*",
-                                mount_alias: Some(alias.as_str()),
-                                location: Some(root_str.as_ref()),
-                            },
-                        )
-                        .is_ok()
-                })
-                .map(|(_, root)| root.clone())
-                .collect()
+            let mut permitted = Vec::new();
+            for (alias, root) in &baseline.local_roots {
+                let root_str = root.to_string_lossy();
+                if policy
+                    .authorize(
+                        &self.principal,
+                        TableAccess::Select,
+                        &TableResource {
+                            table_name: "*",
+                            mount_alias: Some(alias.as_str()),
+                            location: Some(root_str.as_ref()),
+                        },
+                    )
+                    .is_ok()
+                {
+                    permitted.push(root.clone());
+                } else {
+                    excluded_local_roots.push(root.clone());
+                }
+            }
+            permitted
         } else {
             baseline
                 .local_roots
@@ -1188,12 +1200,34 @@ impl ControlPlane {
                 .map(|(_, root)| root.clone())
                 .collect()
         };
-        let (denied_local, denied_remote) = self.internal_storage_denials();
+        let can_write =
+            !self.jobs.options.read_only && self.principal.scopes.contains("query:write");
+        let (mut denied_local, mut denied_remote) = self.internal_storage_denials();
+        if !excluded_local_roots.is_empty() {
+            denied_local.extend(excluded_local_roots.iter().cloned());
+        }
+        if overlay.has_table_policy() {
+            let policy = overlay.table_policy();
+            for (alias, loc) in &baseline.remote_mounts {
+                let resource = TableResource {
+                    table_name: "*",
+                    mount_alias: Some(alias.as_str()),
+                    location: Some(loc.as_str()),
+                };
+                if policy
+                    .authorize(&self.principal, TableAccess::Select, &resource)
+                    .is_err()
+                {
+                    denied_remote.push(loc.clone());
+                }
+            }
+        }
         overlay.catalog = self.catalog.fork_for_session(
             baseline.runtime.clone(),
             catalog::SessionPolicyOverlay {
                 local_roots: &permitted_local_roots,
                 excluded_local_roots: &excluded_local_roots,
+                max_grant_mode: (!can_write).then_some(goose_io::policy::GrantMode::Read),
                 denied_local_roots: &denied_local,
                 denied_remote_prefixes: &denied_remote,
             },

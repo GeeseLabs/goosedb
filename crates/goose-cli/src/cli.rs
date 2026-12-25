@@ -1125,6 +1125,15 @@ pub struct ServeArgs {
     /// Permit SQL and API access to all local filesystem paths (env: GOOSE_ALLOW_LOCAL_PATHS).
     #[arg(help_heading = "Workspace & Data", long)]
     pub allow_local_paths: bool,
+    /// Grant explicit read (`r:`) or read-write (`rw:`) access to a local path or remote URI
+    /// prefix (repeatable, e.g. `--grant "rw:s3://bucket/prefix/*"`; env: GOOSE_GRANTS).
+    /// Maintain (`m:`) grants are parsed and remain write-denied until MAINTAIN privilege wiring.
+    #[arg(
+        help_heading = "Workspace & Data",
+        long = "grant",
+        value_name = "GRANT"
+    )]
+    pub grants: Vec<String>,
     /// Restrict API and SQL execution to read-only queries and disable client workspace/notebook
     /// writes (env: GOOSE_READ_ONLY).
     #[arg(help_heading = "Network & Auth", long)]
@@ -1376,6 +1385,11 @@ pub struct WorkerArgs {
     /// GOOSE_ALLOW_LOCAL_PATHS).
     #[arg(help_heading = "Network & Auth", long)]
     pub allow_local_paths: bool,
+    /// Grant explicit read (`r:`) or read-write (`rw:`) access to a local path or remote URI
+    /// prefix (repeatable, e.g. `--grant "r:s3://bucket/prefix/*"`; env: GOOSE_GRANTS).
+    /// Maintain (`m:`) grants are parsed and remain write-denied until MAINTAIN privilege wiring.
+    #[arg(help_heading = "Network & Auth", long = "grant", value_name = "GRANT")]
+    pub grants: Vec<String>,
     /// Worker control-plane transport: direct (inbound TCP) or tunnel (outbound WebSocket, no
     /// inbound port required; env: GOOSE_WORKER_TRANSPORT)
     #[arg(help_heading = "Network & Auth", long, value_enum)]

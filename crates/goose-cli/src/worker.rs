@@ -60,6 +60,26 @@ pub struct ResolvedWorkerConfig {
     pub idle_exit: Option<Duration>,
     drain_timeout: Duration,
     pub allow_local_paths: bool,
+    pub grants: Vec<goose_io::policy::LocationGrant>,
+}
+
+pub fn worker_location_policy(resolved: &ResolvedWorkerConfig) -> goose_io::LocationPolicy {
+    let mut policy = if resolved.allow_local_paths {
+        goose_io::LocationPolicy::default()
+            .with_http(goose_io::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback)
+    } else {
+        goose_io::LocationPolicy::confined(Vec::new())
+    };
+    if let Some(scratch) = resolved.scratch_dir.as_ref() {
+        policy = policy.with_denied_local_roots(vec![scratch.clone()]);
+    }
+    if let Some(remote_spill) = resolved.remote_spill_uri.as_deref() {
+        policy = policy.with_denied_remote_prefixes(vec![remote_spill.to_owned()]);
+    }
+    if !resolved.grants.is_empty() {
+        policy = policy.with_grants(resolved.grants.clone());
+    }
+    policy
 }
 
 fn sanitize_worker_host(raw: &str) -> Option<String> {
@@ -185,6 +205,7 @@ pub fn resolve_worker_config(
         args.allow_local_paths,
         file.server.allow_local_paths.unwrap_or(false),
     )?;
+    let grants = config::resolve_grants(&args.grants, &file.server.grants)?;
 
     Ok(ResolvedWorkerConfig {
         scratch_dir,
@@ -197,6 +218,7 @@ pub fn resolve_worker_config(
         idle_exit,
         drain_timeout,
         allow_local_paths,
+        grants,
     })
 }
 
@@ -305,12 +327,7 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
     } else {
         None
     };
-    let worker_policy = if resolved.allow_local_paths {
-        goose_io::LocationPolicy::default()
-            .with_http(goose_io::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback)
-    } else {
-        goose_io::LocationPolicy::confined(Vec::new())
-    };
+    let worker_policy = worker_location_policy(&resolved);
     let mut worker = WorkerNode::start_with_optional_observer(
         &bind.to_string(),
         exec_cfg,
@@ -605,12 +622,7 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     } else {
         None
     };
-    let worker_policy = if resolved.allow_local_paths {
-        goose_io::LocationPolicy::default()
-            .with_http(goose_io::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback)
-    } else {
-        goose_io::LocationPolicy::confined(Vec::new())
-    };
+    let worker_policy = worker_location_policy(&resolved);
     let mut worker = WorkerNode::start_tunnel_only(
         exec_cfg,
         goose_io::io_storage_provider_with_policy(

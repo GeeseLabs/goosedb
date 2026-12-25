@@ -416,6 +416,7 @@ impl std::fmt::Debug for NamedConnection {
 #[serde(default, deny_unknown_fields)]
 pub struct ServerSection {
     pub allow_local_paths: Option<bool>,
+    pub grants: Vec<String>,
     pub read_only: Option<bool>,
     pub cors_allow_origins: Vec<String>,
     pub catalog: Option<String>,
@@ -599,6 +600,35 @@ pub fn resolve_bool_env(flag: bool, key: &str, fallback: bool) -> exn::Result<bo
 
 pub(crate) fn resolve_allow_local_paths(flag: bool, fallback: bool) -> exn::Result<bool, CliError> {
     resolve_bool_env(flag, "GOOSE_ALLOW_LOCAL_PATHS", fallback)
+}
+
+/// Resolves explicit `--grant` entries from CLI flags, `GOOSE_GRANTS`, or `[server].grants`
+/// (CLI overrides env overrides config file, matching `cors_allow_origin` precedence).
+pub fn resolve_grants(
+    cli_grants: &[String],
+    file_grants: &[String],
+) -> exn::Result<Vec<goose_io::policy::LocationGrant>, CliError> {
+    let raw: Vec<String> = if !cli_grants.is_empty() {
+        cli_grants.to_vec()
+    } else if let Some(env_val) = non_empty_env("GOOSE_GRANTS") {
+        let entries: Vec<String> = env_val
+            .split([',', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if entries.is_empty() {
+            exn::bail!(CliError::invalid_arg(
+                "GOOSE_GRANTS cannot contain only empty separators"
+            ));
+        }
+        entries
+    } else {
+        file_grants.to_vec()
+    };
+    raw.into_iter()
+        .map(|spec| goose_io::policy::LocationGrant::parse(&spec).map_err(CliError::from_io))
+        .collect()
 }
 
 pub fn parse_env_size(key: &str) -> exn::Result<Option<ByteSize>, CliError> {

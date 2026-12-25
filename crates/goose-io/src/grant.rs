@@ -375,6 +375,19 @@ impl LocationGrants {
         self.excluded_local_roots.dedup();
     }
 
+    pub(crate) fn clamp_mode(&mut self, max_mode: GrantMode) {
+        for grant in &mut self.entries {
+            grant.mode = grant.mode.min(max_mode);
+        }
+        self.canonicalize_entries();
+    }
+
+    pub(crate) fn has_local_grant_for(&self, resolved: &Path) -> bool {
+        self.entries
+            .iter()
+            .any(|g| matches!(&g.target, GrantTarget::Local(root) if resolved.starts_with(root)))
+    }
+
     fn canonicalize_entries(&mut self) {
         self.entries.sort();
         self.entries.dedup();
