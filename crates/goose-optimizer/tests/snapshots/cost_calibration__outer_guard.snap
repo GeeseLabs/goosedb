@@ -1,0 +1,19 @@
+---
+source: crates/goose-optimizer/tests/cost_calibration.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Join (Left): on=[bk = ak]
+│ facts: fallible
+├─ TableScan: b projection=[*]
+└─ TableScan: a projection=[*]
+
+== Optimization Passes ==
+[join-reorder iter 1] JoinReorder (unchanged) -- why-not: fewer than 2 reorderable Inner Join nodes in plan (0)
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+Join (Left): on=[bk = ak]
+│ facts: fallible
+├─ TableScan: b projection=[*]
+└─ TableScan: a projection=[*]

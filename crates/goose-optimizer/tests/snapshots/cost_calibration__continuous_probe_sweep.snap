@@ -1,0 +1,24 @@
+---
+source: crates/goose-optimizer/tests/cost_calibration.rs
+expression: report
+---
+0.250 MiB 1.0000
+0.375 MiB 1.0000
+0.562 MiB 1.0000
+0.844 MiB 1.0000
+1.266 MiB 1.0000
+1.898 MiB 1.0000
+2.848 MiB 1.0000
+4.271 MiB 1.0000
+6.407 MiB 1.0000
+9.611 MiB 1.0000
+14.416 MiB 1.0000
+21.624 MiB 1.0000
+32.437 MiB 1.0271
+48.655 MiB 1.8260
+72.982 MiB 2.5615
+109.473 MiB 3.1905
+164.210 MiB 3.6953
+246.315 MiB 4.0802
+369.473 MiB 4.3623
+512.000 MiB 4.5294

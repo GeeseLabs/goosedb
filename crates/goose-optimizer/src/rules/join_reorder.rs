@@ -1264,6 +1264,106 @@ impl SubsetSource {
     }
 }
 
+/// Hash join work in units of one cache-resident probe. Widths are decoded
+/// bytes from `Schema::nominal_row_bytes` (including 24 for Utf8, 32 for Variant).
+#[derive(Clone, Copy, Debug)]
+pub struct JoinCostModel {
+    pub llc_bytes: usize,
+    pub entry_overhead: usize,
+    pub copy_per_byte: f64,
+    pub miss_penalty: f64,
+}
+
+impl Default for JoinCostModel {
+    fn default() -> Self {
+        Self {
+            llc_bytes: 32 * 1024 * 1024,
+            // A 12-byte hash entry and an 8-byte directory slot at 1.5 slots per row.
+            entry_overhead: 24,
+            // Budget one probe unit per cache line copied and up to five per random lookup.
+            copy_per_byte: 1. / 64.,
+            miss_penalty: 4.,
+        }
+    }
+}
+
+impl JoinCostModel {
+    /// Price an equijoin. Probe payload is streamed and charged only when emitted.
+    pub fn estimate_hash_join_cost(
+        self,
+        build_rows: f64,
+        build_row_bytes: usize,
+        probe_rows: f64,
+        output_rows: f64,
+        output_row_bytes: usize,
+    ) -> f64 {
+        let build_rows = clamp_non_negative(build_rows);
+        let probe_rows = clamp_non_negative(probe_rows);
+        let output_rows = clamp_non_negative(output_rows);
+        let output_bytes = if output_rows == 0. || output_row_bytes == 0 {
+            0.
+        } else {
+            output_rows * output_row_bytes as f64
+        };
+        join_step_work(probe_rows, build_rows, output_rows)
+            + self.memory_work(build_rows, build_row_bytes, probe_rows, output_bytes)
+    }
+
+    fn memory_work(
+        self,
+        build_rows: f64,
+        build_row_bytes: usize,
+        probe_rows: f64,
+        output_bytes: f64,
+    ) -> f64 {
+        let build_rows = clamp_non_negative(build_rows);
+        let probe_rows = clamp_non_negative(probe_rows);
+        let output_bytes = clamp_non_negative(output_bytes);
+        let copy_per_byte = clamp_non_negative(self.copy_per_byte);
+        let miss_penalty = clamp_non_negative(self.miss_penalty);
+        let payload = if build_rows == 0. || build_row_bytes == 0 {
+            0.
+        } else {
+            build_rows * build_row_bytes as f64
+        };
+        let entry_bytes = if build_rows == 0. || self.entry_overhead == 0 {
+            0.
+        } else {
+            build_rows * self.entry_overhead as f64
+        };
+        let footprint = payload + entry_bytes;
+        let cache = self.llc_bytes.max(1) as f64;
+        // Guard against `Inf / Inf = NaN` when an extreme cardinality estimate overflows `f64`.
+        let miss = if footprint <= cache {
+            0.
+        } else if (footprint + cache).is_finite() {
+            (footprint - cache) / (footprint + cache)
+        } else {
+            1.
+        };
+        let copy_work = if copy_per_byte == 0. || (payload == 0. && output_bytes == 0.) {
+            0.
+        } else {
+            copy_per_byte * (payload + output_bytes)
+        };
+        let miss_work = if miss_penalty == 0. || probe_rows == 0. || miss == 0. {
+            0.
+        } else {
+            miss_penalty * probe_rows * miss
+        };
+        copy_work + miss_work
+    }
+}
+
+#[inline]
+fn clamp_non_negative(value: f64) -> f64 {
+    if value.is_nan() || value <= 0. {
+        0.
+    } else {
+        value
+    }
+}
+
 impl JoinCost {
     pub fn join(self, right: Self, kind: JoinType, ndvs: &[(Option<u64>, Option<u64>)]) -> Self {
         let mut rows = estimate_join_cardinality_with_ndvs(
@@ -1333,11 +1433,9 @@ pub(crate) fn join_plan_cost(
             kind: goose_ir::JoinKind::Regular(kind @ (JoinType::Inner | JoinType::Cross)),
             ..
         } => {
-            let (on, filter) = split_reorder_condition(
-                condition.as_ref(),
-                &left.schema_ref(),
-                &right.schema_ref(),
-            );
+            let build_schema = right.schema_ref();
+            let (on, filter) =
+                split_reorder_condition(condition.as_ref(), &left.schema_ref(), &build_schema);
             let ndvs = on
                 .iter()
                 .map(|(a, b)| {
@@ -1347,11 +1445,24 @@ pub(crate) fn join_plan_cost(
                     )
                 })
                 .collect::<Vec<_>>();
-            let cost = child(left).join(child(right), *kind, &ndvs);
-            match filter {
-                Some(p) => cost.filtered(&p),
-                None => cost,
+            let probe = child(left);
+            let build = child(right);
+            let (probe_rows, build_rows) = (probe.rows.est_rows, build.rows.est_rows);
+            let mut cost = probe.join(build, *kind, &ndvs);
+            if let Some(p) = filter {
+                cost = cost.filtered(&p);
             }
+            // The row work above examines every candidate pair. Only surviving
+            // rows materialize, and a product without equality keys has no hash table.
+            if !on.is_empty() {
+                cost.work += JoinCostModel::default().memory_work(
+                    build_rows,
+                    build_schema.nominal_row_bytes(),
+                    probe_rows,
+                    cost.rows.est_rows * plan.schema_ref().nominal_row_bytes() as f64,
+                );
+            }
+            cost
         }
         LogicalPlan::Project { input, .. } => child(input),
         LogicalPlan::Filter { input, predicate }
@@ -1612,7 +1723,8 @@ fn reorder_component(
         } else {
             work(&orig_plan)
         };
-        let accepted = candidate < original;
+        // Do not move a residual across a product to save a fraction of one cache line.
+        let accepted = original - candidate >= 1.;
         cx.report(|out| {
             if !flat_delays.is_empty() {
                 let winner = if best.delayed == flat_delays {
@@ -2266,10 +2378,21 @@ fn search_connected(
             // The two orientations share the same output distribution. Only
             // materialize its evidence if the caller asks for a trace.
             cx.report(|out| price_pairs(&edges).write_risks(out, 0));
-            let (l, r) = (ests[0], ests[1]);
-            // Both orientations produce the same join cardinality. The local cost
-            // charges more per build row; network search starts at three leaves.
-            let (probe, build) = if l.est_rows < r.est_rows {
+            // Output work cancels. Keep the right build on ties without
+            // requesting key statistics to estimate the shared result.
+            let work = |build: usize, probe: usize| {
+                JoinCostModel::default().estimate_hash_join_cost(
+                    ests[build].est_rows,
+                    leaves[build].schema_ref().nominal_row_bytes(),
+                    ests[probe].est_rows,
+                    0.,
+                    0,
+                )
+            };
+            // Equal fallback counts provide no cardinality evidence for a swap.
+            let unmeasured_tie =
+                ests[0].est_rows == ests[1].est_rows && sources.iter().all(|e| e.uses_default());
+            let (probe, build) = if !unmeasured_tie && work(0, 1) < work(1, 0) {
                 (1, 0)
             } else {
                 (0, 1)
