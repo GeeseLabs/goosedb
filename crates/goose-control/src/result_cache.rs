@@ -32,7 +32,6 @@ use goose_io::workspace::ViewSpec;
 use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
@@ -620,16 +619,14 @@ fn reaches_volatile_sql(sql: &str, views: &BTreeMap<String, ViewSpec>) -> bool {
 }
 
 fn expr_is_deterministic(expr: &Expr) -> bool {
+    let props = expr.intrinsic_properties();
+    if !props.can_cache_result() {
+        return false;
+    }
+    if !props.effects.contains(goose_ir::ExprEffects::SUBQUERY) {
+        return true;
+    }
     !expr.any_expr(&mut |node| match node {
-        Expr::ScalarFunction { func, .. } => {
-            matches!(
-                func,
-                ScalarFunc::Uuid
-                    | ScalarFunc::UuidV7
-                    | ScalarFunc::Random
-                    | ScalarFunc::SamplePriority
-            ) || (!func.is_deterministic() && *func != ScalarFunc::Unnest)
-        }
         Expr::ScalarSubquery(sub)
         | Expr::Exists { subquery: sub, .. }
         | Expr::InSubquery { subquery: sub, .. } => !plan_is_deterministic(sub),

@@ -171,18 +171,20 @@ impl ExprKey {
     /// Preserve original names, qualifiers, cached types and literal encodings.
     /// Non-deterministic expressions never share an equivalence key.
     pub(super) fn unbound(e: &Expr) -> Option<Self> {
-        (!e.contains_subquery() && e.is_deterministic()).then(|| Self(e.clone()))
+        let props = e.intrinsic_properties();
+        (!props.effects.contains(goose_ir::ExprEffects::SUBQUERY) && props.can_cse())
+            .then(|| Self(e.clone()))
     }
 
     pub fn new(e: &Expr, schema: &Schema) -> Option<Self> {
-        if !e.is_deterministic() {
+        if !e.intrinsic_properties().can_cse() {
             return None;
         }
         positional_key(e, schema, 0).map(Self)
     }
 
     pub(super) fn with_index(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<Self> {
-        if !e.is_deterministic() {
+        if !e.intrinsic_properties().can_cse() {
             return None;
         }
         map_columns(e, |c| {
@@ -195,7 +197,9 @@ impl ExprKey {
 
 impl<'a> ExprKey<Cow<'a, Expr>> {
     pub(super) fn borrowed(e: &'a Expr) -> Option<Self> {
-        (!e.contains_subquery() && e.is_deterministic()).then_some(Self(Cow::Borrowed(e)))
+        let props = e.intrinsic_properties();
+        (!props.effects.contains(goose_ir::ExprEffects::SUBQUERY) && props.can_cse())
+            .then_some(Self(Cow::Borrowed(e)))
     }
 
     pub(super) fn into_owned(self) -> ExprKey<Cow<'static, Expr>> {

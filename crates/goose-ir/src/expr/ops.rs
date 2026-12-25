@@ -256,12 +256,17 @@ macro_rules! scalar_functions {
 }
 
 impl ScalarFunc {
-    /// Returns true when repeated evaluations with identical argument values are guaranteed
-    /// to yield identical outputs (independent of row order, batch boundaries, or external state).
-    pub const fn is_deterministic(self) -> bool {
+    /// Evaluation stability in the `Immutable < Stable < Volatile` lattice.
+    ///
+    /// Note that `UNNEST` is `Immutable` with [`crate::ExprEffects::SET_RETURNING`] rather than
+    /// `Volatile`, keeping volatility orthogonal to set-returning multiplicity.
+    pub const fn volatility(self) -> crate::Volatility {
         match self {
-            Self::Unnest | Self::SamplePriority | Self::Uuid | Self::UuidV7 | Self::Random => false,
-            Self::Upper
+            Self::SamplePriority | Self::Uuid | Self::UuidV7 | Self::Random => {
+                crate::Volatility::Volatile
+            }
+            Self::Unnest
+            | Self::Upper
             | Self::Lower
             | Self::Length
             | Self::Abs
@@ -388,8 +393,24 @@ impl ScalarFunc {
             | Self::ArrayDistinct
             | Self::ArraySort
             | Self::ArrayToString
-            | Self::ArraysOverlap => true,
+            | Self::ArraysOverlap => crate::Volatility::Immutable,
         }
+    }
+
+    /// Structural effects carried by this scalar function (orthogonal to volatility).
+    pub const fn effects(self) -> crate::ExprEffects {
+        match self {
+            Self::Unnest => crate::ExprEffects::SET_RETURNING,
+            Self::SamplePriority => crate::ExprEffects::SAMPLE_PRIORITY,
+            _ => crate::ExprEffects::EMPTY,
+        }
+    }
+
+    /// Returns true when repeated evaluations with identical argument values are guaranteed
+    /// to yield identical outputs and scalar multiplicity (neither volatile nor set-returning).
+    pub const fn is_deterministic(self) -> bool {
+        !matches!(self.volatility(), crate::Volatility::Volatile)
+            && !self.effects().contains(crate::ExprEffects::SET_RETURNING)
     }
 }
 

@@ -253,20 +253,16 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
         let mut left_arms: Vec<Expr> = Vec::new();
         let mut mixed_arms: Vec<Expr> = Vec::new();
         for arm in arms {
-            if !arm.is_deterministic_scalar() {
-                mixed_arms.push(arm.clone());
-                continue;
-            }
             let mut r_slots = HashSet::new();
             let mut l_slots = HashSet::new();
             if collect_right_only_slots(arm, &left_schema, &right_schema, &mut r_slots)
                 && !r_slots.is_empty()
-                && goose_function::expr_is_infallible(arm, Some(&right_schema))
+                && goose_function::expr_properties(arm, Some(&right_schema)).can_speculate()
             {
                 right_arms.push(arm.clone());
             } else if collect_right_only_slots(arm, &right_schema, &left_schema, &mut l_slots)
                 && !l_slots.is_empty()
-                && goose_function::expr_is_infallible(arm, Some(&left_schema))
+                && goose_function::expr_properties(arm, Some(&left_schema)).can_speculate()
             {
                 left_arms.push(arm.clone());
             } else {
@@ -538,13 +534,14 @@ fn try_narrow_side(
             && collect_right_only_slots(inner, other_schema, target_schema, &mut right_slots)
             && !right_slots.is_empty();
         let infallible = target_only
-            && inner.is_deterministic_scalar()
-            && inner.is_infallible_with(
-                Some(target_schema),
-                false,
-                &goose_function::scalar_is_total,
-                Some((true, None)),
-            );
+            && inner
+                .properties_with(
+                    Some(target_schema),
+                    false,
+                    &goose_function::scalar_is_total,
+                    Some((true, None)),
+                )
+                .can_speculate();
         let out_field = if infallible {
             inner
                 .to_field(target_schema)

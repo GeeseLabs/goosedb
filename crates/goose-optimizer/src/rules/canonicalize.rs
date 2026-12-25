@@ -45,7 +45,6 @@ use goose_ir::IrError;
 use goose_ir::JoinKind;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
@@ -1384,21 +1383,7 @@ fn canonicalize_between(
 /// Whether `expr` can safely be reordered or deduplicated within an associative/
 /// commutative chain without changing short-circuit error, volatility, or subquery semantics.
 pub(crate) fn is_reorder_safe(expr: &Expr, schema: &Schema) -> bool {
-    total(expr, schema)
-        && !expr.any_expr(&mut |e| {
-            matches!(
-                e,
-                Expr::ScalarSubquery(_)
-                    | Expr::Exists { .. }
-                    | Expr::InSubquery { .. }
-                    | Expr::OuterColumn { .. }
-                    | Expr::Aggregate { .. }
-            ) || matches!(
-                e,
-                Expr::ScalarFunction { func, .. }
-                    if *func == ScalarFunc::Unnest || !func.is_deterministic()
-            )
-        })
+    total(expr, schema) && expr.intrinsic_properties().is_deterministic_scalar()
 }
 
 fn cmp_scalar_exact(a: &ScalarValue, b: &ScalarValue) -> Ordering {

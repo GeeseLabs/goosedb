@@ -95,7 +95,19 @@ pub fn scalar_is_total(func: goose_ir::ScalarFunc) -> bool {
         .is_some_and(|entry| !entry.sig.fallible)
 }
 
-/// Whether a bound expression can be evaluated outside its current selection.
+/// Derives the complete algebraic [`goose_ir::ExprProperties`] (volatility, totality, and
+/// structural/scope effects) for a bound expression against an optional input schema.
+pub fn expr_properties(
+    expr: &goose_ir::Expr,
+    schema: Option<&goose_ir::Schema>,
+) -> goose_ir::ExprProperties {
+    expr.properties_with(schema, false, &scalar_is_total, None)
+}
+
+/// Whether a bound expression can be evaluated outside its current selection without raising a
+/// runtime error. Callers that also require deterministic local scalar semantics (e.g. join
+/// pushdown, disjunction hoisting, or expression reordering) should check
+/// [`expr_properties`]`(expr, schema).can_speculate()` instead.
 pub fn expr_is_infallible(expr: &goose_ir::Expr, schema: Option<&goose_ir::Schema>) -> bool {
     expr.is_infallible_with(schema, false, &scalar_is_total, None)
 }

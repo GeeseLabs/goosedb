@@ -18,7 +18,6 @@ use goose_types::ColumnId;
 use goose_types::Schema;
 
 use crate::expr::Expr;
-use crate::expr::ScalarFunc;
 
 /// Store plans and expressions at their own sizes while preserving worklist order.
 #[derive(Default)]
@@ -220,27 +219,20 @@ impl Expr {
     }
 
     pub fn contains_subquery(&self) -> bool {
-        self.any_expr(&mut |expr| {
-            matches!(
-                expr,
-                Self::ScalarSubquery(_) | Self::InSubquery { .. } | Self::Exists { .. }
-            )
-        })
+        self.intrinsic_properties()
+            .effects
+            .contains(crate::ExprEffects::SUBQUERY)
     }
 
     pub fn contains_aggregate(&self) -> bool {
-        self.any_expr(&mut |e| matches!(e, Self::Aggregate { .. }))
+        self.intrinsic_properties()
+            .effects
+            .contains(crate::ExprEffects::AGGREGATE)
     }
 
     pub fn contains_unnest(&self) -> bool {
-        self.any_expr(&mut |expr| {
-            matches!(
-                expr,
-                Self::ScalarFunction {
-                    func: ScalarFunc::Unnest,
-                    ..
-                }
-            )
-        })
+        self.intrinsic_properties()
+            .effects
+            .contains(crate::ExprEffects::SET_RETURNING)
     }
 }

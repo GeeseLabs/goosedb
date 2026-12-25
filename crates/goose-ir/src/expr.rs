@@ -14,12 +14,17 @@
 
 pub mod decimal;
 mod ops;
+pub mod properties;
 mod walk;
 
 use std::hash::Hash;
 use std::hash::Hasher;
 
 pub use ops::*;
+pub use properties::ExprEffects;
+pub use properties::ExprProperties;
+pub use properties::Fallibility;
+pub use properties::Volatility;
 use stacksafe::stacksafe;
 pub(crate) use walk::DropWorklist;
 pub(crate) use walk::expr_children;
@@ -438,24 +443,14 @@ impl Expr {
     /// Whether this expression contains no non-deterministic scalar functions (such as
     /// `RANDOM()`, `UUID()`, or `UUID_V7()`), even inside aggregates or window expressions.
     pub fn is_deterministic(&self) -> bool {
-        !self.any_expr(&mut |expr| {
-            matches!(expr, Expr::ScalarFunction { func, .. } if !func.is_deterministic())
-        })
+        self.intrinsic_properties().is_deterministic()
     }
 
     /// Whether this expression is a pure deterministic scalar function of its input columns
     /// (excluding subqueries, outer references, aggregates, window functions, set-returning
     /// calls, and non-deterministic functions).
     pub fn is_deterministic_scalar(&self) -> bool {
-        !self.any_expr(&mut |expr| match expr {
-            Expr::ScalarFunction { func, .. } => !func.is_deterministic(),
-            Expr::OuterColumn { .. }
-            | Expr::ScalarSubquery(_)
-            | Expr::Exists { .. }
-            | Expr::InSubquery { .. }
-            | Expr::Aggregate { .. } => true,
-            _ => false,
-        })
+        self.intrinsic_properties().is_deterministic_scalar()
     }
 
     /// Whether this bound expression can safely be evaluated on additional rows.
