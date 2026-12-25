@@ -30,6 +30,7 @@ use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::FrameBound;
 use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -38,8 +39,6 @@ use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFrame;
-use goose_ir::WindowFrameBound;
-use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
 use goose_ir::col_ref;
 use goose_test_utils::ResultPolicy;
@@ -272,10 +271,9 @@ fn all_spilling_operators_preserve_oracle_and_zero_leak_under_tight_pools() {
             args: vec![col_ref(left_schema.field(1))],
             partition_by: vec![col_ref(left_schema.field(0))],
             order_by: vec![SortExpr::new(col_ref(left_schema.field(1)), true, false)],
-            frame: Some(WindowFrame {
-                units: WindowFrameUnits::Rows,
-                start: WindowFrameBound::Preceding(8),
-                end: WindowFrameBound::CurrentRow,
+            frame: Some(WindowFrame::Rows {
+                start: FrameBound::Preceding(8),
+                end: FrameBound::CurrentRow,
             }),
             ignore_nulls: false,
             filter: None,
