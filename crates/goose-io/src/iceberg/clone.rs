@@ -470,13 +470,36 @@ struct ClonedMetadataBuildInput<'a> {
     write_origin: &'a WriteOriginWire,
 }
 
-fn validate_metadata_spec(meta: &IcebergTableMetadata) -> exn::Result<(), IoError> {
+fn validate_metadata_spec(
+    meta: &IcebergTableMetadata,
+    existing_dst: Option<&IcebergTableMetadata>,
+) -> exn::Result<(), IoError> {
     let bytes = serialize_iceberg_metadata_json(meta, None)?;
-    goose_iceberg_spec::TableMetadata::parse(&bytes).map_err(|e| {
+    let parsed = goose_iceberg_spec::TableMetadata::parse(&bytes).map_err(|e| {
         IoError::invalid_sql(format!(
             "Cloned table metadata violates Apache Iceberg schema or partition evolution rules: {e}"
         ))
     })?;
+    let parsed_prior = match existing_dst {
+        Some(prev) => {
+            let prev_bytes = serialize_iceberg_metadata_json(prev, None)?;
+            Some(
+                goose_iceberg_spec::TableMetadata::parse(&prev_bytes).map_err(|e| {
+                    IoError::data_corruption(format!(
+                        "Existing destination table metadata is invalid: {e}"
+                    ))
+                })?,
+            )
+        }
+        None => None,
+    };
+    parsed
+        .validate_schema_transition(parsed_prior.as_ref())
+        .map_err(|e| {
+            IoError::invalid_sql(format!(
+                "Cloned table metadata violates Apache Iceberg schema transition rules: {e}"
+            ))
+        })?;
     Ok(())
 }
 
@@ -564,7 +587,7 @@ fn build_cloned_metadata_skeleton(
             },
             extra,
         };
-        validate_metadata_spec(&metadata)?;
+        validate_metadata_spec(&metadata, None)?;
         return Ok(ClonedMetadataLayout {
             metadata,
             spec_id_remap,
@@ -674,7 +697,7 @@ fn build_cloned_metadata_skeleton(
         next_row_id,
         extra,
     };
-    validate_metadata_spec(&metadata)?;
+    validate_metadata_spec(&metadata, Some(prev))?;
     Ok(ClonedMetadataLayout {
         metadata,
         spec_id_remap,
@@ -686,7 +709,7 @@ fn build_cloned_metadata_skeleton(
 /// data files are never silently reintroduced with conflicting v3 row IDs.
 #[derive(Default)]
 struct PrevDestinationFiles {
-    live_by_path: HashMap<String, TrackedManifestEntry>,
+    live_by_path: HashMap<(String, Option<i64>), TrackedManifestEntry>,
     dropped_data_paths: HashSet<String>,
 }
 
@@ -701,6 +724,11 @@ fn load_prev_destination_files(
         return Ok(state);
     };
     let normalize_entry_path = |raw: &str| -> exn::Result<String, IoError> {
+        if is_remote_uri(raw) {
+            let canon = crate::canonicalize_remote_uri(raw)?;
+            dst_credentials.location_policy().check_read_path(&canon)?;
+            return Ok(canon);
+        }
         if let Some(dir) = dst_local_dir {
             let abs = resolve_iceberg_path_with_location(dir, Some(&prev.location), raw);
             path_to_file_uri(&abs)
@@ -725,7 +753,8 @@ fn load_prev_destination_files(
         let entries = dst_backend.load_snapshot_entries(prev, cur_snap)?;
         for item in entries.data.into_iter().chain(entries.deletes) {
             let norm = normalize_entry_path(&item.entry.data_file.file_path)?;
-            state.live_by_path.insert(norm, item);
+            let offset = item.entry.data_file.content_offset;
+            state.live_by_path.insert((norm, offset), item);
         }
     }
     for snap in &prev.snapshots {
@@ -743,7 +772,8 @@ fn load_prev_destination_files(
         let entries = dst_backend.load_snapshot_entries(prev, snap)?;
         for item in entries.data {
             let norm = normalize_entry_path(&item.entry.data_file.file_path)?;
-            if !state.live_by_path.contains_key(&norm) {
+            let offset = item.entry.data_file.content_offset;
+            if !state.live_by_path.contains_key(&(norm.clone(), offset)) {
                 state.dropped_data_paths.insert(norm);
             }
         }
@@ -753,7 +783,7 @@ fn load_prev_destination_files(
 
 struct CloneSnapshotInput<'a> {
     src_meta: &'a IcebergTableMetadata,
-    src_snap: &'a IcebergSnapshot,
+    src_snap: Option<&'a IcebergSnapshot>,
     data_items: &'a [TrackedManifestEntry],
     delete_items: &'a [TrackedManifestEntry],
     spec_id_remap: &'a HashMap<i32, i32>,
@@ -785,7 +815,10 @@ fn prepare_cloned_snapshot_entries(
             ));
         }
         let mut cloned = item.clone();
-        if let Some(prev_live) = prev_files.live_by_path.get(path) {
+        if let Some(prev_live) = prev_files
+            .live_by_path
+            .get(&(path.clone(), item.entry.data_file.content_offset))
+        {
             // File is already live in the replaced table's current snapshot: retain its exact
             // EXISTING metadata and v3 row allocation to preserve AllocationHistory invariants.
             cloned.spec_id = prev_live.spec_id;
@@ -840,7 +873,7 @@ fn attach_cloned_snapshot(
     let base_seq = dst_meta
         .last_sequence_number
         .max(src_meta.last_sequence_number)
-        .max(src_snap.sequence_number);
+        .max(src_snap.map_or(0, |s| s.sequence_number));
     let dst_seq = base_seq
         .checked_add(1)
         .ok_or_else(|| IoError::overflow("Iceberg sequence number overflow"))?;
@@ -1292,10 +1325,15 @@ pub fn clone_iceberg_table(
             };
             let mut guard =
                 ManifestWriteGuard::remote(store.clone(), RemoteCommitArtifacts::new(store), None);
-            let (snap_id, rows) = if let Some(ref snap) = src_snap {
+            let (snap_id, rows) = if src_snap.is_some()
+                || existing_meta
+                    .as_ref()
+                    .and_then(|m| m.current_snapshot_id)
+                    .is_some()
+            {
                 let input = CloneSnapshotInput {
                     src_meta: &src_meta,
-                    src_snap: snap,
+                    src_snap: src_snap.as_ref(),
                     data_items: &data_items,
                     delete_items: &delete_items,
                     spec_id_remap: &spec_id_remap,
@@ -1326,10 +1364,15 @@ pub fn clone_iceberg_table(
                 PrevDestinationFiles::default()
             };
             let mut guard = ManifestWriteGuard::local(&dst_dir);
-            let (snap_id, rows) = if let Some(ref snap) = src_snap {
+            let (snap_id, rows) = if src_snap.is_some()
+                || existing_meta
+                    .as_ref()
+                    .and_then(|m| m.current_snapshot_id)
+                    .is_some()
+            {
                 let input = CloneSnapshotInput {
                     src_meta: &src_meta,
-                    src_snap: snap,
+                    src_snap: src_snap.as_ref(),
                     data_items: &data_items,
                     delete_items: &delete_items,
                     spec_id_remap: &spec_id_remap,
@@ -1412,10 +1455,15 @@ pub fn clone_iceberg_table(
             PrevDestinationFiles::default()
         };
         let mut guard = ManifestWriteGuard::local(&dst_dir);
-        let (target_snapshot_id, cloned_rows) = if let Some(ref snap) = src_snap {
+        let (target_snapshot_id, cloned_rows) = if src_snap.is_some()
+            || existing_meta
+                .as_ref()
+                .and_then(|m| m.current_snapshot_id)
+                .is_some()
+        {
             let input = CloneSnapshotInput {
                 src_meta: &src_meta,
-                src_snap: snap,
+                src_snap: src_snap.as_ref(),
                 data_items: &data_items,
                 delete_items: &delete_items,
                 spec_id_remap: &spec_id_remap,
@@ -1491,10 +1539,15 @@ pub fn clone_iceberg_table(
         RemoteCommitArtifacts::new(store.clone()),
         None,
     );
-    let (target_snapshot_id, cloned_rows) = if let Some(ref snap) = src_snap {
+    let (target_snapshot_id, cloned_rows) = if src_snap.is_some()
+        || existing_meta
+            .as_ref()
+            .and_then(|m| m.current_snapshot_id)
+            .is_some()
+    {
         let input = CloneSnapshotInput {
             src_meta: &src_meta,
-            src_snap: snap,
+            src_snap: src_snap.as_ref(),
             data_items: &data_items,
             delete_items: &delete_items,
             spec_id_remap: &spec_id_remap,

@@ -755,4 +755,52 @@ fn clone_directory_catalog_validates_spec_and_preserves_current_schema_evolution
     )
     .unwrap_err();
     assert_eq!(spoof_err.code, ErrorCode::AccessDenied);
+
+    // Replacing a non-empty destination with an empty source table publishes an empty
+    // overwrite snapshot rather than retaining stale destination rows.
+    let count_rows = |dir: &Path| -> usize {
+        let src = IcebergTableSource::open_location_at(
+            "check",
+            &dir.to_string_lossy(),
+            IcebergSnapshotSelector::Current,
+            creds.clone(),
+        )
+        .unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+            .unwrap();
+        morsels
+            .into_iter()
+            .flat_map(|m| src.read_morsel(&m, 1024).unwrap())
+            .map(|b| b.compact().num_rows)
+            .sum()
+    };
+    let empty_src = wh.join("empty_src");
+    IcebergTableWriter::write_table_v3(&empty_src, &schema, &[], None, 1024, &[]).unwrap();
+    let non_empty_dst = wh.join("non_empty_dst");
+    clone_iceberg_table(
+        &src_dir.to_string_lossy(),
+        None,
+        &creds,
+        &non_empty_dst.to_string_lossy(),
+        &creds,
+        IcebergCloneRequest::default(),
+    )
+    .unwrap();
+    assert!(count_rows(&non_empty_dst) > 0);
+    let cleared = clone_iceberg_table(
+        &empty_src.to_string_lossy(),
+        None,
+        &creds,
+        &non_empty_dst.to_string_lossy(),
+        &creds,
+        IcebergCloneRequest {
+            replace: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(cleared.target_snapshot_id.is_some());
+    assert_eq!(cleared.cloned_rows, 0);
+    assert_eq!(count_rows(&non_empty_dst), 0);
 }
