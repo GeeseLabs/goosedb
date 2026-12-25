@@ -75,11 +75,15 @@ pub use deletion_vector::read_puffin_deletion_vector;
 pub use deletion_vector::write_puffin_deletion_vectors;
 pub use dml::DEFAULT_COW_REWRITE_RATIO;
 pub use dml::DmlConflictPolicy;
+pub use dml::DmlStagingMetadata;
 pub use dml::IcebergDmlPolicy;
 pub use dml::IcebergDmlReport;
 pub use dml::IcebergDmlRequest;
+pub use dml::StagedDmlFiles;
+pub use dml::StagedDmlGuard;
 pub use dml::commit_iceberg_dml_catalog;
 pub use dml::commit_iceberg_dml_location;
+pub use dml::stage_dml_batches_to_parquet;
 // Share the catalog's view request and metadata types with SQL execution.
 pub use goose_iceberg_catalog::CreateViewRequest;
 pub use goose_iceberg_catalog::ReplaceViewRequest;

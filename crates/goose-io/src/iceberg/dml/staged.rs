@@ -14,14 +14,24 @@
 
 //! Staged data file ingestion for atomic Iceberg `UPDATE` and `MERGE` DML commits.
 
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::WriteOriginWire;
+use goose_vector::RowVector;
 
+use crate::adaptive_encoder::AdaptiveEncoderConfig;
+use crate::adaptive_encoder::AdaptiveParquetWriter;
 use crate::child_uri;
+use crate::credentials::StorageCredentials;
 use crate::error::IoError;
+use crate::iceberg::compact::CatalogTableTarget;
 use crate::iceberg::compact::CompactBackend;
 use crate::iceberg::compact::FileRefKey;
 use crate::iceberg::compact::ManifestWriteGuard;
@@ -29,8 +39,12 @@ use crate::iceberg::compact::TrackedManifestEntry;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::metadata::IcebergDataFormat;
+use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
+use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::partition::transform_value;
 use crate::iceberg::writer::IcebergStagedFile;
 use crate::iceberg::writer::compute_data_file_stats;
 use crate::iceberg::writer::move_file;
@@ -38,6 +52,474 @@ use crate::iceberg::writer::validate_precomputed_footer_stats;
 use crate::iceberg::writer::validate_staged_partition_map;
 use crate::local_io::AdmittedFile;
 use crate::sink::validate_relative_file;
+
+/// Immutable Iceberg table schema, active snapshot ID, and default partition spec captured for
+/// staging `UPDATE`/`MERGE` Parquet data files.
+#[derive(Debug, Clone)]
+pub struct DmlStagingMetadata {
+    schema: Schema,
+    field_ids: Vec<i32>,
+    ice_fields: Vec<IcebergField>,
+    spec_id: i32,
+    current_snapshot_id: Option<i64>,
+    partition_spec: Option<PartitionSpec>,
+}
+
+fn check_dml_location_write_policy(
+    location: &str,
+    credentials: &StorageCredentials,
+) -> exn::Result<(), IoError> {
+    if crate::is_remote_uri(location) {
+        let canonical = crate::canonicalize_remote_uri(location)?;
+        credentials.location_policy().check_write_path(&canonical)?;
+    } else {
+        let local = crate::opendal_store::local_path_from_location(location)?;
+        credentials
+            .location_policy()
+            .check_concrete_read_path(&local.to_string_lossy())?;
+        credentials
+            .location_policy()
+            .check_write_path(&local.join("metadata").to_string_lossy())?;
+    }
+    Ok(())
+}
+
+impl DmlStagingMetadata {
+    /// Constructs staging metadata from loaded [`IcebergTableMetadata`].
+    pub fn from_metadata(meta: &IcebergTableMetadata) -> exn::Result<Self, IoError> {
+        let ice_schema = meta.current_schema()?;
+        let (schema, _) = iceberg_schema_to_ir(ice_schema)?;
+        let field_ids = ice_schema.fields.iter().map(|f| f.id).collect();
+        let partition_spec = meta
+            .partition_specs
+            .iter()
+            .find(|s| s.spec_id == meta.default_spec_id)
+            .cloned();
+        Ok(Self {
+            schema,
+            field_ids,
+            ice_fields: ice_schema.fields.clone(),
+            spec_id: meta.default_spec_id,
+            current_snapshot_id: meta.current_snapshot_id,
+            partition_spec,
+        })
+    }
+
+    /// Loads staging metadata from a local or remote Iceberg table location while enforcing
+    /// [`StorageCredentials`] location policy (read and write) and table write ownership.
+    pub fn load_location(
+        location: &str,
+        credentials: &StorageCredentials,
+        write_origin: &WriteOriginWire,
+    ) -> exn::Result<Self, IoError> {
+        check_dml_location_write_policy(location, credentials)?;
+        let backend = if crate::is_remote_uri(location) {
+            let canonical = crate::canonicalize_remote_uri(location)?;
+            CompactBackend::from_location(&canonical, credentials)?
+        } else {
+            CompactBackend::from_location(location, credentials)?
+        };
+        let loaded = backend.load_for_write("No Iceberg table found", write_origin)?;
+        Self::from_metadata(&loaded.metadata)
+    }
+
+    /// Loads staging metadata from a catalog-managed Iceberg table while enforcing location
+    /// policy and table write ownership.
+    pub fn load_catalog(
+        location: &str,
+        target: impl Into<CatalogTableTarget>,
+        credentials: &StorageCredentials,
+        write_origin: &WriteOriginWire,
+    ) -> exn::Result<Self, IoError> {
+        check_dml_location_write_policy(location, credentials)?;
+        let backend = CompactBackend::from_catalog(location, target.into(), credentials)?;
+        let loaded = backend.load_for_write("No Iceberg table found", write_origin)?;
+        Self::from_metadata(&loaded.metadata)
+    }
+
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    pub fn spec_id(&self) -> i32 {
+        self.spec_id
+    }
+
+    pub fn current_snapshot_id(&self) -> Option<i64> {
+        self.current_snapshot_id
+    }
+}
+
+/// Ownership handle for a temporary DML staging directory, cleaning up automatically on drop.
+#[derive(Debug)]
+enum StagingDirOwner {
+    Local(PathBuf),
+    Temp(tempfile::TempDir),
+}
+
+impl StagingDirOwner {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Local(dir) => dir,
+            Self::Temp(temp) => temp.path(),
+        }
+    }
+}
+
+impl Drop for StagingDirOwner {
+    fn drop(&mut self) {
+        if let Self::Local(dir) = self {
+            crate::sink::cleanup_staging_dir(dir);
+        }
+    }
+}
+
+/// RAII container owning temporary staged DML Parquet files and cleaning up their staging
+/// directory on drop.
+#[derive(Debug)]
+pub struct StagedDmlFiles {
+    staging_dir: Option<StagingDirOwner>,
+    files: Vec<IcebergStagedFile>,
+}
+
+impl StagedDmlFiles {
+    pub fn files(&self) -> &[IcebergStagedFile] {
+        &self.files
+    }
+
+    pub fn into_files_with_guard(mut self) -> (Vec<IcebergStagedFile>, StagedDmlGuard) {
+        let files = std::mem::take(&mut self.files);
+        let guard = StagedDmlGuard {
+            _staging_dir: self.staging_dir.take(),
+        };
+        (files, guard)
+    }
+}
+
+/// RAII cleanup guard for a DML staging directory after files are handed to
+/// [`crate::iceberg::IcebergDmlRequest`].
+#[derive(Debug)]
+pub struct StagedDmlGuard {
+    _staging_dir: Option<StagingDirOwner>,
+}
+
+fn append_partition_key_bytes(out: &mut Vec<u8>, value: Option<&ScalarValue>) {
+    match value {
+        None | Some(ScalarValue::Null(_)) => out.push(0),
+        Some(ScalarValue::Boolean(b)) => out.extend_from_slice(&[1, u8::from(*b)]),
+        Some(ScalarValue::Int8(v)) => {
+            out.push(2);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Some(ScalarValue::Int16(v)) => {
+            out.push(3);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Some(ScalarValue::Int32(v)) => {
+            out.push(4);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Some(ScalarValue::Int64(v)) => {
+            out.push(5);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Some(ScalarValue::UInt8(v)) => {
+            out.push(6);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Some(ScalarValue::UInt16(v)) => {
+            out.push(7);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Some(ScalarValue::UInt32(v)) => {
+            out.push(8);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Some(ScalarValue::UInt64(v)) => {
+            out.push(9);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Some(ScalarValue::Date32(v)) => {
+            out.push(10);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Some(ScalarValue::TimestampMicros(v)) => {
+            out.push(11);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Some(ScalarValue::Float32(v)) => {
+            out.push(12);
+            let bits = if v.is_nan() {
+                f32::NAN.to_bits()
+            } else if *v == 0.0 {
+                0.0f32.to_bits()
+            } else {
+                v.to_bits()
+            };
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        Some(ScalarValue::Float64(v)) => {
+            out.push(13);
+            let bits = if v.is_nan() {
+                f64::NAN.to_bits()
+            } else if *v == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                v.to_bits()
+            };
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        Some(ScalarValue::Decimal128(v, p, s)) => {
+            out.extend_from_slice(&[14, *p, *s as u8]);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Some(ScalarValue::Utf8(s)) => {
+            out.push(15);
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        Some(ScalarValue::Binary(b)) => {
+            out.push(16);
+            out.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        Some(other) => {
+            out.push(255);
+            let s = format!("{other:?}");
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+    }
+}
+
+fn check_batch_nullability(schema: &Schema, batch: &RowVector) -> exn::Result<(), IoError> {
+    if batch.columns.len() != schema.len() {
+        exn::bail!(IoError::invalid_sql(format!(
+            "DML staged batch column count {} does not match table schema {}",
+            batch.columns.len(),
+            schema.len()
+        )));
+    }
+    for (col_idx, field) in schema.fields.iter().enumerate() {
+        if field.nullable {
+            continue;
+        }
+        let col = &batch.columns[col_idx];
+        for r in 0..batch.num_rows {
+            if batch.selection.as_ref().is_some_and(|s| !s.is_selected(r)) {
+                continue;
+            }
+            if col.is_null(r) {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "NOT NULL constraint violated for column '{}'",
+                    field.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stages updated/inserted `RowVector` batches into temporary Parquet files under a staging
+/// directory co-located with `target_location`, ready for
+/// [`crate::iceberg::IcebergDmlRequest::added_files`]. Enforces Iceberg field IDs, `NOT NULL`
+/// constraints, and default partition-spec partitioning, with RAII cleanup on drop.
+pub fn stage_dml_batches_to_parquet(
+    meta: &DmlStagingMetadata,
+    batches: &[RowVector],
+    target_location: &str,
+    credentials: &StorageCredentials,
+) -> exn::Result<StagedDmlFiles, IoError> {
+    if crate::is_remote_uri(target_location) {
+        credentials
+            .location_policy()
+            .check_write_path(target_location)?;
+    } else {
+        let local_table = crate::opendal_store::local_path_from_location(target_location)?;
+        credentials
+            .location_policy()
+            .check_concrete_read_path(&local_table.to_string_lossy())?;
+        credentials
+            .location_policy()
+            .check_write_path(&local_table.join("metadata").to_string_lossy())?;
+    }
+    let schema = &meta.schema;
+    if meta.field_ids.len() != schema.len() || meta.ice_fields.len() != schema.len() {
+        exn::bail!(IoError::internal(
+            "Iceberg DML staging schema/field-id count mismatch"
+        ));
+    }
+    for batch in batches {
+        check_batch_nullability(schema, batch)?;
+    }
+    let compacted_batches: Vec<RowVector> = batches
+        .iter()
+        .map(|b| {
+            if b.selection.is_some() {
+                b.compact()
+            } else {
+                b.clone()
+            }
+        })
+        .filter(|b| b.num_rows > 0)
+        .collect();
+    if compacted_batches.is_empty() {
+        return Ok(StagedDmlFiles {
+            staging_dir: None,
+            files: Vec::new(),
+        });
+    }
+    let part_configs = match meta.partition_spec.as_ref() {
+        Some(spec) if !spec.fields.is_empty() => Some(
+            spec.write_fields(&meta.ice_fields).ok_or_else(|| {
+                IoError::invalid_sql(
+                    "Iceberg partition spec has an unsupported or missing source column for DML writes",
+                )
+            })?,
+        ),
+        _ => None,
+    };
+
+    let owner = if crate::is_remote_uri(target_location) {
+        let temp = tempfile::Builder::new()
+            .prefix("goose-dml-")
+            .tempdir()
+            .map_err(|e| {
+                IoError::internal(format!("Failed to create remote DML staging dir: {e}"))
+            })?;
+        StagingDirOwner::Temp(temp)
+    } else {
+        let local_table = crate::opendal_store::local_path_from_location(target_location)?;
+        let run_id = crate::sink::new_run_id();
+        let dir = local_table
+            .join("metadata")
+            .join(format!(".goose-dml-{run_id}"));
+        credentials
+            .location_policy()
+            .check_write_path(&dir.to_string_lossy())?;
+        std::fs::create_dir_all(&dir).map_err(|e| crate::local_access_error(&dir, e))?;
+        StagingDirOwner::Local(dir)
+    };
+    let stage_dir = owner.path().to_path_buf();
+    let mut staged_out = StagedDmlFiles {
+        staging_dir: Some(owner),
+        files: Vec::new(),
+    };
+
+    let Some(part_configs) = part_configs else {
+        let rel = "dml-staged-00000.parquet".to_owned();
+        let out_path = stage_dir.join(&rel);
+        let mut writer = AdaptiveParquetWriter::new_with_field_ids(
+            &out_path,
+            schema,
+            AdaptiveEncoderConfig::default(),
+            Some(&meta.field_ids),
+        )?
+        .require_new_file();
+        writer.set_iceberg_types(&meta.ice_fields)?;
+        let mut rows_written = 0u64;
+        for compacted in &compacted_batches {
+            rows_written = rows_written
+                .checked_add(u64::try_from(compacted.num_rows).unwrap_or(u64::MAX))
+                .ok_or_else(|| IoError::overflow("Staged DML row count overflow"))?;
+            writer.write_batch(compacted)?;
+        }
+        writer.finish()?;
+        let bytes_written = std::fs::metadata(&out_path)
+            .map_err(|e| crate::local_access_error(&out_path, e))?
+            .len();
+        staged_out.files.push(IcebergStagedFile {
+            staged_path: out_path,
+            relative_name: rel,
+            partition_values: HashMap::new(),
+            rows_written,
+            bytes_written,
+            remote_uri: None,
+            precomputed_stats: None,
+        });
+        return Ok(staged_out);
+    };
+
+    let mut source_col_indices = Vec::with_capacity(part_configs.len());
+    for cfg in &part_configs {
+        let idx = schema.index_of(&cfg.source_col).ok_or_else(|| {
+            IoError::invalid_sql(format!(
+                "Partition source column '{}' not found in table schema",
+                cfg.source_col
+            ))
+        })?;
+        source_col_indices.push(idx);
+    }
+
+    type PartitionValues = HashMap<String, Option<ScalarValue>>;
+    type PartitionRowRefs = BTreeMap<usize, Vec<u32>>;
+    let mut partitions: BTreeMap<Vec<u8>, (PartitionValues, PartitionRowRefs)> = BTreeMap::new();
+    for (batch_idx, compacted) in compacted_batches.iter().enumerate() {
+        for r in 0..compacted.num_rows {
+            let mut key = Vec::new();
+            let mut part_map = HashMap::with_capacity(part_configs.len());
+            for (cfg, &col_idx) in part_configs.iter().zip(&source_col_indices) {
+                let raw = compacted.columns[col_idx].get_scalar(r);
+                let transformed = transform_value(cfg.transform, raw)?;
+                let opt = if transformed.is_null() {
+                    None
+                } else {
+                    Some(transformed)
+                };
+                append_partition_key_bytes(&mut key, opt.as_ref());
+                part_map.insert(cfg.partition_field_name.clone(), opt);
+            }
+            let r_u32 = u32::try_from(r)
+                .map_err(|_| IoError::overflow("Batch row index exceeds u32::MAX"))?;
+            partitions
+                .entry(key)
+                .or_insert_with(|| (part_map, BTreeMap::new()))
+                .1
+                .entry(batch_idx)
+                .or_default()
+                .push(r_u32);
+        }
+    }
+
+    // Write one partition file at a time so open file descriptors and encoder memory stay O(1).
+    for (next_idx, (_, (part_map, batch_rows))) in partitions.into_iter().enumerate() {
+        let rel = format!("dml-staged-{next_idx:05}.parquet");
+        let out_path = stage_dir.join(&rel);
+        let mut writer = AdaptiveParquetWriter::new_with_field_ids(
+            &out_path,
+            schema,
+            AdaptiveEncoderConfig::default(),
+            Some(&meta.field_ids),
+        )?
+        .require_new_file();
+        writer.set_iceberg_types(&meta.ice_fields)?;
+        let mut rows_written = 0u64;
+        for (batch_idx, indices) in batch_rows {
+            let slice = compacted_batches[batch_idx].take(&indices);
+            rows_written = rows_written
+                .checked_add(u64::try_from(slice.num_rows).unwrap_or(u64::MAX))
+                .ok_or_else(|| IoError::overflow("Staged DML row count overflow"))?;
+            writer.write_batch(&slice)?;
+        }
+        if rows_written == 0 {
+            continue;
+        }
+        writer.finish()?;
+        let bytes_written = std::fs::metadata(&out_path)
+            .map_err(|e| crate::local_access_error(&out_path, e))?
+            .len();
+        staged_out.files.push(IcebergStagedFile {
+            staged_path: out_path,
+            relative_name: rel,
+            partition_values: part_map,
+            rows_written,
+            bytes_written,
+            remote_uri: None,
+            precomputed_stats: None,
+        });
+    }
+    Ok(staged_out)
+}
 
 pub(super) struct StagedIngestCtx<'a> {
     pub(super) backend: &'a CompactBackend,
