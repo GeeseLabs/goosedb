@@ -21,6 +21,7 @@ use goose_io::IcebergTableWriter;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::IcebergCommitMode;
+use goose_io::iceberg::IcebergDmlPolicy;
 use goose_io::iceberg::IcebergDmlRequest;
 use goose_io::iceberg::IcebergStagedFile;
 use goose_io::iceberg::commit_iceberg_dml_location;
@@ -334,8 +335,11 @@ fn commit_iceberg_dml_puffin_dv_merge_file_drop_and_conflicts() {
     let file_a = rows[0].1.clone();
     let file_b = rows[5].1.clone();
 
-    // 1. Sparse Puffin DV delete with duplicate positions.
+    // 1. Sparse Puffin DV delete with duplicate positions (raise ratio to keep MoR on 5-row file).
     let mut r1_req = IcebergDmlRequest::new(init.snapshot_id);
+    r1_req.policy = IcebergDmlPolicy {
+        cow_rewrite_ratio: 0.50,
+    };
     r1_req.deleted_positions.insert(file_a.clone(), vec![1, 1]);
     let r1 = commit_iceberg_dml_location(&loc, r1_req, &creds).unwrap();
     assert!(
@@ -361,6 +365,9 @@ fn commit_iceberg_dml_puffin_dv_merge_file_drop_and_conflicts() {
 
     // 2. Second delete on same file A merges into ONE Puffin DV (single DV per data file).
     let mut r2_req = IcebergDmlRequest::new(snap1);
+    r2_req.policy = IcebergDmlPolicy {
+        cow_rewrite_ratio: 0.50,
+    };
     r2_req.deleted_positions.insert(file_a.clone(), vec![3]);
     let r2 = commit_iceberg_dml_location(&loc, r2_req, &creds).unwrap();
     assert!(r2.committed && r2.deleted_rows == 1 && r2.dv_files_written == 1);
@@ -442,4 +449,129 @@ fn commit_iceberg_dml_puffin_dv_merge_file_drop_and_conflicts() {
         Some("0")
     );
     assert!(scan_ids_and_locators(&table_dir).is_empty());
+}
+
+#[test]
+fn commit_iceberg_dml_adaptive_cow_rewrite_and_atomic_staged_insert() {
+    let dir = TestDir::new("iceberg_dml_cow");
+    let table_dir = dir.path().join("tbl");
+    let staging = dir.path().join("stage");
+    std::fs::create_dir_all(&staging).unwrap();
+    let schema = locator_schema();
+
+    let f1 = stage_file(
+        &staging,
+        "f1.parquet",
+        &schema,
+        &(0..10).collect::<Vec<_>>(),
+        &(0..10).map(|x| x * 10).collect::<Vec<_>>(),
+    );
+    let init = IcebergTableWriter::commit_parquet_files_with_options(
+        &table_dir,
+        &schema,
+        &[],
+        &[f1],
+        IcebergCommitMode::Overwrite,
+        &goose_ir::SinkOptions::default(),
+    )
+    .unwrap();
+    let loc = table_dir.to_string_lossy().into_owned();
+    let creds = StorageCredentials::default();
+    let file_a = scan_ids_and_locators(&table_dir)[0].1.clone();
+
+    // Sparse delete (1/10 = 10% < 20%) uses MoR Puffin DV.
+    let mut sparse = IcebergDmlRequest::new(init.snapshot_id);
+    sparse.deleted_positions.insert(file_a.clone(), vec![1]);
+    let r1 = commit_iceberg_dml_location(&loc, sparse, &creds).unwrap();
+    assert!(r1.committed && r1.dv_files_written == 1 && r1.cow_files_rewritten == 0);
+    let snap1 = r1.new_snapshot_id.unwrap();
+
+    // High-density delete (2 more -> 3/10 = 30% >= 20%) + atomic staged insert (UPDATE primitive)
+    // triggers adaptive CoW Parquet rewrite and folds away the prior Puffin DV.
+    let upd = stage_file(&staging, "upd.parquet", &schema, &[2, 3], &[222, 333]);
+    let mut cow_req = IcebergDmlRequest::new(snap1);
+    cow_req.deleted_positions.insert(file_a, vec![2, 3]);
+    cow_req.added_files.push(upd);
+    let r2 = commit_iceberg_dml_location(&loc, cow_req, &creds).unwrap();
+    assert!(
+        r2.committed
+            && r2.deleted_rows == 2
+            && r2.inserted_rows == 2
+            && r2.cow_files_rewritten == 1
+            && r2.dv_files_written == 0
+    );
+    let snap2 = r2.new_snapshot_id.unwrap();
+    let meta = goose_io::IcebergTableMetadata::load_from_table_dir(&table_dir).unwrap();
+    let s2 = meta.resolve_snapshot(Some(snap2)).unwrap().unwrap();
+    assert_eq!(
+        s2.summary.get("operation").map(String::as_str),
+        Some("overwrite")
+    );
+    assert_eq!(
+        s2.summary.get("total-delete-files").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        scan_ids_and_locators(&table_dir)
+            .iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>(),
+        vec![0, 2, 3, 4, 5, 6, 7, 8, 9]
+    );
+
+    // Invalid cow_rewrite_ratio values fail closed.
+    for bad_ratio in [f64::NAN, -0.01, 1.01] {
+        let mut bad = IcebergDmlRequest::new(snap2);
+        bad.policy = IcebergDmlPolicy {
+            cow_rewrite_ratio: bad_ratio,
+        };
+        assert_eq!(
+            commit_iceberg_dml_location(&loc, bad, &creds)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidSql
+        );
+    }
+
+    // Mismatched rows_written fails closed and preserves caller's staged file on disk.
+    let mut bad_staged = stage_file(&staging, "bad_rows.parquet", &schema, &[99], &[999]);
+    let bad_path = bad_staged.staged_path.clone();
+    bad_staged.rows_written = 42;
+    let mut bad_req = IcebergDmlRequest::new(snap2);
+    bad_req.added_files.push(bad_staged);
+    assert_eq!(
+        commit_iceberg_dml_location(&loc, bad_req, &creds)
+            .unwrap_err()
+            .code,
+        ErrorCode::DataCorruption
+    );
+    assert!(
+        bad_path.exists(),
+        "staged file must not be deleted on validation error"
+    );
+
+    // Local commit rejects staged.remote_uri.
+    let mut remote_staged = stage_file(&staging, "rem.parquet", &schema, &[100], &[1000]);
+    remote_staged.remote_uri = Some("s3://bucket/tbl/data/rem.parquet".to_owned());
+    let mut rem_req = IcebergDmlRequest::new(snap2);
+    rem_req.added_files.push(remote_staged);
+    assert_eq!(
+        commit_iceberg_dml_location(&loc, rem_req, &creds)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSql
+    );
+
+    // Insert-only DML commit emits operation = "append".
+    let ins_only = stage_file(&staging, "ins.parquet", &schema, &[101], &[1010]);
+    let mut ins_req = IcebergDmlRequest::new(snap2);
+    ins_req.added_files.push(ins_only);
+    let r3 = commit_iceberg_dml_location(&loc, ins_req, &creds).unwrap();
+    assert!(r3.committed && r3.deleted_rows == 0 && r3.inserted_rows == 1);
+    let meta3 = goose_io::IcebergTableMetadata::load_from_table_dir(&table_dir).unwrap();
+    let s3 = meta3.resolve_snapshot(r3.new_snapshot_id).unwrap().unwrap();
+    assert_eq!(
+        s3.summary.get("operation").map(String::as_str),
+        Some("append")
+    );
 }

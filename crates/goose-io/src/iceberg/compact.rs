@@ -1209,9 +1209,21 @@ impl<'a> ManifestWriteGuard<'a> {
         }
     }
 
+    pub(crate) fn untrack_remote_uri(&mut self, uri: &str) {
+        if let Self::Remote { artifacts, .. } = self {
+            artifacts.keys.retain(|k| k != uri);
+        }
+    }
+
     pub(crate) fn track_local_path(&mut self, path: PathBuf) {
         if let Self::Local { artifacts, .. } = self {
             artifacts.paths.push(path);
+        }
+    }
+
+    pub(crate) fn untrack_local_path(&mut self, path: &Path) {
+        if let Self::Local { artifacts, .. } = self {
+            artifacts.paths.retain(|p| p != path);
         }
     }
 

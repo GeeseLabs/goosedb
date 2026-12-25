@@ -887,6 +887,27 @@ impl IcebergTableSource {
         })
     }
 
+    pub(crate) fn open_snapshot_files_for_compaction(
+        name: String,
+        table_dir: PathBuf,
+        metadata: IcebergTableMetadata,
+        snapshot_id: i64,
+        allowed_keys: HashSet<String>,
+        store: Option<Arc<dyn ObjectStore>>,
+        storage_credentials: crate::credentials::StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        Self::from_metadata_filtered(IcebergOpenContext {
+            name,
+            table_dir,
+            metadata,
+            selector: IcebergSnapshotSelector::SnapshotId(snapshot_id),
+            allowed_keys: Some(allowed_keys),
+            for_compaction: true,
+            store,
+            storage_credentials,
+        })
+    }
+
     fn from_metadata_filtered(ctx: IcebergOpenContext) -> exn::Result<Self, IoError> {
         let IcebergOpenContext {
             name,
@@ -1247,7 +1268,7 @@ impl IcebergTableSource {
             .collect()
     }
 
-    pub(super) fn iceberg_fields(&self) -> &[IcebergField] {
+    pub(crate) fn iceberg_fields(&self) -> &[IcebergField] {
         &self.ice_fields
     }
 
