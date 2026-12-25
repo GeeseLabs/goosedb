@@ -396,7 +396,7 @@ impl QueryExecutionResponse {
 struct InstanceBaseline {
     runtime: Arc<goose_dataframe::internal::RuntimeContext>,
     local_roots: Vec<(String, PathBuf)>,
-    remote_grants: Vec<(String, goose_io::policy::LocationGrant)>,
+    remote_mounts: Vec<(String, String)>,
     tables: Option<SessionContext>,
 }
 
@@ -576,18 +576,6 @@ impl ControlPlane {
         };
         if !cfg.location_grants.is_empty() {
             location_policy = location_policy.with_grants(cfg.location_grants.clone());
-            if location_policy.has_remote_grant_enforcement()
-                && let Some(loc) = cfg
-                    .warehouse_location
-                    .as_deref()
-                    .filter(|loc| goose_io::is_remote_uri(loc))
-                && let Ok(wh_grant) = goose_io::policy::LocationGrant::remote(
-                    goose_io::policy::GrantMode::ReadWrite,
-                    loc,
-                )
-            {
-                location_policy.extend_grants([wh_grant]);
-            }
         }
         let catalog = ControlCatalog::new(exec_cfg).with_location_policy(location_policy);
         if !cfg.default_storage_credentials.is_empty() {
@@ -1022,11 +1010,11 @@ impl ControlPlane {
             .fork()
             .with_runtime_context(Arc::default());
         let (denied_local, denied_remote) = self.internal_storage_denials();
-        session.set_location_policy(
-            goose_io::LocationPolicy::default()
-                .with_denied_local_roots(denied_local)
-                .with_denied_remote_prefixes(denied_remote),
-        );
+        let mut baseline_policy = goose_io::LocationPolicy::default()
+            .with_denied_local_roots(denied_local)
+            .with_denied_remote_prefixes(denied_remote);
+        baseline_policy.inherit_remote_grants(self.catalog.read_session().location_policy());
+        session.set_location_policy(baseline_policy);
         use goose_io::mounts::MountKind;
         use goose_io::workspace::CatalogSpec;
         use goose_io::workspace::TrustPosture;
@@ -1060,19 +1048,11 @@ impl ControlPlane {
             .map_err(ControlError::from_dataframe)?;
         let runtime = session.runtime_context();
         let mut local_roots = Vec::new();
-        let mut remote_grants = Vec::new();
+        let mut remote_mounts = Vec::new();
         for mount in runtime.mounts().iter() {
             if matches!(mount.kind, MountKind::Directory | MountKind::Iceberg) {
                 if goose_io::is_remote_uri(&mount.source) {
-                    let mode = if mount.read_only {
-                        goose_io::policy::GrantMode::Read
-                    } else {
-                        goose_io::policy::GrantMode::ReadWrite
-                    };
-                    if let Ok(grant) = goose_io::policy::LocationGrant::remote(mode, &mount.source)
-                    {
-                        remote_grants.push((mount.alias.clone(), grant));
-                    }
+                    remote_mounts.push((mount.alias.clone(), mount.source.clone()));
                 } else {
                     let path = goose_io::local_path_from_location(&mount.source)
                         .map_err(ControlError::from_io)?;
@@ -1087,7 +1067,7 @@ impl ControlPlane {
         Ok(InstanceBaseline {
             runtime,
             local_roots,
-            remote_grants,
+            remote_mounts,
             tables: Some(session),
         })
     }
@@ -1220,67 +1200,29 @@ impl ControlPlane {
         };
         let can_write =
             !self.jobs.options.read_only && self.principal.scopes.contains("query:write");
-        let permitted_remote_grants: Vec<goose_io::policy::LocationGrant> =
-            if overlay.has_table_policy() {
-                let policy = overlay.table_policy();
-                baseline
-                    .remote_grants
-                    .iter()
-                    .filter_map(|(alias, grant)| {
-                        let goose_io::policy::GrantTarget::Remote(ref loc) = grant.target else {
-                            return None;
-                        };
-                        let resource = TableResource {
-                            table_name: "*",
-                            mount_alias: Some(alias.as_str()),
-                            location: Some(loc.as_str()),
-                        };
-                        if policy
-                            .authorize(&self.principal, TableAccess::Select, &resource)
-                            .is_err()
-                        {
-                            return None;
-                        }
-                        let mode = if can_write
-                            && grant.mode.permits_write()
-                            && policy
-                                .authorize(&self.principal, TableAccess::Write, &resource)
-                                .is_ok()
-                        {
-                            goose_io::policy::GrantMode::ReadWrite
-                        } else {
-                            goose_io::policy::GrantMode::Read
-                        };
-                        Some(goose_io::policy::LocationGrant {
-                            mode,
-                            target: grant.target.clone(),
-                        })
-                    })
-                    .collect()
-            } else {
-                baseline
-                    .remote_grants
-                    .iter()
-                    .map(|(_, grant)| {
-                        let mode = if can_write {
-                            grant.mode
-                        } else {
-                            grant.mode.min(goose_io::policy::GrantMode::Read)
-                        };
-                        goose_io::policy::LocationGrant {
-                            mode,
-                            target: grant.target.clone(),
-                        }
-                    })
-                    .collect()
-            };
-        let (denied_local, denied_remote) = self.internal_storage_denials();
+        let (denied_local, mut denied_remote) = self.internal_storage_denials();
+        if overlay.has_table_policy() {
+            let policy = overlay.table_policy();
+            for (alias, loc) in &baseline.remote_mounts {
+                let resource = TableResource {
+                    table_name: "*",
+                    mount_alias: Some(alias.as_str()),
+                    location: Some(loc.as_str()),
+                };
+                if policy
+                    .authorize(&self.principal, TableAccess::Select, &resource)
+                    .is_err()
+                {
+                    denied_remote.push(loc.clone());
+                }
+            }
+        }
         overlay.catalog = self.catalog.fork_for_session(
             baseline.runtime.clone(),
             catalog::SessionPolicyOverlay {
                 local_roots: &permitted_local_roots,
                 excluded_local_roots: &excluded_local_roots,
-                remote_grants: &permitted_remote_grants,
+                max_grant_mode: (!can_write).then_some(goose_io::policy::GrantMode::Read),
                 denied_local_roots: &denied_local,
                 denied_remote_prefixes: &denied_remote,
             },

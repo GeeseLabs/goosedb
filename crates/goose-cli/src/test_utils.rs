@@ -246,6 +246,7 @@ pub mod worker {
     pub use crate::worker::resolve_worker_config;
     pub use crate::worker::resolve_worker_id;
     pub use crate::worker::resolve_worker_id_with;
+    pub use crate::worker::worker_location_policy;
 }
 pub mod workspace {
     pub use crate::workspace::SessionSettings;

@@ -94,5 +94,124 @@ fn control_plane_enforces_location_grants_for_read_write_and_actionable_hints() 
         .unwrap();
     assert_eq!(read_back.total_rows, 1);
 
+    // 5. P0-3(b): Local `warehouse_dir` paired with explicit `--grant r:<warehouse_dir>` MUST
+    //    reject writes (Confined roots cannot bypass narrower explicit local grant).
+    let wh_ro = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: false,
+        warehouse_dir: Some(allowed_ro.clone()),
+        location_grants: vec![
+            LocationGrant::parse(&format!("r:{}", allowed_ro.display())).unwrap(),
+        ],
+        ..ControlPlaneConfig::default()
+    });
+    let wh_write_err = wh_ro
+        .execute_sql(
+            &format!(
+                "COPY (SELECT 1 AS id) TO '{}'",
+                allowed_ro.join("blocked.parquet").display()
+            ),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(wh_write_err.code, ErrorCode::AccessDenied, "{wh_write_err}");
+
+    // 6. P0-2: Remote `warehouse_location` paired with explicit `--grant r:s3://bucket/wh/*` MUST
+    //    NOT inject `rw:` into the base LocationPolicy.
+    let remote_ro = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: false,
+        warehouse_location: Some("s3://bucket/wh".to_owned()),
+        location_grants: vec![LocationGrant::parse("r:s3://bucket/wh/*").unwrap()],
+        ..ControlPlaneConfig::default()
+    });
+    let policy = remote_ro.catalog.location_policy();
+    assert!(
+        policy
+            .check_read_path("s3://bucket/wh/t/part.parquet")
+            .is_ok()
+    );
+    assert_eq!(
+        policy
+            .check_write_path("s3://bucket/wh/pwn.parquet")
+            .unwrap_err()
+            .code,
+        ErrorCode::AccessDenied
+    );
+
+    // 7. P0-1: Workspace reload mounting an ungranted remote prefix MUST fail closed against the
+    //    host's remote --grant ceiling, and a granted sub-prefix stays read-only (never widened).
+    let mut evil_ws = goose_io::workspace::WorkspaceSpec::default();
+    evil_ws.catalogs.insert(
+        "pwn".to_owned(),
+        goose_io::workspace::CatalogSpec::Directory {
+            uri: "s3://ungranted/pwn".to_owned(),
+            auth: None,
+            read_only: false,
+            limits: None,
+            description: None,
+        },
+    );
+    let reload_err = remote_ro
+        .reload_workspace(None, Some(&evil_ws))
+        .unwrap_err();
+    assert_eq!(reload_err.code, ErrorCode::AccessDenied, "{reload_err}");
+
+    let mut sub_ws = goose_io::workspace::WorkspaceSpec::default();
+    sub_ws.catalogs.insert(
+        "sub".to_owned(),
+        goose_io::workspace::CatalogSpec::Directory {
+            uri: "s3://bucket/wh/sub".to_owned(),
+            auth: None,
+            read_only: false,
+            limits: None,
+            description: None,
+        },
+    );
+    remote_ro.reload_workspace(None, Some(&sub_ws)).unwrap();
+    let sub_overlay = remote_ro.session_overlay();
+    assert!(
+        sub_overlay
+            .catalog
+            .location_policy()
+            .check_read_path("s3://bucket/wh/sub/a.parquet")
+            .is_ok()
+    );
+    assert_eq!(
+        sub_overlay
+            .catalog
+            .location_policy()
+            .check_write_path("s3://bucket/wh/sub/a.parquet")
+            .unwrap_err()
+            .code,
+        ErrorCode::AccessDenied
+    );
+
+    // 8. P0-3(a): Read-only server clamps host `rw:` grants down to `r:` in session overlays.
+    let ro_server = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: false,
+        location_grants: vec![LocationGrant::parse("rw:s3://bucket/data/*").unwrap()],
+        ..ControlPlaneConfig::default()
+    })
+    .with_job_store(
+        std::sync::Arc::new(goose_control::MemoryJobStore::new(16)),
+        goose_control::JobOptions {
+            read_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ro_overlay_policy = ro_server.session_overlay().catalog.location_policy();
+    assert!(
+        ro_overlay_policy
+            .check_read_path("s3://bucket/data/a.parquet")
+            .is_ok()
+    );
+    assert_eq!(
+        ro_overlay_policy
+            .check_write_path("s3://bucket/data/a.parquet")
+            .unwrap_err()
+            .code,
+        ErrorCode::AccessDenied
+    );
+
     std::fs::remove_dir_all(root).unwrap();
 }

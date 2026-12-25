@@ -274,10 +274,15 @@ impl SinkRuntime for IoStorageProvider {
 
     fn open_spill_runtime(&self) -> exn::Result<Option<Arc<dyn SpillRuntime>>, IoError> {
         let account = crate::spill::governor::QuerySpillAccount::anonymous();
+        // Operator-configured spill roots are internal runtime storage, not SQL user targets:
+        // keep cloud credentials and HTTP SSRF policy while stripping query-level grants/denials.
+        let spill_creds = self.credentials.clone().with_location_policy(
+            crate::LocationPolicy::default().with_http(self.credentials.location_policy().http),
+        );
         let runtime = crate::spill::tiered::TieredSpillRuntime::open(
             self.spill_dir.clone(),
             self.remote_spill_uri.as_deref(),
-            self.credentials.clone(),
+            spill_creds,
             account,
             None,
         )?;

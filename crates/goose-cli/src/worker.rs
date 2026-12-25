@@ -63,13 +63,19 @@ pub struct ResolvedWorkerConfig {
     pub grants: Vec<goose_io::policy::LocationGrant>,
 }
 
-fn worker_location_policy(resolved: &ResolvedWorkerConfig) -> goose_io::LocationPolicy {
+pub fn worker_location_policy(resolved: &ResolvedWorkerConfig) -> goose_io::LocationPolicy {
     let mut policy = if resolved.allow_local_paths {
         goose_io::LocationPolicy::default()
             .with_http(goose_io::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback)
     } else {
         goose_io::LocationPolicy::confined(Vec::new())
     };
+    if let Some(scratch) = resolved.scratch_dir.as_ref() {
+        policy = policy.with_denied_local_roots(vec![scratch.clone()]);
+    }
+    if let Some(remote_spill) = resolved.remote_spill_uri.as_deref() {
+        policy = policy.with_denied_remote_prefixes(vec![remote_spill.to_owned()]);
+    }
     if !resolved.grants.is_empty() {
         policy = policy.with_grants(resolved.grants.clone());
     }

@@ -611,12 +611,18 @@ pub fn resolve_grants(
     let raw: Vec<String> = if !cli_grants.is_empty() {
         cli_grants.to_vec()
     } else if let Some(env_val) = non_empty_env("GOOSE_GRANTS") {
-        env_val
+        let entries: Vec<String> = env_val
             .split([',', '\n'])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .collect()
+            .collect();
+        if entries.is_empty() {
+            exn::bail!(CliError::invalid_arg(
+                "GOOSE_GRANTS cannot contain only empty separators"
+            ));
+        }
+        entries
     } else {
         file_grants.to_vec()
     };

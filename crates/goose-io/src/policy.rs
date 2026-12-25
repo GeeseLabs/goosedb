@@ -314,6 +314,13 @@ impl LocationPolicy {
             .exclude_local_roots(excluded);
     }
 
+    /// Monotonically caps every configured location grant (local and remote) to at most `max_mode`.
+    pub fn clamp_grants(&mut self, max_mode: GrantMode) {
+        if let Some(grants) = self.grants.as_deref_mut() {
+            grants.clamp_mode(max_mode);
+        }
+    }
+
     /// Intersects `self`'s remote grant boundaries with `other`'s remote grant boundaries
     /// (without ever widening local filesystem access or existing remote grants).
     #[doc(hidden)]
@@ -601,10 +608,21 @@ impl LocationPolicy {
             ));
         }
         self.check_denied_local_path(&absolute)?;
+        let resolved = LocalPathPolicy::resolve_path(&absolute)?;
+        if let Some(grants) = self.grants.as_deref()
+            && grants.has_local_grant_for(&resolved)
+        {
+            if grants.permits_local_mutation(&absolute, &resolved, allow_goose_root_file, access)? {
+                return Ok(());
+            }
+            exn::bail!(IoError::access_denied(format!(
+                "Local path or its parent is outside the configured roots. {}",
+                grant::remediation_hint(access, location_for_hint)
+            )));
+        }
         let LocalPathPolicy::Confined { roots } = &self.local else {
             return Ok(());
         };
-        let resolved = LocalPathPolicy::resolve_path(&absolute)?;
         let contained = |path: &Path| roots.iter().any(|root| path.starts_with(root));
         if allow_goose_root_file && !resolved.is_dir() && roots.contains(&resolved) {
             return Ok(());
