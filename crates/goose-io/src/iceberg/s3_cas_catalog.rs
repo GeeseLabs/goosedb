@@ -14,13 +14,16 @@
 
 //! Iceberg catalog pointers on local filesystems and S3, shared through `S3CasCatalog`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 use goose_iceberg_catalog::CasObjectStore;
 use goose_iceberg_catalog::CatalogError;
+use goose_iceberg_catalog::CommitOptions;
 use goose_iceberg_catalog::ConditionalWrite;
 use goose_iceberg_catalog::CreateViewRequest;
 use goose_iceberg_catalog::DurabilityUncertain;
@@ -108,7 +111,29 @@ impl fmt::Display for IoErrBridge {
 
 impl std::error::Error for IoErrBridge {}
 
+thread_local! {
+    static LAST_IO_ERROR: RefCell<Option<(ErrorCode, String)>> = const { RefCell::new(None) };
+}
+
+struct ClearLastIoError;
+
+impl ClearLastIoError {
+    fn enter() -> Self {
+        LAST_IO_ERROR.with(|slot| *slot.borrow_mut() = None);
+        Self
+    }
+}
+
+impl Drop for ClearLastIoError {
+    fn drop(&mut self) {
+        LAST_IO_ERROR.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
 pub(super) fn io_to_anyhow(err: exn::Exn<IoError>) -> anyhow::Error {
+    LAST_IO_ERROR.with(|slot| {
+        *slot.borrow_mut() = Some((err.code, err.message.clone()));
+    });
     anyhow::Error::new(IoErrBridge {
         code: err.code,
         message: err.message.clone(),
@@ -127,17 +152,30 @@ fn map_cas_error(err: anyhow::Error) -> exn::Exn<IoError> {
     }
     if let Some(cas) = err.downcast_ref::<S3CasError>() {
         let io = match cas {
+            S3CasError::Uncertain(_) => IoError::commit_unknown(cas.to_string()),
+            S3CasError::Ownership(catalog) => super::ownership::catalog_error(catalog),
             S3CasError::CommitConflict { .. }
             | S3CasError::NamespaceConflict { .. }
             | S3CasError::TableAlreadyExists(_)
             | S3CasError::NamespaceAlreadyExists(_) => IoError::cas_conflict(cas.to_string()),
-            S3CasError::TableNotFound(_) | S3CasError::NamespaceNotFound(_) => {
-                IoError::table_not_found(cas.to_string())
-            }
+            S3CasError::NotFound(_)
+            | S3CasError::TableNotFound(_)
+            | S3CasError::NamespaceNotFound(_) => IoError::table_not_found(cas.to_string()),
             S3CasError::NamespaceNotEmpty(_) | S3CasError::InvalidIdentifier(_) => {
                 IoError::invalid_sql(cas.to_string())
             }
             S3CasError::CorruptPointer { .. } => IoError::data_corruption(cas.to_string()),
+            S3CasError::Operation(detail) => {
+                let preserved = LAST_IO_ERROR.with(|slot| {
+                    slot.borrow().as_ref().and_then(|(code, msg)| {
+                        (!msg.is_empty() && detail.contains(msg.as_str())).then_some(*code)
+                    })
+                });
+                match preserved {
+                    Some(code) => IoError::new(code, detail.clone()),
+                    None => IoError::internal(detail.clone()),
+                }
+            }
         };
         return io.into();
     }
@@ -258,6 +296,53 @@ impl ObjectIO for OpenDalCasStore {
         Ok(bytes.to_vec())
     }
 
+    fn get_many(&self, paths: &[&str]) -> anyhow::Result<Vec<Vec<u8>>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        if paths.len() == 1 {
+            return Ok(vec![self.get(paths[0])?]);
+        }
+        let mut unique: Vec<String> = Vec::new();
+        let mut index_by_path: HashMap<&str, usize> = HashMap::with_capacity(paths.len());
+        let mut order: Vec<usize> = Vec::with_capacity(paths.len());
+        for &path in paths {
+            self.validate_object_path(path)?;
+            let idx = *index_by_path.entry(path).or_insert_with(|| {
+                let next = unique.len();
+                unique.push(path.to_owned());
+                next
+            });
+            order.push(idx);
+        }
+        let width = crate::ObjectStoreScanOptions::default()
+            .io_concurrency
+            .max(1);
+        let mut fetched: Vec<Vec<u8>> = Vec::with_capacity(unique.len());
+        for wave in unique.chunks(width) {
+            let store = self.store.clone();
+            let keys: Vec<String> = wave.to_vec();
+            let batch = run_io(async move {
+                let reads = keys
+                    .iter()
+                    .map(
+                        |key| -> crate::BoxFuture<'_, exn::Result<bytes::Bytes, IoError>> {
+                            let store = &store;
+                            Box::pin(async move { store.read_all(key).await })
+                        },
+                    )
+                    .collect();
+                crate::object_store::JoinAllResults::new(reads).await
+            })
+            .map_err(io_to_anyhow)?;
+            fetched.extend(batch.into_iter().map(|b| b.to_vec()));
+        }
+        if unique.len() == paths.len() {
+            return Ok(fetched);
+        }
+        Ok(order.into_iter().map(|idx| fetched[idx].clone()).collect())
+    }
+
     fn put(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.validate_object_path(path)?;
         self.credentials
@@ -283,6 +368,14 @@ impl ObjectIO for OpenDalCasStore {
 }
 
 impl CasObjectStore for OpenDalCasStore {
+    fn exists(&self, key: &str) -> Result<bool, S3CasError> {
+        self.validate_object_path(key).map_err(S3CasError::from)?;
+        let store = self.store.clone();
+        let key = key.to_owned();
+        run_io(async move { store.object_exists(&key).await })
+            .map_err(|err| S3CasError::from(io_to_anyhow(err)))
+    }
+
     fn get_with_etag(&self, path: &str) -> anyhow::Result<Option<VersionedObject>> {
         self.validate_object_path(path)?;
         let store = self.store.clone();
@@ -336,6 +429,45 @@ impl CasObjectStore for OpenDalCasStore {
             Err(err) if err.code == ErrorCode::TableNotFound => Ok(()),
             Err(err) => Err(io_to_anyhow(err)),
         }
+    }
+
+    fn delete_many(&self, keys: &[String]) -> Result<(), S3CasError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if keys.len() == 1 {
+            return self.delete(&keys[0]).map_err(S3CasError::from);
+        }
+        for key in keys {
+            self.validate_object_path(key).map_err(S3CasError::from)?;
+        }
+        let width = crate::ObjectStoreScanOptions::default()
+            .io_concurrency
+            .max(1);
+        for wave in keys.chunks(width) {
+            let store = self.store.clone();
+            let batch = wave.to_vec();
+            run_io(async move {
+                let deletes = batch
+                    .iter()
+                    .map(|key| -> crate::BoxFuture<'_, exn::Result<(), IoError>> {
+                        let store = &store;
+                        Box::pin(async move {
+                            match store.delete_object(key).await {
+                                Ok(()) => Ok(()),
+                                Err(err) if err.code == ErrorCode::TableNotFound => Ok(()),
+                                Err(err) => Err(err),
+                            }
+                        })
+                    })
+                    .collect();
+                crate::object_store::JoinAllResults::new(deletes)
+                    .await
+                    .map(|_| ())
+            })
+            .map_err(|err| S3CasError::from(io_to_anyhow(err)))?;
+        }
+        Ok(())
     }
 
     fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
@@ -475,6 +607,7 @@ impl S3CasCatalogAdapter {
     }
 
     pub fn namespace_exists(&self, namespace: &[String]) -> exn::Result<bool, IoError> {
+        let _guard = ClearLastIoError::enter();
         let ns = build_namespace(namespace)?;
         self.inner.namespace_exists(&ns).map_err(map_cas_error)
     }
@@ -748,6 +881,7 @@ impl S3CasCatalogAdapter {
         Ok(None)
     }
     pub fn table_exists(&self, namespace: &[String], name: &str) -> exn::Result<bool, IoError> {
+        let _guard = ClearLastIoError::enter();
         let ident = build_ident(namespace, name)?;
         self.inner.table_exists(&ident).map_err(map_cas_error)
     }
@@ -807,12 +941,45 @@ impl S3CasCatalogAdapter {
             .map_err(|err| self.map_table_error(&ident, err, false))
     }
 
+    /// Advances a table against an already-loaded revision, skipping a redundant catalog reload
+    /// before the conditional pointer write.
+    pub fn commit_table_from_loaded_with_origin(
+        &self,
+        namespace: &[String],
+        name: &str,
+        loaded: &LoadedTable,
+        next: &TableMetadata,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<LoadedTable, IoError> {
+        self.commit_table_from_loaded_with_options(namespace, name, loaded, next, origin, false)
+    }
+
+    pub(crate) fn commit_table_from_loaded_with_options(
+        &self,
+        namespace: &[String],
+        name: &str,
+        loaded: &LoadedTable,
+        next: &TableMetadata,
+        origin: &WriteOriginWire,
+        strict_history_validation: bool,
+    ) -> exn::Result<LoadedTable, IoError> {
+        let _guard = ClearLastIoError::enter();
+        let ident = build_ident(namespace, name)?;
+        let options = CommitOptions::new()
+            .with_write_origin(super::ownership::write_origin(origin))
+            .with_strict_history_validation(strict_history_validation);
+        self.inner
+            .commit_table_from_loaded(&ident, loaded, next, &options)
+            .map_err(|err| self.map_table_error(&ident, err.into(), false))
+    }
+
     pub fn drop_table(
         &self,
         namespace: &[String],
         name: &str,
         purge: bool,
     ) -> exn::Result<(), IoError> {
+        let _guard = ClearLastIoError::enter();
         let ident = build_ident(namespace, name)?;
         self.inner
             .drop_table(&ident, purge)
@@ -827,6 +994,7 @@ impl S3CasCatalogAdapter {
         purge: bool,
         origin: &goose_ir::WriteOriginWire,
     ) -> exn::Result<(), IoError> {
+        let _guard = ClearLastIoError::enter();
         let ident = build_ident(namespace, name)?;
         self.inner
             .drop_table_with_origin(&ident, purge, &super::ownership::write_origin(origin))
@@ -957,6 +1125,7 @@ impl S3CasCatalogAdapter {
     }
 
     pub fn view_exists(&self, namespace: &[String], name: &str) -> exn::Result<bool, IoError> {
+        let _guard = ClearLastIoError::enter();
         let ident = build_ident(namespace, name)?;
         self.inner.view_exists(&ident).map_err(map_cas_error)
     }
@@ -1263,6 +1432,7 @@ impl S3CasCommit {
             )));
         }
         self.previous = latest;
+        self.stale = true;
         Ok(())
     }
 
@@ -1295,6 +1465,7 @@ impl S3CasCommit {
         };
         check_rebase(&goose_metadata(previous)?, &goose_metadata(current)?)?;
         self.previous = latest;
+        self.stale = true;
         Ok(())
     }
 
@@ -1317,25 +1488,34 @@ impl S3CasCommit {
 
     pub(crate) fn publish(&self, bytes: Vec<u8>) -> exn::Result<String, IoError> {
         let next = TableMetadata::parse(&bytes).map_err(map_cas_error)?;
-        let committed = match &self.previous {
-            Some(loaded) => self.catalog.commit_table_with_origin(
-                &self.namespace,
-                &self.name,
-                &loaded.etag,
-                &next,
-                &self.write_origin,
-            )?,
+        let metadata_location = match &self.previous {
+            Some(loaded) => {
+                // Replayed or rebased writes may reference worker files that an earlier attempt
+                // already published; enforce full history validation to reject duplicate live
+                // files.
+                let committed = self.catalog.commit_table_from_loaded_with_options(
+                    &self.namespace,
+                    &self.name,
+                    loaded,
+                    &next,
+                    &self.write_origin,
+                    self.stale,
+                )?;
+                committed.pointer.metadata_location
+            }
             None => {
                 self.catalog.ensure_namespace_path(&self.namespace)?;
                 self.catalog
                     .create_table(&self.namespace, &self.name, &next)?
+                    .pointer
+                    .metadata_location
             }
         };
-        Ok(committed.pointer.metadata_location)
+        Ok(metadata_location)
     }
 }
 
-fn goose_metadata(loaded: &LoadedTable) -> exn::Result<IcebergTableMetadata, IoError> {
+pub(super) fn goose_metadata(loaded: &LoadedTable) -> exn::Result<IcebergTableMetadata, IoError> {
     let raw = std::str::from_utf8(&loaded.raw_metadata).map_err(|e| {
         IoError::data_corruption(format!(
             "Iceberg TableMetadata {} is not UTF-8: {e}",

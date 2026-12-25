@@ -26,6 +26,8 @@ WHERE event_date = DATE '2026-12-24';
 
 Need atomic partition replacement for a backfill? Use `INSERT OVERWRITE` or write staged Parquet partitions with `COPY ... TO ... (OVERWRITE TRUE)`. If you have legacy local or S3 Iceberg directories with standalone `v*.metadata.json` files, run `REGISTER TABLE` once to attach them to the catalog before writing.
 
+When exporting to Parquet with `COPY ... TO`, expect one flat `BYTE_ARRAY` column with `LogicalType::Json` per `Variant` column by default. Arrays and objects remain JSON values in that column.
+
 ## 2. Batch Writes, Compact Small Files & Maintain Snapshot Hygiene
 
 Each Iceberg write statement commits an immutable snapshot and manifest file, so **always batch high-frequency writes on the client side** (for example, 1,000+ rows per batch completes in ~0.13 s; avoid single-row `INSERT` loops).

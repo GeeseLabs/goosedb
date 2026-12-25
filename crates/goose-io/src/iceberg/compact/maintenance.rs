@@ -33,10 +33,11 @@ use super::validate_maintenance_version;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
+use crate::iceberg::manifest::parse_manifest_file_bytes;
+use crate::iceberg::manifest::parse_manifest_list_bytes;
 use crate::iceberg::manifest::read_manifest_file;
-use crate::iceberg::manifest::read_manifest_file_at;
 use crate::iceberg::manifest::read_manifest_list;
-use crate::iceberg::manifest::read_manifest_list_at;
+use crate::iceberg::manifest::read_remote_manifests;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::resolve_iceberg_location;
@@ -244,14 +245,14 @@ fn expire_snapshots_once(
                 table_dir,
                 &metadata.location,
                 &prep.kept_snapshots,
-                false,
+                None,
             )?;
             protect_local_metadata_files(table_dir, metadata, &mut kept_files)?;
             let expired_files = collect_snapshot_referenced_files(
                 table_dir,
                 &metadata.location,
                 &prep.expired_snapshots,
-                true,
+                Some(&kept_files),
             )?;
 
             apply_expiration_to_metadata(metadata, prep.kept_snapshots, &prep.keep_ids);
@@ -312,13 +313,18 @@ fn expire_snapshots_once(
         CompactBackend::Remote {
             store, obj_store, ..
         } => {
-            let mut kept_keys =
-                collect_remote_snapshot_keys(obj_store, &metadata.location, &prep.kept_snapshots)?;
+            let mut kept_keys = collect_remote_snapshot_keys(
+                obj_store,
+                &metadata.location,
+                &prep.kept_snapshots,
+                None,
+            )?;
             protect_remote_metadata_files(metadata, &mut kept_keys)?;
             let expired_keys = collect_remote_snapshot_keys(
                 obj_store,
                 &metadata.location,
                 &prep.expired_snapshots,
+                Some(&kept_keys),
             )?;
 
             apply_expiration_to_metadata(metadata, prep.kept_snapshots, &prep.keep_ids);
@@ -740,7 +746,7 @@ fn local_live_files(
         table_dir,
         &metadata.location,
         &metadata.snapshots,
-        false,
+        None,
     )?;
     let active_meta_canon = active_meta_path.canonicalize().map_err(|e| {
         IoError::data_corruption(format!(
@@ -773,7 +779,7 @@ fn remote_live_files(
 ) -> exn::Result<HashSet<String>, IoError> {
     let metadata = &head.metadata;
     let mut keys =
-        collect_remote_snapshot_keys(obj_store, &metadata.location, &metadata.snapshots)?;
+        collect_remote_snapshot_keys(obj_store, &metadata.location, &metadata.snapshots, None)?;
     keys.insert(object_key(&head.prev_meta_uri)?);
     keys.insert(object_key(&child_uri(
         &metadata.location,
@@ -849,14 +855,15 @@ fn collect_snapshot_referenced_files(
     table_dir: &Path,
     table_location: &str,
     snapshots: &[IcebergSnapshot],
-    for_removal: bool,
+    retained: Option<&HashSet<PathBuf>>,
 ) -> exn::Result<HashSet<PathBuf>, IoError> {
     let mut files = HashSet::new();
     let root = table_dir
         .canonicalize()
         .map_err(|e| IoError::internal(e.to_string()))?;
-    let mut track = |raw: &str| -> exn::Result<PathBuf, IoError> {
-        let path = resolve_iceberg_path_with_location(table_dir, Some(table_location), raw);
+    let resolve =
+        |raw: &str| resolve_iceberg_path_with_location(table_dir, Some(table_location), raw);
+    let mut track = |path: &Path| -> exn::Result<bool, IoError> {
         let canonical = path
             .canonicalize()
             .map_err(|e| IoError::internal(format!("Could not resolve {}: {e}", path.display())))?;
@@ -864,7 +871,10 @@ fn collect_snapshot_referenced_files(
             .strip_prefix(table_dir)
             .or_else(|_| path.strip_prefix(&root))
             .ok();
-        if !for_removal {
+        if retained.is_some_and(|kept| kept.contains(&canonical)) {
+            return Ok(false);
+        }
+        if retained.is_none() {
             files.insert(canonical);
         } else if let Some(rel) = relative
             && (rel.starts_with("data") || rel.starts_with("metadata"))
@@ -877,23 +887,37 @@ fn collect_snapshot_referenced_files(
                 files.insert(canonical);
             }
         }
-        Ok(path)
+        Ok(true)
     };
+    let mut lists = HashSet::new();
+    let mut manifests = HashSet::new();
     for snap in snapshots {
-        let ml_path = track(&snap.manifest_list)?;
-        for manifest in read_manifest_list(&ml_path)? {
-            let m_path = track(&manifest.manifest_path)?;
-            for entry in read_manifest_file(&m_path)? {
-                match entry.status {
-                    0 | 1 => {
-                        track(&entry.data_file.file_path)?;
-                    }
-                    2 => {}
-                    _ => {
-                        return Err(exn::Exn::new(IoError::data_corruption(
-                            "Invalid Iceberg manifest entry status during maintenance",
-                        )));
-                    }
+        if !snap.manifest_list.is_empty() {
+            lists.insert(resolve(&snap.manifest_list));
+        }
+    }
+    for path in lists {
+        if !track(&path)? {
+            continue;
+        }
+        for manifest in read_manifest_list(&path)? {
+            manifests.insert(resolve(&manifest.manifest_path));
+        }
+    }
+    for path in manifests {
+        if !track(&path)? {
+            continue;
+        }
+        for entry in read_manifest_file(&path)? {
+            match entry.status {
+                0 | 1 => {
+                    track(&resolve(&entry.data_file.file_path))?;
+                }
+                2 => {}
+                _ => {
+                    return Err(exn::Exn::new(IoError::data_corruption(
+                        "Invalid Iceberg manifest entry status during maintenance",
+                    )));
                 }
             }
         }
@@ -905,31 +929,53 @@ fn collect_remote_snapshot_keys(
     store: &Arc<dyn ObjectStore>,
     table_location: &str,
     snapshots: &[IcebergSnapshot],
+    retained: Option<&HashSet<String>>,
 ) -> exn::Result<HashSet<String>, IoError> {
-    let mut keys = HashSet::new();
-    for snap in snapshots {
-        let ml_key =
-            resolve_iceberg_location(Path::new(""), Some(table_location), &snap.manifest_list);
-        keys.insert(ml_key.clone());
-        for manifest in read_manifest_list_at(Some(store), &ml_key)? {
-            let m_key = resolve_iceberg_location(
-                Path::new(""),
-                Some(table_location),
-                &manifest.manifest_path,
-            );
-            keys.insert(m_key.clone());
-            for entry in read_manifest_file_at(Some(store), &m_key)? {
-                if matches!(entry.status, 0 | 1) {
-                    keys.insert(resolve_iceberg_location(
-                        Path::new(""),
-                        Some(table_location),
-                        &entry.data_file.file_path,
-                    ));
-                }
+    // Expiration has already walked every manifest reachable from a retained snapshot.
+    let pending = |keys: &HashSet<String>| -> exn::Result<Vec<String>, IoError> {
+        let mut out = Vec::new();
+        for key in keys {
+            if let Some(kept) = retained
+                && kept.contains(&object_key(key)?)
+            {
+                continue;
             }
+            out.push(key.clone());
         }
-    }
-    keys.into_iter().map(|key| object_key(&key)).collect()
+        Ok(out)
+    };
+    let resolve = |raw: &str| resolve_iceberg_location(Path::new(""), Some(table_location), raw);
+    let lists: HashSet<_> = snapshots
+        .iter()
+        .filter(|s| !s.manifest_list.is_empty())
+        .map(|s| resolve(&s.manifest_list))
+        .collect();
+    // Deduplicate as lists decode so shared history never accumulates in memory.
+    let manifests = parking_lot::Mutex::new(HashSet::new());
+    read_remote_manifests(store, pending(&lists)?, |bytes, key| {
+        let list = parse_manifest_list_bytes(bytes, key)?;
+        manifests
+            .lock()
+            .extend(list.into_iter().map(|m| resolve(&m.manifest_path)));
+        Ok(())
+    })?;
+    let manifests = manifests.into_inner();
+    let keys = parking_lot::Mutex::new(lists);
+    read_remote_manifests(store, pending(&manifests)?, |bytes, key| {
+        let entries = parse_manifest_file_bytes(bytes, key)?;
+        keys.lock().extend(
+            entries
+                .into_iter()
+                .filter(|e| matches!(e.status, 0 | 1))
+                .map(|e| resolve(&e.data_file.file_path)),
+        );
+        Ok(())
+    })?;
+    keys.into_inner()
+        .into_iter()
+        .chain(manifests)
+        .map(|key| object_key(&key))
+        .collect()
 }
 
 fn collect_regular_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> exn::Result<(), IoError> {

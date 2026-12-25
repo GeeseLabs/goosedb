@@ -768,6 +768,46 @@ pub(crate) fn read_manifest_file_at(
     }
 }
 
+/// Fetch and decode concurrently, returning results in input order.
+pub(super) fn read_remote_manifests<T: Send>(
+    store: &std::sync::Arc<dyn crate::ObjectStore>,
+    keys: Vec<String>,
+    decode: impl Fn(&[u8], &str) -> exn::Result<T, IoError> + Sync,
+) -> exn::Result<Vec<T>, IoError> {
+    crate::object_store::meta_pipeline::run_interleaved_fetch_decode(
+        store.clone(),
+        keys,
+        crate::ObjectStoreScanOptions::default().io_concurrency,
+        |store, key| Box::pin(fetch_snapshot_manifest_bytes_async(store, key, None)),
+        |key, bytes| decode(&bytes, key),
+    )
+}
+
+/// Reduce each decoded manifest on its worker so count backfills only retain totals.
+pub(super) fn map_manifest_files<T: Send + Sync>(
+    store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
+    keys: Vec<String>,
+    map: impl Fn(Vec<ManifestEntry>) -> exn::Result<T, IoError> + Sync,
+) -> exn::Result<Vec<T>, IoError> {
+    if keys.len() <= 1 {
+        return keys
+            .iter()
+            .map(|key| map(read_manifest_file_at(store, key)?))
+            .collect();
+    }
+    if let Some(store) = store {
+        return read_remote_manifests(store, keys, |bytes, key| {
+            map(parse_manifest_file_bytes(bytes, key)?)
+        });
+    }
+    crate::parquet_reader::metadata::try_map(
+        &keys,
+        crate::object_store::meta_pipeline::metadata_decode_threads(keys.len()),
+        || (),
+        |key, ()| map(read_manifest_file(Path::new(key))?),
+    )
+}
+
 pub(crate) async fn fetch_snapshot_manifest_bytes_async(
     store: &std::sync::Arc<dyn crate::ObjectStore>,
     key: &str,

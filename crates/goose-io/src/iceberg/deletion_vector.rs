@@ -191,14 +191,23 @@ pub(crate) async fn fetch_puffin_dv_blob_async(
     content_size_in_bytes: i64,
 ) -> exn::Result<bytes::Bytes, IoError> {
     let (start, size, end) = validate_puffin_dv_bounds(content_offset, content_size_in_bytes)?;
-    let file_len = store.file_len(key).await?;
+    // The cache checks the authorized version lease before probing the origin.
+    // Reuse its length for the hot read so read_all never requests it again.
+    let file_len = store.file_metadata(key).await?.length;
     if file_len < 20 {
         return Err(exn::Exn::new(IoError::data_corruption(
             "Truncated Puffin file",
         )));
     }
     if file_len <= 512 * 1024 {
-        let all = crate::object_store::admitted_hot_bytes_async(store.as_ref(), key).await?;
+        let all = crate::IoGlobalContext::current()
+            .read_transferred(
+                store.as_ref(),
+                file_len,
+                store.get_with_hint(key, 0, file_len as usize, CacheHint::HotMetadata),
+                |bytes| bytes.len() as u64,
+            )
+            .await?;
         if all.len() as u64 != file_len {
             return Err(exn::Exn::new(IoError::data_corruption(
                 "Truncated Puffin file read",
@@ -262,67 +271,13 @@ pub fn read_puffin_deletion_vector_from_store(
     content_offset: i64,
     content_size_in_bytes: i64,
 ) -> exn::Result<RoaringTreemap, IoError> {
-    let (start, size, end) = validate_puffin_dv_bounds(content_offset, content_size_in_bytes)?;
-    let st = Arc::clone(store);
-    let k = key.to_owned();
-    let file_len = crate::run_io(async move { st.file_len(&k).await })?;
-    if file_len < 20 {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Truncated Puffin file",
-        )));
-    }
-    // Most Puffin DV files are small; fetch once into HotMetadata cache when <= 512 KiB.
-    if file_len <= 512 * 1024 {
-        let all = crate::caching::hot_bytes_from_store(store, key)?;
-        if all.len() as u64 != file_len {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Truncated Puffin file read",
-            )));
-        }
-        if &all[..4] != PUFFIN_MAGIC {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Invalid Puffin file magic",
-            )));
-        }
-        let footer_start = validate_puffin_tail(&all[all.len() - 12..], file_len, end)? as usize;
-        if &all[footer_start..footer_start + 4] != PUFFIN_MAGIC {
-            return Err(exn::Exn::new(IoError::data_corruption(
-                "Invalid Puffin footer prefix",
-            )));
-        }
-        let start_u = start as usize;
-        return decode_deletion_vector_v1(&all[start_u..start_u + size]);
-    }
-
-    let get_hot = |offset: u64, len: usize| {
-        let st = Arc::clone(store);
-        let k = key.to_owned();
-        crate::run_io(async move {
-            st.get_with_hint(&k, offset, len, CacheHint::HotMetadata)
-                .await
-        })
-    };
-    let head = get_hot(0, 4)?;
-    if head.as_ref() != PUFFIN_MAGIC {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Invalid Puffin file magic",
-        )));
-    }
-    let tail = get_hot(file_len - 12, 12)?;
-    let footer_start = validate_puffin_tail(tail.as_ref(), file_len, end)?;
-    let footer_magic = get_hot(footer_start, 4)?;
-    if footer_magic.as_ref() != PUFFIN_MAGIC {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Invalid Puffin footer prefix",
-        )));
-    }
-    let blob = get_hot(start, size)?;
-    if blob.len() != size {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Truncated Puffin DV blob",
-        )));
-    }
-    decode_deletion_vector_v1(&blob)
+    let store = Arc::clone(store);
+    let key = key.to_owned();
+    let deadline = crate::object_store::io_deadline();
+    let blob = crate::run_io(crate::object_store::before_deadline(deadline, async move {
+        fetch_puffin_dv_blob_async(&store, &key, content_offset, content_size_in_bytes).await
+    }))?;
+    decode_puffin_dv_blob(&blob)
 }
 
 fn validate_puffin_dv_bounds(

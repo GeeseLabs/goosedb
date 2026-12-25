@@ -626,3 +626,170 @@ async fn iceberg_s3_managed_creates_record_their_owner() {
     shutdown.request_shutdown();
     let _ = handle.await;
 }
+
+/// Regression test for #1010: `REGISTER TABLE ... USING ICEBERG LOCATION ...` must parse Iceberg
+/// schemas containing nested `list`, `struct`, and `map` columns, expose them as `Variant` in
+/// `DESCRIBE`, and read identical `Variant` JSON values to `read_iceberg(...)`.
+#[test]
+fn iceberg_register_table_nested_list_struct_map_e2e() {
+    let warehouse = tempfile::tempdir().unwrap();
+    let table_dir = warehouse.path().join("default").join("nested");
+    goose_io::test_utils::iceberg::write_nested_iceberg_table_fixture(&table_dir).unwrap();
+
+    let ws = format!(
+        r#"[catalogs.ice]
+type = "iceberg"
+uri = "{}"
+read_only = false
+"#,
+        warehouse.path().display()
+    );
+    let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+    ctx.apply_workspace_text(&ws, TrustPosture::TrustedHost)
+        .unwrap();
+
+    let reg = query_rows(
+        &mut ctx,
+        &format!(
+            "REGISTER TABLE ice.default.nested USING ICEBERG LOCATION '{}'",
+            table_dir.display()
+        ),
+    );
+    assert_eq!(reg.len(), 1);
+    assert_eq!(reg[0][0], ScalarValue::Utf8("nested".into()));
+
+    let desc = query_rows(&mut ctx, "DESCRIBE ice.default.nested");
+    let cols: Vec<(String, String)> = desc
+        .iter()
+        .map(|row| match (&row[0], &row[1]) {
+            (ScalarValue::Utf8(name), ScalarValue::Utf8(ty)) => (name.clone(), ty.clone()),
+            other => panic!("unexpected DESCRIBE row: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        cols,
+        vec![
+            ("id".to_owned(), "BIGINT".to_owned()),
+            ("tags".to_owned(), "VARIANT".to_owned()),
+            ("profile".to_owned(), "VARIANT".to_owned()),
+            ("attrs".to_owned(), "VARIANT".to_owned()),
+        ]
+    );
+
+    let registered_rows = query_rows(
+        &mut ctx,
+        "SELECT id, tags, profile, attrs FROM ice.default.nested ORDER BY id",
+    );
+    let direct_rows = query_rows(
+        &mut ctx,
+        &format!(
+            "SELECT id, tags, profile, attrs FROM read_iceberg('{}') ORDER BY id",
+            table_dir.display()
+        ),
+    );
+    assert_eq!(registered_rows, direct_rows);
+    assert_eq!(registered_rows.len(), 2);
+
+    let variant = |json: &str| ScalarValue::Variant(goose_ir::variant::parse_json(json).unwrap());
+    assert_eq!(registered_rows[0][0], ScalarValue::Int64(1));
+    assert_eq!(registered_rows[0][1], variant("[1, 2]"));
+    assert_eq!(
+        registered_rows[0][2],
+        variant(r#"{"name": "alice", "score": 42}"#)
+    );
+    assert_eq!(registered_rows[0][3], variant(r#"{"k1": 10, "k2": 20}"#));
+
+    assert_eq!(registered_rows[1][0], ScalarValue::Int64(2));
+    assert_eq!(registered_rows[1][1], variant("[]"));
+    assert!(
+        matches!(registered_rows[1][2], ScalarValue::Null(_)),
+        "expected NULL profile, got {:?}",
+        registered_rows[1][2]
+    );
+    assert_eq!(registered_rows[1][3], variant("{}"));
+}
+
+/// Regression test: sequential single-row `INSERT` commits into an S3-CAS Iceberg table must
+/// execute a bounded constant (`O(1)`) number of S3 `GET` requests per commit rather than scaling
+/// quadratically with snapshot history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iceberg_s3_cas_sequential_single_row_inserts_o1_s3_gets() {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = common::mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+    let metrics_state = Arc::clone(&state);
+
+    tokio::task::spawn_blocking(move || {
+        let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+        ctx.apply_workspace_text(
+            &workspace_toml(addr, "iceberg", false),
+            TrustPosture::TrustedHost,
+        )
+        .unwrap();
+        ctx.execute_etl_sql(
+            "CREATE TABLE lake.analytics.o1_events (id BIGINT, v BIGINT) WITH (FORMAT_VERSION = 2)",
+        )
+        .unwrap();
+
+        let mut gets_per_commit = Vec::with_capacity(15);
+        let mut heads_per_commit = Vec::with_capacity(15);
+        let mut puts_per_commit = Vec::with_capacity(15);
+        for i in 1..=15_i64 {
+            if i == 15 {
+                metrics_state.clear_get_log();
+            }
+            let gets_before = metrics_state.get_requests.load(Ordering::Relaxed);
+            let heads_before = metrics_state.head_requests.load(Ordering::Relaxed);
+            let puts_before = metrics_state.put_requests.load(Ordering::Relaxed);
+            ctx.execute_etl_sql(&format!(
+                "INSERT INTO lake.analytics.o1_events VALUES ({i}, {})",
+                i * 10
+            ))
+            .unwrap();
+            gets_per_commit.push(metrics_state.get_requests.load(Ordering::Relaxed) - gets_before);
+            heads_per_commit
+                .push(metrics_state.head_requests.load(Ordering::Relaxed) - heads_before);
+            puts_per_commit.push(metrics_state.put_requests.load(Ordering::Relaxed) - puts_before);
+        }
+
+        let commit_15_gets = *gets_per_commit.last().unwrap();
+        let commit_5_gets = gets_per_commit[4];
+        let commit_15_log = metrics_state.get_log.read().unwrap().clone();
+        let commit_15_manifest_gets: Vec<&String> = commit_15_log
+            .iter()
+            .filter(|k| k.ends_with("-manifest.avro"))
+            .collect();
+        assert_eq!(
+            commit_15_manifest_gets.len(),
+            1,
+            "expected exactly 1 newly appended manifest GET on commit #15 (zero historical manifests), \
+             got {commit_15_manifest_gets:?}; full get_log={commit_15_log:?}"
+        );
+        assert!(
+            commit_15_gets <= 16,
+            "expected O(1) (<= 16) total SQL INSERT S3 GETs on commit #15, got {commit_15_gets}; \
+             gets={gets_per_commit:?}, heads={heads_per_commit:?}, puts={puts_per_commit:?}"
+        );
+        assert_eq!(
+            commit_15_gets, commit_5_gets,
+            "expected constant S3 GETs from commit #5 to #15; \
+             gets={gets_per_commit:?}, heads={heads_per_commit:?}, puts={puts_per_commit:?}"
+        );
+
+        let rows = query_rows(
+            &mut ctx,
+            "SELECT COUNT(*), SUM(id), SUM(v) FROM lake.analytics.o1_events",
+        );
+        assert_eq!(
+            rows,
+            vec![vec![
+                ScalarValue::Int64(15),
+                ScalarValue::Int64(120),
+                ScalarValue::Int64(1200),
+            ]]
+        );
+    })
+    .await
+    .unwrap();
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}

@@ -85,6 +85,7 @@ COPY orders FROM './custom/batch.bcol' (FORMAT bcol);
 
 - `INSERT INTO` appends rows and `INSERT OVERWRITE` replaces the target data. An optional column list must cover every target column and casts or reorders expressions to match the target schema.
 - `COPY ... TO` defaults to `OVERWRITE = TRUE` and infers the output format from `.goose`, `.jsonl` / `.ndjson`, or `.csv`, falling back to `Parquet`.
+- For Parquet, `COPY ... TO` writes each `Variant` column as a flat `BYTE_ARRAY` annotated with `LogicalType::Json` by default. Arrays and objects stay in that column even when the source used nested Parquet groups.
 - `COPY ... FROM` appends by default (`OVERWRITE = TRUE` replaces target rows), infers built-in formats from `.parquet`, `.csv`, `.tsv`, `.jsonl` / `.ndjson`, `.avro`, or `.goose` (with optional `.gz` / `.zst` compression on text files), accepts explicit `FORMAT` plus built-in scan options (`delimiter`, `header`, `quote`, `escape`, `sample_size`, `all_varchar`, `null_padding`, `nullstr`, `ignore_errors`, `filename`), and also supports registered custom format plugins.
 - Target the enclosing table when writing Hive partitions or Iceberg data. All `COPY` modes reject writes inside these datasets. Every remote write requires access to check each ancestor for Iceberg metadata.
 - Parquet, CSV and JSONL directory overwrites check the format and ownership of every entry, including hidden files and directories. Discovery skips names beginning with a dot or underscore. Choose partition column names without these prefixes.

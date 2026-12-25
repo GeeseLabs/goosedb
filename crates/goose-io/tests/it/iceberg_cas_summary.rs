@@ -555,3 +555,80 @@ async fn remote_s3_cas_precheck_and_no_blind_retry_on_conflict() {
     shutdown.request_shutdown();
     let _ = handle.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orphan_scan_reads_each_shared_manifest_once() {
+    let state = Arc::new(MockS3Server::default());
+    let (addr, shutdown, handle) = mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+    tokio::task::spawn_blocking(move || {
+        let dir = TestDir::new("iceberg_orphans");
+        let creds = s3_creds(addr);
+        let location = format!("s3://{BUCKET}/history");
+        for id in 0..8 {
+            let file = stage_parquet(dir.path(), &format!("{id}.parquet"), &[id], &["row"]);
+            // The last overwrite leaves the earlier data reachable only through history.
+            let mode = if id == 0 || id == 7 {
+                SinkWriteMode::Overwrite
+            } else {
+                SinkWriteMode::Append
+            };
+            IcebergTableWriter::commit_parquet_files_location_with_options(
+                &location,
+                &sample_schema(),
+                &[],
+                &[file],
+                mode,
+                &SinkOptions::default(),
+                &creds,
+            )
+            .unwrap();
+        }
+        state.insert("history/data/orphan", vec![1]);
+        state.clear_counts();
+        let report = goose_io::iceberg::remove_orphan_files_location(
+            &location,
+            None,
+            true,
+            &creds,
+            &goose_ir::WriteOriginWire::Adhoc,
+        )
+        .unwrap();
+        let avro: Vec<_> = state
+            .keys_with_prefix("history/metadata/")
+            .into_iter()
+            .filter(|key| key.ends_with(".avro"))
+            .collect();
+        assert_eq!(avro.len(), 16);
+        let assert_once = || {
+            let gets = state.snapshot_get_counts();
+            for key in &avro {
+                assert_eq!(gets.get(key), Some(&1), "{key}");
+            }
+        };
+        assert_once();
+        let data: Vec<_> = report
+            .orphan_paths
+            .into_iter()
+            .filter(|path| path.contains("/data/"))
+            .collect();
+        assert_eq!(data, [format!("{location}/data/orphan")]);
+
+        // The penultimate snapshot still uses the manifests of all six expired snapshots.
+        state.clear_counts();
+        let expiration = goose_io::iceberg::expire_snapshots_location(
+            &location,
+            2,
+            None,
+            &creds,
+            &goose_ir::WriteOriginWire::Adhoc,
+        )
+        .unwrap();
+        assert_eq!(expiration.snapshots_expired, 6);
+        assert_once();
+        assert_eq!(state.keys_with_prefix("history/data/").len(), 9);
+    })
+    .await
+    .unwrap();
+    shutdown.request_shutdown();
+    handle.await.unwrap();
+}
