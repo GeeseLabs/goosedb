@@ -525,6 +525,10 @@ fn commit_data_compaction_once(
     };
     let written_manifests =
         write_snapshot_manifests(&manifest_ctx, &all_data, &surviving_deletes, &mut guard)?;
+    let manifest_unassigned_rows: Vec<i64> = written_manifests
+        .iter()
+        .map(|m| m.unassigned_rows)
+        .collect();
 
     let (manifest_list_entries, allocated_rows) = assign_compaction_manifest_row_ids(
         written_manifests,
@@ -600,6 +604,8 @@ fn commit_data_compaction_once(
             input_keys: &compacted_keys,
             output_keys: &output_keys,
             manifest_list: &manifest_list_entries,
+            manifest_unassigned_rows: &manifest_unassigned_rows,
+            snapshot_first_row_id,
             input_has_complete_lineage,
         })?;
     }

@@ -447,8 +447,105 @@ fn v2_upgraded_to_v3_compaction_passes_rowset_equivalence_and_validates_row_ids(
     };
     let plan = plan_data_compaction(&table, &cfg).unwrap();
     assert_eq!(plan.groups.len(), 1);
-    let run = CompactionRun::start(&table, true).unwrap().unwrap();
     let group = &plan.groups[0];
+
+    // 1. A malicious worker injecting duplicate physical `_row_id` values ([0,0,0,0]) into a
+    //    pre-upgrade v2->v3 compaction output MUST be rejected with AccessDenied.
+    let run_bad = CompactionRun::start(&table, true).unwrap().unwrap();
+    let bad_outcome = execute_compaction_group(&CompactionGroupTask {
+        table_dir: plan.table_dir.clone(),
+        table_location: plan.table_location.clone(),
+        base_metadata_location: plan.base_metadata_location.clone(),
+        storage_credentials: vec![],
+        base_snapshot_id: plan.base_snapshot_id,
+        group_id: group.group_id,
+        partition_spec_id: group.partition_spec_id,
+        input_file_paths: group.input_file_paths.clone(),
+        target_file_size_bytes: cfg.target_file_size_bytes,
+        sort_by: cfg.sort_by.clone(),
+        encoder: cfg.encoder.clone(),
+        staging_dir: run_bad.staging_dir().to_path_buf(),
+        run_id: run_bad.run_id().into(),
+        worker_id: 0,
+    })
+    .unwrap();
+    let forged_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("region", DataType::Utf8, false),
+        Field::new("amount", DataType::Float64, false),
+        Field::new("_row_id", DataType::Int64, true),
+        Field::new("_last_updated_sequence_number", DataType::Int64, true),
+    ]));
+    let forged_batch = RowVector::new(
+        Arc::clone(&forged_schema),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[
+                    ScalarValue::Int32(3),
+                    ScalarValue::Int32(1),
+                    ScalarValue::Int32(2),
+                    ScalarValue::Int32(4),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("ap".into()),
+                    ScalarValue::Utf8("us".into()),
+                    ScalarValue::Utf8("eu".into()),
+                    ScalarValue::Utf8("us".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Float64,
+                &[
+                    ScalarValue::Float64(30.0),
+                    ScalarValue::Float64(10.0),
+                    ScalarValue::Float64(20.0),
+                    ScalarValue::Float64(40.0),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(0),
+                    ScalarValue::Int64(0),
+                    ScalarValue::Int64(0),
+                    ScalarValue::Int64(0),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(2),
+                ],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    write_parquet_file_with_field_ids(
+        &bad_outcome.outputs[0].staged_path,
+        &forged_schema,
+        &[1, 2, 3, 2147483540, 2147483539],
+        &[forged_batch],
+        4096,
+    )
+    .unwrap();
+    let forged_err = commit_data_compaction(&plan, vec![bad_outcome]).unwrap_err();
+    assert_eq!(forged_err.code, ErrorCode::AccessDenied, "{forged_err}");
+    drop(run_bad);
+
+    // 2. Legitimate v2->v3 compaction passes cleanly and allocates monotonic next_row_id = 4.
+    let run = CompactionRun::start(&table, true).unwrap().unwrap();
     let outcome = execute_compaction_group(&CompactionGroupTask {
         table_dir: plan.table_dir.clone(),
         table_location: plan.table_location.clone(),

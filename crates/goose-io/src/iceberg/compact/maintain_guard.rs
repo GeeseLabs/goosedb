@@ -93,22 +93,25 @@ impl RowsetDigest {
     }
 
     pub fn update_batch_columns(&mut self, batch: &RowVector, col_indices: &[usize]) {
-        let num_cols = col_indices.len();
         for row in batch.active_indices() {
-            let mut hasher = blake3::Hasher::new_keyed(&self.key);
-            hasher.update(b"goosedb-maintain-row-v1");
-            hasher.update(&(num_cols as u64).to_le_bytes());
-            for &col in col_indices {
-                let value = batch.column(col).get_scalar(row);
-                hash_scalar(&mut hasher, &value);
-            }
-            let bytes = *hasher.finalize().as_bytes();
-            let lo = u128::from_le_bytes(bytes[..16].try_into().expect("16-byte blake3 half"));
-            let hi = u128::from_le_bytes(bytes[16..].try_into().expect("16-byte blake3 half"));
-            self.lane_lo = self.lane_lo.wrapping_add(lo);
-            self.lane_hi = self.lane_hi.wrapping_add(hi);
-            self.row_count = self.row_count.saturating_add(1);
+            self.update_row(batch, row, col_indices);
         }
+    }
+
+    pub(super) fn update_row(&mut self, batch: &RowVector, row: usize, col_indices: &[usize]) {
+        let mut hasher = blake3::Hasher::new_keyed(&self.key);
+        hasher.update(b"goosedb-maintain-row-v1");
+        hasher.update(&(col_indices.len() as u64).to_le_bytes());
+        for &col in col_indices {
+            let value = batch.column(col).get_scalar(row);
+            hash_scalar(&mut hasher, &value);
+        }
+        let bytes = *hasher.finalize().as_bytes();
+        let lo = u128::from_le_bytes(bytes[..16].try_into().expect("16-byte blake3 half"));
+        let hi = u128::from_le_bytes(bytes[16..].try_into().expect("16-byte blake3 half"));
+        self.lane_lo = self.lane_lo.wrapping_add(lo);
+        self.lane_hi = self.lane_hi.wrapping_add(hi);
+        self.row_count = self.row_count.saturating_add(1);
     }
 
     pub fn merge(&mut self, other: Self) {
@@ -233,17 +236,21 @@ pub fn validate_replace_rowset_equivalence(
 
 fn validate_v3_manifest_row_id_ranges(
     manifest_list: &[ManifestListEntry],
+    manifest_unassigned_rows: &[i64],
     next_snap: i64,
+    snapshot_first_row_id: Option<i64>,
     next_row_id: Option<i64>,
 ) -> exn::Result<(), IoError> {
+    if manifest_list.len() != manifest_unassigned_rows.len() {
+        exn::bail!(IoError::internal(
+            "Manifest list length did not match unassigned row counts"
+        ));
+    }
+    let floor = snapshot_first_row_id.unwrap_or(0);
     let ceiling = next_row_id.unwrap_or(0);
     let mut ranges: Vec<(i64, i64)> = Vec::new();
-    for entry in manifest_list {
-        if entry.content != 0 || entry.added_snapshot_id != next_snap {
-            continue;
-        }
-        let rows = entry.added_rows_count.unwrap_or(0);
-        if rows <= 0 {
+    for (entry, &unassigned_rows) in manifest_list.iter().zip(manifest_unassigned_rows) {
+        if entry.content != 0 || entry.added_snapshot_id != next_snap || unassigned_rows <= 0 {
             continue;
         }
         let Some(first) = entry.first_row_id else {
@@ -252,11 +259,11 @@ fn validate_v3_manifest_row_id_ranges(
             ));
         };
         let end = first
-            .checked_add(rows)
+            .checked_add(unassigned_rows)
             .ok_or_else(|| IoError::overflow("v3 manifest row ID range overflow"))?;
-        if first < 0 || end > ceiling {
+        if first < floor || end > ceiling {
             exn::bail!(IoError::access_denied(format!(
-                "MAINTAIN v3 compaction row ID range [{first}, {end}) exceeds table next_row_id {ceiling}"
+                "MAINTAIN v3 compaction row ID range [{first}, {end}) outside [{floor}, {ceiling})"
             )));
         }
         ranges.push((first, end));
@@ -273,24 +280,94 @@ fn validate_v3_manifest_row_id_ranges(
     Ok(())
 }
 
-fn comparison_column_indices(schema: &goose_ir::Schema, compare_lineage: bool) -> Vec<usize> {
-    schema
-        .fields()
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, field)| {
-            if !compare_lineage
-                && matches!(
-                    field.name.as_str(),
-                    "_row_id" | "_last_updated_sequence_number"
-                )
-            {
-                None
-            } else {
-                Some(idx)
+fn verify_mixed_v3_rowset_and_lineage(
+    before_src: &dyn TableSource,
+    after_src: &dyn TableSource,
+    commit_key: [u8; 32],
+    row_id_col: usize,
+    floor: i64,
+    ceiling: i64,
+    context: &str,
+) -> exn::Result<(), IoError> {
+    let ncols = before_src.schema().len();
+    let all_cols: Vec<usize> = (0..ncols).collect();
+    let user_and_seq_cols: Vec<usize> = (0..ncols).filter(|&i| i != row_id_col).collect();
+
+    let mut before_user = RowsetDigest::new_keyed(commit_key);
+    let mut before_v3_lineage = RowsetDigest::new_keyed(commit_key);
+    let mut before_v2_unassigned: u64 = 0;
+    let (before_morsels, _) = before_src.plan_morsels(goose_vector::ScanPlanRequest::new(
+        None,
+        &[],
+        VERIFY_BATCH_ROWS,
+    ))?;
+    for morsel in before_morsels {
+        for batch in before_src.read_morsel(&morsel, VERIFY_BATCH_ROWS)? {
+            for row in batch.active_indices() {
+                before_user.update_row(&batch, row, &user_and_seq_cols);
+                match batch.column(row_id_col).get_scalar(row) {
+                    ScalarValue::Null(_) => {
+                        before_v2_unassigned = before_v2_unassigned.saturating_add(1);
+                    }
+                    ScalarValue::Int64(_) => {
+                        before_v3_lineage.update_row(&batch, row, &all_cols);
+                    }
+                    _ => exn::bail!(IoError::access_denied(
+                        "MAINTAIN compaction input contained non-integer _row_id"
+                    )),
+                }
             }
-        })
-        .collect()
+        }
+    }
+
+    let mut after_user = RowsetDigest::new_keyed(commit_key);
+    let mut after_v3_lineage = RowsetDigest::new_keyed(commit_key);
+    let mut seen_fresh_row_ids: HashSet<i64> = HashSet::new();
+    let (after_morsels, _) = after_src.plan_morsels(goose_vector::ScanPlanRequest::new(
+        None,
+        &[],
+        VERIFY_BATCH_ROWS,
+    ))?;
+    for morsel in after_morsels {
+        for batch in after_src.read_morsel(&morsel, VERIFY_BATCH_ROWS)? {
+            for row in batch.active_indices() {
+                after_user.update_row(&batch, row, &user_and_seq_cols);
+                let ScalarValue::Int64(rid) = batch.column(row_id_col).get_scalar(row) else {
+                    exn::bail!(IoError::access_denied(
+                        "MAINTAIN v3 compaction output contained NULL or non-integer _row_id"
+                    ));
+                };
+                if rid < 0 || rid >= ceiling {
+                    exn::bail!(IoError::access_denied(format!(
+                        "MAINTAIN v3 compaction output _row_id {rid} outside [0, {ceiling})"
+                    )));
+                }
+                if rid >= floor {
+                    if !seen_fresh_row_ids.insert(rid) {
+                        exn::bail!(IoError::access_denied(format!(
+                            "MAINTAIN v3 compaction output contained duplicate fresh _row_id {rid}"
+                        )));
+                    }
+                } else {
+                    after_v3_lineage.update_row(&batch, row, &all_cols);
+                }
+            }
+        }
+    }
+
+    validate_replace_rowset_equivalence(before_user, after_user, context)?;
+    validate_replace_rowset_equivalence(
+        before_v3_lineage,
+        after_v3_lineage,
+        &format!("{context} (existing v3 lineage)"),
+    )?;
+    if seen_fresh_row_ids.len() as u64 != before_v2_unassigned {
+        exn::bail!(IoError::access_denied(format!(
+            "MAINTAIN v3 compaction fresh _row_id count mismatch: expected {before_v2_unassigned}, got {}",
+            seen_fresh_row_ids.len()
+        )));
+    }
+    Ok(())
 }
 
 pub(super) struct RowsetVerifyCtx<'a> {
@@ -301,6 +378,8 @@ pub(super) struct RowsetVerifyCtx<'a> {
     pub(super) input_keys: &'a HashSet<FileRefKey>,
     pub(super) output_keys: &'a HashSet<FileRefKey>,
     pub(super) manifest_list: &'a [ManifestListEntry],
+    pub(super) manifest_unassigned_rows: &'a [i64],
+    pub(super) snapshot_first_row_id: Option<i64>,
     pub(super) input_has_complete_lineage: bool,
 }
 
@@ -318,6 +397,8 @@ pub(super) fn verify_compaction_rowset_equivalence(
         input_keys,
         output_keys,
         manifest_list,
+        manifest_unassigned_rows,
+        snapshot_first_row_id,
         input_has_complete_lineage,
     } = *ctx;
     let (table_dir, store, credentials) = match backend {
@@ -384,27 +465,60 @@ pub(super) fn verify_compaction_rowset_equivalence(
     }
 
     let compare_lineage = metadata.format_version >= 3 && input_has_complete_lineage;
-    let before_cols = comparison_column_indices(before_src.schema(), compare_lineage);
-    let after_cols = comparison_column_indices(after_src.schema(), compare_lineage);
-    if before_cols != after_cols {
-        exn::bail!(IoError::access_denied(
-            "MAINTAIN compaction verification failed: input and output schemas differ"
-        ));
-    }
-
     let commit_key = RowsetDigest::random_key()?;
-    let before_digest =
-        RowsetDigest::from_table_source_keyed_columns(&before_src, commit_key, &before_cols)?;
-    let after_digest =
-        RowsetDigest::from_table_source_keyed_columns(&after_src, commit_key, &after_cols)?;
-    validate_replace_rowset_equivalence(
-        before_digest,
-        after_digest,
-        &format!("snapshot {prev_snapshot_id} -> {next_snapshot_id}"),
-    )?;
+    let context = format!("snapshot {prev_snapshot_id} -> {next_snapshot_id}");
 
     if metadata.format_version >= 3 && !compare_lineage {
-        validate_v3_manifest_row_id_ranges(manifest_list, next_snapshot_id, metadata.next_row_id)?;
+        let before_rid = before_src
+            .schema()
+            .fields()
+            .iter()
+            .position(|f| f.name == "_row_id");
+        let after_rid = after_src
+            .schema()
+            .fields()
+            .iter()
+            .position(|f| f.name == "_row_id");
+        let (Some(row_id_col), Some(after_col)) = (before_rid, after_rid) else {
+            exn::bail!(IoError::access_denied(
+                "MAINTAIN v3 compaction verification failed: missing _row_id lineage column"
+            ));
+        };
+        if row_id_col != after_col || before_src.schema().len() != after_src.schema().len() {
+            exn::bail!(IoError::access_denied(
+                "MAINTAIN compaction verification failed: input and output schemas differ"
+            ));
+        }
+        let floor = snapshot_first_row_id.unwrap_or(0);
+        let ceiling = metadata.next_row_id.unwrap_or(0);
+        verify_mixed_v3_rowset_and_lineage(
+            &before_src,
+            &after_src,
+            commit_key,
+            row_id_col,
+            floor,
+            ceiling,
+            &context,
+        )?;
+        validate_v3_manifest_row_id_ranges(
+            manifest_list,
+            manifest_unassigned_rows,
+            next_snapshot_id,
+            snapshot_first_row_id,
+            metadata.next_row_id,
+        )?;
+    } else {
+        if before_src.schema().len() != after_src.schema().len() {
+            exn::bail!(IoError::access_denied(
+                "MAINTAIN compaction verification failed: input and output schemas differ"
+            ));
+        }
+        let cols: Vec<usize> = (0..before_src.schema().len()).collect();
+        let before_digest =
+            RowsetDigest::from_table_source_keyed_columns(&before_src, commit_key, &cols)?;
+        let after_digest =
+            RowsetDigest::from_table_source_keyed_columns(&after_src, commit_key, &cols)?;
+        validate_replace_rowset_equivalence(before_digest, after_digest, &context)?;
     }
     Ok(())
 }
