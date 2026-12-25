@@ -1039,7 +1039,7 @@ pub fn comparison_operands(
     if lt == rt || lt == DataType::Null || rt == DataType::Null {
         return Ok((l, r));
     }
-    if lt.is_wide_integer_float_pair(&rt) {
+    if lt.is_wide_integer_float_pair(&rt) || lt.is_decimal_float_pair(&rt) {
         return Ok((
             widen_float32_for_exact_cmp(l),
             widen_float32_for_exact_cmp(r),
@@ -1105,8 +1105,7 @@ fn check_between(
 
     let common = common_super_type([et.clone(), lt.clone(), ht.clone()], "BETWEEN")?;
     if matches!(common, DataType::Decimal(..))
-        || et.is_wide_integer_float_pair(&lt)
-        || et.is_wide_integer_float_pair(&ht)
+        || crate::common_type::needs_exact_bounds(&common, [&et, &lt, &ht])
     {
         return Ok(Expr::Between {
             expr: Box::new(widen_float32_for_exact_cmp(expr)),

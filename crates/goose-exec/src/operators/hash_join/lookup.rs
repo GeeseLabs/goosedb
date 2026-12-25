@@ -1277,13 +1277,7 @@ impl Lookup {
                         && (0..len).all(|i| {
                             let pt = probe_type(i);
                             let bt = &self.key_types[i];
-                            pt == *bt
-                                || matches!(
-                                    (&pt, bt),
-                                    (DataType::Int32, DataType::Int64)
-                                        | (DataType::Int64, DataType::Int32)
-                                        | (DataType::Decimal(..), DataType::Decimal(..))
-                                )
+                            pt == *bt || (pt.is_numeric() && bt.is_numeric())
                         })
                 }
                 Storage::NullOnly => len == 1,

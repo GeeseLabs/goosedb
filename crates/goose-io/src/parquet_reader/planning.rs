@@ -33,7 +33,6 @@ use super::filter::collect_early_stages;
 use super::filter::collect_table_early_predicates;
 use super::filter::expr_only_uses_schema;
 use super::filter::select_prefetch_columns;
-use super::metadata::row_group_rows;
 use super::morsel;
 use super::page_index::IndexFile;
 use super::page_index::PageIndexProbeState;
@@ -654,9 +653,7 @@ impl ParquetTableSource {
         for rg_idx in 0..meta.num_row_groups() {
             stats.total_row_groups += 1;
             let rg_meta = meta.row_group(rg_idx);
-            let rg_rows = row_group_rows(rg_meta)?;
-            let rg_offset = file_row_offset;
-            file_row_offset += rg_rows as u64;
+            let (rg_offset, rg_rows) = super::row_group_span(rg_meta, &mut file_row_offset)?;
 
             if let Some(store) = remote
                 && rg_idx.is_multiple_of(WAVE)

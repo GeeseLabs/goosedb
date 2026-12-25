@@ -663,7 +663,7 @@ pub fn parse_iso_timestamp_micros(raw: &str) -> Option<i64> {
         return Some(micros);
     }
     if let Ok(dt) = s.parse::<jiff::Timestamp>() {
-        return Some(dt.as_microsecond());
+        return i64::try_from(dt.as_nanosecond().div_euclid(1_000)).ok();
     }
     None
 }

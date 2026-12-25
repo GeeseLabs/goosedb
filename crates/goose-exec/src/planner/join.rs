@@ -1396,7 +1396,7 @@ fn coerce_join_keys(
     for (l, r) in on {
         let a = l.data_type(left_schema).map_err(ExecError::from)?;
         let b = r.data_type(right_schema).map_err(ExecError::from)?;
-        if a == b {
+        if a == b || a.is_decimal_float_pair(&b) {
             keys.push((l.clone(), r.clone()));
             continue;
         }

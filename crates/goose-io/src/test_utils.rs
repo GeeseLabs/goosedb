@@ -1736,6 +1736,13 @@ pub mod parquet_reader {
     pub use crate::parquet_reader::test_internal::ColumnEstimates;
     pub use crate::parquet_reader::test_internal::LazyParquetFile;
 
+    pub fn with_delete_positions(morsel: &IoMorsel, positions: &[u64]) -> IoMorsel {
+        let (inner, pages) = crate::parquet_reader::indexed_morsel_parts(morsel).unwrap();
+        let mut inner = inner.clone();
+        inner.delete_positions = Some(Arc::new(positions.iter().copied().collect()));
+        crate::parquet_reader::indexed_morsel(inner, pages.cloned())
+    }
+
     pub fn open_scan_cursor(
         morsel: &IoMorsel,
         prefetched: Option<HashMap<usize, crate::pread::ColumnChunkSlice>>,

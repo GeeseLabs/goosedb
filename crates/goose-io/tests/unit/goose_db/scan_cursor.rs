@@ -199,6 +199,72 @@ fn decimal_at(v: &Vector, r: usize) -> i128 {
 }
 
 #[test]
+fn pushed_products_carry_across_pages_before_cancellation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sum.goose");
+    let ty = DataType::Decimal(18, 0);
+    let schema = Schema::new(vec![
+        Field::new("a", ty.clone(), false),
+        Field::new("b", ty.clone(), false),
+    ]);
+    let k = 999_999_999_999_999_999_i128;
+    let column = |split| {
+        let values: Vec<_> = (0..8192)
+            .map(|i| ScalarValue::Decimal128(if i < split { k } else { -k }, 18, 0))
+            .collect();
+        Vector::from_scalars(&ty, &values).unwrap()
+    };
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![column(8192), column(4096)]).unwrap();
+    GooseFile::write_batches(
+        &path,
+        &schema,
+        &[batch],
+        GooseWriteOptions::default(),
+        SinkWriteMode::Overwrite,
+    )
+    .unwrap();
+    let db =
+        GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap();
+    let src = db.open_table("t");
+    let (morsels, _) = src.plan_morsels(None, &[], 8192).unwrap();
+    let spec = ScanAggSpec {
+        op: ScanAggOp::SumAdjustedProduct {
+            left_slot: 0,
+            right_slot: 1,
+            right_adj: None,
+        },
+        state_kind: ScanAggStateKind::WideDecimalSum3 { scale: 0 },
+    };
+    let partial = Arc::new(Schema::new(vec![
+        Field::new("n", DataType::Int64, false),
+        Field::new("lo", DataType::Decimal(38, 0), false),
+        Field::new("hi", DataType::Decimal(38, 0), false),
+    ]));
+    let (mut total, mut low, mut high) = (0, 0, 0);
+    for m in morsels {
+        let m = with_goose_delete_positions(&m, Arc::new([8191].into_iter().collect())).unwrap();
+        let m = m
+            .with_pushed_aggregates(std::slice::from_ref(&spec), partial.clone())
+            .unwrap();
+        let mut cursor = src
+            .open_morsel_cursor(&m, 512, usize::MAX)
+            .unwrap()
+            .unwrap();
+        for b in drain(&mut cursor) {
+            let ScalarValue::Int64(n) = b.column(0).get_scalar(0) else {
+                unreachable!()
+            };
+            total += n;
+            low += decimal_at(b.column(1), 0);
+            high += decimal_at(b.column(2), 0);
+        }
+    }
+    // Equal positive and negative halves cancel except for the deleted final row.
+    assert_eq!(high * WIDE_DECIMAL_RADIX + low, k * k);
+    assert_eq!(total, 8191);
+}
+
+#[test]
 fn filter_column_feeding_projection_or_pushed_aggregate_is_read_once() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("q06.goose");

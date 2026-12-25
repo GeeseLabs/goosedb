@@ -447,9 +447,8 @@ impl IcebergTableSource {
             for rg_idx in 0..meta.num_row_groups() {
                 stats.total_row_groups += 1;
                 let rg_meta = meta.row_group(rg_idx);
-                let rg_rows = crate::parquet_reader::row_group_rows(rg_meta)?;
-                let cur_offset = rg_offset;
-                rg_offset += rg_rows as u64;
+                let (cur_offset, rg_rows) =
+                    crate::parquet_reader::row_group_span(rg_meta, &mut rg_offset)?;
 
                 let rg_stats = if use_fast_path {
                     extract_rg_stats_with_metadata(rg_meta, meta.file_metadata(), &self.schema)

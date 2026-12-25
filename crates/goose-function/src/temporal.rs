@@ -178,7 +178,9 @@ fn month_date(months: i128, day: u32) -> exn::Result<i32, FunctionError> {
 pub fn date_add(unit: TemporalUnit, count: i64, micros: i128) -> exn::Result<i128, FunctionError> {
     let count = i128::from(count);
     if let Some(width) = fixed_width(unit) {
-        return Ok(micros + width * count);
+        return micros
+            .checked_add(width * count)
+            .ok_or_else(|| date_overflow().into());
     }
     let (year, month, day) = calendar_parts(micros)?;
     let days = month_date(month_index(year, month) + month_width(unit) * count, day)?;
