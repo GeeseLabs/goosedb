@@ -1172,25 +1172,27 @@ impl ControlPlane {
                     excluded_local_roots.push(resolved);
                 }
             }
-            baseline
-                .local_roots
-                .iter()
-                .filter(|(alias, root)| {
-                    let root_str = root.to_string_lossy();
-                    policy
-                        .authorize(
-                            &self.principal,
-                            TableAccess::Select,
-                            &TableResource {
-                                table_name: "*",
-                                mount_alias: Some(alias.as_str()),
-                                location: Some(root_str.as_ref()),
-                            },
-                        )
-                        .is_ok()
-                })
-                .map(|(_, root)| root.clone())
-                .collect()
+            let mut permitted = Vec::new();
+            for (alias, root) in &baseline.local_roots {
+                let root_str = root.to_string_lossy();
+                if policy
+                    .authorize(
+                        &self.principal,
+                        TableAccess::Select,
+                        &TableResource {
+                            table_name: "*",
+                            mount_alias: Some(alias.as_str()),
+                            location: Some(root_str.as_ref()),
+                        },
+                    )
+                    .is_ok()
+                {
+                    permitted.push(root.clone());
+                } else {
+                    excluded_local_roots.push(root.clone());
+                }
+            }
+            permitted
         } else {
             baseline
                 .local_roots
@@ -1200,7 +1202,10 @@ impl ControlPlane {
         };
         let can_write =
             !self.jobs.options.read_only && self.principal.scopes.contains("query:write");
-        let (denied_local, mut denied_remote) = self.internal_storage_denials();
+        let (mut denied_local, mut denied_remote) = self.internal_storage_denials();
+        if !excluded_local_roots.is_empty() {
+            denied_local.extend(excluded_local_roots.iter().cloned());
+        }
         if overlay.has_table_policy() {
             let policy = overlay.table_policy();
             for (alias, loc) in &baseline.remote_mounts {

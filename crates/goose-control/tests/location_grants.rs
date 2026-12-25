@@ -213,5 +213,25 @@ fn control_plane_enforces_location_grants_for_read_write_and_actionable_hints() 
         ErrorCode::AccessDenied
     );
 
+    // 9. P0-1 (R2): exclude_local_grant_roots must remain strictly monotonic even when a nested
+    //    path sits in Confined { roots }.
+    let pub_dir = allowed_ro.join("pub");
+    std::fs::create_dir_all(&pub_dir).unwrap();
+    let mut mono_policy =
+        goose_io::LocationPolicy::confined(vec![pub_dir.clone()]).with_grants(vec![
+            LocationGrant::parse(&format!("r:{}", allowed_ro.display())).unwrap(),
+        ]);
+    assert!(
+        mono_policy
+            .check_write_path(&pub_dir.join("out.parquet").to_string_lossy())
+            .is_err()
+    );
+    mono_policy.exclude_local_grant_roots(std::slice::from_ref(&allowed_ro));
+    assert!(
+        mono_policy
+            .check_write_path(&pub_dir.join("out.parquet").to_string_lossy())
+            .is_err()
+    );
+
     std::fs::remove_dir_all(root).unwrap();
 }

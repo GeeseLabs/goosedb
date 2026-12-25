@@ -383,10 +383,9 @@ impl LocationGrants {
     }
 
     pub(crate) fn has_local_grant_for(&self, resolved: &Path) -> bool {
-        !self.is_excluded_local(resolved)
-            && self.entries.iter().any(
-                |g| matches!(&g.target, GrantTarget::Local(root) if resolved.starts_with(root)),
-            )
+        self.entries
+            .iter()
+            .any(|g| matches!(&g.target, GrantTarget::Local(root) if resolved.starts_with(root)))
     }
 
     fn canonicalize_entries(&mut self) {
