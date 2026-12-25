@@ -435,6 +435,14 @@ impl Expr {
         (!fields.is_empty()).then_some((node, fields, text))
     }
 
+    /// Whether this expression contains no non-deterministic scalar functions (such as
+    /// `RANDOM()`, `UUID()`, or `UUID_V7()`), even inside aggregates or window expressions.
+    pub fn is_deterministic(&self) -> bool {
+        !self.any_expr(&mut |expr| {
+            matches!(expr, Expr::ScalarFunction { func, .. } if !func.is_deterministic())
+        })
+    }
+
     /// Whether this expression is a pure deterministic scalar function of its input columns
     /// (excluding subqueries, outer references, aggregates, window functions, set-returning
     /// calls, and non-deterministic functions).
@@ -875,7 +883,11 @@ impl Expr {
                     }
                 }
             }
-            Expr::ScalarFunction { func, args, .. } => match func {
+            Expr::ScalarFunction {
+                func,
+                args,
+                data_type,
+            } => match func {
                 ScalarFunc::Round => {
                     let dt = args
                         .first()
@@ -896,7 +908,11 @@ impl Expr {
                     .ok_or_else(|| IrError::invalid_sql("ABS requires 1 argument"))?
                     .data_type(schema),
                 ScalarFunc::Coalesce => {
-                    let mut out = DataType::Null;
+                    let mut out = if *data_type != DataType::Null {
+                        data_type.clone()
+                    } else {
+                        DataType::Null
+                    };
                     for arg in args {
                         coerce_non_null(&mut out, arg.data_type(schema)?, "COALESCE")?;
                     }

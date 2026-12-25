@@ -1382,6 +1382,7 @@ fn execute_subquery_join(
         &build,
         *join_type,
         on,
+        null_equals_null,
         filter.as_ref(),
         Arc::new(schema.clone()),
         ctx.config.num_drivers,

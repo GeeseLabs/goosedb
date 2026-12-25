@@ -169,15 +169,22 @@ pub struct ExprKey<T: Borrow<Expr> = Expr>(T);
 
 impl ExprKey {
     /// Preserve original names, qualifiers, cached types and literal encodings.
+    /// Non-deterministic expressions never share an equivalence key.
     pub(super) fn unbound(e: &Expr) -> Option<Self> {
-        (!e.contains_subquery()).then(|| Self(e.clone()))
+        (!e.contains_subquery() && e.is_deterministic()).then(|| Self(e.clone()))
     }
 
     pub fn new(e: &Expr, schema: &Schema) -> Option<Self> {
+        if !e.is_deterministic() {
+            return None;
+        }
         positional_key(e, schema, 0).map(Self)
     }
 
     pub(super) fn with_index(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<Self> {
+        if !e.is_deterministic() {
+            return None;
+        }
         map_columns(e, |c| {
             count_slot_fields(1);
             positional_column(index.schema(), index.unique_slot(c)?, 0)
@@ -188,7 +195,7 @@ impl ExprKey {
 
 impl<'a> ExprKey<Cow<'a, Expr>> {
     pub(super) fn borrowed(e: &'a Expr) -> Option<Self> {
-        (!e.contains_subquery()).then_some(Self(Cow::Borrowed(e)))
+        (!e.contains_subquery() && e.is_deterministic()).then_some(Self(Cow::Borrowed(e)))
     }
 
     pub(super) fn into_owned(self) -> ExprKey<Cow<'static, Expr>> {
@@ -593,6 +600,6 @@ pub fn split_join_condition_infallible(
     }
     let merged = left_schema.merge(right_schema);
     goose_ir::split_join_condition_with(Some(cond), left_schema, right_schema, |c| {
-        total(c, &merged)
+        c.is_deterministic_scalar() && total(c, &merged)
     })
 }

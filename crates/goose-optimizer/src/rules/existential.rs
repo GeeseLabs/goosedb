@@ -56,13 +56,16 @@ fn child_mode(p: &LogicalPlan, insensitive: bool, index: usize) -> bool {
         } if !group_exprs.is_empty()
             && grouping_sets.is_empty()
             && aggr_exprs.is_empty()
-            && default_groups.is_empty() =>
+            && default_groups.is_empty()
+            && group_exprs.iter().all(Expr::is_deterministic_scalar) =>
         {
             true
         }
-        LogicalPlan::Project { .. } | LogicalPlan::Filter { .. } | LogicalPlan::WithCtes { .. } => {
-            insensitive
+        LogicalPlan::Project { exprs, .. } => {
+            insensitive && exprs.iter().all(Expr::is_deterministic_scalar)
         }
+        LogicalPlan::Filter { predicate, .. } => insensitive && predicate.is_deterministic_scalar(),
+        LogicalPlan::WithCtes { .. } => insensitive,
         LogicalPlan::Join {
             kind:
                 goose_ir::JoinKind::Regular(
@@ -602,6 +605,7 @@ fn semi_unprojected_join_side<'a>(
         || !grouping_sets.is_empty()
         || !aggr_exprs.is_empty()
         || !default_groups.is_empty()
+        || !group_exprs.iter().all(Expr::is_deterministic_scalar)
     {
         return None;
     }
@@ -630,6 +634,9 @@ fn semi_unprojected_join_side<'a>(
         let mut kept = Vec::new();
         for (idx, field) in proj_schema.fields.iter().enumerate() {
             if agg_refs.contains(&field.column_id()) {
+                if !proj_exprs[idx].is_deterministic_scalar() {
+                    return None;
+                }
                 proj_exprs[idx].referenced_ids_in(eq.schema, &mut refs);
                 kept.push(idx);
             } else if !matches!(&proj_exprs[idx], Expr::Column { .. }) {

@@ -1,0 +1,21 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Filter: (r > 0.5)
+│ facts: fallible, not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
+└─ Project: [RANDOM() AS r]
+   │ facts: fallible
+   └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (unchanged) -- why-not: 1 Filter(s) and 0 residual Join filter(s) already at lowest valid boundary
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+Filter: (r > 0.5)
+│ facts: fallible, not_null=[r], bounds={r: [0.5000000000000001, inf] | NaN}
+└─ Project: [RANDOM() AS r]
+   │ facts: fallible
+   └─ TableScan: t projection=[*]

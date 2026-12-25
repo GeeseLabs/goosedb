@@ -205,6 +205,7 @@ pub struct SubqueryJoin<'a> {
     batch_size: usize,
     pub build: Vec<FlatVector>,
     domain_len: usize,
+    any_null_eq: bool,
     pub domain: Lookup,
     pub membership: Option<Membership>,
     global_facts: Option<MembershipFacts>,
@@ -280,6 +281,7 @@ impl<'a> SubqueryJoin<'a> {
         right: &'a RowVector,
         kind: JoinType,
         on: &'a [(Expr, Expr)],
+        null_equals_null: &[bool],
         residual: Option<&'a Expr>,
         schema: Arc<Schema>,
         drivers: usize,
@@ -302,10 +304,12 @@ impl<'a> SubqueryJoin<'a> {
                 )));
             }
         };
+        let domain_null_eq = &null_equals_null[..domain_len.min(null_equals_null.len())];
+        let any_null_eq = domain_null_eq.iter().any(|&b| b);
         let build_keys_compiled =
             CompiledKeys::new(on.iter().map(|(_, r)| r.clone()).collect(), &right.schema);
         let exists_only_single_key =
-            kind == JoinType::LeftMark && residual.is_none() && on.len() == 1;
+            kind == JoinType::LeftMark && residual.is_none() && on.len() == 1 && !any_null_eq;
         let build = pool
             .map(on.len(), drivers, |i| {
                 build_keys_compiled.eval_one(i, right).map(|v| {
@@ -348,12 +352,13 @@ impl<'a> SubqueryJoin<'a> {
         // predicates need row IDs, and IN must distinguish NULL from an empty domain.
         let usage = if kind == JoinType::LeftMark
             && residual.is_none()
+            && !any_null_eq
             && let ([(probe, _)], [key]) = (on, build.as_slice())
             && probe.data_type(left).ok() == Some(key.data_type())
         {
             LookupUse::Exists
         } else {
-            LookupUse::Rows(&[])
+            LookupUse::Rows(domain_null_eq)
         };
         let domain_rows = if exists_only_single_key {
             build[0].len()
@@ -370,9 +375,16 @@ impl<'a> SubqueryJoin<'a> {
             fast_paths,
         )?;
         let mut charges = vec![build_keys, domain_charge];
-        let mut lookup = |keys, rows| {
-            let (index, charge) =
-                reserved_lookup(keys, rows, drivers, memory.clone(), None, fast_paths)?;
+        let mut lookup = |keys, rows, flags: &[bool]| {
+            let (index, charge) = lookup_for(
+                keys,
+                rows,
+                drivers,
+                memory.clone(),
+                None,
+                LookupUse::Rows(flags),
+                fast_paths,
+            )?;
             charges.push(charge);
             Ok::<_, exn::Exn<ExecError>>(index)
         };
@@ -410,10 +422,15 @@ impl<'a> SubqueryJoin<'a> {
                 Some(lookup(
                     build[..domain_len].iter().map(|v| v.take(&nulls)).collect(),
                     nulls.len(),
+                    domain_null_eq,
                 )?)
             };
+            let mut full_null_eq = vec![false; on.len()];
+            for (dst, &flag) in full_null_eq.iter_mut().take(domain_len).zip(domain_null_eq) {
+                *dst = flag;
+            }
             Some(Membership {
-                index: lookup(build.clone(), right.num_rows)?,
+                index: lookup(build.clone(), right.num_rows, &full_null_eq)?,
                 _null_rows_charge: null_rows_charge,
                 null_domains,
                 null_rows: nulls,
@@ -431,6 +448,7 @@ impl<'a> SubqueryJoin<'a> {
             batch_size,
             build,
             domain_len,
+            any_null_eq,
             domain,
             membership,
             global_facts,
@@ -479,6 +497,7 @@ impl<'a> SubqueryJoin<'a> {
             if self.kind == JoinType::LeftMark
                 && self.residual.is_none()
                 && self.membership.is_none()
+                && !self.any_null_eq
                 && raw_keys.len() == 1
                 && let Vector::Dictionary(dict) = &raw_keys[0]
                 && dict.values.len() < n
@@ -671,6 +690,7 @@ pub fn execute(
         right,
         kind,
         on,
+        &[],
         residual,
         schema,
         drivers,

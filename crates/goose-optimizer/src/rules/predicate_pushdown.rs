@@ -834,7 +834,7 @@ fn push_node(
             let mut normalized = false;
             if let Some(p) = condition.as_ref()
                 && offset::has_additive_equality(p)
-                && !expr_has_subquery_or_outer(p)
+                && p.is_deterministic_scalar()
             {
                 let columns = JoinColumns::from_schemas(
                     Cow::Borrowed(ls.as_ref()),
@@ -883,7 +883,7 @@ fn push_node(
             };
             let p = condition.as_ref().unwrap();
             if !condition_may_have_pushable_conjunct(p, &ls, &rs, push_left, push_right)
-                || expr_has_subquery_or_outer(p)
+                || !p.is_deterministic_scalar()
                 || !if allow_inverse {
                     expr_is_infallible(p, Some(&ls.merge(&rs)))
                 } else {
@@ -1118,7 +1118,10 @@ fn build_pushdown_map<'a>(
     let mut slots = vec![None; schema.len()];
     for (target, expr) in slots.iter_mut().zip(exprs) {
         let inner = expr;
-        if matches!(inner, Expr::Column { .. }) || expr_is_infallible(inner, Some(input)) {
+        // Substitution evaluates the projected value again for surviving rows.
+        if matches!(inner, Expr::Column { .. })
+            || (inner.is_deterministic_scalar() && expr_is_infallible(inner, Some(input)))
+        {
             *target = Some(inner);
         }
     }
@@ -2148,6 +2151,17 @@ fn push_filter_through(
     known_child_nodes: Option<usize>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> Result<(Transformed<LogicalPlan>, Option<usize>), IrError> {
+    // A scan can recheck a predicate, and a join can multiply its input rows.
+    // Keep volatile calls and their short-circuit guards together at the filter.
+    if !predicate.is_deterministic_scalar() {
+        return Ok((
+            Transformed::no(LogicalPlan::Filter {
+                input: Box::new(input),
+                predicate,
+            }),
+            None,
+        ));
+    }
     if matches!(
         input,
         LogicalPlan::Union { .. }
@@ -2867,7 +2881,8 @@ fn push_filter_through(
                                     keep_above.push(c);
                                     continue;
                                 }
-                                if expr_is_infallible(&c, Some(schema))
+                                if c.is_deterministic_scalar()
+                                    && expr_is_infallible(&c, Some(schema))
                                     && !ns_map.is_empty()
                                     && let Some(mirrored) = map_columns(&c, |e| {
                                         let l_idx = slot(e, &columns.left_schema)?;

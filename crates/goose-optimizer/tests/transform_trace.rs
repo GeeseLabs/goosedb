@@ -38,6 +38,7 @@ use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::TraceOptions;
 use goose_optimizer::VerifyStatus;
+use goose_optimizer::rules::PredicatePushdown;
 use goose_optimizer::rules::SubqueryDecorrelation;
 use goose_optimizer::trace::display_tree_with_facts;
 
@@ -49,6 +50,38 @@ fn bound_scan(table: &str, cols: &[(u32, &str, DataType, bool)]) -> LogicalPlan 
         })
         .collect();
     LogicalPlan::TableScan(TableScanSpec::new(table, Schema::new(fields)))
+}
+
+#[test]
+fn pushdown_preserves_projected_values() {
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("PredicatePushdown");
+    for (name, volatile) in [("project_column", false), ("project_random", true)] {
+        let scan = bound_scan("t", &[(1, "x", DataType::Float64, false)]);
+        let value = if volatile {
+            goose_ir::scalar_fn(ScalarFunc::Random, vec![])
+        } else {
+            col_ref(scan.schema().field(0))
+        };
+        let r = Field::new("r", DataType::Float64, false).with_id(ColumnId(2));
+        let plan = LogicalPlan::Filter {
+            predicate: col_ref(&r).gt(lit(0.5)),
+            input: Box::new(LogicalPlan::Project {
+                input: Box::new(scan),
+                exprs: vec![value],
+                schema: Schema::new(vec![r]),
+            }),
+        };
+        let result = Optimizer::with_rules(vec![Box::new(PredicatePushdown)], 1)
+            .optimize_with_trace_options(plan, None, &options)
+            .unwrap();
+        assert!(!result.has_verify_errors());
+        assert_eq!(result.trace.iter().any(|pass| pass.changed), !volatile);
+        insta::assert_snapshot!(name, result.render_trace(&options));
+    }
 }
 
 #[test]

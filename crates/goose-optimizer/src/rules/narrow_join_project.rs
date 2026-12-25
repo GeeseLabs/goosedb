@@ -536,6 +536,7 @@ fn try_narrow_side(
             && collect_right_only_slots(inner, other_schema, target_schema, &mut right_slots)
             && !right_slots.is_empty();
         let infallible = target_only
+            && inner.is_deterministic_scalar()
             && inner.is_infallible_with(
                 Some(target_schema),
                 false,
