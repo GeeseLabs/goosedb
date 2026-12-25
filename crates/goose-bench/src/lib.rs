@@ -16,6 +16,8 @@
 //! verification and JSON baseline gating, alongside Star Schema Benchmark and ETL drivers.
 
 pub mod adaptive;
+pub mod primitives_exec;
+pub mod primitives_sv;
 pub mod suite;
 
 // Share the binary's partitioning function without linking the dataset generator.

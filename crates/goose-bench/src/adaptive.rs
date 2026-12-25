@@ -29,7 +29,7 @@ use goose_vector::RowVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
-const MIB: usize = 1 << 20;
+pub(crate) const MIB: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug)]
 pub enum PoolRegime {
@@ -40,7 +40,7 @@ pub enum PoolRegime {
 }
 
 impl PoolRegime {
-    fn pool(self) -> Arc<MemoryPool> {
+    pub(crate) fn pool(self) -> Arc<MemoryPool> {
         match self {
             Self::Tight(n) | Self::Medium(n) | Self::Ample(n) => MemoryPool::new(n),
             Self::Unbounded => MemoryPool::unbounded(),
