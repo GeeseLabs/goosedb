@@ -69,6 +69,7 @@ pub use compact::rewrite_manifests_location;
 pub use deletion_vector::WrittenDeletionVector;
 pub use deletion_vector::decode_deletion_vector_v1;
 pub use deletion_vector::encode_deletion_vector_v1;
+pub use deletion_vector::encode_puffin_deletion_vectors_to_bytes;
 pub use deletion_vector::read_puffin_deletion_vector;
 pub use deletion_vector::write_puffin_deletion_vectors;
 // Share the catalog's view request and metadata types with SQL execution.

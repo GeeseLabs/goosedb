@@ -39,15 +39,12 @@ pub struct WrittenDeletionVector {
     pub cardinality: u64,
 }
 
-/// Writes one or more Iceberg v3 `deletion-vector-v1` blobs into a spec-compliant Puffin file.
+/// Encodes one or more Iceberg v3 `deletion-vector-v1` blobs into spec-compliant Puffin bytes.
 ///
 /// Each item in `deletes_by_file` is `(referenced_data_file_path, deleted_row_positions)`.
-pub fn write_puffin_deletion_vectors(
-    path: &Path,
-    _snapshot_id: i64,
-    _sequence_number: i64,
+pub fn encode_puffin_deletion_vectors_to_bytes(
     deletes_by_file: &[(String, Vec<u64>)],
-) -> exn::Result<Vec<WrittenDeletionVector>, IoError> {
+) -> exn::Result<(Vec<u8>, Vec<WrittenDeletionVector>), IoError> {
     let mut references = HashSet::new();
     let mut ordered_refs = Vec::new();
     let mut vectors = puffin::Vectors::new();
@@ -71,13 +68,6 @@ pub fn write_puffin_deletion_vectors(
         vectors.insert(reference.clone(), bitmap);
     }
 
-    // A bare file name has an empty parent; it lives in the working directory.
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            IoError::data_corruption(format!("Failed to create {}: {e}", parent.display()))
-        })?;
-    }
-
     let file = puffin::write_puffin(&vectors)
         .map_err(|e| IoError::data_corruption(format!("Failed to encode Puffin DV file: {e}")))?;
     let blobs = puffin::puffin_blobs(&file)
@@ -96,13 +86,6 @@ pub fn write_puffin_deletion_vectors(
         by_ref.insert(ref_file.clone(), (offset, length));
     }
 
-    AdmittedFile::replace_file(path, &file).map_err(|e| {
-        IoError::data_corruption(format!(
-            "Failed to write Puffin DV file {}: {e}",
-            path.display()
-        ))
-    })?;
-
     let mut written = Vec::with_capacity(ordered_refs.len());
     for (ref_file, cardinality) in ordered_refs {
         let (content_offset, content_size_in_bytes) =
@@ -116,6 +99,34 @@ pub fn write_puffin_deletion_vectors(
             cardinality,
         });
     }
+    Ok((file, written))
+}
+
+/// Writes one or more Iceberg v3 `deletion-vector-v1` blobs into a spec-compliant Puffin file.
+///
+/// Each item in `deletes_by_file` is `(referenced_data_file_path, deleted_row_positions)`.
+pub fn write_puffin_deletion_vectors(
+    path: &Path,
+    _snapshot_id: i64,
+    _sequence_number: i64,
+    deletes_by_file: &[(String, Vec<u64>)],
+) -> exn::Result<Vec<WrittenDeletionVector>, IoError> {
+    let (file, written) = encode_puffin_deletion_vectors_to_bytes(deletes_by_file)?;
+
+    // A bare file name has an empty parent; it lives in the working directory.
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            IoError::data_corruption(format!("Failed to create {}: {e}", parent.display()))
+        })?;
+    }
+
+    AdmittedFile::replace_file(path, &file).map_err(|e| {
+        IoError::data_corruption(format!(
+            "Failed to write Puffin DV file {}: {e}",
+            path.display()
+        ))
+    })?;
+
     Ok(written)
 }
 

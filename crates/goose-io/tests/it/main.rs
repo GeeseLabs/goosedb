@@ -23,6 +23,7 @@ mod iceberg_alter;
 mod iceberg_cas_summary;
 mod iceberg_compaction;
 mod iceberg_diff;
+mod iceberg_dml;
 mod iceberg_interop;
 mod iceberg_ownership;
 mod iceberg_rest;
