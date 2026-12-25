@@ -38,6 +38,7 @@ use super::SnapshotManifestWriteCtx;
 use super::SnapshotVersionIds;
 use super::TrackedManifestEntry;
 use super::assign_compaction_manifest_row_ids;
+use super::maintain_guard::RowsetVerifyCtx;
 use super::maintain_guard::validate_maintain_commit_operation;
 use super::maintain_guard::verify_compaction_rowset_equivalence;
 use super::partition_lookup_schema;
@@ -360,6 +361,14 @@ fn commit_data_compaction_once(
     let ids = SnapshotVersionIds::allocate(metadata, loaded_table.prev_ver)?;
     backend.normalize_local_location(metadata)?;
     let base_uri = metadata.location.clone();
+    let input_has_complete_lineage = ids.is_v3
+        && loaded
+            .data
+            .iter()
+            .filter(|d| {
+                compacted_keys.contains(&backend.file_key(&base_uri, &d.entry.data_file.file_path))
+            })
+            .all(|d| d.entry.first_row_id.is_some());
     if let CompactBackend::Local(dir) = backend {
         ensure_directories(dir, Path::new("data"))?;
         ensure_directories(dir, Path::new("metadata"))?;
@@ -583,14 +592,16 @@ fn commit_data_compaction_once(
             .filter(|d| d.entry.status == 1)
             .map(|d| backend.file_key(&base_uri, &d.entry.data_file.file_path))
             .collect();
-        verify_compaction_rowset_equivalence(
+        verify_compaction_rowset_equivalence(&RowsetVerifyCtx {
             backend,
             metadata,
-            prev_snap.snapshot_id,
-            ids.next_snap,
-            &compacted_keys,
-            &output_keys,
-        )?;
+            prev_snapshot_id: prev_snap.snapshot_id,
+            next_snapshot_id: ids.next_snap,
+            input_keys: &compacted_keys,
+            output_keys: &output_keys,
+            manifest_list: &manifest_list_entries,
+            input_has_complete_lineage,
+        })?;
     }
 
     let published = guard

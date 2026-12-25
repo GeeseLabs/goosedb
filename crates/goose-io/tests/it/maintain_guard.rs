@@ -23,14 +23,20 @@ use goose_io::SinkFormat;
 use goose_io::SinkWriteMode;
 use goose_io::commit_data_compaction;
 use goose_io::commit_sink;
+use goose_io::credentials::StorageCredentials;
 use goose_io::execute_compaction_group;
 use goose_io::expire_snapshots;
 use goose_io::iceberg::IcebergTableMetadata;
+use goose_io::iceberg::IcebergTableWriter;
+use goose_io::iceberg::compact::CatalogTableTarget;
 use goose_io::iceberg::compact::CompactionRun;
 use goose_io::iceberg::compact::RowsetDigest;
+use goose_io::iceberg::compact::expire_snapshots_catalog;
 use goose_io::iceberg::compact::validate_maintain_commit_operation;
 use goose_io::iceberg::compact::validate_replace_rowset_equivalence;
 use goose_io::iceberg::compact::validate_snapshot_gc_transition;
+use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
 use goose_io::plan_data_compaction;
 use goose_io::staging_dir_for;
 use goose_io::write_parquet_file_with_field_ids;
@@ -39,6 +45,7 @@ use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::WriteOriginWire;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use serde_json::json;
@@ -130,6 +137,22 @@ fn rowset_digest_is_order_independent_and_detects_add_delete_duplicate_and_cell_
         let err = validate_replace_rowset_equivalence(d_a, digest(candidate), label).unwrap_err();
         assert_eq!(err.code, ErrorCode::AccessDenied, "{label}");
     }
+
+    // Distinct CSPRNG commit keys produce distinct digests (defeating offline Wagner k-tree).
+    let k1 = RowsetDigest::random_key().unwrap();
+    let k2 = RowsetDigest::random_key().unwrap();
+    assert_ne!(k1, k2);
+    let mut dk1 = RowsetDigest::new_keyed(k1);
+    let mut dk2 = RowsetDigest::new_keyed(k2);
+    dk1.update_batch(&a);
+    dk2.update_batch(&a);
+    assert_ne!(dk1, dk2);
+    assert_eq!(
+        validate_replace_rowset_equivalence(dk1, dk2, "key-mismatch")
+            .unwrap_err()
+            .code,
+        ErrorCode::AccessDenied
+    );
 }
 
 #[test]
@@ -219,9 +242,77 @@ fn maintain_commit_operation_and_snapshot_gc_reject_illegal_transitions() {
         ErrorCode::AccessDenied
     );
 
-    // Real expire_snapshots passes the integrated GC transition guard cleanly.
+    // Mutating schema content, retained snapshot manifest_list, or properties is rejected.
+    let mut after_bad_schema = after_ok.clone();
+    after_bad_schema.schemas[0].fields[0].name = "tampered_col".to_owned();
+    assert_eq!(
+        validate_snapshot_gc_transition(&before, &after_bad_schema, &kept, &del_ok)
+            .unwrap_err()
+            .code,
+        ErrorCode::AccessDenied
+    );
+
+    let mut after_bad_snap = after_ok.clone();
+    after_bad_snap.snapshots[0].manifest_list = "metadata/tampered-list.avro".to_owned();
+    assert_eq!(
+        validate_snapshot_gc_transition(&before, &after_bad_snap, &kept, &del_ok)
+            .unwrap_err()
+            .code,
+        ErrorCode::AccessDenied
+    );
+
+    let mut after_bad_prop = after_ok.clone();
+    after_bad_prop
+        .properties
+        .insert("tampered".to_owned(), "1".to_owned());
+    assert_eq!(
+        validate_snapshot_gc_transition(&before, &after_bad_prop, &kept, &del_ok)
+            .unwrap_err()
+            .code,
+        ErrorCode::AccessDenied
+    );
+
+    // Real expire_snapshots passes the integrated GC transition guard cleanly on shared appends.
     let gc = expire_snapshots(&table, 1, Some(i64::MAX)).unwrap();
     assert_eq!(gc.snapshots_expired, 2);
+
+    // Remote / Catalog backend (S3CasCatalogAdapter) with shared manifests across 2 appends
+    // MUST also pass expire_snapshots without false overlap failures.
+    let cat_root = temp.join("warehouse");
+    let cat_tbl = cat_root.join("default/t_gc");
+    append_batch(
+        &cat_tbl,
+        &make_batch(&[(1, "us", 1.0)]),
+        SinkWriteMode::Overwrite,
+        "c1",
+    );
+    append_batch(
+        &cat_tbl,
+        &make_batch(&[(2, "eu", 2.0)]),
+        SinkWriteMode::Append,
+        "c2",
+    );
+    let catalog =
+        S3CasCatalogAdapter::open(&cat_root.to_string_lossy(), StorageCredentials::default())
+            .unwrap();
+    catalog
+        .register_table(&["default".to_owned()], "t_gc", &cat_tbl.to_string_lossy())
+        .unwrap();
+    let target = CatalogTableTarget::S3Cas(S3CasTableTarget {
+        warehouse: cat_root.to_string_lossy().into_owned(),
+        namespace: vec!["default".to_owned()],
+        name: "t_gc".to_owned(),
+    });
+    let cat_gc = expire_snapshots_catalog(
+        &cat_tbl.to_string_lossy(),
+        &target,
+        1,
+        Some(i64::MAX),
+        &StorageCredentials::default(),
+        &WriteOriginWire::Adhoc,
+    )
+    .unwrap();
+    assert_eq!(cat_gc.snapshots_expired, 1);
 }
 
 #[test]
@@ -320,4 +411,64 @@ fn commit_data_compaction_verifies_rowset_equivalence_and_rejects_same_count_tam
     assert_eq!(report.files_rewritten, 2);
     assert_eq!(report.files_created, 1);
     assert_eq!(report.rows_rewritten, 4);
+}
+
+#[test]
+fn v2_upgraded_to_v3_compaction_passes_rowset_equivalence_and_validates_row_ids() {
+    let temp = TestDir::new("maintain-v2-v3-upgrade");
+    let table = temp.join("tbl");
+    let b1 = make_batch(&[(3, "ap", 30.0), (1, "us", 10.0)]);
+    let b2 = make_batch(&[(2, "eu", 20.0), (4, "us", 40.0)]);
+    IcebergTableWriter::create_empty_table_location(
+        table.to_str().unwrap(),
+        &b1.schema,
+        &[],
+        2,
+        false,
+        &StorageCredentials::default(),
+    )
+    .unwrap();
+    append_batch(&table, &b1, SinkWriteMode::Append, "v2_a");
+    append_batch(&table, &b2, SinkWriteMode::Append, "v2_b");
+
+    // Upgrade metadata v2 -> v3 while existing data manifests still carry first_row_id = None.
+    let hint = std::fs::read_to_string(table.join("metadata/version-hint.text")).unwrap();
+    let meta_path = table.join(format!("metadata/v{}.metadata.json", hint.trim()));
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    doc["format-version"] = json!(3);
+    doc["next-row-id"] = json!(0);
+    std::fs::write(&meta_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+    let cfg = DataCompactionConfig {
+        verify_rowset_equivalence: true,
+        min_input_files: 2,
+        ..Default::default()
+    };
+    let plan = plan_data_compaction(&table, &cfg).unwrap();
+    assert_eq!(plan.groups.len(), 1);
+    let run = CompactionRun::start(&table, true).unwrap().unwrap();
+    let group = &plan.groups[0];
+    let outcome = execute_compaction_group(&CompactionGroupTask {
+        table_dir: plan.table_dir.clone(),
+        table_location: plan.table_location.clone(),
+        base_metadata_location: plan.base_metadata_location.clone(),
+        storage_credentials: vec![],
+        base_snapshot_id: plan.base_snapshot_id,
+        group_id: group.group_id,
+        partition_spec_id: group.partition_spec_id,
+        input_file_paths: group.input_file_paths.clone(),
+        target_file_size_bytes: cfg.target_file_size_bytes,
+        sort_by: cfg.sort_by.clone(),
+        encoder: cfg.encoder.clone(),
+        staging_dir: run.staging_dir().to_path_buf(),
+        run_id: run.run_id().into(),
+        worker_id: 0,
+    })
+    .unwrap();
+    let report = commit_data_compaction(&plan, vec![outcome]).unwrap();
+    assert!(report.committed);
+    assert_eq!(report.rows_rewritten, 4);
+    let after = load_latest_meta(&table);
+    assert_eq!(after.next_row_id, Some(4));
 }
