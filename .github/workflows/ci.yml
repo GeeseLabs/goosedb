@@ -240,9 +240,7 @@ jobs:
           tool: cargo-nextest
       - name: Workspace tests (unit, behavior, integration, DST smoke, fuzz_smoke, metamorphic)
         id: nextest
-        run: |
-          cargo nextest run --workspace --tests --locked --no-fail-fast
-          cargo nextest run -p xtask --bins -p goose-io --example tpchgen --locked --no-fail-fast
+        run: cargo nextest run --workspace --tests --examples --locked --no-fail-fast
       - name: Documentation tests
         if: ${{ !cancelled() && steps.nextest.outcome != 'skipped' }}
         run: cargo test --workspace --locked --doc
