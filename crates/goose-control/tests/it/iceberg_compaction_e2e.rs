@@ -14,6 +14,8 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
@@ -384,4 +386,152 @@ fn local_iceberg_catalog_tables_optimize_data_files() {
             .rows,
         vec![vec![json!(4), json!(10)]]
     );
+}
+
+#[test]
+fn rejected_background_reconcile_releases_lease() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let task = || goose_control::background_reconcile_task(&flag, true);
+    let rejected = task().unwrap();
+    assert!(flag.load(Ordering::Acquire));
+    assert!(task().is_none());
+    drop(rejected);
+    task().unwrap()();
+    assert!(!flag.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn drain_during_maintenance_authorization_cancels_compaction() {
+    struct Drain(ControlPlane);
+    impl goose_control::TableAuthorizer for Drain {
+        fn authorize(
+            &self,
+            _: &goose_io::auth::Principal,
+            access: goose_control::TableAccess,
+            _: &goose_control::TableResource<'_>,
+        ) -> exn::Result<(), goose_control::ControlError> {
+            if access == goose_control::TableAccess::Maintain {
+                self.0.begin_drain();
+            }
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("items");
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    });
+    control
+        .execute_sql(
+            &format!(
+                "CREATE TABLE items (id BIGINT) USING ICEBERG LOCATION '{}'",
+                root.display()
+            ),
+            None,
+        )
+        .unwrap();
+    for id in 1..=3 {
+        control
+            .execute_sql(&format!("INSERT INTO items VALUES ({id})"), None)
+            .unwrap();
+    }
+    let snapshot = || {
+        IcebergTableSource::open("items", &root, None)
+            .unwrap()
+            .current_snapshot_id()
+            .unwrap()
+    };
+    let before = snapshot();
+    let background = control
+        .clone()
+        .with_table_authorizer(Arc::new(Drain(control)));
+    let err = background.auto_compact_if_idle().await.unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::Cancelled, "{err}");
+    assert!(background.is_draining());
+    assert_eq!(snapshot(), before);
+    let err = background
+        .optimize_table("never_scheduled", &Default::default())
+        .unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_optimize_cancels_mid_flight_without_committing() {
+    let s3 = Arc::new(crate::common::mock_s3::MockS3Server::default());
+    let (addr, shutdown, server) =
+        crate::common::mock_s3::start(Arc::clone(&s3), "compact-cancel", None).await;
+    let workspace = format!(
+        r#"[defaults]
+catalog = "lake"
+
+[auth.s3_lake]
+type = "s3"
+internal = true
+region = "us-east-1"
+endpoint = "http://{addr}"
+url_style = "path"
+access_key_id.literal = "test-ak"
+secret_access_key.literal = "test-sk"
+
+[catalogs.lake]
+type = "iceberg"
+uri = "s3://compact-cancel/warehouse"
+auth = "s3_lake"
+read_only = false
+"#
+    );
+    let mut ctx = goose_dataframe::SessionContext::new();
+    ctx.apply_workspace_text(&workspace, goose_io::workspace::TrustPosture::TrustedHost)
+        .unwrap();
+    let db = goose_dataframe::Database::from_context(ctx);
+    let run_sql = |sql: &str| {
+        let session = db.session(Default::default()).unwrap();
+        let mut stream = session.query(sql, &[]).unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            for r in batch.active_indices() {
+                rows.push(batch.get_row(r));
+            }
+        }
+        rows
+    };
+    run_sql("CREATE TABLE items (id BIGINT)");
+    for id in 1..=3 {
+        run_sql(&format!("INSERT INTO items VALUES ({id})"));
+    }
+    let snapshot_count =
+        || run_sql("SELECT COUNT(*) FROM lake.default.items.snapshots")[0][0].clone();
+    let file_count = || run_sql("SELECT COUNT(*) FROM lake.default.items.files")[0][0].clone();
+    let before_snaps = snapshot_count();
+    assert_eq!(file_count(), ScalarValue::Int64(3));
+
+    // Pause mid-flight right as compaction writes its compacted Parquet object to S3.
+    for threads in [1, 4] {
+        let put = s3.pause_next("PUT", "warehouse/default/items/data/");
+        let session = Arc::new(
+            db.session(goose_dataframe::SessionOptions::new().with_num_threads(threads))
+                .unwrap(),
+        );
+        let cancel_session = Arc::clone(&session);
+        let optimize = tokio::task::spawn_blocking(move || {
+            session
+                .query("OPTIMIZE TABLE items (DATA, FORCE)", &[])
+                .map(|_| ())
+        });
+        put.wait().await;
+        cancel_session.cancel();
+        put.release.set();
+        let err = optimize.await.unwrap().unwrap_err();
+        assert_eq!(err.code, goose_ir::ErrorCode::Cancelled, "{err}");
+        assert_eq!(snapshot_count(), before_snaps);
+        assert_eq!(file_count(), ScalarValue::Int64(3));
+    }
+
+    // A fresh uncancelled OPTIMIZE succeeds cleanly on the untouched snapshot.
+    run_sql("OPTIMIZE TABLE items (DATA, FORCE)");
+    assert_eq!(file_count(), ScalarValue::Int64(1));
+
+    shutdown.request_shutdown();
+    server.await.unwrap();
 }

@@ -181,6 +181,7 @@ async fn worker_channel_rejects_any_origin_header_and_allows_native_worker() {
         &WorkerChannelConfig {
             coordinator_url: open_server.base_url(),
             worker_id: "native-tunnel-w1".into(),
+            memory_budget_bytes: None,
             direct_tcp_addr: None,
             http_addr: None,
             auth_token: None,

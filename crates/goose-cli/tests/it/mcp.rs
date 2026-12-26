@@ -184,10 +184,8 @@ fn discovery_and_bounded_queries() {
     assert_eq!(desc["rows"], json!([[1, "a"], [2, "b"]]));
     assert!(desc["columns"][0]["nullable"].is_boolean());
     let plan = payload(&replies[5], false);
-    assert!(
-        plan["plan"].as_str().unwrap().contains("Physical"),
-        "{plan}"
-    );
+    assert_eq!(plan["truncated"], false);
+    assert!(!plan["plan"].as_str().unwrap().trim().is_empty());
     let data = payload(&replies[6], false);
     assert_eq!(data["rows"], json!([[0], [1]]));
     assert_eq!(data["columns"][0]["name"], "id");

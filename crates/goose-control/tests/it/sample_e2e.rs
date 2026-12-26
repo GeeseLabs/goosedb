@@ -40,7 +40,7 @@ dataset="tpch"
 sf=0.01"#;
 const LOAD_TPCH: &str = "CALL load_sample('tpch', sf = 0.01)";
 
-type QuerySignature = (Vec<FieldDto>, Vec<String>);
+type QuerySignature = (Vec<FieldDto>, Vec<Vec<Value>>);
 
 fn attach_warehouse(path: &Path) -> String {
     let kind = if path.is_dir() { "directory" } else { "goose" };
@@ -110,12 +110,6 @@ fn run_tpch(ctx: &SessionContext, label: &str, expected_workers: &[String]) -> V
                     "{label}, {sql}: no stage on worker {worker}"
                 );
             }
-            let mut rows: Vec<_> = rows
-                .into_iter()
-                .map(|row| serde_json::to_string(&row).unwrap())
-                .collect();
-            // SQL leaves the order of ties unspecified.
-            rows.sort_unstable();
             (fields, rows)
         })
         .collect()
@@ -430,29 +424,20 @@ fn original_tpch_queries_match_independent_answers() {
             panic!("expected rows for {sql}")
         };
         let (_, rows, _, truncated) = batches_to_json_rows(&schema, &batches, usize::MAX);
-        let types: Vec<&DataType> = schema.fields.iter().map(|f| &f.data_type).collect();
-        let mut expected = reference[&format!("q{number:02}")].clone();
+        let expected = &reference[&format!("q{number:02}")];
         assert!(!truncated);
         assert_eq!(rows.len(), expected.len(), "{sql} row count");
-        // Remove each matched row once. ORDER BY may leave ties among equal groups.
-        for row in rows {
-            let index = expected
-                .iter()
-                .position(|other| {
-                    row.len() == other.len()
-                        && row.iter().zip(other).zip(&types).all(
-                            |((actual, reference), data_type)| {
-                                cell_matches(data_type, actual, reference)
-                            },
-                        )
-                })
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{sql}: unmatched row {row:?} with types {types:?}, sample expected {:?}",
-                        expected.first()
-                    )
-                });
-            expected.swap_remove(index);
+        // At SF 0.01 every multi-row answer has distinct ORDER BY keys.
+        for (i, (row, answer)) in rows.iter().zip(expected).enumerate() {
+            assert_eq!(row.len(), schema.fields.len(), "{sql} row {i}");
+            assert_eq!(answer.len(), schema.fields.len(), "{sql} row {i}");
+            for ((actual, reference), field) in row.iter().zip(answer).zip(schema.fields.iter()) {
+                assert!(
+                    cell_matches(&field.data_type, actual, reference),
+                    "{sql} row {i} column {}: {actual} != {reference}",
+                    field.name
+                );
+            }
         }
     }
 }

@@ -58,24 +58,32 @@ const AUTO_COMPACT_INTERVAL_SECS: u64 = 60;
 /// A client that waited for a job sends the request for its result within this time.
 const RESULT_PICKUP: Duration = Duration::from_secs(1);
 
-/// Refuse new jobs, then wait for running ones and for their clients to fetch the results:
-/// stopping the HTTP server closes open connections.
-pub(crate) async fn drain_coordinator(control: &ControlPlane, drain_timeout: Duration) {
+fn begin_drain(control: &ControlPlane, timeout: Duration) -> u64 {
     control.begin_drain();
-    let clock = goose_ir::GlobalContext::current();
-    let deadline_ns = clock
+    goose_ir::GlobalContext::current()
         .monotonic_ns()
-        .saturating_add(u64::try_from(drain_timeout.as_nanos()).unwrap_or(u64::MAX));
-    while clock.monotonic_ns() < deadline_ns {
+        .saturating_add(u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Refuse new jobs, then wait for running ones and for their clients to fetch the results.
+/// Auto-compaction shares this deadline.
+pub(crate) async fn drain_coordinator(control: &ControlPlane, drain_timeout: Duration) -> u64 {
+    let deadline_ns = begin_drain(control, drain_timeout);
+    let clock = goose_ir::GlobalContext::current();
+    loop {
+        let remaining_ns = deadline_ns.saturating_sub(clock.monotonic_ns());
+        if remaining_ns == 0 {
+            control.jobs.cancel_all();
+            return deadline_ns;
+        }
         if control.cluster.active_queries() == 0
             && control.jobs.active_job_count() == 0
             && control.job_requests.quiet_for(RESULT_PICKUP)
         {
-            return;
+            return deadline_ns;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_nanos(remaining_ns).min(Duration::from_millis(25))).await;
     }
-    control.jobs.cancel_all();
 }
 
 pub(crate) async fn wait_for_coordinator_idle(idle_exit: Option<Duration>, control: ControlPlane) {
@@ -157,8 +165,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         crate::workspace::ServerWorkspace::open(workspace_path.as_deref(), resolved.read_only)
             .await?;
     let (spec, memory) = serve_workspace(
-        binding.text(),
-        workspace_path.as_deref(),
+        binding.snapshot(),
         &args,
         server_file.execution.memory_limit,
     )
@@ -243,7 +250,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     )
     .await?;
     control.set_access_policy(resolved.access_policy.clone());
-    let store = Arc::new(goose_control::MemoryJobStore::new(200));
+    let store = Arc::new(jobs.memory_job_store());
     let control = control
         .with_job_store(store, jobs)
         .map_err(CliError::from_control)?;
@@ -377,8 +384,10 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     );
 
     let jobs = control.jobs.clone();
+    let drain_deadline;
     let http_result = tokio::select! {
         result = &mut h_http => {
+            drain_deadline = begin_drain(&control, resolved.drain_timeout);
             jobs.cancel_all();
             shutdown.request_shutdown();
             result
@@ -387,7 +396,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
             let idle = resolved.idle_exit.map(goose_ir::DurationSpec::from_duration).unwrap_or_else(|| goose_ir::DurationSpec::from_secs(0));
             log::info!("Goose {} idle for {idle}; draining and exiting cleanly.", control.mode);
             eprintln!("Goose {} idle for {idle}; draining and exiting cleanly.", control.mode);
-            drain_coordinator(&control, resolved.drain_timeout).await;
+            drain_deadline = drain_coordinator(&control, resolved.drain_timeout).await;
             shutdown.request_shutdown();
             h_http.await
         }
@@ -395,6 +404,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
             // A newer coordinator owns the state root. Draining would only attempt
             // writes that now fail, so stop serving and exit with an error.
             eprintln!("Goose {} lost its state root to a newer coordinator; exiting.", control.mode);
+            drain_deadline = begin_drain(&control, resolved.drain_timeout);
             jobs.cancel_all();
             shutdown.request_shutdown();
             let _ = h_http.await;
@@ -405,16 +415,26 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         _ = shutdown_signal.wait() => {
             log::info!("Shutting down Goose {}...", control.mode);
             eprintln!("Shutting down Goose {}...", control.mode);
-            drain_coordinator(&control, resolved.drain_timeout).await;
+            drain_deadline = drain_coordinator(&control, resolved.drain_timeout).await;
             shutdown.request_shutdown();
             h_http.await
         }
     };
     let _ = reload.await;
-    if let Some(handle) = h_compact {
-        let _ = handle.await;
+    if let Some(mut handle) = h_compact {
+        let remaining = Duration::from_nanos(
+            drain_deadline.saturating_sub(goose_ir::GlobalContext::current().monotonic_ns()),
+        );
+        tokio::select! {
+            biased;
+            _ = &mut handle => {}
+            _ = self::reload::serve_sleep(remaining) => {
+                handle.abort();
+                log::warn!("Auto-compaction exceeded the coordinator drain timeout");
+            }
+        }
     }
-    crate::platform::reconcile_shutdown();
+    self::reload::reconcile_shutdown_blocking().await?;
     close_cache().await?;
     http_result
         .map_err(|e| CliError::internal(format!("HTTP server task failed: {e}")))?

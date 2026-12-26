@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::sync::Arc;
 use std::sync::Barrier;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -223,6 +224,22 @@ fn sql_dml_transparently_retries_pure_optimize_replace_but_rejects_data_conflict
         ]
     );
 
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    ctx.register_table(
+        "trigger",
+        Arc::new(MidScanTriggerSource::new(
+            Arc::clone(&trigger_schema),
+            &[8],
+            loc_str.clone(),
+            "OPTIMIZE items (DATA, FORCE)".to_owned(),
+            Arc::clone(&delete_calls),
+        )),
+    );
+    ctx.execute_etl_sql("DELETE FROM items WHERE id IN (SELECT id FROM trigger)")
+        .unwrap();
+    assert_eq!(delete_calls.load(Ordering::Acquire), 2);
+    assert!(collect_rows(&mut ctx, "SELECT id FROM items WHERE id = 8").is_empty());
+
     // 2. Intervening real data mutation (`DELETE`) mid-UPDATE MUST NOT blindly retry; fails with
     //    `CasConflict` on attempt 1.
     let del_calls = Arc::new(AtomicUsize::new(0));
@@ -324,4 +341,42 @@ fn concurrent_background_optimize_and_sql_dml_succeed_without_dml_409() {
             vec![ScalarValue::Int64(12), ScalarValue::Int64(120)],
         ]
     );
+}
+
+#[test]
+fn cancelled_optimize_preserves_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("items");
+    let mut ctx = SessionContext::new();
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE items (id BIGINT) USING ICEBERG LOCATION '{}'",
+        root.display()
+    ))
+    .unwrap();
+    for id in 1..=3 {
+        ctx.execute_etl_sql(&format!("INSERT INTO items VALUES ({id})"))
+            .unwrap();
+    }
+    let snapshot = || {
+        goose_io::IcebergTableSource::open("items", &root, None)
+            .unwrap()
+            .current_snapshot_id()
+            .unwrap()
+    };
+    let before = snapshot();
+    for threads in [1, 4] {
+        let mut sized = SessionContext::with_config(
+            goose_exec::ExecutionConfig::default().with_num_drivers(threads),
+        );
+        sized.register_iceberg("items", &root, None).unwrap();
+        let mut cancelled = sized.fork_for_direct_execution(Some(Arc::new(AtomicBool::new(true))));
+        let err = cancelled
+            .execute_etl_sql("OPTIMIZE TABLE items (DATA, FORCE)")
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled, "{err}");
+        assert_eq!(snapshot(), before);
+    }
+    ctx.execute_etl_sql("OPTIMIZE TABLE items (DATA, FORCE)")
+        .unwrap();
+    assert_ne!(snapshot(), before);
 }

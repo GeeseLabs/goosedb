@@ -22,6 +22,7 @@
 
 pub mod arrow_ffi;
 pub mod goose_file;
+pub mod iceberg_parquet;
 pub(crate) mod mutate;
 pub mod sql;
 pub mod variant;

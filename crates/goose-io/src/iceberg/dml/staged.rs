@@ -25,10 +25,12 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::WriteOriginWire;
 use goose_vector::RowVector;
+use goose_vector::SinkMemoryReservations;
 
 use crate::IoError;
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
+use crate::adaptive_encoder::ParquetMemory;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::catalog::CatalogTableTarget;
@@ -391,19 +393,62 @@ fn stage_dml_batches_inner(
     target_location: &str,
     credentials: &StorageCredentials,
 ) -> exn::Result<StagedDmlFiles, IoError> {
-    if crate::is_remote_uri(target_location) {
-        credentials
-            .location_policy()
-            .check_write_path(target_location)?;
-    } else {
-        let local_table = crate::opendal_store::local_path_from_location(target_location)?;
-        credentials
-            .location_policy()
-            .check_concrete_read_path(&local_table.to_string_lossy())?;
-        credentials
-            .location_policy()
-            .check_write_path(&local_table.join("metadata").to_string_lossy())?;
+    let mut writer = staging_writer(
+        meta,
+        has_trailing_row_id,
+        target_location,
+        credentials,
+        None,
+    )?;
+    for batch in batches {
+        writer.push_batch(batch)?;
     }
+    writer.finish()
+}
+
+type PartitionValues = HashMap<String, Option<ScalarValue>>;
+
+struct Part {
+    writer: AdaptiveParquetWriter,
+    memory: Option<ParquetMemory>,
+    file: IcebergStagedFile,
+}
+
+/// Keeps only a bounded set of encoders open. Drop closes these before
+/// removing the staging directory, including on a failed push or finish.
+pub struct StagedDmlWriter<'a> {
+    parts: BTreeMap<Vec<u8>, Part>,
+    staged: StagedDmlFiles,
+    memory: Option<&'a SinkMemoryReservations>,
+    expected: Schema,
+    schema: Arc<Schema>,
+    ids: Vec<i32>,
+    fields: Vec<IcebergField>,
+    encoder: AdaptiveEncoderConfig,
+    partition: Vec<goose_ir::PartitionConfig>,
+    indices: Vec<usize>,
+    trailing: bool,
+}
+
+impl DmlStagingMetadata {
+    pub fn writer<'a>(
+        &self,
+        location: &str,
+        credentials: &StorageCredentials,
+        memory: &'a SinkMemoryReservations,
+    ) -> exn::Result<StagedDmlWriter<'a>, IoError> {
+        staging_writer(self, true, location, credentials, Some(memory))
+    }
+}
+
+fn staging_writer<'a>(
+    meta: &DmlStagingMetadata,
+    has_trailing_row_id: bool,
+    target_location: &str,
+    credentials: &StorageCredentials,
+    memory: Option<&'a SinkMemoryReservations>,
+) -> exn::Result<StagedDmlWriter<'a>, IoError> {
+    check_dml_location_write_policy(target_location, credentials)?;
     let schema = &meta.schema;
     if meta.field_ids.len() != schema.len() || meta.ice_fields.len() != schema.len() {
         exn::bail!(IoError::internal(
@@ -416,7 +461,7 @@ fn stage_dml_batches_inner(
             "Reserved Iceberg lineage field conflicts with user schema: _row_id"
         ));
     }
-    let write_schema = if write_row_id {
+    let expected_batch_schema = if has_trailing_row_id {
         let mut fields = schema.fields.clone();
         fields.push(goose_ir::Field::new(
             "_row_id",
@@ -427,14 +472,8 @@ fn stage_dml_batches_inner(
     } else {
         schema.clone()
     };
-    let expected_batch_schema = if has_trailing_row_id {
-        let mut fields = schema.fields.clone();
-        fields.push(goose_ir::Field::new(
-            "_row_id",
-            goose_ir::DataType::Int64,
-            true,
-        ));
-        Schema::new(fields)
+    let write_schema = if write_row_id {
+        expected_batch_schema.clone()
     } else {
         schema.clone()
     };
@@ -467,45 +506,6 @@ fn stage_dml_batches_inner(
             .entry("_row_id".into())
             .or_insert_with(|| "delta_binary_packed".into());
     }
-    for batch in batches {
-        check_batch_nullability(&expected_batch_schema, batch)?;
-        if has_trailing_row_id
-            && batch.columns[schema.len()].data_type() != goose_ir::DataType::Int64
-        {
-            exn::bail!(IoError::internal(
-                "Iceberg DML staged _row_id column must have type BIGINT"
-            ));
-        }
-    }
-    let write_schema_arc = Arc::new(write_schema.clone());
-    let compacted_batches: Vec<RowVector> = batches
-        .iter()
-        .map(|b| {
-            let dense = if b.selection.is_some() {
-                b.compact()
-            } else {
-                b.clone()
-            };
-            if has_trailing_row_id && !write_row_id {
-                RowVector::new(
-                    Arc::clone(&write_schema_arc),
-                    dense.columns[..schema.len()].to_vec(),
-                )
-                .map_err(|e| IoError::internal(e.to_string()))
-            } else {
-                Ok(dense)
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|b| b.num_rows > 0)
-        .collect();
-    if compacted_batches.is_empty() {
-        return Ok(StagedDmlFiles {
-            staging_dir: None,
-            files: Vec::new(),
-        });
-    }
     let part_configs = match meta.partition_spec.as_ref() {
         Some(spec) if !spec.fields.is_empty() => Some(
             spec.write_fields(&meta.ice_fields).ok_or_else(|| {
@@ -537,46 +537,7 @@ fn stage_dml_batches_inner(
         std::fs::create_dir_all(&dir).map_err(|e| crate::local_access_error(&dir, e))?;
         StagingDirOwner::Local(dir)
     };
-    let stage_dir = owner.path().to_path_buf();
-    let mut staged_out = StagedDmlFiles {
-        staging_dir: Some(owner),
-        files: Vec::new(),
-    };
-
-    let Some(part_configs) = part_configs else {
-        let rel = "dml-staged-00000.parquet".to_owned();
-        let out_path = stage_dir.join(&rel);
-        let mut writer = AdaptiveParquetWriter::new_with_field_ids(
-            &out_path,
-            &write_schema,
-            encoder_cfg,
-            Some(&write_field_ids),
-        )?
-        .require_new_file();
-        writer.set_iceberg_types(&write_ice_fields)?;
-        let mut rows_written = 0u64;
-        for compacted in &compacted_batches {
-            rows_written = rows_written
-                .checked_add(u64::try_from(compacted.num_rows).unwrap_or(u64::MAX))
-                .ok_or_else(|| IoError::overflow("Staged DML row count overflow"))?;
-            writer.write_batch(compacted)?;
-        }
-        writer.finish()?;
-        let bytes_written = std::fs::metadata(&out_path)
-            .map_err(|e| crate::local_access_error(&out_path, e))?
-            .len();
-        staged_out.files.push(IcebergStagedFile {
-            staged_path: out_path,
-            relative_name: rel,
-            partition_values: HashMap::new(),
-            rows_written,
-            bytes_written,
-            remote_uri: None,
-            precomputed_stats: None,
-        });
-        return Ok(staged_out);
-    };
-
+    let part_configs = part_configs.unwrap_or_default();
     let mut source_col_indices = Vec::with_capacity(part_configs.len());
     for cfg in &part_configs {
         let idx = schema.index_of(&cfg.source_col).ok_or_else(|| {
@@ -588,14 +549,63 @@ fn stage_dml_batches_inner(
         source_col_indices.push(idx);
     }
 
-    type PartitionValues = HashMap<String, Option<ScalarValue>>;
-    type PartitionRowRefs = BTreeMap<usize, Vec<u32>>;
-    let mut partitions: BTreeMap<Vec<u8>, (PartitionValues, PartitionRowRefs)> = BTreeMap::new();
-    for (batch_idx, compacted) in compacted_batches.iter().enumerate() {
+    Ok(StagedDmlWriter {
+        parts: BTreeMap::new(),
+        staged: StagedDmlFiles {
+            staging_dir: Some(owner),
+            files: Vec::new(),
+        },
+        memory,
+        expected: expected_batch_schema,
+        schema: Arc::new(write_schema),
+        ids: write_field_ids,
+        fields: write_ice_fields,
+        encoder: encoder_cfg,
+        partition: part_configs,
+        indices: source_col_indices,
+        trailing: has_trailing_row_id,
+    })
+}
+
+impl StagedDmlWriter<'_> {
+    pub fn push_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
+        super::checkpoint()?;
+        check_batch_nullability(&self.expected, batch)?;
+        if self.trailing
+            && batch
+                .columns
+                .last()
+                .is_none_or(|c| c.data_type() != goose_ir::DataType::Int64)
+        {
+            exn::bail!(IoError::internal(
+                "Iceberg DML staged _row_id column must have type BIGINT"
+            ));
+        }
+        let dense = batch.compact();
+        if dense.num_rows == 0 {
+            return Ok(());
+        }
+        let compacted = if dense.columns.len() != self.schema.len() {
+            RowVector::new(
+                Arc::clone(&self.schema),
+                dense.columns[..self.schema.len()].to_vec(),
+            )
+            .map_err(IoError::from_vector)?
+        } else {
+            dense
+        };
+        if self.partition.is_empty() {
+            return self.write(Vec::new(), HashMap::new(), &compacted);
+        }
+        let part_configs = &self.partition;
+        let source_col_indices = &self.indices;
+        let mut partitions: BTreeMap<Vec<u8>, (PartitionValues, Vec<u32>)> = BTreeMap::new();
+        let mut key_buf = Vec::new();
+        let mut transformed_vals: Vec<Option<ScalarValue>> = Vec::with_capacity(part_configs.len());
         for r in 0..compacted.num_rows {
-            let mut key = Vec::new();
-            let mut part_map = HashMap::with_capacity(part_configs.len());
-            for (cfg, &col_idx) in part_configs.iter().zip(&source_col_indices) {
+            key_buf.clear();
+            transformed_vals.clear();
+            for (cfg, &col_idx) in part_configs.iter().zip(source_col_indices) {
                 let raw = compacted.columns[col_idx].get_scalar(r);
                 let transformed = transform_value(cfg.transform, raw)?;
                 let opt = if transformed.is_null() {
@@ -603,59 +613,116 @@ fn stage_dml_batches_inner(
                 } else {
                     Some(transformed)
                 };
-                append_partition_key_bytes(&mut key, opt.as_ref());
-                part_map.insert(cfg.partition_field_name.clone(), opt);
+                append_partition_key_bytes(&mut key_buf, opt.as_ref());
+                transformed_vals.push(opt);
             }
             let r_u32 = u32::try_from(r)
                 .map_err(|_| IoError::overflow("Batch row index exceeds u32::MAX"))?;
-            partitions
-                .entry(key)
-                .or_insert_with(|| (part_map, BTreeMap::new()))
-                .1
-                .entry(batch_idx)
-                .or_default()
-                .push(r_u32);
+            if let Some((_, rows)) = partitions.get_mut(key_buf.as_slice()) {
+                rows.push(r_u32);
+            } else {
+                let mut part_map = HashMap::with_capacity(part_configs.len());
+                for (cfg, opt) in part_configs.iter().zip(transformed_vals.drain(..)) {
+                    part_map.insert(cfg.partition_field_name.clone(), opt);
+                }
+                partitions.insert(key_buf.clone(), (part_map, vec![r_u32]));
+            }
         }
+        for (key, (values, rows)) in partitions {
+            if rows.len() == compacted.num_rows {
+                // `r` is visited strictly ascending `0..compacted.num_rows` with at most one push
+                // per row, so `rows.len() == compacted.num_rows` guarantees the full dense batch.
+                debug_assert!(
+                    compacted.selection.is_none()
+                        && rows.iter().enumerate().all(|(i, &idx)| idx as usize == i)
+                );
+                self.write(key, values, &compacted)?;
+            } else {
+                self.write(key, values, &compacted.take(&rows))?;
+            }
+        }
+        Ok(())
     }
 
-    // Write one partition file at a time so open file descriptors and encoder memory stay O(1).
-    for (next_idx, (_, (part_map, batch_rows))) in partitions.into_iter().enumerate() {
-        let rel = format!("dml-staged-{next_idx:05}.parquet");
-        let out_path = stage_dir.join(&rel);
-        let mut writer = AdaptiveParquetWriter::new_with_field_ids(
-            &out_path,
-            &write_schema,
-            encoder_cfg.clone(),
-            Some(&write_field_ids),
-        )?
-        .require_new_file();
-        writer.set_iceberg_types(&write_ice_fields)?;
-        let mut rows_written = 0u64;
-        for (batch_idx, indices) in batch_rows {
-            let slice = compacted_batches[batch_idx].take(&indices);
-            rows_written = rows_written
-                .checked_add(u64::try_from(slice.num_rows).unwrap_or(u64::MAX))
-                .ok_or_else(|| IoError::overflow("Staged DML row count overflow"))?;
-            writer.write_batch(&slice)?;
+    fn write(
+        &mut self,
+        key: Vec<u8>,
+        values: PartitionValues,
+        batch: &RowVector,
+    ) -> exn::Result<(), IoError> {
+        super::checkpoint()?;
+        if !self.parts.contains_key(&key) {
+            // Cap file descriptors even on high-cardinality partition specs.
+            const MAX_OPEN_PARTS: usize = 8;
+            if self.parts.len() == MAX_OPEN_PARTS {
+                self.close_parts()?;
+            }
+            let idx = self.staged.files.len() + self.parts.len();
+            let relative_name = format!("dml-staged-{idx:05}.parquet");
+            let staged_path = self
+                .staged
+                .staging_dir
+                .as_ref()
+                .expect("active writer")
+                .path()
+                .join(&relative_name);
+            let memory = self
+                .memory
+                .map(|m| ParquetMemory::new(m, &self.schema))
+                .transpose()?;
+            let mut writer = AdaptiveParquetWriter::new_with_field_ids(
+                &staged_path,
+                &self.schema,
+                self.encoder.clone(),
+                Some(&self.ids),
+            )?
+            .require_new_file();
+            writer.set_iceberg_types(&self.fields)?;
+            let file = IcebergStagedFile {
+                staged_path,
+                relative_name,
+                partition_values: values,
+                rows_written: 0,
+                bytes_written: 0,
+                remote_uri: None,
+                precomputed_stats: None,
+            };
+            self.parts.insert(
+                key.clone(),
+                Part {
+                    writer,
+                    memory,
+                    file,
+                },
+            );
         }
-        if rows_written == 0 {
-            continue;
+        let part = self.parts.get_mut(&key).expect("open partition");
+        if let Some(memory) = &mut part.memory {
+            memory.write(&mut part.writer, batch, false, &mut || Ok(false))?;
+        } else {
+            part.writer.write_batch(batch)?;
         }
-        writer.finish()?;
-        let bytes_written = std::fs::metadata(&out_path)
-            .map_err(|e| crate::local_access_error(&out_path, e))?
-            .len();
-        staged_out.files.push(IcebergStagedFile {
-            staged_path: out_path,
-            relative_name: rel,
-            partition_values: part_map,
-            rows_written,
-            bytes_written,
-            remote_uri: None,
-            precomputed_stats: None,
-        });
+        part.file.rows_written = part
+            .file
+            .rows_written
+            .checked_add(batch.num_rows as u64)
+            .ok_or_else(|| IoError::overflow("Staged DML row count overflow"))?;
+        Ok(())
     }
-    Ok(staged_out)
+
+    fn close_parts(&mut self) -> exn::Result<(), IoError> {
+        for (_, mut part) in std::mem::take(&mut self.parts) {
+            super::checkpoint()?;
+            part.file.bytes_written = part.writer.finish()?.bytes_written;
+            self.staged.files.push(part.file);
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> exn::Result<StagedDmlFiles, IoError> {
+        self.close_parts()?;
+        Ok(self.staged)
+    }
 }
 
 pub(super) struct StagedIngestCtx<'a> {
@@ -668,7 +735,7 @@ pub(super) struct StagedIngestCtx<'a> {
     pub(super) next_snap: i64,
     pub(super) next_seq: i64,
     pub(super) commit_id: &'a str,
-    pub(super) live_keys: &'a HashSet<FileRefKey>,
+    pub(super) live_keys: &'a HashMap<FileRefKey, usize>,
 }
 
 fn validate_claimed_rows(claimed: u64, actual: i64) -> exn::Result<(), IoError> {
@@ -745,7 +812,7 @@ pub(super) fn ingest_staged_file(
                     ));
                 }
                 let remote_key = ctx.backend.file_key(ctx.base_uri, &canonical);
-                if ctx.live_keys.contains(&remote_key) {
+                if ctx.live_keys.contains_key(&remote_key) {
                     crate::IoGlobalContext::current()
                         .retain_uncertain_uploads([canonical.as_str()]);
                     exn::bail!(IoError::cas_conflict(

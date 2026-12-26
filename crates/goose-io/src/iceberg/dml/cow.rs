@@ -14,37 +14,44 @@
 
 //! Streaming Copy-on-Write (CoW) Parquet rewrite for Iceberg row-level DML.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
+use parking_lot::Mutex;
 use roaring::RoaringTreemap;
 
+use super::Execution;
+use super::checkpoint;
 use crate::IoError;
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
+use crate::adaptive_encoder::ParquetMemory;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::compact::CompactBackend;
+use crate::iceberg::compact::FileRefKey;
 use crate::iceberg::compact::ManifestWriteGuard;
+use crate::iceberg::compact::SnapshotFileIndex;
 use crate::iceberg::compact::TrackedManifestEntry;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
-use crate::iceberg::metadata::resolve_iceberg_location;
-use crate::iceberg::reader::IcebergTableSource;
-use crate::iceberg::reader::data_file_key;
 use crate::iceberg::writer::compute_data_file_stats;
 use crate::iceberg::writer::compute_parquet_footer_stats_from_metadata;
 
 pub(super) struct CowRewriteCtx<'a> {
+    pub(super) index: &'a SnapshotFileIndex,
+    pub(super) execution: &'a Execution<'a>,
     pub(super) backend: &'a CompactBackend,
     pub(super) metadata: &'a IcebergTableMetadata,
     pub(super) active_schema: &'a IcebergSchema,
@@ -78,49 +85,93 @@ fn unique_locator_names(schema: &Schema) -> (String, String) {
     }
 }
 
+type Rewrite = (Option<TrackedManifestEntry>, u64);
+type Job<'a> = (FileRefKey, &'a RoaringTreemap);
+
+pub(super) fn rewrite_files(
+    ctx: &CowRewriteCtx<'_>,
+    jobs: &[Job<'_>],
+    guard: &mut ManifestWriteGuard<'_>,
+) -> exn::Result<Vec<Rewrite>, IoError> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let execution = ctx.execution;
+    let limit = execution
+        .parallel
+        .map_or(1, |(n, _)| n.max(1))
+        .min(jobs.len());
+    let mut slots = Vec::new();
+    // Admit a scan batch and its selection per driver before scheduling.
+    // ParquetMemory independently charges each encoder as it grows.
+    if let Some(memory) = execution.memory {
+        for _ in 0..limit {
+            let mut reserve = (memory.create)();
+            if let Err(e) = reserve(memory.target_work_bytes) {
+                if slots.is_empty() || e.code != goose_ir::ErrorCode::MemoryLimitExceeded {
+                    return Err(e);
+                }
+                break;
+            }
+            slots.push(reserve);
+        }
+    }
+    let guard = Mutex::new(guard);
+    let next = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    let results = Mutex::new(Vec::with_capacity(jobs.len()));
+    let deadline = goose_vector::QueryDeadline::current();
+    let budget = goose_vector::ScanByteBudget::current();
+    let run = |_: usize| {
+        let _deadline = deadline.enter();
+        let _budget = budget.enter();
+        while !stopped.load(Ordering::Acquire) {
+            let seq = next.fetch_add(1, Ordering::Relaxed);
+            let Some(job) = jobs.get(seq) else { break };
+            let result = rewrite_file_cow(ctx, job, seq, &guard);
+            if result.is_err() {
+                stopped.store(true, Ordering::Release);
+            }
+            results.lock().push((seq, result));
+        }
+    };
+    if let Some((_, scope)) = execution.parallel
+        && slots.len() > 1
+    {
+        scope(slots.len(), &run);
+    } else {
+        run(0);
+    }
+    let mut results = results.into_inner();
+    if results.len() != jobs.len() && !stopped.load(Ordering::Acquire) {
+        exn::bail!(IoError::internal("Incomplete Iceberg DML rewrite scope"));
+    }
+    results.sort_unstable_by_key(|(seq, _)| *seq);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
 /// Rewrites surviving rows of a single Iceberg data file into a fresh Parquet file, stripping
 /// both existing deletes (via compaction scan) and `delete_positions`, while preserving Iceberg
 /// v3 Row Lineage (`_row_id`, `_last_updated_sequence_number`) and Iceberg logical types.
-pub(super) fn rewrite_file_cow(
+fn rewrite_file_cow(
     ctx: &CowRewriteCtx<'_>,
-    item: &TrackedManifestEntry,
-    delete_positions: &RoaringTreemap,
-    has_non_dv: bool,
+    (key, delete_positions): &Job<'_>,
     seq: usize,
-    guard: &mut ManifestWriteGuard<'_>,
-) -> exn::Result<(Option<TrackedManifestEntry>, u64), IoError> {
-    let (table_dir, canonical_key) = match ctx.backend {
-        CompactBackend::Local(dir) => (
-            dir.clone(),
-            data_file_key(dir, Some(ctx.base_uri), &item.entry.data_file.file_path)
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        CompactBackend::Remote { .. } => (
-            PathBuf::new(),
-            resolve_iceberg_location(
-                Path::new(""),
-                Some(ctx.base_uri),
-                &item.entry.data_file.file_path,
-            ),
-        ),
+    guard: &Mutex<&mut ManifestWriteGuard<'_>>,
+) -> exn::Result<Rewrite, IoError> {
+    checkpoint()?;
+    let item = &ctx.index.entries.data[ctx.index.files[key]];
+    let table_dir = match ctx.backend {
+        CompactBackend::Local(dir) => dir.as_path(),
+        CompactBackend::Remote { .. } => Path::new(""),
     };
-    let mut allowed = HashSet::with_capacity(1);
-    allowed.insert(canonical_key);
-    let compaction_src = IcebergTableSource::open_snapshot_files_for_compaction(
-        format!("dml_cow_{seq}"),
+    let compaction_src = ctx.index.source(
+        ctx.metadata,
         table_dir,
-        ctx.metadata.clone(),
         ctx.base_snapshot_id,
-        allowed,
-        ctx.backend.store_ref().cloned(),
-        ctx.credentials.clone(),
+        [key],
+        ctx.credentials,
     )?;
-    if compaction_src.try_data_files()?.len() != 1 {
-        exn::bail!(IoError::internal(
-            "Iceberg DML CoW rewrite could not uniquely resolve target data file in base snapshot"
-        ));
-    }
     let write_schema = compaction_src.schema().clone();
     let field_ids = compaction_src.field_ids();
     let ice_fields = compaction_src.iceberg_fields().to_vec();
@@ -147,57 +198,61 @@ pub(super) fn rewrite_file_cow(
             .or_insert_with(|| "delta_binary_packed".into());
     }
 
-    // When `!has_non_dv`, caller already proved `newly_deleted > 0`, so stream immediately with
-    // zero buffering. When `has_non_dv`, buffer up to 16 MiB while `live_deleted == 0` so no-op
-    // rewrites on small files create zero artifacts while large files remain strictly bounded.
-    const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
-    let mut pending_before_delete: Vec<RowVector> = Vec::new();
-    let mut pending_bytes: usize = 0;
+    let mut memory = ctx
+        .execution
+        .memory
+        .map(|m| ParquetMemory::new(m, &write_schema))
+        .transpose()?;
+    let batch_bytes = ctx
+        .execution
+        .memory
+        .map_or(16 << 20, |m| m.target_work_bytes / 2);
     let mut writer: Option<AdaptiveParquetWriter> = None;
     let mut local_abs: Option<PathBuf> = None;
     let mut live_deleted = 0u64;
     let mut surviving_rows = 0u64;
 
-    let open_writer = |local_abs: &mut Option<PathBuf>,
-                       guard: &mut ManifestWriteGuard<'_>|
-     -> exn::Result<AdaptiveParquetWriter, IoError> {
-        let mut w = match ctx.backend {
-            CompactBackend::Local(table_dir) => {
-                let abs = table_dir.join(&rel);
-                guard.track_local_path(abs.clone());
-                *local_abs = Some(abs.clone());
-                AdaptiveParquetWriter::new_with_field_ids(
-                    &abs,
-                    &write_schema,
-                    enc.clone(),
-                    Some(&field_ids),
-                )?
-                .require_new_file()
-            }
-            CompactBackend::Remote { store, .. } => {
-                guard.track_remote_uri(data_uri.clone());
-                let upload = crate::opendal_store::upload::ObjectWriter::open(
-                    Arc::clone(store),
-                    data_uri.clone(),
-                    false,
-                    None,
-                    None,
-                    None,
-                )?;
-                AdaptiveParquetWriter::new_remote(
-                    upload,
-                    &write_schema,
-                    enc.clone(),
-                    Some(&field_ids),
-                )?
-            }
+    let open_writer =
+        |local_abs: &mut Option<PathBuf>| -> exn::Result<AdaptiveParquetWriter, IoError> {
+            let mut w = match ctx.backend {
+                CompactBackend::Local(table_dir) => {
+                    let abs = table_dir.join(&rel);
+                    guard.lock().track_local_path(abs.clone());
+                    *local_abs = Some(abs.clone());
+                    AdaptiveParquetWriter::new_with_field_ids(
+                        &abs,
+                        &write_schema,
+                        enc.clone(),
+                        Some(&field_ids),
+                    )?
+                    .require_new_file()
+                }
+                CompactBackend::Remote { store, .. } => {
+                    guard.lock().track_remote_uri(data_uri.clone());
+                    let upload = crate::opendal_store::upload::ObjectWriter::open(
+                        Arc::clone(store),
+                        data_uri.clone(),
+                        false,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    AdaptiveParquetWriter::new_remote(
+                        upload,
+                        &write_schema,
+                        enc.clone(),
+                        Some(&field_ids),
+                    )?
+                }
+            };
+            w.set_iceberg_types(&ice_fields)?;
+            Ok(w)
         };
-        w.set_iceberg_types(&ice_fields)?;
-        Ok(w)
-    };
 
     for morsel in morsels {
-        src.read_morsel_streaming(&morsel, 8192, 16 * 1024 * 1024, &mut |batch| {
+        checkpoint()?;
+        src.read_morsel_streaming(&morsel, 8192, batch_bytes, &mut |batch| {
+            checkpoint()?;
             let pos_vec = &batch.columns[pos_idx];
             let mut keep_indices: Vec<u32> = Vec::with_capacity(batch.num_rows);
             for r in 0..batch.num_rows {
@@ -235,40 +290,15 @@ pub(super) fn rewrite_file_cow(
                     keep_indices.len(),
                 )
                 .map_err(IoError::from_vector)?;
-                if has_non_dv && live_deleted == 0 && writer.is_none() {
-                    let batch_bytes = out.decoded_bytes();
-                    if pending_bytes.saturating_add(batch_bytes) <= MAX_PENDING_BYTES {
-                        pending_bytes = pending_bytes.saturating_add(batch_bytes);
-                        pending_before_delete.push(out);
-                    } else {
-                        let mut w = open_writer(&mut local_abs, guard)?;
-                        for buffered in pending_before_delete.drain(..) {
-                            w.write_batch(&buffered)?;
-                        }
-                        pending_bytes = 0;
-                        w.write_batch(&out)?;
-                        writer = Some(w);
-                    }
+                let w = match &mut writer {
+                    Some(w) => w,
+                    None => writer.insert(open_writer(&mut local_abs)?),
+                };
+                if let Some(m) = &mut memory {
+                    m.write(w, &out, false, &mut || Ok(false))?;
                 } else {
-                    if writer.is_none() {
-                        let mut w = open_writer(&mut local_abs, guard)?;
-                        for buffered in pending_before_delete.drain(..) {
-                            w.write_batch(&buffered)?;
-                        }
-                        pending_bytes = 0;
-                        writer = Some(w);
-                    }
-                    if let Some(w) = writer.as_mut() {
-                        w.write_batch(&out)?;
-                    }
+                    w.write_batch(&out)?;
                 }
-            } else if live_deleted > 0 && !pending_before_delete.is_empty() && writer.is_none() {
-                let mut w = open_writer(&mut local_abs, guard)?;
-                for buffered in pending_before_delete.drain(..) {
-                    w.write_batch(&buffered)?;
-                }
-                pending_bytes = 0;
-                writer = Some(w);
             }
             Ok(true)
         })?;
@@ -278,22 +308,19 @@ pub(super) fn rewrite_file_cow(
         if writer.is_some() {
             drop(writer);
             if let Some(abs) = local_abs {
-                let _ = std::fs::remove_file(&abs);
-                guard.untrack_local_path(&abs);
+                if let Err(err) = std::fs::remove_file(&abs)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(crate::local_access_error(&abs, err).into());
+                }
+                guard.lock().untrack_local_path(&abs);
             } else {
-                guard.untrack_remote_uri(&data_uri);
+                guard.lock().untrack_remote_uri(&data_uri);
             }
         }
         return Ok((None, live_deleted));
     }
-    if writer.is_none() {
-        let mut w = open_writer(&mut local_abs, guard)?;
-        for buffered in pending_before_delete.drain(..) {
-            w.write_batch(&buffered)?;
-        }
-        writer = Some(w);
-    }
-
+    checkpoint()?;
     let writer = writer.ok_or_else(|| IoError::internal("CoW writer unexpectedly missing"))?;
     let (stats, file_len) = match ctx.backend {
         CompactBackend::Local(_) => {

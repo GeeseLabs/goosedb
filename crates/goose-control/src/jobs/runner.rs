@@ -741,8 +741,7 @@ impl JobManager {
             let final_sandbox = control.catalog.read_session().sandbox();
             out.lock().merge(final_sandbox);
         }
-        // Roll back already saved batches when cancellation wins publication or a store update
-        // fails.
+        // Roll back saved batches only while they are known to be unpublished.
         struct Publication<'a> {
             results: &'a Results,
             id: &'a str,
@@ -868,7 +867,8 @@ impl JobManager {
                 Err(err)
             }
         };
-        let update = if cancelled_while_queued {
+        publication.keep = true;
+        let mut update = if cancelled_while_queued {
             Ok(())
         } else {
             // A committed mutation cannot be rolled back on a publication timeout.
@@ -878,9 +878,23 @@ impl JobManager {
                 .then(|| deadline.enter());
             self.store.update(&r)
         };
+        // The object store caches the CAS winner or marks an uncertain failure.
+        // For single-tier stores the hot record is the authoritative readback.
+        if update.is_ok() {
+            publication.keep = answer.is_ok();
+        } else if let Some(saved) = self.hot.get(id)
+            && saved.job_id == id
+            && !saved.publication_uncertain
+            && (saved.state.terminal() || self.lease.is_none())
+        {
+            publication.keep = saved.state == JobState::Succeeded;
+            if saved.same_result(&r) {
+                update = Ok(());
+            }
+        }
+        drop(publication);
         self.release(id, update.is_ok() && answer.is_ok());
         update?;
-        publication.keep = answer.is_ok();
         answer
     }
 }

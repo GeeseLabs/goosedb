@@ -67,6 +67,14 @@ pub trait WorkspaceSource: Send + Sync {
         None
     }
 
+    /// Bind editor validators to the source even when two files have identical contents.
+    fn editor_etag(&self, tag: &str) -> String {
+        match self.local_path() {
+            Some(path) => workspace_sha256_hex(&format!("{}\0{tag}", path.display())),
+            None => tag.to_owned(),
+        }
+    }
+
     /// Whether this source supports conditional write-back via [`Self::save_if_match`].
     fn is_writable(&self) -> bool {
         false
@@ -344,6 +352,10 @@ pub(super) fn strong_etag(raw: &str) -> exn::Result<&str, ControlError> {
 impl WorkspaceSource for RemoteWorkspaceSource {
     fn basename(&self) -> String {
         self.uri.rsplit('/').next().unwrap_or_default().to_owned()
+    }
+
+    fn editor_etag(&self, tag: &str) -> String {
+        workspace_sha256_hex(&format!("{}\0{tag}", self.uri))
     }
 
     fn is_writable(&self) -> bool {

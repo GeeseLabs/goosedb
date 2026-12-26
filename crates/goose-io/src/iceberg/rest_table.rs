@@ -526,13 +526,18 @@ impl RestCommit {
         })
     }
 
+    pub(super) fn staged_uuid(&self) -> Option<&str> {
+        self.table
+            .staged_uuid
+            .as_deref()
+            .filter(|_| self.previous.is_none())
+    }
+
     /// Publishes serialized table metadata as one creation or commit and returns the location
     /// of its metadata file.
     pub(crate) fn publish(&self, bytes: &[u8]) -> exn::Result<String, IoError> {
         let mut next = parse_next(bytes)?;
-        if self.previous.is_none()
-            && let Some(uuid) = &self.table.staged_uuid
-        {
+        if let Some(uuid) = self.staged_uuid() {
             next["table-uuid"] = json!(uuid);
         }
         self.send(&next).or_else(|error| {

@@ -90,6 +90,9 @@ impl SessionContext {
                 goose_io::IcebergSnapshotSelector::Tag(tag.clone())
             }
         };
+        // A zero-copy clone must publish a retention tag on the source.
+        self.validate_write_mount(Some(source))?;
+        self.validate_write_location(src_location)?;
         let req = goose_io::IcebergCloneRequest {
             selector,
             replace: or_replace,

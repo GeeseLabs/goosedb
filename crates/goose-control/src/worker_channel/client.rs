@@ -113,6 +113,7 @@ impl Drop for HeartbeatWaiterGuard {
 
 /// Live worker-side control channel connection returned by [`WorkerChannelClient::connect`].
 pub struct WorkerChannelClient {
+    memory_budget_bytes: Option<u64>,
     generation: u64,
     rpc_addr: String,
     coord_addr: String,
@@ -155,6 +156,7 @@ impl WorkerChannelClient {
             instance_id: worker.instance_id(),
             cpu_cores: worker.cpu_cores(),
             slot_capacity: worker.slot_capacity(),
+            memory_budget_bytes: cfg.memory_budget_bytes,
             direct_tcp_addr: cfg.direct_tcp_addr.clone(),
             http_addr: cfg.http_addr.clone(),
             protocol_version: Some(crate::cluster::WORKER_PROTOCOL_VERSION),
@@ -313,6 +315,7 @@ impl WorkerChannelClient {
         }));
 
         Ok(Self {
+            memory_budget_bytes: cfg.memory_budget_bytes,
             generation,
             rpc_addr,
             coord_addr,
@@ -363,6 +366,7 @@ impl WorkerChannelClient {
             generation: self.generation,
             active_tasks,
             cpu_cores: Some(cpu_cores),
+            memory_budget_bytes: self.memory_budget_bytes,
             cache,
         })?;
         let (ack_tx, mut ack_rx) = mpsc::bounded::<Result<(), ControlError>>(1);
@@ -440,6 +444,7 @@ impl WorkerChannelClient {
             generation: self.generation,
             active_tasks,
             cpu_cores: Some(cpu_cores),
+            memory_budget_bytes: self.memory_budget_bytes,
             cache,
         })?;
         let mut waiters = self.heartbeat_waiters.lock();

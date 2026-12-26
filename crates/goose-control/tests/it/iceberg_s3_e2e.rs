@@ -27,6 +27,7 @@ use goose_exec::ExecutionConfig;
 use goose_io::workspace::TrustPosture;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
+use serde_json::json;
 
 use crate::common;
 use crate::common::mock_s3::MockS3Server;
@@ -394,9 +395,19 @@ async fn iceberg_s3_concurrent_sql_writers_rebase_after_cas_conflicts() {
         verify
             .apply_workspace_text(&ws_race, TrustPosture::TrustedHost)
             .unwrap();
+        let expected = [(1, 1), (2, 1)]
+            .into_iter()
+            .chain(
+                (0..WRITERS).flat_map(|w| (0..BATCHES).map(move |b| ((w + 10) as i64, b as i64))),
+            )
+            .map(|(w, b)| [ScalarValue::Int64(w), ScalarValue::Int64(b)])
+            .collect::<Vec<_>>();
         assert_eq!(
-            query_rows(&mut verify, "SELECT COUNT(*) FROM lake.concurrent.events"),
-            vec![vec![ScalarValue::Int64(2 + (WRITERS * BATCHES) as i64)]]
+            query_rows(
+                &mut verify,
+                "SELECT worker, seq FROM lake.concurrent.events ORDER BY worker, seq"
+            ),
+            expected
         );
         // 1 initial + 2 from phase 1 + 8 from phase 2 = 11 metadata files, 0 orphans.
         assert_eq!(
@@ -444,9 +455,9 @@ async fn iceberg_s3_control_plane_e2e_and_read_only_guard() {
         assert_eq!(report.file_count, 2);
 
         let resp = control
-            .execute_sql("SELECT COUNT(*), SUM(qty) FROM lake.sales.items", None)
+            .execute_sql("SELECT COUNT(*), SUM(qty) FROM lake.sales.items", Some(1))
             .unwrap();
-        assert_eq!(resp.total_rows, 1);
+        assert_eq!(resp.rows, [vec![json!(2), json!(30)]]);
 
         let mut opt = OptimizeOptions::default();
         opt.data_config.min_input_files = 2;
@@ -464,10 +475,13 @@ async fn iceberg_s3_control_plane_e2e_and_read_only_guard() {
             .unwrap();
         assert_eq!(
             ro_control
-                .execute_sql("SELECT COUNT(*) FROM lake.sales.items", None)
+                .execute_sql(
+                    "SELECT id, qty FROM lake.sales.items ORDER BY id",
+                    Some(usize::MAX)
+                )
                 .unwrap()
-                .total_rows,
-            1
+                .rows,
+            [vec![json!(1), json!(10)], vec![json!(2), json!(20)]]
         );
         assert!(
             ro_control

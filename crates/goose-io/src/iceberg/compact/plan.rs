@@ -27,9 +27,10 @@ use super::CompactionOrder;
 use super::CompactionStrategy;
 use super::DataCompactionConfig;
 use super::DataCompactionPlan;
+use super::SnapshotFileIndex;
+use super::SnapshotPin;
 use super::TrackedManifestEntry;
 use super::canonical_partition_key;
-use super::partition_specs_map;
 use super::validate_output_specs;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
@@ -50,6 +51,7 @@ pub fn plan_data_compaction(
         table_dir.to_path_buf(),
         None,
         config,
+        &StorageCredentials::default(),
     )
 }
 
@@ -65,14 +67,26 @@ pub fn plan_data_compaction_location(
         credentials
             .location_policy()
             .check_concrete_read_path(&local.to_string_lossy())?;
-        let mut plan = plan_data_compaction(&local, config)?;
+        let mut plan = plan_with_backend(
+            &CompactBackend::Local(local.clone()),
+            local,
+            None,
+            config,
+            credentials,
+        )?;
         plan.table_location = Some(location.to_owned());
         return Ok(plan);
     }
 
     let base_uri = location.trim_end_matches('/').to_owned();
     let backend = CompactBackend::from_location(&base_uri, credentials)?;
-    plan_with_backend(&backend, PathBuf::from(&base_uri), Some(base_uri), config)
+    plan_with_backend(
+        &backend,
+        PathBuf::from(&base_uri),
+        Some(base_uri),
+        config,
+        credentials,
+    )
 }
 
 /// Plans data compaction for a table whose commits an Iceberg catalog publishes, in object
@@ -92,7 +106,7 @@ pub fn plan_data_compaction_catalog(
     } else {
         local_path_from_location(&base_uri)?
     };
-    plan_with_backend(&backend, table_dir, Some(base_uri), config)
+    plan_with_backend(&backend, table_dir, Some(base_uri), config, credentials)
 }
 
 fn plan_with_backend(
@@ -100,6 +114,7 @@ fn plan_with_backend(
     table_dir: PathBuf,
     table_location: Option<String>,
     config: &DataCompactionConfig,
+    credentials: &StorageCredentials,
 ) -> exn::Result<DataCompactionPlan, IoError> {
     // Reject a compaction the commit would refuse before any worker rewrites data.
     let loaded_table = backend.load_for_write("No Iceberg table found", &config.write_origin)?;
@@ -127,6 +142,7 @@ fn plan_with_backend(
             base_table_uuid: meta.table_uuid.clone(),
             base_schema_id: meta.current_schema_id,
             base_metadata_location: Some(loaded_table.prev_meta_uri),
+            _pin: None,
             base_snapshot_id: -1,
             base_metadata_version: loaded_table.prev_ver,
             format_version: meta.format_version as u8,
@@ -139,7 +155,7 @@ fn plan_with_backend(
     };
 
     let mut loaded = backend.load_snapshot_entries(meta, snapshot)?;
-    let partition_specs = partition_specs_map(meta);
+
     let total_data_files_before = loaded.data.len();
     let total_delete_files_before = loaded.deletes.len();
     let total_data_bytes_before = backend.data_file_bytes(&meta.location, &mut loaded.data)?;
@@ -150,15 +166,19 @@ fn plan_with_backend(
 
     // Group live data files by `(partition_spec_id, canonical_partition_tuple)`.
     type PartitionKey = (i32, BTreeMap<String, Option<ScalarValue>>);
-    let mut by_partition: BTreeMap<PartitionKey, Vec<(TrackedManifestEntry, bool)>> =
-        BTreeMap::new();
-    for item in loaded.data {
-        let has_del = backend.data_file_has_applicable_deletes(
-            &meta.location,
-            &item,
-            &loaded.deletes,
-            &partition_specs,
-        );
+    // A local catalog uses the remote publication backend but its workers
+    // resolve file:// inputs to canonical filesystem paths.
+    let local = CompactBackend::Local(table_dir.clone());
+    let keys_backend = if is_remote_uri(&meta.location) {
+        backend
+    } else {
+        &local
+    };
+    let index = SnapshotFileIndex::new(keys_backend, meta, loaded)?;
+    let mut by_partition: BTreeMap<PartitionKey, Vec<Input<'_>>> = BTreeMap::new();
+    for item in &index.entries.data {
+        let file_key = keys_backend.file_key(&meta.location, &item.entry.data_file.file_path);
+        let has_del = index.applicable(&file_key).next().is_some();
         let key = (
             item.spec_id,
             canonical_partition_key(&item.entry.data_file.partition),
@@ -186,8 +206,8 @@ fn plan_with_backend(
                     has_deletes: false,
                 };
                 for (item, deletes) in bin {
-                    let file = item.entry.data_file;
-                    group.input_file_paths.push(file.file_path);
+                    let file = &item.entry.data_file;
+                    group.input_file_paths.push(file.file_path.clone());
                     group.input_rows += file.record_count.max(0) as u64;
                     group.input_bytes += file.file_size_in_bytes as u64;
                     group.has_deletes |= deletes;
@@ -198,7 +218,7 @@ fn plan_with_backend(
             continue;
         }
 
-        let mut candidates: Vec<(TrackedManifestEntry, bool)> = items
+        let mut candidates: Vec<Input<'_>> = items
             .into_iter()
             .filter(|(item, has_del)| {
                 config.force_rewrite_all
@@ -242,7 +262,7 @@ fn plan_with_backend(
         for (item, has_del) in candidates {
             let sz = item.entry.data_file.file_size_in_bytes as u64;
             let rc = item.entry.data_file.record_count.max(0) as u64;
-            let fp = item.entry.data_file.file_path;
+            let fp = item.entry.data_file.file_path.clone();
             if let Some(bin) = bins
                 .iter_mut()
                 .find(|b| b.bytes.saturating_add(sz) <= target_bytes)
@@ -290,6 +310,7 @@ fn plan_with_backend(
         base_table_uuid: meta.table_uuid.clone(),
         base_schema_id: meta.current_schema_id,
         base_metadata_location: Some(loaded_table.prev_meta_uri),
+        _pin: Some(SnapshotPin::register(meta, snapshot, credentials, index)),
         base_snapshot_id: snapshot.snapshot_id,
         base_metadata_version: loaded_table.prev_ver,
         format_version: meta.format_version as u8,
@@ -375,7 +396,7 @@ pub(super) fn bound(field: &IcebergField, bytes: &[u8], ty: &DataType) -> Option
     }
 }
 
-type Input = (TrackedManifestEntry, bool);
+type Input<'a> = (&'a TrackedManifestEntry, bool);
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Endpoint {
@@ -383,12 +404,12 @@ enum Endpoint {
     Desc(std::cmp::Reverse<ScalarValue>),
 }
 
-fn cluster_bins(
-    items: Vec<Input>,
+fn cluster_bins<'a>(
+    items: Vec<Input<'a>>,
     keys: &[(&IcebergField, &DataType)],
     config: &DataCompactionConfig,
     order: &CompactionOrder,
-) -> Vec<Vec<Input>> {
+) -> Vec<Vec<Input<'a>>> {
     let mut files: Vec<_> = items
         .into_iter()
         .map(|item| {

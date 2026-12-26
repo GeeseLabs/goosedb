@@ -555,3 +555,202 @@ fn sql_clone_and_time_travel_reject_invalid_forms_and_guardrails() {
         ErrorCode::AccessDenied
     );
 }
+
+#[test]
+fn clone_keeps_rows_and_lineage_after_source_gc() {
+    let tmp = table_root();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let mut ctx = SessionContext::new();
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE src (id BIGINT NOT NULL) USING ICEBERG LOCATION '{}'",
+        src.display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO src SELECT range FROM range(10)")
+        .unwrap();
+    ctx.execute_etl_sql("DELETE FROM src WHERE id = 1").unwrap();
+    assert_eq!(count_files(&src.join("data")), 2); // Parquet and Puffin
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE dst CLONE src LOCATION '{}'",
+        dst.display()
+    ))
+    .unwrap();
+    let read_clone = || {
+        let mut reader = SessionContext::new();
+        let table = goose_io::IcebergTableSource::open_location(
+            "dst",
+            &dst.to_string_lossy(),
+            None,
+            StorageCredentials::default(),
+        )
+        .unwrap()
+        .with_row_locator_and_lineage_columns("__file", "__pos", "_row_id")
+        .unwrap();
+        reader.register_table("dst", std::sync::Arc::new(table));
+        collect_rows(&mut reader, "SELECT id, _row_id FROM dst ORDER BY id")
+    };
+    let before = read_clone();
+    assert_eq!(before.len(), 9);
+    assert!(
+        before
+            .iter()
+            .all(|row| matches!(row[1], ScalarValue::Int64(_)))
+    );
+
+    ctx.execute_etl_sql("UPDATE src SET id = 12 WHERE id = 2")
+        .unwrap();
+    ctx.execute_etl_sql("OPTIMIZE src (DATA, FORCE)").unwrap();
+    // Only an explicit override permits a zero orphan retention interval.
+    ctx.set_write_origin(goose_ir::WriteOriginWire::Override);
+    ctx.execute_etl_sql(
+        "OPTIMIZE src (expire_snapshots = true, retain_last = 1, \
+         older_than = '0s', remove_orphans = true)",
+    )
+    .unwrap();
+    assert_eq!(read_clone(), before);
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id FROM dst ORDER BY id"),
+        (0..10)
+            .filter(|&i| i != 1)
+            .map(|i| vec![ScalarValue::Int64(i)])
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn clone_retention_matches_reference_oracle_across_random_gc() {
+    use std::collections::BTreeMap;
+
+    let tmp = table_root();
+    let src = tmp.path().join("src");
+    let c1 = tmp.path().join("c1");
+    let c2 = tmp.path().join("c2");
+    let mut ctx = SessionContext::new();
+    ctx.set_write_origin(goose_ir::WriteOriginWire::Override);
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE src (id BIGINT NOT NULL, v BIGINT NOT NULL) USING ICEBERG LOCATION '{}'",
+        src.display()
+    ))
+    .unwrap();
+
+    let mut oracle_src: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut oracle_c1: Option<BTreeMap<i64, i64>> = None;
+    let mut oracle_c2: Option<BTreeMap<i64, i64>> = None;
+    let mut snapshots: Vec<(i64, BTreeMap<i64, i64>)> = Vec::new();
+    let mut next_id = 1i64;
+    let mut rng = 0x30a5_cafe_1234_5678u64;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let snapshot_id = |dir: &std::path::Path| {
+        goose_io::IcebergTableMetadata::load_from_table_dir(dir)
+            .unwrap()
+            .current_snapshot_id
+    };
+    let read_map = |ctx: &mut SessionContext, tbl: &str| -> BTreeMap<i64, i64> {
+        collect_rows(ctx, &format!("SELECT id, v FROM {tbl} ORDER BY id"))
+            .into_iter()
+            .map(|r| match (&r[0], &r[1]) {
+                (ScalarValue::Int64(id), ScalarValue::Int64(v)) => (*id, *v),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect()
+    };
+
+    for step in 0..24 {
+        let op = if step < 2 { 0 } else { next_u64() % 6 };
+        match op {
+            0 => {
+                let a = next_id;
+                let b = next_id + 1;
+                next_id += 2;
+                let va = (step as i64) * 10 + 1;
+                let vb = (step as i64) * 10 + 2;
+                ctx.execute_etl_sql(&format!("INSERT INTO src VALUES ({a}, {va}), ({b}, {vb})"))
+                    .unwrap();
+                oracle_src.insert(a, va);
+                oracle_src.insert(b, vb);
+                if let Some(sid) = snapshot_id(&src) {
+                    snapshots.push((sid, oracle_src.clone()));
+                }
+            }
+            1 if !oracle_src.is_empty() => {
+                let keys: Vec<i64> = oracle_src.keys().copied().collect();
+                let victim = keys[(next_u64() as usize) % keys.len()];
+                ctx.execute_etl_sql(&format!("DELETE FROM src WHERE id = {victim}"))
+                    .unwrap();
+                oracle_src.remove(&victim);
+                if let Some(sid) = snapshot_id(&src) {
+                    snapshots.push((sid, oracle_src.clone()));
+                }
+            }
+            2 if !oracle_src.is_empty() => {
+                let keys: Vec<i64> = oracle_src.keys().copied().collect();
+                let target = keys[(next_u64() as usize) % keys.len()];
+                let new_v = 1000 + step as i64;
+                ctx.execute_etl_sql(&format!("UPDATE src SET v = {new_v} WHERE id = {target}"))
+                    .unwrap();
+                oracle_src.insert(target, new_v);
+                if let Some(sid) = snapshot_id(&src) {
+                    snapshots.push((sid, oracle_src.clone()));
+                }
+            }
+            3 | 4 => {
+                let (name, dir, slot) = if op == 3 {
+                    ("c1", &c1, &mut oracle_c1)
+                } else {
+                    ("c2", &c2, &mut oracle_c2)
+                };
+                let replace = if slot.is_some() { "OR REPLACE " } else { "" };
+                let use_hist = !snapshots.is_empty() && next_u64() % 2 == 0;
+                if use_hist {
+                    // Only pick snapshots still live in src metadata.
+                    let meta = goose_io::IcebergTableMetadata::load_from_table_dir(&src).unwrap();
+                    let live: Vec<_> = snapshots
+                        .iter()
+                        .filter(|(sid, _)| meta.snapshots.iter().any(|s| s.snapshot_id == *sid))
+                        .collect();
+                    if let Some((sid, expected)) = live.get((next_u64() as usize) % live.len()) {
+                        ctx.execute_etl_sql(&format!(
+                            "CREATE {replace}TABLE {name} CLONE src AT (VERSION => {sid}) LOCATION '{}'",
+                            dir.display()
+                        ))
+                        .unwrap();
+                        *slot = Some(expected.clone());
+                    }
+                } else {
+                    ctx.execute_etl_sql(&format!(
+                        "CREATE {replace}TABLE {name} CLONE src LOCATION '{}'",
+                        dir.display()
+                    ))
+                    .unwrap();
+                    *slot = Some(oracle_src.clone());
+                }
+            }
+            _ => {
+                ctx.execute_etl_sql("OPTIMIZE src (DATA, FORCE)").unwrap();
+                ctx.execute_etl_sql(
+                    "OPTIMIZE src (expire_snapshots = true, retain_last = 1, \
+                     older_than = '0s', remove_orphans = true)",
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(
+            read_map(&mut ctx, "src"),
+            oracle_src,
+            "src mismatch at step {step}"
+        );
+        if let Some(ref exp) = oracle_c1 {
+            assert_eq!(&read_map(&mut ctx, "c1"), exp, "c1 mismatch at step {step}");
+        }
+        if let Some(ref exp) = oracle_c2 {
+            assert_eq!(&read_map(&mut ctx, "c2"), exp, "c2 mismatch at step {step}");
+        }
+    }
+}

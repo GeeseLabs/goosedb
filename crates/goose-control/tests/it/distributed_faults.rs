@@ -561,6 +561,7 @@ mod distributed {
 
     use goose_control::ControlPlane;
     use goose_control::ControlPlaneConfig;
+    use goose_control::QueryExecutionResponse;
     use goose_control::RoutingMode;
     use goose_exec::ExecutionConfig;
     use goose_exec::distributed::WorkerNode;
@@ -568,6 +569,9 @@ mod distributed {
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
+    use goose_test_utils::ResultPolicy;
+    use goose_test_utils::comparison::compare_batches;
+    use goose_test_utils::comparison::compare_schemas;
     use goose_vector::RowVector;
     use goose_vector::Vector;
 
@@ -731,17 +735,19 @@ mod distributed {
         .unwrap()
     }
 
-    fn sorted_rows(control: &ControlPlane, sql: &str) -> (Vec<String>, RoutingMode) {
-        let response = control
-            .execute_sql(sql, None)
-            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        let mut rows: Vec<String> = response
-            .rows
-            .iter()
-            .map(|row| serde_json::to_string(row).unwrap())
-            .collect();
-        rows.sort();
-        (rows, response.routing_mode)
+    fn assert_results(
+        sql: &str,
+        expected: &QueryExecutionResponse,
+        actual: &QueryExecutionResponse,
+    ) {
+        let policy = if sql.contains("ORDER BY") {
+            ResultPolicy::ordered()
+        } else {
+            ResultPolicy::unordered()
+        };
+        compare_schemas(&expected.schema, &actual.schema)
+            .and_then(|()| compare_batches(&expected.batches, &actual.batches, &policy))
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
     }
 
     const EDGE_QUERIES: &[&str] = &[
@@ -760,7 +766,8 @@ mod distributed {
         "SELECT COUNT(*) FROM facts WHERE k IN (SELECT k FROM nulls)",
         "SELECT COUNT(*) FROM facts WHERE k NOT IN (SELECT k FROM dims WHERE k IS NOT NULL)",
         "SELECT c0, c63, SUM(c1 + c62), COUNT(c31) FROM wide GROUP BY c0, c63",
-        "SELECT * FROM wide ORDER BY c0, c1, c2, c3 LIMIT 7",
+        // Nine keys distinguish all null patterns in the wide fixture.
+        "SELECT * FROM wide ORDER BY c0, c1, c2, c3, c4, c5, c6, c7, c8 LIMIT 7",
         "SELECT k FROM facts WHERE k > 10000",
         "SELECT g, k FROM facts WHERE k = 5 UNION ALL SELECT name, k FROM empty",
         "SELECT v, COUNT(*) FROM facts WHERE v IS NULL OR v <> v GROUP BY v",
@@ -778,11 +785,15 @@ mod distributed {
                 .unwrap();
         }
         for sql in EDGE_QUERIES {
-            let (expected, local_mode) = sorted_rows(&local, sql);
-            assert_eq!(local_mode, RoutingMode::LocalScaleUp);
-            let (actual, mode) = sorted_rows(&dist, sql);
-            assert_eq!(mode, RoutingMode::DistributedCluster, "{sql}");
-            assert_eq!(actual, expected, "{sql}");
+            let expected = local.execute_sql(sql, None).unwrap();
+            assert_eq!(expected.routing_mode, RoutingMode::LocalScaleUp);
+            let actual = dist.execute_sql(sql, None).unwrap();
+            assert_eq!(
+                actual.routing_mode,
+                RoutingMode::DistributedCluster,
+                "{sql}"
+            );
+            assert_results(sql, &expected, &actual);
         }
         for worker in &workers {
             wait_idle(worker);
@@ -915,7 +926,7 @@ mod distributed {
     fn worker_lost_mid_stage_fails_fast_or_recovers_and_leaks_nothing() {
         let dir = Scratch::new("dist-fault-loss");
         write_tables(&dir);
-        let (expected, _) = sorted_rows(&coordinator(&dir), HEAVY_QUERY);
+        let expected = coordinator(&dir).execute_sql(HEAVY_QUERY, None).unwrap();
         let healthy: Vec<_> = (0..2).map(|_| worker()).collect();
         let victim = worker();
         // Stage requests carry a plan and scan descriptors; control messages stay small.
@@ -941,15 +952,7 @@ mod distributed {
         match query.join().unwrap() {
             // Stage recovery may finish the query on the surviving workers; the answer must
             // then be exactly the local one.
-            Ok(response) => {
-                let mut rows: Vec<String> = response
-                    .rows
-                    .iter()
-                    .map(|row| serde_json::to_string(row).unwrap())
-                    .collect();
-                rows.sort();
-                assert_eq!(rows, expected);
-            }
+            Ok(response) => assert_results(HEAVY_QUERY, &expected, &response),
             Err(error) => assert!(!error.message.is_empty()),
         }
         assert!(relay.tripped(), "the victim never received a stage request");
@@ -964,16 +967,16 @@ mod distributed {
                 .register_worker(format!("h{i}"), worker.addr(), None, 2)
                 .unwrap();
         }
-        let (rows, mode) = sorted_rows(&fresh, HEAVY_QUERY);
-        assert_eq!(mode, RoutingMode::DistributedCluster);
-        assert_eq!(rows, expected);
+        let result = fresh.execute_sql(HEAVY_QUERY, None).unwrap();
+        assert_eq!(result.routing_mode, RoutingMode::DistributedCluster);
+        assert_results(HEAVY_QUERY, &expected, &result);
     }
 
     #[test]
     fn cancellation_storm_terminates_every_query_and_drains_workers() {
         let dir = Scratch::new("dist-fault-cancel");
         write_tables(&dir);
-        let (expected, _) = sorted_rows(&coordinator(&dir), HEAVY_QUERY);
+        let expected = coordinator(&dir).execute_sql(HEAVY_QUERY, None).unwrap();
         let workers: Vec<_> = (0..3).map(|_| worker()).collect();
         let dist = coordinator(&dir);
         for (i, worker) in workers.iter().enumerate() {
@@ -1015,15 +1018,7 @@ mod distributed {
             .expect("cancelled queries must terminate");
         for outcome in waiter.join().unwrap() {
             match outcome {
-                Ok(response) => {
-                    let mut rows: Vec<String> = response
-                        .rows
-                        .iter()
-                        .map(|row| serde_json::to_string(row).unwrap())
-                        .collect();
-                    rows.sort();
-                    assert_eq!(rows, expected, "a query that beat its cancel must be exact");
-                }
+                Ok(response) => assert_results(HEAVY_QUERY, &expected, &response),
                 Err(error) => assert_eq!(
                     error.code,
                     goose_ir::ErrorCode::Cancelled,
@@ -1035,9 +1030,9 @@ mod distributed {
         for worker in &workers {
             wait_idle(worker);
         }
-        let (rows, mode) = sorted_rows(&dist, HEAVY_QUERY);
-        assert_eq!(mode, RoutingMode::DistributedCluster);
-        assert_eq!(rows, expected);
+        let result = dist.execute_sql(HEAVY_QUERY, None).unwrap();
+        assert_eq!(result.routing_mode, RoutingMode::DistributedCluster);
+        assert_results(HEAVY_QUERY, &expected, &result);
     }
 }
 

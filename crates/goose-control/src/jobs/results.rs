@@ -678,6 +678,18 @@ impl ResultData {
         }
     }
 
+    /// Bytes kept alive by a reader after cache eviction, including shared backing buffers.
+    pub(crate) fn retained_bytes(&self) -> Option<usize> {
+        let bytes = match &self.storage {
+            Storage::Inline(batches) => crate::result_cache::batches_approx_bytes(batches),
+            Storage::Parquet(_, _) => self.actual_bytes()?,
+        };
+        self.schema.fields.iter().try_fold(bytes, |size, field| {
+            size.checked_add(size_of::<Field>())?
+                .checked_add(field.name.len())
+        })
+    }
+
     pub(super) fn actual_bytes(&self) -> Option<usize> {
         match &self.storage {
             Storage::Inline(batches) => Some(
@@ -744,7 +756,7 @@ impl ResultData {
     }
 
     pub fn visit(
-        self,
+        &self,
         offset: usize,
         remaining: usize,
         mut consume: impl FnMut(RowVector) -> Result<(), PageError>,
@@ -753,7 +765,7 @@ impl ResultData {
     }
 
     fn visit_while(
-        self,
+        &self,
         mut offset: usize,
         mut remaining: usize,
         mut consume: impl FnMut(RowVector) -> Result<bool, PageError>,
@@ -769,7 +781,7 @@ impl ResultData {
             }
             Ok::<_, PageError>(())
         };
-        match self.storage {
+        match &self.storage {
             Storage::Inline(batches) => {
                 for b in batches.iter() {
                     if remaining == 0 {

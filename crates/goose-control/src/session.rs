@@ -102,7 +102,6 @@ impl ControlPlane {
             catalog,
             request_generation: None,
             reloader: None,
-            workspace_source: None,
             workspace_profile: None,
             workspace_validator: None,
             reload_lock: Arc::default(),
@@ -656,6 +655,7 @@ impl ControlPlane {
                 http_addr,
                 cpu_cores,
                 slot_capacity: capacity as usize,
+                memory_budget_bytes: None,
                 instance_id,
                 build,
                 transport: cluster::WorkerTransport::Direct {

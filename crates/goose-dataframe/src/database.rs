@@ -435,8 +435,11 @@ impl Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
+        let _scope = self.global.enter();
+        goose_io::IoGlobalContext::current()
+            .spill_governor()
+            .drain_cleanup();
         if self.owns_cache {
-            let _scope = self.global.enter();
             let _ = goose_io::run_io(close_process_cache());
         }
     }

@@ -41,6 +41,159 @@ fn worker_liveness_follows_virtual_time_under_a_simulation() {
 }
 
 #[test]
+fn worker_churn_keeps_only_live_members_and_recent_retirements() {
+    let runtime = goose_ir::runtime::SimRuntime::from_seed(39);
+    let context = goose_ir::GlobalContext::isolated()
+        .simulation(runtime.clone())
+        .build();
+    let _entered = context.enter();
+    let state = ClusterState::new(0);
+    let timeout = duration_ns_for_test(state.stale_timeout_for_test());
+    super::pool::register(&state, "live", "stable");
+
+    const COUNT: usize = 10_001;
+    for i in 1..=COUNT {
+        super::pool::register(&state, &format!("w{i:05}"), "reused-addr");
+        let lease = state.lease_warm_workers_for_test();
+        runtime.advance_by(timeout / 2 + 1);
+        state.heartbeat("live", 0, None).unwrap();
+        runtime.advance_by(timeout / 2);
+        assert_eq!(state.evict_stale_workers(), 1);
+        assert_eq!(
+            state.list_workers().len(),
+            2 + (i - 1).min(DEFAULT_MAX_RETIRED_WORKERS)
+        );
+        drop(lease);
+        assert_eq!(state.evict_stale_workers(), 0);
+        assert_eq!(
+            state.list_workers().len(),
+            1 + i.min(DEFAULT_MAX_RETIRED_WORKERS)
+        );
+        let healthy = state.healthy_workers();
+        assert_eq!(healthy.len(), 1);
+        assert_eq!(healthy[0].worker_id, "live");
+        state.heartbeat("live", 0, None).unwrap();
+    }
+
+    let snapshot = state.snapshot("coordinator");
+    assert_eq!(snapshot.metrics.healthy_workers, 1);
+    assert_eq!(snapshot.workers.len(), 1 + DEFAULT_MAX_RETIRED_WORKERS);
+    assert_eq!(snapshot.workers[0].worker_id, "live");
+    for (i, worker) in snapshot.workers[1..].iter().enumerate() {
+        let expected = COUNT - DEFAULT_MAX_RETIRED_WORKERS + 1 + i;
+        assert_eq!(worker.worker_id, format!("w{expected:05}"));
+        assert_eq!(worker.state, WorkerLifecycleState::Offline);
+    }
+}
+
+#[test]
+fn offline_workers_wait_for_both_tasks_and_maintenance_leases() {
+    let state = ClusterState::new(0);
+    super::pool::register(&state, "w", "addr");
+    let lease = state.lease_warm_workers_for_test();
+    let worker = state.heartbeat("w", 1, None).unwrap();
+    assert!(state.invalidate_worker_for_test(&worker));
+    assert!(state.drain_worker("w").is_err());
+    drop(lease);
+    let report_idle = |generation| state.heartbeat_generation_for_test("w", generation, 0, None);
+    for stale in [None, Some(worker.generation.wrapping_sub(1))] {
+        assert!(report_idle(stale).is_err());
+        state.evict_stale_workers();
+        assert_eq!(state.list_workers().len(), 1);
+        assert_eq!(state.list_workers()[0].active_tasks, 1);
+    }
+    assert!(report_idle(Some(worker.generation)).is_err());
+    state.evict_stale_workers();
+    assert_eq!(state.list_workers().len(), 1);
+    assert_eq!(state.list_workers()[0].state, WorkerLifecycleState::Offline);
+    assert_eq!(state.list_workers()[0].active_tasks, 0);
+    assert!(state.healthy_workers().is_empty());
+}
+
+#[test]
+fn retired_generations_cannot_change_a_reused_worker_id() {
+    let state = ClusterState::new(0);
+    super::pool::register(&state, "w", "old");
+    let old = state.healthy_workers().pop().unwrap();
+    assert_eq!(state.evict_stale_workers_at_for_test(u64::MAX), 1);
+    assert!(state.registration_snapshot_for_test("w").is_none());
+    let check_fenced = || {
+        assert!(
+            state
+                .heartbeat_generation_for_test("w", Some(old.generation), 0, None)
+                .is_err()
+        );
+        assert!(state.finish_worker_registration_for_test(&old).is_err());
+        assert!(
+            state
+                .drain_worker_generation_for_test("w", Some(old.generation))
+                .is_err()
+        );
+        assert!(!state.invalidate_worker_for_test(&old));
+    };
+    check_fenced();
+    let next = state
+        .start_worker_registration_for_test("w".into(), "new".into(), None, (1, 1), 2, None)
+        .unwrap();
+    assert!(next.generation > old.generation);
+    check_fenced();
+    state.finish_worker_registration_for_test(&next).unwrap();
+    assert_eq!(state.list_workers().len(), 1);
+    assert_eq!(state.healthy_workers()[0].generation, next.generation);
+
+    // Expiring the original FIFO slot must leave the newer retirement intact.
+    for i in 1..DEFAULT_MAX_RETIRED_WORKERS {
+        state.evict_stale_workers_at_for_test(u64::MAX);
+        super::pool::register(&state, &format!("other-{i}"), "old");
+    }
+    state.evict_stale_workers_at_for_test(u64::MAX);
+    assert_eq!(state.list_workers().len(), DEFAULT_MAX_RETIRED_WORKERS);
+    assert!(state.healthy_workers().is_empty());
+    assert_eq!(
+        state.list_workers().last().unwrap().generation,
+        next.generation
+    );
+}
+
+#[test]
+fn same_id_churn_with_retired_anchor_keeps_history_bounded_and_fences_old_generations() {
+    let runtime = goose_ir::runtime::SimRuntime::from_seed(3901);
+    let context = goose_ir::GlobalContext::isolated()
+        .simulation(runtime.clone())
+        .build();
+    let _entered = context.enter();
+    let state = ClusterState::new(0);
+    let timeout = duration_ns_for_test(state.stale_timeout_for_test());
+
+    // Pin one ancient retirement at the head of retirement history, then churn one reused
+    // worker ID across 1,024 cycles and verify public snapshots stay bounded & fenced.
+    super::pool::register(&state, "anchor-retired", "addr-anchor");
+    runtime.advance_by(timeout + 1);
+    assert_eq!(state.evict_stale_workers(), 1);
+
+    let mut prev_gen = 0u64;
+    for cycle in 0..(DEFAULT_MAX_RETIRED_WORKERS * 4) {
+        super::pool::register(&state, "churn-id", &format!("addr-{cycle}"));
+        let current = state.healthy_workers();
+        assert_eq!(current.len(), 1);
+        assert!(current[0].generation > prev_gen);
+        if prev_gen != 0 {
+            assert!(
+                state
+                    .heartbeat_generation_for_test("churn-id", Some(prev_gen), 0, None)
+                    .is_err()
+            );
+        }
+        prev_gen = current[0].generation;
+        runtime.advance_by(timeout + 1);
+        assert_eq!(state.evict_stale_workers(), 1);
+        let snapshot = state.snapshot("coordinator");
+        assert_eq!(snapshot.metrics.healthy_workers, 0);
+        assert_eq!(snapshot.workers.len(), 2);
+    }
+}
+
+#[test]
 fn drain_samples_never_order_against_heartbeats_by_host_time_under_a_simulation() {
     use goose_exec::distributed::cluster::WorkerActivityObserver;
     let runtime = goose_ir::runtime::SimRuntime::from_seed(11);

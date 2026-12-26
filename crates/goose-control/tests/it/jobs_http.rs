@@ -21,6 +21,7 @@ use goose_control::BearerToken;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::JobOptions;
+use goose_control::JobState;
 use goose_control::JobStoreTier;
 use goose_control::MemoryJobStore;
 use goose_control::http_request;
@@ -1470,6 +1471,11 @@ async fn batch_exchange_write_failures_survive_replay_and_cleanup() {
             assert!(time <= job["finished_at_ms"].as_u64().unwrap());
         }
         if expected == "SUCCEEDED" {
+            let path = format!("/api/v1/jobs/{}/results", job["job_id"].as_str().unwrap());
+            let (status, page) = call(&url, "GET", &path, None).await;
+            assert_eq!(status, 200, "{page}");
+            assert_eq!(job["result"]["total_rows"], 2);
+            assert_eq!(page["rows"], json!([[0, 2], [1, 2]]));
             assert!(attempts.iter().any(|a| a["committed"] == true
                 && a["replay"] == true
                 && a["worker"] != failed[0]["worker"]
@@ -3842,6 +3848,170 @@ async fn pause_terminal_put(
     spill.release.set();
     publish.wait().await;
     (job["job_id"].as_str().unwrap().into(), publish)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_put_reconciles_result_publication() {
+    use Fault::*;
+    #[derive(Clone, Copy)]
+    enum Fault {
+        MissingEtag,
+        Unreadable,
+        DoubleTransientViaGet,
+        DoubleTransientViaRetry,
+        PutRejected,
+        Winner(JobState),
+    }
+
+    for fault in [
+        MissingEtag,
+        Unreadable,
+        DoubleTransientViaGet,
+        DoubleTransientViaRetry,
+        PutRejected,
+        Winner(JobState::Cancelled),
+        Winner(JobState::Succeeded),
+    ] {
+        let data = Arc::new(mock_s3::MockS3Server::default());
+        let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+        let control = durable_plane(addr, Duration::from_secs(3600));
+        let server = TestHttpServer::start(control.clone()).await;
+        let base = server.url();
+        let submit_body = json!({
+            "sql": "SELECT 42",
+            "result_mode": "spill_parquet",
+            "idempotency_key": "idem-terminal-cas",
+            "wait_ms": 0,
+        });
+        let (id, put) = pause_terminal_put(&data, &base, submit_body).await;
+        let key = format!("state/jobs/{id}.json");
+        let result = format!("state/results/{id}.parquet");
+        assert!(data.objects.read().unwrap().contains_key(&result));
+        match fault {
+            Winner(state) => {
+                let raw = data.objects.read().unwrap()[&key].clone();
+                let mut record: Value = serde_json::from_slice(&raw).unwrap();
+                record["state"] = serde_json::to_value(state).unwrap();
+                if state == JobState::Succeeded {
+                    record["result_uri"] = json!("stream://consumed");
+                }
+                data.insert(&key, serde_json::to_vec(&record).unwrap());
+            }
+            PutRejected => {
+                data.put_errors
+                    .lock()
+                    .push((".json", Some("403 Forbidden")));
+            }
+            DoubleTransientViaGet | DoubleTransientViaRetry => {
+                data.put_errors
+                    .lock()
+                    .push((".json", Some("403 Forbidden")));
+                data.head_errors.lock().push((".json", "403 Forbidden"));
+            }
+            MissingEtag | Unreadable => {
+                *data.omit_put_etag.lock() = Some(key.clone());
+                if matches!(fault, Unreadable) {
+                    data.head_errors.lock().push((".json", "403 Forbidden"));
+                }
+            }
+        }
+        put.release.set();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while control.jobs.active_job_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background job did not finish");
+        let retry_body = json!({
+            "sql": "SELECT 42",
+            "result_mode": "spill_parquet",
+            "idempotency_key": "idem-terminal-cas",
+            "wait_ms": 5000,
+        });
+        let auth = [("Authorization", "Bearer test-only")];
+        match fault {
+            Winner(state) => {
+                let expected = serde_json::to_value(state).unwrap();
+                let (_, job) = call(&base, "GET", &format!("/api/v1/jobs/{id}"), None).await;
+                assert_eq!(job["state"], expected, "{job}");
+                assert_eq!(
+                    data.objects.read().unwrap().contains_key(&result),
+                    state == JobState::Succeeded
+                );
+            }
+            PutRejected => {
+                assert!(data.put_errors.lock().is_empty());
+                let (_, job) = call(&base, "GET", &format!("/api/v1/jobs/{id}"), None).await;
+                assert_eq!(job["state"], "FAILED", "{job}");
+                assert!(!data.objects.read().unwrap().contains_key(&result));
+            }
+            DoubleTransientViaGet | DoubleTransientViaRetry => {
+                assert!(data.put_errors.lock().is_empty());
+                assert!(data.head_errors.lock().is_empty());
+                // While reconciliation failed, the orphan parquet stayed protected.
+                assert!(data.objects.read().unwrap().contains_key(&result));
+                if matches!(fault, DoubleTransientViaGet) {
+                    // Recovery via GET /api/v1/jobs/{id} CAS-fences S3 to Failed and deletes the
+                    // orphan parquet.
+                    let (status, healed) =
+                        call(&base, "GET", &format!("/api/v1/jobs/{id}"), None).await;
+                    assert_eq!(status, 200, "{healed}");
+                    assert_eq!(healed["state"], "FAILED", "{healed}");
+                    assert!(!data.objects.read().unwrap().contains_key(&result));
+                    // Subsequent GET reads from hot cache without hammering S3 again.
+                    data.head_errors.lock().push((".json", "403 Forbidden"));
+                    let (status, cached) =
+                        call(&base, "GET", &format!("/api/v1/jobs/{id}"), None).await;
+                    assert_eq!(status, 200, "{cached}");
+                    assert_eq!(cached["state"], "FAILED", "{cached}");
+                    data.head_errors.lock().clear();
+                }
+                // Retrying the same idempotency key over HTTP reconciles (if not yet healed),
+                // deletes any orphan parquet, and cleanly rebinds to a fresh job.
+                let (status, rebound) = call(&base, "POST", "/api/v1/jobs", Some(retry_body)).await;
+                assert_eq!(status, 200, "{rebound}");
+                let id2 = rebound["job_id"].as_str().unwrap();
+                assert_ne!(id2, id);
+                assert_eq!(rebound["state"], "SUCCEEDED", "{rebound}");
+                assert!(!data.objects.read().unwrap().contains_key(&result));
+                let rows =
+                    crate::common::job_rows(&format!("{base}/api/v1/jobs"), id2, &auth).await;
+                assert_eq!(rows, json!([[42]]));
+            }
+            MissingEtag | Unreadable => {
+                if matches!(fault, Unreadable) {
+                    assert!(data.head_errors.lock().is_empty());
+                    // Retrying the same idempotency key after S3 recovers replays the
+                    // durable Succeeded job instead of re-executing or failing with 409.
+                    let (status, replayed) =
+                        call(&base, "POST", "/api/v1/jobs", Some(retry_body)).await;
+                    assert_eq!(status, 200, "{replayed}");
+                    assert_eq!(replayed["job_id"], id, "{replayed}");
+                    assert_eq!(replayed["state"], "SUCCEEDED", "{replayed}");
+                    let rows =
+                        crate::common::job_rows(&format!("{base}/api/v1/jobs"), &id, &auth).await;
+                    assert_eq!(rows, json!([[42]]));
+                }
+                assert!(!data.delete_counts.read().unwrap().contains_key(&result));
+                let (_, cancelled) =
+                    call(&base, "DELETE", &format!("/api/v1/jobs/{id}"), None).await;
+                assert_eq!(cancelled["state"], "SUCCEEDED", "{cancelled}");
+                let cold = durable_server(addr).await;
+                let (_, saved) =
+                    call(&cold.url(), "GET", &format!("/api/v1/jobs/{id}"), None).await;
+                assert_eq!(saved["state"], "SUCCEEDED", "{saved}");
+                let rows =
+                    crate::common::job_rows(&format!("{}/api/v1/jobs", cold.url()), &id, &auth)
+                        .await;
+                assert_eq!(rows, json!([[42]]));
+                cold.stop().await;
+            }
+        }
+        server.stop().await;
+        shutdown.request_shutdown();
+        task.await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -124,7 +124,7 @@ pub struct JobManager {
     pub store: Arc<dyn JobStore>,
     pub options: JobOptions,
     pub(crate) uploads: uploads::Uploads,
-    results: Results,
+    results: Arc<Results>,
     lease: Option<Arc<lease::StateLease>>,
     // Only the local store may be accessed under active.
     hot: Arc<dyn JobStore>,
@@ -217,12 +217,14 @@ impl JobManager {
         coordinator_id: String,
         lease: Option<Arc<lease::StateLease>>,
     ) -> Self {
+        let results = Arc::new(results);
         let store: Arc<dyn JobStore> = match (&results.remote, &lease) {
             (Some(remote), Some(lease)) => Arc::new(store::ObjectStoreJobStore {
                 hot: hot.clone(),
                 remote: remote.clone(),
                 coordinator_id: coordinator_id.clone(),
                 lease: lease.clone(),
+                results: Arc::clone(&results),
             }),
             _ => hot.clone(),
         };
@@ -397,6 +399,7 @@ impl JobManager {
             if let Some(existing) =
                 self.hot
                     .find_for_owner(req.tenant.id(), &control.principal.subject, key)
+                && !(self.results.remote.is_some() && existing.publication_uncertain)
                 && (!existing.can_rebind() || existing.payload_hash != hash)
             {
                 return replay(existing);
@@ -483,6 +486,14 @@ impl JobManager {
                     .find_for_owner(req.tenant.id(), &job.owner_subject, key)
             && (!existing.can_rebind() || existing.payload_hash != hash)
         {
+            if existing.payload_hash != hash {
+                return replay(existing);
+            }
+            if existing.publication_uncertain {
+                exn::bail!(ControlError::transport(
+                    "Cannot reconcile prior job publication state"
+                ));
+            }
             return replay(existing);
         }
         job.payload_hash = hash;

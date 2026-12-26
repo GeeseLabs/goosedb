@@ -171,6 +171,7 @@ struct QuerySetup<'a> {
 impl Drop for QuerySetup<'_> {
     fn drop(&mut self) {
         self.ctx.query_pool = None;
+        self.ctx.spill_account = None;
         self.ctx.cancel_flag = self.old_cancel.take();
         self.ctx.config.scan_byte_budget = std::mem::take(&mut self.old_budget);
         self.ctx.config.query_deadline = self.old_deadline;
@@ -301,6 +302,13 @@ impl Session {
         let budget = state.scans.clone();
         let _scan = budget.enter();
         budget.set_cpu_capacity(ctx.config.num_drivers);
+        if ctx.spill_dir().is_some() || ctx.remote_spill_uri().is_some() {
+            ctx.spill_account = Some(
+                goose_io::IoGlobalContext::current()
+                    .spill_governor()
+                    .open_query(Some(state.cancel.clone())),
+            );
+        }
         let old_budget = std::mem::replace(&mut ctx.config.scan_byte_budget, budget);
         let old_deadline =
             std::mem::replace(&mut ctx.config.query_deadline, QueryDeadline::current());

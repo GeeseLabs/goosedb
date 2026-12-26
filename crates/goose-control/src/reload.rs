@@ -25,11 +25,14 @@ use crate::CatalogAccessPolicy;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::LocalWorkspaceSource;
+use crate::ReloadHandler;
 use crate::ReloadSummary;
 use crate::Reloader;
+use crate::ServerReloader;
 use crate::WorkspaceLoad;
 use crate::WorkspaceReloader;
 use crate::WorkspaceSource;
+use crate::WorkspaceSourceDocument;
 use crate::WorkspaceValidator;
 
 /// Operator configuration snapshotted once when a request or connection begins.
@@ -43,6 +46,7 @@ pub(crate) struct InstanceBaseline {
 
 #[derive(Clone, Default)]
 pub(crate) struct ServerGeneration {
+    pub(crate) workspace_source: Option<Arc<dyn WorkspaceSource>>,
     pub(crate) version: u64,
     pub(crate) baseline: Arc<InstanceBaseline>,
     pub(crate) auth: Arc<AuthState>,
@@ -100,7 +104,12 @@ impl ControlPlane {
     }
 
     pub fn with_workspace_reloader(mut self, reload: Arc<WorkspaceReloader>) -> Self {
-        self.reloader = Some(reload);
+        self.reloader = Some(ReloadHandler::Workspace(reload));
+        self
+    }
+
+    pub fn with_server_reloader(mut self, reload: Arc<ServerReloader>) -> Self {
+        self.reloader = Some(ReloadHandler::Server(reload));
         self
     }
 
@@ -109,7 +118,7 @@ impl ControlPlane {
         source: Arc<dyn WorkspaceSource>,
         profile: Option<String>,
     ) -> Self {
-        self.workspace_source = Some(source);
+        self.cluster.generation.write().workspace_source = Some(source);
         self.workspace_profile = profile;
         self
     }
@@ -123,8 +132,8 @@ impl ControlPlane {
         self
     }
 
-    pub fn workspace_source(&self) -> Option<&Arc<dyn WorkspaceSource>> {
-        self.workspace_source.as_ref()
+    pub fn workspace_source(&self) -> Option<Arc<dyn WorkspaceSource>> {
+        self.cluster.generation.read().workspace_source.clone()
     }
 
     pub fn has_remote_workspace(&self) -> bool {
@@ -145,12 +154,18 @@ impl ControlPlane {
     }
 
     /// Seed polling with the version actually used to build the initial catalog.
-    pub fn set_workspace_etag(&self, etag: String) {
-        *self.reload_lock.lock() = Some(etag);
+    pub fn set_workspace_document(&self, doc: WorkspaceSourceDocument) {
+        *self.reload_lock.lock() = Some(doc);
     }
 
     pub fn reload(&self) -> exn::Result<ReloadSummary, ControlError> {
         let mut active = self.reload_lock.lock();
+        if let Some(ReloadHandler::Server(reload)) = &self.reloader {
+            let _context = self.global.enter();
+            let (summary, document) = reload(None)?;
+            *active = document;
+            return Ok(summary);
+        }
         if self.has_remote_workspace() {
             return self
                 .reload_source(&mut active, None)?
@@ -163,13 +178,13 @@ impl ControlPlane {
     /// reloads leave the active validator intact so the next poll can retry.
     pub fn poll_workspace(&self) -> exn::Result<Option<ReloadSummary>, ControlError> {
         let mut active = self.reload_lock.lock();
-        let previous = active.clone();
+        let previous = active.as_ref().map(|doc| doc.etag.clone());
         self.reload_source(&mut active, previous.as_deref())
     }
 
     fn reload_source(
         &self,
-        active: &mut Option<String>,
+        active: &mut Option<WorkspaceSourceDocument>,
         previous: Option<&str>,
     ) -> exn::Result<Option<ReloadSummary>, ControlError> {
         let Some(source) = self.workspace_source() else {
@@ -178,22 +193,26 @@ impl ControlPlane {
         let WorkspaceLoad::Loaded(doc) = source.load_if_changed(previous)? else {
             return Ok(None);
         };
-        let remote = self.has_remote_workspace().then_some(doc.content.as_str());
-        let summary = self.reload_unlocked(remote)?;
-        *active = Some(doc.etag);
+        let summary = self.reload_unlocked(Some((&source, &doc.content)))?;
+        *active = Some(doc);
         Ok(Some(summary))
     }
 
     pub(crate) fn reload_unlocked(
         &self,
-        remote: Option<&str>,
+        snapshot: Option<(&Arc<dyn WorkspaceSource>, &str)>,
     ) -> exn::Result<ReloadSummary, ControlError> {
         let _context = self.global.enter();
         let reload = self
             .reloader
             .as_ref()
             .ok_or_else(|| ControlError::conflict("Server reload is not configured"))?;
-        reload(remote)
+        match reload {
+            ReloadHandler::Server(reload) => reload(snapshot).map(|(summary, _)| summary),
+            ReloadHandler::Workspace(reload) => reload(
+                snapshot.and_then(|(source, text)| source.local_path().is_none().then_some(text)),
+            ),
+        }
     }
 
     /// Detects `Goosefile.toml` table or view declarations shadowed by existing shared catalog
@@ -271,7 +290,19 @@ impl ControlPlane {
         auth: AuthState,
         access: Option<CatalogAccessPolicy>,
     ) -> exn::Result<ReloadSummary, ControlError> {
-        let baseline = self.prepare_baseline(warehouse, Some(spec))?;
+        self.reload_server_with_source(warehouse, spec, auth, access, self.workspace_source())
+    }
+
+    pub fn reload_server_with_source(
+        &self,
+        warehouse: Option<&str>,
+        spec: &goose_io::workspace::WorkspaceSpec,
+        auth: AuthState,
+        access: Option<CatalogAccessPolicy>,
+        source: Option<Arc<dyn WorkspaceSource>>,
+    ) -> exn::Result<ReloadSummary, ControlError> {
+        let remote = source.as_ref().is_some_and(|s| s.local_path().is_none());
+        let baseline = self.prepare_baseline(warehouse, Some(spec), remote)?;
         let warnings = self.shadowed_workspace_warnings(spec);
         let summary = ReloadSummary {
             reloaded: true,
@@ -281,7 +312,7 @@ impl ControlPlane {
             restart_required_fields: Vec::new(),
             warnings,
         };
-        self.publish_auth(auth, Some(baseline), Some(access))?;
+        self.publish_auth(auth, Some((baseline, source)), Some(access))?;
         self.invalidate_adhoc_epoch();
         Ok(summary)
     }
@@ -293,7 +324,7 @@ impl ControlPlane {
         warehouse: Option<&str>,
         spec: Option<&goose_io::workspace::WorkspaceSpec>,
     ) -> exn::Result<ReloadSummary, ControlError> {
-        let baseline = self.prepare_baseline(warehouse, spec)?;
+        let baseline = self.prepare_baseline(warehouse, spec, self.has_remote_workspace())?;
         let warnings = spec
             .map(|s| self.shadowed_workspace_warnings(s))
             .unwrap_or_default();
@@ -321,7 +352,7 @@ impl ControlPlane {
     pub(crate) fn publish_auth(
         &self,
         auth: AuthState,
-        baseline: Option<InstanceBaseline>,
+        baseline: Option<(InstanceBaseline, Option<Arc<dyn WorkspaceSource>>)>,
         access: Option<Option<CatalogAccessPolicy>>,
     ) -> exn::Result<(), ControlError> {
         let mut generation = self.cluster.generation.write();
@@ -352,7 +383,8 @@ impl ControlPlane {
         self.coordinator.set_rpc_auth(rpc_auth.clone());
         generation.rpc_auth = rpc_auth;
         generation.auth = Arc::new(auth);
-        if let Some(baseline) = baseline {
+        if let Some((baseline, source)) = baseline {
+            generation.workspace_source = source;
             generation.baseline = Arc::new(baseline);
         }
         if let Some(access) = access {
@@ -368,7 +400,7 @@ impl ControlPlane {
         warehouse: Option<&str>,
         spec: Option<&goose_io::workspace::WorkspaceSpec>,
     ) -> exn::Result<(), ControlError> {
-        let baseline = self.prepare_baseline(warehouse, spec)?;
+        let baseline = self.prepare_baseline(warehouse, spec, self.has_remote_workspace())?;
         let mut generation = self.cluster.generation.write();
         generation.baseline = Arc::new(baseline);
         generation.version = generation.version.wrapping_add(1);
@@ -381,6 +413,7 @@ impl ControlPlane {
         &self,
         warehouse: Option<&str>,
         spec: Option<&goose_io::workspace::WorkspaceSpec>,
+        remote: bool,
     ) -> exn::Result<InstanceBaseline, ControlError> {
         let _context = self.global.enter();
         let _tenant = self.enter_tenant();
@@ -418,7 +451,7 @@ impl ControlPlane {
             );
             full.defaults.catalog.get_or_insert_with(|| "main".into());
         }
-        let posture = if self.has_remote_workspace() {
+        let posture = if remote {
             TrustPosture::RemoteUntrusted
         } else {
             TrustPosture::TrustedHost

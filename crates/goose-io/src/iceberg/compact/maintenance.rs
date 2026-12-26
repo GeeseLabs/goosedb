@@ -34,6 +34,8 @@ use super::validate_maintenance_version;
 use crate::IoError;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
+use crate::iceberg::manifest::ManifestListEntry;
+use crate::iceberg::manifest::check_manifest_entry_count;
 use crate::iceberg::manifest::parse_manifest_file_bytes;
 use crate::iceberg::manifest::parse_manifest_list_bytes;
 use crate::iceberg::manifest::read_manifest_file;
@@ -919,7 +921,7 @@ fn collect_snapshot_referenced_files(
         Ok(true)
     };
     let mut lists = HashSet::new();
-    let mut manifests = HashSet::new();
+    let mut manifests: HashMap<PathBuf, Vec<ManifestListEntry>> = HashMap::new();
     for snap in snapshots {
         if !snap.manifest_list.is_empty() {
             lists.insert(resolve(&snap.manifest_list));
@@ -930,14 +932,35 @@ fn collect_snapshot_referenced_files(
             continue;
         }
         for manifest in read_manifest_list(&path)? {
-            manifests.insert(resolve(&manifest.manifest_path));
+            manifests
+                .entry(resolve(&manifest.manifest_path))
+                .or_default()
+                .push(manifest);
         }
     }
-    for path in manifests {
+    for (path, list_entries) in manifests {
         if !track(&path)? {
             continue;
         }
-        for entry in read_manifest_file(&path)? {
+        let actual_len = std::fs::metadata(&path)
+            .map_err(|e| {
+                IoError::data_corruption(format!("Iceberg manifest {}: {e}", path.display()))
+            })?
+            .len();
+        let label = path.display().to_string();
+        for m in &list_entries {
+            if m.manifest_length > 0 && actual_len != m.manifest_length as u64 {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Iceberg manifest {label} is {actual_len} bytes, but the manifest list records {}",
+                    m.manifest_length
+                )));
+            }
+        }
+        let entries = read_manifest_file(&path)?;
+        for m in &list_entries {
+            check_manifest_entry_count(&label, m, &entries)?;
+        }
+        for entry in entries {
             match entry.status {
                 0 | 1 => {
                     track(&resolve(&entry.data_file.file_path))?;
@@ -980,29 +1003,57 @@ fn collect_remote_snapshot_keys(
         .map(|s| resolve(&s.manifest_list))
         .collect();
     // Deduplicate as lists decode so shared history never accumulates in memory.
-    let manifests = parking_lot::Mutex::new(HashSet::new());
+    let manifests: parking_lot::Mutex<HashMap<String, Vec<ManifestListEntry>>> =
+        parking_lot::Mutex::new(HashMap::new());
     read_remote_manifests(store, pending(&lists)?, |bytes, key| {
         let list = parse_manifest_list_bytes(bytes, key)?;
-        manifests
-            .lock()
-            .extend(list.into_iter().map(|m| resolve(&m.manifest_path)));
+        let mut guard = manifests.lock();
+        for m in list {
+            guard.entry(resolve(&m.manifest_path)).or_default().push(m);
+        }
         Ok(())
     })?;
     let manifests = manifests.into_inner();
+    let manifest_keys: HashSet<String> = manifests.keys().cloned().collect();
     let keys = parking_lot::Mutex::new(lists);
-    read_remote_manifests(store, pending(&manifests)?, |bytes, key| {
+    read_remote_manifests(store, pending(&manifest_keys)?, |bytes, key| {
+        let list_entries = manifests.get(key);
+        if let Some(list_entries) = list_entries {
+            for m in list_entries {
+                if m.manifest_length > 0 && bytes.len() as u64 != m.manifest_length as u64 {
+                    exn::bail!(IoError::data_corruption(format!(
+                        "Iceberg manifest {key} is {} bytes, but the manifest list records {}",
+                        bytes.len(),
+                        m.manifest_length
+                    )));
+                }
+            }
+        }
         let entries = parse_manifest_file_bytes(bytes, key)?;
-        keys.lock().extend(
-            entries
-                .into_iter()
-                .filter(|e| matches!(e.status, 0 | 1))
-                .map(|e| resolve(&e.data_file.file_path)),
-        );
+        if let Some(list_entries) = list_entries {
+            for m in list_entries {
+                check_manifest_entry_count(key, m, &entries)?;
+            }
+        }
+        let mut out = keys.lock();
+        for e in entries {
+            match e.status {
+                0 | 1 => {
+                    out.insert(resolve(&e.data_file.file_path));
+                }
+                2 => {}
+                _ => {
+                    exn::bail!(IoError::data_corruption(
+                        "Invalid Iceberg manifest entry status during maintenance"
+                    ));
+                }
+            }
+        }
         Ok(())
     })?;
     keys.into_inner()
         .into_iter()
-        .chain(manifests)
+        .chain(manifest_keys)
         .map(|key| object_key(&key))
         .collect()
 }

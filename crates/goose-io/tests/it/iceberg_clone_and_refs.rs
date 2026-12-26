@@ -33,6 +33,8 @@ use goose_io::iceberg::IcebergDmlPolicy;
 use goose_io::iceberg::IcebergDmlRequest;
 use goose_io::iceberg::IcebergStagedFile;
 use goose_io::iceberg::commit_iceberg_dml_location;
+use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
+use goose_io::policy::LocationGrant;
 use goose_io::write_parquet_file_with_field_ids;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -423,6 +425,23 @@ fn clone_enforces_replace_ownership_self_clone_and_location_policy() {
     .unwrap_err();
     assert_eq!(remote_err.code, ErrorCode::AccessDenied);
 
+    let read_only = StorageCredentials::default().with_location_policy(
+        LocationPolicy::confined(Vec::new()).with_grants(vec![
+            LocationGrant::parse(&format!("r:{}", src_dir.display())).unwrap(),
+        ]),
+    );
+    let err = clone_iceberg_table(
+        &src_dir.to_string_lossy(),
+        None,
+        &read_only,
+        &dst_dir.to_string_lossy(),
+        &creds,
+        IcebergCloneRequest::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AccessDenied);
+    assert!(!dst_dir.exists());
+
     // Initial clone owned by `pipeline-a`.
     clone_iceberg_table(
         &src_dir.to_string_lossy(),
@@ -710,6 +729,88 @@ fn clone_directory_catalog_validates_spec_and_preserves_current_schema_evolution
     .unwrap();
     assert!(recloned.target_snapshot_id.is_some());
 
+    // A catalog source must publish its pin through the authoritative pointer.
+    let target = S3CasTableTarget {
+        warehouse: wh.to_string_lossy().into_owned(),
+        namespace: vec!["analytics".into()],
+        name: "dst_cat".into(),
+    };
+    let child = wh.join("child");
+    let location = dst_dir.to_string_lossy();
+    let snapshot = rep2.target_snapshot_id.unwrap();
+    clone_iceberg_table(
+        &location,
+        Some((&target).into()),
+        &creds,
+        &child.to_string_lossy(),
+        &creds,
+        IcebergCloneRequest {
+            selector: IcebergSnapshotSelector::SnapshotId(snapshot),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let origin = WriteOriginWire::Override;
+    let gc = goose_io::iceberg::expire_snapshots_catalog(
+        &location,
+        &target,
+        1,
+        Some(i64::MAX),
+        &creds,
+        &origin,
+    )
+    .unwrap();
+    assert_eq!(gc.snapshots_after, 2);
+    goose_io::iceberg::remove_orphan_files_catalog(
+        &location,
+        &target,
+        Some(0),
+        false,
+        &creds,
+        &origin,
+    )
+    .unwrap();
+    let uuid = IcebergTableMetadata::load_from_table_dir(&child)
+        .unwrap()
+        .table_uuid;
+    let pinned = catalog
+        .load_table(&target.namespace, &target.name)
+        .unwrap()
+        .unwrap();
+    let tag = &pinned.metadata.json()["refs"][format!("goose-clone-{uuid}")];
+    assert_eq!(tag["type"], "tag");
+    assert_eq!(tag["snapshot-id"], snapshot);
+
+    // Replacing a clone updates its active pin and preserves the prior snapshot under a history
+    // tag.
+    let next_snap = recloned.target_snapshot_id.unwrap();
+    clone_iceberg_table(
+        &location,
+        Some((&target).into()),
+        &creds,
+        &child.to_string_lossy(),
+        &creds,
+        IcebergCloneRequest {
+            selector: IcebergSnapshotSelector::SnapshotId(next_snap),
+            replace: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let repinned = catalog
+        .load_table(&target.namespace, &target.name)
+        .unwrap()
+        .unwrap();
+    let refs = &repinned.metadata.json()["refs"];
+    assert_eq!(
+        refs[format!("goose-clone-{uuid}")]["snapshot-id"],
+        next_snap
+    );
+    assert_eq!(
+        refs[format!("goose-clone-{uuid}-{snapshot}")]["snapshot-id"],
+        snapshot
+    );
+
     // Historical snapshot clone excludes future evolved schemas (validating via
     // TableMetadata::parse).
     let snap1 = IcebergTableMetadata::load_from_table_dir(&src_dir)
@@ -803,4 +904,103 @@ fn clone_directory_catalog_validates_spec_and_preserves_current_schema_evolution
     assert!(cleared.target_snapshot_id.is_some());
     assert_eq!(cleared.cloned_rows, 0);
     assert_eq!(count_rows(&non_empty_dst), 0);
+}
+
+#[test]
+fn remove_orphan_files_aborts_on_manifest_length_or_entry_count_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("corrupt_manifest");
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    IcebergTableWriter::write_table_v3(&table_dir, &schema, &[batch], None, 1024, &[]).unwrap();
+
+    // Plant an unreferenced file in data/ that must NOT be deleted when manifest validation fails.
+    let sentinel = table_dir.join("data").join("sentinel-keep.parquet");
+    std::fs::write(&sentinel, b"sentinel").unwrap();
+
+    let meta = IcebergTableMetadata::load_from_table_dir(&table_dir).unwrap();
+    let snap = meta.resolve_snapshot(None).unwrap().unwrap();
+    let ml_path = snap
+        .manifest_list
+        .strip_prefix("file://")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| table_dir.join(&snap.manifest_list));
+    let mut list = goose_io::iceberg::manifest::read_manifest_list(&ml_path).unwrap();
+    assert_eq!(list.len(), 1);
+    let mf_path = list[0]
+        .manifest_path
+        .strip_prefix("file://")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| table_dir.join(&list[0].manifest_path));
+    let orig_list_bytes = std::fs::read(&ml_path).unwrap();
+    let orig_mf_bytes = std::fs::read(&mf_path).unwrap();
+
+    // 1. Entry count mismatch (valid manifest length, but manifest list claims more entries).
+    list[0].added_files_count += 5;
+    goose_io::iceberg::manifest::write_manifest_list_with_meta(
+        &ml_path,
+        &list,
+        3,
+        snap.snapshot_id,
+        snap.parent_snapshot_id,
+        snap.sequence_number,
+    )
+    .unwrap();
+    let creds = StorageCredentials::default();
+    let loc = table_dir.to_string_lossy();
+    let err = goose_io::iceberg::remove_orphan_files_location(
+        &loc,
+        Some(0),
+        false,
+        &creds,
+        &WriteOriginWire::Override,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption, "{err}");
+    assert!(
+        sentinel.exists(),
+        "orphan cleanup must abort before deleting any file on manifest entry-count mismatch"
+    );
+
+    // 2. Restore manifest list, then inflate manifest file by 1 byte -> length mismatch must abort.
+    std::fs::write(&ml_path, &orig_list_bytes).unwrap();
+    let mut padded = orig_mf_bytes.clone();
+    padded.push(0u8);
+    std::fs::write(&mf_path, &padded).unwrap();
+    let len_err = goose_io::iceberg::remove_orphan_files_location(
+        &loc,
+        Some(0),
+        false,
+        &creds,
+        &WriteOriginWire::Override,
+    )
+    .unwrap_err();
+    assert_eq!(len_err.code, ErrorCode::DataCorruption, "{len_err}");
+    assert!(
+        sentinel.exists(),
+        "orphan cleanup must abort before deleting any file on manifest length mismatch"
+    );
+
+    // Restore original manifest bytes and confirm cleanup now works cleanly.
+    std::fs::write(&mf_path, &orig_mf_bytes).unwrap();
+    let report = goose_io::iceberg::remove_orphan_files_location(
+        &loc,
+        Some(0),
+        false,
+        &creds,
+        &WriteOriginWire::Override,
+    )
+    .unwrap();
+    assert_eq!(report.orphan_files_deleted, 1);
+    assert!(!sentinel.exists());
 }

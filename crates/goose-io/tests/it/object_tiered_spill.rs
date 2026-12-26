@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Barrier;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -39,6 +40,7 @@ use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
+use goose_vector::SinkRuntime;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
@@ -62,6 +64,7 @@ struct SimulatedStoreState {
 
 #[derive(Default)]
 struct SimulatedSpillBackend {
+    pause_next_upload: Mutex<Option<Arc<Barrier>>>,
     state: Arc<Mutex<SimulatedStoreState>>,
 }
 
@@ -173,6 +176,11 @@ impl RemoteSpillBackend for SimulatedSpillBackend {
         key: &str,
         _part_bytes: usize,
     ) -> exn::Result<Box<dyn RemoteSpillUpload>, IoError> {
+        let pause = self.pause_next_upload.lock().take();
+        if let Some(gate) = pause {
+            gate.wait();
+            gate.wait();
+        }
         let mut st = self.state.lock();
         st.active_uploads += 1;
         st.peak_active_uploads = st.peak_active_uploads.max(st.active_uploads);
@@ -659,7 +667,131 @@ fn opendal_file_uri_remote_and_tiered_spill_roundtrip() {
     assert_eq!(reader.read_batch(0).unwrap(), batch);
     assert_eq!(account.remote_live_bytes(), written);
 
-    drop(reader);
+    let key = reader.segment_keys()[0].to_owned();
+    let backend =
+        goose_io::OpenDalSpillBackend::open(&remote_uri, StorageCredentials::default()).unwrap();
+    goose_io::run_io(async move {
+        assert!(backend.delete_object(&key).is_err());
+        drop(reader);
+    });
+    assert_eq!(account.cleanup_pending_bytes(), written);
+    assert_eq!(runtime.upload_stats().pending_cleanup_objects, 1);
+    assert_eq!(runtime.reconcile_cleanup(), 1);
     assert_eq!(account.remote_live_bytes(), 0);
     assert_eq!(account.cleanup_pending_bytes(), 0);
+}
+
+#[test]
+fn host_retains_failed_io_thread_cleanup_after_runtime_drop() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _scope = host.enter();
+    let io = goose_io::IoGlobalContext::current();
+    let backend = SimulatedSpillBackend::new();
+    let account = io.spill_governor().open_query(None);
+    let remote = ObjectStoreSpillRuntime::with_backend(
+        "s3://sim-bucket/cleanup",
+        backend.clone(),
+        account.clone(),
+        Default::default(),
+        None,
+    );
+    let mut writer = remote.create_object_spill_file("cleanup").unwrap();
+    writer.write_wire_chunk(&[1; 1024]).unwrap();
+    let reader = writer.finish_object().unwrap();
+    backend.set_reject_deletes(true);
+    goose_io::run_io(async move { drop(reader) });
+    assert_eq!(remote.upload_stats().pending_cleanup_objects, 1);
+    assert_eq!(io.spill_governor().reconcile_cleanup(), 0);
+    drop(remote);
+    assert_eq!(account.cleanup_pending_bytes(), 1024);
+    assert_eq!(backend.object_keys().len(), 1);
+    backend.set_reject_deletes(false);
+    io.spill_governor().drain_cleanup();
+    assert!(backend.object_keys().is_empty());
+    assert_eq!(account.total_accounted_bytes(), 0);
+}
+
+#[test]
+fn query_cancellation_interrupts_both_upload_waits_before_the_holder_releases() {
+    for max_query_uploads in [1, 2] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let governor = SpillGovernor::default().with_query_quota(8192);
+        let budget =
+            goose_vector::ScanByteBudget::tracked_with_cancellation(None, Some(cancel.clone()));
+        let account = {
+            let _scope = budget.enter();
+            governor.open_query(None)
+        };
+        assert_ne!(account.query_id(), "anonymous");
+        assert_eq!(account.quota_bytes(), Some(8192));
+        let backend = SimulatedSpillBackend::new();
+        let gate = Arc::new(Barrier::new(2));
+        *backend.pause_next_upload.lock() = Some(gate.clone());
+        let remote = ObjectStoreSpillRuntime::with_backend(
+            "s3://sim-bucket/slots",
+            backend,
+            account.clone(),
+            SpillUploadPolicy {
+                part_bytes: 4096,
+                max_worker_uploads: 1,
+                max_query_uploads,
+                ..Default::default()
+            },
+            None,
+        );
+        std::thread::scope(|scope| {
+            let write = || {
+                let mut w = remote.create_object_spill_file("slots").unwrap();
+                w.write_wire_chunk(&[1; 4096]).unwrap_err().code
+            };
+            let holder = scope.spawn(write);
+            gate.wait();
+            let waiter = scope.spawn(write);
+            while remote.upload_stats().waiting_uploads == 0 {
+                std::thread::yield_now();
+            }
+            cancel.store(true, Ordering::Release);
+            let code = waiter.join().unwrap();
+            gate.wait();
+            assert_eq!(code, ErrorCode::Cancelled);
+            assert_eq!(holder.join().unwrap(), ErrorCode::Cancelled);
+        });
+        assert_eq!(remote.upload_stats().active_uploads, 0);
+        assert_eq!(account.total_accounted_bytes(), 0);
+    }
+}
+
+#[test]
+fn shared_provider_binds_quota_and_cancel_at_open() {
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let _scope = host.enter();
+    let governor = Arc::new(SpillGovernor::default().with_query_quota(32));
+    host.set_extension(Arc::new(
+        goose_io::IoGlobalContext::default().with_spill_governor(governor),
+    ));
+    let dir = TestDir::new("provider_spill");
+    let provider = goose_io::IoStorageProvider::default()
+        .with_remote_spill_uri(Some(format!("file://{}", dir.path().display())));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let budget =
+        goose_vector::ScanByteBudget::tracked_with_cancellation(None, Some(cancel.clone()));
+    budget.set_distributed_execution_id(42);
+    let runtime = {
+        let _scope = budget.enter();
+        provider.open_spill_runtime().unwrap().unwrap()
+    };
+    let mut writer = runtime.create_spill_file("scoped").unwrap();
+    let err = writer.write_wire_chunk(&[1; 33]).unwrap_err();
+    assert_eq!(err.code, ErrorCode::QuotaExceeded);
+    assert!(err.message.contains("default/42"));
+    cancel.store(true, Ordering::Release);
+    assert_eq!(
+        runtime.create_spill_file("late").err().unwrap().code,
+        ErrorCode::Cancelled
+    );
+    let next = provider.open_spill_runtime().unwrap().unwrap();
+    next.create_spill_file("fresh")
+        .unwrap()
+        .write_wire_chunk(&[1; 32])
+        .unwrap();
 }

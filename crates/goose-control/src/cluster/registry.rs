@@ -48,11 +48,14 @@ impl goose_exec::distributed::cluster::WorkerActivityObserver for ClusterState {
             return;
         }
         let mut workers = self.workers.write();
-        if let Some(entry) = workers.values_mut().find(|e| {
+        if let Some(entry) = workers.active.values_mut().find(|e| {
             e.rpc_addr == addr
                 && e.instance_id == instance
                 && instance != 0
-                && e.state == WorkerLifecycleState::Healthy
+                && (e.state == WorkerLifecycleState::Healthy
+                    || (e.state == WorkerLifecycleState::Offline
+                        && active == 0
+                        && e.active_tasks > 0))
                 && e.last_seen <= sampled_after
                 && e.drain_sample.is_none_or(|t| t <= sampled_after)
         }) {
@@ -118,11 +121,11 @@ impl ClusterState {
                 "Worker advertised zero physical slots"
             ));
         }
-        self.evict_stale_workers();
         let now = now_epoch_ms();
         let at = HeartbeatAt::now();
         let mut live = self.workers.write();
-        if let Some(worker) = live.get(&reg.worker_id) {
+        live.evict_stale(at.now_ns, self.stale_timeout());
+        if let Some(worker) = live.active.get(&reg.worker_id) {
             match worker.state {
                 WorkerLifecycleState::Draining if worker.instance_id == reg.instance_id => {
                     return Err(exn::Exn::new(ControlError::cas_conflict(
@@ -139,10 +142,9 @@ impl ClusterState {
                 _ => {}
             }
         }
-        let worker_id = reg.worker_id.clone();
         let entry =
             WorkerEntry::from_registration(reg, WorkerLifecycleState::Healthy, generation, now, at);
-        live.insert(worker_id, entry.clone());
+        let entry = live.register(entry)?;
         drop(live);
         goose_io::execution_log::event("worker_registered", || {
             serde_json::json!({
@@ -163,7 +165,7 @@ impl ClusterState {
         reason: &'static str,
     ) {
         let mut live = self.workers.write();
-        if let Some(entry) = live.get_mut(worker_id)
+        if let Some(entry) = live.active.get_mut(worker_id)
             && entry.generation == generation
             && entry.state != WorkerLifecycleState::Offline
         {
@@ -174,7 +176,7 @@ impl ClusterState {
     }
 
     pub(crate) fn registration_snapshot(&self, worker_id: &str) -> Option<WorkerEntry> {
-        self.workers.read().get(worker_id).cloned()
+        self.workers.read().active.get(worker_id).cloned()
     }
 
     pub(crate) fn start_worker_registration(
@@ -196,26 +198,35 @@ impl ClusterState {
                 "Worker advertised zero physical slots"
             ));
         }
-        self.evict_stale_workers();
         let now = now_epoch_ms();
         let at = HeartbeatAt::now();
         let mut live = self.workers.write();
-        let current = live.get(&reg.worker_id);
-        if current.map(|entry| entry.generation) != observed_generation {
+        // Compare the pre-probe snapshot before this registration retires stale entries.
+        if live
+            .active
+            .get(&reg.worker_id)
+            .map(|entry| entry.generation)
+            != observed_generation
+        {
             exn::bail!(ControlError::cas_conflict(
                 "Worker registration changed during join"
             ));
         }
-        if current.is_some_and(|worker| match worker.state {
-            WorkerLifecycleState::Draining => worker.instance_id == reg.instance_id,
-            WorkerLifecycleState::Offline => false,
-            _ => worker.rpc_addr != *rpc_addr,
-        }) {
+        live.evict_stale(at.now_ns, self.stale_timeout());
+        if live
+            .active
+            .get(&reg.worker_id)
+            .is_some_and(|worker| match worker.state {
+                WorkerLifecycleState::Draining => worker.instance_id == reg.instance_id,
+                WorkerLifecycleState::Offline => false,
+                _ => worker.rpc_addr != *rpc_addr,
+            })
+        {
             return Err(exn::Exn::new(ControlError::cas_conflict(
                 "Worker ID is already assigned to a different or draining worker",
             )));
         }
-        if live.values().any(|worker| {
+        if live.active.values().any(|worker| {
             worker.worker_id != reg.worker_id
                 && worker.rpc_addr == *rpc_addr
                 && worker.state != WorkerLifecycleState::Offline
@@ -224,12 +235,10 @@ impl ClusterState {
                 "RPC address is already assigned to another worker",
             )));
         }
-        let generation = self.worker_generation.fetch_add(1, Ordering::Relaxed);
-        let worker_id = reg.worker_id.clone();
+        let generation = self.next_worker_generation();
         let entry =
             WorkerEntry::from_registration(reg, WorkerLifecycleState::Joining, generation, now, at);
-        live.insert(worker_id, entry.clone());
-        Ok(entry)
+        live.register(entry)
     }
 
     pub(crate) fn finish_worker_registration(
@@ -240,6 +249,7 @@ impl ClusterState {
         let now_ms = now_epoch_ms();
         let mut live = self.workers.write();
         let entry = live
+            .active
             .get_mut(&worker.worker_id)
             .ok_or_else(|| ControlError::internal("Worker registration disappeared"))?;
         if entry.generation != worker.generation || entry.state != WorkerLifecycleState::Joining {
@@ -265,7 +275,7 @@ impl ClusterState {
 
     pub(crate) fn invalidate_worker(&self, worker: &WorkerEntry) -> bool {
         let mut live = self.workers.write();
-        if let Some(entry) = live.get_mut(&worker.worker_id)
+        if let Some(entry) = live.active.get_mut(&worker.worker_id)
             && entry.generation == worker.generation
             && !matches!(
                 entry.state,
@@ -284,6 +294,7 @@ impl ClusterState {
         let timeout = self.stale_timeout();
         let mut workers = self.workers.write();
         let entries = workers
+            .active
             .values_mut()
             .filter_map(|entry| {
                 if entry.state != WorkerLifecycleState::Healthy
@@ -378,7 +389,7 @@ impl ClusterState {
         let worker_id = hb.worker_id;
         let timeout = self.stale_timeout();
         let mut guard = self.workers.write();
-        let entry = guard.get_mut(worker_id).ok_or_else(|| {
+        let entry = guard.active.get_mut(worker_id).ok_or_else(|| {
             ControlError::not_found(format!("Worker '{worker_id}' is not registered"))
         })?;
         if hb
@@ -394,6 +405,10 @@ impl ClusterState {
             entry.mark_offline("heartbeat_timeout");
         }
         if entry.state == WorkerLifecycleState::Offline {
+            // A final, generation-fenced load report can confirm drain, but cannot renew liveness.
+            if hb.generation.is_some() && hb.active_tasks == 0 {
+                entry.active_tasks = 0;
+            }
             return Err(ControlError::not_found(format!(
                 "Worker '{worker_id}' registration is stale and must re-register"
             ))
@@ -419,7 +434,7 @@ impl ClusterState {
 
     pub fn set_worker_memory_budget(&self, worker_id: &str, bytes: Option<u64>) -> bool {
         let mut live = self.workers.write();
-        let Some(entry) = live.get_mut(worker_id) else {
+        let Some(entry) = live.active.get_mut(worker_id) else {
             return false;
         };
         entry.memory_budget_bytes = bytes;
@@ -433,7 +448,7 @@ impl ClusterState {
         &self,
     ) -> goose_exec::metrics::shuffle::ShuffleReservoirMetricsSnapshot {
         let mut total = goose_exec::metrics::shuffle::ShuffleReservoirMetricsSnapshot::default();
-        for w in self.workers.read().values() {
+        for w in self.workers.read().active.values() {
             if w.state != WorkerLifecycleState::Offline
                 && let Some(snap) = w.shuffle_reservoir
             {
@@ -455,9 +470,20 @@ impl ClusterState {
         let timeout = self.stale_timeout();
         let now_ns = monotonic_now_ns();
         let mut guard = self.workers.write();
-        let entry = guard.get_mut(worker_id).ok_or_else(|| {
-            ControlError::not_found(format!("Worker '{worker_id}' is not registered"))
-        })?;
+        let Some(entry) = guard.active.get_mut(worker_id) else {
+            if guard
+                .retired
+                .get(worker_id)
+                .is_some_and(|w| generation.is_none_or(|g| g == w.generation))
+            {
+                exn::bail!(ControlError::conflict(format!(
+                    "Worker '{worker_id}' is offline and must re-register"
+                )));
+            }
+            exn::bail!(ControlError::not_found(format!(
+                "Worker '{worker_id}' is not registered"
+            )));
+        };
         if generation.is_some_and(|generation| generation != entry.generation) {
             return Err(exn::Exn::new(ControlError::not_found(format!(
                 "Worker '{worker_id}' registration changed"
@@ -508,9 +534,20 @@ impl ClusterState {
         let timeout = self.stale_timeout();
         let now_ns = monotonic_now_ns();
         let mut guard = self.workers.write();
-        let entry = guard.get_mut(worker_id).ok_or_else(|| {
-            ControlError::not_found(format!("Worker '{worker_id}' is not registered"))
-        })?;
+        let Some(entry) = guard.active.get_mut(worker_id) else {
+            if guard
+                .retired
+                .get(worker_id)
+                .is_some_and(|w| generation.is_none_or(|g| g == w.generation))
+            {
+                exn::bail!(ControlError::conflict(format!(
+                    "Worker '{worker_id}' is offline and must re-register"
+                )));
+            }
+            exn::bail!(ControlError::not_found(format!(
+                "Worker '{worker_id}' is not registered"
+            )));
+        };
         if generation.is_some_and(|generation| generation != entry.generation) {
             return Err(exn::Exn::new(ControlError::not_found(format!(
                 "Worker '{worker_id}' registration changed"
@@ -562,44 +599,33 @@ impl ClusterState {
     }
 
     fn evict_stale_workers_at(&self, now_ns: u64) -> usize {
-        let timeout = self.stale_timeout();
-        let mut evicted = 0usize;
-        let mut guard = self.workers.write();
-        for entry in guard.values_mut() {
-            if entry.stale_at(now_ns, timeout) {
-                entry.mark_offline("heartbeat_timeout");
-                evicted += 1;
-            }
-        }
-        evicted
+        self.workers
+            .write()
+            .evict_stale(now_ns, self.stale_timeout())
     }
 
     pub(super) fn stale_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.stale_timeout_ms.load(Ordering::Relaxed))
     }
 
-    fn effective_worker(mut entry: WorkerEntry, timeout: std::time::Duration) -> WorkerEntry {
-        if entry.stale_at(monotonic_now_ns(), timeout) {
-            entry.state = WorkerLifecycleState::Offline;
-            entry.offline_reason = Some("heartbeat_timeout");
-        }
-        entry
+    pub(crate) fn active_workers(&self) -> Vec<WorkerEntry> {
+        self.workers.read().active_snapshot(self.stale_timeout())
     }
 
     pub fn list_workers(&self) -> Vec<WorkerEntry> {
-        let timeout = self.stale_timeout();
-        self.workers
-            .read()
-            .values()
-            .cloned()
-            .map(|entry| Self::effective_worker(entry, timeout))
-            .collect()
+        let workers = self.workers.read();
+        let mut snapshot = workers.active_snapshot(self.stale_timeout());
+        snapshot.extend(workers.retired.values().cloned());
+        drop(workers);
+        snapshot.sort_unstable_by(|a, b| a.worker_id.cmp(&b.worker_id));
+        snapshot
     }
 
     pub fn healthy_workers(&self) -> Vec<WorkerEntry> {
         let timeout = self.stale_timeout();
         self.workers
             .read()
+            .active
             .values()
             .filter(|w| {
                 w.state == WorkerLifecycleState::Healthy
@@ -635,6 +661,7 @@ impl ClusterState {
             http_addr,
             cpu_cores: capacity.0,
             slot_capacity: capacity.1,
+            memory_budget_bytes: None,
             instance_id,
             build: super::types::WorkerBuildInfo::current(),
             transport: WorkerTransport::Direct {
@@ -653,6 +680,10 @@ impl ClusterState {
 
     pub fn invalidate_worker_for_test(&self, worker: &WorkerEntry) -> bool {
         self.invalidate_worker(worker)
+    }
+
+    pub fn lease_warm_workers_for_test(&self) -> impl Drop + '_ {
+        self.lease_warm_workers()
     }
 
     pub fn rpc_auth_for_test(&self) -> Option<goose_exec::distributed::transport::RpcAuthToken> {

@@ -18,9 +18,19 @@
 //! Set `GOOSE_FUZZ_SMOKE_SEED` to explore another mutation stream and `GOOSE_FUZZ_SMOKE_CASES`
 //! to override the per-target case count; a failure prints the case number and input bytes.
 
+use goose_io::GooseWriteOptions;
+use goose_io::goose_format::file::GooseFileView;
+use goose_io::goose_format::file::GooseFileWriter;
+use goose_io::goose_format::paged::PageIndex;
+use goose_ir::DataType;
+use goose_ir::Field;
 use goose_ir::GlobalContext;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
 use goose_test_utils::fuzz;
 use goose_test_utils::fuzz::goose_file::Depth;
+use goose_vector::RowVector;
+use goose_vector::Vector;
 
 fn setting(key: &str, default: u64) -> u64 {
     GlobalContext::global().env_var(key).map_or(default, |s| {
@@ -29,15 +39,77 @@ fn setting(key: &str, default: u64) -> u64 {
     })
 }
 
-fn run(target: u64, default_cases: u64, corpus: &[Vec<u8>], fuzz_once: impl FnMut(&[u8])) {
+fn settings(target: u64, default_cases: u64) -> (u64, usize) {
     let seed = setting("GOOSE_FUZZ_SMOKE_SEED", 0x600D_F00D) ^ target;
     let cases = setting("GOOSE_FUZZ_SMOKE_CASES", default_cases);
-    fuzz::smoke(seed, cases as usize, corpus, fuzz_once);
+    (seed, cases as usize)
+}
+
+fn run(target: u64, default_cases: u64, corpus: &[Vec<u8>], fuzz_once: impl FnMut(&[u8])) {
+    let (seed, cases) = settings(target, default_cases);
+    fuzz::smoke(seed, cases, corpus, fuzz_once);
+}
+
+#[test]
+fn iceberg_v3_survives_mutations() {
+    let (seed, cases) = settings(6, 100);
+    fuzz::iceberg_parquet::iceberg_v3(seed, cases);
+}
+
+#[test]
+fn parquet_page_indexes_survive_mutations() {
+    let (seed, cases) = settings(7, 200);
+    fuzz::iceberg_parquet::parquet_page_indexes(seed, cases);
 }
 
 #[test]
 fn variant_decoding_survives_mutations() {
     run(1, 2000, &fuzz::variant::corpus(), fuzz::variant::fuzz_once);
+}
+
+#[test]
+fn goose_page_resealing_reaches_sub_block_decoder() {
+    let schema = Schema::new(vec![Field::new("blob", DataType::Binary, false)]);
+    let values = [0, 1].map(|byte| ScalarValue::Binary(vec![byte; 600_000]));
+    let column = Vector::from_scalars(&DataType::Binary, &values).unwrap();
+    let batch = RowVector::new(schema.into(), vec![column]).unwrap();
+    let options = GooseWriteOptions {
+        compression: Some("none".into()),
+        ..Default::default()
+    };
+    let mut writer = GooseFileWriter::new_stream(
+        Vec::new(),
+        &batch.schema,
+        options,
+        vec![],
+        Default::default(),
+    )
+    .unwrap();
+    writer.write_batch(&batch).unwrap();
+    let (mut bytes, _) = writer.finish().unwrap();
+    let view = GooseFileView::open_bytes(&bytes).unwrap();
+    let chunk = view
+        .stripe(0)
+        .unwrap()
+        .column(0)
+        .unwrap()
+        .paged_meta()
+        .unwrap();
+    let start = chunk.page_index.offset as usize;
+    let index = PageIndex::decode(
+        &bytes[start..start + chunk.page_index.compressed_len as usize],
+        chunk.page_count,
+        chunk.data_len,
+    )
+    .unwrap();
+    let page = &index.pages[0];
+    assert_eq!(page.sub_blocks().len(), 2);
+    // A payload edit needs both the page and the second sub-block CRC repaired.
+    bytes[(chunk.data_offset + chunk.data_len) as usize - 1] ^= 1;
+    assert_eq!(fuzz::goose_file::decode_depth(&bytes), Depth::Scanned);
+    // Invalid PGI1 magic still permits planning, but no morsel can decode.
+    bytes[start] ^= 1;
+    assert_eq!(fuzz::goose_file::decode_depth(&bytes), Depth::Opened);
 }
 
 #[test]
@@ -166,6 +238,8 @@ fn http_seed_requests() -> Vec<Vec<u8>> {
     [
         "GET /api/v1/jobs?limit=5&q=%41+b HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
         "POST /api/v1/jobs HTTP/1.1\r\nHost: [::1]:9000\r\nAuthorization: Bearer t\r\nContent-Length: 11\r\n\r\n{\"sql\":\"1\"}",
+        "POST /api/v1/uploads HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc",
+        "POST /api/v1/uploads HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
         "PUT /a%2Fb HTTP/1.0\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
         "DELETE /metrics HTTP/1.1\r\nHost: goose.internal.\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nok",
     ]

@@ -60,6 +60,9 @@ use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::reader::deletes::PartitionBucketKey;
+use crate::iceberg::reader::deletes::partition_bucket_key;
+use crate::iceberg::reader::pos_delete_applies;
 use crate::iceberg::writer::ParquetFooterStats;
 use crate::iceberg::writer::compute_data_file_stats;
 use crate::iceberg::writer::move_file;
@@ -651,8 +654,8 @@ fn commit_data_compaction_once(
 }
 
 /// Checks that planned outputs can replace their inputs in a table that moved past the planned
-/// snapshot. The inputs must still be live, and no newer delete may apply to them: the outputs
-/// contain the rows it removed.
+/// snapshot. A replacement can restore old files and remove deletes without advancing their
+/// data sequence numbers. Compare both inventories, including individual blobs in a Puffin file.
 fn check_compaction_rebase(
     plan: &DataCompactionPlan,
     backend: &CompactBackend,
@@ -678,24 +681,99 @@ fn check_compaction_rebase(
     else {
         exn::bail!(conflict("the planned snapshot expired"));
     };
-    let new_deletes: Vec<TrackedManifestEntry> = loaded
-        .deletes
+    let key = |path: &str| backend.file_key(&metadata.location, path);
+    if metadata.current_snapshot_id == Some(base.snapshot_id) {
+        return Ok(loaded
+            .data
+            .iter()
+            .map(|d| key(&d.entry.data_file.file_path))
+            .collect());
+    }
+    let planned = backend.load_snapshot_entries(metadata, base)?;
+    let original: HashMap<_, _> = planned
+        .data
         .iter()
-        .filter(|delete| delete.effective_seq > base.sequence_number)
-        .cloned()
+        .map(|d| (key(&d.entry.data_file.file_path), d))
         .collect();
+    #[derive(PartialEq, Eq, Hash)]
+    enum Scope {
+        Global,
+        Spec(i32),
+        Partition(PartitionBucketKey),
+        File(FileRefKey),
+    }
     let specs = partition_specs_map(metadata);
+    let inventory = |entries: &LoadedSnapshotEntries| {
+        entries
+            .deletes
+            .iter()
+            .filter_map(|d| {
+                let file = &d.entry.data_file;
+                let scope = match (file.content, &file.referenced_data_file) {
+                    (1, Some(path)) => {
+                        let path = key(path);
+                        let data = original.get(&path)?;
+                        if !pos_delete_applies(&d.as_tracked_file(), &data.as_tracked_file()) {
+                            return None;
+                        }
+                        Scope::File(path)
+                    }
+                    (1, None) if d.legacy_mixed_manifest => Scope::Spec(d.spec_id),
+                    (2, _)
+                        if specs.get(&d.spec_id).is_none_or(|s| {
+                            s.fields
+                                .iter()
+                                .all(|f| f.transform.eq_ignore_ascii_case("void"))
+                        }) =>
+                    {
+                        Scope::Global
+                    }
+                    _ => Scope::Partition(partition_bucket_key(d.spec_id, &file.partition)),
+                };
+                let blob = (
+                    key(&file.file_path),
+                    file.content_offset,
+                    file.content_size_in_bytes,
+                    file.record_count,
+                    file.content,
+                    file.equality_ids.clone(),
+                );
+                // Equality deletes apply strictly to older data. Position deletes include peers.
+                let cutoff = d.effective_seq.saturating_sub(i64::from(file.content == 2));
+                Some((blob, scope, cutoff))
+            })
+            .collect::<HashSet<_>>()
+    };
+    let before = inventory(&planned);
+    let after = inventory(loaded);
+    // The union of changed deletes in each scope covers all sequences up to its largest cutoff.
+    let mut changed = HashMap::new();
+    for (_, scope, cutoff) in before.symmetric_difference(&after) {
+        let limit = changed.entry(scope).or_insert(*cutoff);
+        *limit = (*limit).max(*cutoff);
+    }
     let mut live = HashSet::new();
     for file in &loaded.data {
-        if file.effective_seq <= base.sequence_number
-            && !backend.data_file_has_applicable_deletes(
-                &metadata.location,
-                file,
-                &new_deletes,
-                &specs,
-            )
+        let data = &file.entry.data_file;
+        let path = key(&data.file_path);
+        let Some(prev) = original.get(&path) else {
+            continue;
+        };
+        let partition = partition_bucket_key(file.spec_id, &data.partition);
+        let seq = file.effective_seq;
+        if seq == prev.effective_seq
+            && file.entry.first_row_id == prev.entry.first_row_id
+            && partition == partition_bucket_key(prev.spec_id, &prev.entry.data_file.partition)
+            && [
+                Scope::Global,
+                Scope::Spec(file.spec_id),
+                Scope::Partition(partition),
+                Scope::File(path.clone()),
+            ]
+            .iter()
+            .all(|scope| changed.get(scope).is_none_or(|limit| seq > *limit))
         {
-            live.insert(backend.file_key(&metadata.location, &file.entry.data_file.file_path));
+            live.insert(path);
         }
     }
     Ok(live)

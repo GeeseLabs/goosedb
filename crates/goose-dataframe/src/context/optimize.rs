@@ -337,11 +337,26 @@ impl SessionContext {
         options: ContextOptions,
         schema: Schema,
     ) -> exn::Result<SqlOutput, DataFrameError> {
+        let cancel = self.cancel_flag.as_deref();
+        if maintenance_cancelled(cancel) {
+            exn::bail!(DataFrameError::new(
+                goose_ir::ErrorCode::Cancelled,
+                "OPTIMIZE cancelled"
+            ));
+        }
         let mut options = OptimizeOptions::from_sql(options)?;
         options.data_config.write_origin = self.write_origin.clone();
         let target = self.resolve_optimize_location(kind, target.as_ref())?;
-        let result = execute_optimize_target(&target, &options, &[], self.config.num_drivers);
-        if !options.dry_run {
+        let mut committed = false;
+        let result = execute_optimize_target_with_cancel(
+            &target,
+            &options,
+            &[],
+            self.config.num_drivers,
+            cancel,
+            &mut committed,
+        );
+        if !options.dry_run && (committed || result.is_ok()) {
             let refresh = self.refresh_optimized_target(&target);
             self.clear_adhoc_sources();
             if result.is_ok() {
@@ -411,23 +426,6 @@ pub fn optimize_output(
     )
 }
 
-/// Runs maintenance with local compute threads or the supplied worker addresses.
-fn execute_optimize_target(
-    target: &OptimizeLocation,
-    options: &OptimizeOptions,
-    worker_addrs: &[String],
-    local_threads: usize,
-) -> exn::Result<MaintenanceCounts, DataFrameError> {
-    execute_optimize_target_with_cancel(
-        target,
-        options,
-        worker_addrs,
-        local_threads,
-        None,
-        &mut false,
-    )
-}
-
 pub fn execute_optimize_target_with_cancel(
     target: &OptimizeLocation,
     options: &OptimizeOptions,
@@ -494,12 +492,18 @@ pub fn execute_optimize_target_with_cancel(
         orphan_cutoff_ms(age, origin).map_err(io)?;
     }
     if options.data {
+        if maintenance_cancelled(cancel) {
+            return cancelled_maintenance(counts);
+        }
         let plan = if let Some(table) = catalog {
             plan_data_compaction_catalog(location, table, &options.data_config, creds)
                 .map_err(io)?
         } else {
             plan_data_compaction_location(location, &options.data_config, creds).map_err(io)?
         };
+        if maintenance_cancelled(cancel) {
+            return cancelled_maintenance(counts);
+        }
         counts.files_before =
             (plan.total_data_files_before + plan.total_delete_files_before) as u64;
         counts.files_after = counts.files_before;
@@ -682,6 +686,9 @@ fn execute_data_compaction_with_cancel(
     };
     let mut leases = Vec::new();
     for (idx, addr) in worker_addrs.iter().enumerate() {
+        if maintenance_cancelled(cancel) {
+            exn::bail!(DistributedError::cancelled("OPTIMIZE cancelled"));
+        }
         let WireMessage::Pong { cpu_cores, .. } = send_rpc(addr, &WireMessage::ping())? else {
             exn::bail!(DistributedError::transport("Compaction worker unavailable"));
         };
@@ -773,7 +780,13 @@ fn execute_data_compaction_with_cancel(
         let (tx, rx) = mpsc::sync_channel(width);
         let produce = &produce;
         if leases.is_empty() {
-            let budget = goose_vector::ScanByteBudget::current().with_cancellation(stopped.clone());
+            // Keep the caller's live flag for in-group read checkpoints. For
+            // borrowed flags the receiver relays cancellation through stopped.
+            let mut budget = goose_vector::ScanByteBudget::current();
+            if !matches!((cancel, budget.read_cancellation()), (Some(a), Some(b)) if std::ptr::eq(a, b))
+            {
+                budget = budget.with_cancellation(stopped.clone());
+            }
             let pool = &pool;
             spawn_rpc(scope, move || {
                 let _guard = budget.enter();
@@ -803,11 +816,14 @@ fn execute_data_compaction_with_cancel(
                 if maintenance_cancelled(cancel) {
                     exn::bail!(DistributedError::cancelled("OPTIMIZE cancelled"));
                 }
-                let (idx, outcome, cleanup) = match rx.recv_timeout(Duration::from_millis(50)) {
+                let (idx, outcome, cleanup) = match rx.recv_timeout(Duration::from_millis(5)) {
                     Ok(result) => result,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(_) => exn::bail!(DistributedError::cancelled("Compaction interrupted")),
                 };
+                if maintenance_cancelled(cancel) {
+                    exn::bail!(DistributedError::cancelled("OPTIMIZE cancelled"));
+                }
                 let outcome = outcome?;
                 if !worker_addrs.is_empty() {
                     used.insert(outcome.worker_id);
@@ -825,10 +841,10 @@ fn execute_data_compaction_with_cancel(
                 {
                     continue;
                 }
+                let completed = std::mem::take(&mut outcomes);
                 if maintenance_cancelled(cancel) {
                     exn::bail!(DistributedError::cancelled("OPTIMIZE cancelled"));
                 }
-                let completed = std::mem::take(&mut outcomes);
                 let report = if let Some(table) = &target.catalog {
                     commit_data_compaction_catalog(&batch, table, completed, credentials)
                 } else {

@@ -25,7 +25,6 @@ use goose_control::AuthState;
 use goose_control::BearerToken;
 use goose_control::ControlError;
 use goose_control::ControlPlane;
-use goose_control::OptimizeOptions;
 use goose_io::workspace::TrustPosture as WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
 
@@ -228,7 +227,17 @@ pub(crate) async fn reload_workspace_blocking(
         .map_err(CliError::from_control)
 }
 
-fn serve_sleep(duration: Duration) -> tokio::time::Sleep {
+pub(super) async fn reconcile_shutdown_blocking() -> exn::Result<(), CliError> {
+    let host = goose_ir::GlobalContext::current();
+    tokio::task::spawn_blocking(move || {
+        let _host = host.enter();
+        crate::platform::reconcile_shutdown();
+    })
+    .await
+    .map_err(|e| CliError::internal(format!("Spill cleanup failed: {e}")).into())
+}
+
+pub(super) fn serve_sleep(duration: Duration) -> tokio::time::Sleep {
     tokio::time::sleep(duration)
 }
 
@@ -244,38 +253,10 @@ pub(super) fn spawn_auto_compact(
                 biased;
                 _ = watch.shutdown_requested() => break,
                 _ = serve_sleep(interval) => {
-                    if control.cluster.active_queries() > 0 {
-                        continue;
+                    if control.is_draining() {
+                        break;
                     }
-                    let ctrl = control.clone();
-                    let compact = tokio::task::spawn_blocking(move || {
-                        for rec in ctrl.catalog_view().tables {
-                            if !matches!(
-                                rec.kind,
-                                goose_control::TableKind::Iceberg
-                            ) || rec.pinned_snapshot_id().is_some()
-                            {
-                                continue;
-                            }
-                            if ctrl.cluster.active_queries() > 0 {
-                                break;
-                            }
-                            if let Ok(rep) = ctrl.catalog_maintenance(&rec.name)
-                                && rep.compaction_recommended
-                                && let Err(e) = ctrl.optimize_table(
-                                    &rec.name,
-                                    &OptimizeOptions::default(),
-                                )
-                            {
-                                log::warn!(
-                                    "Auto-compact skipped for '{}': {e}",
-                                    rec.name
-                                );
-                            }
-                        }
-                    })
-                    .await;
-                    if let Err(error) = compact {
+                    if let Err(error) = control.auto_compact_if_idle().await && !control.is_draining() {
                         log::warn!("Auto-compact task failed: {error}");
                     }
                 }
@@ -310,19 +291,10 @@ pub(crate) fn spawn_reloader_task(
     shutdown: async_shutdown::ShutdownWatch,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let source = control.workspace_source();
-        let watch_active =
-            watch_spec.enabled && (source.is_some() || !watch_spec.extra_paths.is_empty());
+        let watch_active = watch_spec.enabled
+            && (control.workspace_source().is_some() || !watch_spec.extra_paths.is_empty());
         if watch_spec.enabled && !watch_active {
             log::warn!("--watch enabled, but no workspace or configuration file is attached");
-        }
-        let remote = control.has_remote_workspace();
-        if watch_active
-            && let Some(src) = source
-            && !remote
-            && let Ok(goose_control::WorkspaceLoad::Loaded(doc)) = src.load_if_changed(None)
-        {
-            control.set_workspace_etag(doc.etag);
         }
         let mut last_extra = if watch_active {
             extra_files_fingerprint(&watch_spec.extra_paths)
@@ -376,7 +348,11 @@ pub(crate) fn spawn_reloader_task(
                 last_extra = next;
             }
             let elapsed = Duration::from_nanos(now.saturating_sub(last_poll));
-            if poll && (source.is_none() || (remote && elapsed < REMOTE_POLL_INTERVAL)) {
+            if poll
+                && control
+                    .workspace_source()
+                    .is_none_or(|src| src.local_path().is_none() && elapsed < REMOTE_POLL_INTERVAL)
+            {
                 continue;
             }
             last_poll = now;
@@ -467,29 +443,34 @@ fn extract_workspace_memory_limit(
 // Memory is a server execution setting. Extract it from the root TOML
 // document, then let the workspace loader resolve includes, paths and profiles.
 pub(super) async fn serve_workspace(
-    remote: Option<&str>,
-    location: Option<&str>,
+    snapshot: Option<(&Arc<dyn goose_control::WorkspaceSource>, &str)>,
     args: &ServeArgs,
     file_memory_limit: Option<ByteSize>,
 ) -> exn::Result<(WorkspaceSpec, Option<usize>), CliError> {
-    let loaded = workspace::load_server(location, args.profile.as_deref(), remote).await;
+    let profile = args.profile.as_deref();
+    let posture = WorkspacePosture::TrustedHost;
+    let local = snapshot.and_then(|(src, text)| src.local_path().map(|path| (path, text)));
+    let Some((path, source)) = local else {
+        let remote = snapshot.map(|(_, text)| text);
+        return Ok((workspace::load_server(None, profile, remote).await?, None));
+    };
+    let selected = workspace::profile(profile);
+    let _context = goose_ir::GlobalContext::builder_from_host()
+        .host_file(path, source)
+        .build()
+        .enter();
+    let loaded = workspace::parse_local_file(path, selected.as_deref(), posture);
     let error = match loaded {
         Ok(spec) => return Ok((spec, None)),
         Err(error) => error,
     };
-    let Some(local) = location.filter(|uri| remote.is_none() && !goose_io::is_remote_uri(uri))
-    else {
-        return Err(error);
-    };
-    let path = goose_io::local_path_from_location(local).map_err(CliError::from_io)?;
     if !matches!(
-        goose_io::workspace::WorkspaceFormat::from_path(&path),
+        goose_io::workspace::WorkspaceFormat::from_path(path),
         Ok(goose_io::workspace::WorkspaceFormat::Toml)
     ) {
         return Err(error);
     }
-    let source = workspace::read_local_script(&path)?;
-    extract_workspace_memory_limit(&source, &path, args, file_memory_limit, error)
+    extract_workspace_memory_limit(source, path, args, file_memory_limit, error)
 }
 
 fn parse_serve_workspace_text(
@@ -607,17 +588,24 @@ pub(super) fn attach_reloader(
         })
     }));
 
-    control.with_workspace_reloader(Arc::new(move |remote| {
+    control.with_server_reloader(Arc::new(move |snapshot| {
         let load = || -> exn::Result<_, CliError> {
             let reloaded = load_serve_reload_config(&args, dev_secret.as_deref())?;
-            let path = workspace::location(
-                args.workspace.clone(),
-                reloaded.file.server.workspace,
-                false,
-            )?;
+            let binding = if snapshot.is_none() {
+                let path = workspace::location(
+                    args.workspace.clone(),
+                    reloaded.file.server.workspace,
+                    false,
+                )?;
+                runtime.block_on(workspace::ServerWorkspace::open(
+                    path.as_deref(),
+                    startup_snapshot.read_only,
+                ))?
+            } else {
+                workspace::ServerWorkspace::default()
+            };
             let (spec, memory) = runtime.block_on(serve_workspace(
-                remote,
-                path.as_deref(),
+                snapshot.or_else(|| binding.snapshot()),
                 &args,
                 reloaded.file.execution.memory_limit,
             ))?;
@@ -629,9 +617,10 @@ pub(super) fn attach_reloader(
                 reloaded.auth,
                 reloaded.access,
                 restart_required_fields,
+                binding,
             ))
         };
-        let (spec, memory, auth, access, restart_required_fields) = load().map_err(|error| {
+        let (spec, memory, auth, access, fields, binding) = load().map_err(|error| {
             let detail = goose_io::redact_uri_in_text(&error.message);
             log::warn!(
                 "Server configuration reload rejected ({}): {detail}",
@@ -639,11 +628,12 @@ pub(super) fn attach_reloader(
             );
             ControlError::invalid_request(format!("Cannot reload server configuration: {detail}"))
         })?;
+        let source = snapshot.map(|(src, _)| src.clone()).or(binding.source);
         target
             .workspace_loader(memory)
-            .reload_server(warehouse.as_deref(), &spec, auth, access)
+            .reload_server_with_source(warehouse.as_deref(), &spec, auth, access, source)
             .map(|mut summary| {
-                summary.restart_required_fields = restart_required_fields;
+                summary.restart_required_fields = fields;
                 if let Some(warning) = format_restart_warning(&summary.restart_required_fields) {
                     summary.warnings.push(warning);
                 }
@@ -665,6 +655,7 @@ pub(super) fn attach_reloader(
                     })
                 });
             })
+            .map(|summary| (summary, binding.document))
             .map_err(|error| {
                 let detail = goose_io::redact_uri_in_text(&error.message);
                 log::warn!("Server reload rejected ({}): {detail}", error.code);

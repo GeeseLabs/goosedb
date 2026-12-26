@@ -64,6 +64,7 @@ pub(super) struct RebaseContext {
     pub(super) base_snapshot_id: i64,
     pub(super) base_seq: i64,
     pub(super) intervening_snaps: HashSet<i64>,
+    pub(super) intervening_ordered: Vec<i64>,
     pub(super) allow_intervening_deletes: bool,
     pub(super) all_intervening_pure_replace: bool,
 }
@@ -123,14 +124,17 @@ pub(super) fn validate_dml_rebase_chain(
     }
 
     let mut intervening = HashSet::new();
+    let mut intervening_ordered = Vec::new();
     let mut all_intervening_pure_replace = true;
     let mut cursor = Some(current_id);
     while let Some(snap_id) = cursor {
         if snap_id == base_snapshot_id {
+            intervening_ordered.reverse();
             return Ok(RebaseContext {
                 base_snapshot_id,
                 base_seq: base_snap.sequence_number,
                 intervening_snaps: intervening,
+                intervening_ordered,
                 allow_intervening_deletes: policy == DmlConflictPolicy::Disjoint,
                 all_intervening_pure_replace,
             });
@@ -140,6 +144,7 @@ pub(super) fn validate_dml_rebase_chain(
                 "Iceberg DML conflict: cyclic snapshot lineage at {snap_id}"
             )));
         }
+        intervening_ordered.push(snap_id);
         let Some(snap) = metadata.snapshots.iter().find(|s| s.snapshot_id == snap_id) else {
             exn::bail!(IoError::cas_conflict(format!(
                 "Iceberg DML conflict: ancestor snapshot {snap_id} missing from metadata"
@@ -303,4 +308,133 @@ pub(super) fn validate_dml_rebase_disjointness(
     }
 
     Ok(())
+}
+
+/// Proves that every missing targeted data file was live in `base_snapshot_id`, was never
+/// removed or targeted by any intervening non-replace (`delete` / `overwrite`) snapshot, and
+/// was replaced solely by pure-physical `replace` (`OPTIMIZE`) compaction, while any remaining
+/// still-live targeted data files also satisfy disjointness.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors validate_dml_rebase_disjointness inputs plus the missing target key set"
+)]
+pub(super) fn missing_targets_replaced_solely_by_pure_replace(
+    ctx: &RebaseContext,
+    metadata: &IcebergTableMetadata,
+    backend: &CompactBackend,
+    base_uri: &str,
+    loaded: &LoadedSnapshotEntries,
+    requested_by_key: &HashMap<FileRefKey, RoaringTreemap>,
+    missing_keys: &[FileRefKey],
+    partition_specs: &HashMap<i32, PartitionSpec>,
+) -> exn::Result<bool, IoError> {
+    if missing_keys.is_empty() {
+        return Ok(false);
+    }
+    let Some(base_snap) = metadata
+        .snapshots
+        .iter()
+        .find(|s| s.snapshot_id == ctx.base_snapshot_id)
+    else {
+        return Ok(false);
+    };
+    let base_entries = backend.load_snapshot_entries(metadata, base_snap)?;
+    let mut base_missing: HashMap<FileRefKey, TrackedManifestEntry> =
+        HashMap::with_capacity(missing_keys.len());
+    let missing_set: HashSet<&FileRefKey> = missing_keys.iter().collect();
+    for data in base_entries.data {
+        let key = backend.file_key(base_uri, &data.entry.data_file.file_path);
+        if missing_set.contains(&key) {
+            base_missing.insert(key, data);
+        }
+    }
+    if base_missing.len() != missing_set.len() {
+        return Ok(false);
+    }
+
+    if !ctx.all_intervening_pure_replace {
+        let snap_by_id: HashMap<i64, &IcebergSnapshot> = metadata
+            .snapshots
+            .iter()
+            .map(|s| (s.snapshot_id, s))
+            .collect();
+        let mut still_live: HashSet<FileRefKey> = missing_keys.iter().cloned().collect();
+        let mut saw_pure_replace = false;
+        for &snap_id in &ctx.intervening_ordered {
+            let Some(&snap) = snap_by_id.get(&snap_id) else {
+                return Ok(false);
+            };
+            if is_pure_append(snap) {
+                continue;
+            }
+            let snap_entries = backend.load_snapshot_entries(metadata, snap)?;
+            let snap_live: HashSet<FileRefKey> = snap_entries
+                .data
+                .iter()
+                .map(|d| backend.file_key(base_uri, &d.entry.data_file.file_path))
+                .collect();
+            let removed_here: Vec<FileRefKey> = still_live
+                .iter()
+                .filter(|k| !snap_live.contains(*k))
+                .cloned()
+                .collect();
+            if is_pure_replace(snap) {
+                if !removed_here.is_empty() {
+                    saw_pure_replace = true;
+                    for k in removed_here {
+                        still_live.remove(&k);
+                    }
+                }
+                continue;
+            }
+            // Any intervening non-replace (`delete` / `overwrite`) snapshot must neither remove
+            // nor apply new deletes to any still-live target file.
+            if !removed_here.is_empty() {
+                return Ok(false);
+            }
+            let snap_new_deletes: Vec<TrackedManifestEntry> = snap_entries
+                .deletes
+                .into_iter()
+                .filter(|d| {
+                    d.entry.snapshot_id == Some(snap.snapshot_id)
+                        || d.effective_seq == snap.sequence_number
+                })
+                .collect();
+            if !snap_new_deletes.is_empty() {
+                for k in &still_live {
+                    if let Some(data) = base_missing.get(k)
+                        && backend.data_file_has_applicable_deletes(
+                            base_uri,
+                            data,
+                            &snap_new_deletes,
+                            partition_specs,
+                        )
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        if !saw_pure_replace || !still_live.is_empty() {
+            return Ok(false);
+        }
+    }
+
+    // Any other targeted files still live in head must also pass disjointness validation.
+    let live_targets: HashMap<FileRefKey, RoaringTreemap> = requested_by_key
+        .iter()
+        .filter(|(k, _)| !missing_set.contains(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    Ok(live_targets.is_empty()
+        || validate_dml_rebase_disjointness(
+            ctx,
+            metadata,
+            backend,
+            base_uri,
+            loaded,
+            &live_targets,
+            partition_specs,
+        )
+        .is_ok())
 }

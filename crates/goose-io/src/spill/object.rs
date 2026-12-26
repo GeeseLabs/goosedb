@@ -18,6 +18,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -44,6 +45,7 @@ use crate::spill::codec;
 use crate::spill::codec::BatchIndex;
 use crate::spill::codec::ChunkIndex;
 use crate::spill::governor::QuerySpillAccount;
+use crate::spill::governor::SpillGovernor;
 
 /// Default multipart upload part size (`8 MiB`).
 pub const DEFAULT_REMOTE_SPILL_PART_BYTES: usize = 8 * 1024 * 1024;
@@ -105,6 +107,22 @@ struct OpenDalSpillUpload {
     writer: Option<opendal::Writer>,
 }
 
+async fn while_uploading<T>(
+    upload: impl Future<Output = exn::Result<T, IoError>>,
+) -> exn::Result<T, IoError> {
+    let scans = crate::object_store::query_scan();
+    let bounded = crate::object_store::before_deadline(crate::object_store::io_deadline(), upload);
+    let Some(flag) = scans.read_cancellation() else {
+        return bounded.await;
+    };
+    tokio::select! {
+        biased;
+        () = crate::object_store::wait_for_cancellation(flag) =>
+            Err(IoError::new(ErrorCode::Cancelled, "Remote spill upload cancelled").into()),
+        result = bounded => result,
+    }
+}
+
 impl RemoteSpillUpload for OpenDalSpillUpload {
     fn write_part(&mut self, bytes: Bytes) -> exn::Result<(), IoError> {
         let Some(mut writer) = self.writer.take() else {
@@ -112,13 +130,12 @@ impl RemoteSpillUpload for OpenDalSpillUpload {
         };
         let key = self.key.clone();
         let (writer, res) = crate::run_io(async move {
-            let res =
-                crate::object_store::before_deadline(crate::object_store::io_deadline(), async {
-                    writer.write(bytes).await.map_err(|e| {
-                        crate::opendal_store::map_opendal_error(e, "write remote spill part", &key)
-                    })
+            let res = while_uploading(async {
+                writer.write(bytes).await.map_err(|e| {
+                    crate::opendal_store::map_opendal_error(e, "write remote spill part", &key)
                 })
-                .await;
+            })
+            .await;
             (writer, res)
         });
         self.writer = Some(writer);
@@ -130,8 +147,8 @@ impl RemoteSpillUpload for OpenDalSpillUpload {
             exn::bail!(IoError::internal("Remote spill upload already closed"));
         };
         let key = self.key.clone();
-        crate::run_io(async move {
-            crate::object_store::before_deadline(crate::object_store::io_deadline(), async {
+        let (writer, result) = crate::run_io(async move {
+            let result = while_uploading(async {
                 writer
                     .close()
                     .await
@@ -144,41 +161,44 @@ impl RemoteSpillUpload for OpenDalSpillUpload {
                     })
                     .map(|_| ())
             })
-            .await
-        })
-    }
-
-    fn abort(mut self: Box<Self>) {
-        self.abort_in_flight();
-    }
-}
-
-impl OpenDalSpillUpload {
-    fn abort_in_flight(&mut self) {
-        let Some(mut writer) = self.writer.take() else {
-            return;
-        };
-        let abort_fut = async move {
-            let deadline = QueryDeadline::after_ms(Some(ABORT_DEADLINE_MS));
-            let _ = crate::object_store::before_deadline(deadline, async {
-                writer
-                    .abort()
-                    .await
-                    .map_err(|e| exn::Exn::new(IoError::transport(e.to_string())))
-            })
             .await;
-        };
-        if crate::global::is_io_runtime_thread() {
-            drop(crate::object_store::spawn_io(abort_fut));
-        } else {
-            crate::run_io(abort_fut);
+            (writer, result)
+        });
+        if result.is_err() {
+            self.writer = Some(writer);
         }
+        result
+    }
+
+    fn abort(self: Box<Self>) {
+        drop(self);
     }
 }
 
 impl Drop for OpenDalSpillUpload {
     fn drop(&mut self) {
-        self.abort_in_flight();
+        let Some(mut writer) = self.writer.take() else {
+            return;
+        };
+        let io = crate::IoGlobalContext::current();
+        if on_io_thread() {
+            io.defer_segment_abort(writer, None);
+            return;
+        }
+        crate::object_store::run_cleanup_io(async move {
+            let deadline = QueryDeadline::after_ms(Some(ABORT_DEADLINE_MS));
+            if let Err(error) = crate::object_store::before_deadline(deadline, async {
+                writer
+                    .abort()
+                    .await
+                    .map_err(|e| IoError::transport(e.to_string()).into())
+            })
+            .await
+            {
+                log::warn!("Remote spill abort deferred: {}", error.code);
+                io.defer_segment_abort(writer, None);
+            }
+        });
     }
 }
 
@@ -190,10 +210,9 @@ impl RemoteSpillBackend for OpenDalSpillBackend {
     ) -> exn::Result<Box<dyn RemoteSpillUpload>, IoError> {
         let store = Arc::clone(&self.store);
         let key_owned = key.to_owned();
-        let writer =
-            crate::run_io(
-                async move { store.segment_writer(&key_owned, part_bytes.max(1), 1).await },
-            )?;
+        let writer = crate::run_io(async move {
+            while_uploading(store.segment_writer(&key_owned, part_bytes.max(1), 1)).await
+        })?;
         Ok(Box::new(OpenDalSpillUpload {
             key: key.to_owned(),
             writer: Some(writer),
@@ -207,25 +226,24 @@ impl RemoteSpillBackend for OpenDalSpillBackend {
     }
 
     fn delete_object(&self, key: &str) -> exn::Result<(), IoError> {
+        if on_io_thread() {
+            // A synchronous delete cannot wait on its own executor.
+            exn::bail!(IoError::transport(
+                "Remote spill deletion requires a cleanup worker"
+            ));
+        }
         let store = Arc::clone(&self.store);
         let key_owned = key.to_owned();
-        let delete_fut = async move {
-            let deadline = QueryDeadline::after_ms(Some(CLEANUP_DEADLINE_MS));
+        let deadline =
+            QueryDeadline::after_ms(Some(CLEANUP_DEADLINE_MS)).earliest(QueryDeadline::current());
+        crate::run_io(async move {
             crate::object_store::scope_request(
                 goose_vector::ScanByteBudget::default(),
                 deadline,
-                store.delete_object(&key_owned),
+                crate::object_store::before_deadline(deadline, store.delete_object(&key_owned)),
             )
             .await
-        };
-        if crate::global::is_io_runtime_thread() {
-            drop(crate::object_store::spawn_io(async move {
-                let _ = delete_fut.await;
-            }));
-            Ok(())
-        } else {
-            crate::run_io(delete_fut)
-        }
+        })
     }
 }
 
@@ -276,6 +294,7 @@ pub struct SpillUploadStats {
     pub uploaded_segments: u64,
     pub aborted_uploads: u64,
     pub pending_cleanup_objects: usize,
+    pub waiting_uploads: usize,
 }
 
 /// Host-wide concurrent remote upload slot pool (`<= max_worker_uploads` per worker).
@@ -296,35 +315,13 @@ impl WorkerUploadSlots {
 
     fn acquire(
         self: &Arc<Self>,
-        cancelled: Option<&Arc<AtomicBool>>,
+        query: &ObjectSpillShared,
     ) -> exn::Result<WorkerSlotPermit, IoError> {
         let mut active = self.active.lock();
         while *active >= self.limit {
-            if is_cancelled(cancelled) {
-                exn::bail!(IoError::new(
-                    ErrorCode::Cancelled,
-                    "Remote spill upload cancelled while waiting for worker upload slot",
-                ));
-            }
-            if let Some(remaining_ms) = crate::object_store::io_deadline().remaining_ms() {
-                if remaining_ms == 0 {
-                    exn::bail!(IoError::new(
-                        ErrorCode::Cancelled,
-                        "Remote spill upload deadline exceeded while waiting for worker upload slot",
-                    ));
-                }
-                let _ = self.cv.wait_for(
-                    &mut active,
-                    std::time::Duration::from_millis(remaining_ms.min(50)),
-                );
-            } else if cancelled.is_some() {
-                let _ = self
-                    .cv
-                    .wait_for(&mut active, std::time::Duration::from_millis(25));
-            } else {
-                self.cv.wait(&mut active);
-            }
+            query.wait_for_slot(&self.cv, &mut active)?;
         }
+        query.check_active()?;
         *active += 1;
         Ok(WorkerSlotPermit {
             slots: Arc::clone(self),
@@ -356,6 +353,7 @@ struct QueryUploadBudget {
     worker_slots: Arc<WorkerUploadSlots>,
     state: Mutex<QueryUploadState>,
     cv: Condvar,
+    waiting_uploads: AtomicUsize,
     uploaded_segments: AtomicU64,
     aborted_uploads: AtomicU64,
 }
@@ -378,6 +376,7 @@ impl QueryUploadBudget {
                 peak_workspace_bytes: 0,
             }),
             cv: Condvar::new(),
+            waiting_uploads: AtomicUsize::new(0),
             uploaded_segments: AtomicU64::new(0),
             aborted_uploads: AtomicU64::new(0),
         }
@@ -429,36 +428,14 @@ impl QueryUploadBudget {
 
     fn acquire_upload(
         self: &Arc<Self>,
-        cancelled: Option<&Arc<AtomicBool>>,
+        query: &ObjectSpillShared,
     ) -> exn::Result<UploadPermit, IoError> {
         {
             let mut st = self.state.lock();
             while st.active_uploads >= self.policy.max_query_uploads {
-                if is_cancelled(cancelled) {
-                    exn::bail!(IoError::new(
-                        ErrorCode::Cancelled,
-                        "Remote spill upload cancelled while waiting for query upload slot",
-                    ));
-                }
-                if let Some(remaining_ms) = crate::object_store::io_deadline().remaining_ms() {
-                    if remaining_ms == 0 {
-                        exn::bail!(IoError::new(
-                            ErrorCode::Cancelled,
-                            "Remote spill upload deadline exceeded while waiting for query upload slot",
-                        ));
-                    }
-                    let _ = self.cv.wait_for(
-                        &mut st,
-                        std::time::Duration::from_millis(remaining_ms.min(50)),
-                    );
-                } else if cancelled.is_some() {
-                    let _ = self
-                        .cv
-                        .wait_for(&mut st, std::time::Duration::from_millis(25));
-                } else {
-                    self.cv.wait(&mut st);
-                }
+                query.wait_for_slot(&self.cv, &mut st)?;
             }
+            query.check_active()?;
             st.active_uploads += 1;
             st.peak_active_uploads = st.peak_active_uploads.max(st.active_uploads);
         }
@@ -466,7 +443,7 @@ impl QueryUploadBudget {
         let query_guard = QuerySlotPermit {
             budget: Arc::clone(self),
         };
-        let worker_permit = self.worker_slots.acquire(cancelled)?;
+        let worker_permit = self.worker_slots.acquire(query)?;
         Ok(UploadPermit {
             _worker: worker_permit,
             _query: query_guard,
@@ -483,6 +460,7 @@ impl QueryUploadBudget {
             uploaded_segments: self.uploaded_segments.load(Ordering::Relaxed),
             aborted_uploads: self.aborted_uploads.load(Ordering::Relaxed),
             pending_cleanup_objects,
+            waiting_uploads: self.waiting_uploads.load(Ordering::Acquire),
         }
     }
 }
@@ -515,9 +493,117 @@ struct UploadPermit {
     _query: QuerySlotPermit,
 }
 
+fn on_io_thread() -> bool {
+    crate::global::is_io_runtime_thread() || crate::object_store::in_async_io_scope()
+}
+
+// Reserve cleanup capacity before publication. Even a prolonged outage cannot
+// overflow the queue or force us to discard a key that still needs deletion.
+const MAX_TRACKED_SEGMENTS: usize = 65_536;
+const RECONCILE_BATCH: usize = 64;
+
 struct PendingRemoteCleanup {
+    backend: Arc<dyn RemoteSpillBackend>,
+    account: Weak<QuerySpillAccount>,
+    pending: Arc<AtomicUsize>,
     key: String,
     bytes: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct RemoteCleanupQueue {
+    tracked: AtomicUsize,
+    queue: Mutex<VecDeque<PendingRemoteCleanup>>,
+    draining: Mutex<()>,
+}
+
+impl RemoteCleanupQueue {
+    pub(crate) fn reserve(&self) -> bool {
+        self.tracked
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_TRACKED_SEGMENTS).then_some(n + 1)
+            })
+            .is_ok()
+    }
+
+    fn attempt(&self, item: PendingRemoteCleanup) -> bool {
+        if let Err(err) = item.backend.delete_object(&item.key)
+            && err.code != ErrorCode::TableNotFound
+        {
+            log::warn!(
+                "Remote spill delete deferred for '{}': {}",
+                crate::redact_uri(&item.key),
+                err.code
+            );
+            self.queue.lock().push_back(item);
+            return false;
+        }
+        if let Some(account) = item.account.upgrade() {
+            account.clear_remote_cleanup_pending(item.bytes);
+        }
+        item.pending.fetch_sub(1, Ordering::Release);
+        self.tracked.fetch_sub(1, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn reconcile(&self, owner: Option<&Arc<AtomicUsize>>) -> usize {
+        let Some(_guard) = self.draining.try_lock() else {
+            return 0;
+        };
+        let limit = if owner.is_some() {
+            MAX_TRACKED_SEGMENTS
+        } else {
+            RECONCILE_BATCH
+        };
+        self.retry(owner, limit, 1)
+    }
+
+    fn retry(&self, owner: Option<&Arc<AtomicUsize>>, limit: usize, passes: usize) -> usize {
+        let deadline = QueryDeadline::after_ms(Some(CLEANUP_DEADLINE_MS));
+        let _scope = deadline.replace();
+        let mut done = 0;
+        for _ in 0..passes {
+            let count = self.queue.lock().len().min(limit);
+            for _ in 0..count {
+                if deadline.remaining_ms() == Some(0) {
+                    return done;
+                }
+                let mut queue = self.queue.lock();
+                let Some(item) = queue.pop_front() else { break };
+                if owner.is_some_and(|o| !Arc::ptr_eq(o, &item.pending)) {
+                    queue.push_back(item);
+                    continue;
+                }
+                drop(queue);
+                done += usize::from(self.attempt(item));
+            }
+        }
+        done
+    }
+
+    pub(crate) fn drain(&self) {
+        if self.tracked.load(Ordering::Acquire) == 0 || on_io_thread() {
+            return;
+        }
+        let _guard = self.draining.lock();
+        self.retry(None, MAX_TRACKED_SEGMENTS, 3);
+        let left = self.queue.lock().len();
+        if left != 0 {
+            log::warn!("{left} remote spill objects still awaiting cleanup");
+        }
+    }
+}
+
+impl Drop for RemoteCleanupQueue {
+    fn drop(&mut self) {
+        self.drain();
+        for item in self.queue.get_mut() {
+            log::error!(
+                "Remote spill object still pending at host shutdown: {}",
+                crate::redact_uri(&item.key)
+            );
+        }
+    }
 }
 
 struct ObjectSpillShared {
@@ -531,63 +617,65 @@ struct ObjectSpillShared {
     files_created: AtomicU64,
     next_file_seq: AtomicU64,
     open_writers: AtomicUsize,
-    cleanup_queue: Mutex<VecDeque<PendingRemoteCleanup>>,
+    governor: Arc<SpillGovernor>,
+    pending: Arc<AtomicUsize>,
 }
 
 impl ObjectSpillShared {
-    fn delete_or_defer(&self, key: String, bytes: u64) {
-        if bytes != 0 {
-            sub_saturating(&self.live_bytes, bytes);
+    fn check_active(&self) -> exn::Result<(), IoError> {
+        self.account.check_active(self.account.generation())?;
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || goose_vector::ScanByteBudget::current()
+                .read_cancellation()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || crate::object_store::io_deadline().remaining_ms() == Some(0)
+        {
+            exn::bail!(IoError::new(ErrorCode::Cancelled, "Remote spill cancelled"));
         }
-        let res = self.backend.delete_object(&key);
-        let gone = match res {
-            Ok(()) => true,
-            Err(err) if err.code == ErrorCode::TableNotFound => true,
-            Err(err) => {
-                log::warn!(
-                    "Failed to delete remote spill object '{}' ({bytes} bytes deferred): {}",
-                    crate::redact_uri(&key),
-                    err.message
-                );
-                false
-            }
-        };
-        if gone {
-            self.account.release_remote_live(bytes, false);
-        } else {
-            self.account.release_remote_live(bytes, true);
-            self.cleanup_queue
-                .lock()
-                .push_back(PendingRemoteCleanup { key, bytes });
-        }
+        Ok(())
     }
 
-    fn reconcile_cleanup(&self) -> usize {
-        let items: Vec<PendingRemoteCleanup> = {
-            let mut q = self.cleanup_queue.lock();
-            q.drain(..).collect()
+    fn wait_for_slot<T>(
+        &self,
+        cv: &Condvar,
+        state: &mut parking_lot::MutexGuard<'_, T>,
+    ) -> exn::Result<(), IoError> {
+        self.check_active()?;
+        // Atomic cancellation has no condvar notification. Bound both waits
+        // even when a query has no deadline and the current uploader is stuck.
+        let timeout = crate::object_store::io_deadline().cap(std::time::Duration::from_millis(5));
+        self.budget.waiting_uploads.fetch_add(1, Ordering::Release);
+        cv.wait_for(state, timeout);
+        self.budget.waiting_uploads.fetch_sub(1, Ordering::Release);
+        self.check_active()
+    }
+
+    fn delete_or_defer(&self, key: String, bytes: u64) {
+        self.pending.fetch_add(1, Ordering::Release);
+        let item = PendingRemoteCleanup {
+            backend: self.backend.clone(),
+            account: Arc::downgrade(&self.account),
+            pending: self.pending.clone(),
+            key,
+            bytes,
         };
-        let mut reconciled = 0usize;
-        let mut still_pending = Vec::new();
-        for item in items {
-            let res = self.backend.delete_object(&item.key);
-            let gone = match res {
-                Ok(()) => true,
-                Err(err) if err.code == ErrorCode::TableNotFound => true,
-                Err(_) => false,
-            };
-            if gone {
-                reconciled += 1;
-                self.account.clear_remote_cleanup_pending(item.bytes);
-            } else {
-                still_pending.push(item);
-            }
+        if on_io_thread() {
+            self.governor.remote.queue.lock().push_back(item);
+        } else {
+            let _scope = QueryDeadline::after_ms(Some(CLEANUP_DEADLINE_MS)).replace();
+            self.governor.remote.attempt(item);
         }
-        if !still_pending.is_empty() {
-            let mut q = self.cleanup_queue.lock();
-            q.extend(still_pending);
+    }
+}
+
+impl Drop for ObjectSpillShared {
+    fn drop(&mut self) {
+        if self.pending.load(Ordering::Acquire) != 0 && !on_io_thread() {
+            self.governor.remote.reconcile(Some(&self.pending));
         }
-        reconciled
     }
 }
 
@@ -651,15 +739,20 @@ impl ObjectStoreSpillRuntime {
                 files_created: AtomicU64::new(0),
                 next_file_seq: AtomicU64::new(1),
                 open_writers: AtomicUsize::new(0),
-                cleanup_queue: Mutex::default(),
+                governor: io.spill_governor().clone(),
+                pending: Arc::default(),
             }),
         }
     }
 
-    pub fn with_cancellation(self, cancelled: Option<Arc<AtomicBool>>) -> Self {
+    pub fn with_cancellation(mut self, cancelled: Option<Arc<AtomicBool>>) -> Self {
+        if let Some(shared) = Arc::get_mut(&mut self.shared) {
+            shared.cancelled = cancelled;
+            return self;
+        }
         let shared = Arc::new(ObjectSpillShared {
             backend: Arc::clone(&self.shared.backend),
-            prefix: self.shared.prefix.clone(),
+            prefix: format!("{}/{}", self.shared.prefix, crate::new_run_id()),
             account: Arc::clone(&self.shared.account),
             budget: Arc::clone(&self.shared.budget),
             cancelled,
@@ -668,7 +761,8 @@ impl ObjectStoreSpillRuntime {
             files_created: AtomicU64::new(0),
             next_file_seq: AtomicU64::new(1),
             open_writers: AtomicUsize::new(0),
-            cleanup_queue: Mutex::default(),
+            governor: self.shared.governor.clone(),
+            pending: Arc::default(),
         });
         Self { shared }
     }
@@ -682,21 +776,24 @@ impl ObjectStoreSpillRuntime {
     }
 
     pub fn upload_stats(&self) -> SpillUploadStats {
-        let pending = self.shared.cleanup_queue.lock().len();
+        let pending = self.shared.pending.load(Ordering::Acquire);
         self.shared.budget.stats(pending)
     }
 
     /// Retries deferred remote object deletions whose initial delete failed.
     /// Returns the number of objects reconciled.
     pub fn reconcile_cleanup(&self) -> usize {
-        self.shared.reconcile_cleanup()
+        self.shared
+            .governor
+            .remote
+            .reconcile(Some(&self.shared.pending))
     }
 
     pub fn create_object_spill_file(
         &self,
         tag: &str,
     ) -> exn::Result<ObjectSpillFileWriter, IoError> {
-        check_cancelled(self.shared.cancelled.as_ref())?;
+        self.shared.check_active()?;
         let file_seq = self.shared.next_file_seq.fetch_add(1, Ordering::Relaxed);
         let safe_tag: String = tag
             .chars()
@@ -757,7 +854,10 @@ struct SealedRemoteSegment {
 
 impl Drop for SealedRemoteSegment {
     fn drop(&mut self) {
-        self.shared.delete_or_defer(self.key.clone(), self.length);
+        sub_saturating(&self.shared.live_bytes, self.length);
+        self.shared.account.release_remote_live(self.length);
+        self.shared
+            .delete_or_defer(std::mem::take(&mut self.key), self.length);
     }
 }
 
@@ -803,7 +903,7 @@ impl ObjectSpillFileWriter {
         if let Some(err) = self.failed.clone() {
             return Err(exn::Exn::new(err));
         }
-        check_cancelled(self.shared.cancelled.as_ref())?;
+        self.shared.check_active()?;
         if !self.staging.is_empty() {
             self.flush_staging()?;
         }
@@ -827,24 +927,21 @@ impl ObjectSpillFileWriter {
         let key = self.next_segment_key();
         let part_bytes = self.shared.budget.policy.part_bytes;
         let max_retries = self.shared.budget.policy.max_part_retries;
-        let cancelled = self.shared.cancelled.as_ref();
 
-        let _permit = match self.shared.budget.acquire_upload(cancelled) {
-            Ok(permit) => permit,
-            Err(err) => {
-                self.shared.account.release_remote_pending(quota_reserved);
-                return Err(err);
-            }
-        };
-        let _workspace_guard = self.shared.budget.track_transient_workspace(payload.len());
-
+        let _scan = self
+            .shared
+            .account
+            .upload_budget(self.shared.cancelled.clone())
+            .enter();
         let result: exn::Result<(), IoError> = (|| {
-            check_cancelled(cancelled)?;
+            let _permit = self.shared.budget.acquire_upload(&self.shared)?;
+            let _workspace_guard = self.shared.budget.track_transient_workspace(payload.len());
+            self.shared.check_active()?;
             let mut upload = self.shared.backend.start_upload(&key, part_bytes)?;
             let raw = Bytes::from(payload);
             let mut offset = 0usize;
             while offset < raw.len() {
-                if let Err(err) = check_cancelled(cancelled) {
+                if let Err(err) = self.shared.check_active() {
                     upload.abort();
                     self.shared
                         .budget
@@ -861,7 +958,7 @@ impl ObjectSpillFileWriter {
                         Err(err) => {
                             if is_retryable_part_error(&err)
                                 && attempts < max_retries
-                                && !is_cancelled(cancelled)
+                                && self.shared.check_active().is_ok()
                             {
                                 attempts += 1;
                                 continue;
@@ -877,7 +974,7 @@ impl ObjectSpillFileWriter {
                 }
                 offset = end;
             }
-            if let Err(err) = check_cancelled(cancelled) {
+            if let Err(err) = self.shared.check_active() {
                 upload.abort();
                 self.shared
                     .budget
@@ -885,13 +982,25 @@ impl ObjectSpillFileWriter {
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(err);
             }
+            if !self.shared.governor.reserve_remote_segment() {
+                upload.abort();
+                self.shared
+                    .budget
+                    .aborted_uploads
+                    .fetch_add(1, Ordering::Relaxed);
+                exn::bail!(IoError::new(
+                    ErrorCode::QuotaExceeded,
+                    "Remote spill cleanup capacity exhausted"
+                ));
+            }
             if let Err(err) = upload.complete() {
                 self.shared
                     .budget
                     .aborted_uploads
                     .fetch_add(1, Ordering::Relaxed);
-                // Best-effort cleanup of any uncertain published object.
-                let _ = self.shared.backend.delete_object(&key);
+                // A lost completion acknowledgement may still have published the object.
+                self.shared.account.defer_remote_cleanup(total_len);
+                self.shared.delete_or_defer(key.clone(), total_len);
                 return Err(err);
             }
             Ok(())
@@ -917,6 +1026,7 @@ impl ObjectSpillFileWriter {
             key,
             length: total_len,
         }));
+        self.shared.check_active()?;
         Ok(seg_idx)
     }
 
@@ -937,7 +1047,7 @@ impl ObjectSpillFileWriter {
         if let Some(err) = self.failed.clone() {
             return Err(exn::Exn::new(err));
         }
-        check_cancelled(self.shared.cancelled.as_ref())?;
+        self.shared.check_active()?;
 
         let total_len: usize = blocks.iter().map(|(b, _, _)| b.len()).sum();
         let total_len_u64 = total_len as u64;
@@ -1011,7 +1121,7 @@ impl ObjectSpillFileWriter {
         if let Some(err) = self.failed.clone() {
             return Err(exn::Exn::new(err));
         }
-        check_cancelled(self.shared.cancelled.as_ref())?;
+        self.shared.check_active()?;
 
         let mut all_blocks: Vec<(Vec<u8>, u32, u32)> = Vec::new();
         let mut batch_spans: Vec<(usize, usize, usize)> = Vec::new();
@@ -1120,7 +1230,7 @@ impl SpillFileWriter for ObjectSpillFileWriter {
         if let Some(err) = self.failed.clone() {
             return Err(exn::Exn::new(err));
         }
-        check_cancelled(self.shared.cancelled.as_ref())?;
+        self.shared.check_active()?;
         let len = u32::try_from(bytes.len())
             .map_err(|_| IoError::overflow("Spill chunk exceeds u32::MAX"))?;
         let crc = crc32fast::hash(bytes);
@@ -1162,7 +1272,7 @@ impl ObjectSpillFileReader {
         offset: u64,
         len: usize,
     ) -> exn::Result<Bytes, IoError> {
-        check_cancelled(segment.shared.cancelled.as_ref())?;
+        segment.shared.check_active()?;
         let data = {
             let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
             segment
@@ -1304,20 +1414,6 @@ fn append_staged_blocks(
         });
     }
     Ok(chunks)
-}
-
-fn is_cancelled(cancelled: Option<&Arc<AtomicBool>>) -> bool {
-    cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
-}
-
-fn check_cancelled(cancelled: Option<&Arc<AtomicBool>>) -> exn::Result<(), IoError> {
-    if is_cancelled(cancelled) {
-        exn::bail!(IoError::new(
-            ErrorCode::Cancelled,
-            "Remote spill operation cancelled",
-        ));
-    }
-    Ok(())
 }
 
 fn is_retryable_part_error(err: &IoError) -> bool {

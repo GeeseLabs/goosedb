@@ -42,6 +42,8 @@ pub struct MockS3Server {
     pub put_requests: AtomicUsize,
     /// Matching PUTs consume responses in order. None stalls until the client cancels.
     pub put_errors: Mutex<Vec<(&'static str, Option<&'static str>)>>,
+    /// Commit the next PUT to this key but omit its response ETag.
+    pub omit_put_etag: Mutex<Option<String>>,
     /// Matching HEADs consume error statuses in order.
     pub head_errors: Mutex<Vec<(&'static str, &'static str)>>,
     pub sibling: Mutex<Option<Arc<StalledPut>>>,
@@ -521,6 +523,11 @@ async fn handle_s3_conn(
                 continue;
             }
             let etag = state.etag(&body);
+            let omit_etag = state
+                .omit_put_etag
+                .lock()
+                .take_if(|k| *k == obj_key)
+                .is_some();
             *state
                 .put_counts
                 .write()
@@ -534,8 +541,13 @@ async fn handle_s3_conn(
             } else {
                 String::new()
             };
+            let etag_header = if omit_etag {
+                String::new()
+            } else {
+                format!("ETag: {etag}\r\n")
+            };
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n{xml}",
+                "HTTP/1.1 200 OK\r\n{etag_header}Content-Length: {}\r\n\r\n{xml}",
                 xml.len()
             );
             if sock.write_all(resp.as_bytes()).await.is_err() {

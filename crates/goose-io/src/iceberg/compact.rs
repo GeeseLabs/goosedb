@@ -73,17 +73,29 @@ use serde::Serialize;
 use crate::IoError;
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::ParquetEncodeReport;
+use crate::credentials::StorageCredentials;
 pub(crate) use crate::iceberg::catalog::Attempt;
 pub use crate::iceberg::catalog::CatalogTableTarget;
 pub(crate) use crate::iceberg::catalog::retry_overtaken;
+use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
+use crate::iceberg::manifest::ROW_ID;
+use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::reader::IcebergTableSource;
 use crate::iceberg::reader::TrackedFile;
+use crate::iceberg::reader::deletes::CanonicalPartitionValue;
+use crate::iceberg::reader::deletes::partition_bucket_key;
 use crate::sink::ensure_directories;
 use crate::sink::lock_sink_target;
 use crate::sink::new_run_id;
 use crate::sink::validate_sink_run_id;
 use crate::sink::validate_staging_dir;
+use crate::stage_scan::IcebergStageDataEntry;
+use crate::stage_scan::IcebergStageScan;
+use crate::stage_scan::WireTrackedFile;
 
 pub const DEFAULT_COMPACT_TARGET_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const DEFAULT_COMPACT_MIN_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -174,6 +186,7 @@ pub struct CompactionGroupPlan {
 /// Full data compaction plan anchored to `base_snapshot_id` for optimistic concurrency control.
 #[derive(Debug, Clone)]
 pub struct DataCompactionPlan {
+    _pin: Option<std::sync::Arc<SnapshotPin>>,
     pub order: CompactionOrder,
     pub write_options: goose_ir::SinkOptions,
     pub table_dir: PathBuf,
@@ -548,6 +561,15 @@ pub(crate) struct TrackedManifestEntry {
 }
 
 impl TrackedManifestEntry {
+    fn scan_file(&self) -> WireTrackedFile {
+        WireTrackedFile {
+            file: (&self.entry.data_file).into(),
+            spec_id: self.spec_id,
+            sequence_number: self.effective_seq,
+            legacy_mixed_manifest: self.legacy_mixed_manifest,
+        }
+    }
+
     pub(crate) fn as_tracked_file(&self) -> TrackedFile {
         TrackedFile {
             file: self.entry.data_file.clone(),
@@ -562,4 +584,297 @@ impl TrackedManifestEntry {
 pub(crate) enum FileRefKey {
     Local(PathBuf),
     Remote(String),
+}
+
+type DeleteBucket = (i32, Vec<(String, CanonicalPartitionValue)>);
+
+/// Offsets into one immutable manifest decode. Only unreferenced deletes need
+/// partition, legacy spec-wide or global equality buckets.
+#[derive(Default)]
+struct DeleteIndex {
+    referenced: HashMap<FileRefKey, Vec<usize>>,
+    partition: HashMap<DeleteBucket, Vec<usize>>,
+    legacy: HashMap<i32, Vec<usize>>,
+    global: Vec<usize>,
+}
+
+pub(crate) struct SnapshotFileIndex {
+    pub(crate) entries: LoadedSnapshotEntries,
+    pub(crate) files: HashMap<FileRefKey, usize>,
+    deletes: DeleteIndex,
+}
+
+impl SnapshotFileIndex {
+    pub(crate) fn new(
+        backend: &CompactBackend,
+        meta: &IcebergTableMetadata,
+        entries: LoadedSnapshotEntries,
+    ) -> exn::Result<Self, IoError> {
+        let key = |path: &str| backend.file_key(&meta.location, path);
+        let mut files = HashMap::with_capacity(entries.data.len());
+        for (i, data) in entries.data.iter().enumerate() {
+            if files
+                .insert(key(&data.entry.data_file.file_path), i)
+                .is_some()
+            {
+                exn::bail!(IoError::data_corruption("Duplicate live Iceberg data file"));
+            }
+        }
+        let specs = partition_specs_map(meta);
+        let mut deletes = DeleteIndex::default();
+        for (i, d) in entries.deletes.iter().enumerate() {
+            let file = &d.entry.data_file;
+            let bucket = match file.content {
+                1 if let Some(path) = &file.referenced_data_file => {
+                    deletes.referenced.entry(key(path)).or_default()
+                }
+                1 if d.legacy_mixed_manifest => deletes.legacy.entry(d.spec_id).or_default(),
+                2 if specs.get(&d.spec_id).is_none_or(|s| {
+                    s.fields
+                        .iter()
+                        .all(|f| f.transform.eq_ignore_ascii_case("void"))
+                }) =>
+                {
+                    &mut deletes.global
+                }
+                _ => deletes
+                    .partition
+                    .entry(partition_bucket_key(d.spec_id, &file.partition))
+                    .or_default(),
+            };
+            bucket.push(i);
+        }
+        Ok(Self {
+            entries,
+            files,
+            deletes,
+        })
+    }
+
+    pub(crate) fn applicable(&self, key: &FileRefKey) -> impl Iterator<Item = usize> + '_ {
+        let data = &self.entries.data[self.files[key]];
+        let bucket = partition_bucket_key(data.spec_id, &data.entry.data_file.partition);
+        let d = &self.deletes;
+        let partition = d.partition.get(&bucket);
+        d.referenced
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter(move |&&i| {
+                let del = &self.entries.deletes[i];
+                data.spec_id == del.spec_id
+                    && (del.legacy_mixed_manifest
+                        || bucket
+                            == partition_bucket_key(del.spec_id, &del.entry.data_file.partition))
+            })
+            .chain(partition.into_iter().flatten())
+            .chain(d.legacy.get(&data.spec_id).into_iter().flatten())
+            .chain(&d.global)
+            .copied()
+            .filter(move |&i| {
+                let del = &self.entries.deletes[i];
+                if del.entry.data_file.content == 2 {
+                    data.effective_seq < del.effective_seq
+                } else {
+                    data.effective_seq <= del.effective_seq
+                }
+            })
+    }
+
+    /// Use the same pre-pruned scan descriptor as distributed readers. It
+    /// carries per-file lineage and needs no manifest I/O on the worker.
+    pub(crate) fn source<'a>(
+        &self,
+        meta: &IcebergTableMetadata,
+        table_dir: &Path,
+        snapshot: i64,
+        keys: impl IntoIterator<Item = &'a FileRefKey>,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<IcebergTableSource, IoError> {
+        let active = meta.current_schema()?;
+        let (mut schema, ids) = iceberg_schema_to_ir(active)?;
+        let mut ice_fields = active.fields.clone();
+        if meta.format_version >= 3 {
+            for (id, name) in [
+                (ROW_ID, "_row_id"),
+                (LAST_UPDATED_SEQUENCE, "_last_updated_sequence_number"),
+            ] {
+                if schema.index_of(name).is_some() || ids.contains_key(&id) {
+                    exn::bail!(IoError::cas_conflict(format!(
+                        "Reserved Iceberg lineage field conflicts with user schema: {name}"
+                    )));
+                }
+                schema
+                    .fields
+                    .push(goose_ir::Field::new(name, goose_ir::DataType::Int64, true));
+                ice_fields.push(IcebergField {
+                    id,
+                    name: name.into(),
+                    required: false,
+                    field_type: serde_json::json!("long"),
+                    doc: None,
+                    initial_default: None,
+                    write_default: None,
+                });
+            }
+        }
+        let mut scan = IcebergStageScan {
+            table_dir: table_dir.to_string_lossy().into_owned(),
+            table_location: meta.location.clone(),
+            current_snapshot_id: Some(snapshot),
+            next_row_id: meta.next_row_id,
+            format_version: meta.format_version,
+            ice_fields,
+            all_schemas: meta.schemas.clone(),
+            name_mapping: meta.name_mapping()?.map(|m| m.into_iter().collect()),
+            default_spec_id: meta.default_spec_id,
+            partition_specs: partition_specs_map(meta).into_iter().collect(),
+            surviving_data: vec![],
+            applicable_pos_deletes: vec![],
+            applicable_eq_deletes: vec![],
+            pre_pruned_files: 0,
+            file_counts_incomplete: false,
+        };
+        let mut seen = std::collections::HashSet::new();
+        // Restore manifest order even when the allow-list is a hash set.
+        let mut keys: Vec<_> = keys.into_iter().collect();
+        keys.sort_unstable_by_key(|key| self.files.get(*key));
+        for key in keys {
+            let i = self.files.get(key).ok_or_else(|| {
+                IoError::internal(
+                    "Compaction inputs must be distinct live files in the base snapshot",
+                )
+            })?;
+            let data = &self.entries.data[*i];
+            scan.surviving_data.push(IcebergStageDataEntry {
+                tracked: data.scan_file(),
+                first_row_id: data.entry.first_row_id,
+                sequence_number: data.effective_seq,
+            });
+            for i in self.applicable(key).filter(|i| seen.insert(*i)) {
+                let del = &self.entries.deletes[i];
+                let dst = if del.entry.data_file.content == 1 {
+                    &mut scan.applicable_pos_deletes
+                } else {
+                    &mut scan.applicable_eq_deletes
+                };
+                dst.push(del.scan_file());
+            }
+        }
+        let source = IcebergTableSource::from_stage_scan(
+            "iceberg_rewrite",
+            schema,
+            scan,
+            credentials.clone(),
+        )?;
+        Ok(source.with_table_metadata(
+            meta.properties.clone(),
+            (!meta.table_uuid.is_empty()).then(|| meta.table_uuid.clone()),
+        ))
+    }
+}
+
+// Group tasks cross a serialization boundary. Keep the index alive only
+// while its plan is live, and never share it across storage grants.
+struct SnapshotPin {
+    uuid: String,
+    location: String,
+    snapshot: i64,
+    manifest_list: String,
+    credentials: StorageCredentials,
+    index: SnapshotFileIndex,
+}
+
+impl std::fmt::Debug for SnapshotPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotPin")
+            .field("snapshot", &self.snapshot)
+            .finish_non_exhaustive()
+    }
+}
+
+type Pins = parking_lot::Mutex<Vec<std::sync::Weak<SnapshotPin>>>;
+
+impl SnapshotPin {
+    fn register(
+        meta: &IcebergTableMetadata,
+        snapshot: &crate::iceberg::metadata::IcebergSnapshot,
+        credentials: &StorageCredentials,
+        index: SnapshotFileIndex,
+    ) -> std::sync::Arc<Self> {
+        let pin = std::sync::Arc::new(Self {
+            uuid: meta.table_uuid.clone(),
+            location: meta.location.clone(),
+            snapshot: snapshot.snapshot_id,
+            manifest_list: snapshot.manifest_list.clone(),
+            credentials: credentials.clone(),
+            index,
+        });
+        let registry =
+            goose_ir::GlobalContext::current().extension_or_init::<Pins>(|_| Pins::default());
+        let mut pins = registry.lock();
+        pins.retain(|p| p.strong_count() != 0);
+        pins.push(std::sync::Arc::downgrade(&pin));
+        pin
+    }
+
+    fn find(
+        meta: &IcebergTableMetadata,
+        snapshot: i64,
+        credentials: &StorageCredentials,
+    ) -> Option<std::sync::Arc<Self>> {
+        let registry = goose_ir::GlobalContext::current().extension::<Pins>()?;
+        let snap = meta.resolve_snapshot(Some(snapshot)).ok()??;
+        registry
+            .lock()
+            .iter()
+            .rev()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|p| {
+                p.snapshot == snapshot
+                    && p.uuid == meta.table_uuid
+                    && p.location == meta.location
+                    && p.manifest_list == snap.manifest_list
+                    && p.credentials == *credentials
+            })
+    }
+}
+
+impl LoadedSnapshotEntries {
+    /// Locator manifests retain the original partition types. Align promoted
+    /// values to the active schema before grouping or writing them.
+    pub(crate) fn normalize_partitions(
+        &mut self,
+        meta: &IcebergTableMetadata,
+        specs: &HashMap<i32, crate::iceberg::metadata::PartitionSpec>,
+    ) -> exn::Result<(), IoError> {
+        let schema = meta.current_schema()?;
+        let mut targets = HashMap::new();
+        for spec in specs.values() {
+            let lookup = partition_lookup_schema(schema, &meta.schemas, spec);
+            let fields = spec
+                .fields
+                .iter()
+                .filter_map(|f| {
+                    let (_, _, ty) = f.resolve(&lookup.fields)?;
+                    Some((&f.name, ty))
+                })
+                .collect::<Vec<_>>();
+            targets.insert(spec.spec_id, fields);
+        }
+        for item in self.data.iter_mut().chain(&mut self.deletes) {
+            let fields = targets.get(&item.spec_id).ok_or_else(|| {
+                IoError::data_corruption("Unknown partition spec in DML snapshot")
+            })?;
+            for (name, ty) in fields {
+                if let Some(Some(value)) = item.entry.data_file.partition.get_mut(*name)
+                    && let std::borrow::Cow::Owned(v) =
+                        crate::iceberg::manifest::normalize_partition_value(value, ty)?
+                {
+                    *value = v;
+                }
+            }
+        }
+        Ok(())
+    }
 }

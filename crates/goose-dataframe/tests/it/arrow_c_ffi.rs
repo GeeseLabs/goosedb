@@ -318,6 +318,10 @@ fn arrow_c_ffi_session_joins_imported_stream_with_parquet_and_iceberg() {
         assert_eq!(out_comb.get_row(1)[0], ScalarValue::Int64(2));
         assert_eq!(out_comb.get_row(1)[1], ScalarValue::Utf8("silver".into()));
         assert_eq!(out_comb.get_row(1)[2], ScalarValue::Int64(3));
+        assert_eq!(
+            out_comb.get_row(1)[3],
+            ScalarValue::Variant(json_var(r#"{"cohort":"beta"}"#))
+        );
         assert_eq!(out_comb.get_row(1)[4], ScalarValue::Int64(1));
 
         // Verify error reporting via goose_session_last_error
@@ -334,10 +338,8 @@ fn arrow_c_ffi_session_joins_imported_stream_with_parquet_and_iceberg() {
         let err_ptr = goose_session_last_error(sandbox);
         assert!(!err_ptr.is_null());
         let err_msg = CStr::from_ptr(err_ptr).to_str().unwrap();
-        assert!(
-            !err_msg.is_empty(),
-            "expected non-empty error from goose_session_last_error"
-        );
+        assert!(err_msg.contains("non_existent_table_xyz"), "{err_msg}");
+        assert!(bad_stream.is_released());
 
         goose_session_close(sandbox);
     }

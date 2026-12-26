@@ -19,6 +19,9 @@ use goose_control::fuzzing::*;
 fn mutated_requests_parse_or_fail_cleanly() {
     const CASES: usize = 3000;
     let seeds = corpus();
+    for seed in &seeds {
+        fuzz_once(seed);
+    }
     // SplitMix64, so each case is reproducible from its index.
     let mut state = 0x4854_5450_u64;
     let mut next = move || {

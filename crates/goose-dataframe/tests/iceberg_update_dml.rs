@@ -398,3 +398,147 @@ fn update_preserves_iceberg_v3_row_id_and_advances_sequence_number() {
         "rewritten v3 Parquet must materialize _row_id"
     );
 }
+
+fn lineage(path: &std::path::Path) -> BTreeMap<i64, (i64, i64, i64)> {
+    let src = IcebergTableSource::open("items", path, None)
+        .unwrap()
+        .with_row_locator_and_lineage_columns("file", "pos", "rid")
+        .unwrap();
+    let mut rows = BTreeMap::new();
+    for m in src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 128))
+        .unwrap()
+        .0
+    {
+        for batch in src.read_morsel(&m, 128).unwrap() {
+            let batch = batch.compact();
+            for r in 0..batch.num_rows {
+                let get = |i: usize| match batch.columns[i].get_scalar(r) {
+                    ScalarValue::Int64(v) => v,
+                    other => panic!("expected BIGINT, got {other:?}"),
+                };
+                assert!(rows.insert(get(0), (get(1), get(2), get(5))).is_none());
+            }
+        }
+    }
+    rows
+}
+
+#[test]
+fn multifile_dml_preserves_rows_and_lineage_across_dvs_and_rewrites() {
+    for partition in ["", "PARTITION BY (p)"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("items");
+        let mut ctx =
+            SessionContext::with_config(goose_exec::ExecutionConfig::default().with_num_drivers(4));
+        ctx.execute_etl_sql(&format!("CREATE TABLE items (id BIGINT, p BIGINT, v BIGINT NOT NULL) USING ICEBERG {partition} LOCATION '{}'",path.display())).unwrap();
+        for p in 0..8 {
+            ctx.execute_etl_sql(&format!(
+                "INSERT INTO items SELECT id + {p} * 32, {p}, id FROM range(32) r(id)"
+            ))
+            .unwrap();
+        }
+        let mut expected = lineage(&path);
+        assert_eq!(expected.len(), 256);
+        ctx.execute_etl_sql(&format!(
+            "CREATE TABLE changes (id BIGINT) USING ICEBERG LOCATION '{}'",
+            dir.path().join("changes").display()
+        ))
+        .unwrap();
+        ctx.execute_etl_sql("INSERT INTO changes SELECT id FROM range(256) r(id)")
+            .unwrap();
+        for (start, width) in [(0, 1), (3, 8)] {
+            for (i, sql) in [
+                "DELETE FROM items WHERE id % 32 BETWEEN lo AND hi",
+                "UPDATE items SET v = v + 100 WHERE id % 32 BETWEEN lo AND hi",
+                "MERGE INTO items t USING changes s ON t.id = s.id WHEN MATCHED AND s.id % 32 BETWEEN lo AND hi THEN UPDATE SET v = t.v + 200",
+            ].iter().enumerate() {
+                let lo = start + i as i64 * width;
+                let hi = lo + width - 1;
+                ctx.execute_etl_sql(&sql.replace("lo", &lo.to_string()).replace("hi", &hi.to_string())).unwrap();
+                expected.retain(|id, (_, v, _)| {
+                    if (lo..=hi).contains(&(id % 32)) {
+                        if i == 0 { return false; }
+                        *v += i as i64 * 100;
+                    }
+                    true
+                });
+                assert_eq!(lineage(&path), expected, "{partition} {sql}");
+                let src = IcebergTableSource::open("items", &path, None).unwrap();
+                if width == 1 {
+                    assert_eq!(src.delete_file_count(), 8);
+                } else {
+                    assert_eq!(src.delete_file_count(), 0);
+                    assert!(src.data_files().iter().filter(|f| f.file_path.contains("dml-cow-")).count() >= 8);
+                }
+            }
+        }
+    }
+}
+
+fn inventory(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(path).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(inventory(&path));
+        }
+        files.push(path);
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn streaming_update_rolls_back_late_errors_and_fits_a_bounded_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("items");
+    let mut ctx =
+        SessionContext::with_config(goose_exec::ExecutionConfig::default().with_num_drivers(1));
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE items (id BIGINT NOT NULL, v BIGINT NOT NULL) USING ICEBERG LOCATION '{}'",
+        path.display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO items SELECT id, id FROM range(100000) r(id)")
+        .unwrap();
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE changes (id BIGINT) USING ICEBERG LOCATION '{}'",
+        dir.path().join("changes").display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO changes SELECT id FROM range(100000) r(id)")
+        .unwrap();
+    ctx.execute_etl_sql("INSERT INTO changes VALUES (99999)")
+        .unwrap();
+    let before = inventory(&path);
+    for (sql, msg) in [
+        (
+            "UPDATE items SET v = CASE WHEN id = 99999 THEN NULL ELSE id END",
+            "NOT NULL",
+        ),
+        (
+            "MERGE INTO items t USING changes s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.id",
+            "multiple source rows",
+        ),
+    ] {
+        let err = ctx.execute_etl_sql(sql).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSql, "{err}");
+        assert!(err.to_string().contains(msg), "{err}");
+        assert_eq!(inventory(&path), before);
+    }
+    ctx.clamp_memory_limit(8 << 20);
+    assert_eq!(
+        status_msg(&mut ctx, "UPDATE items SET v = id + 1"),
+        "Updated 100000 rows"
+    );
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT count(*) FROM items WHERE v = id + 1")[0][0],
+        ScalarValue::Int64(100000)
+    );
+    let before = inventory(&path);
+    ctx.clamp_memory_limit(1);
+    let err = ctx.execute_etl_sql("UPDATE items SET v = id").unwrap_err();
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded, "{err}");
+    assert_eq!(inventory(&path), before);
+}

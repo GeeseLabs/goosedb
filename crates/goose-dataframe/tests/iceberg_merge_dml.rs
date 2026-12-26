@@ -443,3 +443,139 @@ fn merge_preserves_iceberg_v3_row_id_for_updates_and_allocates_for_inserts() {
         ]
     );
 }
+
+#[test]
+fn partitioned_update_and_merge_preserve_row_id_across_partition_moves_and_nulls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = SessionContext::new();
+    let tbl_loc = dir.path().join("part_dml_lineage");
+    let src_loc = dir.path().join("part_dml_src");
+
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE part_dml_lineage (id BIGINT NOT NULL, region VARCHAR, val BIGINT NOT NULL) \
+         USING ICEBERG PARTITION BY (region) LOCATION '{}'",
+        tbl_loc.display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql(
+        "INSERT INTO part_dml_lineage VALUES \
+         (1, 'us', 10), (2, 'us', 20), (3, 'us', 30), \
+         (4, 'eu', 40), (5, 'eu', 50), (6, NULL, 60)",
+    )
+    .unwrap();
+
+    let read_row_ids = |loc: &std::path::Path| -> BTreeMap<i64, (i64, ScalarValue, i64)> {
+        let src = IcebergTableSource::open_location(
+            "part_dml_lineage",
+            &loc.to_string_lossy(),
+            None,
+            StorageCredentials::default(),
+        )
+        .unwrap()
+        .with_row_locator_and_lineage_columns("__file", "__pos", "__rid")
+        .unwrap();
+        let (morsels, _) = src
+            .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+            .unwrap();
+        let mut map = BTreeMap::new();
+        for m in morsels {
+            for batch in src.read_morsel(&m, 1024).unwrap() {
+                let b = batch.compact();
+                for r in 0..b.num_rows {
+                    let ScalarValue::Int64(id) = b.columns[0].get_scalar(r) else {
+                        panic!("expected id");
+                    };
+                    let region = b.columns[1].get_scalar(r);
+                    let ScalarValue::Int64(val) = b.columns[2].get_scalar(r) else {
+                        panic!("expected val");
+                    };
+                    let ScalarValue::Int64(rid) = b.columns[5].get_scalar(r) else {
+                        panic!("expected non-null _row_id");
+                    };
+                    map.insert(id, (rid, region, val));
+                }
+            }
+        }
+        map
+    };
+
+    let before = read_row_ids(&tbl_loc);
+    assert_eq!(before.len(), 6);
+
+    // 1. Full-partition UPDATE (all 'us' rows stay in 'us' -> hits full-batch direct write).
+    assert_eq!(
+        status_msg(
+            &mut ctx,
+            "UPDATE part_dml_lineage SET val = val + 5 WHERE region = 'us'"
+        ),
+        "Updated 3 rows"
+    );
+    let after_same_part = read_row_ids(&tbl_loc);
+    for id in 1..=3 {
+        assert_eq!(after_same_part[&id].0, before[&id].0);
+        assert_eq!(after_same_part[&id].1, ScalarValue::Utf8("us".into()));
+        assert_eq!(after_same_part[&id].2, before[&id].2 + 5);
+    }
+
+    // 2. Cross-partition UPDATE moving 'eu' -> NULL and NULL -> 'apac'.
+    assert_eq!(
+        status_msg(
+            &mut ctx,
+            "UPDATE part_dml_lineage \
+             SET region = CASE WHEN id = 4 THEN NULL WHEN id = 6 THEN 'apac' ELSE region END, \
+                 val = val + 1 \
+             WHERE id IN (4, 6)"
+        ),
+        "Updated 2 rows"
+    );
+    let after_cross_part = read_row_ids(&tbl_loc);
+    assert_eq!(after_cross_part[&4].0, before[&4].0);
+    assert_eq!(
+        after_cross_part[&4].1,
+        ScalarValue::Null(goose_ir::DataType::Utf8)
+    );
+    assert_eq!(after_cross_part[&4].2, 41);
+    assert_eq!(after_cross_part[&6].0, before[&6].0);
+    assert_eq!(after_cross_part[&6].1, ScalarValue::Utf8("apac".into()));
+    assert_eq!(after_cross_part[&6].2, 61);
+
+    // 3. Cross-partition MERGE INTO (update moving NULL -> 'us', delete id=5, insert NULL + 'eu').
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE part_dml_src (id BIGINT NOT NULL, region VARCHAR, val BIGINT NOT NULL, del BOOLEAN) \
+         USING ICEBERG LOCATION '{}'",
+        src_loc.display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql(
+        "INSERT INTO part_dml_src VALUES \
+         (4, 'us', 400, false), \
+         (5, 'eu', 0, true), \
+         (7, NULL, 70, false), \
+         (8, 'eu', 80, false)",
+    )
+    .unwrap();
+    assert_eq!(
+        status_msg(
+            &mut ctx,
+            "MERGE INTO part_dml_lineage AS t USING part_dml_src AS s ON t.id = s.id \
+             WHEN MATCHED AND s.del THEN DELETE \
+             WHEN MATCHED THEN UPDATE SET region = s.region, val = s.val \
+             WHEN NOT MATCHED THEN INSERT (id, region, val) VALUES (s.id, s.region, s.val)"
+        ),
+        "Merged 4 rows"
+    );
+
+    let after_merge = read_row_ids(&tbl_loc);
+    assert_eq!(after_merge.len(), 7);
+    assert!(!after_merge.contains_key(&5));
+    assert_eq!(after_merge[&4].0, before[&4].0);
+    assert_eq!(after_merge[&4].1, ScalarValue::Utf8("us".into()));
+    assert_eq!(after_merge[&4].2, 400);
+    assert_eq!(
+        after_merge[&7].1,
+        ScalarValue::Null(goose_ir::DataType::Utf8)
+    );
+    assert_eq!(after_merge[&7].2, 70);
+    assert_eq!(after_merge[&8].1, ScalarValue::Utf8("eu".into()));
+    assert_eq!(after_merge[&8].2, 80);
+}

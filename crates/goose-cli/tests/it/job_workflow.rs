@@ -86,15 +86,16 @@ fn local_scan_samples_reach_sql_and_cli_profiles() {
         measurement["sampled_source_cpu_ms"].is_number(),
         measurement["cpu_samples"].as_u64().unwrap() > 0
     );
+    assert!(measurement["claim_calls"].as_u64().unwrap() > 0);
+    assert_eq!(json["rows"], json!([[6]]));
     let explain = run(&[
         "sql",
         "--no-workspace",
-        "--format",
-        "json",
-        &format!("EXPLAIN ANALYZE {sql}"),
+        "-c",
+        &format!("EXPLAIN ANALYZE FORMAT JSON {sql}"),
     ]);
-    assert!(explain.contains("sampled_source_cpu_ms="));
-    assert!(explain.contains("claims="));
+    let profile: Value = serde_json::from_str(&explain).unwrap();
+    assert_eq!(profile["metrics"]["output_rows"], "1");
 }
 
 #[tokio::test]
@@ -352,6 +353,124 @@ dataset="tpch""#,
             .unwrap(),
     );
     assert!(local.contains("client_demo") && !local.contains("sample-value"));
+}
+
+async fn api(method: &str, url: &str, payload: Value, status: u16) -> Value {
+    let body = (!payload.is_null()).then(|| payload.to_string());
+    let reply = http_request(method, url, body.as_deref().map(str::as_bytes), &[])
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(reply.status, status, "{method} {url}: {json}");
+    if let Some(tag) = json["etag"].as_str() {
+        assert_eq!(reply.headers["etag"], format!(r#""{tag}""#));
+    }
+    json
+}
+
+#[tokio::test]
+async fn serve_job_history_never_limits_admission() {
+    let home = CliFixture::new();
+    let args = ["--max-concurrent-jobs", "1", "--max-queued-jobs", "200"];
+    let (_server, endpoint) = start_server(command(&home.0), &args);
+    let jobs = format!("{endpoint}/api/v1/jobs");
+    // An unattached stream holds the only execution slot until cancelled.
+    let submit = async || {
+        let req = json!({"sql":"SELECT 1","result_mode":"stream_arrow","wait_ms":0});
+        let job = api("POST", &jobs, req, 202).await;
+        format!("{jobs}/{}", job["job_id"].as_str().unwrap())
+    };
+    let first = submit().await;
+    for count in [200, 200, 3] {
+        let mut queued = Vec::new();
+        for _ in 0..count {
+            queued.push(submit().await);
+        }
+        if count == 200 {
+            let body = api("POST", &jobs, json!({"sql":"SELECT 2"}), 429).await;
+            assert_eq!(body["error"]["code"], "quota_exceeded", "{body}");
+        }
+        for url in queued {
+            api("DELETE", &url, Value::Null, 200).await;
+        }
+    }
+    let list = format!("{jobs}?limit=1");
+    let total = async || api("GET", &list, Value::Null, 200).await["total_count"].take();
+    assert_eq!(total().await, 403); // 2 * (1 + 200) terminal jobs plus the active stream
+    api("DELETE", &first, Value::Null, 200).await;
+    let done = api("GET", &format!("{first}?wait_ms=5000"), Value::Null, 200).await;
+    assert_eq!(done["state"], "CANCELLED");
+    assert_eq!(total().await, 402);
+}
+
+#[tokio::test]
+async fn serve_workspace_switch_moves_catalog_editor_and_watcher_together() {
+    let home = CliFixture::new();
+    let config = home.0.join("goose.toml");
+    let select = |path: &Path| {
+        let text = format!("[server]\nworkspace = '{}'\n", path.display());
+        std::fs::write(&config, text).unwrap();
+    };
+    let spec = |name: &str| format!("[catalogs.{name}]\ntype='sample'\ndataset='market'\n");
+    let a = home.0.join("ws_a.toml");
+    let b = home.0.join("ws_b.toml");
+    let bad = home.0.join("ws_bad.toml");
+    std::fs::write(&a, spec("original")).unwrap();
+    std::fs::write(&b, spec("second")).unwrap();
+    std::fs::write(&bad, "[").unwrap();
+    select(&a);
+    let args = ["--config", config.to_str().unwrap(), "--watch"];
+    let (_server, endpoint) = start_server(command(&home.0), &args);
+    let url = format!("{endpoint}/api/v1/workspace");
+    let reload = format!("{endpoint}/api/v1/cluster/reload");
+    let get = async || api("GET", &url, Value::Null, 200).await;
+    let put = async |doc: &Value, status| {
+        let body = json!({"content":spec("saved"),"expected_etag":doc["etag"]});
+        api("PUT", &url, body, status).await
+    };
+    let jobs = format!("{endpoint}/api/v1/jobs");
+    let catalogs = async || {
+        let job = api("POST", &jobs, json!({"sql":"SHOW CATALOGS"}), 200).await;
+        result_rows(&jobs, &job).await
+    };
+    let has = |rows: &Value, name: &str| rows.as_array().unwrap().iter().any(|r| r[0] == name);
+    let original = get().await;
+    select(&b);
+    api("POST", &reload, json!({}), 200).await;
+    let second = get().await;
+    assert_eq!(second["path_basename"], "ws_b.toml");
+    assert_eq!(second["content"], spec("second"));
+    assert!(has(&catalogs().await, "second"));
+    put(&original, 409).await;
+    let reply = put(&second, 200).await;
+    let saved = get().await;
+    assert_eq!(saved["etag"], reply["etag"]);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), spec("original"));
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), spec("saved"));
+    assert!(has(&catalogs().await, "saved"));
+
+    select(&bad);
+    api("POST", &reload, json!({}), 400).await;
+    assert_eq!(get().await, saved);
+    assert!(has(&catalogs().await, "saved"));
+    std::fs::write(&b, spec("original")).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = catalogs().await;
+            if has(&rows, "original") {
+                break;
+            }
+            assert!(has(&rows, "saved"));
+        }
+    })
+    .await
+    .unwrap();
+    let watched = get().await;
+    assert_eq!(watched["content"], original["content"]);
+    put(&original, 409).await;
+    put(&saved, 409).await;
+    put(&watched, 200).await;
+    assert!(has(&catalogs().await, "saved"));
 }
 
 #[tokio::test]

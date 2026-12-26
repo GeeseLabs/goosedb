@@ -431,6 +431,7 @@ impl PlannedQuery<'_> {
         let mut exec_ctx = self.ctx.fork();
         exec_ctx.cancel_flag = self.ctx.cancel_flag.clone();
         exec_ctx.query_pool = self.ctx.query_pool.clone();
+        exec_ctx.spill_account = self.ctx.spill_account.clone();
         exec_ctx.config = exec_config;
         let exec_schema = schema.clone();
         Ok(RecordBatchStream::lazy(schema, move || {

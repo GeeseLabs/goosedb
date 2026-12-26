@@ -24,6 +24,8 @@ use crate::ControlError;
 /// Projected scan work, including filter-only columns and pushed predicate selectivity.
 pub const DEFAULT_SCALE_OUT_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_STALE_TIMEOUT_MS: u64 = 30_000;
+/// Keep the last 256 retirements for diagnostics, independent of membership.
+pub const DEFAULT_MAX_RETIRED_WORKERS: usize = 256;
 /// Distributed wire protocol version required for worker registration.
 pub const WORKER_PROTOCOL_VERSION: u32 = goose_exec::distributed::protocol::PROTOCOL_VERSION;
 /// Engine version required for worker registration.
@@ -163,6 +165,7 @@ pub(crate) struct WorkerRegistration {
     pub(crate) http_addr: Option<String>,
     pub(crate) cpu_cores: usize,
     pub(crate) slot_capacity: usize,
+    pub(crate) memory_budget_bytes: Option<u64>,
     pub(crate) instance_id: u64,
     pub(crate) build: WorkerBuildInfo,
     pub(crate) transport: WorkerTransport,
@@ -328,7 +331,7 @@ impl WorkerEntry {
         };
         Self {
             slot_capacity: reg.slot_capacity,
-            memory_budget_bytes: None,
+            memory_budget_bytes: reg.memory_budget_bytes,
             cache: None,
             shuffle_reservoir: None,
             instance_id: reg.instance_id,

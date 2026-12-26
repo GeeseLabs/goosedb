@@ -17,6 +17,7 @@ mod types;
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -32,12 +33,110 @@ use crate::ControlError;
 use crate::history::now_epoch_ms;
 use crate::metrics::metric;
 
+#[derive(Default)]
+struct WorkerRegistry {
+    active: BTreeMap<String, WorkerEntry>,
+    retired: HashMap<String, WorkerEntry>,
+    retirement_order: VecDeque<(String, u64)>,
+}
+
+impl WorkerRegistry {
+    fn active_snapshot(&self, timeout: std::time::Duration) -> Vec<WorkerEntry> {
+        let now_ns = monotonic_now_ns();
+        self.active
+            .values()
+            .cloned()
+            .map(|mut entry| {
+                if entry.stale_at(now_ns, timeout) {
+                    entry.state = WorkerLifecycleState::Offline;
+                    entry.offline_reason = Some("heartbeat_timeout");
+                }
+                entry
+            })
+            .collect()
+    }
+
+    fn register(&mut self, mut entry: WorkerEntry) -> exn::Result<WorkerEntry, ControlError> {
+        let id = &entry.worker_id;
+        if let Some(previous) = self.active.get(id).or_else(|| self.retired.get(id)) {
+            // Tunnel generations are allocated before acquiring the registry lock.
+            if previous.generation >= entry.generation {
+                exn::bail!(ControlError::cas_conflict(
+                    "Worker registration was superseded"
+                ));
+            }
+            if previous.state == WorkerLifecycleState::Offline && !previous.idle_for_extra_work() {
+                if previous.maintenance_leases != 0 || previous.instance_id != entry.instance_id {
+                    exn::bail!(ControlError::cas_conflict(
+                        "Offline worker is still draining"
+                    ));
+                }
+                // A reconnecting instance keeps its load until the next heartbeat.
+                entry.active_tasks = previous.active_tasks;
+            }
+        }
+        self.retired.remove(id);
+        self.active.insert(id.clone(), entry.clone());
+        Ok(entry)
+    }
+
+    fn evict_stale(&mut self, now_ns: u64, timeout: std::time::Duration) -> usize {
+        let mut evicted = 0;
+        let drained = self.active.extract_if(.., |_, entry| {
+            if entry.stale_at(now_ns, timeout) {
+                entry.mark_offline("heartbeat_timeout");
+                evicted += 1;
+            }
+            entry.state == WorkerLifecycleState::Offline && entry.idle_for_extra_work()
+        });
+        for (id, entry) in drained {
+            // Re-registration removes the snapshot in O(1), leaving stale slots in
+            // `retirement_order`. Pop until live retired count drops below the hard cap.
+            while self.retired.len() >= DEFAULT_MAX_RETIRED_WORKERS {
+                let Some((old, generation)) = self.retirement_order.pop_front() else {
+                    break;
+                };
+                if self
+                    .retired
+                    .get(&old)
+                    .is_some_and(|w| w.generation == generation)
+                {
+                    self.retired.remove(&old);
+                }
+            }
+            // Drain stale front entries so repeated same-ID re-registrations cannot bloat FIFO.
+            while let Some((front_id, front_gen)) = self.retirement_order.front() {
+                if self
+                    .retired
+                    .get(front_id)
+                    .is_some_and(|w| w.generation == *front_gen)
+                {
+                    break;
+                }
+                self.retirement_order.pop_front();
+            }
+            self.retirement_order
+                .push_back((id.clone(), entry.generation));
+            self.retired.insert(id, entry);
+            // Amortized O(1) compaction bounds stale FIFO slots under repeated same-ID churn.
+            if self.retirement_order.len() > DEFAULT_MAX_RETIRED_WORKERS * 2 {
+                self.retirement_order.retain(|(wid, generation)| {
+                    self.retired
+                        .get(wid)
+                        .is_some_and(|w| w.generation == *generation)
+                });
+            }
+        }
+        evicted
+    }
+}
+
 /// Manages registered workers, heartbeats, graceful drain, stale eviction,
 /// adaptive scale-up-first routing, and cluster metrics.
 pub struct ClusterState {
     pub(crate) pool: std::sync::OnceLock<Arc<crate::pool::Pool>>,
     pub(super) generation: RwLock<crate::ServerGeneration>,
-    workers: RwLock<BTreeMap<String, WorkerEntry>>,
+    workers: RwLock<WorkerRegistry>,
     coordinator_id: RwLock<String>,
     shuffle_uri: RwLock<Option<String>>,
     scale_out_threshold_bytes: AtomicU64,
@@ -67,6 +166,7 @@ impl Drop for WarmWorkerLease<'_> {
         let mut workers = self.cluster.workers.write();
         for (id, generation, _) in &self.entries {
             if let Some(entry) = workers
+                .active
                 .get_mut(id)
                 .filter(|entry| entry.generation == *generation)
             {
@@ -81,7 +181,7 @@ impl ClusterState {
         Self {
             pool: Default::default(),
             generation: RwLock::default(),
-            workers: RwLock::new(BTreeMap::new()),
+            workers: RwLock::default(),
             coordinator_id: RwLock::new(String::new()),
             shuffle_uri: RwLock::new(None),
             scale_out_threshold_bytes: AtomicU64::new(scale_out_threshold_bytes),
@@ -166,8 +266,7 @@ impl ClusterState {
     }
 
     pub fn cluster_metrics(&self) -> ClusterMetrics {
-        let workers = self.list_workers();
-        self.cluster_metrics_for(&workers)
+        self.cluster_metrics_for(&self.active_workers())
     }
 
     fn cluster_metrics_for(&self, workers: &[WorkerEntry]) -> ClusterMetrics {

@@ -28,7 +28,9 @@ use super::CompactionRequest;
 use super::CompactionStagedOutput;
 use super::CompactionStrategy;
 use super::DEFAULT_COMPACT_TARGET_FILE_BYTES;
+use super::FileRefKey;
 use super::RUN_LOCK;
+use super::SnapshotPin;
 use super::open_run_lock;
 use super::remote_compaction_staging_dir;
 use super::sort::SortSpec;
@@ -226,14 +228,29 @@ fn execute_local(
         .map(|fp| data_file_key(&task.table_dir, Some(&meta.location), fp))
         .collect();
 
-    let src = IcebergTableSource::open_for_compaction(
-        format!("compact_g{}", task.group_id),
-        &task.table_dir,
-        meta,
-        task.base_snapshot_id,
-        &allowed_keys,
-        credentials.clone(),
-    )?;
+    let src = if let Some(pin) = SnapshotPin::find(&meta, task.base_snapshot_id, credentials) {
+        let keys: Vec<_> = allowed_keys
+            .iter()
+            .cloned()
+            .map(FileRefKey::Local)
+            .collect();
+        pin.index.source(
+            &meta,
+            &task.table_dir,
+            task.base_snapshot_id,
+            &keys,
+            credentials,
+        )?
+    } else {
+        IcebergTableSource::open_for_compaction(
+            format!("compact_g{}", task.group_id),
+            &task.table_dir,
+            meta,
+            task.base_snapshot_id,
+            &allowed_keys,
+            credentials.clone(),
+        )?
+    };
     if allowed_keys.len() != task.input_file_paths.len()
         || src.try_data_files()?.len() != allowed_keys.len()
     {
@@ -329,13 +346,28 @@ pub fn execute_compaction_group_location<'a>(
         })
         .collect::<exn::Result<HashSet<String>, IoError>>()?;
 
-    let src = IcebergTableSource::open_location_for_compaction(
-        format!("compact_g{}", task.group_id),
-        meta_source,
-        task.base_snapshot_id,
-        &allowed_keys,
-        effective_creds,
-    )?;
+    let src = if let Some(pin) = SnapshotPin::find(&meta, task.base_snapshot_id, &effective_creds) {
+        let keys: Vec<_> = allowed_keys
+            .iter()
+            .cloned()
+            .map(FileRefKey::Remote)
+            .collect();
+        pin.index.source(
+            &meta,
+            Path::new(""),
+            task.base_snapshot_id,
+            &keys,
+            &effective_creds,
+        )?
+    } else {
+        IcebergTableSource::open_location_for_compaction(
+            format!("compact_g{}", task.group_id),
+            meta_source,
+            task.base_snapshot_id,
+            &allowed_keys,
+            effective_creds,
+        )?
+    };
     if allowed_keys.len() != task.input_file_paths.len()
         || src.try_data_files()?.len() != allowed_keys.len()
     {
