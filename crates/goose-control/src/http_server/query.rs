@@ -14,7 +14,6 @@
 
 use std::time::Duration;
 
-use fastant::Instant;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
@@ -252,9 +251,9 @@ pub(super) async fn run(
     req: &ParsedHttpRequest,
     control: &ControlPlane,
     tenant: goose_ir::TenantTag,
-    started: Instant,
+    started_ns: u64,
 ) -> HttpOut {
-    execute(req, control, tenant, started)
+    execute(req, control, tenant, started_ns)
         .await
         .unwrap_or_else(|e| error(&e))
 }
@@ -263,7 +262,7 @@ async fn execute(
     req: &ParsedHttpRequest,
     control: &ControlPlane,
     tenant: goose_ir::TenantTag,
-    started: Instant,
+    started_ns: u64,
 ) -> exn::Result<HttpOut, ControlError> {
     let (request, options) = parse_submission(req, control, tenant)?;
     if crate::jobs::is_stream_result_mode(request.result_mode.as_deref()) {
@@ -281,7 +280,9 @@ async fn execute(
         ctrl.jobs.submit(ctrl.clone(), request)
     })
     .await?;
-    let wait = Duration::from_millis(wait_ms).saturating_sub(started.elapsed());
+    let elapsed =
+        Duration::from_nanos(crate::cluster::monotonic_now_ns().saturating_sub(started_ns));
+    let wait = Duration::from_millis(wait_ms).saturating_sub(elapsed);
     if !wait.is_zero() && !job.state.terminal() {
         job = control
             .jobs

@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
 use goose_ir::AggFunc;
 use goose_ir::DataType;
@@ -650,13 +649,6 @@ fn is_iceberg_table_dir(dir: &Path) -> bool {
     false
 }
 
-fn modified_ms_from_meta(meta: &std::fs::Metadata) -> Option<u64> {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-}
-
 fn dir_shallow_bytes(dir: &Path) -> u64 {
     let mut total = 0u64;
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -750,7 +742,7 @@ pub fn scan_local_data_files(root: &Path) -> LocalFilesResponse {
                         path: canon.display().to_string(),
                         kind: "goose".into(),
                         size_bytes: dir_shallow_bytes(&canon),
-                        modified_ms: modified_ms_from_meta(&meta),
+                        modified_ms: crate::notebooks::local_mtime_ms(&meta),
                     });
                 } else if is_iceberg_table_dir(&canon) {
                     out.push(LocalDataFile {
@@ -759,7 +751,7 @@ pub fn scan_local_data_files(root: &Path) -> LocalFilesResponse {
                         path: canon.display().to_string(),
                         kind: "iceberg".into(),
                         size_bytes: dir_shallow_bytes(&canon),
-                        modified_ms: modified_ms_from_meta(&meta),
+                        modified_ms: crate::notebooks::local_mtime_ms(&meta),
                     });
                 } else if depth < MAX_LOCAL_SCAN_DEPTH {
                     walk(&canon, canon_root, depth + 1, out, truncated);
@@ -773,7 +765,7 @@ pub fn scan_local_data_files(root: &Path) -> LocalFilesResponse {
                     path: canon.display().to_string(),
                     kind: kind.into(),
                     size_bytes: meta.len(),
-                    modified_ms: modified_ms_from_meta(&meta),
+                    modified_ms: crate::notebooks::local_mtime_ms(&meta),
                 });
             }
         }
@@ -787,7 +779,7 @@ pub fn scan_local_data_files(root: &Path) -> LocalFilesResponse {
                 path: canon_root.display().to_string(),
                 kind: "iceberg".into(),
                 size_bytes: dir_shallow_bytes(&canon_root),
-                modified_ms: modified_ms_from_meta(&meta),
+                modified_ms: crate::notebooks::local_mtime_ms(&meta),
             });
         }
     } else {

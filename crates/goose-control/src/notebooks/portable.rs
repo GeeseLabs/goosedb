@@ -68,6 +68,9 @@ pub(super) fn list_notebooks(dir: &Path) -> exn::Result<Vec<NotebookMetaDto>, Co
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
+        if meta.len() > MAX_NOTEBOOK_BYTES as u64 {
+            continue;
+        }
         let updated_at_ms = local_mtime_ms(&meta).unwrap_or(0);
         let title = std::fs::File::open(&path)
             .ok()
@@ -131,12 +134,12 @@ pub(super) fn write_notebook_atomic(
     }
     ensure_dir(dir, true)?;
     let target = dir.join(name);
-    if let Ok(meta) = std::fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            exn::bail!(ControlError::access_denied(
-                "Refusing to overwrite symlink or non-regular file in notebooks directory"
-            ));
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(&target)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        exn::bail!(ControlError::access_denied(
+            "Refusing to overwrite symlink or non-regular file in notebooks directory"
+        ));
     }
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));

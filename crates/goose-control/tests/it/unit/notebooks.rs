@@ -1157,6 +1157,38 @@ fn notebook_reads_stop_at_the_size_limit_even_if_the_file_grows() {
     assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
 }
 
+#[test]
+fn portable_list_notebooks_skips_files_exceeding_max_bytes_and_roundtrips() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "-- title: Portable Smoke\nSELECT 1;\n";
+    let (_, written_size) =
+        portable_write_notebook_atomic(dir.path(), "ok.goose.sql", content).unwrap();
+    assert_eq!(written_size, content.len() as u64);
+
+    let oversized_path = dir.path().join("oversized.goose.sql");
+    let file = std::fs::File::create(&oversized_path).unwrap();
+    file.set_len((MAX_NOTEBOOK_BYTES + 1) as u64).unwrap();
+    drop(file);
+
+    let listed = portable_list_notebooks(dir.path()).unwrap();
+    assert_eq!(
+        listed.len(),
+        1,
+        "oversized file must be skipped: {listed:?}"
+    );
+    assert_eq!(listed[0].name, "ok.goose.sql");
+    assert_eq!(listed[0].title.as_deref(), Some("Portable Smoke"));
+
+    let (read_back, _, size) = portable_read_notebook(dir.path(), "ok.goose.sql").unwrap();
+    assert_eq!((read_back.as_str(), size), (content, content.len() as u64));
+
+    let err = portable_read_notebook(dir.path(), "oversized.goose.sql").unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql);
+
+    portable_delete_notebook(dir.path(), "ok.goose.sql").unwrap();
+    assert!(portable_list_notebooks(dir.path()).unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn workspace_reader_grants_stamp_replaced_objects_at_the_same_uri() {
     let store = Arc::new(crate::common::mock_s3::MockS3Server::default());

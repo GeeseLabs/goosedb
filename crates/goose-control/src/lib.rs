@@ -30,7 +30,6 @@ mod execution;
 #[doc(hidden)]
 pub mod fuzzing;
 pub mod history;
-mod http_client;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod http_protocol;
@@ -150,10 +149,10 @@ pub use history::execution_profile_to_dto;
 pub use history::now_epoch_ms;
 pub(crate) use history::rbo_trace_to_dtos;
 pub use history::scalar_to_json;
-pub use http_client::HttpResponse;
-pub use http_client::http_post_json;
-pub use http_client::http_request;
-pub use http_client::http_request_with_timeout;
+pub use http_protocol::HttpResponse;
+pub use http_protocol::http_post_json;
+pub use http_protocol::http_request;
+pub(crate) use http_protocol::http_request_with_timeout;
 pub use http_server::HttpControlServer;
 pub use http_server::LocalDataFile;
 pub use http_server::LocalFilesResponse;

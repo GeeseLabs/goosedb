@@ -20,8 +20,10 @@
 //! also stops the sessions that use it. The listener does not offer TLS.
 
 mod commands;
+mod prepare;
 mod protocol;
 mod session;
+mod startup;
 mod types;
 
 use std::collections::HashMap;
@@ -169,10 +171,13 @@ struct CancelKey {
 
 /// The cancellable command of a session.
 #[derive(Default)]
-struct Running {
-    active: bool,
-    cancelled: bool,
-    job: Option<String>,
+enum Running {
+    #[default]
+    Idle,
+    Active {
+        cancelled: bool,
+        job: Option<String>,
+    },
 }
 
 impl Shared {
@@ -187,7 +192,7 @@ impl Shared {
                 secret: bits as i32,
             };
             if running.keys().all(|other| other.pid != key.pid) {
-                running.insert(key, Running::default());
+                running.insert(key, Running::Idle);
                 return Registration {
                     shared: self.clone(),
                     key,
@@ -203,9 +208,12 @@ impl Shared {
     /// Stops the command of the session that holds `key`. Unknown keys and idle sessions are
     /// ignored, and the requester is never told which.
     async fn cancel(&self, key: CancelKey) {
-        let job = self.update(key, |running| {
-            running.cancelled = running.active;
-            running.job.clone()
+        let job = self.update(key, |running| match running {
+            Running::Idle => None,
+            Running::Active { cancelled, job } => {
+                *cancelled = true;
+                job.clone()
+            }
         });
         if let Some(id) = job.flatten() {
             cancel_job(self.control.jobs.clone(), id).await;
@@ -230,9 +238,9 @@ struct Registration {
 impl Registration {
     fn begin(&self) -> ActiveCommand {
         self.shared.update(self.key, |running| {
-            *running = Running {
-                active: true,
-                ..Default::default()
+            *running = Running::Active {
+                cancelled: false,
+                job: None,
             };
         });
         ActiveCommand {
@@ -259,20 +267,38 @@ impl ActiveCommand {
     /// Associates the submitted job and reports whether cancellation was already requested.
     fn started(&self, job: &str) -> bool {
         self.shared
-            .update(self.key, |running| {
-                running.job = Some(job.to_owned());
-                running.cancelled
+            .update(self.key, |running| match running {
+                Running::Active {
+                    cancelled,
+                    job: slot,
+                } => {
+                    *slot = Some(job.to_owned());
+                    *cancelled
+                }
+                Running::Idle => false,
             })
             .unwrap_or(false)
     }
 
     fn finished(&self) {
-        self.shared.update(self.key, |running| running.job = None);
+        self.shared.update(self.key, |running| {
+            if let Running::Active { job, .. } = running {
+                *job = None;
+            }
+        });
     }
 
     fn cancelled(&self) -> bool {
         self.shared
-            .update(self.key, |running| running.cancelled)
+            .update(self.key, |running| {
+                matches!(
+                    running,
+                    Running::Active {
+                        cancelled: true,
+                        ..
+                    }
+                )
+            })
             .unwrap_or(false)
     }
 }
@@ -281,7 +307,10 @@ impl Drop for ActiveCommand {
     fn drop(&mut self) {
         let job = self
             .shared
-            .update(self.key, |running| std::mem::take(running).job);
+            .update(self.key, |running| match std::mem::take(running) {
+                Running::Active { job, .. } => job,
+                Running::Idle => None,
+            });
         if let Some(id) = job.flatten() {
             let jobs = self.shared.control.jobs.clone();
             crate::submit_control_cancel(move || {
