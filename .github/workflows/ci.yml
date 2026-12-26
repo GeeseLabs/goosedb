@@ -21,6 +21,7 @@ on:
   workflow_dispatch:
 
 env:
+  RUST_BACKTRACE: "1"
   CARGO_INCREMENTAL: "0"
   UV_VERSION: "0.13.13"
   RUST_TOOLCHAIN: "1.100.1"
@@ -119,7 +120,7 @@ jobs:
       - name: Check test tolerances
         run: |
           python3 scripts/check-test-tolerances.py
-          python3 -m unittest scripts/test_check_test_tolerances.py scripts/bench/test_check.py scripts/bench/test_microbench_report.py benchmarks/ops_funcs/test_ops_funcs.py benchmarks/tests/test_benchmarks.py
+          python3 -m unittest scripts/test_ci_failures.py scripts/test_check_test_tolerances.py scripts/bench/test_check.py scripts/bench/test_microbench_report.py benchmarks/ops_funcs/test_ops_funcs.py benchmarks/tests/test_benchmarks.py
       - run: rustup toolchain install stable --profile minimal --component clippy
       - if: ${{ needs.changes.outputs.code == 'true' }}
         run: rustup toolchain install nightly --profile minimal --component rustfmt

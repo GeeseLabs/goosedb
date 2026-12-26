@@ -19,6 +19,9 @@ on:
     - cron: "40 2 * * *"
   workflow_dispatch:
 
+env:
+  RUST_BACKTRACE: "1"
+
 permissions:
   contents: read
 
