@@ -103,7 +103,7 @@ impl Settings {
         Self::from_paths(paths)
     }
 
-    pub(super) fn from_paths(paths: Vec<(Layer, PathBuf)>) -> exn::Result<Self, CliError> {
+    pub fn from_paths(paths: Vec<(Layer, PathBuf)>) -> exn::Result<Self, CliError> {
         let mut merged = BTreeMap::<String, Table>::new();
         let mut auth_locations = BTreeMap::new();
         let mut sources = BTreeMap::new();

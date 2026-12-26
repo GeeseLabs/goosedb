@@ -64,6 +64,7 @@ pub mod config {
         pub use crate::config::export::render_repl_config;
     }
     pub mod layers {
+        pub use crate::config::layers::Layer;
         pub use crate::config::layers::Settings;
     }
 }

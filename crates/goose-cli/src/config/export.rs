@@ -63,10 +63,8 @@ pub fn render_cli_export(args: &ConfigExportArgs) -> exn::Result<String, CliErro
             cfg.server.grants = grants.into_iter().map(|g| g.to_string()).collect();
         }
     } else {
-        let client_token_file = cfg.auth.token_file.take();
         cfg.server = Default::default();
         cfg.auth = Default::default();
-        cfg.auth.token_file = client_token_file;
         cfg.access = Default::default();
         cfg.pool = Default::default();
     }
@@ -83,7 +81,6 @@ pub fn render_repl_config(
     cfg.repl.history_hints = Some(settings.editor.hints);
     cfg.repl.edit_mode = Some(settings.editor.edit_mode);
     cfg.repl.completion = Some(settings.editor.completion);
-    cfg.repl.history_file = settings.editor.history_file.clone();
     cfg.repl.history_size = Some(settings.editor.history_size);
     cfg.repl.color = Some(settings.editor.color);
     cfg.repl.expanded = Some(settings.render.expanded);
@@ -94,22 +91,62 @@ pub fn render_repl_config(
     render_redacted_config(&cfg, format)
 }
 
-/// Scrubs inline credentials and URI secrets from `cfg` and serializes to TOML or JSON.
+/// Scrubs inline credentials and URI secrets from `cfg`, prunes empty sections and arrays so
+/// exported files compose safely across config layers, and serializes to TOML or JSON.
 pub fn render_redacted_config(
     cfg: &ServerConfigFile,
     format: ConfigExportFormat,
 ) -> exn::Result<String, CliError> {
     let scrubbed = redact_config(cfg);
     let mut text = match format {
-        ConfigExportFormat::Toml => toml::to_string_pretty(&scrubbed)
-            .map_err(|e| CliError::internal(format!("Cannot serialize configuration: {e}")))?,
-        ConfigExportFormat::Json => serde_json::to_string_pretty(&scrubbed)
-            .map_err(|e| CliError::internal(format!("Cannot serialize configuration: {e}")))?,
+        ConfigExportFormat::Toml => {
+            let mut value = toml::Value::try_from(&scrubbed)
+                .map_err(|e| CliError::internal(format!("Cannot serialize configuration: {e}")))?;
+            prune_empty_toml(&mut value);
+            toml::to_string_pretty(&value)
+                .map_err(|e| CliError::internal(format!("Cannot serialize configuration: {e}")))?
+        }
+        ConfigExportFormat::Json => {
+            let mut value = serde_json::to_value(&scrubbed)
+                .map_err(|e| CliError::internal(format!("Cannot serialize configuration: {e}")))?;
+            prune_empty_json(&mut value);
+            serde_json::to_string_pretty(&value)
+                .map_err(|e| CliError::internal(format!("Cannot serialize configuration: {e}")))?
+        }
     };
     if !text.ends_with('\n') {
         text.push('\n');
     }
     Ok(text)
+}
+
+fn prune_empty_toml(value: &mut toml::Value) -> bool {
+    match value {
+        toml::Value::Table(map) => {
+            map.retain(|_, v| !prune_empty_toml(v));
+            map.is_empty()
+        }
+        toml::Value::Array(items) => {
+            items.retain_mut(|item| !prune_empty_toml(item));
+            items.is_empty()
+        }
+        _ => false,
+    }
+}
+
+fn prune_empty_json(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::Object(map) => {
+            map.retain(|_, v| !prune_empty_json(v));
+            map.is_empty()
+        }
+        serde_json::Value::Array(items) => {
+            items.retain_mut(|item| !prune_empty_json(item));
+            items.is_empty()
+        }
+        _ => false,
+    }
 }
 
 /// Dispatches REPL `.config [show|export [--format toml|json] [path]]`.
