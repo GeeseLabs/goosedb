@@ -12,7 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
+
+use x::policy::deps::check_dev_dep_cycles;
 use x::policy::deps::check_inheritance;
+use x::policy::deps::check_normal_dependencies;
+use x::policy::deps::check_workspace_manifest_sources;
+use x::policy::deps::expected_normal_dependencies;
+use x::workspace::Dependency;
+use x::workspace::Package;
+
+fn pkg(name: &str, normal: &[&str], dev: &[&str]) -> Package {
+    let mut dependencies = Vec::with_capacity(normal.len() + dev.len());
+    for &dep in normal {
+        dependencies.push(Dependency {
+            name: dep.to_owned(),
+            kind: None,
+        });
+    }
+    for &dep in dev {
+        dependencies.push(Dependency {
+            name: dep.to_owned(),
+            kind: Some("dev".to_owned()),
+        });
+    }
+    Package {
+        name: name.to_owned(),
+        manifest_path: format!("crates/{name}/Cargo.toml"),
+        targets: Vec::new(),
+        dependencies,
+    }
+}
 
 #[test]
 fn members_inherit_all_dependency_kinds() {
@@ -29,4 +59,124 @@ fn members_inherit_all_dependency_kinds() {
             }
         }
     }
+}
+
+#[test]
+fn exact_normal_dependency_pinning_covers_all_crates_and_rejects_drift() {
+    for name in [
+        "goose-parquet",
+        "goose-io",
+        "goose-cli",
+        "goose-test-utils",
+        "goose-bench",
+        "goose-test-s3",
+        "x",
+    ] {
+        let allowed = expected_normal_dependencies(name)
+            .unwrap_or_else(|| panic!("{name} must have an exact normal dependency allowlist"));
+        let exact: BTreeSet<&str> = allowed.iter().copied().collect();
+        check_normal_dependencies(name, &exact).unwrap();
+
+        let mut extra = exact.clone();
+        extra.insert("unexpected-crate");
+        let err = check_normal_dependencies(name, &extra).unwrap_err();
+        assert!(
+            err.contains(name) && err.contains("unexpected-crate"),
+            "{err}"
+        );
+    }
+
+    let mut missing = expected_normal_dependencies("x")
+        .unwrap()
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    missing.remove("toml");
+    let err = check_normal_dependencies("x", &missing).unwrap_err();
+    assert!(
+        err.contains("x requires normal direct dependencies"),
+        "{err}"
+    );
+
+    let err = check_normal_dependencies("goose-unregistered", &BTreeSet::new()).unwrap_err();
+    assert!(
+        err.contains("goose-unregistered") && err.contains("no exact normal dependency allowlist"),
+        "{err}"
+    );
+}
+
+#[test]
+fn dev_dep_cycle_ratchet_rejects_new_and_stale_cycles() {
+    // a <-normal- b <-normal- c, and a -dev-> c forms a transitive cycle (a, c).
+    // Self-dev-deps (a -dev-> a) and downward/acyclic dev-deps (c -dev-> b) are not cycles.
+    let packages = vec![
+        pkg("a", &[], &["a", "c"]),
+        pkg("b", &["a"], &[]),
+        pkg("c", &["b"], &["b"]),
+        pkg("d", &[], &["external"]),
+    ];
+
+    check_dev_dep_cycles(&packages, &[("a", "c")]).unwrap();
+
+    // New unreviewed cycle fails.
+    let err = check_dev_dep_cycles(&packages, &[]).unwrap_err();
+    assert!(
+        err.contains("new workspace dev-dependency cycles") && err.contains("(\"a\", \"c\")"),
+        "{err}"
+    );
+
+    // Stale allowlist entry fails once the cycle is gone.
+    let err = check_dev_dep_cycles(&packages, &[("a", "c"), ("b", "c")]).unwrap_err();
+    assert!(
+        err.contains("no longer cyclic") && err.contains("(\"b\", \"c\")"),
+        "{err}"
+    );
+
+    // Duplicate allowlist entries fail.
+    let err = check_dev_dep_cycles(&packages, &[("a", "c"), ("a", "c")]).unwrap_err();
+    assert!(err.contains("duplicate entry"), "{err}");
+}
+
+#[test]
+fn workspace_manifest_rejects_unused_workspace_dependencies_and_chrono() {
+    let root = r#"
+[workspace.dependencies]
+used-normal = "1"
+used-dev = "1"
+used-target-dev = "1"
+used-build = "1"
+dead-crate = "1"
+"#;
+    let member = r#"
+[dependencies]
+used-normal = { workspace = true }
+
+[dev-dependencies]
+used-dev.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+used-target-dev = { workspace = true }
+
+[build-dependencies]
+used-build = { workspace = true }
+"#;
+    let err = check_workspace_manifest_sources(root, &[("crates/example/Cargo.toml", member)])
+        .unwrap_err();
+    assert!(
+        err.contains("unused entries in [workspace.dependencies]") && err.contains("dead-crate"),
+        "{err}"
+    );
+
+    let clean_root = r#"
+[workspace.dependencies]
+used-normal = "1"
+used-dev = "1"
+used-target-dev = "1"
+used-build = "1"
+"#;
+    check_workspace_manifest_sources(clean_root, &[("crates/example/Cargo.toml", member)]).unwrap();
+
+    let chrono_root = "[workspace.dependencies]\nchrono = '0.4'\n";
+    let err = check_workspace_manifest_sources(chrono_root, &[]).unwrap_err();
+    assert!(err.contains("chrono is forbidden"), "{err}");
 }

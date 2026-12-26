@@ -1262,32 +1262,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fastrace"
-version = "0.7.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcef89a7c5b37f7c13551af01f509cbd5d32a8644c27423623639eb923cc2973"
-dependencies = [
- "fastant",
- "fastrace-macro",
- "parking_lot 0.12.5",
- "pin-project",
- "rand 0.10.4",
- "rtrb",
- "serde",
-]
-
-[[package]]
-name = "fastrace-macro"
-version = "0.7.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f1fdb97ada2fde7912c9cab29b560d550ccc467ca1f39c952ce4b05f8d152b3"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1548,7 +1522,6 @@ dependencies = [
  "goose-ir",
  "goose-parser",
  "goose-sample",
- "goose-test-utils",
  "goose-vector",
  "libc",
  "log",
@@ -1583,7 +1556,6 @@ dependencies = [
  "bytes",
  "exn",
  "fastant",
- "fastrace",
  "goose-control",
  "goose-dataframe",
  "goose-exec",
@@ -1611,7 +1583,6 @@ dependencies = [
  "exn",
  "goose-dataframe",
  "goose-exec",
- "goose-function",
  "goose-io",
  "goose-ir",
  "goose-optimizer",
@@ -1749,7 +1720,6 @@ dependencies = [
  "goose-test-utils",
  "goose-vector",
  "http",
- "icu_normalizer",
  "io-uring",
  "jiff 1.0.3",
  "libc",
@@ -1802,7 +1772,6 @@ dependencies = [
  "goose-function",
  "goose-ir",
  "goose-optimizer",
- "goose-vector",
  "insta",
  "stacksafe",
 ]
@@ -1858,7 +1827,6 @@ dependencies = [
  "goose-function",
  "goose-ir",
  "goose-parser",
- "goose-test-utils",
  "insta",
  "stacksafe",
 ]
@@ -3368,26 +3336,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
-name = "pin-project"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9"
-dependencies = [
- "pin-project-internal",
-]
-
-[[package]]
-name = "pin-project-internal"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4123,12 +4071,6 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
-
-[[package]]
-name = "rtrb"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
 
 [[package]]
 name = "rust-ini"

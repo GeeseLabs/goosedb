@@ -40,7 +40,6 @@ workspace = true
 [dependencies]
 exn = { workspace = true }
 goose-exec = { workspace = true }
-goose-function = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
 goose-optimizer = { workspace = true }

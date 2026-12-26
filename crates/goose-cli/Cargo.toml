@@ -42,7 +42,6 @@ bsize = { workspace = true }
 clap = { workspace = true }
 crossterm = { workspace = true }
 exn = { workspace = true }
-fastant = { workspace = true }
 goose-control = { workspace = true }
 goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
@@ -70,5 +69,5 @@ libc = { workspace = true }
 tikv-jemalloc-sys = { workspace = true }
 
 [dev-dependencies]
+fastant = { workspace = true }
 goose-cli = { workspace = true, features = ["test-utils"] }
-goose-test-utils = { workspace = true }

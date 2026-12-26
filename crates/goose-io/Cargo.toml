@@ -62,7 +62,6 @@ goose-parquet = { workspace = true }
 goose-sample = { workspace = true }
 goose-vector = { workspace = true }
 http = { workspace = true }
-icu_normalizer = { workspace = true }
 jiff = { workspace = true }
 log = { workspace = true }
 lz4_flex = { workspace = true }

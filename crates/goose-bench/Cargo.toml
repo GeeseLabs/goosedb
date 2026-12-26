@@ -38,7 +38,6 @@ goose-exec = { workspace = true, features = ["bench-internals"] }
 # Benchmarks model object-store latency with the simulated store.
 goose-io = { workspace = true, features = ["test-utils"] }
 goose-ir = { workspace = true }
-goose-sample = { workspace = true }
 goose-test-utils = { workspace = true }
 goose-vector = { workspace = true }
 parking_lot = { workspace = true }
@@ -47,3 +46,4 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 goose-bench = { workspace = true, features = ["test-utils"] }
+goose-sample = { workspace = true }

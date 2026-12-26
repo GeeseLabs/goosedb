@@ -38,7 +38,6 @@ blake3 = { workspace = true }
 bytes = { workspace = true }
 exn = { workspace = true }
 fastant = { workspace = true }
-fastrace = { workspace = true }
 goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
 goose-io = { workspace = true }
