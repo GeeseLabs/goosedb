@@ -1,0 +1,199 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Iceberg snapshot/metadata/diff and built-in sample table-function scan openers.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use goose_io::IcebergTableSource;
+use goose_io::IoError;
+use goose_io::TableSource;
+
+use super::codec::ScanUriOptions;
+use super::codec::percent_decode_scan_param;
+use crate::context::SessionContext;
+
+impl SessionContext {
+    pub(super) fn open_iceberg_snapshot_scan(
+        &self,
+        canonical_name: &str,
+        params: &ScanUriOptions,
+    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+        let selector = match (
+            params.snapshot_id,
+            params.as_of_timestamp_ms,
+            params.branch.as_deref(),
+            params.tag.as_deref(),
+        ) {
+            (Some(id), None, None, None) => goose_io::IcebergSnapshotSelector::SnapshotId(id),
+            (None, Some(ts), None, None) => goose_io::IcebergSnapshotSelector::TimestampMs(ts),
+            (None, None, Some(b), None) => goose_io::IcebergSnapshotSelector::Branch(b.to_owned()),
+            (None, None, None, Some(t)) => goose_io::IcebergSnapshotSelector::Tag(t.to_owned()),
+            _ => {
+                exn::bail!(IoError::invalid_sql(
+                    "Missing Iceberg time-travel selector (snapshot_id, as_of_timestamp_ms, branch, or tag)"
+                ));
+            }
+        };
+        self.with_iceberg_source_checked(
+            &params.uri,
+            "Iceberg time travel requires an Iceberg table",
+            |source| {
+                Ok(Arc::new(source.at_selector(canonical_name, selector)?) as Arc<dyn TableSource>)
+            },
+        )?
+        .ok_or_else(|| IoError::table_not_found(format!("Unknown table '{}'", params.uri)).into())
+    }
+
+    pub(super) fn open_iceberg_metadata_scan(
+        &self,
+        canonical_name: &str,
+        params: &ScanUriOptions,
+    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+        let meta_name = params
+            .metadata_table
+            .as_deref()
+            .ok_or_else(|| IoError::invalid_sql("Missing Iceberg metadata_table parameter"))?;
+        let meta_kind = goose_io::IcebergMetadataTable::parse(meta_name).ok_or_else(|| {
+            IoError::invalid_sql(format!("Unsupported Iceberg metadata table '{meta_name}'"))
+        })?;
+        let err_ctx = format!(
+            "Iceberg metadata table '{}' requires an Iceberg table",
+            meta_kind.as_str()
+        );
+        self.with_iceberg_source_checked(&params.uri, &err_ctx, |source| {
+            source.open_metadata_table(canonical_name, meta_kind)
+        })?
+        .ok_or_else(|| IoError::table_not_found(format!("Unknown table '{}'", params.uri)).into())
+    }
+
+    pub(super) fn open_iceberg_diff_scan(
+        &self,
+        canonical_name: &str,
+        params: &ScanUriOptions,
+    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+        if let Some(diff) = self.with_iceberg_source_checked(
+            &params.uri,
+            "iceberg_diff requires an Iceberg table",
+            |source| {
+                let meta_loc = source
+                    .metadata_location()
+                    .unwrap_or_else(|| source.table_location());
+                let creds = goose_io::credentials::StorageCredentials::from_wire_entries(
+                    source.storage_credentials_wire(),
+                )?
+                .with_location_policy(self.location_policy().clone());
+                let creds = if creds.is_empty() {
+                    self.credentials_for_location(meta_loc)?
+                } else {
+                    creds
+                };
+                Ok(Arc::new(goose_io::IcebergDiffTableSource::open_location(
+                    canonical_name,
+                    meta_loc,
+                    params.from_snapshot_id,
+                    params.to_snapshot_id,
+                    creds,
+                )?) as Arc<dyn TableSource>)
+            },
+        )? {
+            return Ok(diff);
+        }
+        self.location_policy().check_read_path(&params.uri)?;
+        let credentials = self.credentials_for_location(&params.uri)?;
+        Ok(Arc::new(goose_io::IcebergDiffTableSource::open_location(
+            canonical_name,
+            &params.uri,
+            params.from_snapshot_id,
+            params.to_snapshot_id,
+            credentials,
+        )?))
+    }
+
+    pub(super) fn open_iceberg_time_travel_scan(
+        &self,
+        canonical_name: &str,
+        uri: &str,
+        selector: goose_io::IcebergSnapshotSelector,
+    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+        self.location_policy().check_read_path(uri)?;
+        let credentials = self.credentials_for_location(uri)?;
+        Ok(Arc::new(IcebergTableSource::open_location_at(
+            canonical_name,
+            uri,
+            selector,
+            credentials,
+        )?))
+    }
+}
+
+pub(super) fn open_sample_scan(
+    name: &str,
+    kind: &str,
+    query: &str,
+) -> exn::Result<Arc<dyn TableSource>, IoError> {
+    use goose_sample::DEFAULT_SAMPLE_SEED;
+    use goose_sample::SampleDataset;
+    use goose_sample::SampleMetadataSource;
+    use goose_sample::SampleTableSource;
+
+    let mut args = BTreeMap::new();
+    if !query.is_empty() {
+        for segment in query.split('&') {
+            let (key, value) = segment
+                .split_once('=')
+                .ok_or_else(|| IoError::invalid_sql("Invalid sample scan argument"))?;
+            if args
+                .insert(key, percent_decode_scan_param(value)?)
+                .is_some()
+            {
+                exn::bail!(IoError::invalid_sql("Duplicate sample scan argument"));
+            }
+        }
+    }
+    let dataset = args
+        .remove("dataset")
+        .as_deref()
+        .map(SampleDataset::parse)
+        .transpose()?;
+    let source: Arc<dyn TableSource> = match kind {
+        "sample" => {
+            let dataset = dataset.ok_or_else(|| IoError::invalid_sql("Missing sample dataset"))?;
+            let table = args
+                .remove("table")
+                .ok_or_else(|| IoError::invalid_sql("Missing sample table"))?;
+            let sf: f64 = args
+                .remove("sf")
+                .map(|sf| sf.parse())
+                .transpose()
+                .map_err(|_| IoError::invalid_sql("Invalid sample scale factor"))?
+                .unwrap_or_else(|| dataset.default_sf());
+            let seed: u64 = args
+                .remove("seed")
+                .map(|seed| seed.parse())
+                .transpose()
+                .map_err(|_| IoError::invalid_sql("Invalid sample seed"))?
+                .unwrap_or(DEFAULT_SAMPLE_SEED);
+            Arc::new(SampleTableSource::new(name, dataset, &table, sf, seed)?)
+        }
+        "sample_datasets" if dataset.is_none() => Arc::new(SampleMetadataSource::datasets(name)),
+        "sample_queries" => Arc::new(SampleMetadataSource::queries(name, dataset)),
+        _ => exn::bail!(IoError::invalid_sql("Unexpected sample scan arguments")),
+    };
+    if !args.is_empty() {
+        exn::bail!(IoError::invalid_sql("Unexpected sample scan arguments"));
+    }
+    Ok(source)
+}

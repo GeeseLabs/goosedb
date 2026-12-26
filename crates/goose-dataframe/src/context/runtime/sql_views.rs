@@ -18,6 +18,7 @@ use goose_io::iceberg::ViewMetadata;
 use goose_io::iceberg::ViewRepresentation;
 use goose_io::iceberg::rest_client::IcebergRestClient;
 use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::Transformed;
@@ -817,12 +818,13 @@ impl SessionContext {
                 .publish(id, req, expected, &self.write_origin)
                 .map_err(DataFrameError::from_io)?;
         } else {
+            let schema = schema.with_qualifier(&key);
             Arc::make_mut(&mut self.runtime).temp_views.insert(
-                name.clone(),
+                key,
                 TempView {
                     pinned,
                     sql,
-                    schema: schema.with_qualifier(&name),
+                    schema,
                     database: db,
                     namespace: ns,
                 },

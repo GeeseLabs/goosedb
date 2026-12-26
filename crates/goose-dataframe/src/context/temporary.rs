@@ -29,7 +29,7 @@ use crate::error::DataFrameError;
 use crate::stream::PlannedQuery;
 
 impl SessionContext {
-    pub fn write_temp_table(
+    pub(super) fn write_temp_table(
         &mut self,
         name: &str,
         schema: Schema,

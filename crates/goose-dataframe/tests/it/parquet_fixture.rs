@@ -123,7 +123,7 @@ pub fn run_sql_with_profile(
     match crate::fixture_output(ctx, sql)? {
         SqlOutput::Rows {
             batches, profile, ..
-        } => Ok((batches, profile)),
+        } => Ok((batches, *profile)),
         SqlOutput::Explain(_) => panic!("expected SqlOutput::Rows"),
     }
 }

@@ -19,15 +19,20 @@
 //! statement can relax a sandbox restriction, and `SET sandbox_lock = true` permanently seals
 //! the sandbox for the session and all forked child contexts.
 
+use std::sync::Arc;
+
+use goose_io::TableSource;
 use goose_ir::ScalarValue;
 use goose_sql::SandboxSetting;
 use goose_sql::SandboxUpdate;
 
+use super::SessionContext;
+use super::information_schema::is_information_schema_table;
 use crate::DataFrameError;
 
 /// Effective sandbox limits combining session sandbox state with any host or workspace ceilings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SandboxEffective {
+pub(super) struct SandboxEffective {
     pub read_only: bool,
     pub deny_local: bool,
     pub max_scan_bytes: Option<u64>,
@@ -85,7 +90,7 @@ impl SessionSandbox {
     }
 
     /// Applies one monotonic sandbox update against the session's current effective bounds.
-    pub fn apply(
+    pub(super) fn apply(
         &mut self,
         update: SandboxUpdate,
         effective: SandboxEffective,
@@ -237,7 +242,7 @@ impl SessionSandbox {
     }
 
     /// Formats the effective sandbox state for `SHOW sandbox` and `SET sandbox_*` output.
-    pub fn rows(&self, effective: SandboxEffective) -> Vec<Vec<ScalarValue>> {
+    pub(super) fn rows(&self, effective: SandboxEffective) -> Vec<Vec<ScalarValue>> {
         let locked = self.locked;
         let row = |setting: SandboxSetting, value: String| {
             vec![
@@ -276,5 +281,158 @@ impl SessionSandbox {
             ),
             row(SandboxSetting::Lock, locked.to_string()),
         ]
+    }
+}
+
+impl SessionContext {
+    pub fn sandbox(&self) -> SessionSandbox {
+        self.sandbox
+    }
+
+    pub(super) fn sandbox_effective(&self) -> SandboxEffective {
+        let ws = self.runtime.workspace_limits();
+        let mem = self
+            .config
+            .memory_limit_bytes
+            .into_iter()
+            .chain(self.config.remote_stage_memory_limit_bytes)
+            .min()
+            .map(|v| v as u64);
+        let rec = self
+            .max_recursion_ceiling
+            .into_iter()
+            .chain(ws.max_recursion_depth.filter(|&v| v > 0))
+            .min();
+        SandboxEffective {
+            read_only: self.is_read_only(),
+            deny_local: self.location_policy().is_local_denied(),
+            max_scan_bytes: ws.max_scan_bytes,
+            max_memory_bytes: mem,
+            timeout_ms: ws.timeout_ms,
+            max_recursion_depth: rec,
+        }
+    }
+
+    /// Enforces `LocationPolicy` read checks on an already-registered table source when
+    /// `SET sandbox_deny_local = true` (or local access denial) is active.
+    pub(super) fn check_registered_source_policy(
+        &self,
+        name: &str,
+        source: &dyn TableSource,
+    ) -> exn::Result<(), goose_io::IoError> {
+        if !self.sandbox.deny_local {
+            return Ok(());
+        }
+        let policy = self.location_policy();
+        if let Some(loc) = self.registered_table_location(name) {
+            policy.check_read_path(loc)?;
+        }
+        if let Some(locs) = self.external_locations(name) {
+            for loc in locs {
+                policy.check_read_path(loc)?;
+            }
+        }
+        let any = source.as_any();
+        if let Some(parquet) = any.downcast_ref::<goose_io::ParquetTableSource>() {
+            for key in parquet.keys() {
+                policy.check_read_path(key)?;
+            }
+            for path in parquet.paths() {
+                policy.check_read_path(&path.to_string_lossy())?;
+            }
+        } else if let Some(text) = any.downcast_ref::<goose_io::TextTableSource>() {
+            for key in text.keys() {
+                policy.check_read_path(key)?;
+            }
+        } else if let Some(goose) = any.downcast_ref::<goose_io::GooseTableSource>() {
+            for key in goose.keys() {
+                policy.check_read_path(key)?;
+            }
+        } else if let Some(avro) = any.downcast_ref::<goose_io::AvroTableSource>() {
+            for key in avro.keys() {
+                policy.check_read_path(key)?;
+            }
+        } else if let Some(iceberg) = any.downcast_ref::<goose_io::IcebergTableSource>() {
+            policy.check_read_path(iceberg.table_location())?;
+            if let Some(meta) = iceberg.metadata_location() {
+                policy.check_read_path(meta)?;
+            }
+        } else if source.host_page_cache() {
+            exn::bail!(goose_io::IoError::access_denied(
+                "Local file access is denied by session sandbox"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_view_sources_policy(
+        &self,
+        name: &str,
+    ) -> exn::Result<(), goose_io::IoError> {
+        if !self.sandbox.deny_local {
+            return Ok(());
+        }
+        let policy = self.location_policy();
+        for dep in self.relation_sources(name) {
+            if let Some(src) = self.registered_source(&dep) {
+                self.check_registered_source_policy(&dep, src.as_ref())?;
+            } else if !is_information_schema_table(&dep)
+                && !goose_io::is_remote_uri(&dep)
+                && !dep.starts_with("goose_scan://")
+                && self.runtime_mount_for_table(&dep).is_none()
+            {
+                policy.check_read_path(&dep)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn sandbox_rows(&self) -> Vec<Vec<ScalarValue>> {
+        self.sandbox.rows(self.sandbox_effective())
+    }
+
+    /// Monotonically merges a connection-level `SessionSandbox` into this session and applies
+    /// every active restriction (`read_only`, `deny_local`, memory/recursion caps).
+    pub fn merge_sandbox(&mut self, incoming: SessionSandbox) {
+        self.sandbox.merge(incoming);
+        self.enforce_sandbox_state();
+    }
+
+    fn enforce_sandbox_state(&mut self) {
+        if self.sandbox.read_only {
+            self.read_only = true;
+        }
+        if self.sandbox.deny_local {
+            self.location_policy.deny_local_access();
+            if self.runtime.workspace_policy().is_some() {
+                Arc::make_mut(&mut self.runtime).deny_local_access();
+            }
+            self.clear_adhoc_sources();
+        }
+        if let Some(mem) = self.sandbox.max_memory_bytes {
+            self.clamp_memory_limit(usize::try_from(mem).unwrap_or(usize::MAX));
+        }
+        if let Some(depth) = self.sandbox.max_recursion_depth {
+            self.clamp_max_recursion_depth(depth);
+        }
+        if self.sandbox.locked && self.config.max_recursion_iterations > 0 {
+            self.sandbox.max_recursion_depth = self
+                .sandbox
+                .max_recursion_depth
+                .into_iter()
+                .chain(Some(self.config.max_recursion_iterations))
+                .min();
+            self.clamp_max_recursion_depth(self.config.max_recursion_iterations);
+        }
+    }
+
+    pub(super) fn apply_sandbox_update(
+        &mut self,
+        update: SandboxUpdate,
+    ) -> exn::Result<(), DataFrameError> {
+        let effective = self.sandbox_effective();
+        self.sandbox.apply(update, effective)?;
+        self.enforce_sandbox_state();
+        Ok(())
     }
 }

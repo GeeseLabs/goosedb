@@ -308,7 +308,7 @@ impl PlannedQuery<'_> {
             self.plan.schema()
         }
     }
-    pub fn optimization_trace(&self) -> exn::Result<OptimizationResult, DataFrameError> {
+    pub(crate) fn optimization_trace(&self) -> exn::Result<OptimizationResult, DataFrameError> {
         self.ctx.prepare_statistics(&self.plan)?;
         self.ctx
             .optimizer()
@@ -382,7 +382,7 @@ impl PlannedQuery<'_> {
         Ok(tree.render_redacted(format, goose_io::redact_uri_in_text))
     }
 
-    pub fn collect_with_profile(
+    pub(crate) fn collect_with_profile(
         self,
         state: Option<&crate::context::StatementState>,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
@@ -442,7 +442,7 @@ impl PlannedQuery<'_> {
     }
 
     /// Executes the query and pulls output batches from the physical plan.
-    pub fn execute_stream(self) -> exn::Result<RecordBatchStream, DataFrameError> {
+    pub(crate) fn execute_stream(self) -> exn::Result<RecordBatchStream, DataFrameError> {
         let _context = self.ctx.enter_context();
         self.ctx.with_execution_config(None, |config| {
             let (opt, mut memo) = self.ctx.optimize_owned_plan_with_memo(self.plan)?;

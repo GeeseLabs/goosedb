@@ -74,9 +74,9 @@ impl FormatScan for SessionContext {
         location: &str,
         options: &BTreeMap<String, String>,
     ) -> exn::Result<crate::sql_fixture::FixtureQuery<'_>, goose_dataframe::DataFrameError> {
-        self.fixture_table(&SessionContext::scan_location_key(
-            format, location, options,
-        )?)
+        let key = goose_dataframe::context::scan_uri_key_for_test(format, location, options)
+            .map_err(|e| goose_dataframe::DataFrameError::new(e.code, e.message.clone()))?;
+        self.fixture_table(&key)
     }
 }
 impl crate::sql_fixture::FixtureQuery<'_> {

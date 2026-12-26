@@ -35,6 +35,7 @@ mod iceberg_lineage_fastpath;
 mod iceberg_metadata_tables;
 mod iceberg_time_travel;
 mod internals;
+mod layer7_regressions;
 mod optimizer_failure_differential;
 pub(crate) mod prelude {
     pub use goose_dataframe::internal::*;

@@ -58,8 +58,8 @@ impl SessionErrorSlot {
         *self.0.lock() = None;
     }
 
-    fn set(&self, text: CString, json: CString) {
-        *self.0.lock() = Some((text, json));
+    fn set(&self, pair: (CString, CString)) {
+        *self.0.lock() = Some(pair);
     }
 
     fn text(&self) -> Option<CString> {
@@ -68,16 +68,6 @@ impl SessionErrorSlot {
 
     fn json(&self) -> Option<CString> {
         self.0.lock().as_ref().map(|(_, json)| json.clone())
-    }
-
-    fn set_exn(&self, err: &exn::Exn<DataFrameError>) {
-        let (text, json) = format_exn_error(err);
-        self.set(text, json);
-    }
-
-    fn set_panic(&self, msg: &str) {
-        let (text, json) = format_panic_error(msg);
-        self.set(text, json);
     }
 }
 
@@ -201,10 +191,7 @@ fn read_thread_cstring(key: &'static LocalKey<RefCell<Option<CString>>>) -> *con
         .unwrap_or(ptr::null())
 }
 
-fn record_null_session_error() {
-    let err: exn::Exn<DataFrameError> =
-        DataFrameError::invalid_sql("Missing session handle").into();
-    let (plain, json) = format_exn_error(&err);
+fn record_thread_error((plain, json): (CString, CString)) {
     catch_ffi_panic(
         || {
             store_thread_cstring(&ERROR, Some(plain));
@@ -212,6 +199,24 @@ fn record_null_session_error() {
         },
         |_| (),
     );
+}
+
+fn record_null_session_error() {
+    let err: exn::Exn<DataFrameError> =
+        DataFrameError::invalid_sql("Missing session handle").into();
+    record_thread_error(format_exn_error(&err));
+}
+
+/// # Safety
+/// `session` must be null or point to a live `GooseSession` for the duration of this call.
+unsafe fn record_session_panic(session: *const GooseSession, msg: &str) -> c_int {
+    let pair = format_panic_error(msg);
+    // SAFETY: Caller guarantees session is null or live.
+    if let Some(s) = unsafe { session.as_ref() } {
+        s.last_error.set(pair.clone());
+    }
+    record_thread_error(pair);
+    -1
 }
 
 /// # Safety
@@ -419,8 +424,8 @@ fn run(
         |e| Some(format_panic_error(e)),
     );
     match error {
-        Some((text, json)) => {
-            handle.last_error.set(text, json);
+        Some(pair) => {
+            handle.last_error.set(pair);
             -1
         }
         None => {
@@ -447,14 +452,14 @@ impl Iterator for SessionExportIter {
                 Ok(Some(Ok(batch))) => return Some(Ok(batch)),
                 Ok(Some(Err(e))) => {
                     if let Some(slot) = self.error_slot.upgrade() {
-                        slot.set_exn(&e);
+                        slot.set(format_exn_error(&e));
                     }
                     let error = goose_io::IoError::new(e.code, e.message.clone());
                     return Some(Err(e.raise(error)));
                 }
                 Err(panic_msg) => {
                     if let Some(slot) = self.error_slot.upgrade() {
-                        slot.set_panic(&panic_msg);
+                        slot.set(format_panic_error(&panic_msg));
                     }
                     return Some(Err(goose_io::IoError::new(
                         goose_ir::ErrorCode::Internal,
@@ -584,7 +589,7 @@ fn snapshot_progress(session: &Session) -> GooseProgress {
     let p = session.progress_counters();
     GooseProgress {
         struct_size: std::mem::size_of::<GooseProgress>(),
-        phase: u32::from(p.phase),
+        phase: u32::from(p.phase as u8),
         current_stage: p.current_stage,
         total_stages: p.total_stages,
         splits_done: p.splits_done,
@@ -723,7 +728,8 @@ pub unsafe extern "C" fn goose_session_import_arrow_stream(
                 })
             }
         },
-        |_| -1,
+        // SAFETY: session is null or live for the duration of this FFI call.
+        |msg| unsafe { record_session_panic(session, msg) },
     )
 }
 
@@ -836,17 +842,20 @@ pub unsafe extern "C" fn goose_session_cancel(session: *mut GooseSession) -> c_i
             handle.session.cancel();
             0
         },
-        |_| -1,
+        // SAFETY: session is null or live for the duration of this FFI call.
+        |msg| unsafe { record_session_panic(session, msg) },
     )
 }
 
 /// # Safety
-/// session must be null or live. out must point to an initialized GooseProgress
-/// with struct_size set to a supported output size from goose.h.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn goose_session_progress(
+/// `session` must be null or live; `out` must point to an initialized output struct whose
+/// leading `struct_size` word satisfies the `write_output_struct` contract.
+unsafe fn write_session_progress<T: Copy>(
     session: *const GooseSession,
-    out: *mut GooseProgress,
+    out: *mut T,
+    min_size: usize,
+    label: &str,
+    build: impl FnOnce(&Session) -> T,
 ) -> c_int {
     catch_ffi_panic(
         || {
@@ -858,22 +867,37 @@ pub unsafe extern "C" fn goose_session_progress(
                 };
                 // Atomic loads only: a statement running on another thread holds the
                 // session context and may hold the database catalog.
-                let snapshot = snapshot_progress(&s.session);
-                if let Err(err) = write_output_struct(out, snapshot, V1_PROGRESS_SIZE, "Progress") {
-                    s.last_error.set_exn(&err);
+                let snapshot = build(&s.session);
+                if let Err(err) = write_output_struct(out, snapshot, min_size, label) {
+                    s.last_error.set(format_exn_error(&err));
                     return -1;
                 }
             }
             0
         },
-        |msg| {
-            // SAFETY: If session is non-null, report panic in its error slot.
-            if let Some(s) = unsafe { session.as_ref() } {
-                s.last_error.set_panic(msg);
-            }
-            -1
-        },
+        // SAFETY: session is null or live for the duration of this FFI call.
+        |msg| unsafe { record_session_panic(session, msg) },
     )
+}
+
+/// # Safety
+/// session must be null or live. out must point to an initialized GooseProgress
+/// with struct_size set to a supported output size from goose.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn goose_session_progress(
+    session: *const GooseSession,
+    out: *mut GooseProgress,
+) -> c_int {
+    // SAFETY: Caller upholds the session and GooseProgress pointer contracts.
+    unsafe {
+        write_session_progress(
+            session,
+            out,
+            V1_PROGRESS_SIZE,
+            "Progress",
+            snapshot_progress,
+        )
+    }
 }
 
 /// # Safety
@@ -884,36 +908,16 @@ pub unsafe extern "C" fn goose_session_job_progress(
     session: *const GooseSession,
     out: *mut GooseJobProgress,
 ) -> c_int {
-    catch_ffi_panic(
-        || {
-            // SAFETY: Non-null pointers obey the size and lifetime contract above.
-            unsafe {
-                let Some(s) = session.as_ref() else {
-                    record_null_session_error();
-                    return -1;
-                };
-                let snapshot = GooseJobProgress {
-                    progress: snapshot_progress(&s.session),
-                    abi_version: u64::from(GOOSE_ABI_VERSION),
-                    cancel_epoch: s.session.cancel_epoch(),
-                };
-                if let Err(err) =
-                    write_output_struct(out, snapshot, V1_JOB_PROGRESS_SIZE, "Job progress")
-                {
-                    s.last_error.set_exn(&err);
-                    return -1;
-                }
+    // SAFETY: Caller upholds the session and GooseJobProgress pointer contracts.
+    unsafe {
+        write_session_progress(session, out, V1_JOB_PROGRESS_SIZE, "Job progress", |s| {
+            GooseJobProgress {
+                progress: snapshot_progress(s),
+                abi_version: u64::from(GOOSE_ABI_VERSION),
+                cancel_epoch: s.cancel_epoch(),
             }
-            0
-        },
-        |msg| {
-            // SAFETY: If session is non-null, report panic in its error slot.
-            if let Some(s) = unsafe { session.as_ref() } {
-                s.last_error.set_panic(msg);
-            }
-            -1
-        },
-    )
+        })
+    }
 }
 
 /// # Safety
