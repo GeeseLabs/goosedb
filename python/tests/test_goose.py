@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import ctypes as C
 from concurrent.futures import ThreadPoolExecutor
-from time import monotonic, sleep
+from threading import Event
 import gc
 import io
 import os
@@ -812,24 +812,72 @@ class DatabaseTest(unittest.TestCase):
                 session.sql("CREATE TEMP TABLE t AS SELECT 42")
 
     def test_concurrent_session_cancel_and_close(self):
-        query = ("SELECT SUM((a.l_orderkey + b.n_nationkey) % 7) FROM sample('tpch', 'lineitem', sf=2) a "
-                 "CROSS JOIN sample.tpch.nation b")
+        query = "SELECT value FROM generate_series(1, 100000) t(value)"
+
+        def pause():
+            ready.set()
+            self.assertTrue(resume.wait(8))
+
+        # Stop just before the query relinquishes its native session borrow.
+        # close() waits for that borrow, so release it on native cancellation.
+        def handoff(stream):
+            result = result_type(stream)
+            pause()
+            return result
+
+        def cancel_and_resume(handle):
+            status = cancel(handle)
+            resume.set()
+            return status
+
+        def consume():
+            if stage == "borrowed":
+                with patch.object(goose, "QueryResult", side_effect=handoff):
+                    result = session.sql(query)
+            else:
+                result = session.sql(query)
+                if stage == "reading":
+                    self.assertEqual(len(result.fetchmany(1)), 1)
+                pause()
+            return result.fetchall()
+
+        result_type = goose.QueryResult
         with goose.connect(num_threads=2) as db, ThreadPoolExecutor(1) as pool:
-            for close in (False, True):
-                with db.session() as session:
-                    submitted = pool.submit(lambda: session.sql(query).fetchall())
-                    deadline = monotonic() + 8
-                    while session.progress()["phase"] != "running" and monotonic() < deadline:
-                        sleep(0.001)
-                    self.assertEqual(session.progress()["phase"], "running")
-                    if close:
-                        session.close()
-                    else:
-                        session.cancel()
-                    with self.assertRaisesRegex(goose.GooseError, "(?i)cancel"):
-                        submitted.result(8)
-                    if not close:
-                        self.assertEqual(session.sql("SELECT 42").fetchall(), [(42,)])
+            for action in ("cancel", "close"):
+                for stage in ("borrowed", "returned", "reading"):
+                    with self.subTest(action=action, stage=stage), db.session() as session:
+                        ready, resume = Event(), Event()
+                        if stage == "borrowed":
+                            cancel = session._cancel_native
+                            session._cancel_native = cancel_and_resume
+                        submitted = pool.submit(consume)
+                        try:
+                            self.assertTrue(ready.wait(8))
+                            self.assertEqual(session.progress()["phase"], "running")
+                            getattr(session, action)()
+                        finally:
+                            resume.set()
+                        with self.assertRaisesRegex(goose.GooseError, "(?i)cancel"):
+                            submitted.result(8)
+                        if action == "cancel":
+                            self.assertEqual(session.sql("SELECT 42").fetchall(), [(42,)])
+                        else:
+                            session.close()
+                            with self.assertRaisesRegex(goose.GooseError, "closed"):
+                                session.sql("SELECT 42")
+
+    def test_detached_results_keep_their_own_streams(self):
+        with goose.connect() as db:
+            with db.session() as session:
+                previous = session.sql("SELECT 1")
+                current = session.sql("SELECT 2")
+            self.assertEqual(previous.fetchall(), [(1,)])
+            with self.assertRaisesRegex(goose.GooseError, "(?i)cancel"):
+                current.fetchall()
+            temporary = db.session().sql("SELECT 3")
+        gc.collect()
+        self.assertEqual(temporary.fetchall(), [(3,)])
+        self.assertEqual(goose.sql("SELECT 4").fetchall(), [(4,)])
 
     def test_trusted_tenant_options(self):
         with goose.connect(tenant_id="ops/acme") as s:

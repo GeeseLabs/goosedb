@@ -124,6 +124,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Embedded Rust, C11 ABI, Python (`pygoose`) & Packaging
 
+- Closing a Python embedded session cancels its current query even after the Arrow stream has been returned.
 - **Python (`pygoose`)**: Added lazy HTTP-client imports with eager native-library loading, PEP 249 `cursor()`, non-destructive `show()`/`format_table()`/`_repr_html_()`, `.to_arrow()`/`.to_polars()`/`.to_pandas()`, `LazyFrame`/`RecordBatch`/`__dataframe__` registration, single-query local dataframe discovery, positional `?` and typed (`Decimal`, `date`, `datetime`, `UUID`, `list`) parameters, `RemoteSession.mount()`/`.unmount()`, `Flock`, `job.to_local()`, and full nested/dictionary/`Utf8View` Arrow C Data interop.
 - **HTTP SDKs**: Added zero-dependency Go (`sdks/go`, Go 1.22+) and TypeScript (`sdks/typescript`, Node.js 24+) HTTP clients with exact 64-bit integer and decimal decoding, async jobs, and cancellation.
 - **Release engineering & stability**: Published `v1.0` stability and interface contracts (`docs/reference/stability.md`), moved Linux release builds to `manylinux_2_28` (`glibc >= 2.28`) gated on `debian:12` and `ubuntu:22.04` install tests, added PyPI Trusted Publishing (`uv publish --trusted-publishing always`), extended `release.yml` version guards across `Cargo.toml`, `pyproject.toml`, `console/package.json`, and `goose.h`, and expanded GHCR image tags (`vX.Y.Z`, `X.Y.Z`, `X.Y`, `latest`).

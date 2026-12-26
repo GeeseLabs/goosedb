@@ -209,9 +209,13 @@ class _Handle:
 
     def __del__(self):
         if getattr(self, "_handle", None):
-            self.close()
+            # A result may be the only remaining owner of a temporary session's query.
+            self._close(cancel=False)
 
     def close(self):
+        self._close(cancel=True)
+
+    def _close(self, *, cancel):
         with self._condition:
             handle, self._handle = self._handle, None
             if not handle:
@@ -220,6 +224,10 @@ class _Handle:
                 if self._cancel_native is not None:
                     self._cancel_native(handle)
                 self._condition.wait(timeout=0.02 if self._cancel_native else None)
+        # Returning an Arrow stream ends the handle borrow. The query can still
+        # be running, including one that started during the last borrow.
+        if cancel and self._cancel_native is not None:
+            self._cancel_native(handle)
         self._close_native(handle)
 
 
@@ -576,10 +584,10 @@ class Database(_Handle):
     def tenant_id(self):
         return self._default.tenant_id
 
-    def close(self):
+    def _close(self, *, cancel):
         if self._default is not None:
-            self._default.close()
-        super().close()
+            self._default._close(cancel=cancel)
+        super()._close(cancel=cancel)
 
     def apply_workspace(self, workspace):
         self._default.apply_workspace(workspace)
@@ -650,8 +658,11 @@ def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_thre
 
 def sql(sql, params=None, *, timeout=None) -> QueryResult:
     """Run SQL in a fresh in-memory database and return the last result."""
-    with connect() as db:
+    db = connect()
+    try:
         return db.sql(sql, params, timeout=timeout)
+    finally:
+        db._close(cancel=False)
 
 
 # Load the bundled library at import time when there is one, so a wrong glibc or
