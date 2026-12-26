@@ -6,7 +6,7 @@ For installation, wheel platforms, and end-to-end recipes, see [Python Bindings]
 
 ## Module Exports & Top-Level Helpers
 
-`pygoose.__all__` exports `Flock`, `connect`, `sql`, `version`, `Database`, `Session`, `RemoteSession`, `QueryResult`, `SchemaField`, `GooseError`, plus DB-API 2.0 constants (`apilevel`, `threadsafety`, `paramstyle`) and exception hierarchy (`Warning`, `Error`, `InterfaceError`, `DatabaseError`, `DataError`, `OperationalError`, `IntegrityError`, `InternalError`, `ProgrammingError`, `NotSupportedError`; `Cursor` is returned by `.cursor()`). Both `RemoteSession` and `FlockSession` subclass the unified `Session` protocol surface (retained as backward-compatible aliases). All engine, validation, closed-handle, and HTTP failures raise `pygoose.GooseError` (a `DatabaseError` and `RuntimeError` subclass carrying `.code`, `.category`, `.hint`, `.suggestions`, `.retryable`, `.next_action`, and `.job_id`; HTTP errors also carry `.status` and `.reason`).
+`pygoose.__all__` exports `Flock`, `Relation`, `connect`, `sql`, `table`, `relation`, `read_parquet`, `read_csv`, `read_tsv`, `read_json`, `read_goose`, `version`, `Database`, `Session`, `RemoteSession`, `QueryResult`, `SchemaField`, `GooseError`, plus DB-API 2.0 constants (`apilevel`, `threadsafety`, `paramstyle`) and exception hierarchy (`Warning`, `Error`, `InterfaceError`, `DatabaseError`, `DataError`, `OperationalError`, `IntegrityError`, `InternalError`, `ProgrammingError`, `NotSupportedError`; `Cursor` is returned by `.cursor()`). Both `RemoteSession` and `FlockSession` subclass the unified `Session` protocol surface (retained as backward-compatible aliases). All engine, validation, closed-handle, and HTTP failures raise `pygoose.GooseError` (a `DatabaseError` and `RuntimeError` subclass carrying `.code`, `.category`, `.hint`, `.suggestions`, `.retryable`, `.next_action`, and `.job_id`; HTTP errors also carry `.status` and `.reason`).
 
 Native library lookup checks `GOOSE_LIB_PATH`, the wheel's bundled `pygoose/_lib/libgoose_dataframe.{so,dylib,dll}`, `target/release/`, and `target/debug/`.
 
@@ -15,6 +15,8 @@ Native library lookup checks `GOOSE_LIB_PATH`, the wheel's bundled `pygoose/_lib
 | `pygoose.connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, token=None, timeout=30, tls_ca_file=None, ssl_context=None, compute=None)` | `Database` \| `RemoteSession` \| `FlockSession` | Opens an embedded `Database` (`:memory:`, `.goose` path, directory, or `sample://`), returns a `RemoteSession` for `http(s)://...`, or joins a `FlockSession` for `flock://<name>`. |
 | `pygoose.connect(*, flock, compute=None, read_only=False)` | `FlockSession` | Join a shared/managed Flock by object or name. Opening or closing the session does not own the Flock lifecycle. |
 | `pygoose.sql(sql, params=None, *, timeout=None)` | `QueryResult` | Executes `sql` in an isolated in-memory `Database` (optional positive `timeout` in seconds) and returns the final statement's streaming `QueryResult`. |
+| `pygoose.table(name)` / `pygoose.relation(sql, params=None)` | `Relation` | Builds a lazy `Relation` over the default embedded connection for a named table or SQL query. |
+| `pygoose.read_parquet(path, **opts)` / `read_csv` / `read_tsv` / `read_json` / `read_goose(path, table=None, **opts)` | `Relation` | Builds a lazy `Relation` scanning local or remote files using the default embedded connection. |
 | `pygoose.version()` | `str` | Returns the linked `libgoose_dataframe` semantic version string (for example `"0.1.0"`). |
 
 ## `Database` & `Session` (Embedded Engine)
@@ -68,6 +70,8 @@ The methods below are available identically on both `Database` (delegating to it
 | Method / Signature | Return Type | Description |
 | --- | --- | --- |
 | `sql(sql, params=None, *, timeout=None)` | `QueryResult` | Executes one or more semicolon-separated SQL statements (forwarding positive `timeout` seconds to `GooseQueryOptions.timeout_ms` locally or `limits.timeout_ms` remotely) and streams the final result. Local SQL also discovers `pyarrow`, `Polars`, and `pandas` DataFrame variables from the caller's Python frame by table name. |
+| `table(name)` / `relation(sql, params=None)` | `Relation` | Creates an immutable lazy `Relation` bound to this `Database`, `Session`, `RemoteSession`, or `FlockSession`. |
+| `read_parquet` / `read_csv` / `read_tsv` / `read_json` / `read_goose` | `Relation` | Creates an immutable lazy `Relation` scanning the given file path or URI with optional reader keyword options. |
 | `submit(sql, params=None)` | `Job` | Runs local SQL on a background thread or submits a remote read to its named coordinator. |
 | `resume(endpoint, job_id, *, coordinator_id)` | `Job` | Reopen a retained job with `db.resume("https://sg.example.com", **job.reference)`. |
 | `cursor()` | `Cursor` | Creates a DB-API 2.0 row cursor bound to this database or session. |
@@ -78,6 +82,34 @@ The methods below are available identically on both `Database` (delegating to it
 | `close()` | `None` | Releases the native session or database handle once in-flight calls complete. |
 
 **Parameter bindings (`params`)**: Pass a `dict` for named `$key` placeholders or a sequence (`list` / `tuple`) for positional `$1`, `$2`, ... placeholders. Supported Python values include `None`, `bool`, integers, finite `float`, `Decimal`, `str`, `bytes`, `datetime.date`, `datetime.datetime` (normalized to UTC microseconds), `uuid.UUID`, and homogeneous lists.
+
+## `Relation` (Lazy Query Builder)
+
+`Relation` is a zero-dependency, immutable lazy relational query builder that compiles to GooseDB SQL and delegates execution to any `Database`, `Session`, `RemoteSession`, or `FlockSession` (or to the lazily opened default embedded connection via module-level `pygoose.read_parquet(...)`, `pygoose.read_csv(...)`, `pygoose.read_tsv(...)`, `pygoose.read_json(...)`, `pygoose.read_goose(...)`, `pygoose.table(...)`, and `pygoose.relation(...)`).
+
+Every transform returns a new `Relation` without mutating the receiver or executing a query until an action or sink is called. Joins hoist both inputs into top-level CTEs and rename colliding `$param` placeholders automatically.
+
+| Method / Property | Return Type | Description |
+| --- | --- | --- |
+| `.select(*exprs)` | `Relation` | Projects SQL expressions. |
+| `.filter(predicate, params=None)` / `.where(predicate, params=None)` | `Relation` | Filters rows with a SQL boolean predicate (chaining preserves boolean precedence with parentheses). |
+| `.with_columns(**exprs)` | `Relation` | Appends computed expressions as named columns. |
+| `.drop(*cols)` | `Relation` | Removes columns using `SELECT * EXCLUDE (...)`. |
+| `.rename(mapping)` | `Relation` | Renames columns in place using `SELECT * RENAME (...)`. |
+| `.group_by(*keys).agg(*aggs, **named_aggs)` | `Relation` | Groups by key expressions and computes aggregate projections. |
+| `.join(other, on=None, how="inner", *, left_on=None, right_on=None)` | `Relation` | Joins two relations (`inner`, `left`, `right`, `full`, `cross`, `semi`, `anti`) using hoisted CTEs. |
+| `.order_by(*exprs)` | `Relation` | Orders rows by SQL ordering expressions. |
+| `.distinct(*on)` | `Relation` | Deduplicates rows (`SELECT DISTINCT` or `SELECT DISTINCT ON (...)`). |
+| `.limit(n, offset=0)` | `Relation` | Bounds output rows with an optional non-negative offset. |
+| `.summarize()` / `.describe()` | `Relation` | Compiles a lazy `SUMMARIZE` column profile. |
+| `.sql()` | `str` | Returns the compiled GooseDB SQL string without executing. |
+| `.explain(analyze=False, verbose=False, *, format=None, timeout=None)` | `str` | Returns the `EXPLAIN` plan string (`format`: `"text"` or `"json"`). |
+| `.schema` / `.columns` | `tuple[SchemaField, ...]` / `tuple[str, ...]` | Inspects output schema metadata via a zero-row execution. |
+| `.execute(timeout=None)` | `QueryResult` | Executes the relation and returns a streaming `QueryResult`. |
+| `.show(max_rows=20, *, file=None)` / `.format_table(max_rows=20)` / `._repr_html_()` | `None` / `str` | Renders bounded previews directly from execution. |
+| `.fetchall()` / `.fetchone()` / `.fetchmany(n=1)` / `.to_pylist()` / `.to_pydict()` | Python objects | Materializes rows or columns into Python structures. |
+| `.__arrow_c_stream__(requested_schema=None)` / `.to_arrow()` / `.to_polars()` / `.to_pandas(**kwargs)` | PyCapsule / DataFrame | Zero-copy Arrow C Stream export (`pyarrow.table(rel)`, `polars.from_arrow(rel)`, `db.register("t", rel)`) and DataFrame conversions. |
+| `.write_parquet(path, *, overwrite=True, compression=None)` / `.write_csv(...)` / `.write_goose(...)` | `None` | Writes the relation directly via GooseDB `COPY (...) TO ...` (pass `overwrite=False` to fail if the target exists). |
 
 ## `Cursor` (DB-API Style)
 

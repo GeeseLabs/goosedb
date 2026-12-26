@@ -34,6 +34,10 @@ use crate::workspace;
 
 /// Maximum accepted JSON-RPC line length over stdio (4 MiB) to bound memory on malformed streams.
 pub(crate) const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_SUMMARIZE_MAX_SCAN_ROWS: u64 = 100_000;
+const MAX_SUMMARIZE_MAX_SCAN_ROWS: u64 = 10_000_000;
+const DEFAULT_SAMPLE_ROWS: u8 = 10;
+const MAX_SAMPLE_ROWS: u8 = 50;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum LineRead {
@@ -226,23 +230,200 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn tools() -> Value {
+fn tool_annotations(read_only: bool, destructive: bool, idempotent: bool) -> Value {
+    json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": false,
+    })
+}
+
+fn tools(read_only: bool) -> Value {
     let string = json!({"type":"string","minLength":1});
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
-        json!({"name":name,"description":description,"inputSchema":{
-            "type":"object","properties":properties,"required":required,"additionalProperties":false
-        }})
+    let tool = |name: &str,
+                description: &str,
+                properties: Value,
+                required: &[&str],
+                annotations: Value| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false
+            },
+            "annotations": annotations,
+        })
     };
+    let ro = tool_annotations(true, false, true);
+    let query_annotations = tool_annotations(read_only, !read_only, read_only);
     json!({"tools":[
-        tool("list_catalogs","List mounted catalogs, kinds and schemas.",json!({}),&[]),
-        tool("list_tables","List tables and views. Pattern uses SQL LIKE (% and _).",
-            json!({"catalog":string,"schema":string,"pattern":string}),&[]),
-        tool("describe_table","Get column types, nullability and optional sample rows for a qualified table.",
-            json!({"table":string,"sample_rows":{"type":"integer","minimum":0,"maximum":5}}),&["table"]),
-        tool("explain_query","Plan a query without running it. Inspect scans and pruning.",json!({"sql":string}),&["sql"]),
-        tool("query","Execute one SQL statement and return a bounded result.",json!({"sql":string}),&["sql"]),
-        tool("workspace_status","Show source, profile, catalogs and limits without credentials.",json!({}),&[])
+        tool(
+            "list_catalogs",
+            "List mounted catalogs, kinds and schemas.",
+            json!({}),
+            &[],
+            ro.clone(),
+        ),
+        tool(
+            "list_tables",
+            "List tables and views. Pattern uses SQL LIKE (% and _).",
+            json!({"catalog":string,"schema":string,"pattern":string}),
+            &[],
+            ro.clone(),
+        ),
+        tool(
+            "describe_table",
+            "Get column types, nullability and optional sample rows for a qualified table.",
+            json!({"table":string,"sample_rows":{"type":"integer","minimum":0,"maximum":5}}),
+            &["table"],
+            ro.clone(),
+        ),
+        tool(
+            "summarize_table",
+            "Profile a table's columns (min, max, approx_unique, avg, std, q25, q50, q75, count, null_percentage) in one call.",
+            json!({
+                "table": string,
+                "max_scan_rows": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_SUMMARIZE_MAX_SCAN_ROWS,
+                    "default": DEFAULT_SUMMARIZE_MAX_SCAN_ROWS,
+                }
+            }),
+            &["table"],
+            ro.clone(),
+        ),
+        tool(
+            "sample_table",
+            "Return representative sampled rows from a table using TABLESAMPLE.",
+            json!({
+                "table": string,
+                "rows": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_SAMPLE_ROWS,
+                    "default": DEFAULT_SAMPLE_ROWS,
+                },
+                "seed": {"type": "integer", "minimum": 0},
+            }),
+            &["table"],
+            ro.clone(),
+        ),
+        tool(
+            "explain_query",
+            "Plan a query without running it. Inspect scans and pruning.",
+            json!({"sql":string}),
+            &["sql"],
+            ro.clone(),
+        ),
+        tool(
+            "query",
+            "Execute one SQL statement and return a bounded result.",
+            json!({"sql":string}),
+            &["sql"],
+            query_annotations,
+        ),
+        tool(
+            "workspace_status",
+            "Show source, profile, catalogs and limits without credentials.",
+            json!({}),
+            &[],
+            ro,
+        )
     ]})
+}
+
+fn default_summarize_max_scan_rows() -> u64 {
+    DEFAULT_SUMMARIZE_MAX_SCAN_ROWS
+}
+
+fn default_sample_rows() -> u8 {
+    DEFAULT_SAMPLE_ROWS
+}
+
+fn quote_mcp_table(table: &str) -> exn::Result<String, CliError> {
+    if table.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        exn::bail!(CliError::invalid_arg(
+            "Table name cannot contain NUL or newline characters"
+        ));
+    }
+    crate::repl::quote_table(table)
+}
+
+fn first_sql_token_starts_query(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return false;
+            }
+            continue;
+        }
+        break;
+    }
+    let rest = &sql[i..];
+    if rest.starts_with('(') {
+        return true;
+    }
+    let end = rest
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$'))
+        .unwrap_or(rest.len());
+    let head = &rest[..end];
+    head.eq_ignore_ascii_case("SELECT")
+        || head.eq_ignore_ascii_case("FROM")
+        || head.eq_ignore_ascii_case("WITH")
+        || head.eq_ignore_ascii_case("VALUES")
+}
+
+fn validate_explainable_query(sql: &str) -> exn::Result<String, CliError> {
+    let invalid = || CliError::invalid_arg("Expected one query without EXPLAIN or ANALYZE");
+    let ranges = goose_control::split_sql_statement_ranges(sql);
+    let [range] = ranges.as_slice() else {
+        exn::bail!(invalid());
+    };
+    let trimmed = &sql[range.clone()];
+    let explain = format!("EXPLAIN {trimmed}");
+    if !first_sql_token_starts_query(trimmed)
+        || goose_control::validate_read_only_sql(trimmed).is_err()
+        || goose_control::validate_read_only_sql(&explain).is_err()
+    {
+        exn::bail!(invalid());
+    }
+    Ok(explain)
+}
+
+fn is_tablesample_unsupported(err: &CliError) -> bool {
+    err.code == goose_ir::ErrorCode::InvalidSql
+        && err.message.to_ascii_lowercase().contains("tablesample")
 }
 
 #[derive(Deserialize)]
@@ -263,6 +444,18 @@ enum Tool {
         table: String,
         #[serde(default)]
         sample_rows: u8,
+    },
+    SummarizeTable {
+        table: String,
+        #[serde(default = "default_summarize_max_scan_rows")]
+        max_scan_rows: u64,
+    },
+    SampleTable {
+        table: String,
+        #[serde(default = "default_sample_rows")]
+        rows: u8,
+        #[serde(default)]
+        seed: Option<u64>,
     },
     ExplainQuery {
         sql: String,
@@ -296,11 +489,27 @@ impl Server {
                     Some(_) => "2025-03-26",
                     None => return invalid(),
                 };
-                json!({"protocolVersion":version,"capabilities":{"tools":{}},
-                    "serverInfo":{"name":"goosedb","version":env!("CARGO_PKG_VERSION")}})
+                let mode = if self.read_only {
+                    "read-only (writes blocked; start with --allow-writes to permit DDL/DML)"
+                } else {
+                    "read-write (--allow-writes enabled)"
+                };
+                let instructions = format!(
+                    "GooseDB SQL analytics server ({mode}). \
+                     Discover data with list_catalogs, list_tables, describe_table, \
+                     summarize_table (single-call column statistics), and sample_table (representative rows). \
+                     Use explain_query to inspect scans before large queries. \
+                     GooseDB supports FROM-first queries (e.g. FROM tbl WHERE ... LIMIT 20) and SUMMARIZE."
+                );
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "goosedb", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": instructions,
+                })
             }
             "ping" => json!({}),
-            "tools/list" => tools(),
+            "tools/list" => tools(self.read_only),
             "tools/call" => {
                 if params.get("arguments").is_none() {
                     params["arguments"] = json!({});
@@ -310,6 +519,13 @@ impl Server {
                 };
                 if args.iter().any(|(key, value)| match key.as_str() {
                     "sample_rows" => value.as_u64().is_none_or(|n| n > 5),
+                    "max_scan_rows" => value
+                        .as_u64()
+                        .is_none_or(|n| n == 0 || n > MAX_SUMMARIZE_MAX_SCAN_ROWS),
+                    "rows" => value
+                        .as_u64()
+                        .is_none_or(|n| !(1..=u64::from(MAX_SAMPLE_ROWS)).contains(&n)),
+                    "seed" => value.as_u64().is_none(),
                     _ => value.as_str().is_none_or(|s| s.trim().is_empty()),
                 }) {
                     return invalid();
@@ -362,14 +578,19 @@ impl Server {
                 return reply;
             }
             data["truncated"] = json!(true);
-            if let Some(key) = ["rows", "schemas", "catalogs"]
+            if let Some(key) = ["rows", "columns", "schemas", "catalogs"]
                 .into_iter()
-                .find(|&key| data[key].as_array().is_some_and(|a| !a.is_empty()))
+                .find(|&key| {
+                    (key != "columns" || data.get("column_count").is_some())
+                        && data[key].as_array().is_some_and(|a| !a.is_empty())
+                })
             {
                 let rows = data[key].as_array_mut().unwrap();
                 rows.truncate(rows.len() / 2);
                 if key == "rows" {
                     data["row_count"] = json!(rows.len());
+                } else if key == "columns" {
+                    data["column_count"] = json!(rows.len());
                 }
             } else if let Some(plan) = data["plan"].as_str().filter(|s| !s.is_empty()) {
                 data["plan"] = json!(&plan[..plan.floor_char_boundary(plan.len() / 2)]);
@@ -430,17 +651,68 @@ impl Server {
                 sql
             }
             Tool::DescribeTable { table, sample_rows } => {
-                let table = crate::repl::quote_table(&table)?;
+                let table = quote_mcp_table(&table)?;
                 format!("SELECT * FROM {table} LIMIT {sample_rows}")
             }
-            Tool::ExplainQuery { sql } => {
-                if !goose_control::is_plain_query_sql(&sql) {
-                    exn::bail!(CliError::invalid_arg(
-                        "Expected one query without EXPLAIN or ANALYZE"
-                    ));
-                }
-                format!("EXPLAIN {sql}")
+            Tool::SummarizeTable {
+                table,
+                max_scan_rows,
+            } => {
+                let quoted = quote_mcp_table(&table)?;
+                let sql = format!(
+                    "SUMMARIZE (SELECT * FROM {quoted} LIMIT {max_scan_rows}) AS _goose_summary"
+                );
+                let data = self.execute(&sql).await?;
+                let col_names: Vec<&str> = data["columns"]
+                    .as_array()
+                    .ok_or_else(|| CliError::internal("Invalid summary response"))?
+                    .iter()
+                    .filter_map(|c| c["name"].as_str())
+                    .collect();
+                let rows = data["rows"]
+                    .as_array()
+                    .ok_or_else(|| CliError::internal("Invalid summary response"))?;
+                let profile: Vec<Value> = rows
+                    .iter()
+                    .filter_map(|row| row.as_array())
+                    .map(|vals| {
+                        let mut obj = serde_json::Map::with_capacity(col_names.len());
+                        for (name, val) in col_names.iter().zip(vals.iter()) {
+                            obj.insert((*name).to_owned(), val.clone());
+                        }
+                        Value::Object(obj)
+                    })
+                    .collect();
+                return Ok(json!({
+                    "table": table,
+                    "max_scan_rows": max_scan_rows,
+                    "columns": profile,
+                    "column_count": profile.len(),
+                    "truncated": data["truncated"],
+                    "elapsed_ms": data["elapsed_ms"],
+                    "bytes_scanned": data["bytes_scanned"],
+                }));
             }
+            Tool::SampleTable { table, rows, seed } => {
+                let quoted = quote_mcp_table(&table)?;
+                let sample_sql = match seed {
+                    Some(seed) => format!(
+                        "SELECT * FROM {quoted} TABLESAMPLE BERNOULLI ({rows} ROWS) REPEATABLE ({seed}) LIMIT {rows}"
+                    ),
+                    None => format!(
+                        "SELECT * FROM {quoted} TABLESAMPLE BERNOULLI ({rows} ROWS) LIMIT {rows}"
+                    ),
+                };
+                return match self.execute(&sample_sql).await {
+                    Ok(result) => Ok(result),
+                    Err(err) if is_tablesample_unsupported(&err) => {
+                        let fallback = format!("SELECT * FROM {quoted} LIMIT {rows}");
+                        self.execute(&fallback).await
+                    }
+                    Err(err) => Err(err),
+                };
+            }
+            Tool::ExplainQuery { sql } => validate_explainable_query(&sql)?,
             Tool::Query { sql } => sql,
         };
         self.execute(&sql).await
