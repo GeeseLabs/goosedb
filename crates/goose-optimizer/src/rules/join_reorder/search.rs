@@ -809,16 +809,24 @@ fn search_connected(
                     .unwrap()
                 });
             }
+            let widths = partitioned::subset_widths(leaves);
             let mut best = None;
             for (i, (basis, neighbors, _)) in graphs.into_iter().enumerate() {
-                // Price every equivalent basis in the same units. An unproved layout
-                // falls back to row costs for the entire equivalence class.
+                // Price every equivalent basis in the same unified JoinCostModel units.
                 let candidate = match &layouts {
-                    Some(layouts) if leaves.len() <= 8 => {
-                        partitioned::search::<4>(&neighbors, &rows, Some(&layouts[i]))
-                    }
-                    Some(layouts) => partitioned::search::<2>(&neighbors, &rows, Some(&layouts[i])),
-                    None => partitioned::search::<1>(&neighbors, &rows, None),
+                    Some(layouts) if leaves.len() <= 8 => partitioned::search::<4>(
+                        &neighbors,
+                        &rows,
+                        Some(&widths),
+                        Some(&layouts[i]),
+                    ),
+                    Some(layouts) => partitioned::search::<2>(
+                        &neighbors,
+                        &rows,
+                        Some(&widths),
+                        Some(&layouts[i]),
+                    ),
+                    None => partitioned::search::<1>(&neighbors, &rows, Some(&widths), None),
                 };
                 cx.report(|out| {
                     if let Some((tree, cost)) = &candidate {
@@ -942,7 +950,7 @@ fn join_inputs(
 
 #[cfg(feature = "test-utils")]
 pub(crate) fn best_connected_tree(neighbors: &[usize], rows: &[f64]) -> Option<JoinTree> {
-    partitioned::search::<1>(neighbors, rows, None).map(|(tree, _)| tree)
+    partitioned::search::<1>(neighbors, rows, None, None).map(|(tree, _)| tree)
 }
 
 /// Enumerate oriented connected bipartitions in deterministic submask order.

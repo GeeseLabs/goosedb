@@ -647,8 +647,10 @@ fn cyclic_mn_join_keeps_cycle_closing_dimension_before_large_fact() {
         .find(|l| l.contains("Join (Inner):"))
         .expect("root inner join");
     assert!(
-        root_join_line.contains("inv_item_sk") && root_join_line.contains("inv_date_sk"),
-        "Expected inv to join with BOTH inv_item_sk and inv_date_sk at the top, got:\n{tree}"
+        root_join_line.contains("inv_item_sk")
+            && root_join_line.contains("cs_item_sk")
+            && root_join_line.contains("d_date_sk"),
+        "Expected outer join to combine BOTH the item key and the cycle-closing date key, got:\n{tree}"
     );
     assert!(
         !tree
@@ -1104,8 +1106,25 @@ fn composite_fanout_on_base_scans() {
         .unwrap();
     let trace = trace.into_inner();
     let pair = trace.subsets.iter().find(|s| s.mask == 3).unwrap();
-    let extra = goose_optimizer::test_utils::cardinality::extra_key_selectivity(1);
-    assert_eq!(pair.cost_rows, Some(1000. * 1000. / (10. * 10.) * extra));
+    let (domain, _, _) =
+        goose_ir::stats::composite_join_domain(&[(10., 10.), (10., 10.)], 1000., 1000.);
+    let expected_ir = goose_ir::stats::estimate_join_cardinality_with_ndvs(
+        CardinalityEstimate {
+            est_rows: 1000.,
+            base_rows: 1000.,
+        },
+        CardinalityEstimate {
+            est_rows: 1000.,
+            base_rows: 1000.,
+        },
+        JoinType::Inner,
+        2,
+        &[(Some(10), Some(10)), (Some(10), Some(10))],
+        None,
+    )
+    .est_rows;
+    assert_eq!(pair.cost_rows, Some(1000. * (1000. / domain)));
+    assert_eq!(pair.cost_rows.unwrap().round(), expected_ir.round());
 }
 
 #[test]

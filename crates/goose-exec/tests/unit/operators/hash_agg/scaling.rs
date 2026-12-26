@@ -1449,7 +1449,7 @@ fn mandatory_slot_growth_reserves_replacement_before_updating_counts() {
         &[count_star()],
         &schema,
         HashAggMode::Single,
-        Arc::new(Schema::new(fields)),
+        Arc::new(Schema::new(fields.into_vec())),
         1,
         OperatorMetrics::new_arc(),
     )

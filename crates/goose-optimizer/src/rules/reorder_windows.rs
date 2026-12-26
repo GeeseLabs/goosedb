@@ -82,6 +82,12 @@ impl WindowStage {
             .map_or(&[], |w| w.order_by.as_slice())
     }
 
+    fn can_share_stage(&self) -> bool {
+        self.partition_limit.is_none()
+            && !self.window_exprs.is_empty()
+            && self.window_exprs.iter().all(WindowExpr::can_share_stage)
+    }
+
     fn is_order_free_whole_partition_agg(&self) -> bool {
         self.partition_limit.is_none()
             && !self.window_exprs.is_empty()
@@ -260,7 +266,9 @@ fn schedule_stages(stages: &[WindowStage], edges: &[Vec<usize>]) -> Vec<usize> {
     while order.len() < n {
         let ready: Vec<usize> = (0..n).filter(|&i| !emitted[i] && in_deg[i] == 0).collect();
 
-        let next = if let Some(p) = prev {
+        let next = if let Some(p) = prev
+            && stages[p].can_share_stage()
+        {
             let p_part = stages[p].partition_by();
             let p_ord = stages[p].order_by();
             // 1. Same partition AND order_by is a prefix of previous stage's order_by (finest
@@ -269,7 +277,9 @@ fn schedule_stages(stages: &[WindowStage], edges: &[Vec<usize>]) -> Vec<usize> {
                 .iter()
                 .copied()
                 .filter(|&i| {
-                    stages[i].partition_by() == p_part && p_ord.starts_with(stages[i].order_by())
+                    stages[i].can_share_stage()
+                        && stages[i].partition_by() == p_part
+                        && p_ord.starts_with(stages[i].order_by())
                 })
                 .max_by(|&a, &b| {
                     stages[a]
@@ -283,7 +293,9 @@ fn schedule_stages(stages: &[WindowStage], edges: &[Vec<usize>]) -> Vec<usize> {
                     ready
                         .iter()
                         .copied()
-                        .filter(|&i| stages[i].partition_by() == p_part)
+                        .filter(|&i| {
+                            stages[i].can_share_stage() && stages[i].partition_by() == p_part
+                        })
                         .max_by(|&a, &b| {
                             stages[a]
                                 .order_by()
@@ -299,16 +311,21 @@ fn schedule_stages(stages: &[WindowStage], edges: &[Vec<usize>]) -> Vec<usize> {
         let chosen = next.unwrap_or_else(|| {
             // 3. Open the earliest ready partition group, starting with its finest (longest)
             //    order_by so shorter prefixes follow immediately.
-            let earliest_part = ready
+            let earliest_idx = ready
                 .iter()
                 .copied()
                 .min_by_key(|&i| stages[i].orig_idx)
-                .map(|i| stages[i].partition_by())
                 .unwrap();
+            if !stages[earliest_idx].can_share_stage() {
+                return earliest_idx;
+            }
+            let earliest_part = stages[earliest_idx].partition_by();
             ready
                 .iter()
                 .copied()
-                .filter(|&i| stages[i].partition_by() == earliest_part)
+                .filter(|&i| {
+                    stages[i].can_share_stage() && stages[i].partition_by() == earliest_part
+                })
                 .max_by(|&a, &b| {
                     stages[a]
                         .order_by()
@@ -378,11 +395,11 @@ fn rewrite_plan(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>, IrError> 
         loop {
             let mut pair = None;
             'outer_eq: for i in 0..stages.len() {
-                if stages[i].partition_limit.is_some() {
+                if !stages[i].can_share_stage() {
                     continue;
                 }
                 for j in (i + 1)..stages.len() {
-                    if stages[j].partition_limit.is_some() {
+                    if !stages[j].can_share_stage() {
                         continue;
                     }
                     if stages[i].partition_by() == stages[j].partition_by()
@@ -407,13 +424,13 @@ fn rewrite_plan(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>, IrError> 
         loop {
             let mut pair = None;
             for i in 0..stages.len() {
-                if !stages[i].is_order_free_whole_partition_agg() {
+                if !stages[i].can_share_stage() || !stages[i].is_order_free_whole_partition_agg() {
                     continue;
                 }
                 let target = (0..stages.len())
                     .filter(|&j| {
                         j != i
-                            && stages[j].partition_limit.is_none()
+                            && stages[j].can_share_stage()
                             && !stages[j].order_by().is_empty()
                             && stages[j].partition_by() == stages[i].partition_by()
                             && merge_preserves_acyclic(i, j, &reach)

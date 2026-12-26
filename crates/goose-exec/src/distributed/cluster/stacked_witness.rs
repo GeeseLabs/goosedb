@@ -86,7 +86,7 @@ impl StackedWitnessConsumer {
             mode: HashAggMode::Final,
             schema: self.final_schema.clone(),
         };
-        let mut join_fields = self.cand_schema.fields.clone();
+        let mut join_fields = self.cand_schema.fields.to_vec();
         for f in &self.final_schema.fields {
             let mut f = f.clone();
             if self.join_type == JoinType::Left {

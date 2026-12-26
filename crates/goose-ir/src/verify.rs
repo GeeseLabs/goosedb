@@ -640,7 +640,7 @@ impl<'a> Verifier<'a> {
                     crate::JoinKind::MarkIn(spec) => {
                         let pair = [(spec.left_expr.clone(), spec.right_expr.clone())];
                         self.scoped("in".into(), |v| v.keys(&pair, &ls, &rs))?;
-                        let mut fields = ls.fields;
+                        let mut fields = ls.fields.into_vec();
                         fields.push(Field::new("mark", DataType::Boolean, true));
                         self.same_schema(schema, &Schema::new(fields))
                     }

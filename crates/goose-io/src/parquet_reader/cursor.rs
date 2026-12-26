@@ -324,7 +324,7 @@ pub(super) fn open_planned_parquet_cursor(
         if let Some((native_morsel, native_indices)) =
             crate::parquet_variant::native_scalar_layout(&meta, &morsel, &proj_indices)
         {
-            (native_morsel, native_indices, None)
+            (native_morsel, native_indices, pages)
         } else {
             let reader = crate::parquet_variant::open_arrow_rows(
                 &morsel,

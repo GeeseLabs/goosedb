@@ -337,7 +337,7 @@ fn calibrate_cost_profile() {
         }],
         partition_limit: None,
         partial: false,
-        schema: Schema::new(win_out_fields),
+        schema: Schema::new(win_out_fields.into_vec()),
     };
     let window_us = time_median_us(&window_plan, &cfg_local, &catalog, 5);
     let window_us_per_mib = (window_us - win_scan_us).max(1.0) / win_mib;

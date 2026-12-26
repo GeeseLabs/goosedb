@@ -262,7 +262,7 @@ fn hive_null_partition_pruning_handles_casts_and_empty_in_lists() {
     let spec = discover_hive_partitions(&files, &phys);
     let mut all_fields = phys.fields.clone();
     all_fields.extend(spec.fields.clone());
-    let full_schema = Schema::new(all_fields);
+    let full_schema = Schema::new(all_fields.into_vec());
     let shard_col = goose_ir::col("shard");
 
     // `CAST(shard AS DOUBLE) = 1.5` MUST prune the NULL partition file (file 1).

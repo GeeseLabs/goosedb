@@ -617,7 +617,7 @@ fn grouping_extrema_resolve_projections_against_the_scan_schema() {
         range(ScalarValue::Utf8("x".into()), ScalarValue::Utf8("y".into())),
     )]);
     let source = Arc::new(ProvenSource {
-        scan_schema: Some(Schema::new(fields.clone())),
+        scan_schema: Some(Schema::new(fields.to_vec())),
         ..Arc::into_inner(t.source(vec![], proofs)).unwrap()
     });
     let catalog = HashMap::from([("t".to_string(), source.clone() as Arc<dyn TableSource>)]);
@@ -625,7 +625,7 @@ fn grouping_extrema_resolve_projections_against_the_scan_schema() {
     let ctx = ExecutionContext::local(&config, &catalog);
     let spec = TableScanSpec {
         projection: Some(vec![3]),
-        ..TableScanSpec::new("t", Schema::new(fields))
+        ..TableScanSpec::new("t", Schema::new(fields.into_vec()))
     };
     let extrema = plan(spec, vec![max(&tag)], HashAggMode::Single);
     assert!(witnessed(&extrema, &[], &ctx).unwrap());

@@ -761,3 +761,162 @@ fn cross_table_residual_selectivity_guides_join_order_without_disabling_equivale
         "expected (a, b) joined in inner subtree due to residual `a.x < b.y`:\n{tree}"
     );
 }
+
+#[test]
+fn reorder_windows_never_merges_or_reorders_volatile_stages() {
+    let a = bound_field("t", "a", DataType::Int64, false);
+    let b = bound_field("t", "b", DataType::Int64, false);
+    let v = bound_field("t", "v", DataType::Int64, false);
+    let scan = LogicalPlan::TableScan(TableScanSpec::new(
+        "t",
+        Schema::new(vec![a.clone(), b.clone(), v.clone()]),
+    ));
+    let rand_expr = || Expr::ScalarFunction {
+        func: goose_ir::ScalarFunc::Random,
+        args: vec![],
+        data_type: DataType::Float64,
+    };
+
+    // 1. Two independent `ROW_NUMBER() OVER (ORDER BY RANDOM())` stages must never merge.
+    let rn_rand_1 = window_stage(
+        scan.clone(),
+        vec![win_expr(
+            WindowFunc::RowNumber,
+            vec![],
+            vec![],
+            vec![SortExpr::new(rand_expr(), true, false)],
+            DataType::Int64,
+        )],
+        &["rn1"],
+        None,
+    );
+    let rn_rand_2 = window_stage(
+        rn_rand_1,
+        vec![win_expr(
+            WindowFunc::RowNumber,
+            vec![],
+            vec![],
+            vec![SortExpr::new(rand_expr(), true, false)],
+            DataType::Int64,
+        )],
+        &["rn2"],
+        None,
+    );
+    let (out, changed) = ReorderWindows.optimize(rn_rand_2).unwrap();
+    assert!(
+        !changed,
+        "independent ORDER BY RANDOM() window stages must stay separate"
+    );
+    assert_eq!(count_windows(&out).len(), 2);
+    verify_plan(&out, Phase::Bound).unwrap();
+
+    // 2. Order-free whole-partition aggregate must NOT fold into a stage ordered by RANDOM().
+    let sum_part_a = window_stage(
+        scan.clone(),
+        vec![win_expr(
+            WindowFunc::Sum,
+            vec![col_ref(&v)],
+            vec![col_ref(&a)],
+            vec![],
+            DataType::Int64,
+        )],
+        &["sum_a"],
+        None,
+    );
+    let rn_part_a_rand = window_stage(
+        sum_part_a,
+        vec![win_expr(
+            WindowFunc::RowNumber,
+            vec![],
+            vec![col_ref(&a)],
+            vec![SortExpr::new(rand_expr(), true, false)],
+            DataType::Int64,
+        )],
+        &["rn_a_rand"],
+        None,
+    );
+    let (out, changed) = ReorderWindows.optimize(rn_part_a_rand).unwrap();
+    assert!(
+        !changed,
+        "whole-partition aggregate must not fold into ORDER BY RANDOM() stage"
+    );
+    assert_eq!(count_windows(&out).len(), 2);
+
+    // 3. Volatile aggregate argument `SUM(RANDOM()) OVER (PARTITION BY a)` must NOT fold into a
+    //    deterministic ordered stage `ROW_NUMBER() OVER (PARTITION BY a ORDER BY b)`.
+    let sum_rand_a = window_stage(
+        scan.clone(),
+        vec![win_expr(
+            WindowFunc::Sum,
+            vec![rand_expr()],
+            vec![col_ref(&a)],
+            vec![],
+            DataType::Float64,
+        )],
+        &["sum_rand"],
+        None,
+    );
+    let rn_ab = window_stage(
+        sum_rand_a,
+        vec![win_expr(
+            WindowFunc::RowNumber,
+            vec![],
+            vec![col_ref(&a)],
+            vec![SortExpr::new(col_ref(&b), true, false)],
+            DataType::Int64,
+        )],
+        &["rn_ab"],
+        None,
+    );
+    let (out, changed) = ReorderWindows.optimize(rn_ab).unwrap();
+    assert!(
+        !changed,
+        "volatile window argument must not fold into peer stage"
+    );
+    assert_eq!(count_windows(&out).len(), 2);
+
+    // 4. Deterministic stages separated by an independent volatile stage still merge cleanly
+    //    without touching the volatile stage.
+    let det_0 = window_stage(
+        scan,
+        vec![win_expr(
+            WindowFunc::Sum,
+            vec![col_ref(&v)],
+            vec![col_ref(&a)],
+            vec![],
+            DataType::Int64,
+        )],
+        &["sum_a"],
+        None,
+    );
+    let vol_mid = window_stage(
+        det_0,
+        vec![win_expr(
+            WindowFunc::RowNumber,
+            vec![],
+            vec![],
+            vec![SortExpr::new(rand_expr(), true, false)],
+            DataType::Int64,
+        )],
+        &["rn_rand"],
+        None,
+    );
+    let det_2 = window_stage(
+        vol_mid,
+        vec![win_expr(
+            WindowFunc::RowNumber,
+            vec![],
+            vec![col_ref(&a)],
+            vec![SortExpr::new(col_ref(&b), true, false)],
+            DataType::Int64,
+        )],
+        &["rn_ab"],
+        None,
+    );
+    let (out, changed) = ReorderWindows.optimize(det_2).unwrap();
+    assert!(changed);
+    verify_plan(&out, Phase::Bound).unwrap();
+    assert_eq!(count_windows(&out).len(), 2);
+    let (_, changed_again) = ReorderWindows.optimize(out).unwrap();
+    assert!(!changed_again);
+}

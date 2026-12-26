@@ -1,12 +1,13 @@
 ---
 source: crates/goose-optimizer/tests/transform_trace.rs
+assertion_line: 716
 expression: rendered
 ---
 == Initial Logical Plan == [verify: ok]
 Limit: skip=0, fetch=Some(5)
 │ facts: rows=0..=5, order=[k DESC NULLS FIRST]
 └─ Project: [k]
-   │ facts: fallible, order=[k DESC NULLS FIRST]
+   │ facts: order=[k DESC NULLS FIRST]
    └─ Sort: [k DESC NULLS FIRST]
       │ facts: order=[k DESC NULLS FIRST]
       └─ UnionAll
@@ -21,7 +22,7 @@ Limit: skip=0, fetch=Some(5)
 Limit: skip=0, fetch=Some(5)
 │ facts: rows=0..=5, order=[k DESC NULLS FIRST]
 └─ Project: [k]
-   │ facts: fallible, order=[k DESC NULLS FIRST]
+   │ facts: order=[k DESC NULLS FIRST]
    └─ Sort: [k DESC NULLS FIRST]
       │ facts: order=[k DESC NULLS FIRST]
       └─ UnionAll
@@ -33,7 +34,7 @@ Limit: skip=0, fetch=Some(5)
 Limit: skip=0, fetch=Some(5)
 │ facts: rows=0..=5, order=[k DESC NULLS FIRST]
 └─ Project: [k]
-   │ facts: fallible, order=[k DESC NULLS FIRST]
+   │ facts: order=[k DESC NULLS FIRST]
    └─ Sort: [k DESC NULLS FIRST]
       │ facts: order=[k DESC NULLS FIRST]
       └─ UnionAll
@@ -43,7 +44,7 @@ Limit: skip=0, fetch=Some(5)
 Limit: skip=0, fetch=Some(5)
 │ facts: rows=0..=5, order=[k DESC NULLS FIRST]
 └─ Project: [k]
-   │ facts: fallible, order=[k DESC NULLS FIRST]
+   │ facts: order=[k DESC NULLS FIRST]
    └─ Sort: [k DESC NULLS FIRST]
       │ facts: order=[k DESC NULLS FIRST]
       └─ UnionAll
@@ -53,7 +54,7 @@ Limit: skip=0, fetch=Some(5)
             └─ TableScan: live_b projection=[k]
 [main iter 0] LimitPushdown (APPLIED) [verify: ok]
 Project: [k]
-│ facts: rows=0..=5, fallible, order=[k DESC NULLS FIRST]
+│ facts: rows=0..=5, order=[k DESC NULLS FIRST]
 └─ Limit: skip=0, fetch=Some(5)
    │ facts: rows=0..=5, order=[k DESC NULLS FIRST]
    └─ Sort: [k DESC NULLS FIRST]
@@ -74,7 +75,7 @@ Project: [k]
                   └─ TableScan: live_b projection=[k]
 [main iter 0] RedundantElimination (APPLIED) [verify: ok]
 Project: [k]
-│ facts: rows=0..=5, fallible, order=[k DESC NULLS FIRST]
+│ facts: rows=0..=5, order=[k DESC NULLS FIRST]
 └─ Limit: skip=0, fetch=Some(5)
    │ facts: rows=0..=5, order=[k DESC NULLS FIRST]
    └─ Sort: [k DESC NULLS FIRST]
@@ -94,7 +95,7 @@ Project: [k]
 
 == Final Logical Plan == [verify: ok]
 Project: [k]
-│ facts: rows=0..=5, fallible, order=[k DESC NULLS FIRST]
+│ facts: rows=0..=5, order=[k DESC NULLS FIRST]
 └─ Limit: skip=0, fetch=Some(5)
    │ facts: rows=0..=5, order=[k DESC NULLS FIRST]
    └─ Sort: [k DESC NULLS FIRST]

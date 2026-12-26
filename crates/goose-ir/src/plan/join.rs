@@ -57,10 +57,11 @@ impl JoinType {
     /// computed result to these columns separately.
     pub fn output_columns<T>(
         self,
-        mut left: Vec<T>,
+        left: impl Into<Vec<T>>,
         right: impl IntoIterator<Item = T>,
         make_nullable: impl Fn(&mut T),
     ) -> Vec<T> {
+        let mut left = left.into();
         match self {
             Self::LeftSemi | Self::LeftAnti | Self::LeftMark | Self::LeftMarkIn | Self::Single => {
                 return left;

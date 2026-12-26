@@ -120,7 +120,7 @@ fn spilled_sliding_window_moments_matches_in_memory_and_scales_linearly() {
     let mut out_fields = schema.fields.clone();
     out_fields.push(Field::new("sd", DataType::Float64, true));
     out_fields.push(Field::new("sk", DataType::Float64, true));
-    let win_schema = Schema::new(out_fields).with_global_ids();
+    let win_schema = Schema::new(out_fields.into_vec()).with_global_ids();
     let proj_schema = Schema::new(vec![
         win_schema.field(0).clone(),
         win_schema.field(1).clone(),
@@ -387,7 +387,7 @@ fn wide_unbounded_following_moment_frame_degrades_within_memory_pool() {
     )]);
     let mut out_fields = schema.fields.clone();
     out_fields.push(Field::new("sd", DataType::Float64, true));
-    let win_schema = Schema::new(out_fields).with_global_ids();
+    let win_schema = Schema::new(out_fields.into_vec()).with_global_ids();
     let proj_schema = Schema::new(vec![
         win_schema.field(0).clone(),
         win_schema.field(3).clone(),

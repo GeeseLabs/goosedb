@@ -435,7 +435,7 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
                         }
                     }
                     if !entry.slot_conflict {
-                        schema.fields = retained;
+                        *schema.fields = retained;
                     } else {
                         entry
                             .demand
@@ -534,9 +534,8 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
             schema,
             ..
         } => {
-            let fields = schema
-                .fields
-                .split_off(schema.fields.len() - window_exprs.len());
+            let split_at = schema.fields.len() - window_exprs.len();
+            let fields = schema.fields.split_off(split_at);
             prune_with(
                 input,
                 required.clone(),
@@ -711,9 +710,9 @@ fn prune_join_node_outputs(
     let old_ls_len = left.schema_ref().len();
     let old_rs_len = right.schema_ref().len();
     let (old_left_fields, old_right_fields): (Vec<Field>, Vec<Field>) = match join_type {
-        JoinType::RightSemi if schema.len() == old_rs_len => (Vec::new(), schema.fields.clone()),
+        JoinType::RightSemi if schema.len() == old_rs_len => (Vec::new(), schema.fields.to_vec()),
         JoinType::LeftSemi | JoinType::LeftAnti if schema.len() == old_ls_len => {
-            (schema.fields.clone(), Vec::new())
+            (schema.fields.to_vec(), Vec::new())
         }
         _ if schema.len() == old_ls_len + old_rs_len => {
             let (l, r) = schema.fields.split_at(old_ls_len);
@@ -766,7 +765,7 @@ fn prune_join_node_outputs(
             r_idxs
                 .iter()
                 .map(|&i| preserve_qualifier(rs.field(i).clone(), i, rs.len(), &old_right_fields))
-                .collect(),
+                .collect::<Vec<_>>(),
         );
         *output_projection = Some((Vec::new(), r_idxs));
         return;
@@ -786,7 +785,7 @@ fn prune_join_node_outputs(
         l_idxs
             .iter()
             .map(|&i| preserve_qualifier(ls.field(i).clone(), i, ls.len(), &old_left_fields))
-            .collect(),
+            .collect::<Vec<_>>(),
         r_idxs
             .iter()
             .map(|&i| preserve_qualifier(rs.field(i).clone(), i, rs.len(), &old_right_fields)),

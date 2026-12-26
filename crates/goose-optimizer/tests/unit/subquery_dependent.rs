@@ -394,7 +394,7 @@ fn limit_pushdown_bounds_uncorrelated_single_join_and_cross_join() {
         right: Box::new(right_proj),
         kind: JoinKind::Regular(JoinType::Single),
         condition: None,
-        schema: Schema::new(out_fields),
+        schema: Schema::new(out_fields.into_vec()),
     };
 
     let (optimized, changed) = LimitPushdown.optimize(plan).unwrap();
@@ -457,7 +457,7 @@ fn limit_pushdown_bounds_uncorrelated_single_join_and_cross_join() {
         right: Box::new(full_right_proj),
         kind: JoinKind::Regular(JoinType::Single),
         condition: None,
-        schema: Schema::new(full_out_fields),
+        schema: Schema::new(full_out_fields.into_vec()),
     };
     let full_optimized = goose_optimizer::Optimizer::new()
         .optimize(full_plan)

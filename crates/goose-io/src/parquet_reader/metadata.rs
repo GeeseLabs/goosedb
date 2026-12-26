@@ -25,7 +25,6 @@ pub use goose_parquet::metadata::compressed_leaf_bytes;
 pub use goose_parquet::metadata::extract_rg_col_stats_with_order;
 #[cfg(feature = "test-utils")]
 pub use goose_parquet::metadata::extract_rg_stats;
-pub(crate) use goose_parquet::metadata::extract_rg_stats_with_metadata;
 pub(crate) use goose_parquet::metadata::rg_compressed_bytes;
 pub use goose_parquet::metadata::row_group_rows;
 use goose_parquet::metadata::validate_chunk_range;
@@ -522,17 +521,44 @@ fn build_cached_parquet_file_with(
     let (footer_bytes, tail_bytes) = footer_and_tail
         .map(|(footer, tail)| (Some(footer), Some(tail)))
         .unwrap_or_default();
+    let has_nested = crate::parquet_variant::has_nested_parquet_fields(&metadata);
+    let leaf_schema = has_nested.then(|| {
+        let roots = metadata
+            .file_metadata()
+            .schema_descr()
+            .root_schema()
+            .get_fields();
+        let mut fields = Vec::new();
+        for (root, range) in root_leaf_ranges.iter().enumerate() {
+            let is_flat_scalar = range.len() == 1
+                && roots.get(root).is_some_and(|r| {
+                    !r.is_group()
+                        && r.get_basic_info().repetition() != parquet::basic::Repetition::REPEATED
+                });
+            if is_flat_scalar {
+                fields.push(file_schema.field(root).clone());
+            } else {
+                for leaf in range.clone() {
+                    fields.push(goose_ir::Field::nullable(
+                        format!("\0unused_leaf_{leaf}"),
+                        DataType::Null,
+                    ));
+                }
+            }
+        }
+        Schema::new(fields)
+    });
     let mut file = CachedParquetFile {
         path,
         key,
         pread,
-        arrow_cache: crate::parquet_variant::has_nested_parquet_fields(&metadata)
-            .then(Arc::default),
+        arrow_cache: has_nested.then(Arc::default),
         metadata,
         footer_bytes,
         tail_bytes,
         index_cache: Arc::default(),
         file_schema,
+        leaf_schema,
         col_map: Vec::new(),
         root_leaf_ranges,
         unsupported,

@@ -341,6 +341,7 @@ impl<'a> ParquetTail<'a> {
                 file_size: footer.file_len,
                 metadata: &footer.metadata,
                 file_schema: &scan.full_schema,
+                leaf_schema: None,
                 pread: scan.pread_file.as_ref(),
                 regions: Default::default(),
                 tail_bytes: footer.tail_bytes.as_ref(),

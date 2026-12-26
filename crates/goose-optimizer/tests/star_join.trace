@@ -23,5 +23,5 @@ subset mask=12 rows=n/a source=unreachable:disconnected
 subset mask=13 rows=202121.5747662867 source=risk:unknown-key-multiplicity
 subset mask=14 rows=n/a source=unreachable:disconnected
 subset mask=15 rows=202121.5747662867 source=risk:unknown-key-multiplicity
-candidate basis=0 tree=(((0,3),2),1) cost=7273627.006332536
+candidate basis=0 tree=(((0,3),2),1) cost=7756269.611866437
 chosen tree=(((0,3),2),1)

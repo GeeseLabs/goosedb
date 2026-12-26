@@ -214,11 +214,80 @@ impl IcebergTableSource {
             })
     }
 
-    pub(crate) fn manifest_column_stats<'a>(
+    /// Single Source of Truth manifest column-metric decoder shared by both planning
+    /// statistics (`SnapshotStatistics`) and file pruning (`pruning.rs`).
+    ///
+    /// Negative, out-of-range, or reversed metrics are normalized to `None` so external
+    /// writers using `-1` for unknown null counts can never cause false `IS NULL` pruning.
+    pub(super) fn decode_column_metrics(
         &self,
         index: usize,
-        files: impl Iterator<Item = &'a DataFileEntry>,
-    ) -> Option<goose_ir::ColumnStatistics> {
+        file: &DataFileEntry,
+        part_spec: Option<&crate::iceberg::metadata::PartitionSpec>,
+    ) -> Option<ColumnStats> {
+        let field = self.ice_fields.get(index)?;
+        if matches!(
+            field.id,
+            crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID
+                | crate::iceberg::writer::POS_DELETE_POS_FIELD_ID
+                | crate::iceberg::manifest::ROW_ID
+                | crate::iceberg::manifest::LAST_UPDATED_SEQUENCE
+        ) {
+            return None;
+        }
+        let schema_field = self.schema.field(index);
+        let ty = &schema_field.data_type;
+        let decode = |bytes: &Vec<u8>| field.decode_bound(bytes, ty);
+        let mut min = file.lower_bounds.get(&field.id).and_then(decode);
+        let mut max = file.upper_bounds.get(&field.id).and_then(decode);
+        if let (Some(lo), Some(hi)) = (&min, &max)
+            && lo > hi
+        {
+            min = None;
+            max = None;
+        }
+        let valid_record_count = u64::try_from(file.record_count).ok();
+        let mut null_count = file
+            .null_value_counts
+            .get(&field.id)
+            .and_then(|&c| u64::try_from(c).ok())
+            .filter(|&c| valid_record_count.is_none_or(|rows| c <= rows));
+        let nan_count = file
+            .nan_value_counts
+            .get(&field.id)
+            .and_then(|&n| u64::try_from(n).ok())
+            .filter(|&n| !ty.is_integer() || n == 0);
+        if min.is_none()
+            && max.is_none()
+            && let Some(Ok(sv)) =
+                evolution::identity_partition_value(schema_field, field, file, part_spec)
+        {
+            if sv.is_null() {
+                null_count = valid_record_count;
+            } else {
+                min = Some(sv.clone());
+                max = Some(sv);
+                null_count = Some(0);
+            }
+        }
+        (min.is_some() || max.is_some() || null_count.is_some() || nan_count.is_some()).then_some(
+            ColumnStats {
+                min,
+                max,
+                nan_count,
+                null_count,
+            },
+        )
+    }
+
+    /// Decodes one data file's column bounds and counts for `index`, falling back to the
+    /// file's identity partition value when per-file bounds are absent.
+    pub(super) fn decode_file_column_stats(
+        &self,
+        index: usize,
+        file: &DataFileEntry,
+        part_spec: Option<&crate::iceberg::metadata::PartitionSpec>,
+    ) -> Option<(u64, ColumnStats)> {
         // File bounds use the stored type. Evolved and subset scans cannot inherit them.
         if self.all_schemas.len() != 1 || self.allowed_keys.is_some() {
             return None;
@@ -228,45 +297,59 @@ impl IcebergTableSource {
             field.id,
             crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID
                 | crate::iceberg::writer::POS_DELETE_POS_FIELD_ID
+                | crate::iceberg::manifest::ROW_ID
+                | crate::iceberg::manifest::LAST_UPDATED_SEQUENCE
         ) {
             return None;
         }
+        let rows = u64::try_from(file.record_count).ok()?;
         let ty = &self.schema.field(index).data_type;
-        let decode = |bytes: &Vec<u8>| {
-            if let Some(bits) = ty.integer_bits()
-                && bytes.len() != (bits / 8) as usize
+        // Reject inconsistent integer metrics outright before aggregation can merge them.
+        if ty.is_integer() {
+            let decode_int = |bytes: &Vec<u8>| {
+                if let Some(bits) = ty.integer_bits()
+                    && bytes.len() != (bits / 8) as usize
+                {
+                    return None;
+                }
+                field.decode_bound(bytes, ty)
+            };
+            let raw_min = file.lower_bounds.get(&field.id).and_then(decode_int);
+            let raw_max = file.upper_bounds.get(&field.id).and_then(decode_int);
+            let raw_nulls = file.null_value_counts.get(&field.id).copied();
+            let raw_nans = file.nan_value_counts.get(&field.id).copied();
+            if raw_min
+                .as_ref()
+                .zip(raw_max.as_ref())
+                .is_some_and(|(lo, hi)| lo > hi)
+                || raw_nulls.is_some_and(|n| !(0..=file.record_count).contains(&n))
+                || raw_nans.is_some_and(|n| n != 0)
             {
                 return None;
             }
-            field.decode_bound(bytes, ty)
-        };
-        goose_function::stats::planning_stats(files.map(|file| {
-            let min = file.lower_bounds.get(&field.id).and_then(decode);
-            let max = file.upper_bounds.get(&field.id).and_then(decode);
-            let nulls = file.null_value_counts.get(&field.id).copied();
-            let nans = file.nan_value_counts.get(&field.id).copied();
-            // Reject inconsistent metrics before aggregation could hide a reversed
-            // pair or mistake an integer file for an all-NaN file.
-            if ty.is_integer()
-                && (min
-                    .as_ref()
-                    .zip(max.as_ref())
-                    .is_some_and(|(lo, hi)| lo > hi)
-                    || nulls.is_some_and(|n| !(0..=file.record_count).contains(&n))
-                    || nans.is_some_and(|n| n != 0))
-            {
-                return None;
-            }
-            Some((
-                u64::try_from(file.record_count).ok()?,
-                ColumnStats {
-                    min,
-                    max,
-                    nan_count: nans.and_then(|n| u64::try_from(n).ok()),
-                    null_count: nulls.and_then(|n| u64::try_from(n).ok()),
-                },
-            ))
-        }))
+        }
+        let stats = self
+            .decode_column_metrics(index, file, part_spec)
+            .unwrap_or(ColumnStats {
+                min: None,
+                max: None,
+                nan_count: None,
+                null_count: None,
+            });
+        Some((rows, stats))
+    }
+
+    pub(crate) fn manifest_column_stats<'a>(
+        &self,
+        index: usize,
+        files: impl Iterator<Item = &'a DataFileEntry>,
+    ) -> Option<goose_ir::ColumnStatistics> {
+        if self.allowed_keys.is_some() {
+            return None;
+        }
+        goose_function::stats::planning_stats(
+            files.map(|file| self.decode_file_column_stats(index, file, None)),
+        )
     }
 }
 

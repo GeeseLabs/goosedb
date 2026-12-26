@@ -123,7 +123,7 @@ impl SqlBinder<'_> {
             suffix += 1;
         };
 
-        let mut scan_fields = base_schema.fields.clone();
+        let mut scan_fields = base_schema.fields.to_vec();
         scan_fields.push(Field::new(&file_col, DataType::Utf8, false));
         scan_fields.push(Field::new(&pos_col, DataType::Int64, false));
         if let Some(ref rid) = row_id_col {

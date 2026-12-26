@@ -271,3 +271,107 @@ fn subquery_decorrelation_rejects_dangling_outer_column_even_on_empty_relation()
     assert!(!changed);
     assert_eq!(out, plain);
 }
+
+#[test]
+fn merge_same_table_aggregates_preserves_scan_key_sets() {
+    use std::sync::Arc;
+
+    use goose_ir::ScanKeySet;
+
+    let key_set_a = ScanKeySet {
+        slot: 0,
+        base: 0,
+        max: 63,
+        is_bloom: false,
+        words: Arc::new(vec![0b1010]),
+    };
+    let key_set_b = ScanKeySet {
+        slot: 0,
+        base: 0,
+        max: 63,
+        is_bloom: false,
+        words: Arc::new(vec![0b0100]),
+    };
+
+    let make_keyset_branch =
+        |key_sets: Vec<ScanKeySet>, scan_filter: Option<i64>, outer_filter: i64, out_name: &str| {
+            let x = bind("x", DataType::Int64, false);
+            let schema = Schema::new(vec![x.clone()]);
+            let mut spec = TableScanSpec::new("t", schema);
+            spec.key_sets = key_sets;
+            if let Some(v) = scan_filter {
+                spec.filters.push(binary(col_ref(&x), BinaryOp::Gt, lit(v)));
+            }
+            LogicalPlan::Aggregate {
+                default_groups: vec![],
+                input: Box::new(LogicalPlan::Filter {
+                    input: Box::new(LogicalPlan::TableScan(spec)),
+                    predicate: binary(col_ref(&x), BinaryOp::Gt, lit(outer_filter)),
+                }),
+                group_exprs: vec![],
+                grouping_sets: vec![],
+                aggr_exprs: vec![sum(col_ref(&x))],
+                schema: Schema::new(vec![bind(out_name, DataType::Int64, true)]),
+            }
+        };
+
+    // 1. One branch with `key_sets` and one without must NOT fuse or drop `key_sets`.
+    let left_ks = make_keyset_branch(vec![key_set_a.clone()], Some(0), 1, "sum_a");
+    let right_plain = make_keyset_branch(vec![], Some(0), 2, "sum_b");
+    let mismatched = LogicalPlan::Join {
+        schema: left_ks.schema().merge(&right_plain.schema()),
+        left: Box::new(left_ks),
+        right: Box::new(right_plain),
+        kind: JoinKind::Regular(JoinType::Cross),
+        condition: None,
+    };
+    verify_plan(&mismatched, Phase::Bound).unwrap();
+    let (out, changed) = MergeSameTableAggregates
+        .optimize(mismatched.clone())
+        .unwrap();
+    assert!(
+        !changed,
+        "scans with mismatched key_sets must not fuse or drop key_sets"
+    );
+    assert_eq!(out, mismatched);
+
+    // 2. Two branches with distinct `key_sets` must NOT fuse.
+    let left_a = make_keyset_branch(vec![key_set_a.clone()], None, 1, "sum_a");
+    let right_b = make_keyset_branch(vec![key_set_b], None, 2, "sum_b");
+    let distinct_ks = LogicalPlan::Join {
+        schema: left_a.schema().merge(&right_b.schema()),
+        left: Box::new(left_a),
+        right: Box::new(right_b),
+        kind: JoinKind::Regular(JoinType::Cross),
+        condition: None,
+    };
+    let (out, changed) = MergeSameTableAggregates
+        .optimize(distinct_ks.clone())
+        .unwrap();
+    assert!(!changed, "scans with different key_sets must not fuse");
+    assert_eq!(out, distinct_ks);
+
+    // 3. Two branches with identical `TableScanSpec` (same non-empty `key_sets`) may fuse while
+    //    keeping `key_sets` intact on the shared scan.
+    let same_l = make_keyset_branch(vec![key_set_a.clone()], None, 1, "sum_a");
+    let same_r = make_keyset_branch(vec![key_set_a.clone()], None, 2, "sum_b");
+    let same_ks = LogicalPlan::Join {
+        schema: same_l.schema().merge(&same_r.schema()),
+        left: Box::new(same_l),
+        right: Box::new(same_r),
+        kind: JoinKind::Regular(JoinType::Cross),
+        condition: None,
+    };
+    let (fused, changed) = MergeSameTableAggregates.optimize(same_ks).unwrap();
+    assert!(changed);
+    verify_plan(&fused, Phase::Bound).unwrap();
+    let mut saw_key_set = false;
+    let _ = fused.try_visit(&mut |node| -> Result<(), ()> {
+        if let LogicalPlan::TableScan(spec) = node {
+            assert_eq!(spec.key_sets, vec![key_set_a.clone()]);
+            saw_key_set = true;
+        }
+        Ok(())
+    });
+    assert!(saw_key_set, "fused plan must retain TableScan.key_sets");
+}

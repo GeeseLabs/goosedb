@@ -1,0 +1,21 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Window: [RANK() OVER (ORDER BY x ASC NULLS LAST) AS rnk2], partition_limit=None
+│ facts: fallible, not_null=[rn1, rnk2]
+└─ Window: [ROW_NUMBER() OVER (ORDER BY x ASC NULLS LAST) AS rn1], partition_limit=None
+   │ facts: fallible, not_null=[rn1]
+   └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] ReorderWindows (APPLIED) [verify: ok]
+Window: [ROW_NUMBER() OVER (ORDER BY x ASC NULLS LAST) AS rn1, RANK() OVER (ORDER BY x ASC NULLS LAST) AS rnk2], partition_limit=None
+│ facts: fallible, not_null=[rn1, rnk2]
+└─ TableScan: t projection=[*]
+
+== Final Logical Plan == [verify: ok]
+Window: [ROW_NUMBER() OVER (ORDER BY x ASC NULLS LAST) AS rn1, RANK() OVER (ORDER BY x ASC NULLS LAST) AS rnk2], partition_limit=None
+│ facts: fallible, not_null=[rn1, rnk2]
+└─ TableScan: t projection=[*]

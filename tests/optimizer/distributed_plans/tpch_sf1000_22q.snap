@@ -6,9 +6,9 @@ source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
   w=4  ex=2(H:1,B:0,S:1,RR:0) aggs=[F,P] sort
   w=16 ex=2(H:1,B:0,S:1,RR:0) aggs=[F,P] sort
 === Q02 ===
-  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Join), Inner(k=1,b=R,Scan(partsupp)+Scan(part)), Inner(k=1,b=R,Scan(supplier)+Join), Inner(k=1,b=R,Scan(nation)+Scan(region))] win=[G] topn
-  w=4  ex=8(H:5,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,H(1):partsupp+H(1):part), Inner(k=1,b=R,Scan(supplier)+B:Join), Inner(k=1,b=R,Scan(nation)+B:region)] win=[G] topn
-  w=16 ex=8(H:5,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,H(1):partsupp+H(1):part), Inner(k=1,b=R,Scan(supplier)+B:Join), Inner(k=1,b=R,Scan(nation)+B:region)] win=[G] topn
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Join), Inner(k=1,b=R,Scan(supplier)+Join), Inner(k=1,b=R,Scan(nation)+Scan(region)), Inner(k=1,b=R,Scan(partsupp)+Scan(part))] win=[G] topn
+  w=4  ex=8(H:5,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,Scan(supplier)+B:Join), Inner(k=1,b=R,Scan(nation)+B:region), Inner(k=1,b=R,H(1):partsupp+H(1):part)] win=[G] topn
+  w=16 ex=8(H:5,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,Scan(supplier)+B:Join), Inner(k=1,b=R,Scan(nation)+B:region), Inner(k=1,b=R,H(1):partsupp+H(1):part)] win=[G] topn
 === Q03 ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(lineitem)+Join), Inner(k=1,b=R,Scan(orders)+Scan(customer))] aggs=[S] topn
   w=4  ex=5(H:4,B:0,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):lineitem+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):customer)] aggs=[S] topn
@@ -30,17 +30,17 @@ source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
   w=4  ex=10(H:7,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,H(1):lineitem+H(1):Join), Inner(k=1,b=R,Scan(supplier)+B:nation), Inner(k=1,b=R,Scan(customer)+B:nation)] aggs=[F,P] sort
   w=16 ex=10(H:7,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,H(1):lineitem+H(1):Join), Inner(k=1,b=R,Scan(supplier)+B:nation), Inner(k=1,b=R,Scan(customer)+B:nation)] aggs=[F,P] sort
 === Q08 ===
-  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(nation)), Inner(k=1,b=R,Scan(supplier)+Join), Inner(k=1,b=R,Join+Join), Inner(k=1,b=R,Scan(customer)+Join), Inner(k=1,b=R,Scan(orders)+Join), Inner(k=1,b=R,Scan(lineitem)+Scan(part)), Inner(k=1,b=R,Scan(nation)+Scan(region))] aggs=[S] sort
-  w=4  ex=12(H:7,B:4,S:1,RR:0) joins=[Inner(k=1,b=R,Join+B:nation), Inner(k=1,b=R,H(1):supplier+H(1):Join), Inner(k=1,b=R,Join+B:Join), Inner(k=1,b=R,H(1):customer+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,Scan(lineitem)+B:part), Inner(k=1,b=R,Scan(nation)+B:region)] aggs=[F,P] sort
-  w=16 ex=12(H:7,B:4,S:1,RR:0) joins=[Inner(k=1,b=R,Join+B:nation), Inner(k=1,b=R,H(1):supplier+H(1):Join), Inner(k=1,b=R,Join+B:Join), Inner(k=1,b=R,H(1):customer+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,Scan(lineitem)+B:part), Inner(k=1,b=R,Scan(nation)+B:region)] aggs=[F,P] sort
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(nation)), Inner(k=1,b=R,Scan(supplier)+Join), Inner(k=1,b=R,Join+Join), Inner(k=1,b=R,Scan(orders)+Join), Inner(k=1,b=R,Scan(lineitem)+Scan(part)), Inner(k=1,b=R,Scan(customer)+Join), Inner(k=1,b=R,Scan(nation)+Scan(region))] aggs=[S] sort
+  w=4  ex=12(H:7,B:4,S:1,RR:0) joins=[Inner(k=1,b=R,Join+B:nation), Inner(k=1,b=R,H(1):supplier+H(1):Join), Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,Scan(lineitem)+B:part), Inner(k=1,b=R,Scan(customer)+B:Join), Inner(k=1,b=R,Scan(nation)+B:region)] aggs=[F,P] sort
+  w=16 ex=12(H:7,B:4,S:1,RR:0) joins=[Inner(k=1,b=R,Join+B:nation), Inner(k=1,b=R,H(1):supplier+H(1):Join), Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,Scan(lineitem)+B:part), Inner(k=1,b=R,Scan(customer)+B:Join), Inner(k=1,b=R,Scan(nation)+B:region)] aggs=[F,P] sort
 === Q09 ===
-  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(orders)+Join), Inner(k=2,b=R,Scan(lineitem)+Join), Inner(k=1,b=R,Join+Join), Inner(k=1,b=R,Scan(partsupp)+Scan(part)), Inner(k=1,b=R,Scan(supplier)+Scan(nation))] aggs=[S] sort
-  w=4  ex=10(H:8,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=2,b=R,H(1):lineitem+Join), Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,H(1):partsupp+H(1):part), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] sort
-  w=16 ex=10(H:8,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=2,b=R,H(1):lineitem+Join), Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,H(1):partsupp+H(1):part), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] sort
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(orders)), Inner(k=2,b=R,Scan(lineitem)+Join), Inner(k=1,b=R,Join+Join), Inner(k=1,b=R,Scan(supplier)+Scan(nation)), Inner(k=1,b=R,Scan(partsupp)+Scan(part))] aggs=[S] sort
+  w=4  ex=10(H:8,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):orders), Inner(k=2,b=R,H(1):lineitem+Join), Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,Scan(supplier)+B:nation), Inner(k=1,b=R,H(1):partsupp+H(1):part)] aggs=[F,P] sort
+  w=16 ex=10(H:8,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):orders), Inner(k=2,b=R,H(1):lineitem+Join), Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,Scan(supplier)+B:nation), Inner(k=1,b=R,H(1):partsupp+H(1):part)] aggs=[F,P] sort
 === Q10 ===
-  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(lineitem)+Join), Inner(k=1,b=R,Scan(orders)+Join), Inner(k=1,b=R,Scan(customer)+Scan(nation))] aggs=[S] topn
-  w=4  ex=7(H:5,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):lineitem+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,Scan(customer)+B:nation)] aggs=[F,P] topn
-  w=16 ex=7(H:5,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):lineitem+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,Scan(customer)+B:nation)] aggs=[F,P] topn
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(lineitem)), Inner(k=1,b=R,Join+Scan(orders)), Inner(k=1,b=R,Scan(customer)+Scan(nation))] aggs=[S] topn
+  w=4  ex=7(H:5,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):lineitem), Inner(k=1,b=R,H(1):Join+H(1):orders), Inner(k=1,b=R,Scan(customer)+B:nation)] aggs=[F,P] topn
+  w=16 ex=7(H:5,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):lineitem), Inner(k=1,b=R,H(1):Join+H(1):orders), Inner(k=1,b=R,Scan(customer)+B:nation)] aggs=[F,P] topn
 === Q11 ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(partsupp)+Join), Inner(k=1,b=R,Scan(supplier)+Scan(nation))] aggs=[S] win=[G] sort
   w=4  ex=4(H:1,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,Scan(partsupp)+B:Join), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] win=[G] sort

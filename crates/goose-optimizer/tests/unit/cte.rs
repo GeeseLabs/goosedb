@@ -1090,7 +1090,7 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
         goose_ir::DataType::Int64,
         false,
     ));
-    let exp_schema = goose_ir::Schema::new(exp_fields);
+    let exp_schema = goose_ir::Schema::new(exp_fields.into_vec());
     let all_keys: Vec<usize> = (0..30).collect();
     let exp_cte = LogicalPlan::Aggregate {
         input: Box::new(exp_proj),
@@ -1620,4 +1620,83 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
         }
     }
     assert!(union_converged);
+}
+
+#[test]
+fn inline_cte_keeps_multi_use_volatile_projection_shared() {
+    use goose_ir::col_ref;
+    use goose_ir::next_column_id;
+    use goose_optimizer::rules::InlineCte;
+    use goose_optimizer::verify::Phase;
+    use goose_optimizer::verify::verify_plan;
+
+    for (func, dt) in [
+        (ScalarFunc::Uuid, DataType::Utf8),
+        (ScalarFunc::UuidV7, DataType::Utf8),
+        (ScalarFunc::Random, DataType::Float64),
+    ] {
+        let base = scan("t", &["id"]);
+        let id_field = base.schema().field(0).clone();
+        let vol_field = Field::new("v", dt.clone(), false).with_id(next_column_id());
+        let cte_schema = Schema::new(vec![id_field.clone(), vol_field.clone()]);
+        let cte_plan = LogicalPlan::Project {
+            input: Box::new(base),
+            exprs: vec![
+                col_ref(&id_field),
+                Expr::ScalarFunction {
+                    func,
+                    args: vec![],
+                    data_type: dt.clone(),
+                },
+            ],
+            schema: cte_schema.clone(),
+        };
+
+        let a_id = Field::new("id", DataType::Int64, true)
+            .with_qualifier("a")
+            .with_id(next_column_id());
+        let a_v = Field::new("v", dt.clone(), false)
+            .with_qualifier("a")
+            .with_id(next_column_id());
+        let a_schema = Schema::new(vec![a_id.clone(), a_v.clone()]);
+
+        let b_id = Field::new("id", DataType::Int64, true)
+            .with_qualifier("b")
+            .with_id(next_column_id());
+        let b_v = Field::new("v", dt, false)
+            .with_qualifier("b")
+            .with_id(next_column_id());
+        let b_schema = Schema::new(vec![b_id.clone(), b_v.clone()]);
+
+        let self_join = goose_optimizer::test_utils::inner_join(
+            LogicalPlan::CteRef {
+                id: 1,
+                schema: a_schema,
+            },
+            LogicalPlan::CteRef {
+                id: 1,
+                schema: b_schema,
+            },
+            vec![
+                (col_ref(&a_id), col_ref(&b_id)),
+                (col_ref(&a_v), col_ref(&b_v)),
+            ],
+        );
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                materialized: false,
+                plan: cte_plan,
+            }],
+            body: Box::new(self_join),
+        };
+        verify_plan(&plan, Phase::Bound).unwrap();
+
+        let (out, changed) = InlineCte.optimize(plan.clone()).unwrap();
+        assert!(
+            !changed,
+            "multi-use CTE with volatile {func:?} projection must stay shared"
+        );
+        assert_eq!(out, plan);
+    }
 }

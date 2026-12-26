@@ -262,7 +262,7 @@ fn all_spilling_operators_preserve_oracle_and_zero_leak_under_tight_pools() {
     // 4. Window (spilled partition sort + sliding frame)
     let mut win_fields = left_schema.fields.clone();
     win_fields.push(Field::new("w_sum", DataType::Int64, true));
-    let win_schema = Schema::new(win_fields);
+    let win_schema = Schema::new(win_fields.into_vec());
     let win_plan = PhysicalPlan::Window {
         input: Box::new(scan("l", &left_schema)),
         window_exprs: vec![WindowExpr {

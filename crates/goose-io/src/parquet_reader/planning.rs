@@ -592,10 +592,24 @@ impl ParquetTableSource {
         let mut file_row_offset = 0u64;
         let mut file_had_surviving_rg = false;
         let mut index = IndexFile::from(cf);
+        let scalar_only_page_index = plan
+            .planned_columns
+            .iter()
+            .all(|&c| cf.is_flat_scalar_root(c))
+            && plan
+                .page_predicates
+                .iter()
+                .all(|&(c, _)| cf.is_flat_scalar_root(c));
+        let planned_leaves: Vec<usize> = if scalar_only_page_index {
+            plan.planned_columns
+                .iter()
+                .map(|&c| cf.root_leaf_ranges[c].start)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let remote = self.object_store.as_ref().filter(|_| {
-            cf.arrow_cache.is_none()
-                && !plan.page_predicates.is_empty()
-                && meta.num_row_groups() > 1
+            scalar_only_page_index && !plan.page_predicates.is_empty() && meta.num_row_groups() > 1
         });
         let cold = remote.is_some() && cf.index_cache.is_empty();
         const WAVE: usize = goose_parquet::pruning::page_index::ADAPTIVE_BAILOUT_PROBES;
@@ -617,10 +631,14 @@ impl ParquetTableSource {
                     }
                     let predicates =
                         cf.page_predicates_for_group(group, plan.file_schema, plan.page_predicates);
+                    let leaf_predicates: Vec<_> = predicates
+                        .iter()
+                        .map(|(col, preds)| (cf.root_leaf_ranges[*col].start, preds.clone()))
+                        .collect();
                     collect_index_ranges(
                         meta.row_group(group),
-                        &predicates,
-                        plan.planned_columns,
+                        &leaf_predicates,
+                        &planned_leaves,
                         bloom_state,
                         cold.then_some(&*page_state),
                         &mut ranges,
@@ -659,21 +677,26 @@ impl ParquetTableSource {
             // column whose index stops rejecting pages is no longer probed. Local reads
             // cost a `pread` and always probe. Skip page-index planning altogether when
             // no predicate column carries a Parquet ColumnIndex in this row group.
-            let has_page_index = cf.arrow_cache.is_none()
+            let has_page_index = scalar_only_page_index
                 && !plan.page_predicates.is_empty()
                 && plan.page_predicates.iter().any(|&(col, _)| {
-                    col < rg_meta.num_columns()
-                        && rg_meta.column(col).column_index_range().is_some()
+                    let leaf = cf.root_leaf_ranges[col].start;
+                    leaf < rg_meta.num_columns()
+                        && rg_meta.column(leaf).column_index_range().is_some()
                 });
             let pages = if has_page_index {
                 let predicates =
                     cf.page_predicates_for_group(rg_idx, plan.file_schema, plan.page_predicates);
+                let leaf_predicates: Vec<_> = predicates
+                    .iter()
+                    .map(|(col, preds)| (cf.root_leaf_ranges[*col].start, preds.clone()))
+                    .collect();
                 cf.index_cache.plan_probed(
                     &index,
                     &PagePlanRequest {
                         rg_idx,
-                        projection: plan.planned_columns,
-                        predicates: Some(&predicates),
+                        projection: &planned_leaves,
+                        predicates: Some(&leaf_predicates),
                         store: self.object_store.as_ref(),
                         coalesce: self.object_store_opts.coalesce,
                     },

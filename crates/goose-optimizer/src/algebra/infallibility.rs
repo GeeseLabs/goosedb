@@ -509,9 +509,11 @@ fn plan_is_infallible_memo_impl(
     structural: bool,
 ) -> bool {
     // Never read or populate facts under a mismatched plan ID.
-    if let LogicalPlan::WithCtes { ctes, .. } = plan
-        && memo.child_ids_of(id).len() != ctes.len() + 1
-    {
+    let expected_children = match plan {
+        LogicalPlan::WithCtes { ctes, .. } => ctes.len() + 1,
+        _ => plan.children().len(),
+    };
+    if memo.child_ids_of(id).len() != expected_children {
         return false;
     }
     let fact = if structural {

@@ -473,11 +473,12 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     assert_eq!(older.row_count_upper_bound(), None);
     assert_eq!(older.loaded_manifest_count(), 0);
     older.prepare_statistics().unwrap();
-    assert_eq!(older.integer_bounds("id"), None);
-    older
-        .load_manifest_cached(older.data_manifest_indices_ref()[0])
-        .unwrap();
-    assert_eq!(older.integer_bounds("id"), None);
+    // Multi-manifest partitioned snapshots now stream-merge complete column bounds.
+    assert_eq!(older.integer_bounds("id"), Some((1, 30)));
+    assert_eq!(
+        older.loaded_manifest_count(),
+        older.data_manifest_indices_ref().len()
+    );
     let files = older.try_data_files().unwrap();
     assert_eq!(older.row_count_upper_bound(), Some(6));
     assert_eq!(older.integer_bounds("id"), Some((1, 30)));
@@ -490,8 +491,9 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
         } else {
             file.upper_bounds.remove(&1);
         }
-        *older.all_data_files_ref().write() = Some(incomplete);
-        assert_eq!(older.integer_bounds("id"), None);
+        let fresh = IcebergTableSource::open("parted", &dir, None).unwrap();
+        *fresh.all_data_files_ref().write() = Some(incomplete);
+        assert_eq!(fresh.integer_bounds("id"), None);
     }
     *older.all_data_files_ref().write() = Some(files.clone());
     // The first file's key range spans three rows. Matching endpoints do not prove uniqueness.
@@ -532,7 +534,7 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
             {"type":"apache-datasketches-theta-v1","snapshot-id":current,"fields":[field],"properties":{"ndv":"6"}}
         ]
     }]));
-    for (snapshot, expected) in [(current, Some(6)), (earlier, None)] {
+    for (snapshot, expected_sketch) in [(current, Some(6)), (earlier, None)] {
         let table = IcebergTableSource::open_local_metadata(
             "t".into(),
             dir.clone(),
@@ -541,18 +543,29 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
         )
         .unwrap();
         table.prepare_statistics().unwrap();
-        // Only the matching snapshot can use the Puffin sketch, independently of ranges.
-        assert_eq!(
-            table.distinct_estimate("id"),
-            expected.map(|point| Estimate::Sketch {
+        // Only the matching snapshot can use the Puffin sketch; earlier partitioned snapshots
+        // fall back to stream-merged column-range bounds without inheriting the newer sketch.
+        let expected = match expected_sketch {
+            Some(point) => Some(Estimate::Sketch {
                 point,
                 interval: None,
                 source: Provenance::IcebergTheta { snapshot },
-            })
+            }),
+            None => Some(Estimate::Upper {
+                limit: 3,
+                source: Provenance::ColumnRange,
+            }),
+        };
+        assert_eq!(table.distinct_estimate("id"), expected);
+        assert_eq!(
+            table.estimated_distinct_count("id"),
+            expected_sketch.or(Some(3))
         );
-        assert_eq!(table.estimated_distinct_count("id"), expected);
-        assert!(table.column_stats("id").is_none());
-        assert_eq!(table.loaded_manifest_count(), 0);
+        assert!(table.column_stats("id").is_some());
+        assert_eq!(
+            table.loaded_manifest_count(),
+            table.data_manifest_indices_ref().len()
+        );
         assert_eq!(table.parquet_footer_reads(), 0);
     }
 
@@ -2742,4 +2755,37 @@ fn equality_delete_probe_throughput() {
         "2M single-column probes, row vectors {old:?}, typed {:?}",
         now.elapsed()
     );
+}
+
+#[test]
+fn negative_null_count_in_manifest_does_not_prune_is_null() {
+    let (_dir, _direct, snapshot) = estimate_sources();
+    let seq_field_id = snapshot
+        .ice_fields_ref()
+        .iter()
+        .find(|f| f.name == "sequence")
+        .unwrap()
+        .id;
+    {
+        let mut manifests = snapshot.manifest_cache_ref().write();
+        let manifest = manifests
+            .get_mut(&snapshot.data_manifest_indices_ref()[0])
+            .unwrap();
+        let (tracked, _) = &mut Arc::get_mut(manifest).unwrap().data[0];
+        // External writers may emit `-1` to signal unknown null counts.
+        tracked.file.null_value_counts.insert(seq_field_id, -1);
+    }
+    let is_null = [goose_ir::Expr::IsNull(Box::new(col("sequence")))];
+    let (morsels, plan_stats) = snapshot
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[2]),
+            &is_null,
+            1024,
+        ))
+        .unwrap();
+    assert_eq!(
+        plan_stats.pruned_files, 0,
+        "unknown (-1) null_value_counts must not prune IS NULL queries"
+    );
+    assert!(!morsels.is_empty());
 }

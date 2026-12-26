@@ -40,7 +40,6 @@ use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::metadata::resolve_iceberg_path_with_location;
-use crate::iceberg::stored_type::StoredType;
 use crate::table_source::ScanPlanStats;
 
 pub(super) struct SurvivingDataEntry<'a> {
@@ -246,41 +245,9 @@ impl IcebergTableSource {
     pub(super) fn build_data_file_stats(&self, df: &DataFileEntry) -> Vec<Option<ColumnStats>> {
         let mut out = vec![None; self.schema.len()];
 
-        for (&field_id, &col_idx) in &self.id_to_col_idx {
-            if matches!(
-                field_id,
-                crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID
-                    | crate::iceberg::writer::POS_DELETE_POS_FIELD_ID
-            ) {
-                continue;
-            }
-            let dt = &self.schema.field(col_idx).data_type;
-            let decode = |bounds: &HashMap<i32, Vec<u8>>| {
-                self.ice_fields[col_idx].decode_bound(bounds.get(&field_id)?, dt)
-            };
-            let (mut min, mut max) = (decode(&df.lower_bounds), decode(&df.upper_bounds));
-            // Some writers order UUID bounds as signed integers. Reversed bounds prove nothing.
-            if self.ice_fields[col_idx].stored_type() == Some(StoredType::Uuid)
-                && let (Some(lo), Some(hi)) = (&min, &max)
-                && lo > hi
-            {
-                (min, max) = (None, None);
-            }
-            let null_count = df
-                .null_value_counts
-                .get(&field_id)
-                .map(|&c| c.max(0) as u64);
-            let nan_count = df
-                .nan_value_counts
-                .get(&field_id)
-                .and_then(|&n| u64::try_from(n).ok());
-            if min.is_some() || max.is_some() || null_count.is_some() || nan_count.is_some() {
-                out[col_idx] = Some(ColumnStats {
-                    min,
-                    max,
-                    null_count,
-                    nan_count,
-                });
+        for &col_idx in self.id_to_col_idx.values() {
+            if let Some(stats) = self.decode_column_metrics(col_idx, df, None) {
+                out[col_idx] = Some(stats);
             }
         }
 

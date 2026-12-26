@@ -461,3 +461,71 @@ fn parquet_reader_nested_windows_obey_admission_and_byte_limit() {
     ));
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn scalar_query_on_nested_parquet_uses_page_index_pruning() {
+    use parquet::data_type::Int64Type;
+    use parquet::file::properties::EnabledStatistics;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let path = std::env::temp_dir().join(format!("{}.parquet", goose_io::new_run_id()));
+    // Nested group precedes `id` so `id` is root column 1 but physical leaf column 2.
+    let schema = Arc::new(
+        parse_message_type(
+            "message root { \
+                REQUIRED GROUP payload { REQUIRED INT64 a; REQUIRED INT64 b; } \
+                REQUIRED INT64 id; \
+            }",
+        )
+        .unwrap(),
+    );
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(64)
+        .set_write_batch_size(64)
+        .build();
+    let mut writer =
+        SerializedFileWriter::new(File::create(&path).unwrap(), schema, Arc::new(props)).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    let rows: Vec<i64> = (0..2048).collect();
+    for _ in 0..3 {
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int64Type>()
+            .write_batch(&rows, None, None)
+            .unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let source = goose_io::ParquetTableSource::open("nested_page_idx", vec![path.clone()]).unwrap();
+    let filter = [goose_ir::col("id").eq(goose_ir::lit(1500_i64))];
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(
+            Some(&[1]),
+            &filter,
+            4096,
+        ))
+        .unwrap();
+    let planned_rows: usize = morsels.iter().map(|m| m.estimated_rows()).sum();
+    assert!(
+        planned_rows > 0 && planned_rows <= 256,
+        "PageIndex must prune non-matching pages on pure-scalar query over nested Parquet (got {planned_rows} planned rows)"
+    );
+    let mut values = Vec::new();
+    for m in &morsels {
+        for batch in source.read_morsel(m, 1024).unwrap() {
+            for r in batch.active_indices() {
+                values.push(batch.get_row(r)[0].clone());
+            }
+        }
+    }
+    assert!(
+        values.contains(&goose_ir::ScalarValue::Int64(1500)),
+        "expected id=1500 in surviving page rows, got {values:?}"
+    );
+    std::fs::remove_file(path).unwrap();
+}

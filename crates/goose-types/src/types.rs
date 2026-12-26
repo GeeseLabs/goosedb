@@ -13,10 +13,14 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::ops::Deref;
+use std::ops::DerefMut;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
@@ -356,12 +360,246 @@ impl Field {
     }
 }
 
+/// Minimum field count at which [`Schema`] builds an `O(1)` lookup index.
+/// Smaller schemas stay allocation-free in L1 cache.
+const SCHEMA_INDEX_THRESHOLD: usize = 16;
+
+#[derive(Debug)]
+struct SchemaIndex {
+    by_name: HashMap<Box<str>, usize>,
+    by_id: HashMap<ColumnId, usize>,
+    by_qualified: HashMap<Box<str>, HashMap<Box<str>, usize>>,
+    has_dotted_names: bool,
+}
+
+impl SchemaIndex {
+    fn build(fields: &[Field]) -> Self {
+        let mut by_name = HashMap::with_capacity(fields.len());
+        let mut by_id = HashMap::with_capacity(fields.len());
+        let mut by_qualified: HashMap<Box<str>, HashMap<Box<str>, usize>> = HashMap::new();
+        let mut has_dotted_names = false;
+        for (i, field) in fields.iter().enumerate() {
+            by_name.entry(field.name.as_str().into()).or_insert(i);
+            if field.id.is_bound() {
+                by_id.entry(field.id).or_insert(i);
+            }
+            if let Some(q) = &field.qualifier {
+                by_qualified
+                    .entry(q.as_str().into())
+                    .or_default()
+                    .entry(field.name.as_str().into())
+                    .or_insert(i);
+            }
+            if field.name.contains('.') {
+                has_dotted_names = true;
+            }
+        }
+        Self {
+            by_name,
+            by_id,
+            by_qualified,
+            has_dotted_names,
+        }
+    }
+
+    fn index_of(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
+    }
+
+    fn index_of_id(&self, id: ColumnId) -> Option<usize> {
+        self.by_id.get(&id).copied()
+    }
+
+    fn index_of_qualified(&self, qualifier: &str, name: &str) -> Option<usize> {
+        let direct = self
+            .by_qualified
+            .get(qualifier)
+            .and_then(|cols| cols.get(name))
+            .copied();
+        let dotted = if self.has_dotted_names {
+            let full = format!("{qualifier}.{name}");
+            self.by_name.get(full.as_str()).copied()
+        } else {
+            None
+        };
+        match (direct, dotted) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// Ordered field storage with a built-in `O(1)` lookup index (for wide schemas `>= 16` columns)
+/// that is automatically invalidated on any mutable borrow (`DerefMut`), making stale index state
+/// unrepresentable without interior mutability.
+#[derive(Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct IndexedFields {
+    inner: Vec<Field>,
+    #[rkyv(with = rkyv::with::Skip)]
+    index: Option<Arc<SchemaIndex>>,
+}
+
+impl IndexedFields {
+    pub fn new(fields: Vec<Field>) -> Self {
+        let index =
+            (fields.len() >= SCHEMA_INDEX_THRESHOLD).then(|| Arc::new(SchemaIndex::build(&fields)));
+        Self {
+            inner: fields,
+            index,
+        }
+    }
+
+    pub fn into_vec(self) -> Vec<Field> {
+        self.inner
+    }
+
+    /// Rebuilds the `O(1)` lookup index after bulk in-place mutations on a wide schema.
+    pub fn rebuild_index(&mut self) {
+        self.index = (self.inner.len() >= SCHEMA_INDEX_THRESHOLD)
+            .then(|| Arc::new(SchemaIndex::build(&self.inner)));
+    }
+
+    #[inline]
+    fn get_index(&self) -> Option<&SchemaIndex> {
+        self.index.as_deref()
+    }
+}
+
+impl fmt::Debug for IndexedFields {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl Clone for IndexedFields {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            index: self.index.clone(),
+        }
+    }
+}
+
+impl PartialEq for IndexedFields {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl Eq for IndexedFields {}
+
+impl PartialEq<Vec<Field>> for IndexedFields {
+    fn eq(&self, other: &Vec<Field>) -> bool {
+        self.inner == *other
+    }
+}
+
+impl PartialEq<[Field]> for IndexedFields {
+    fn eq(&self, other: &[Field]) -> bool {
+        self.inner.as_slice() == other
+    }
+}
+
+impl PartialEq<IndexedFields> for [Field] {
+    fn eq(&self, other: &IndexedFields) -> bool {
+        self == other.inner.as_slice()
+    }
+}
+
+impl PartialEq<IndexedFields> for &[Field] {
+    fn eq(&self, other: &IndexedFields) -> bool {
+        *self == other.inner.as_slice()
+    }
+}
+
+impl PartialEq<IndexedFields> for Vec<Field> {
+    fn eq(&self, other: &IndexedFields) -> bool {
+        *self == other.inner
+    }
+}
+
+impl Hash for IndexedFields {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.inner.hash(state);
+    }
+}
+
+impl Deref for IndexedFields {
+    type Target = Vec<Field>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for IndexedFields {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let _ = self.index.take();
+        &mut self.inner
+    }
+}
+
+impl AsRef<[Field]> for IndexedFields {
+    #[inline]
+    fn as_ref(&self) -> &[Field] {
+        &self.inner
+    }
+}
+
+impl From<Vec<Field>> for IndexedFields {
+    fn from(inner: Vec<Field>) -> Self {
+        Self::new(inner)
+    }
+}
+
+impl From<IndexedFields> for Vec<Field> {
+    fn from(fields: IndexedFields) -> Self {
+        fields.inner
+    }
+}
+
+impl FromIterator<Field> for IndexedFields {
+    fn from_iter<T: IntoIterator<Item = Field>>(iter: T) -> Self {
+        Self::new(iter.into_iter().collect())
+    }
+}
+
+impl IntoIterator for IndexedFields {
+    type Item = Field;
+    type IntoIter = std::vec::IntoIter<Field>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a IndexedFields {
+    type Item = &'a Field;
+    type IntoIter = std::slice::Iter<'a, Field>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut IndexedFields {
+    type Item = &'a mut Field;
+    type IntoIter = std::slice::IterMut<'a, Field>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let _ = self.index.take();
+        self.inner.iter_mut()
+    }
+}
+
 /// Ordered collection of column fields describing a relation's rows.
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
 )]
 pub struct Schema {
-    pub fields: Vec<Field>,
+    pub fields: IndexedFields,
 }
 
 impl Schema {
@@ -375,6 +613,18 @@ impl Schema {
 
     /// Physical positions of the requested columns in schema order.
     pub fn required_indices(&self, required: &HashSet<ColumnId>) -> Vec<usize> {
+        if let Some(index) = self.fields.get_index()
+            && required.len() * 4 < self.fields.len()
+        {
+            let mut positions: Vec<usize> = required
+                .iter()
+                .filter(|id| id.is_bound())
+                .filter_map(|&id| index.index_of_id(id))
+                .collect();
+            positions.sort_unstable();
+            positions.dedup();
+            return positions;
+        }
         self.fields
             .iter()
             .enumerate()
@@ -404,17 +654,21 @@ impl Schema {
     }
 
     pub fn empty() -> Self {
-        Self { fields: Vec::new() }
+        Self {
+            fields: IndexedFields::default(),
+        }
     }
 
     pub fn new(fields: Vec<Field>) -> Self {
-        Self { fields }
+        Self {
+            fields: IndexedFields::new(fields),
+        }
     }
 
     /// Creates a schema from any iterator of [`Field`] definitions.
     pub fn from_fields(fields: impl IntoIterator<Item = Field>) -> Self {
         Self {
-            fields: fields.into_iter().collect(),
+            fields: IndexedFields::new(fields.into_iter().collect()),
         }
     }
 
@@ -450,12 +704,18 @@ impl Schema {
     }
 
     pub fn index_of(&self, name: &str) -> Option<usize> {
+        if let Some(index) = self.fields.get_index() {
+            return index.index_of(name);
+        }
         self.fields.iter().position(|f| f.name == name)
     }
 
     pub fn index_of_id(&self, id: ColumnId) -> Option<usize> {
         if !id.is_bound() {
             return None;
+        }
+        if let Some(index) = self.fields.get_index() {
+            return index.index_of_id(id);
         }
         self.fields.iter().position(|f| f.id == id)
     }
@@ -482,6 +742,9 @@ impl Schema {
 
     pub fn index_of_column(&self, qualifier: Option<&str>, name: &str) -> Option<usize> {
         if let Some(q) = qualifier {
+            if let Some(index) = self.fields.get_index() {
+                return index.index_of_qualified(q, name);
+            }
             return self.fields.iter().position(|f| {
                 (f.qualifier.as_deref() == Some(q) && f.name == name)
                     || f.name

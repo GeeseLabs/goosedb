@@ -26,10 +26,10 @@ use goose_ir::stats::RowEstimate;
 
 use super::Context;
 use super::EquiEdge;
+use super::JoinCostModel;
 use super::JoinTree;
 use super::PairPricing;
 use super::SubsetPricingInput;
-use super::join_step_work;
 use super::partitioned;
 use super::price_join_pairs;
 use super::price_subset_mask_rows;
@@ -150,14 +150,14 @@ fn distributed_step_exchange(
     r_rows: f64,
     r_width: usize,
     pool: super::JoinReorder,
-) -> f64 {
+) -> u64 {
     if pool.workers <= 1 {
-        return 0.0;
+        return 0;
     }
     let l_bytes = (l_rows * l_width as f64).ceil() as u64;
     let r_bytes = (r_rows * r_width as f64).ceil() as u64;
     pool.choose_exchange(l_bytes, r_bytes, false, false, true, false)
-        .1 as f64
+        .1
 }
 
 /// Build a bushy, NDV-aware, layout-aware join tree for large connected components (`> 12` tables)
@@ -177,16 +177,7 @@ pub(crate) fn idp_tree(
     }
 
     let pricing = price_join_pairs(leaves, ests, sources, edges, cx.stats, cte_plans, false);
-    let avg_width = if cx.pool.workers > 1 {
-        (leaves
-            .iter()
-            .map(|l| l.schema_ref().nominal_row_bytes().max(1))
-            .sum::<usize>()
-            / n.max(1))
-        .max(1) as f64
-    } else {
-        1.0
-    };
+    let cost_model = JoinCostModel::default();
 
     let mut active: Vec<ActiveNode> = (0..n)
         .map(|i| ActiveNode {
@@ -257,7 +248,7 @@ pub(crate) fn idp_tree(
                             tmp &= tmp - 1;
                         }
                         if (s1_neigh & s2) != 0 {
-                            let work = join_step_work(e1.rows, e2.rows, rows) * avg_width;
+                            let out_width = e1.row_bytes.saturating_add(e2.row_bytes);
                             let net = distributed_step_exchange(
                                 e1.rows,
                                 e1.row_bytes,
@@ -265,12 +256,20 @@ pub(crate) fn idp_tree(
                                 e2.row_bytes,
                                 cx.pool,
                             );
-                            let cost = e1.cost + e2.cost + work + net;
+                            let step_cost = cost_model.estimate_step_cost(
+                                e1.rows,
+                                e2.rows,
+                                e2.row_bytes,
+                                rows,
+                                out_width,
+                                net,
+                            );
+                            let cost = e1.cost + e2.cost + step_cost;
                             if best.as_ref().is_none_or(|b| cost < b.cost) {
                                 best = Some(IdpEntry {
                                     cost,
                                     rows,
-                                    row_bytes: e1.row_bytes.saturating_add(e2.row_bytes),
+                                    row_bytes: out_width,
                                     left: s1,
                                     right: s2,
                                 });
@@ -395,13 +394,14 @@ pub(crate) fn idp_tree(
         }
     }
 
+    let size = 1usize << m;
+    let mut widths = vec![0usize; size];
+    for set in 1..size {
+        let i = set.trailing_zeros() as usize;
+        widths[set] = widths[set & (set - 1)].saturating_add(active[i].row_bytes);
+    }
+
     let top_tree = if cx.pool.workers > 1 {
-        let size = 1usize << m;
-        let mut widths = vec![0usize; size];
-        for set in 1..size {
-            let i = set.trailing_zeros() as usize;
-            widths[set] = widths[set & (set - 1)].saturating_add(active[i].row_bytes);
-        }
         let mut best_cost = vec![f64::INFINITY; size];
         let mut split_left = vec![0usize; size];
         for i in 0..m {
@@ -415,10 +415,17 @@ pub(crate) fn idp_tree(
                 if !best_cost[l].is_finite() || !best_cost[r].is_finite() {
                     continue;
                 }
-                let work = join_step_work(rows[l], rows[r], rows[set]) * avg_width;
                 let net =
                     distributed_step_exchange(rows[l], widths[l], rows[r], widths[r], cx.pool);
-                let total = best_cost[l] + best_cost[r] + work + net;
+                let step_cost = cost_model.estimate_step_cost(
+                    rows[l],
+                    rows[r],
+                    widths[r],
+                    rows[set],
+                    widths[set],
+                    net,
+                );
+                let total = best_cost[l] + best_cost[r] + step_cost;
                 if total < best_cost[set] {
                     best_cost[set] = total;
                     split_left[set] = l;
@@ -440,7 +447,7 @@ pub(crate) fn idp_tree(
         }
         recover_dist(size - 1, &split_left)
     } else {
-        partitioned::search::<1>(&neighbors, &rows, None)?.0
+        partitioned::search::<1>(&neighbors, &rows, Some(&widths), None)?.0
     };
 
     fn expand_super_tree(tree: JoinTree, active: &mut [Option<JoinTree>]) -> JoinTree {

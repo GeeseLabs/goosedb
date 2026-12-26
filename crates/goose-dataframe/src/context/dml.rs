@@ -237,7 +237,7 @@ where
             }
             if is_same_target(&spec.table_name) {
                 state.self_ref_matches += 1;
-                state.rebound_schemas.push(spec.schema.fields.clone());
+                state.rebound_schemas.push(spec.schema.fields.to_vec());
                 spec.table_name = ctx.subquery_alias.to_owned();
                 return Transformed::yes(node);
             }
@@ -686,7 +686,7 @@ impl SessionContext {
             .map_err(DataFrameError::from_io)?;
 
         let update_schema_arc = staging_meta.as_ref().map(|m| {
-            let mut fields = m.schema().fields.clone();
+            let mut fields = m.schema().fields.to_vec();
             fields.push(goose_ir::Field::new(
                 "_row_id",
                 goose_ir::DataType::Int64,

@@ -24,7 +24,6 @@ use goose_ir::ScalarFunc;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::WindowExpr;
-use goose_ir::WindowFunc;
 use goose_ir::col_ref;
 use goose_ir::col_with_id;
 use goose_ir::next_column_id;
@@ -42,36 +41,6 @@ use crate::binder::scope::ScopeCol;
 use crate::binder::scope::ident_parts;
 use crate::error::SqlError;
 use crate::syntax::ast;
-
-fn can_share_window(w: &WindowExpr) -> bool {
-    // All current window functions are deterministic given their inputs.
-    // Require new functions to declare whether they can share evaluation.
-    match w.func {
-        WindowFunc::RowNumber
-        | WindowFunc::Rank
-        | WindowFunc::DenseRank
-        | WindowFunc::Ntile
-        | WindowFunc::PercentRank
-        | WindowFunc::CumeDist
-        | WindowFunc::Sum
-        | WindowFunc::Avg
-        | WindowFunc::Min
-        | WindowFunc::Max
-        | WindowFunc::Count
-        | WindowFunc::Lag
-        | WindowFunc::Lead
-        | WindowFunc::FirstValue
-        | WindowFunc::LastValue
-        | WindowFunc::NthValue
-        | WindowFunc::StddevSamp
-        | WindowFunc::SkewnessSamp
-        | WindowFunc::SkewnessPop
-        | WindowFunc::KurtosisSamp
-        | WindowFunc::KurtosisPop => w
-            .expressions()
-            .all(|expr| expr.intrinsic_properties().can_cse()),
-    }
-}
 
 impl SqlBinder<'_> {
     pub(super) fn expand_wildcard(
@@ -389,12 +358,12 @@ impl SqlBinder<'_> {
                 let Some((_, w)) = pending_windows.remove(id) else {
                     return Ok(Transformed::no(node));
                 };
-                let stage_idx = if can_share_window(&w) {
+                let stage_idx = if w.can_share_stage() {
                     stages.iter().position(|stage| {
                         let first = &stage[0].2;
                         first.partition_by == w.partition_by
                             && first.order_by == w.order_by
-                            && can_share_window(first)
+                            && first.can_share_stage()
                     })
                 } else {
                     None

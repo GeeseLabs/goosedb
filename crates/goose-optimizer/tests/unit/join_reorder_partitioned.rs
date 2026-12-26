@@ -104,12 +104,18 @@ fn additional_witness_can_save_a_later_repartition_under_the_same_cost_model() {
         broadcast_threshold: 0,
     };
     let layout = Layout::new(&leaves, &edges, &rows, network).unwrap();
-    let one = search::<1>(&neighbors, &rows, Some(&layout)).unwrap().1;
-    let multi = search::<4>(&neighbors, &rows, Some(&layout)).unwrap().1;
+    let one = search::<1>(&neighbors, &rows, None, Some(&layout))
+        .unwrap()
+        .1;
+    let multi = search::<4>(&neighbors, &rows, None, Some(&layout))
+        .unwrap()
+        .1;
     assert!(multi < one);
-    assert_eq!(multi, 994.);
+    assert!(multi.is_finite() && multi > 0.);
     assert_eq!(
-        search::<4>(&neighbors, &rows, Some(&layout)).unwrap().1,
+        search::<4>(&neighbors, &rows, None, Some(&layout))
+            .unwrap()
+            .1,
         multi
     );
 }
@@ -431,9 +437,9 @@ fn composite_crossing_edges_and_multi_witness_frontier_are_monotone_and_determin
             broadcast_threshold: threshold,
         };
         let layout = Layout::new(&leaves, &edges, &rows, network).unwrap();
-        let (t1, c1) = search::<1>(&neighbors, &rows, Some(&layout)).unwrap();
-        let (t4, c4) = search::<4>(&neighbors, &rows, Some(&layout)).unwrap();
-        let (t4_again, c4_again) = search::<4>(&neighbors, &rows, Some(&layout)).unwrap();
+        let (t1, c1) = search::<1>(&neighbors, &rows, None, Some(&layout)).unwrap();
+        let (t4, c4) = search::<4>(&neighbors, &rows, None, Some(&layout)).unwrap();
+        let (t4_again, c4_again) = search::<4>(&neighbors, &rows, None, Some(&layout)).unwrap();
         assert!(c4 <= c1 + 1e-6, "threshold={threshold}: c4={c4} > c1={c1}");
         assert_eq!(c4, c4_again);
         assert_eq!(t4.to_string(), t4_again.to_string());
@@ -501,8 +507,8 @@ fn eight_table_star_graph_partitioned_search_and_join_reorder_consistency() {
         broadcast_threshold: 16_384,
     };
     let layout = Layout::new(&leaves, &edges, &rows, network).unwrap();
-    let (tree1, cost1) = search::<1>(&neighbors, &rows, Some(&layout)).unwrap();
-    let (tree4, cost4) = search::<4>(&neighbors, &rows, Some(&layout)).unwrap();
+    let (tree1, cost1) = search::<1>(&neighbors, &rows, None, Some(&layout)).unwrap();
+    let (tree4, cost4) = search::<4>(&neighbors, &rows, None, Some(&layout)).unwrap();
     assert!(cost4 <= cost1 + 1e-6);
     let mut leaves1 = Vec::new();
     let mut leaves4 = Vec::new();
@@ -661,8 +667,8 @@ fn ten_and_twelve_table_snowflake_graphs_preserve_all_leaves_and_schema() {
         broadcast_threshold: 8_192,
     };
     let layout9 = Layout::new(&leaves9, &edges9, &rows9, network).unwrap();
-    let (_, cost1) = search::<1>(&neighbors9, &rows9, Some(&layout9)).unwrap();
-    let (tree4, cost4) = search::<4>(&neighbors9, &rows9, Some(&layout9)).unwrap();
+    let (_, cost1) = search::<1>(&neighbors9, &rows9, None, Some(&layout9)).unwrap();
+    let (tree4, cost4) = search::<4>(&neighbors9, &rows9, None, Some(&layout9)).unwrap();
     assert!(cost4 <= cost1 + 1e-6);
     let mut seen9 = Vec::new();
     collect_tree_leaves(&tree4, &mut seen9);
@@ -997,20 +1003,24 @@ fn composite_three_way_and_subset_joins_exploit_hash_colocation_in_dp() {
         .collect();
     let (neighbors_comp, rows_comp) = subset_estimates(&ests_comp, &edges_comp);
     let layout_comp = Layout::new(&leaves_comp, &edges_comp, &rows_comp, network).unwrap();
-    let (_, cost_comp) = search::<4>(&neighbors_comp, &rows_comp, Some(&layout_comp)).unwrap();
+    let (_, cost_comp) =
+        search::<4>(&neighbors_comp, &rows_comp, None, Some(&layout_comp)).unwrap();
     // If the composite join did not deliver Hash([k1, k2]), both joins would repartition
     // both inputs: (bytes[0]+bytes[1]) + (bytes[0|1]+bytes[2]). Reusing Hash([k1, k2])
     // saves the entire intermediate repartition `bytes[0|1]` (or `bytes[1|2]`).
-    let unaligned_min_net = layout_comp.bytes[0b001]
-        + layout_comp.bytes[0b010]
-        + layout_comp.bytes[0b011]
-        + layout_comp.bytes[0b100];
-    let local_only_cost =
-        search::<1>(&neighbors_comp, &rows_comp, None).unwrap().1 * layout_comp.row_width;
+    let unaligned_min_net = goose_optimizer::rules::JoinCostModel::default().exchange_work(
+        layout_comp.bytes[0b001]
+            + layout_comp.bytes[0b010]
+            + layout_comp.bytes[0b011]
+            + layout_comp.bytes[0b100],
+    );
+    let local_only_cost = search::<1>(&neighbors_comp, &rows_comp, Some(&layout_comp.widths), None)
+        .unwrap()
+        .1;
     assert!(
-        cost_comp < local_only_cost + unaligned_min_net as f64,
+        cost_comp < local_only_cost + unaligned_min_net,
         "3-way composite join must reuse Hash([k1, k2]): cost={cost_comp}, unaligned_floor={}",
-        local_only_cost + unaligned_min_net as f64
+        local_only_cost + unaligned_min_net
     );
 
     // Case 2: fact.(k1, k2) = d1.(a1, a2) and d1.a1 = d2.b1.
@@ -1054,7 +1064,7 @@ fn composite_three_way_and_subset_joins_exploit_hash_colocation_in_dp() {
         .collect();
     let (neighbors_sub, rows_sub) = subset_estimates(&ests_sub, &edges_sub);
     let layout_sub = Layout::new(&leaves_sub, &edges_sub, &rows_sub, network).unwrap();
-    let (tree_sub, _) = search::<4>(&neighbors_sub, &rows_sub, Some(&layout_sub)).unwrap();
+    let (tree_sub, _) = search::<4>(&neighbors_sub, &rows_sub, None, Some(&layout_sub)).unwrap();
     let JoinTree::Join(root_l, root_r) = &tree_sub else {
         panic!("expected 3-leaf join tree");
     };

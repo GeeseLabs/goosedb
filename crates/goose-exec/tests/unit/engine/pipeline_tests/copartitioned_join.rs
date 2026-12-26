@@ -145,7 +145,7 @@ fn make_agg_join(
         on,
         filter: None,
         null_equals_null,
-        schema: Schema::new(out_fields),
+        schema: Schema::new(out_fields.into_vec()),
         output_projection: None,
     }
 }
@@ -607,7 +607,7 @@ fn copartitioned_distinct_reordered_keys_and_unsupported_agg_fallback_without_re
             on: vec![(goose_ir::col("l_k"), goose_ir::col("r_k"))],
             filter: None,
             null_equals_null: vec![false],
-            schema: Schema::new(out_fields),
+            schema: Schema::new(out_fields.into_vec()),
             output_projection: None,
         };
         let ref_plan = make_reference_plan(&plan);

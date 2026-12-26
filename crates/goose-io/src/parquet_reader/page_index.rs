@@ -43,6 +43,7 @@ pub struct IndexFile<'a> {
     pub file_size: u64,
     pub metadata: &'a parquet::file::metadata::ParquetMetaData,
     pub file_schema: &'a Schema,
+    pub leaf_schema: Option<&'a Schema>,
     pub pread: Option<&'a crate::pread::PreadFile>,
     pub tail_bytes: Option<&'a Bytes>,
     pub(crate) regions: std::collections::BTreeMap<u64, Bytes>,
@@ -55,6 +56,7 @@ impl<'a> From<&'a CachedParquetFile> for IndexFile<'a> {
             file_size: file.file_size,
             metadata: &file.metadata,
             file_schema: &file.file_schema,
+            leaf_schema: file.leaf_schema.as_ref(),
             pread: file.pread.as_ref(),
             tail_bytes: file.tail_bytes.as_ref(),
             regions: Default::default(),
@@ -109,7 +111,7 @@ impl PageIndexCache {
     ) -> exn::Result<Option<Arc<PageScanPlan>>, IoError> {
         let index = goose_parquet::pruning::IndexFile {
             metadata: file.metadata,
-            file_schema: file.file_schema,
+            file_schema: file.leaf_schema.unwrap_or(file.file_schema),
             file_size: file.file_size,
         };
         self.0.plan_probed(

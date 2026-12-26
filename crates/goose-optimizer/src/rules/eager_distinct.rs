@@ -176,7 +176,7 @@ fn rewrite_eager_distinct(
         } = &mut pushed
         && exprs
             .iter()
-            .all(|e| total_on_schema(e, &join_input.schema_ref()) && e.is_deterministic_scalar())
+            .all(|e| total_on_schema(e, &join_input.schema_ref()))
     {
         *proj_schema = schema;
         return Ok(Transformed::yes(pushed));
@@ -225,7 +225,7 @@ fn bare(expr: &Expr) -> Option<&str> {
 }
 
 fn total_on_schema(expr: &Expr, schema: &Schema) -> bool {
-    only_uses_schema(expr, schema, false) && total(expr, schema)
+    expr.is_deterministic_scalar() && only_uses_schema(expr, schema, false) && total(expr, schema)
 }
 
 fn only_uses_schema(expr: &Expr, schema: &Schema, require_column: bool) -> bool {
@@ -672,7 +672,7 @@ fn push_distinct_below_join(
 
     let mut dimension_key = false;
     for g in &groups {
-        if only_uses_schema(g, &ds, true) {
+        if g.is_deterministic_scalar() && only_uses_schema(g, &ds, true) {
             dimension_key = true;
         } else if !total_on_schema(g, &fs) {
             return Ok(None);

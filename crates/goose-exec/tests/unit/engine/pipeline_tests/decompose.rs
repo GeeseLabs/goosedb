@@ -1080,7 +1080,7 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
             ),
             null_equals_null: vec![false, false],
             output_projection: None,
-            schema: Schema::new(joined),
+            schema: Schema::new(joined.into_vec()),
         }),
     };
     let mut plan = PhysicalPlan::HashJoin {

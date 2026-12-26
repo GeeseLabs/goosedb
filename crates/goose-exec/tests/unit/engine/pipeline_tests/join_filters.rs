@@ -298,7 +298,7 @@ fn incoming_advisory_rf_forwards_to_inner_build_and_skips_null_safe_or_outer() {
             filter: None,
             output_projection: None,
             build_side: crate::planner::BuildSide::Right,
-            schema: Schema::new(fields),
+            schema: Schema::new(fields.into_vec()),
         }
     };
 
@@ -434,7 +434,7 @@ fn left_build_reuses_only_a_completed_inner_domain_and_preserves_unmatched_rows(
                 filter: None,
                 output_projection: None,
                 build_side: crate::planner::BuildSide::Right,
-                schema: Schema::new(fields),
+                schema: Schema::new(fields.into_vec()),
             }
         };
         let inner = join(

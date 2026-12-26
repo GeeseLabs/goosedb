@@ -170,3 +170,296 @@ fn literal_types_and_cte_scopes() {
         compare(&ctx, sql, false);
     }
 }
+
+#[test]
+fn correlated_table_scan_sum_skips_overflowing_unreferenced_keys() {
+    use std::sync::Arc;
+
+    use goose_ir::DataType;
+    use goose_ir::Expr;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_vector::Vector;
+
+    let make_batch = |schema: &Schema, cols: Vec<Vec<ScalarValue>>| {
+        let vectors = schema
+            .fields
+            .iter()
+            .zip(cols)
+            .map(|(f, vals)| Vector::from_scalars(&f.data_type, &vals).unwrap())
+            .collect();
+        RowVector::new(Arc::new(schema.clone()), vectors).unwrap()
+    };
+
+    let mut ctx = SessionContext::new();
+    let orders_schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    ctx.register_memory(
+        "orders",
+        orders_schema.clone(),
+        vec![make_batch(
+            &orders_schema,
+            vec![vec![ScalarValue::Int64(1)]],
+        )],
+    );
+
+    let orders_both_schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    ctx.register_memory(
+        "orders_both",
+        orders_both_schema.clone(),
+        vec![make_batch(
+            &orders_both_schema,
+            vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(2)]],
+        )],
+    );
+
+    let items_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    ctx.register_memory(
+        "items",
+        items_schema.clone(),
+        vec![make_batch(
+            &items_schema,
+            vec![
+                vec![
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(2),
+                ],
+                vec![
+                    ScalarValue::Int64(3),
+                    ScalarValue::Int64(4),
+                    ScalarValue::Int64(i64::MAX),
+                    ScalarValue::Int64(1),
+                ],
+            ],
+        )],
+    );
+
+    // 1. Unreferenced inner group `k = 2` (`i64::MAX + 1`) must NOT overflow when `orders` only
+    //    contains `k = 1`; the query must decorrelate into hash/semi-joins and return `7`.
+    let sql = "SELECT (SELECT SUM(i.v) FROM items i WHERE i.k = o.k) FROM orders o";
+    compare(&ctx, sql, false);
+    let actual = rows(ctx.fixture_query(sql).unwrap().collect().unwrap());
+    assert_eq!(actual, vec![vec![ScalarValue::Int64(7)]]);
+
+    let bound = ctx.fixture_query(sql).unwrap().logical_plan().clone();
+    let opt = Optimizer::new()
+        .with_verify_each(true)
+        .optimize_with_stats(bound, Some(&ctx))
+        .unwrap();
+    assert!(
+        !opt.any_expr(&mut Expr::contains_subquery),
+        "correlated SUM subquery must fully decorrelate:\n{}",
+        opt.display_tree()
+    );
+    let catalog = ctx
+        .catalog_for_plan_tables(&opt.referenced_tables(), false)
+        .unwrap();
+    let phys_tree = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(&ctx))
+        .plan(&opt)
+        .unwrap()
+        .display_tree();
+    assert!(
+        phys_tree.contains("HashJoinExec") && !phys_tree.contains("NestedLoop"),
+        "domain-restricted correlated SUM must plan with HashJoinExec:\n{phys_tree}"
+    );
+
+    // 2. When `orders_both` actively references `k = 2`, overflow MUST still be raised.
+    compare(
+        &ctx,
+        "SELECT (SELECT SUM(i.v) FROM items i WHERE i.k = o.k) FROM orders_both o",
+        true,
+    );
+
+    // 3. `AVG` and `Float64` `SUM` cannot overflow on unreferenced keys and still decorrelate
+    //    cleanly.
+    let float_sql =
+        "SELECT (SELECT SUM(CAST(i.v AS DOUBLE)) FROM items i WHERE i.k = o.k) FROM orders o";
+    compare(&ctx, float_sql, false);
+    let float_rows = rows(ctx.fixture_query(float_sql).unwrap().collect().unwrap());
+    assert_eq!(float_rows, vec![vec![ScalarValue::Float64(7.0)]]);
+}
+
+#[test]
+fn volatile_windows_distinct_join_and_multi_use_cte_preserve_independent_draws() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::LogicalPlan;
+    use goose_ir::Schema;
+    use goose_vector::Vector;
+
+    let make_batch = |schema: &Schema, cols: Vec<Vec<ScalarValue>>| {
+        let vectors = schema
+            .fields
+            .iter()
+            .zip(cols)
+            .map(|(f, vals)| Vector::from_scalars(&f.data_type, &vals).unwrap())
+            .collect();
+        RowVector::new(Arc::new(schema.clone()), vectors).unwrap()
+    };
+
+    let mut ctx = SessionContext::new();
+
+    // 64-row table for two independent `ROW_NUMBER() OVER (ORDER BY RANDOM())` stages.
+    let t64_schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    ctx.register_memory(
+        "t64",
+        t64_schema.clone(),
+        vec![make_batch(
+            &t64_schema,
+            vec![(0..64i64).map(ScalarValue::Int64).collect()],
+        )],
+    );
+
+    let win_sql = "SELECT ROW_NUMBER() OVER (ORDER BY RANDOM()) AS r1, \
+                          ROW_NUMBER() OVER (ORDER BY RANDOM()) AS r2 \
+                   FROM t64";
+    let win_bound = ctx.fixture_query(win_sql).unwrap().logical_plan().clone();
+    let win_opt = Optimizer::new()
+        .with_verify_each(true)
+        .optimize_with_stats(win_bound, Some(&ctx))
+        .unwrap();
+    let mut window_stages = 0usize;
+    let _ = win_opt.try_visit(&mut |node| -> Result<(), ()> {
+        if matches!(node, LogicalPlan::Window { .. }) {
+            window_stages += 1;
+        }
+        Ok(())
+    });
+    assert_eq!(
+        window_stages,
+        2,
+        "independent ORDER BY RANDOM() windows must remain in 2 separate stages:\n{}",
+        win_opt.display_tree()
+    );
+    let win_rows = rows(ctx.fixture_query(win_sql).unwrap().collect().unwrap());
+    assert_eq!(win_rows.len(), 64);
+    let expected_perm: BTreeSet<i64> = (1..=64).collect();
+    let r1_set: BTreeSet<i64> = win_rows
+        .iter()
+        .map(|r| match &r[0] {
+            ScalarValue::Int64(v) => *v,
+            other => panic!("expected Int64, got {other:?}"),
+        })
+        .collect();
+    let r2_set: BTreeSet<i64> = win_rows
+        .iter()
+        .map(|r| match &r[1] {
+            ScalarValue::Int64(v) => *v,
+            other => panic!("expected Int64, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(r1_set, expected_perm);
+    assert_eq!(r2_set, expected_perm);
+    assert!(
+        win_rows.iter().any(|r| r[0] != r[1]),
+        "independent ORDER BY RANDOM() window stages must not produce identical permutations"
+    );
+
+    // 100-row repetitive fact + 5-row dim for `SELECT DISTINCT r, r + 1.0` over `RANDOM()` + join.
+    let fact_schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
+    ctx.register_memory(
+        "fact_vol",
+        fact_schema.clone(),
+        vec![make_batch(
+            &fact_schema,
+            vec![
+                (0..100i32)
+                    .map(|i| ScalarValue::Int32((i % 5) + 1))
+                    .collect(),
+            ],
+        )],
+    );
+    let dim_schema = Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Utf8, false),
+    ]);
+    ctx.register_memory(
+        "dim_vol",
+        dim_schema.clone(),
+        vec![make_batch(
+            &dim_schema,
+            vec![
+                (1..=5i32).map(ScalarValue::Int32).collect(),
+                (1..=5i32)
+                    .map(|i| ScalarValue::Utf8(format!("label_{i}")))
+                    .collect(),
+            ],
+        )],
+    );
+
+    let distinct_rand_sql = "SELECT DISTINCT r, r + 1.0 AS r1, v \
+                             FROM (SELECT RANDOM() AS r, d.v \
+                                   FROM fact_vol f JOIN dim_vol d ON f.k = d.k)";
+    let distinct_rows = rows(
+        ctx.fixture_query(distinct_rand_sql)
+            .unwrap()
+            .collect()
+            .unwrap(),
+    );
+    assert_eq!(distinct_rows.len(), 100);
+    for row in &distinct_rows {
+        let (ScalarValue::Float64(r), ScalarValue::Float64(r1)) = (&row[0], &row[1]) else {
+            panic!("expected Float64 pair, got {row:?}");
+        };
+        assert_eq!(
+            *r1,
+            *r + 1.0,
+            "EagerDistinctPushdown must not duplicate RANDOM() into independent draws"
+        );
+    }
+
+    for fn_sql in ["UUID()", "UUID_V7()"] {
+        let distinct_uuid_sql = format!(
+            "SELECT DISTINCT u, CONCAT(u, '_x') AS ux, v \
+             FROM (SELECT {fn_sql} AS u, d.v \
+                   FROM fact_vol f JOIN dim_vol d ON f.k = d.k)"
+        );
+        let uuid_rows = rows(
+            ctx.fixture_query(&distinct_uuid_sql)
+                .unwrap()
+                .collect()
+                .unwrap(),
+        );
+        assert_eq!(uuid_rows.len(), 100);
+        for row in &uuid_rows {
+            let (ScalarValue::Utf8(u), ScalarValue::Utf8(ux)) = (&row[0], &row[1]) else {
+                panic!("expected Utf8 pair, got {row:?}");
+            };
+            assert_eq!(ux, &format!("{u}_x"));
+        }
+    }
+
+    // 3-row table for multi-use CTE with volatile `UUID()` / `UUID_V7()` / `RANDOM()` self-join.
+    let t3_schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    ctx.register_memory(
+        "t3",
+        t3_schema.clone(),
+        vec![make_batch(
+            &t3_schema,
+            vec![vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(3),
+            ]],
+        )],
+    );
+    for fn_sql in ["UUID()", "UUID_V7()", "RANDOM()"] {
+        let cte_sql = format!(
+            "WITH c AS (SELECT id, {fn_sql} AS u FROM t3) \
+             SELECT COUNT(*) FROM c a JOIN c b ON a.id = b.id AND a.u = b.u"
+        );
+        let out = rows(ctx.fixture_query(&cte_sql).unwrap().collect().unwrap());
+        assert_eq!(
+            out,
+            vec![vec![ScalarValue::Int64(3)]],
+            "multi-use CTE with {fn_sql} must share one evaluation across self-join consumers"
+        );
+    }
+}

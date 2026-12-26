@@ -681,7 +681,7 @@ impl TextTableSource {
         let physical_schema = sample_schema(fields, samples < expanded.len(), &options)?;
 
         let hive = discover_hive_partitions(&expanded, &physical_schema);
-        let mut full_fields = physical_schema.fields.clone();
+        let mut full_fields = physical_schema.fields.to_vec();
         full_fields.extend(hive.fields.iter().cloned());
         let schema = Schema::new(full_fields);
         options.validate_column_types(&schema)?;
@@ -1016,7 +1016,7 @@ impl TextTableSource {
         for f in scan.hive_fields {
             hive_fields.push(f.into_ir()?);
         }
-        let mut full_fields = physical_schema.fields.clone();
+        let mut full_fields = physical_schema.fields.to_vec();
         full_fields.extend(hive_fields.iter().cloned());
         let schema = Schema::new(full_fields);
         let visible_schema = crate::stage_scan::without_hidden_virtual(

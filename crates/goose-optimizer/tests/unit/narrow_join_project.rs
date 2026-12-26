@@ -47,7 +47,7 @@ fn pushes_infallible_narrowing_expr_and_skips_fallible_or_widening() {
     let right_schema = Schema::new(vec![rk.clone(), a.clone(), b.clone(), c.clone(), d.clone()]);
     let mut join_fields = left_schema.fields.clone();
     join_fields.extend(right_schema.fields.clone());
-    let join_schema = Schema::new(join_fields);
+    let join_schema = Schema::new(join_fields.into_vec());
 
     let ab = Expr::BinaryExpr {
         left: Box::new(col_ref(&a)),
@@ -168,7 +168,7 @@ fn pushes_infallible_narrowing_expr_and_skips_fallible_or_widening() {
     };
     let mut flipped_join_fields = right_schema.fields.clone();
     flipped_join_fields.extend(left_schema.fields.clone());
-    let flipped_join_schema = Schema::new(flipped_join_fields);
+    let flipped_join_schema = Schema::new(flipped_join_fields.into_vec());
     let mut filtered_right = TableScanSpec::new("l", left_schema.clone());
     filtered_right.filters.push(Expr::BinaryExpr {
         left: Box::new(col_ref(&lk)),

@@ -141,11 +141,12 @@ fn correlated_sum_subquery_plan(inner_source: LogicalPlan, divide_sum: bool) -> 
             },
         ),
     };
-    let sum_field = Field::new("s", DataType::Int64, true).with_id(next_column_id());
+    let sum_expr = sum(col_ref(&v_field));
+    let sum_field = Field::new("s", sum_expr.get_type(), true).with_id(next_column_id());
     let agg = LogicalPlan::Aggregate {
         input: Box::new(filtered),
         group_exprs: vec![],
-        aggr_exprs: vec![sum(col_ref(&v_field))],
+        aggr_exprs: vec![sum_expr],
         grouping_sets: vec![],
         default_groups: vec![],
         schema: Schema::new(vec![sum_field.clone()]),
@@ -176,20 +177,29 @@ fn decorrelate(plan: LogicalPlan) -> LogicalPlan {
 }
 
 #[test]
-fn table_scan_sum_subquery_decorrelates_without_guarded_domain() {
-    let fact = LogicalPlan::TableScan(TableScanSpec::new(
-        "fact",
-        Schema::new(vec![
-            Field::new("k", DataType::Int64, false).with_id(next_column_id()),
-            Field::new("qty", DataType::Int64, false).with_id(next_column_id()),
-        ]),
-    ));
-    let optimized = decorrelate(correlated_sum_subquery_plan(fact, false));
-    let tree = optimized.display_tree();
-    assert!(
-        !tree.contains("WithCtes"),
-        "ordinary TableScan SUM(int64) subquery must not force guarded domain CTE:\n{tree}"
-    );
+fn table_scan_overflowable_sum_guards_domain_while_bounded_or_float_skips_guard() {
+    for (label, qty_ty, expect_guarded) in [
+        ("Int64", DataType::Int64, true),
+        ("Int32", DataType::Int32, true),
+        ("Decimal(38,2)", DataType::Decimal(38, 2), true),
+        ("Decimal(12,2)", DataType::Decimal(12, 2), false),
+        ("Float64", DataType::Float64, false),
+    ] {
+        let fact = LogicalPlan::TableScan(TableScanSpec::new(
+            "fact",
+            Schema::new(vec![
+                Field::new("k", DataType::Int64, false).with_id(next_column_id()),
+                Field::new("qty", qty_ty, false).with_id(next_column_id()),
+            ]),
+        ));
+        let optimized = decorrelate(correlated_sum_subquery_plan(fact, false));
+        let tree = optimized.display_tree();
+        assert_eq!(
+            tree.contains("WithCtes"),
+            expect_guarded,
+            "TableScan SUM({label}) guarded-domain mismatch (expected {expect_guarded}):\n{tree}"
+        );
+    }
 }
 
 #[test]

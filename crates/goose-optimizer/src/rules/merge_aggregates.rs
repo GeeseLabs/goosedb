@@ -165,7 +165,7 @@ fn branch(p: &LogicalPlan) -> Option<Branch> {
         source = input;
     }
     let source = match source {
-        LogicalPlan::TableScan(scan) if scan.limit.is_none() => {
+        LogicalPlan::TableScan(scan) if scan.limit.is_none() && scan.key_sets.is_empty() => {
             for e in &scan.filters {
                 predicates.push(plain(e, &scan.schema)?);
             }
@@ -475,7 +475,7 @@ fn fused(
         scan = LogicalPlan::Project {
             input: Box::new(scan),
             exprs,
-            schema: Schema::new(fields),
+            schema: Schema::new(fields.into_vec()),
         };
     }
     let argument_schema = scan.schema();

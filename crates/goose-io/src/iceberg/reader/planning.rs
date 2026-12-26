@@ -32,6 +32,7 @@ use super::deletes::ResolvedDeletes;
 use super::deletes::bind_equality_deletes;
 use super::evolution;
 use super::evolution::adapted_rg_stats;
+use super::evolution::build_direct_parquet_plan;
 use super::evolution::build_file_column_mapping;
 use super::goose_file::GooseScanPlanner;
 use super::goose_file::GooseScanRequest;
@@ -40,7 +41,6 @@ use super::morsel::IcebergAdaptedMorsel;
 use super::morsel::RowFilterMode;
 use crate::IoError;
 use crate::iceberg::metadata::IcebergDataFormat;
-use crate::parquet_reader::extract_rg_stats_with_metadata;
 use crate::parquet_reader::page_index::BloomProbeState;
 use crate::parquet_reader::page_index::IndexFile;
 use crate::parquet_reader::page_index::PageIndexProbeState;
@@ -257,11 +257,9 @@ impl IcebergTableSource {
             && self.object_store_opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced;
         let mut rg_plans: Vec<RgPrefetchPlan> = Vec::new();
         let mut morsel_slot_ids: Vec<Option<usize>> = Vec::new();
-        let filter_feedback = (!filters.is_empty() || !runtime_filters.is_empty())
+        let shared_filter_feedback = (!filters.is_empty() || !runtime_filters.is_empty())
             .then(|| crate::table_source::AdaptiveFilterFeedback::new(self.schema.len()));
-        let full_schema_arc = Arc::new(self.schema.clone());
-        let proj_arc: Option<Arc<[usize]>> = proj_opt.as_deref().map(Arc::from);
-        let mut goose_planner = GooseScanPlanner::new(filter_feedback.clone());
+        let mut goose_planner = GooseScanPlanner::new(shared_filter_feedback.clone());
         let goose_request = GooseScanRequest {
             projection,
             proj_indices: &proj_indices,
@@ -278,7 +276,6 @@ impl IcebergTableSource {
         let sparse = SparseRowGroups::new(&self.schema, runtime_filters);
         let bloom_state = BloomProbeState::for_columns(self.schema.len());
         let mut page_state = PageIndexProbeState::default();
-        let flat_leaves = (0..self.schema.len()).map(|i| i..i + 1).collect::<Vec<_>>();
         // Phase 4: Plan row-group morsels using cached Parquet footers.
         for SurvivingDataEntry {
             file_key,
@@ -321,7 +318,7 @@ impl IcebergTableSource {
 
             let (target_schema, target_fields, bound_eq_deletes) =
                 bind_equality_deletes(self, raw_eq_deletes)?;
-            let (mut column_sources, is_identity) = build_file_column_mapping(
+            let (mut column_sources, _) = build_file_column_mapping(
                 meta,
                 &target_schema,
                 &target_fields,
@@ -330,7 +327,30 @@ impl IcebergTableSource {
                 part_spec,
                 lineage,
             )?;
-            let use_fast_path = is_identity && bound_eq_deletes.is_empty();
+            let direct_plan = if bound_eq_deletes.is_empty() {
+                build_direct_parquet_plan(
+                    meta,
+                    &self.schema,
+                    &column_sources,
+                    &proj_indices,
+                    filters,
+                    runtime_filters,
+                )
+            } else {
+                None
+            };
+            let use_fast_path = direct_plan.is_some();
+            let file_filter_feedback = direct_plan.as_ref().and_then(|plan| {
+                if filters.is_empty() && runtime_filters.is_empty() {
+                    None
+                } else if plan.is_identity && plan.file_schema.len() == self.schema.len() {
+                    shared_filter_feedback.clone()
+                } else {
+                    Some(crate::table_source::AdaptiveFilterFeedback::new(
+                        plan.file_schema.len(),
+                    ))
+                }
+            });
             let eq_deletes_arc = Arc::new(bound_eq_deletes);
             let adapted = if !use_fast_path {
                 let (schema, _) = crate::parquet_variant::top_level_parquet_schema_lenient(meta)?;
@@ -423,19 +443,33 @@ impl IcebergTableSource {
                 key: &resolved_key,
                 metadata: meta,
                 file_size: footer.file_len,
-                file_schema: adapted
-                    .as_ref()
-                    .map_or(&self.schema, |f| &f.template.full_schema),
+                file_schema: direct_plan.as_ref().map_or_else(
+                    || {
+                        adapted
+                            .as_ref()
+                            .map_or(&self.schema, |f| &f.template.full_schema)
+                    },
+                    |p| p.file_schema.as_ref(),
+                ),
+                leaf_schema: None,
                 pread: footer.local.as_ref(),
                 regions: Default::default(),
                 tail_bytes: index_region.as_ref().or(footer.tail_bytes.as_ref()),
             };
             // Evolved files can assign different physical ordinals to a predicate.
             let mut file_page_state = PageIndexProbeState::default();
-            let probe = if use_fast_path {
+            let probe = if direct_plan.as_ref().is_some_and(|p| p.is_identity) {
                 &mut page_state
             } else {
                 &mut file_page_state
+            };
+            let file_flat_leaves = (0..meta.file_metadata().schema_descr().num_columns())
+                .map(|i| i..i + 1)
+                .collect::<Vec<_>>();
+            let file_bloom_state = if direct_plan.as_ref().is_some_and(|p| p.is_identity) {
+                None
+            } else {
+                Some(BloomProbeState::for_columns(file_flat_leaves.len()))
             };
             let mut rg_offset = 0u64;
             let mut surviving_groups = Vec::new();
@@ -445,17 +479,13 @@ impl IcebergTableSource {
                 let (cur_offset, rg_rows) =
                     crate::parquet_reader::row_group_span(rg_meta, &mut rg_offset)?;
 
-                let rg_stats = if use_fast_path {
-                    extract_rg_stats_with_metadata(rg_meta, meta.file_metadata(), &self.schema)
-                } else {
-                    adapted_rg_stats(
-                        &column_sources,
-                        &self.schema,
-                        rg_meta,
-                        meta.file_metadata(),
-                        rg_rows,
-                    )
-                };
+                let rg_stats = adapted_rg_stats(
+                    &column_sources,
+                    &self.schema,
+                    rg_meta,
+                    meta.file_metadata(),
+                    rg_rows,
+                );
 
                 if can_prune_with_filters(&zone_filters, &self.schema, &rg_stats)
                     || sparse.excludes(&rg_stats)
@@ -463,12 +493,12 @@ impl IcebergTableSource {
                         && flat
                         && bloom_excludes_leaves(
                             &index_file,
-                            &flat_leaves,
+                            &file_flat_leaves,
                             rg_idx,
                             &page_predicates,
                             self.store.as_ref(),
                             self.object_store_opts.coalesce,
-                            &bloom_state,
+                            file_bloom_state.as_ref().unwrap_or(&bloom_state),
                         )?)
                 {
                     stats.pruned_row_groups += 1;
@@ -510,27 +540,29 @@ impl IcebergTableSource {
                 let stride =
                     crate::parquet_reader::row_group_stride(rg_rows, m_size, enough_groups);
                 let num_morsels_in_rg = rg_rows.div_ceil(stride);
-                let slot_id_opt =
-                    if pages.is_none() && use_fast_path && enable_prefetch && num_morsels_in_rg > 0
-                    {
-                        let plan = index_file.build_rg_prefetch_plan(
-                            rg_meta,
-                            rg_rows,
-                            num_morsels_in_rg,
-                            &crate::parquet_reader::planning::RgPrefetchSpec {
-                                proj_indices: &proj_indices,
-                                runtime_filters,
-                                scan_filters: filters,
-                                filter_feedback: filter_feedback.as_ref(),
-                                coalesce: self.object_store_opts.coalesce,
-                            },
-                        )?;
-                        let sid = rg_plans.len();
-                        rg_plans.push(plan);
-                        Some(sid)
-                    } else {
-                        None
-                    };
+                let slot_id_opt = if pages.is_none()
+                    && let Some(direct) = direct_plan.as_ref()
+                    && enable_prefetch
+                    && num_morsels_in_rg > 0
+                {
+                    let plan = index_file.build_rg_prefetch_plan(
+                        rg_meta,
+                        rg_rows,
+                        num_morsels_in_rg,
+                        &crate::parquet_reader::planning::RgPrefetchSpec {
+                            proj_indices: &direct.projection,
+                            runtime_filters,
+                            scan_filters: filters,
+                            filter_feedback: file_filter_feedback.as_ref(),
+                            coalesce: self.object_store_opts.coalesce,
+                        },
+                    )?;
+                    let sid = rg_plans.len();
+                    rg_plans.push(plan);
+                    Some(sid)
+                } else {
+                    None
+                };
 
                 let all = 0..rg_rows;
                 let ranges = pages
@@ -539,7 +571,7 @@ impl IcebergTableSource {
                 for range in ranges {
                     for start in range.clone().step_by(stride) {
                         let count = (range.end - start).min(stride);
-                        if use_fast_path {
+                        if let Some(direct) = direct_plan.as_ref() {
                             morsel_slot_ids.push(slot_id_opt);
                             raw_morsels.push(PendingIcebergMorsel::Parquet(
                                 ParquetMorsel {
@@ -550,16 +582,16 @@ impl IcebergTableSource {
                                     rg_file_row_offset: cur_offset,
                                     rg_rows,
                                     rg_planned_bytes,
-                                    projection: proj_arc.as_ref().map(Arc::clone),
+                                    projection: Some(Arc::clone(&direct.projection)),
                                     struct_leaf_paths: None,
-                                    full_schema: Arc::clone(&full_schema_arc),
+                                    full_schema: Arc::clone(&direct.file_schema),
                                     delete_positions: delete_positions.clone(),
                                     cached_metadata: Some(Arc::clone(&footer.metadata)),
                                     exactness: footer.exactness.clone(),
                                     pread_file: footer.local.clone(),
                                     runtime_filters: Arc::clone(&rf_arc),
                                     scan_filters: Arc::clone(&sf_arc),
-                                    filter_feedback: filter_feedback.as_ref().map(Arc::clone),
+                                    filter_feedback: file_filter_feedback.as_ref().map(Arc::clone),
                                     object_store: self.store.as_ref().map(|store| {
                                         Box::new(ObjectStoreMorselContext {
                                             file_metadata: Arc::clone(&footer.metadata),
