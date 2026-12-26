@@ -12,22 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::BenchError;
-use super::Comparison;
+use goose_ir::LogicalPlan;
+use goose_ir::Schema;
+use goose_test_utils::comparison::Comparison;
+use goose_vector::RowVector;
+
 use super::FloatTolerance;
-use super::LogicalPlan;
-use super::ResultSignature;
-use super::RowVector;
-use super::Schema;
 use super::WorkloadDef;
 pub use super::blindspot::blindspot_workloads;
-use super::compute_result_signature;
+use super::signature::ResultSignature;
+use super::signature::compute_result_signature;
+use crate::BenchError;
 
 pub fn validate_tolerances(
     workloads: &[WorkloadDef<'_>],
     tolerances: &[FloatTolerance<'_>],
 ) -> exn::Result<(), BenchError> {
-    super::validate_tolerances(workloads, tolerances)
+    super::workloads::validate_tolerances(workloads, tolerances)
 }
 
 pub fn bounded_columns(
@@ -35,7 +36,7 @@ pub fn bounded_columns(
     schema: &Schema,
     tolerance: Option<&FloatTolerance<'_>>,
 ) -> exn::Result<Vec<bool>, BenchError> {
-    super::bounded_columns(workload, schema, tolerance)
+    super::workloads::bounded_columns(workload, schema, tolerance)
 }
 
 pub struct Signature(ResultSignature);

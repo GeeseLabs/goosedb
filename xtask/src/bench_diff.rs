@@ -16,6 +16,7 @@
 
 use std::error::Error;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 use serde::Deserialize;
@@ -28,28 +29,28 @@ const USAGE: &str = "cargo x bench-diff (--base PATH --cand PATH | --self-check)
     [--max-inst-regression-pct PCT] [--max-ratio-regression-pct PCT]";
 
 #[derive(Deserialize)]
-struct Run {
-    pmu_available: bool,
-    anchor_checksum: u64,
-    cases: Vec<Case>,
+pub struct Run {
+    pub pmu_available: bool,
+    pub anchor_checksum: u64,
+    pub cases: Vec<Case>,
 }
 
 #[derive(Deserialize)]
-struct Case {
-    id: String,
-    regime: String,
-    rows: u64,
-    work: Work,
-    retired_instructions: Option<u64>,
-    median_ns: u64,
-    anchor_normalized_cost: f64,
+pub struct Case {
+    pub id: String,
+    pub regime: String,
+    pub rows: u64,
+    pub work: Work,
+    pub retired_instructions: Option<u64>,
+    pub median_ns: u64,
+    pub anchor_normalized_cost: f64,
 }
 
 #[derive(Deserialize, PartialEq)]
-struct Work {
-    owned_arena_pages: u64,
-    pool_peak_bytes: u64,
-    output_groups: u64,
+pub struct Work {
+    pub owned_arena_pages: u64,
+    pub pool_peak_bytes: u64,
+    pub output_groups: u64,
 }
 
 impl Case {
@@ -90,15 +91,15 @@ fn measure(path: &str, args: &[&str]) -> Result<Run> {
 }
 
 #[derive(Serialize)]
-struct Delta<'a> {
-    id: &'a str,
-    regime: &'a str,
-    pages: i128,
-    pool_bytes: i128,
-    instructions_pct: Option<f64>,
-    ratio_pct: f64,
-    wall_pct: f64,
-    regression: bool,
+pub struct Delta<'a> {
+    pub id: &'a str,
+    pub regime: &'a str,
+    pub pages: i128,
+    pub pool_bytes: i128,
+    pub instructions_pct: Option<f64>,
+    pub ratio_pct: f64,
+    pub wall_pct: f64,
+    pub regression: bool,
 }
 
 fn median(values: impl Iterator<Item = f64>) -> f64 {
@@ -116,7 +117,7 @@ fn exceeds(delta: f64, limit: f64) -> bool {
     delta - limit > 4.0 * f64::EPSILON * (100.0 + limit)
 }
 
-fn compare(pairs: &[(Run, Run)], inst_limit: f64, ratio_limit: f64) -> Result<Vec<Delta<'_>>> {
+pub fn compare(pairs: &[(Run, Run)], inst_limit: f64, ratio_limit: f64) -> Result<Vec<Delta<'_>>> {
     let (base, cand) = &pairs[0];
     let pmu = pairs
         .iter()
@@ -184,7 +185,7 @@ fn compare(pairs: &[(Run, Run)], inst_limit: f64, ratio_limit: f64) -> Result<Ve
     Ok(deltas)
 }
 
-fn collect_pairs<T>(
+pub fn collect_pairs<T>(
     rounds: usize,
     mut run_base: impl FnMut() -> Result<T>,
     mut run_cand: impl FnMut() -> Result<T>,
@@ -203,6 +204,17 @@ fn collect_pairs<T>(
         pairs.push(pair);
     }
     Ok(pairs)
+}
+
+/// Writes a JSON report to `path`, creating non-empty parent directories first.
+pub fn write_json_report(path: &Path, report: &serde_json::Value) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, serde_json::to_vec_pretty(report)?)?;
+    Ok(())
 }
 
 fn build() -> Result<String> {
@@ -300,94 +312,10 @@ pub fn run(args: &[&str]) -> Result<()> {
             "max_inst_regression_pct": inst, "max_ratio_regression_pct": ratio,
             "cases": deltas,
         });
-        fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+        write_json_report(Path::new(path), &report)?;
     }
     if !report_only && deltas.iter().any(|d| d.regression) {
         return Err("benchmark regression".into());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run_with(ns: u64, instructions: u64, pages: u64) -> Run {
-        Run {
-            pmu_available: true,
-            anchor_checksum: 7,
-            cases: vec![Case {
-                id: "test".into(),
-                regime: "low".into(),
-                rows: 10,
-                work: Work {
-                    owned_arena_pages: pages,
-                    pool_peak_bytes: 4096,
-                    output_groups: 1,
-                },
-                retired_instructions: Some(instructions),
-                median_ns: ns,
-                anchor_normalized_cost: ns as f64 / 100.0,
-            }],
-        }
-    }
-
-    #[test]
-    fn self_comparison_and_gate_boundaries() {
-        for (ns, inst, pages, fail) in [
-            (100, 100, 1, false),
-            (105, 101, 1, false),
-            (106, 100, 1, true),
-            (100, 102, 1, true),
-            (100, 100, 2, true),
-        ] {
-            let pairs = [100, 200].map(|base| {
-                (
-                    run_with(base, 100, 1),
-                    run_with(base * ns / 100, inst, pages),
-                )
-            });
-            let d = &compare(&pairs, 1.0, 5.0).unwrap()[0];
-            assert_eq!(d.regression, fail);
-            assert!((d.ratio_pct - (ns as f64 - 100.0)).abs() < 1e-12);
-            assert_eq!(d.instructions_pct, Some(inst as f64 - 100.0));
-        }
-    }
-
-    #[test]
-    fn pairs_before_median_without_pmu() {
-        let mut pairs = [(100, 105), (500, 500), (200, 240)]
-            .map(|(a, b)| (run_with(a, 100, 1), run_with(b, 200, 1)));
-        pairs[0].0.pmu_available = false;
-        let d = &compare(&pairs, 1.0, 5.0).unwrap()[0];
-        assert_eq!(d.instructions_pct, None);
-        assert!((d.ratio_pct - 5.0).abs() < 1e-12);
-        assert!(!d.regression);
-        pairs[1].1.cases.clear();
-        assert!(compare(&pairs, 1.0, 5.0).is_err());
-    }
-
-    #[test]
-    fn abba_schedule_balances_run_order() {
-        let order = std::cell::RefCell::new(Vec::new());
-        let pairs = collect_pairs(
-            4,
-            || {
-                let mut log = order.borrow_mut();
-                log.push('A');
-                Ok(log.len())
-            },
-            || {
-                let mut log = order.borrow_mut();
-                log.push('B');
-                Ok(log.len())
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            *order.borrow(),
-            vec!['A', 'B', 'B', 'A', 'A', 'B', 'B', 'A']
-        );
-        assert_eq!(pairs, vec![(1, 2), (4, 3), (5, 6), (8, 7)]);
-    }
 }

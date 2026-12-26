@@ -12,17 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Environment parsing and multi-seed execution driver for `goose-dst`.
+
 use std::fmt;
 use std::ops::RangeInclusive;
 
 use goose_ir::GlobalContext;
-use goose_test_utils::dst;
-use goose_test_utils::dst::FailureReport;
-use goose_test_utils::dst::Scenario;
+
+use super::FailureReport;
+use super::Scenario;
 
 /// An environment setting that `goose-dst` cannot run.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum OptionsError {
+pub enum OptionsError {
     NotUnsigned { key: &'static str, raw: String },
     UnknownScenario(String),
     SeedRangeOverflow { seed: u64, seeds: u64 },
@@ -51,18 +53,14 @@ impl fmt::Display for OptionsError {
     }
 }
 
-pub(super) struct Options {
-    pub(super) seeds: RangeInclusive<u64>,
+pub struct Options {
+    pub seeds: RangeInclusive<u64>,
     scenarios: Vec<Scenario>,
 }
 
 impl Options {
     /// `seeds` consecutive seeds from `seed`; a count of zero runs one seed.
-    pub(super) fn new(
-        seed: u64,
-        seeds: u64,
-        scenarios: Vec<Scenario>,
-    ) -> Result<Self, OptionsError> {
+    pub fn new(seed: u64, seeds: u64, scenarios: Vec<Scenario>) -> Result<Self, OptionsError> {
         let last = seed
             .checked_add(seeds.max(1) - 1)
             .ok_or(OptionsError::SeedRangeOverflow { seed, seeds })?;
@@ -73,7 +71,7 @@ impl Options {
     }
 }
 
-pub(super) fn options(host: &GlobalContext) -> Result<Options, OptionsError> {
+pub fn options(host: &GlobalContext) -> Result<Options, OptionsError> {
     let number = |key: &'static str, default: u64| -> Result<u64, OptionsError> {
         host.non_empty_env(key).map_or(Ok(default), |raw| {
             raw.trim()
@@ -95,11 +93,11 @@ pub(super) fn options(host: &GlobalContext) -> Result<Options, OptionsError> {
 }
 
 /// Report lines for every seed and scenario, stopping at the first failure.
-pub(super) fn run(options: &Options) -> Result<Vec<String>, (Vec<String>, Box<FailureReport>)> {
+pub fn run(options: &Options) -> Result<Vec<String>, (Vec<String>, Box<FailureReport>)> {
     let mut lines = Vec::new();
     for seed in options.seeds.clone() {
         for &scenario in &options.scenarios {
-            match dst::run(seed, scenario) {
+            match super::run(seed, scenario) {
                 Ok(report) => lines.push(report.to_string()),
                 Err(failure) => return Err((lines, failure)),
             }

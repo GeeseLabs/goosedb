@@ -12,12 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use fastant::Instant;
 use goose_bench::BenchError;
+use goose_bench::ssb::SSB_TABLES;
+use goose_bench::ssb::SsbPaths;
+use goose_bench::ssb::discover_ssb_table;
+use goose_bench::ssb::shard_row_range;
 use goose_io::ParquetTableSource;
 use goose_io::StreamingParquetWriter;
 use goose_io::TableSource;
@@ -34,8 +39,6 @@ use goose_test_utils::fixtures::str_col;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::StringViewBuilder;
-
-use super::shard::shard_row_range;
 
 const REGIONS_NATIONS: [(&str, [&str; 5]); 5] = [
     (
@@ -507,29 +510,29 @@ fn stream_part_parquet_range(
     writer.finish().map_err(BenchError::from_io)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The benchmark passes generated column buffers directly to the writer"
-)]
-fn stream_lineorder_parquet_range(
-    path: &Path,
-    start_row: usize,
-    end_row: usize,
+struct LineorderGenSpec<'a> {
     total_rows: usize,
     batch_rows: usize,
     num_customers: u64,
     num_parts: u64,
     num_suppliers: u64,
-    days_by_year: &DaysByYear,
-    all_datekeys: &[i32],
+    days_by_year: &'a DaysByYear,
+    all_datekeys: &'a [i32],
+}
+
+fn stream_lineorder_parquet_range(
+    path: &Path,
+    rows: Range<usize>,
     rng_seed: u64,
+    spec: &LineorderGenSpec<'_>,
 ) -> exn::Result<(), BenchError> {
     let schema = Arc::new(lineorder_schema());
     let mut writer =
-        StreamingParquetWriter::new(path, &schema, batch_rows).map_err(BenchError::from_io)?;
+        StreamingParquetWriter::new(path, &schema, spec.batch_rows).map_err(BenchError::from_io)?;
     let mut rng = FastRng::new(rng_seed);
-    let mut produced = start_row;
-    let step = batch_rows.max(1);
+    let mut produced = rows.start;
+    let end_row = rows.end;
+    let step = spec.batch_rows.max(1);
 
     while produced < end_row {
         let len = (end_row - produced).min(step);
@@ -555,16 +558,17 @@ fn stream_lineorder_parquet_range(
             let g = produced + i;
             let orderkey = (g / 4 + 1) as i64;
             let linenum = ((g % 4) + 1) as i32;
-            let custkey = rng.gen_range(1, num_customers + 1) as i64;
-            let partkey = rng.gen_range(1, num_parts + 1) as i64;
-            let suppkey = rng.gen_range(1, num_suppliers + 1) as i64;
+            let custkey = rng.gen_range(1, spec.num_customers + 1) as i64;
+            let partkey = rng.gen_range(1, spec.num_parts + 1) as i64;
+            let suppkey = rng.gen_range(1, spec.num_suppliers + 1) as i64;
 
             // Keep years in order across shards and row groups.
-            let year_idx = (((g as u128) * 7) / (total_rows.max(1) as u128)).min(6) as usize;
-            let yr_days = &days_by_year[year_idx];
+            let year_idx = (((g as u128) * 7) / (spec.total_rows.max(1) as u128)).min(6) as usize;
+            let yr_days = &spec.days_by_year[year_idx];
             let (orderdate, od_pos) = yr_days[(rng.next_u64() as usize) % yr_days.len()];
             let commit_offset = rng.gen_range(30, 91) as usize;
-            let commitdate = all_datekeys[(od_pos + commit_offset).min(all_datekeys.len() - 1)];
+            let commitdate =
+                spec.all_datekeys[(od_pos + commit_offset).min(spec.all_datekeys.len() - 1)];
 
             let qty = rng.gen_range(1, 51) as i64;
             let retail_cents = (900 + ((partkey - 1) % 1000)) * 100;
@@ -623,34 +627,6 @@ fn stream_lineorder_parquet_range(
     }
 
     writer.finish().map_err(BenchError::from_io)
-}
-
-pub(super) struct SsbPaths {
-    pub(super) ddate: Vec<PathBuf>,
-    pub(super) customer: Vec<PathBuf>,
-    pub(super) supplier: Vec<PathBuf>,
-    pub(super) part: Vec<PathBuf>,
-    pub(super) lineorder: Vec<PathBuf>,
-}
-
-fn discover_table_paths(data_dir: &Path, table: &str) -> Option<Vec<PathBuf>> {
-    let dir = data_dir.join(table);
-    if dir.is_dir() {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .ok()?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("parquet"))
-            .collect();
-        files.sort();
-        if !files.is_empty() {
-            return Some(files);
-        }
-    }
-    let single = data_dir.join(format!("{table}.parquet"));
-    if single.is_file() {
-        return Some(vec![single]);
-    }
-    None
 }
 
 fn clean_table_path(data_dir: &Path, table: &str) -> exn::Result<(), BenchError> {
@@ -747,11 +723,11 @@ pub(super) fn ensure_ssb_dataset(
             .into());
         }
         if let (Some(ddate), Some(customer), Some(supplier), Some(part), Some(lineorder)) = (
-            discover_table_paths(data_dir, "ddate"),
-            discover_table_paths(data_dir, "customer"),
-            discover_table_paths(data_dir, "supplier"),
-            discover_table_paths(data_dir, "part"),
-            discover_table_paths(data_dir, "lineorder"),
+            discover_ssb_table(data_dir, "ddate"),
+            discover_ssb_table(data_dir, "customer"),
+            discover_ssb_table(data_dir, "supplier"),
+            discover_ssb_table(data_dir, "part"),
+            discover_ssb_table(data_dir, "lineorder"),
         ) {
             for (name, paths, expected) in [
                 ("customer", &customer, num_customers),
@@ -795,7 +771,7 @@ pub(super) fn ensure_ssb_dataset(
             data_dir.display()
         ))
     })?;
-    for tbl in ["ddate", "customer", "supplier", "part", "lineorder"] {
+    for tbl in SSB_TABLES {
         clean_table_path(data_dir, tbl)?;
     }
 
@@ -859,26 +835,21 @@ pub(super) fn ensure_ssb_dataset(
         shards > 1 && num_parts > 1_000_000,
         &|p, start, end, seed| stream_part_parquet_range(p, start, end, row_group_size, seed),
     )?;
+    let lineorder_spec = LineorderGenSpec {
+        total_rows: num_lineorders,
+        batch_rows: row_group_size,
+        num_customers: num_customers as u64,
+        num_parts: num_parts as u64,
+        num_suppliers: num_suppliers as u64,
+        days_by_year: &days_by_year,
+        all_datekeys: &all_datekeys,
+    };
     let lineorder_paths = generate_table(
         "lineorder",
         num_lineorders,
         404,
         shards > 1,
-        &|p, start, end, seed| {
-            stream_lineorder_parquet_range(
-                p,
-                start,
-                end,
-                num_lineorders,
-                row_group_size,
-                num_customers as u64,
-                num_parts as u64,
-                num_suppliers as u64,
-                &days_by_year,
-                &all_datekeys,
-                seed,
-            )
-        },
+        &|p, start, end, seed| stream_lineorder_parquet_range(p, start..end, seed, &lineorder_spec),
     )?;
 
     std::fs::remove_file(&incomplete).map_err(|e| {

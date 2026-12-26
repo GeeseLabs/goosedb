@@ -44,7 +44,10 @@ use super::ScenarioError;
 use super::ensure;
 use super::fold;
 use crate::ResultPolicy;
+use crate::comparison::RowOrder;
 use crate::comparison::compare_rows;
+use crate::fixtures::QueryRows;
+use crate::fixtures::batches_to_rows;
 use crate::fixtures::plan_is_ordered;
 use crate::fixtures::row_batch;
 use crate::sql_fixture::SqlFixture;
@@ -223,29 +226,18 @@ fn session(drivers: usize, rows: &[(i64, Option<i64>)], memory: Option<usize>) -
     ctx
 }
 
-/// Typed query output: the plan's schema and every selected row.
-#[derive(Debug)]
-struct QueryResult {
-    schema: Schema,
-    rows: Vec<Vec<ScalarValue>>,
-    /// The plan fixes the row order, so the digest keeps it.
-    ordered: bool,
-}
-
-impl QueryResult {
-    /// Exact digest of the schema and typed rows. Rows of a plan without a defined
-    /// order are compared as a multiset: their digests are sorted before folding.
-    fn digest(&self) -> u64 {
-        let mut rows: Vec<u64> = self.rows.iter().map(|row| digest_row(row)).collect();
-        if !self.ordered {
-            rows.sort_unstable();
-        }
-        let digest = fold(digest_schema(&self.schema), rows.len() as u64);
-        rows.into_iter().fold(digest, fold)
+/// Exact digest of the schema and typed rows. Rows of a plan without a defined
+/// order are compared as a multiset: their digests are sorted before folding.
+fn digest_query_rows(result: &QueryRows) -> u64 {
+    let mut rows: Vec<u64> = result.rows.iter().map(|row| digest_row(row)).collect();
+    if result.order != RowOrder::Ordered {
+        rows.sort_unstable();
     }
+    let digest = fold(digest_schema(&result.schema), rows.len() as u64);
+    rows.into_iter().fold(digest, fold)
 }
 
-fn query(ctx: &SessionContext, sql: &str) -> Result<QueryResult, ScenarioError> {
+fn query(ctx: &SessionContext, sql: &str) -> Result<QueryRows, ScenarioError> {
     let failed = |code, message: &str| ScenarioError::Query {
         code,
         message: format!("{sql}: {message}"),
@@ -257,7 +249,6 @@ fn query(ctx: &SessionContext, sql: &str) -> Result<QueryResult, ScenarioError> 
         .collect()
         .map_err(|error| failed(error.code, &error.message))?;
     let schema = query.schema();
-    let mut rows = Vec::new();
     for batch in &batches {
         ensure(batch.columns.len() == schema.fields.len(), || {
             format!(
@@ -266,18 +257,16 @@ fn query(ctx: &SessionContext, sql: &str) -> Result<QueryResult, ScenarioError> 
                 schema.fields.len()
             )
         })?;
-        rows.extend(batch.active_indices().map(|row| {
-            batch
-                .columns
-                .iter()
-                .map(|column| column.get_scalar(row))
-                .collect()
-        }));
     }
-    Ok(QueryResult {
-        ordered: plan_is_ordered(query.logical_plan()),
+    let order = if plan_is_ordered(query.logical_plan()) {
+        RowOrder::Ordered
+    } else {
+        RowOrder::Unordered
+    };
+    Ok(QueryRows {
         schema,
-        rows,
+        rows: batches_to_rows(&batches),
+        order,
     })
 }
 
@@ -444,7 +433,7 @@ fn expected_sql(rows: &[(i64, Option<i64>)]) -> [Vec<Vec<ScalarValue>>; SQL_QUER
 fn sql(runtime: &Arc<SimRuntime>) -> Result<u64, ScenarioError> {
     let rows = workload(runtime, 1_200);
     let expected = expected_sql(&rows);
-    let mut reference: Vec<Option<QueryResult>> = SQL_QUERIES.iter().map(|_| None).collect();
+    let mut reference: Vec<Option<QueryRows>> = SQL_QUERIES.iter().map(|_| None).collect();
     for drivers in DRIVER_COUNTS {
         let ctx = session(drivers, &rows, None);
         for (index, sql) in SQL_QUERIES.iter().enumerate() {
@@ -459,19 +448,22 @@ fn sql(runtime: &Arc<SimRuntime>) -> Result<u64, ScenarioError> {
             })?;
             match &reference[index] {
                 None => reference[index] = Some(result),
-                Some(expected) => ensure(expected.digest() == result.digest(), || {
-                    format!(
-                        "{drivers} drivers returned {:?} {:?} instead of {:?} {:?} for {sql}",
-                        result.schema, result.rows, expected.schema, expected.rows
-                    )
-                })?,
+                Some(expected) => ensure(
+                    digest_query_rows(expected) == digest_query_rows(&result),
+                    || {
+                        format!(
+                            "{drivers} drivers returned {:?} {:?} instead of {:?} {:?} for {sql}",
+                            result.schema, result.rows, expected.schema, expected.rows
+                        )
+                    },
+                )?,
             }
         }
     }
     Ok(reference
         .iter()
         .flatten()
-        .fold(0, |digest, result| fold(digest, result.digest())))
+        .fold(0, |digest, result| fold(digest, digest_query_rows(result))))
 }
 
 fn stateful_sql(runtime: &Arc<SimRuntime>) -> Result<u64, ScenarioError> {
@@ -514,7 +506,7 @@ fn stateful_sql(runtime: &Arc<SimRuntime>) -> Result<u64, ScenarioError> {
             compare_rows(expected, &result.rows, &ResultPolicy::ordered()).map_err(|err| {
                 ScenarioError::Invariant(format!("{drivers} drivers after {sql}: {err}"))
             })?;
-            digest = fold(digest, result.digest());
+            digest = fold(digest, digest_query_rows(&result));
         }
     }
     Ok(digest)
@@ -675,7 +667,7 @@ fn memory_pressure(runtime: &Arc<SimRuntime>) -> Result<u64, ScenarioError> {
                         result.rows
                     )
                 })?;
-                digest = fold(digest, result.digest());
+                digest = fold(digest, digest_query_rows(&result));
             }
             Err(ScenarioError::Query {
                 code: ErrorCode::MemoryLimitExceeded,

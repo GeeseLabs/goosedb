@@ -40,6 +40,22 @@ pub enum PoolRegime {
 }
 
 impl PoolRegime {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tight(_) => "tight",
+            Self::Medium(_) => "medium",
+            Self::Ample(_) => "ample",
+            Self::Unbounded => "unbounded",
+        }
+    }
+
+    pub fn limit_bytes(self) -> usize {
+        match self {
+            Self::Tight(n) | Self::Medium(n) | Self::Ample(n) => n,
+            Self::Unbounded => usize::MAX,
+        }
+    }
+
     pub(crate) fn pool(self) -> Arc<MemoryPool> {
         match self {
             Self::Tight(n) | Self::Medium(n) | Self::Ample(n) => MemoryPool::new(n),
@@ -110,11 +126,8 @@ pub fn sweep(
         }
     }
     let medians: Vec<_> = timings
-        .iter_mut()
-        .map(|times| {
-            times.sort_unstable_by(f64::total_cmp);
-            (times[(samples - 1) / 2] + times[samples / 2]) / 2.0
-        })
+        .iter()
+        .map(|times| crate::stats::median_f64(times))
         .collect();
     let reference = medians[regimes.len() - 1];
     regimes

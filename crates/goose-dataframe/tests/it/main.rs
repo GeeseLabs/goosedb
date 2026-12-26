@@ -44,10 +44,8 @@ pub(crate) mod prelude {
     pub use goose_io::credentials::StorageCredentials;
     pub use goose_ir::SinkFormat;
 }
-#[path = "../../../goose-test-utils/src/sql_fixture.rs"]
-pub mod sql_fixture;
-#[path = "../../../goose-test-utils/src/test_dir.rs"]
-mod test_dir;
+pub use goose_test_utils::fixtures as test_dir;
+pub use goose_test_utils::sql_fixture;
 
 mod parquet_extrema;
 mod parquet_fixture;

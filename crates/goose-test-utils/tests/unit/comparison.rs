@@ -293,4 +293,52 @@ mod tests {
             tiny.to_bits()
         );
     }
+
+    #[test]
+    fn empty_results_admit_valid_float_policies_and_still_reject_invalid_ones() {
+        let valid = ResultPolicy::ordered().with_column(0, ulp(2));
+        assert!(compare_rows(&[], &[], &valid).is_ok());
+        assert!(compare_batches(&[], &[], &valid).is_ok());
+
+        let bad_bound = ResultPolicy::ordered().with_column(
+            0,
+            Comparison::Ulp {
+                max: 0,
+                justification: PARALLEL_SUM,
+            },
+        );
+        assert!(compare_rows(&[], &[], &bad_bound).is_err());
+        let bitwise_conflict = ResultPolicy::ordered().bitwise().with_column(0, ulp(1));
+        assert!(compare_rows(&[], &[], &bitwise_conflict).is_err());
+
+        let float_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, true)]));
+        let int_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
+        let empty_float = RowVector::empty(float_schema);
+        let empty_int = RowVector::empty(int_schema);
+
+        assert!(
+            compare_batches(
+                std::slice::from_ref(&empty_float),
+                std::slice::from_ref(&empty_float),
+                &valid,
+            )
+            .is_ok()
+        );
+        let err = compare_batches(
+            std::slice::from_ref(&empty_int),
+            std::slice::from_ref(&empty_int),
+            &valid,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("floating-point"), "{err}");
+
+        let out_of_range = ResultPolicy::ordered().with_column(3, ulp(1));
+        let err = compare_batches(
+            std::slice::from_ref(&empty_float),
+            std::slice::from_ref(&empty_float),
+            &out_of_range,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("column 3"), "{err}");
+    }
 }

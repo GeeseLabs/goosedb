@@ -30,7 +30,7 @@ workspace = true
 
 [[bin]]
 name = "goose-dst"
-path = "src/bin/goose-dst.rs"
+path = "src/main.rs"
 
 [features]
 test-utils = []

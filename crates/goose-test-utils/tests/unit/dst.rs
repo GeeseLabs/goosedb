@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "../../src/bin/runner.rs"]
-mod runner;
-
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -29,11 +26,11 @@ use goose_test_utils::dst;
 use goose_test_utils::dst::FailureReport;
 use goose_test_utils::dst::Scenario;
 use goose_test_utils::dst::ScenarioError;
+use goose_test_utils::dst::runner::Options;
+use goose_test_utils::dst::runner::OptionsError;
+use goose_test_utils::dst::runner::options;
+use goose_test_utils::dst::runner::run;
 use goose_vector::QueryDeadline;
-use runner::Options;
-use runner::OptionsError;
-use runner::options;
-use runner::run;
 
 const CHILD: &str = "GOOSE_DST_TEST_CHILD";
 const RUNS: usize = 100;
@@ -155,7 +152,7 @@ fn fresh_processes_replay_bit_identical_traces_and_results() {
         let output = std::process::Command::new(&exe)
             .args([
                 "--exact",
-                "tests::child_report",
+                "dst::child_report",
                 "--nocapture",
                 "--test-threads=1",
             ])

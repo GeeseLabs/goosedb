@@ -12,23 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "unit/comparison.rs"]
 mod comparison;
-#[path = "unit/fault.rs"]
+mod dst;
 mod fault;
-#[path = "unit"]
-mod fuzz {
-    mod mutate;
-}
-#[path = "unit"]
-mod oracle {
-    #[path = "."]
-    mod scalar_ref {
-        #[path = "scalar_ref.rs"]
-        mod tests;
-    }
-}
-#[path = "unit/slt.rs"]
+mod mutate;
+mod oracle;
+mod scalar_ref;
 mod slt;
-#[path = "unit/dst.rs"]
-mod tests;

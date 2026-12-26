@@ -31,14 +31,10 @@ use goose_bench::adaptive::PoolRegime;
 use goose_bench::adaptive::Utf8AggPageBench;
 use goose_bench::adaptive::Work;
 use goose_bench::adaptive::sweep;
+use goose_bench::stats::median_u64;
 use goose_exec::MemoryPool;
 use goose_ir::hash::Xxh3_64;
 use serde_json::json;
-
-fn median(mut values: Vec<u64>) -> u64 {
-    values.sort_unstable();
-    values[(values.len() - 1) / 2].midpoint(values[values.len() / 2])
-}
 
 struct AnchorMetrics {
     src: Vec<u8>,
@@ -316,14 +312,12 @@ fn main() {
         };
         for r in results.iter().filter(|r| matches(r.regime)) {
             if json {
-                let limit = match r.regime {
-                    PoolRegime::Tight(n) | PoolRegime::Medium(n) | PoolRegime::Ample(n) => n,
-                    PoolRegime::Unbounded => usize::MAX,
-                };
+                let limit = r.regime.limit_bytes();
                 let pairs = &counts[&limit];
                 let pmu = pairs.len() == samples;
                 let misses: Vec<u64> = pairs.iter().filter_map(|p| p.1).collect();
                 let has_misses = pmu && misses.len() == samples;
+                let instructions: Vec<u64> = pairs.iter().map(|p| p.0).collect();
                 cases.push(json!({
                     "id": id, "regime": format!("{:?}", r.regime), "rows": bench.rows(),
                     "work": {
@@ -332,8 +326,8 @@ fn main() {
                         "retained_output_bytes": r.work.retained_output_bytes,
                         "output_groups": r.work.output_groups,
                     },
-                    "retired_instructions": pmu.then(|| median(pairs.iter().map(|p| p.0).collect())),
-                    "cache_misses": has_misses.then(|| median(misses)),
+                    "retired_instructions": pmu.then(|| median_u64(&instructions)),
+                    "cache_misses": has_misses.then(|| median_u64(&misses)),
                     "median_ns": (r.median_ms * 1e6).round() as u64,
                     "rows_per_sec": r.rows_per_sec,
                 }));
@@ -360,7 +354,7 @@ fn main() {
     assert!(matched, "no cases match {filter:?}");
     if let Some(anchor) = anchor {
         let anchor = anchor.into_inner();
-        let ns = median(anchor.times);
+        let ns = median_u64(&anchor.times);
         assert!(ns > 0);
         let pmu = cases.iter().all(|c| c["retired_instructions"].is_u64());
         for case in &mut cases {

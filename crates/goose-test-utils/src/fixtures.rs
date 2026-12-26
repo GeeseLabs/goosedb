@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::Deref;
+use std::path::Path;
 use std::sync::Arc;
 
 use goose_dataframe::SessionContext;
@@ -20,6 +22,7 @@ use goose_exec::WorkerNode;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::runtime::SplitMix64;
 use goose_vector::FlatVector;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
@@ -35,27 +38,57 @@ use crate::comparison::canonical_text;
 use crate::comparison::compare_rows;
 use crate::comparison::compare_schemas;
 use crate::sql_fixture::SqlFixture;
-pub use crate::test_dir::TestDir;
+
+/// Uniquely named directory under the system temporary directory. Dropping it removes the
+/// directory and its contents, including when a test panics.
+pub struct TestDir(tempfile::TempDir);
+
+impl TestDir {
+    /// Creates `goose-{label}-XXXXXX`; the random suffix keeps concurrent tests apart.
+    pub fn new(label: &str) -> Self {
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("goose-{label}-"))
+                .tempdir()
+                .unwrap(),
+        )
+    }
+
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl AsRef<Path> for TestDir {
+    fn as_ref(&self) -> &Path {
+        self.path()
+    }
+}
+
+impl Deref for TestDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        self.path()
+    }
+}
 
 /// Deterministic SplitMix64 PRNG shared across test generators and benchmark drivers.
-pub struct SplitMixRng(u64);
+pub struct SplitMixRng(SplitMix64);
 
 impl SplitMixRng {
     pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
+        let mut rng = SplitMix64::new(seed);
+        let _ = rng.next_u64();
+        Self(rng)
     }
 
     pub fn from_raw_seed(seed: u64) -> Self {
-        Self(seed)
+        Self(SplitMix64::new(seed))
     }
 
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        self.0.next_u64()
     }
 
     #[inline]
@@ -107,14 +140,33 @@ pub fn row_batch(schema: &Schema, cols: &[Vec<ScalarValue>]) -> RowVector {
     RowVector::new(Arc::new(schema.clone()), vectors).unwrap()
 }
 
+/// Extracts active rows from `batches` without concatenating or repacking columns.
+pub fn batches_to_rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
+    let total: usize = batches.iter().map(RowVector::active_rows).sum();
+    let mut rows = Vec::with_capacity(total);
+    for batch in batches {
+        rows.extend(batch.active_indices().map(|row| batch.get_row(row)));
+    }
+    rows
+}
+
 pub fn concat_batches_to_rows(
     schema: Arc<Schema>,
     batches: &[RowVector],
 ) -> exn::Result<Vec<Vec<ScalarValue>>, VectorError> {
-    let combined = RowVector::concat(schema, batches)?;
-    Ok((0..combined.num_rows)
-        .map(|r| combined.get_row(r))
-        .collect())
+    for batch in batches {
+        if batch.active_rows() == 0 {
+            continue;
+        }
+        if batch.columns.len() != schema.len() {
+            exn::bail!(VectorError::type_mismatch(format!(
+                "Cannot extract rows from a batch with {} columns into a schema with {} columns",
+                batch.columns.len(),
+                schema.len(),
+            )));
+        }
+    }
+    Ok(batches_to_rows(batches))
 }
 
 /// Lossless canonical text of each value (see [`canonical_text`]). Equal text means equal
@@ -178,7 +230,7 @@ impl QueryRows {
     }
 }
 
-pub fn plan_order(plan: &LogicalPlan) -> RowOrder {
+fn plan_order(plan: &LogicalPlan) -> RowOrder {
     if plan_is_ordered(plan) {
         RowOrder::Ordered
     } else {

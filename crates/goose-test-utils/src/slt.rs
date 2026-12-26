@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use goose_dataframe::SessionContext;
@@ -20,7 +19,6 @@ use goose_dataframe::internal::SqlOutput;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
-use goose_vector::RowVector;
 
 use crate::TestUtilError;
 use crate::comparison::ColumnPolicy;
@@ -30,7 +28,7 @@ use crate::comparison::canonical_text;
 use crate::comparison::compare_values;
 use crate::sql_fixture::SqlFixture;
 
-/// Runs declarative `.slt` SQL logic test files supporting:
+/// Runs declarative `.slt` SQL logic test scripts supporting:
 /// - `statement ok` (including `CREATE TABLE name AS <query>`)
 /// - `statement error` or `query error` followed by a code, message substring, or both
 /// - `query <types> [rowsort|nosort]` (`B` verifies Binary, `U` verifies unsigned integer, `R`
@@ -44,13 +42,6 @@ use crate::sql_fixture::SqlFixture;
 /// - `query_schema` (one `name:type[:null|notnull]` per field, in order)
 /// - `plan_logical`, `plan_optimized`, `trace_rbo`, `plan_physical`, `plan_analyzed` (prefix a
 ///   substring with `! ` to exclude it)
-pub fn run_slt_file(ctx: &mut SessionContext, path: &Path) -> exn::Result<(), TestUtilError> {
-    let content = std::fs::read_to_string(path).map_err(|e| {
-        TestUtilError::internal(format!("Failed to read SLT file {}: {e}", path.display()))
-    })?;
-    run_slt_str(ctx, &content, &path.display().to_string())
-}
-
 pub fn run_slt_str(
     ctx: &mut SessionContext,
     content: &str,
@@ -308,12 +299,8 @@ pub fn run_slt_str(
                     let code = e.code;
                     e.raise(TestUtilError::new(code, msg))
                 })?;
-                let combined =
-                    RowVector::concat(schema, &batches).map_err(TestUtilError::from_vector)?;
-
-                let actual_rows: Vec<_> = (0..combined.num_rows)
-                    .map(|r| combined.get_row(r))
-                    .collect();
+                let actual_rows = crate::fixtures::concat_batches_to_rows(schema, &batches)
+                    .map_err(TestUtilError::from_vector)?;
                 let rendered: Vec<Vec<String>> = actual_rows
                     .iter()
                     .map(|row| format_slt_row(row, types_str))

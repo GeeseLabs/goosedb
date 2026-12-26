@@ -52,7 +52,7 @@ pub fn lineitem_schema() -> Schema {
     ])
 }
 
-pub fn orders_schema() -> Schema {
+fn orders_schema() -> Schema {
     Schema::new(vec![
         Field::new("o_orderkey", DataType::Int64, false),
         Field::new("o_custkey", DataType::Int64, false),
@@ -63,7 +63,7 @@ pub fn orders_schema() -> Schema {
     ])
 }
 
-pub fn customer_schema() -> Schema {
+fn customer_schema() -> Schema {
     Schema::new(vec![
         Field::new("c_custkey", DataType::Int64, false),
         Field::new("c_name", DataType::Utf8, false),
@@ -73,7 +73,7 @@ pub fn customer_schema() -> Schema {
 
 /// Generates deterministic TPC-H `lineitem` ordered by ship_year (1992..=1998)
 /// so Parquet row groups and Iceberg `year(l_shipdate)` partitions demonstrate real pruning.
-pub fn generate_lineitem_batches(total_rows: usize, batch_rows: usize) -> Vec<RowVector> {
+fn generate_lineitem_batches(total_rows: usize, batch_rows: usize) -> Vec<RowVector> {
     let schema = Arc::new(lineitem_schema());
     let num_orders = (total_rows / 4).max(100) as i64;
     let mut rng = FastRng::new(42);
@@ -151,7 +151,7 @@ pub fn generate_lineitem_batches(total_rows: usize, batch_rows: usize) -> Vec<Ro
     batches
 }
 
-pub fn generate_orders_batches(num_orders: usize, num_customers: usize) -> Vec<RowVector> {
+fn generate_orders_batches(num_orders: usize, num_customers: usize) -> Vec<RowVector> {
     let schema = Arc::new(orders_schema());
     let mut rng = FastRng::new(1337);
     let mut c_ok = MutableBuffer::<i64>::with_capacity(num_orders);
@@ -198,7 +198,7 @@ pub fn generate_orders_batches(num_orders: usize, num_customers: usize) -> Vec<R
     ]
 }
 
-pub fn generate_customer_batches(num_customers: usize) -> Vec<RowVector> {
+fn generate_customer_batches(num_customers: usize) -> Vec<RowVector> {
     let schema = Arc::new(customer_schema());
     let mut c_ck = MutableBuffer::<i64>::with_capacity(num_customers);
     let mut c_name = StringViewBuilder::with_capacity(num_customers);

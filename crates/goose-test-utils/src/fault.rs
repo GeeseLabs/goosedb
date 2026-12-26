@@ -32,7 +32,7 @@ use goose_exec::MemoryReservation;
 
 /// Fault injected by [`TruncatingReader`] once its byte allowance is exhausted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReadFault {
+enum ReadFault {
     /// Terminate the stream cleanly with premature EOF (`Ok(0)`).
     Eof,
     /// Return a deterministic [`io::Error`] on every subsequent non-empty read.

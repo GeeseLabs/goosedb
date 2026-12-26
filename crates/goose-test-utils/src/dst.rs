@@ -24,6 +24,7 @@
 //! When a run ends, by success, failure, or panic, its pending timers are cleared, so
 //! nothing a timer action captured outlives the run.
 
+pub mod runner;
 mod scenarios;
 
 use std::any::Any;

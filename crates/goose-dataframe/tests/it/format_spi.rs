@@ -79,7 +79,27 @@ impl FormatScan for SessionContext {
         self.fixture_table(&key)
     }
 }
-impl crate::sql_fixture::FixtureQuery<'_> {
+trait FormatCopy {
+    fn copy_to(
+        &self,
+        format: &str,
+        path: impl AsRef<std::path::Path>,
+        options: BTreeMap<String, String>,
+    ) -> exn::Result<goose_io::SinkCommitSummary, goose_dataframe::DataFrameError>;
+    fn copy_with_config(
+        &self,
+        config: goose_io::SinkConfig,
+    ) -> exn::Result<goose_io::SinkCommitSummary, goose_dataframe::DataFrameError>;
+    fn copy_sql(
+        &self,
+        format: &str,
+        path: &str,
+        overwrite: bool,
+        size: Option<u64>,
+        options: &BTreeMap<String, String>,
+    ) -> exn::Result<goose_io::SinkCommitSummary, goose_dataframe::DataFrameError>;
+}
+impl FormatCopy for crate::sql_fixture::FixtureQuery<'_> {
     fn copy_to(
         &self,
         format: &str,

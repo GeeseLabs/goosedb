@@ -29,7 +29,7 @@ pub fn scalar_kernel_function(
     values: &[ScalarValue],
     target: &DataType,
 ) -> exn::Result<Option<ScalarValue>, TestUtilError> {
-    crate::oracle::scalar_kernel_function(func, values, target)
+    crate::oracle::scalar_ref::reference_scalar(func, values, target)
 }
 
 pub fn error_matches(pattern: &str, actual: ErrorCode, message: &str) -> bool {

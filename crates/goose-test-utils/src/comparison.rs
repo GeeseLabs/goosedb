@@ -170,10 +170,6 @@ impl ResultPolicy {
         self.identity
     }
 
-    pub fn column_policies(&self) -> &[ColumnPolicy] {
-        &self.columns
-    }
-
     pub fn comparison(&self, column: usize) -> Comparison {
         self.columns
             .iter()
@@ -181,10 +177,12 @@ impl ResultPolicy {
             .map_or(Comparison::Exact, |policy| policy.comparison)
     }
 
-    fn validate(&self, width: usize) -> Result<(), TestUtilError> {
+    fn validate(&self, width: Option<usize>) -> Result<(), TestUtilError> {
         for policy in &self.columns {
             policy.comparison.validate()?;
-            if policy.column >= width {
+            if let Some(width) = width
+                && policy.column >= width
+            {
                 return Err(TestUtilError::internal(format!(
                     "policy names column {} but the result has {width} columns",
                     policy.column
@@ -257,10 +255,21 @@ pub fn compare_batches(
     let actual_schema = batches_schema(actual)?;
     if let (Some(e), Some(a)) = (&expected_schema, &actual_schema) {
         compare_schemas(e, a)?;
-        let types: Vec<_> = e.fields.iter().map(|f| Some(f.data_type.clone())).collect();
+    }
+    if let Some(schema) = expected_schema.as_ref().or(actual_schema.as_ref()) {
+        policy.validate(Some(schema.fields.len()))?;
+        let types: Vec<_> = schema
+            .fields
+            .iter()
+            .map(|f| Some(f.data_type.clone()))
+            .collect();
         policy.validate_types(&types)?;
     }
-    compare_rows(&batch_rows(expected), &batch_rows(actual), policy)
+    compare_rows(
+        &crate::fixtures::batches_to_rows(expected),
+        &crate::fixtures::batches_to_rows(actual),
+        policy,
+    )
 }
 
 fn batches_schema(batches: &[RowVector]) -> Result<Option<Schema>, TestUtilError> {
@@ -273,26 +282,17 @@ fn batches_schema(batches: &[RowVector]) -> Result<Option<Schema>, TestUtilError
     Ok(Some(first.schema.as_ref().clone()))
 }
 
-fn batch_rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
-    batches
-        .iter()
-        .flat_map(|batch| {
-            let batch = batch.compact();
-            (0..batch.num_rows)
-                .map(|row| batch.get_row(row))
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
 /// Compares two typed row sets under `policy`.
 pub fn compare_rows(
     expected: &[Vec<ScalarValue>],
     actual: &[Vec<ScalarValue>],
     policy: &ResultPolicy,
 ) -> Result<(), TestUtilError> {
-    let width = expected.first().or(actual.first()).map_or(0, Vec::len);
+    let width = expected.first().or(actual.first()).map(Vec::len);
     policy.validate(width)?;
+    let Some(width) = width else {
+        return Ok(());
+    };
     for (side, rows) in [("expected", expected), ("actual", actual)] {
         if let Some((index, row)) = rows.iter().enumerate().find(|(_, r)| r.len() != width) {
             return Err(TestUtilError::type_mismatch(format!(
@@ -327,18 +327,6 @@ pub fn compare_rows(
             Ok(())
         }
         RowOrder::Unordered => compare_multisets(expected, actual, policy),
-    }
-}
-
-/// Panics with full diagnostics unless both row sets match under `policy`.
-#[track_caller]
-pub fn assert_rows_match(
-    expected: &[Vec<ScalarValue>],
-    actual: &[Vec<ScalarValue>],
-    policy: &ResultPolicy,
-) {
-    if let Err(err) = compare_rows(expected, actual, policy) {
-        panic!("{err}");
     }
 }
 
