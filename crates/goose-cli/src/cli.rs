@@ -41,8 +41,14 @@ pub use self::cluster_args::WorkerListArgs;
 pub use self::cluster_args::WorkerRemoteArgs;
 pub use self::cluster_args::WorkerTransportArg;
 pub use self::cluster_args::WorkerUndrainArgs;
+pub(crate) use self::shorthand::bind_file_explore_views;
+pub(crate) use self::shorthand::file_source_sql;
 pub use self::shorthand::parse_cli_from;
+pub(crate) use self::shorthand::preview_row_limit;
+pub(crate) use self::shorthand::render_dir_inventory;
 pub use self::sql_args::CopyArgs;
+pub use self::sql_args::ExploreTarget;
+pub use self::sql_args::InputFormatArg;
 pub use self::sql_args::SqlArgs;
 pub use self::sql_args::SqlOptions;
 pub use self::sql_args::UiArgs;
@@ -127,10 +133,16 @@ pub struct Cli {
 pub enum Command {
     /// Serve GooseDB tools over Model Context Protocol stdio
     Mcp(crate::mcp::Options),
-    /// Inspect a local file, directory or workspace relation
+    /// Inspect a local file, directory, stdin (`-`), or workspace relation
     Inspect(crate::inspect::Inspect),
+    /// Convert between CSV, TSV, JSON/JSONL, Parquet, and `.goose` files or stdio
+    Convert(crate::convert::ConvertArgs),
+    /// Compare schemas, summaries, and rows across two files, URIs, or relations
+    Diff(crate::diff::DiffArgs),
     /// Copy a local file or stdin into a local or remote table
     Copy(Box<CopyArgs>),
+    /// Generate shell completion scripts for bash, zsh, fish, or powershell
+    Completions(crate::completions::CompletionsArgs),
     /// Run SQL or open a local or remote SQL REPL
     #[command(after_help = CONFIG_ORDER)]
     Sql(Box<SqlArgs>),

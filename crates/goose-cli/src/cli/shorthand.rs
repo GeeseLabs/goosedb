@@ -14,10 +14,14 @@
 
 //! Shorthand CLI argument rewriting and positional catalog promotion.
 
+use std::path::Path;
+use std::path::PathBuf;
+
 use clap::Parser;
 
 use super::Cli;
 use super::Command;
+use super::ExploreTarget;
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "copy",
@@ -31,6 +35,9 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "flock",
     "workspace",
     "inspect",
+    "convert",
+    "diff",
+    "completions",
     "mcp",
 ];
 
@@ -65,6 +72,7 @@ const PRE_SUBCOMMAND_VALUE_OPTIONS: &[&str] = &[
     "--token-file",
     "--config",
     "--input",
+    "--input-format",
     "--param",
     "--coordinator-id",
     "--max-rows",
@@ -108,8 +116,13 @@ where
     }
     let first = raw.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
     if first == "sql" {
-        promote_sql_catalog(&mut raw);
-        return Cli::try_parse_from(raw);
+        let explore_target = promote_sql_catalog(&mut raw);
+        let mut cli = Cli::try_parse_from(raw)?;
+        if let Command::Sql(args) = &mut cli.command {
+            args.shorthand_directory = matches!(explore_target, Some(ExploreTarget::Dir(_)));
+            args.explore_target = explore_target;
+        }
+        return Ok(cli);
     }
     if KNOWN_SUBCOMMANDS.contains(&first)
         || matches!(first, "--help" | "-h" | "--version" | "-V" | "help")
@@ -135,7 +148,8 @@ where
         .and_then(|arg| arg.to_str())
     {
         let command_len = match subcommand {
-            "sql" | "serve" | "ui" | "perf" | "inspect" | "copy" | "mcp" => 1,
+            "sql" | "serve" | "ui" | "perf" | "inspect" | "convert" | "diff" | "completions"
+            | "copy" | "mcp" => 1,
             "worker"
                 if raw
                     .get(index + 1)
@@ -198,36 +212,44 @@ where
         };
         if command_len > 0 {
             raw[1..index + command_len].rotate_right(command_len);
-            if raw[1] == "sql" {
-                promote_sql_catalog(&mut raw);
+            let explore_target = if raw[1] == "sql" {
+                promote_sql_catalog(&mut raw)
+            } else {
+                None
+            };
+            let mut cli = Cli::try_parse_from(raw)?;
+            if let Command::Sql(args) = &mut cli.command {
+                args.shorthand_directory = matches!(explore_target, Some(ExploreTarget::Dir(_)));
+                args.explore_target = explore_target;
             }
-            return Cli::try_parse_from(raw);
+            return Ok(cli);
         }
     }
-    let shorthand_directory = raw.len() == 2 && std::path::Path::new(&raw[1]).is_dir();
     raw.insert(1, "sql".into());
-    promote_sql_catalog(&mut raw);
+    let explore_target = promote_sql_catalog(&mut raw);
     let mut cli = Cli::try_parse_from(raw)?;
     if let Command::Sql(args) = &mut cli.command {
-        args.shorthand_directory = shorthand_directory;
+        args.shorthand_directory = matches!(explore_target, Some(ExploreTarget::Dir(_)));
+        args.explore_target = explore_target;
     }
     Ok(cli)
 }
 
-fn promote_sql_catalog(args: &mut Vec<std::ffi::OsString>) {
-    let mut first_positional = None;
+fn promote_sql_catalog(args: &mut Vec<std::ffi::OsString>) -> Option<ExploreTarget> {
+    let mut positionals = Vec::new();
     let mut end_of_options = None;
+    let mut has_sql_input_flag = false;
     let mut index = 2;
     while let Some(arg) = args.get(index) {
         let Some(arg) = arg.to_str() else {
-            first_positional.get_or_insert(index);
+            positionals.push(index);
             index += 1;
             continue;
         };
         if arg == "--" {
             end_of_options = Some(index);
-            if index + 1 < args.len() {
-                first_positional.get_or_insert(index + 1);
+            for pos in (index + 1)..args.len() {
+                positionals.push(pos);
             }
             break;
         }
@@ -235,33 +257,58 @@ fn promote_sql_catalog(args: &mut Vec<std::ffi::OsString>) {
             .split_once('=')
             .map_or((arg, false), |(key, _)| (key, true));
         if option == "--catalog" {
-            return;
+            return None;
+        }
+        if matches!(option, "-c" | "--command" | "-f" | "--file")
+            || arg.starts_with("-c")
+            || arg.starts_with("-f")
+        {
+            has_sql_input_flag = true;
         }
         if !arg.starts_with('-') || arg == "-" {
-            first_positional.get_or_insert(index);
+            positionals.push(index);
         } else if !inline_value && is_sql_value_option(option) {
             index += 1;
         }
         index += 1;
     }
-    let Some(position) = first_positional else {
-        return;
-    };
-    if !args[position].to_str().is_some_and(is_catalog_shorthand) {
-        return;
+    let &position = positionals.first()?;
+    let bare_single_positional = !has_sql_input_flag && positionals.len() == 1;
+    if bare_single_positional {
+        let path = Path::new(&args[position]);
+        if path.is_file() && is_explorable_data_file(path) {
+            let removed = args.remove(position);
+            return Some(ExploreTarget::File(PathBuf::from(removed)));
+        }
     }
+    if !args[position].to_str().is_some_and(is_catalog_shorthand) {
+        return None;
+    }
+    let explore_dir = if bare_single_positional {
+        let path = Path::new(&args[position]);
+        path.is_dir()
+            .then(|| ExploreTarget::Dir(path.to_path_buf()))
+    } else {
+        None
+    };
     if let Some(delimiter) = end_of_options.filter(|delimiter| *delimiter < position) {
         let catalog = args.remove(position);
         args.splice(delimiter..delimiter, ["--catalog".into(), catalog]);
     } else {
         args.insert(position, "--catalog".into());
     }
+    explore_dir
+}
+
+fn is_explorable_data_file(path: &Path) -> bool {
+    crate::inspect::reader(path).is_some()
 }
 
 fn begins_with_sql_keyword(arg: &str) -> bool {
     let first = arg.split_ascii_whitespace().next().unwrap_or_default();
     [
         "SELECT",
+        "FROM",
         "WITH",
         "VALUES",
         "CALL",
@@ -312,4 +359,164 @@ fn is_catalog_shorthand(arg: &str) -> bool {
         && !arg.starts_with("/*")
         && (goose_io::goose_db::is_goose_location(arg)
             || (goose_io::is_remote_uri(arg) && !arg.chars().any(char::is_whitespace)))
+}
+
+pub(crate) fn preview_row_limit(max_rows: Option<usize>, agent_mode: bool) -> Option<usize> {
+    match max_rows {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => Some(if agent_mode {
+            crate::output::DEFAULT_AGENT_MAX_ROWS
+        } else {
+            40
+        }),
+    }
+}
+
+pub(crate) fn file_source_sql(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let escaped = raw.replace('\'', "''");
+    match crate::inspect::reader(path) {
+        Some(func) => format!("{func}('{escaped}')"),
+        None => format!("'{escaped}'"),
+    }
+}
+
+pub(crate) fn sanitized_file_stem(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let lower = name.to_ascii_lowercase();
+    let stripped = if lower.ends_with(".gz") {
+        &name[..name.len() - 3]
+    } else if lower.ends_with(".zst") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    };
+    let stem = Path::new(stripped).file_stem()?.to_str()?;
+    let mut out = String::with_capacity(stem.len());
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.as_bytes()[0].is_ascii_digit() {
+        format!("t_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    (normalized != "_").then_some(normalized)
+}
+
+pub(crate) fn bind_file_explore_views(
+    spec: &mut goose_io::workspace::WorkspaceSpec,
+    path: &Path,
+    source_sql: &str,
+) {
+    let view_sql = format!("SELECT * FROM {source_sql}");
+    if !crate::stdin_sniff::workspace_has_relation(spec, "_") {
+        spec.views.insert(
+            "_".to_owned(),
+            goose_io::workspace::ViewSpec {
+                sql: view_sql.clone(),
+                description: None,
+            },
+        );
+    }
+    if let Some(stem) = sanitized_file_stem(path)
+        && !crate::stdin_sniff::workspace_has_relation(spec, &stem)
+    {
+        spec.views.insert(
+            stem,
+            goose_io::workspace::ViewSpec {
+                sql: view_sql,
+                description: None,
+            },
+        );
+    }
+}
+
+pub(crate) fn render_dir_inventory(
+    scan: &goose_control::LocalFilesResponse,
+    mode: &crate::repl::ReplSettings,
+) -> exn::Result<(), crate::error::CliError> {
+    use std::io::IsTerminal as _;
+    use std::io::Write as _;
+
+    let schema = goose_ir::Schema::new(vec![
+        goose_ir::Field::new("name", goose_ir::DataType::Utf8, false),
+        goose_ir::Field::new("format", goose_ir::DataType::Utf8, false),
+        goose_ir::Field::new("size_bytes", goose_ir::DataType::Int64, false),
+    ]);
+    let total_rows = scan.files.len();
+    let batches = if scan.files.is_empty() {
+        Vec::new()
+    } else {
+        let names: Vec<_> = scan
+            .files
+            .iter()
+            .map(|f| goose_ir::ScalarValue::Utf8(f.rel_path.clone()))
+            .collect();
+        let formats: Vec<_> = scan
+            .files
+            .iter()
+            .map(|f| goose_ir::ScalarValue::Utf8(f.kind.clone()))
+            .collect();
+        let sizes: Vec<_> = scan
+            .files
+            .iter()
+            .map(|f| goose_ir::ScalarValue::Int64(f.size_bytes.min(i64::MAX as u64) as i64))
+            .collect();
+        let batch = goose_vector::RowVector::new(
+            std::sync::Arc::new(schema.clone()),
+            vec![
+                goose_vector::Vector::from_scalars(&goose_ir::DataType::Utf8, &names)
+                    .map_err(|e| crate::error::CliError::internal(e.to_string()))?,
+                goose_vector::Vector::from_scalars(&goose_ir::DataType::Utf8, &formats)
+                    .map_err(|e| crate::error::CliError::internal(e.to_string()))?,
+                goose_vector::Vector::from_scalars(&goose_ir::DataType::Int64, &sizes)
+                    .map_err(|e| crate::error::CliError::internal(e.to_string()))?,
+            ],
+        )
+        .map_err(|e| crate::error::CliError::internal(e.to_string()))?;
+        vec![batch]
+    };
+    let output = crate::output::QueryOutput {
+        query_id: goose_control::jobs::new_job_id(),
+        wall_ms: 0.0,
+        schema,
+        batches,
+        routing_mode: goose_control::RoutingMode::LocalScaleUp,
+        total_rows,
+        bytes_scanned: 0,
+        pruned_files: 0,
+        file_counts_incomplete: false,
+        pruned_row_groups: 0,
+        plans: String::new(),
+        profile: None,
+        sink_summary: None,
+        explain_text: None,
+    };
+    let stdout = std::io::stdout();
+    let options = crate::output::RenderOptions {
+        terminal: stdout.is_terminal(),
+        ..mode.render.clone()
+    };
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+    crate::output::render_sql_output(
+        &output,
+        &options,
+        false,
+        false,
+        &mut out,
+        &mut std::io::stderr().lock(),
+    )
+    .map_err(crate::error::CliError::from_output)?;
+    out.flush().map_err(crate::error::CliError::from_output)?;
+    Ok(())
 }

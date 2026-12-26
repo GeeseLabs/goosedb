@@ -32,11 +32,23 @@ fn positional_goose_and_local_directory_open_a_warehouse() {
         };
         sql
     };
+    let bare_existing = parse_sql(&["goose", existing]);
+    assert!(bare_existing.options.catalog.is_none());
+    assert_eq!(
+        bare_existing.explore_target,
+        Some(ExploreTarget::File(std::path::PathBuf::from(existing)))
+    );
+    let bare_dir = parse_sql(&["goose", dir_name]);
+    assert_eq!(bare_dir.options.catalog.as_deref(), Some(dir_name));
+    assert_eq!(
+        bare_dir.explore_target,
+        Some(ExploreTarget::Dir(std::path::PathBuf::from(dir_name)))
+    );
+    assert_eq!(
+        parse_sql(&["goose", missing]).options.catalog.as_deref(),
+        Some(missing)
+    );
     for location in [missing, existing, dir_name] {
-        assert_eq!(
-            parse_sql(&["goose", location]).options.catalog.as_deref(),
-            Some(location)
-        );
         let flag = parse_sql(&["goose", location, "-c", "SELECT 1"]);
         assert_eq!(flag.options.catalog.as_deref(), Some(location));
         assert_eq!(flag.command.as_deref(), Some("SELECT 1"));
@@ -45,6 +57,10 @@ fn positional_goose_and_local_directory_open_a_warehouse() {
         let positional = parse_sql(&["goose", location, "SELECT 2"]);
         assert_eq!(positional.sql.as_deref(), Some("SELECT 2"));
     }
+    let from_first = parse_sql(&["goose", "FROM data.goose"]);
+    assert_eq!(from_first.sql.as_deref(), Some("FROM data.goose"));
+    assert!(from_first.options.catalog.is_none());
+    assert!(from_first.explore_target.is_none());
     let explicit = parse_sql(&["goose", "sql", "--catalog", missing, "SELECT 3"]);
     assert_eq!(explicit.options.catalog.as_deref(), Some(missing));
     assert!(parse_cli_from(["goose", "sql", "--warehouse", missing, "SELECT 3"]).is_err());

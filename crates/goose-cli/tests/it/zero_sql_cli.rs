@@ -1,0 +1,959 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! End-to-end CLI tests for UX-2: zero-SQL verbs (`inspect`+, `convert`, `diff`, `completions`),
+//! piped stdin auto-sniffing (`cmd | goose`, `_`/`stdin` views), `FROM` shorthand, and bare-file /
+//! bare-directory non-TTY previews.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::Command;
+use std::process::Output;
+use std::process::Stdio;
+
+use serde_json::Value;
+use serde_json::json;
+
+use crate::common::CliFixture;
+
+fn goose(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
+    cmd.current_dir(root)
+        .env("HOME", root)
+        .env("GOOSE_NO_CONFIG", "true")
+        .env_remove("GOOSE_WORKSPACE")
+        .env_remove("GOOSE_CATALOG")
+        .env_remove("GOOSE_CONNECT")
+        .env_remove("GOOSE_TOKEN")
+        .env_remove("GOOSE_FORMAT")
+        .env_remove("GOOSE_TIMING");
+    crate::common::clear_agent_env(&mut cmd);
+    cmd
+}
+
+fn run_ok(root: &Path, args: &[&str]) -> Output {
+    let out = goose(root).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?} failed ({:?}):\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    out
+}
+
+fn pipe_bytes(root: &Path, args: &[&str], input: &[u8]) -> Output {
+    let mut child = goose(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn parse_jsonl(bytes: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+        .collect()
+}
+
+#[test]
+fn shorthand_from_bare_file_preview_and_bare_dir_inventory() {
+    let fixture = CliFixture::new();
+    let root = &fixture.0;
+    let data = root.join("data");
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("items.csv"), "id,name\n1,a\n2,b\n3,c\n").unwrap();
+    fs::write(data.join("tabs.tsv"), "id\tlabel\n10\talpha\n20\tbeta\n").unwrap();
+    run_ok(
+        root,
+        &[
+            "sql",
+            "-c",
+            "COPY (SELECT i AS id FROM generate_series(1, 55) s(i)) TO './data/many.parquet' (FORMAT PARQUET)",
+        ],
+    );
+    run_ok(
+        root,
+        &[
+            "sql",
+            "-c",
+            "COPY (SELECT 77 AS id) TO './data/one.goose' (FORMAT GOOSE)",
+        ],
+    );
+
+    // 1. `goose "FROM data.goose"` is recognized as SQL, NOT promoted to `--catalog`.
+    let from_out = run_ok(root, &["FROM './data/one.goose'", "--format", "jsonl"]);
+    assert_eq!(parse_jsonl(&from_out.stdout), vec![json!({"id": 77})]);
+
+    // 2. Bare file non-TTY previews across formats + default 40-row bound + --max-rows override.
+    let default_many = run_ok(root, &["data/many.parquet", "--format", "jsonl"]);
+    assert_eq!(parse_jsonl(&default_many.stdout).len(), 40);
+
+    let limited = run_ok(
+        root,
+        &["data/many.parquet", "--max-rows", "5", "--format", "jsonl"],
+    );
+    assert_eq!(parse_jsonl(&limited.stdout).len(), 5);
+
+    let unlimited = run_ok(
+        root,
+        &["data/many.parquet", "--max-rows", "0", "--format", "jsonl"],
+    );
+    assert_eq!(parse_jsonl(&unlimited.stdout).len(), 55);
+
+    let tsv_preview = run_ok(root, &["data/tabs.tsv", "--format", "jsonl"]);
+    assert_eq!(
+        parse_jsonl(&tsv_preview.stdout),
+        vec![
+            json!({"id": 10, "label": "alpha"}),
+            json!({"id": 20, "label": "beta"}),
+        ]
+    );
+
+    // Closed stdout pipe (EPIPE) exits 0 cleanly.
+    #[cfg(unix)]
+    {
+        let mut child = goose(root)
+            .args(["data/many.parquet"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+    }
+
+    // Explicit `--catalog <file>` keeps its exact existing error message.
+    let explicit_err = goose(root)
+        .args(["--catalog", "data/one.goose"])
+        .output()
+        .unwrap();
+    assert!(!explicit_err.status.success());
+    let stderr = String::from_utf8_lossy(&explicit_err.stderr);
+    assert!(
+        stderr.contains("is a data file, not a directory"),
+        "{stderr}"
+    );
+
+    // 3. Bare directory in non-TTY stdout with empty stdin prints inventory instead of hanging.
+    let dir_inv = pipe_bytes(root, &["data", "--format", "jsonl"], b"");
+    assert!(
+        dir_inv.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dir_inv.stderr)
+    );
+    let rows = parse_jsonl(&dir_inv.stdout);
+    let names: Vec<&str> = rows.iter().filter_map(|r| r["name"].as_str()).collect();
+    assert!(names.contains(&"items.csv"), "{rows:?}");
+    assert!(names.contains(&"many.parquet"), "{rows:?}");
+    assert!(names.contains(&"one.goose"), "{rows:?}");
+    assert!(names.contains(&"tabs.tsv"), "{rows:?}");
+
+    // Empty directory with empty non-TTY stdin reports the catalog SQL hint instead of hanging.
+    let empty = root.join("empty_dir");
+    fs::create_dir(&empty).unwrap();
+    let empty_inv = pipe_bytes(root, &["empty_dir"], b"");
+    assert!(!empty_inv.status.success());
+    assert!(
+        String::from_utf8_lossy(&empty_inv.stderr).contains("goose sql <directory>"),
+        "{}",
+        String::from_utf8_lossy(&empty_inv.stderr)
+    );
+
+    // Piped SQL into a directory warehouse stays unchanged.
+    let piped_sql = pipe_bytes(
+        root,
+        &["data", "--format", "jsonl"],
+        b"SELECT COUNT(*) AS n FROM items;\n",
+    );
+    assert!(
+        piped_sql.status.success(),
+        "{}",
+        String::from_utf8_lossy(&piped_sql.stderr)
+    );
+    assert_eq!(parse_jsonl(&piped_sql.stdout), vec![json!({"n": 3})]);
+}
+
+#[test]
+fn stdin_auto_sniffing_case_a_and_case_b_across_formats() {
+    let fixture = CliFixture::new();
+    let root = &fixture.0;
+
+    // Generate binary Parquet, binary .goose, and compressed text fixtures.
+    run_ok(
+        root,
+        &[
+            "sql",
+            "-c",
+            "COPY (SELECT 1 AS id, 'p1' AS tag UNION ALL SELECT 2, 'p2') TO './sample.parquet' (FORMAT PARQUET)",
+        ],
+    );
+    run_ok(
+        root,
+        &[
+            "sql",
+            "-c",
+            "COPY (SELECT 10 AS id UNION ALL SELECT 20 AS id) TO './sample.goose' (FORMAT GOOSE)",
+        ],
+    );
+    run_ok(
+        root,
+        &[
+            "sql",
+            "--threads",
+            "1",
+            "-c",
+            "COPY (SELECT id, kind FROM (VALUES (1, 'gz'), (2, 'gz')) t(id, kind)) TO './sample.jsonl.gz' (FORMAT JSONL)",
+        ],
+    );
+    run_ok(
+        root,
+        &[
+            "sql",
+            "--threads",
+            "1",
+            "-c",
+            "COPY (SELECT id, kind FROM (VALUES (1, 'zst'), (2, 'zst')) t(id, kind)) TO './sample.csv.zst' (FORMAT CSV)",
+        ],
+    );
+    let parquet_bytes = fs::read(root.join("sample.parquet")).unwrap();
+    let goose_bytes = fs::read(root.join("sample.goose")).unwrap();
+    let gz_jsonl_bytes = fs::read(root.join("sample.jsonl.gz")).unwrap();
+    let zst_csv_bytes = fs::read(root.join("sample.csv.zst")).unwrap();
+
+    // Case A: query supplied referencing `_` or `stdin` across all formats.
+    let jsonl_q = pipe_bytes(
+        root,
+        &[
+            "SELECT id FROM _ WHERE id > 1 ORDER BY id",
+            "--format",
+            "jsonl",
+        ],
+        b"{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n",
+    );
+    assert!(
+        jsonl_q.status.success(),
+        "{}",
+        String::from_utf8_lossy(&jsonl_q.stderr)
+    );
+    assert_eq!(
+        parse_jsonl(&jsonl_q.stdout),
+        vec![json!({"id": 2}), json!({"id": 3})]
+    );
+
+    let csv_q = pipe_bytes(
+        root,
+        &["FROM stdin WHERE v >= 20 ORDER BY v", "--format", "jsonl"],
+        b"k,v\na,10\nb,20\nc,30\n",
+    );
+    assert!(
+        csv_q.status.success(),
+        "{}",
+        String::from_utf8_lossy(&csv_q.stderr)
+    );
+    assert_eq!(
+        parse_jsonl(&csv_q.stdout),
+        vec![json!({"k": "b", "v": 20}), json!({"k": "c", "v": 30})]
+    );
+
+    let tsv_q = pipe_bytes(
+        root,
+        &["SELECT name FROM _ ORDER BY id", "--format", "jsonl"],
+        b"id\tname\n1\tada\n2\tgrace\n",
+    );
+    assert!(
+        tsv_q.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tsv_q.stderr)
+    );
+    assert_eq!(
+        parse_jsonl(&tsv_q.stdout),
+        vec![json!({"name": "ada"}), json!({"name": "grace"})]
+    );
+
+    let pq_q = pipe_bytes(
+        root,
+        &["SELECT COUNT(*) AS n FROM _", "--format", "jsonl"],
+        &parquet_bytes,
+    );
+    assert!(
+        pq_q.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pq_q.stderr)
+    );
+    assert_eq!(parse_jsonl(&pq_q.stdout), vec![json!({"n": 2})]);
+
+    let goose_q = pipe_bytes(
+        root,
+        &["SELECT SUM(id) AS s FROM stdin", "--format", "jsonl"],
+        &goose_bytes,
+    );
+    assert!(
+        goose_q.status.success(),
+        "{}",
+        String::from_utf8_lossy(&goose_q.stderr)
+    );
+    assert_eq!(parse_jsonl(&goose_q.stdout), vec![json!({"s": 30})]);
+
+    let gz_q = pipe_bytes(
+        root,
+        &["SELECT COUNT(*) AS n FROM _", "--format", "jsonl"],
+        &gz_jsonl_bytes,
+    );
+    assert!(
+        gz_q.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gz_q.stderr)
+    );
+    assert_eq!(parse_jsonl(&gz_q.stdout), vec![json!({"n": 2})]);
+
+    let zst_q = pipe_bytes(
+        root,
+        &["SELECT COUNT(*) AS n FROM _", "--format", "jsonl"],
+        &zst_csv_bytes,
+    );
+    assert!(
+        zst_q.status.success(),
+        "{}",
+        String::from_utf8_lossy(&zst_q.stderr)
+    );
+    assert_eq!(parse_jsonl(&zst_q.stdout), vec![json!({"n": 2})]);
+
+    // Lazy stdin: unused binary garbage on stdin is never read when query doesn't reference
+    // `_`/`stdin`.
+    let unused = pipe_bytes(
+        root,
+        &["SELECT 42 AS answer", "--format", "jsonl"],
+        b"\x00\xff\xfe\xfd garbage",
+    );
+    assert!(
+        unused.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unused.stderr)
+    );
+    assert_eq!(parse_jsonl(&unused.stdout), vec![json!({"answer": 42})]);
+
+    // Explicit `FROM '-'` remains supported unchanged.
+    let explicit_dash = pipe_bytes(
+        root,
+        &["SELECT id FROM '-' ORDER BY id", "--format", "jsonl"],
+        b"{\"id\":9}\n",
+    );
+    assert!(explicit_dash.status.success());
+    assert_eq!(parse_jsonl(&explicit_dash.stdout), vec![json!({"id": 9})]);
+
+    // Case B: bare `cmd | goose` auto-sniffs data and prints preview + stderr hint (suppressed in
+    // agent mode).
+    let bare_jsonl = pipe_bytes(
+        root,
+        &["--format", "jsonl"],
+        b"{\"id\":1,\"x\":\"a\"}\n{\"id\":2,\"x\":\"b\"}\n",
+    );
+    assert!(
+        bare_jsonl.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bare_jsonl.stderr)
+    );
+    assert_eq!(
+        parse_jsonl(&bare_jsonl.stdout),
+        vec![json!({"id": 1, "x": "a"}), json!({"id": 2, "x": "b"})]
+    );
+    let hint = String::from_utf8_lossy(&bare_jsonl.stderr);
+    assert!(hint.contains("hint: sniffed jsonl from stdin"), "{hint}");
+
+    let bare_agent = pipe_bytes(root, &["--agent"], b"{\"id\":1}\n");
+    assert!(bare_agent.status.success());
+    assert!(!String::from_utf8_lossy(&bare_agent.stderr).contains("hint: sniffed"));
+
+    let bare_csv = pipe_bytes(root, &["--format", "jsonl"], b"a,b\n1,2\n3,4\n");
+    assert!(bare_csv.status.success());
+    assert_eq!(parse_jsonl(&bare_csv.stdout).len(), 2);
+    assert!(String::from_utf8_lossy(&bare_csv.stderr).contains("hint: sniffed csv"));
+
+    let bare_tsv = pipe_bytes(root, &["--format", "jsonl"], b"a\tb\n1\t2\n");
+    assert!(bare_tsv.status.success());
+    assert!(String::from_utf8_lossy(&bare_tsv.stderr).contains("hint: sniffed tsv"));
+
+    let bare_pq = pipe_bytes(root, &["--format", "jsonl"], &parquet_bytes);
+    assert!(
+        bare_pq.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bare_pq.stderr)
+    );
+    assert_eq!(parse_jsonl(&bare_pq.stdout).len(), 2);
+    assert!(String::from_utf8_lossy(&bare_pq.stderr).contains("hint: sniffed parquet"));
+
+    let bare_goose = pipe_bytes(root, &["--format", "jsonl"], &goose_bytes);
+    assert!(
+        bare_goose.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bare_goose.stderr)
+    );
+    assert_eq!(parse_jsonl(&bare_goose.stdout).len(), 2);
+    assert!(String::from_utf8_lossy(&bare_goose.stderr).contains("hint: sniffed goose"));
+
+    let bare_gz = pipe_bytes(root, &["--format", "jsonl"], &gz_jsonl_bytes);
+    assert!(
+        bare_gz.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bare_gz.stderr)
+    );
+    assert_eq!(parse_jsonl(&bare_gz.stdout).len(), 2);
+
+    // Case B SQL preservation: valid SQL runs as SQL, and SQL typos still report SQL syntax errors.
+    let bare_sql = pipe_bytes(root, &["--format", "jsonl"], b"SELECT 99 AS ok;\n");
+    assert!(bare_sql.status.success());
+    assert_eq!(parse_jsonl(&bare_sql.stdout), vec![json!({"ok": 99})]);
+    assert!(!String::from_utf8_lossy(&bare_sql.stderr).contains("hint: sniffed"));
+
+    let typo = pipe_bytes(root, &[], b"SELEC 1\n");
+    assert!(
+        !typo.status.success(),
+        "SQL typo must fail instead of sniffing as CSV"
+    );
+
+    let binary_garbage = pipe_bytes(root, &[], b"\x89PNG\r\n\x1a\n\x00\x00");
+    assert!(!binary_garbage.status.success());
+    assert!(
+        String::from_utf8_lossy(&binary_garbage.stderr).contains("not a recognized"),
+        "{}",
+        String::from_utf8_lossy(&binary_garbage.stderr)
+    );
+
+    // `-f -` always forces SQL even on CSV-looking content.
+    let dash_f = pipe_bytes(root, &["-f", "-"], b"a,b\n1,2\n");
+    assert!(!dash_f.status.success(), "-f - must parse stdin as SQL");
+
+    // Empty stdin exits 0 cleanly.
+    let empty_stdin = pipe_bytes(root, &[], b"");
+    assert!(empty_stdin.status.success());
+    assert!(empty_stdin.stdout.is_empty());
+
+    // Explicit --input-format sql combined with a SQL argument fails cleanly.
+    let conflict = pipe_bytes(root, &["--input-format", "sql", "-c", "SELECT 1"], b"1,2\n");
+    assert!(!conflict.status.success());
+
+    // Tight --memory-limit rejects oversized piped stdin cleanly instead of buffering unboundedly.
+    let big_payload = format!("id,v\n{}", "1,xxxxxxxxxx\n".repeat(400));
+    let over_limit = pipe_bytes(
+        root,
+        &["--memory-limit", "1KiB", "SELECT COUNT(*) FROM _"],
+        big_payload.as_bytes(),
+    );
+    assert!(!over_limit.status.success());
+    assert!(
+        String::from_utf8_lossy(&over_limit.stderr).contains("input limit"),
+        "{}",
+        String::from_utf8_lossy(&over_limit.stderr)
+    );
+
+    // Auto-discovered untrusted Goosefile refuses piped stdin data.
+    let untrusted = root.join("untrusted_proj");
+    fs::create_dir(&untrusted).unwrap();
+    fs::write(untrusted.join("Goosefile.toml"), "version = 1\n").unwrap();
+    let denied = pipe_bytes(&untrusted, &["SELECT * FROM _"], b"{\"id\":1}\n");
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("Untrusted"),
+        "{}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+}
+
+#[test]
+fn inspect_stdin_tsv_additive_stats_edge_scalars_and_show_sql() {
+    let fixture = CliFixture::new();
+    let root = &fixture.0;
+
+    // 1. TSV file parses multiple columns via read_tsv (bug fix).
+    fs::write(
+        root.join("metrics.tsv"),
+        "id\tgroup\tscore\tnote\tempty_col\n\
+         1\ta\t10\t padded \t\n\
+         2\ta\t20\tok\t\n\
+         3\ta\t30\t\t\n\
+         4\tb\t40\tok\t\n",
+    )
+    .unwrap();
+    let tsv_out = run_ok(root, &["inspect", "metrics.tsv", "--format", "json"]);
+    let doc: Value = serde_json::from_slice(&tsv_out.stdout).unwrap();
+    assert_eq!(doc["version"], 1);
+    assert_eq!(doc["row_count"], 4);
+    let schema = doc["relations"][0]["schema"].as_array().unwrap();
+    assert_eq!(schema.len(), 5, "{schema:?}");
+
+    // Group column: distinct_count = 2, top_values = [{"value": "a", "count": 3}, {"value": "b",
+    // "count": 1}].
+    let grp = &schema[1];
+    assert_eq!(grp["name"], "group");
+    assert_eq!(grp["distinct_count"], 2);
+    assert_eq!(
+        grp["top_values"],
+        json!([{"value": "a", "count": 3}, {"value": "b", "count": 1}])
+    );
+
+    // Score column: numeric percentiles.
+    let score = &schema[2];
+    assert_eq!(score["percentiles"]["avg"], 25.0);
+    assert_eq!(score["percentiles"]["q50"], 25.0);
+    assert_eq!(score["percentiles"]["q25"], 17.5);
+    assert_eq!(score["percentiles"]["q75"], 32.5);
+    assert!(score["percentiles"]["std"].as_f64().unwrap() > 12.0);
+
+    // Note column: whitespace_padded diagnostic.
+    let note_diag = schema[3]["diagnostics"].as_array().unwrap();
+    assert!(
+        note_diag.iter().any(|v| v == "whitespace_padded"),
+        "{note_diag:?}"
+    );
+
+    // Empty column: all_null diagnostic.
+    let empty_diag = schema[4]["diagnostics"].as_array().unwrap();
+    assert!(empty_diag.iter().any(|v| v == "all_null"), "{empty_diag:?}");
+
+    // 2. Constant + high_null_rate + extreme scalars (i64::MIN, >2^53, NaN, ±inf, ±0.0, "").
+    fs::write(
+        root.join("Goosefile.toml"),
+        r#"[views.edges]
+sql = '''
+SELECT 7 AS const_col, CAST(NULL AS BIGINT) AS sparse, -9223372036854775808 AS big, CAST('NaN' AS DOUBLE) AS flt, '' AS txt
+UNION ALL
+SELECT 7, CAST(NULL AS BIGINT), 9007199254740993, CAST('Infinity' AS DOUBLE), ''
+UNION ALL
+SELECT 7, 1, 9007199254740992, -0.0, 'x'
+UNION ALL
+SELECT 7, CAST(NULL AS BIGINT), 0, 0.0, 'x'
+'''
+"#,
+    )
+    .unwrap();
+    let edges_out = run_ok(
+        root,
+        &[
+            "inspect",
+            "edges",
+            "-w",
+            "Goosefile.toml",
+            "--format",
+            "json",
+        ],
+    );
+    let edges: Value = serde_json::from_slice(&edges_out.stdout).unwrap();
+    let e_schema = edges["relations"][0]["schema"].as_array().unwrap();
+    assert!(
+        e_schema[0]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "constant")
+    );
+    assert!(
+        e_schema[1]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "high_null_rate")
+    );
+    // >2^53 integers remain distinct!
+    assert_eq!(e_schema[2]["distinct_count"], 4);
+    // -0.0 and +0.0 coalesce to 1 distinct value, plus NaN and Infinity = 3.
+    assert_eq!(e_schema[3]["distinct_count"], 3);
+    assert_eq!(e_schema[3]["percentiles"]["avg"], 0.0);
+    // Empty string is NOT whitespace_padded.
+    assert!(e_schema[4]["diagnostics"].as_array().unwrap().is_empty());
+
+    // 3. Stdin inspect (`inspect -`) for JSONL and Parquet.
+    let stdin_json = pipe_bytes(
+        root,
+        &["inspect", "-", "--format", "json"],
+        b"{\"k\":1,\"v\":\"a\"}\n{\"k\":2,\"v\":\"a\"}\n",
+    );
+    assert!(
+        stdin_json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stdin_json.stderr)
+    );
+    let stdin_doc: Value = serde_json::from_slice(&stdin_json.stdout).unwrap();
+    assert_eq!(stdin_doc["target"], "-");
+    assert_eq!(stdin_doc["row_count"], 2);
+    assert_eq!(stdin_doc["relations"][0]["schema"][1]["distinct_count"], 1);
+
+    // High cardinality (>100 distinct) omits top_values while keeping distinct_count exact.
+    fs::write(
+        root.join("high_card.csv"),
+        format!(
+            "id,long_val\n{}",
+            (0..120)
+                .map(|i| format!("{i},{}\n", "x".repeat(600)))
+                .collect::<String>()
+        ),
+    )
+    .unwrap();
+    let hc_out = run_ok(
+        root,
+        &[
+            "inspect",
+            "high_card.csv",
+            "--format",
+            "agent",
+            "--sample",
+            "1",
+        ],
+    );
+    let hc: Value = serde_json::from_slice(&hc_out.stdout).unwrap();
+    assert_eq!(hc["relations"][0]["schema"][0]["distinct_count"], 120);
+    assert!(hc["relations"][0]["schema"][0].get("top_values").is_none());
+    let long_top = &hc["relations"][0]["schema"][1]["top_values"][0]["value"];
+    assert!(
+        long_top
+            .as_str()
+            .unwrap()
+            .contains("...[truncated, 600 chars]"),
+        "{long_top}"
+    );
+
+    // 4. `--show-sql` prints runnable GooseDB SQL and exits 0.
+    let show = run_ok(
+        root,
+        &["inspect", "metrics.tsv", "--sample", "3", "--show-sql"],
+    );
+    let sql = String::from_utf8(show.stdout).unwrap();
+    assert!(sql.contains("SUMMARIZE read_tsv('metrics.tsv');"), "{sql}");
+    assert!(
+        sql.contains("FROM read_tsv('metrics.tsv') LIMIT 3;"),
+        "{sql}"
+    );
+    let exec = run_ok(root, &["sql", "-c", &sql]);
+    assert!(!exec.stdout.is_empty());
+}
+
+#[test]
+fn convert_round_trips_formats_filters_stdio_and_show_sql() {
+    let fixture = CliFixture::new();
+    let root = &fixture.0;
+    fs::write(
+        root.join("raw.csv"),
+        "id,name,amount\n1,alice,10\n2,bob,25\n3,carol,5\n4,dave,40\n",
+    )
+    .unwrap();
+
+    // CSV -> Parquet with --where, --limit, --compression.
+    run_ok(
+        root,
+        &[
+            "convert",
+            "raw.csv",
+            "out.parquet",
+            "--where",
+            "amount >= 10",
+            "--limit",
+            "2",
+            "--compression",
+            "zstd",
+        ],
+    );
+    // Refuses overwrite without --overwrite, succeeds with --overwrite.
+    let no_ow = goose(root)
+        .args(["convert", "raw.csv", "out.parquet"])
+        .output()
+        .unwrap();
+    assert!(!no_ow.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_ow.stderr).contains("--overwrite"),
+        "{}",
+        String::from_utf8_lossy(&no_ow.stderr)
+    );
+    run_ok(
+        root,
+        &[
+            "convert",
+            "raw.csv",
+            "out.parquet",
+            "--where",
+            "amount >= 10",
+            "--overwrite",
+        ],
+    );
+
+    // Parquet -> Goose -> JSONL -> TSV -> JSON -> CSV chain (all real single files!).
+    run_ok(root, &["convert", "out.parquet", "out.goose"]);
+    run_ok(root, &["convert", "out.goose", "out.jsonl"]);
+    run_ok(root, &["convert", "out.jsonl", "out.tsv"]);
+    assert!(root.join("out.tsv").is_file());
+    run_ok(root, &["convert", "out.tsv", "out.json"]);
+    assert!(root.join("out.json").is_file());
+    run_ok(root, &["convert", "out.json", "roundtrip.csv"]);
+
+    let tsv_raw = fs::read_to_string(root.join("out.tsv")).unwrap();
+    assert!(tsv_raw.lines().next().unwrap().contains('\t'), "{tsv_raw}");
+
+    let check = run_ok(
+        root,
+        &[
+            "SELECT COUNT(*) AS n, SUM(amount) AS s FROM 'roundtrip.csv'",
+            "--format",
+            "jsonl",
+        ],
+    );
+    assert_eq!(parse_jsonl(&check.stdout), vec![json!({"n": 3, "s": 75})]);
+
+    // Stdin -> stdout JSONL, JSON array, TSV, Parquet, Goose.
+    let pipe_jsonl = pipe_bytes(
+        root,
+        &[
+            "convert",
+            "-",
+            "-",
+            "--to-format",
+            "jsonl",
+            "--where",
+            "id = 2",
+        ],
+        b"id,name\n1,a\n2,b\n",
+    );
+    assert!(
+        pipe_jsonl.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pipe_jsonl.stderr)
+    );
+    assert_eq!(
+        parse_jsonl(&pipe_jsonl.stdout),
+        vec![json!({"id": 2, "name": "b"})]
+    );
+
+    let pipe_json = pipe_bytes(
+        root,
+        &["convert", "-", "-", "--to-format", "json"],
+        b"id\n1\n2\n",
+    );
+    assert!(pipe_json.status.success());
+    let arr: Value = serde_json::from_slice(&pipe_json.stdout).unwrap();
+    assert_eq!(arr, json!([{"id": 1}, {"id": 2}]));
+
+    let stdout_pq = run_ok(root, &["convert", "raw.csv", "-", "--to-format", "parquet"]);
+    assert!(stdout_pq.stdout.starts_with(b"PAR1"));
+
+    let stdout_goose = run_ok(root, &["convert", "raw.csv", "-", "--to-format", "goose"]);
+    assert!(stdout_goose.stdout.starts_with(b"GOOSEDB1"));
+
+    // Missing --to-format for stdout fails cleanly.
+    assert!(
+        !goose(root)
+            .args(["convert", "raw.csv", "-"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Custom --delimiter ';' and --no-header round-trip.
+    fs::write(root.join("semi.csv"), "1;alpha\n2;beta\n").unwrap();
+    run_ok(
+        root,
+        &[
+            "convert",
+            "semi.csv",
+            "semi_out.csv",
+            "--delimiter",
+            ";",
+            "--no-header",
+        ],
+    );
+    let semi_out = fs::read_to_string(root.join("semi_out.csv")).unwrap();
+    assert_eq!(semi_out, "1;alpha\n2;beta\n");
+
+    // `--show-sql` prints runnable COPY SQL and exits 0.
+    let show_tsv = run_ok(
+        root,
+        &[
+            "convert",
+            "raw.csv",
+            "shown.tsv",
+            "--where",
+            "amount > 10",
+            "--overwrite",
+            "--show-sql",
+        ],
+    );
+    let tsv_sql = String::from_utf8(show_tsv.stdout).unwrap();
+    assert!(
+        tsv_sql.contains("FORMAT CSV, DELIMITER '\\t', OVERWRITE true"),
+        "{tsv_sql}"
+    );
+
+    let show_pq = run_ok(
+        root,
+        &[
+            "convert",
+            "raw.csv",
+            "shown.parquet",
+            "--where",
+            "amount > 10",
+            "--overwrite",
+            "--show-sql",
+        ],
+    );
+    let pq_sql = String::from_utf8(show_pq.stdout).unwrap();
+    run_ok(root, &["sql", "-c", &pq_sql]);
+    assert!(root.join("shown.parquet").is_file());
+}
+
+#[test]
+fn diff_exit_codes_schema_keyed_multiset_and_show_sql() {
+    let fixture = CliFixture::new();
+    let root = &fixture.0;
+    fs::write(root.join("a.csv"), "id,name,val\n1,alice,10\n2,bob,20\n").unwrap();
+    fs::write(
+        root.join("a_same.csv"),
+        "id,name,val\n2,bob,20\n1,alice,10\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("a_dup.csv"),
+        "id,name,val\n1,alice,10\n1,alice,10\n2,bob,20\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("b.csv"),
+        "id,name,val\n1,alice,10\n2,bob,25\n3,carol,30\n",
+    )
+    .unwrap();
+    fs::write(root.join("c_schema.csv"), "id,val,extra\n1,10.5,true\n").unwrap();
+
+    // 1. Identical files -> exit code 0 (both multiset and keyed).
+    for extra in [&[][..], &["--key", "id"][..]] {
+        let mut args = vec!["diff", "a.csv", "a_same.csv", "--format", "json"];
+        args.extend_from_slice(extra);
+        let out = goose(root).args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["identical"], true);
+    }
+
+    // 2. Multiset duplicate difference -> exit code 1 (`EXCEPT ALL` catches multiplicity!).
+    let dup = goose(root)
+        .args(["diff", "a.csv", "a_dup.csv", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(dup.status.code(), Some(1));
+    let dup_doc: Value = serde_json::from_slice(&dup.stdout).unwrap();
+    assert_eq!(dup_doc["identical"], false);
+    assert_eq!(dup_doc["row_count"]["delta"], 1);
+    assert_eq!(dup_doc["row_diff"]["added"].as_array().unwrap().len(), 1);
+
+    // 3. Keyed diff -> exit code 1 with MODIFIED and ADDED rows.
+    let keyed = goose(root)
+        .args(["diff", "a.csv", "b.csv", "--key", "id", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(keyed.status.code(), Some(1));
+    let k_doc: Value = serde_json::from_slice(&keyed.stdout).unwrap();
+    assert_eq!(k_doc["identical"], false);
+    let rows = k_doc["row_diff"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{k_doc}");
+    assert_eq!(rows[0][0], "MODIFIED");
+    assert_eq!(rows[0][1], 2);
+    assert_eq!(rows[1][0], "ADDED");
+    assert_eq!(rows[1][1], 3);
+
+    // Keyed diff with NULL keys and NULL values handles NULLs accurately.
+    fs::write(root.join("nk_a.csv"), "k,v\n,10\n1,\n2,20\n").unwrap();
+    fs::write(root.join("nk_b.csv"), "k,v\n,10\n1,99\n2,\n").unwrap();
+    let nk_diff = goose(root)
+        .args([
+            "diff", "nk_a.csv", "nk_b.csv", "--key", "k", "--format", "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(nk_diff.status.code(), Some(1));
+    let nk_doc: Value = serde_json::from_slice(&nk_diff.stdout).unwrap();
+    let nk_rows = nk_doc["row_diff"]["rows"].as_array().unwrap();
+    assert_eq!(nk_rows.len(), 2, "{nk_doc}");
+    assert_eq!(nk_rows[0][0], "MODIFIED");
+    assert_eq!(nk_rows[1][0], "MODIFIED");
+
+    // 4. Schema diff -> exit code 1 with added, removed, and type_changed.
+    let s_diff = goose(root)
+        .args(["diff", "a.csv", "c_schema.csv", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(s_diff.status.code(), Some(1));
+    let s_doc: Value = serde_json::from_slice(&s_diff.stdout).unwrap();
+    assert_eq!(s_doc["schema_diff"]["identical"], false);
+    assert_eq!(s_doc["schema_diff"]["added"][0]["name"], "extra");
+    assert_eq!(s_doc["schema_diff"]["removed"][0]["name"], "name");
+    assert_eq!(s_doc["schema_diff"]["type_changed"][0]["name"], "val");
+
+    // 5. `--show-sql` prints runnable SQL and exits 0.
+    let show = goose(root)
+        .args(["diff", "a.csv", "b.csv", "--key", "id", "--show-sql"])
+        .output()
+        .unwrap();
+    assert_eq!(show.status.code(), Some(0));
+    let sql = String::from_utf8(show.stdout).unwrap();
+    assert!(sql.contains("DESCRIBE 'a.csv';"), "{sql}");
+    assert!(sql.contains("FULL OUTER JOIN"), "{sql}");
+    assert!(sql.contains("IS DISTINCT FROM"), "{sql}");
+    run_ok(root, &["sql", "-c", &sql]);
+
+    // 6. Runtime / usage errors return exit code 2.
+    for bad in [
+        &["diff", "a.csv", "missing.csv"][..],
+        &["diff", "a.csv", "b.csv", "--key", "nonexistent"][..],
+        &["diff", "a.csv"][..],
+    ] {
+        let err = goose(root).args(bad).output().unwrap();
+        assert_eq!(err.status.code(), Some(2), "{bad:?}: {:?}", err.status);
+    }
+}
+
+#[test]
+fn completions_cli_all_shells_and_broken_pipe() {
+    let fixture = CliFixture::new();
+    let root = &fixture.0;
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let out = run_ok(root, &["completions", shell]);
+        let script = String::from_utf8(out.stdout).unwrap();
+        assert!(script.contains("goose") && script.contains("convert") && script.contains("diff"));
+    }
+
+    #[cfg(unix)]
+    {
+        let mut child = goose(root)
+            .args(["completions", "zsh"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+    }
+}

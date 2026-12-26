@@ -16,8 +16,11 @@
 
 mod cli;
 mod client;
+mod completions;
 mod config;
+mod convert;
 mod diagnostic;
+mod diff;
 mod drilldown;
 mod error;
 mod execution_log;
@@ -32,6 +35,7 @@ mod profile;
 mod repl;
 mod serve;
 mod sql;
+mod stdin_sniff;
 mod tui;
 mod ui;
 mod worker;

@@ -20,7 +20,9 @@ mod local;
 mod workbench;
 
 use std::io;
+use std::io::BufRead;
 use std::io::IsTerminal;
+use std::io::Read;
 use std::io::Write;
 
 use goose_control::split_sql_statement_ranges;
@@ -43,12 +45,15 @@ use self::copy_upload::stage;
 use self::copy_upload::stage_typed_csv_as_parquet;
 pub use self::local::LocalSql;
 use self::workbench::run_interactive_repl;
+use crate::cli::ExploreTarget;
+use crate::cli::InputFormatArg;
 use crate::cli::SqlArgs;
 use crate::client;
 use crate::config;
 use crate::error::CliError;
 use crate::platform::prepare_local_warehouse;
 use crate::repl;
+use crate::stdin_sniff;
 use crate::workspace;
 
 pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
@@ -73,19 +78,6 @@ async fn run_sql(
         exn::bail!(CliError::invalid_arg(
             "Stdin can supply only one input or the SQL script"
         ));
-    }
-    if args.shorthand_directory && !io::stdin().is_terminal() {
-        use std::io::BufRead;
-        if io::stdin()
-            .lock()
-            .fill_buf()
-            .map_err(repl::output_error)?
-            .is_empty()
-        {
-            exn::bail!(CliError::invalid_arg(
-                "A catalog directory needs SQL input. Use goose sql <directory> -c 'SELECT …' or pipe SQL into goose sql <directory>."
-            ));
-        }
     }
     let sql_from_stdin = args
         .file
@@ -116,7 +108,9 @@ async fn run_sql(
             .ok_or_else(|| CliError::invalid_arg("--param requires SQL input"))?;
         script = Some(crate::drilldown::bind(sql, &args.params)?);
     }
-    let interactive = script.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let stdin_is_tty = io::stdin().is_terminal();
+    let stdout_is_tty = io::stdout().is_terminal();
+    let interactive = script.is_none() && stdin_is_tty && stdout_is_tty;
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
     let target = settings.target()?;
     if target.is_some() {
@@ -261,6 +255,30 @@ async fn run_sql(
     if args.options.max_rows.is_some() {
         mode.render.max_rows_explicit = true;
     }
+    if let Some(ExploreTarget::Dir(ref dir)) = args.explore_target
+        && script.is_none()
+        && target.is_none()
+    {
+        let stdin_empty = if stdin_is_tty {
+            true
+        } else {
+            io::stdin()
+                .lock()
+                .fill_buf()
+                .map_err(repl::output_error)?
+                .is_empty()
+        };
+        if stdin_empty && (!stdout_is_tty || !stdin_is_tty) {
+            let scan = goose_control::scan_local_data_files(dir);
+            if !scan.files.is_empty() || stdin_is_tty {
+                return crate::cli::render_dir_inventory(&scan, &mode);
+            }
+            exn::bail!(CliError::invalid_arg(
+                "A catalog directory needs SQL input. Use goose sql <directory> -c 'SELECT …' or pipe SQL into goose sql <directory>."
+            ));
+        }
+    }
+
     if let Some(target) = target {
         if crate::profile::capture_path().is_some()
             && script
@@ -426,12 +444,112 @@ async fn run_sql(
     if let Some(sql) = script.take() {
         script = Some(crate::job::bind_job_functions(sql, files, &job_cache).await?);
     }
+
+    let mut _staged_stdin: Option<stdin_sniff::StagedStdin> = None;
+    let mut piped_sql_prefix: Option<Vec<u8>> = None;
+    let mut stdin_hint: Option<String> = None;
+    let mut warehouse = settings.catalog;
+
+    if let Some(ExploreTarget::File(ref path)) = args.explore_target
+        && script.is_none()
+    {
+        warehouse = None;
+        let abs = goose_ir::GlobalContext::current()
+            .absolute_path(path)
+            .unwrap_or_else(|_| path.clone());
+        let source_sql = crate::cli::file_source_sql(&abs);
+        crate::cli::bind_file_explore_views(&mut spec, &abs, &source_sql);
+        let run_preview = if !stdout_is_tty {
+            true
+        } else if !stdin_is_tty {
+            io::stdin()
+                .lock()
+                .fill_buf()
+                .map_err(repl::output_error)?
+                .is_empty()
+        } else {
+            false
+        };
+        if run_preview {
+            let preview_limit =
+                crate::cli::preview_row_limit(settings.max_rows, settings.agent_mode);
+            script = Some(match preview_limit {
+                Some(n) => format!("FROM {source_sql} LIMIT {n}"),
+                None => format!("FROM {source_sql}"),
+            });
+        }
+    } else if let Some(ref sql_text) = script {
+        if args.input_format == Some(InputFormatArg::Sql) {
+            exn::bail!(CliError::invalid_arg(
+                "--input-format sql cannot be combined with a SQL query argument"
+            ));
+        }
+        if !stdin_is_tty
+            && !sql_from_stdin
+            && stdin_inputs == 0
+            && stdin_sniff::sql_references_stdin_alias(sql_text)
+            && (!stdin_sniff::workspace_has_relation(&spec, "_")
+                || !stdin_sniff::workspace_has_relation(&spec, "stdin"))
+            && let Some(staged) =
+                stdin_sniff::stage_stdin_data_if_present(args.input_format, settings.memory_limit)?
+        {
+            if posture != WorkspacePosture::TrustedHost {
+                exn::bail!(CliError::new(
+                    goose_ir::ErrorCode::AccessDenied,
+                    "Untrusted workspaces cannot use stdin",
+                ));
+            }
+            stdin_sniff::bind_stdin_views(&mut spec, &staged.source_sql);
+            _staged_stdin = Some(staged);
+        }
+    } else if !stdin_is_tty && args.explore_target.is_none() && stdin_inputs == 0 {
+        match stdin_sniff::sniff_bare_stdin(args.input_format, settings.memory_limit)? {
+            stdin_sniff::BareStdinOutcome::Sql { prefix } => {
+                piped_sql_prefix = Some(prefix);
+            }
+            stdin_sniff::BareStdinOutcome::Data(staged) => {
+                if posture != WorkspacePosture::TrustedHost {
+                    exn::bail!(CliError::new(
+                        goose_ir::ErrorCode::AccessDenied,
+                        "Untrusted workspaces cannot use stdin",
+                    ));
+                }
+                stdin_sniff::bind_stdin_views(&mut spec, &staged.source_sql);
+                let preview_limit =
+                    crate::cli::preview_row_limit(settings.max_rows, settings.agent_mode);
+                let preview_sql = match preview_limit {
+                    Some(n) => format!("FROM {} LIMIT {n}", staged.source_sql),
+                    None => format!("FROM {}", staged.source_sql),
+                };
+                if args.options.format.is_none()
+                    && goose_ir::GlobalContext::current()
+                        .non_empty_env("GOOSE_FORMAT")
+                        .is_none()
+                    && !settings.agent_mode
+                    && stdout_is_tty
+                {
+                    mode.render.format = crate::cli::OutputFormat::Box;
+                }
+                if !mode.render.agent_mode {
+                    stdin_hint = Some(format!(
+                        "hint: sniffed {} from stdin as \"_\"; query with: ... | goose \"FROM _ WHERE ...\"",
+                        staged.format.label()
+                    ));
+                }
+                script = Some(preview_sql);
+                _staged_stdin = Some(staged);
+            }
+        }
+    }
+
     run_local_sql(LocalSqlConfig {
         posture,
-        warehouse: settings.catalog,
+        warehouse,
         spec,
         script,
         sql_from_stdin,
+        piped_sql_prefix,
+        stdin_hint,
         source_name,
         scratch: settings.scratch,
         threads: settings.threads,
@@ -521,6 +639,8 @@ struct LocalSqlConfig {
     spec: WorkspaceSpec,
     script: Option<String>,
     sql_from_stdin: bool,
+    piped_sql_prefix: Option<Vec<u8>>,
+    stdin_hint: Option<String>,
     source_name: String,
     scratch: Option<std::path::PathBuf>,
     threads: usize,
@@ -628,7 +748,20 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                     .map_err(repl::output_error)?;
                 cfg.mode.report_time(Some(result.wall_ms))?;
             }
+            if let Some(hint) = cfg.stdin_hint {
+                crate::output::stderr_line(format_args!("{hint}"))?;
+            }
             Ok(())
+        } else if let Some(prefix) = cfg.piped_sql_prefix {
+            let connection =
+                std::cell::RefCell::new(Connection::local(local, cfg.warehouse.as_deref()));
+            let mut interrupt = repl::Interrupt::new()?;
+            let reader = io::BufReader::new(io::Cursor::new(prefix).chain(io::stdin().lock()));
+            repl::run(reader, io::stdout(), cfg.mode, |text, mode, out| {
+                connection
+                    .borrow_mut()
+                    .execute(text, mode, out, &mut interrupt)
+            })
         } else {
             run_interactive_repl(
                 Connection::local(local, cfg.warehouse.as_deref()),

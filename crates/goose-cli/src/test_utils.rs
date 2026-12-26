@@ -19,7 +19,9 @@ pub mod cli {
     pub use crate::cli::ConfigExportArgs;
     pub use crate::cli::ConfigExportFormat;
     pub use crate::cli::ConfigFiles;
+    pub use crate::cli::ExploreTarget;
     pub use crate::cli::FlockCommand;
+    pub use crate::cli::InputFormatArg;
     pub use crate::cli::JobCommand;
     pub use crate::cli::LogFormatArg;
     pub use crate::cli::LogLevelArg;
@@ -40,6 +42,23 @@ pub mod client {
     pub use crate::client::RemoteCatalogCache;
     pub use crate::client::fetch_oauth2_token;
     pub use crate::client::parse_http_error;
+}
+pub mod completions {
+    pub use crate::completions::ShellArg;
+    pub use crate::completions::generate;
+}
+pub mod convert {
+    pub use crate::convert::ConvertArgs;
+    pub use crate::convert::ConvertFormat;
+    pub use crate::convert::compile_convert_sql;
+}
+pub mod diff {
+    pub use crate::diff::ColumnDef;
+    pub use crate::diff::DiffFormat;
+    pub use crate::diff::SharedColumn;
+    pub use crate::diff::build_keyed_diff_sql;
+    pub use crate::diff::build_multiset_diff_sql;
+    pub use crate::diff::compute_schema_diff;
 }
 pub mod config {
     pub use crate::config::ByteSize;
@@ -233,6 +252,16 @@ pub mod serve {
 pub mod sql {
     pub use crate::sql::LocalSql;
     pub use crate::sql::open_connection_cancellable;
+}
+pub mod stdin_sniff {
+    pub use crate::stdin_sniff::STDIN_MAX_BYTES;
+    pub use crate::stdin_sniff::STDIN_SNIFF_PREFIX_BYTES;
+    pub use crate::stdin_sniff::StdinDataFormat;
+    pub use crate::stdin_sniff::StdinKind;
+    pub use crate::stdin_sniff::classify_data_bytes;
+    pub use crate::stdin_sniff::classify_prefix;
+    pub use crate::stdin_sniff::effective_stdin_limit;
+    pub use crate::stdin_sniff::sql_references_stdin_alias;
 }
 pub mod tui {
     pub use crate::tui::PanicHookGuard;

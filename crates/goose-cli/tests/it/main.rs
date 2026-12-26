@@ -26,3 +26,4 @@ mod pg_port_cli;
 mod repl_cli;
 mod workbench;
 mod worker_ops_cli;
+mod zero_sql_cli;

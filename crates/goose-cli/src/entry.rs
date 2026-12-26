@@ -17,7 +17,10 @@ use std::io::IsTerminal;
 use crate::cli;
 use crate::cli::Command;
 use crate::cli::ConfigCommand;
+use crate::completions;
 use crate::config;
+use crate::convert;
+use crate::diff;
 use crate::execution_log;
 use crate::flock;
 use crate::inspect;
@@ -152,6 +155,16 @@ pub fn main() {
     if let Command::Workspace(args) = &cli.command {
         std::process::exit(workspace_tools::run(args));
     }
+    if let Command::Completions(args) = cli.command {
+        match completions::run(args) {
+            Ok(()) => return,
+            Err(e) if e.is_broken_pipe() => return,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Command::Perf(args) = &cli.command {
         if let Err(error) = profile::run(args) {
             eprintln!("error: {error}");
@@ -173,33 +186,41 @@ pub fn main() {
         .build()
         .expect("Failed to create Tokio runtime");
 
+    let is_diff = matches!(cli.command, Command::Diff(_));
     let exit_code = rt.block_on(async {
-        let res = match cli.command {
-            Command::Workspace(_) | Command::Perf(_) => {
+        let res: exn::Result<i32, crate::error::CliError> = match cli.command {
+            Command::Workspace(_) | Command::Perf(_) | Command::Completions(_) => {
                 unreachable!("handled before runtime startup")
             }
-            Command::Inspect(args) => inspect::run(args).await,
-            Command::Mcp(args) => crate::mcp::run(args).await,
-            Command::Job(args) => job::run(args).await,
-            Command::Flock(cmd) => flock::handle_command(cmd).await,
-            Command::Sql(args) => sql::run(*args).await,
-            Command::Copy(args) => sql::copy(*args).await,
-            Command::Ui(args) => ui::run(*args).await,
-            Command::Serve(args) => serve::run(*args).await,
-            Command::Worker(args) => worker::run(args).await,
+            Command::Inspect(args) => inspect::run(args).await.map(|()| 0),
+            Command::Convert(args) => convert::run(args).await.map(|()| 0),
+            Command::Diff(args) => diff::run(args).await.map(|outcome| match outcome {
+                diff::DiffOutcome::Identical => 0,
+                diff::DiffOutcome::Different => 1,
+            }),
+            Command::Mcp(args) => crate::mcp::run(args).await.map(|()| 0),
+            Command::Job(args) => job::run(args).await.map(|()| 0),
+            Command::Flock(cmd) => flock::handle_command(cmd).await.map(|()| 0),
+            Command::Sql(args) => sql::run(*args).await.map(|()| 0),
+            Command::Copy(args) => sql::copy(*args).await.map(|()| 0),
+            Command::Ui(args) => ui::run(*args).await.map(|()| 0),
+            Command::Serve(args) => serve::run(*args).await.map(|()| 0),
+            Command::Worker(args) => worker::run(args).await.map(|()| 0),
             Command::Config(ConfigCommand::Show(opts)) => config::client::ClientSettings::resolve(
                 &opts,
                 std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
                 true,
             )
-            .and_then(|settings| settings.show(std::io::stdout().lock())),
-            Command::Config(ConfigCommand::Export(args)) => config::export::run(*args),
+            .and_then(|settings| settings.show(std::io::stdout().lock()))
+            .map(|()| 0),
+            Command::Config(ConfigCommand::Export(args)) => config::export::run(*args).map(|()| 0),
         };
+        let error_code = if is_diff { 2 } else { 1 };
         match res {
-            Ok(()) => 0,
+            Ok(code) => code,
             Err(e) if e.is_broken_pipe() => 0,
             Err(e) if e.is_interrupted() => 130,
-            Err(e) if e.reported => 1,
+            Err(e) if e.reported => error_code,
             Err(e) => {
                 if agent_mode {
                     eprintln!("{}", crate::diagnostic::format_agent_error(&e));
@@ -213,7 +234,7 @@ pub fn main() {
                         eprintln!("error: {e}");
                     }
                 }
-                1
+                error_code
             }
         }
     });

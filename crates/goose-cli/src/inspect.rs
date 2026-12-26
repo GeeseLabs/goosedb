@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::io::Write;
@@ -23,32 +25,45 @@ use goose_control::catalog::schema_to_field_dtos;
 use goose_control::scalar_to_json;
 use goose_dataframe::Database;
 use goose_dataframe::DatabaseOptions;
+use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::cli::ConfigFiles;
+use crate::cli::InputFormatArg;
 use crate::cli::OutputFormat;
 use crate::error::CliError;
 use crate::output::AGENT_MAX_PAYLOAD_BYTES;
 use crate::output::bound_agent_rows;
 use crate::output::truncate_agent_value;
+use crate::stdin_sniff;
 
 const DEFAULT_MAX_SCAN_ROWS: usize = 100_000;
+const MAX_EXACT_DISTINCT: usize = 10_000;
+const MAX_TOP_VALUES_CARDINALITY: usize = 100;
+const TOP_VALUES_LIMIT: usize = 5;
+const MAX_EXACT_NUMERIC_SAMPLES: usize = 100_000;
 
 #[derive(Debug, Args)]
 pub struct Inspect {
-    /// Local path, remote URI, or workspace table/view/catalog relation
+    /// Local path, remote URI, workspace relation, or `-` for stdin
     target: String,
     /// Output format (json/jsonl/agent emit structured JSON; tabular formats emit text summary)
     #[arg(long, value_enum)]
     format: Option<OutputFormat>,
+    /// Explicit input format when inspecting stdin (`-`)
+    #[arg(long = "input-format", value_enum, value_name = "FMT")]
+    input_format: Option<InputFormatArg>,
     /// Maximum preview rows across the whole target (zero omits row data)
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(0..=1000))]
     sample: u32,
     /// Maximum rows scanned per relation for column statistics (zero scans all rows)
     #[arg(long, default_value_t = DEFAULT_MAX_SCAN_ROWS)]
     max_scan_rows: usize,
+    /// Print the equivalent GooseDB SQL statements and exit without running them
+    #[arg(long)]
+    show_sql: bool,
     /// Choose a Goosefile for a workspace relation or remote URI auth
     #[arg(short = 'w', long)]
     workspace: Option<String>,
@@ -59,19 +74,140 @@ pub struct Inspect {
     files: ConfigFiles,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum DistinctKey {
+    Bool(bool),
+    Signed(i128),
+    Unsigned(u64),
+    Decimal(i128, u8, i8),
+    FloatBits(u64),
+    FloatNaN,
+    Text(String),
+    Bytes(Vec<u8>),
+    Fallback(String),
+}
+
+impl DistinctKey {
+    fn from_scalar(value: &ScalarValue) -> Self {
+        match value {
+            ScalarValue::Boolean(b) => Self::Bool(*b),
+            ScalarValue::Int8(n) => Self::Signed(i128::from(*n)),
+            ScalarValue::Int16(n) => Self::Signed(i128::from(*n)),
+            ScalarValue::Int32(n) => Self::Signed(i128::from(*n)),
+            ScalarValue::Int64(n) => Self::Signed(i128::from(*n)),
+            ScalarValue::UInt8(n) => Self::Unsigned(u64::from(*n)),
+            ScalarValue::UInt16(n) => Self::Unsigned(u64::from(*n)),
+            ScalarValue::UInt32(n) => Self::Unsigned(u64::from(*n)),
+            ScalarValue::UInt64(n) => Self::Unsigned(*n),
+            ScalarValue::Decimal128(v, p, s) => Self::Decimal(*v, *p, *s),
+            ScalarValue::Float32(v) => Self::from_f64(f64::from(*v)),
+            ScalarValue::Float64(v) => Self::from_f64(*v),
+            ScalarValue::Utf8(s) => Self::Text(s.clone()),
+            ScalarValue::Binary(b) => Self::Bytes(b.clone()),
+            ScalarValue::Date32(d) => Self::Signed(i128::from(*d)),
+            ScalarValue::TimestampMicros(ts) => Self::Signed(i128::from(*ts)),
+            other => Self::Fallback(other.to_string()),
+        }
+    }
+
+    fn from_f64(v: f64) -> Self {
+        if v.is_nan() {
+            Self::FloatNaN
+        } else if v == 0.0 {
+            Self::FloatBits(0.0f64.to_bits())
+        } else {
+            Self::FloatBits(v.to_bits())
+        }
+    }
+}
+
+fn scalar_as_finite_f64(value: &ScalarValue) -> Option<f64> {
+    let n = match value {
+        ScalarValue::Int8(v) => f64::from(*v),
+        ScalarValue::Int16(v) => f64::from(*v),
+        ScalarValue::Int32(v) => f64::from(*v),
+        ScalarValue::Int64(v) => *v as f64,
+        ScalarValue::UInt8(v) => f64::from(*v),
+        ScalarValue::UInt16(v) => f64::from(*v),
+        ScalarValue::UInt32(v) => f64::from(*v),
+        ScalarValue::UInt64(v) => *v as f64,
+        ScalarValue::Float32(v) => f64::from(*v),
+        ScalarValue::Float64(v) => *v,
+        ScalarValue::Decimal128(v, _, s) => (*v as f64) / 10f64.powi(i32::from(*s)),
+        _ => return None,
+    };
+    n.is_finite().then_some(n)
+}
+
 #[derive(Default)]
 struct Stats {
+    is_numeric: bool,
     nulls: usize,
+    non_nulls: usize,
     min: Option<ScalarValue>,
     max: Option<ScalarValue>,
+    freq: HashMap<DistinctKey, (ScalarValue, usize)>,
+    distinct_overflow: bool,
+    numeric_vals: Vec<f64>,
+    numeric_overflow: bool,
+    welford_count: usize,
+    welford_mean: f64,
+    welford_m2: f64,
+    whitespace_padded: bool,
 }
 
 impl Stats {
+    fn new(data_type: &DataType) -> Self {
+        Self {
+            is_numeric: data_type.is_numeric(),
+            ..Default::default()
+        }
+    }
+
     fn add(&mut self, value: ScalarValue) {
         if value.is_null() {
             self.nulls += 1;
             return;
         }
+        self.non_nulls += 1;
+
+        if let ScalarValue::Utf8(ref s) = value
+            && !s.is_empty()
+            && s.trim().len() != s.len()
+        {
+            self.whitespace_padded = true;
+        }
+
+        if self.is_numeric
+            && let Some(num) = scalar_as_finite_f64(&value)
+        {
+            self.welford_count += 1;
+            let delta = num - self.welford_mean;
+            self.welford_mean += delta / self.welford_count as f64;
+            let delta2 = num - self.welford_mean;
+            self.welford_m2 += delta * delta2;
+            if !self.numeric_overflow {
+                if self.numeric_vals.len() < MAX_EXACT_NUMERIC_SAMPLES {
+                    self.numeric_vals.push(num);
+                } else {
+                    self.numeric_overflow = true;
+                    self.numeric_vals.clear();
+                }
+            }
+        }
+
+        if !self.distinct_overflow {
+            let key = DistinctKey::from_scalar(&value);
+            if let Some((_, count)) = self.freq.get_mut(&key) {
+                *count += 1;
+            } else if self.freq.len() < MAX_EXACT_DISTINCT {
+                self.freq.insert(key, (value.clone(), 1));
+            } else {
+                self.distinct_overflow = true;
+                self.freq.clear();
+            }
+        }
+
         if self.min.is_none() && value.sql_partial_cmp(&value).is_none() {
             return;
         }
@@ -90,6 +226,60 @@ impl Stats {
             self.max = Some(value);
         }
     }
+
+    fn exact_percentiles(&mut self) -> Option<NumericPercentiles> {
+        if !self.is_numeric || self.numeric_overflow || self.numeric_vals.is_empty() {
+            return None;
+        }
+        self.numeric_vals.sort_by(f64::total_cmp);
+        let avg = self.welford_mean;
+        let std = (self.welford_count >= 2)
+            .then(|| (self.welford_m2 / (self.welford_count - 1) as f64).sqrt())
+            .filter(|v| v.is_finite());
+        let q25 = linear_quantile(&self.numeric_vals, 0.25);
+        let q50 = linear_quantile(&self.numeric_vals, 0.50);
+        let q75 = linear_quantile(&self.numeric_vals, 0.75);
+        if !(avg.is_finite() && q25.is_finite() && q50.is_finite() && q75.is_finite()) {
+            return None;
+        }
+        Some(NumericPercentiles {
+            avg,
+            std,
+            q25,
+            q50,
+            q75,
+        })
+    }
+}
+
+fn linear_quantile(sorted: &[f64], q: f64) -> f64 {
+    let n = sorted.len();
+    if n == 1 {
+        return sorted[0];
+    }
+    let pos = q * (n - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        sorted[lo] + (pos - lo as f64) * (sorted[hi] - sorted[lo])
+    }
+}
+
+#[derive(Serialize)]
+struct TopValue {
+    value: Value,
+    count: usize,
+}
+
+#[derive(Serialize)]
+struct NumericPercentiles {
+    avg: f64,
+    std: Option<f64>,
+    q25: f64,
+    q50: f64,
+    q75: f64,
 }
 
 #[derive(Serialize)]
@@ -100,6 +290,12 @@ struct Column {
     null_fraction: Option<f64>,
     min: Option<Value>,
     max: Option<Value>,
+    distinct_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_values: Option<Vec<TopValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    percentiles: Option<NumericPercentiles>,
+    diagnostics: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -149,12 +345,18 @@ impl Report {
                 let ratio = col
                     .null_fraction
                     .map_or_else(|| "n/a".to_string(), |n| format!("{:.2}%", n * 100.0));
+                let diag = if col.diagnostics.is_empty() {
+                    String::new()
+                } else {
+                    format!("  diag=[{}]", col.diagnostics.join(","))
+                };
                 writeln!(
                     out,
-                    "  {} {}  nulls={} ({ratio})  min={}  max={}",
+                    "  {} {}  nulls={} ({ratio})  distinct={}  min={}  max={}{diag}",
                     col.field.name,
                     col.field.data_type,
                     col.null_count,
+                    col.distinct_count,
                     col.min.as_ref().unwrap_or(&Value::Null),
                     col.max.as_ref().unwrap_or(&Value::Null)
                 )?;
@@ -165,6 +367,62 @@ impl Report {
         }
         Ok(())
     }
+}
+
+struct SummarizeFallback {
+    approx_unique: usize,
+    percentiles: Option<NumericPercentiles>,
+}
+
+fn query_summarize_fallback(
+    db: &std::sync::Arc<Database>,
+    source: &str,
+    max_scan_rows: usize,
+) -> HashMap<String, SummarizeFallback> {
+    let sql = if max_scan_rows == 0 {
+        format!("SUMMARIZE SELECT * FROM {source}")
+    } else {
+        format!("SUMMARIZE SELECT * FROM {source} LIMIT {max_scan_rows}")
+    };
+    let mut out = HashMap::new();
+    let Ok(mut stream) = db.query(&sql, &[]) else {
+        return out;
+    };
+    while let Ok(Some(batch)) = stream.next_batch() {
+        let batch = batch.compact();
+        for i in 0..batch.num_rows {
+            let row = batch.get_row(i);
+            let Some(ScalarValue::Utf8(name)) = row.first() else {
+                continue;
+            };
+            let approx_unique = match row.get(4) {
+                Some(ScalarValue::Int64(n)) if *n >= 0 => *n as usize,
+                _ => 0,
+            };
+            let f64_at = |idx| match row.get(idx) {
+                Some(ScalarValue::Float64(v)) if v.is_finite() => Some(*v),
+                _ => None,
+            };
+            let percentiles = match (f64_at(5), f64_at(7), f64_at(8), f64_at(9)) {
+                (Some(avg), Some(q25), Some(q50), Some(q75)) => Some(NumericPercentiles {
+                    avg,
+                    std: f64_at(6),
+                    q25,
+                    q50,
+                    q75,
+                }),
+                _ => None,
+            };
+            out.insert(
+                name.clone(),
+                SummarizeFallback {
+                    approx_unique,
+                    percentiles,
+                },
+            );
+        }
+    }
+    out
 }
 
 fn scan(
@@ -184,8 +442,12 @@ fn scan(
         )
     };
     let mut stream = db.query(&query, &[]).map_err(CliError::from_dataframe)?;
+    let schema_fields = stream.schema().fields.clone();
     let fields = schema_to_field_dtos(stream.schema());
-    let mut stats: Vec<_> = fields.iter().map(|_| Stats::default()).collect();
+    let mut stats: Vec<_> = schema_fields
+        .iter()
+        .map(|f| Stats::new(&f.data_type))
+        .collect();
     let mut rows = Vec::new();
     let mut row_count = 0usize;
     let mut stats_truncated = false;
@@ -210,11 +472,21 @@ fn scan(
             break;
         }
     }
+
+    let needs_summarize = stats
+        .iter()
+        .any(|s| s.distinct_overflow || s.numeric_overflow);
+    let fallback = if needs_summarize {
+        query_summarize_fallback(db, source, max_scan_rows)
+    } else {
+        HashMap::new()
+    };
+
     let mut any_value_truncated = false;
     let schema = fields
         .into_iter()
         .zip(stats)
-        .map(|(field, stat)| {
+        .map(|(field, mut stat)| {
             let min = stat.min.as_ref().map(|v| {
                 let json = scalar_to_json(v);
                 if agent_bounds {
@@ -235,12 +507,81 @@ fn scan(
                     json
                 }
             });
+            let distinct_count = if stat.distinct_overflow {
+                fallback
+                    .get(&field.name)
+                    .map_or(MAX_EXACT_DISTINCT, |f| f.approx_unique)
+            } else {
+                stat.freq.len()
+            };
+            let top_values = if !stat.distinct_overflow
+                && !stat.freq.is_empty()
+                && stat.freq.len() <= MAX_TOP_VALUES_CARDINALITY
+            {
+                let mut entries: Vec<(DistinctKey, ScalarValue, usize)> = stat
+                    .freq
+                    .drain()
+                    .map(|(k, (val, cnt))| (k, val, cnt))
+                    .collect();
+                entries.sort_by(|(k1, _, c1), (k2, _, c2)| {
+                    Reverse(*c1).cmp(&Reverse(*c2)).then_with(|| k1.cmp(k2))
+                });
+                entries.truncate(TOP_VALUES_LIMIT);
+                Some(
+                    entries
+                        .into_iter()
+                        .map(|(_, val, count)| {
+                            let json = scalar_to_json(&val);
+                            let value = if agent_bounds {
+                                let (clipped, did_clip) = truncate_agent_value(json);
+                                any_value_truncated |= did_clip;
+                                clipped
+                            } else {
+                                json
+                            };
+                            TopValue { value, count }
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            let percentiles = if stat.numeric_overflow {
+                fallback
+                    .get(&field.name)
+                    .and_then(|f| f.percentiles.as_ref())
+                    .map(|p| NumericPercentiles {
+                        avg: p.avg,
+                        std: p.std,
+                        q25: p.q25,
+                        q50: p.q50,
+                        q75: p.q75,
+                    })
+            } else {
+                stat.exact_percentiles()
+            };
+            let mut diagnostics = Vec::new();
+            if row_count > 0 && stat.nulls == row_count {
+                diagnostics.push("all_null".to_owned());
+            } else if row_count > 0 && (stat.nulls as f64 / row_count as f64) > 0.5 {
+                diagnostics.push("high_null_rate".to_owned());
+            }
+            if stat.non_nulls >= 2 && distinct_count == 1 {
+                diagnostics.push("constant".to_owned());
+            }
+            if stat.whitespace_padded {
+                diagnostics.push("whitespace_padded".to_owned());
+            }
             Column {
                 field,
                 null_count: stat.nulls,
                 null_fraction: (row_count > 0).then_some(stat.nulls as f64 / row_count as f64),
                 min,
                 max,
+                distinct_count,
+                top_values,
+                percentiles,
+                diagnostics,
             }
         })
         .collect();
@@ -263,9 +604,15 @@ fn scan(
 }
 
 pub(crate) fn reader(path: &Path) -> Option<&'static str> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let clean = lower
+        .strip_suffix(".gz")
+        .or_else(|| lower.strip_suffix(".zst"))
+        .unwrap_or(&lower);
+    match Path::new(clean).extension()?.to_str()? {
         "parquet" => Some("read_parquet"),
-        "csv" | "tsv" => Some("read_csv"),
+        "csv" => Some("read_csv"),
+        "tsv" => Some("read_tsv"),
         "json" | "jsonl" | "ndjson" => Some("read_json"),
         "goose" => Some("read_goose"),
         _ => None,
@@ -296,7 +643,7 @@ fn files(root: &Path) -> io::Result<Vec<std::path::PathBuf>> {
     Ok(paths)
 }
 
-fn uri_reader(uri: &str) -> Option<&'static str> {
+pub(crate) fn uri_reader(uri: &str) -> Option<&'static str> {
     let without_fragment = uri.split('#').next().unwrap_or(uri);
     let without_query = without_fragment
         .split('?')
@@ -305,7 +652,63 @@ fn uri_reader(uri: &str) -> Option<&'static str> {
     reader(Path::new(without_query))
 }
 
+fn format_show_sql(source: &str, sample: u32) -> String {
+    if sample == 0 {
+        format!("SUMMARIZE {source};")
+    } else {
+        format!("SUMMARIZE {source};\nFROM {source} LIMIT {sample};")
+    }
+}
+
+fn stdin_show_sql_source(input_format: Option<InputFormatArg>) -> String {
+    match input_format.and_then(stdin_sniff::StdinDataFormat::from_input_format) {
+        Some(fmt) => format!("{}('-')", fmt.reader_fn()),
+        None => "'-'".to_owned(),
+    }
+}
+
 pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
+    if args.target == "-" {
+        if args.show_sql {
+            let source = stdin_show_sql_source(args.input_format);
+            return crate::output::stdout_line(format_args!(
+                "{}",
+                format_show_sql(&source, args.sample)
+            ));
+        }
+        let format = args.format.unwrap_or(OutputFormat::Table);
+        let agent_bounds = matches!(format, OutputFormat::Agent);
+        let staged = stdin_sniff::stage_stdin_data(args.input_format, None)?;
+        let db = Database::open(":memory:", DatabaseOptions::default())
+            .map_err(CliError::from_dataframe)?;
+        let mut remaining = args.sample as usize;
+        let relation = scan(
+            &db,
+            "stdin".to_owned(),
+            &staged.source_sql,
+            &mut remaining,
+            args.max_scan_rows,
+            agent_bounds,
+        )?;
+        let report = Report {
+            version: 1,
+            target: "-".to_owned(),
+            row_count: relation.row_count,
+            relations: vec![relation],
+        };
+        let mut out = io::stdout().lock();
+        return match format {
+            OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Agent => {
+                serde_json::to_writer(&mut out, &report)
+                    .map_err(|e| CliError::from_output(e.into()))?;
+                writeln!(out)
+            }
+            _ => report.text(&mut out),
+        }
+        .map_err(CliError::from_output)
+        .map_err(Into::into);
+    }
+
     let is_remote = goose_io::is_remote_uri(&args.target) || goose_io::is_sample_uri(&args.target);
     let glob_target = if is_remote {
         args.target.split('?').next().unwrap_or(&args.target)
@@ -328,11 +731,27 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
             .try_exists()
             .map_err(|e| CliError::invalid_arg(format!("Cannot inspect target: {e}")))?
     {
+        let discovered = files(target)
+            .map_err(|e| CliError::invalid_arg(format!("Cannot list inspection target: {e}")))?;
+        if args.show_sql {
+            let mut blocks = Vec::new();
+            for file in discovered {
+                let function = reader(&file)
+                    .ok_or_else(|| CliError::invalid_arg("Unsupported inspection file format"))?;
+                let name = file
+                    .to_str()
+                    .ok_or_else(|| CliError::invalid_arg("Expected a UTF-8 path"))?;
+                let quoted = name.replace('\'', "''");
+                blocks.push(format_show_sql(
+                    &format!("{function}('{quoted}')"),
+                    args.sample,
+                ));
+            }
+            return crate::output::stdout_line(format_args!("{}", blocks.join("\n\n")));
+        }
         let db = Database::open(":memory:", DatabaseOptions::default())
             .map_err(CliError::from_dataframe)?;
-        for file in files(target)
-            .map_err(|e| CliError::invalid_arg(format!("Cannot list inspection target: {e}")))?
-        {
+        for file in discovered {
             let function = reader(&file)
                 .ok_or_else(|| CliError::invalid_arg("Unsupported inspection file format"))?;
             let name = file
@@ -354,6 +773,21 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
             )?);
         }
     } else {
+        let source = if is_remote {
+            let quoted = args.target.replace('\'', "''");
+            match uri_reader(&args.target) {
+                Some(function) => format!("{function}('{quoted}')"),
+                None => format!("'{quoted}'"),
+            }
+        } else {
+            crate::repl::quote_table(&args.target)?
+        };
+        if args.show_sql {
+            return crate::output::stdout_line(format_args!(
+                "{}",
+                format_show_sql(&source, args.sample)
+            ));
+        }
         let (workspace_loc, workspace_explicit) =
             crate::config::client::resolve_workspace_only(&args.files, args.workspace)?;
         let posture =
@@ -373,15 +807,6 @@ pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
         let mut opts = DatabaseOptions::default().with_trust_posture(posture);
         opts.workspace = spec;
         let db = Database::open(":memory:", opts).map_err(CliError::from_dataframe)?;
-        let source = if is_remote {
-            let quoted = args.target.replace('\'', "''");
-            match uri_reader(&args.target) {
-                Some(function) => format!("{function}('{quoted}')"),
-                None => format!("'{quoted}'"),
-            }
-        } else {
-            crate::repl::quote_table(&args.target)?
-        };
         let display_target = if is_remote {
             goose_io::redact_uri(&args.target)
         } else {
