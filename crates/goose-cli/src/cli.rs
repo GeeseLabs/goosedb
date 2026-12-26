@@ -253,7 +253,14 @@ where
                 2
             }
             "job" => 1,
-            "config" if raw.get(index + 1).is_some_and(|v| v == "show") => 2,
+            "config"
+                if raw
+                    .get(index + 1)
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| matches!(v, "show" | "export")) =>
+            {
+                2
+            }
             "workspace"
                 if raw
                     .get(index + 1)
@@ -562,11 +569,40 @@ pub enum FlockCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ConfigExportFormat {
+    #[default]
+    Toml,
+    Json,
+}
+
+#[derive(Debug, Default, Args)]
+pub struct ConfigExportArgs {
+    #[command(flatten)]
+    pub files: ConfigFiles,
+    /// Export format (toml or json)
+    #[arg(long, value_enum, default_value_t = ConfigExportFormat::Toml)]
+    pub format: ConfigExportFormat,
+    /// Write exported configuration to a file instead of stdout
+    #[arg(short = 'o', long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+    /// Export server configuration layer (including [server], [access], [pool], and --grant)
+    #[arg(long)]
+    pub server: bool,
+    /// Explicit location grants to validate and include in [server].grants
+    /// (repeatable, format: `<r|rw|m>:<path-or-uri>`, e.g. `rw:s3://bucket/prefix/*`)
+    #[arg(long = "grant", value_name = "GRANT")]
+    pub grants: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
     /// Show the effective SQL client settings and where they came from
     #[command(after_help = CONFIG_ORDER)]
     Show(Box<SqlOptions>),
+    /// Export effective configuration as redacted TOML or JSON (without inline secrets)
+    #[command(after_help = CONFIG_ORDER)]
+    Export(Box<ConfigExportArgs>),
 }
 
 #[derive(Debug, Default, Args)]

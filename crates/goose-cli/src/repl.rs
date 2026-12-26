@@ -615,6 +615,10 @@ impl Session {
                     }
                 }
             }
+            registry::CommandId::Config => {
+                let message = crate::config::export::dispatch_repl_config(&self.settings, value)?;
+                output.message(format_args!("{message}"))?;
+            }
             registry::CommandId::Quit => return Ok(true),
             registry::CommandId::Help => {
                 output.message(format_args!("{}", registry::help(value)?))?
