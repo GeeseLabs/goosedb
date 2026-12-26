@@ -1,0 +1,21 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Filter: (a > 1)
+│ facts: rows=0..=10, not_null=[a], bounds={a: [2, 9223372036854775807]}
+└─ Limit: skip=0, fetch=Some(10)
+   │ facts: rows=0..=10
+   └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (unchanged) -- why-not: 1 Filter(s) and 0 residual Join filter(s) already at lowest valid boundary
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+Filter: (a > 1)
+│ facts: rows=0..=10, not_null=[a], bounds={a: [2, 9223372036854775807]}
+└─ Limit: skip=0, fetch=Some(10)
+   │ facts: rows=0..=10
+   └─ TableScan: t projection=[*]

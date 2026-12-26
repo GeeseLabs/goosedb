@@ -402,7 +402,7 @@ impl SqlBinder<'_> {
         Self::bind_scan(name, schema, visible_len, alias, qualifier)
     }
 
-    fn table_sample(
+    pub(in crate::binder) fn table_sample(
         &mut self,
         input: LogicalPlan,
         sample: &ast::TableSample,

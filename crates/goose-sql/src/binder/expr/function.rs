@@ -69,7 +69,8 @@ impl SqlBinder<'_> {
     ) -> exn::Result<UntypedExpr, SqlError> {
         let fname = object_name_str(&func.name).to_ascii_uppercase();
         let count_if = fname == "COUNT_IF";
-        let aggregate = if count_if {
+        let count_distinct = fname == "COUNT_DISTINCT";
+        let aggregate = if count_if || count_distinct {
             Some(AggFunc::Count)
         } else {
             FuncRegistry::get()
@@ -105,7 +106,7 @@ impl SqlBinder<'_> {
         let mut clause_order_by: Option<&[ast::OrderByExpr]> = None;
         let mut clause_limit: Option<&SqlExpr> = None;
         let mut clause_null_treatment: Option<ast::NullTreatment> = None;
-        let (args_list, distinct) = match &func.args {
+        let (args_list, mut distinct) = match &func.args {
             FunctionArguments::None => (&[][..], false),
             FunctionArguments::List(al) => {
                 for clause in &al.clauses {
@@ -151,6 +152,11 @@ impl SqlBinder<'_> {
                         }
                     }
                 }
+                if count_distinct && al.duplicate_treatment.is_some() {
+                    exn::bail!(SqlError::invalid_sql(
+                        "COUNT_DISTINCT does not accept ALL or DISTINCT"
+                    ));
+                }
                 if al.duplicate_treatment.is_some() && aggregate.is_none() {
                     exn::bail!(SqlError::invalid_sql(format!(
                         "ALL/DISTINCT on scalar function {fname} is not supported"
@@ -162,6 +168,14 @@ impl SqlBinder<'_> {
                 )
             }
         };
+        if count_distinct {
+            if args_list.len() != 1
+                || matches!(args_list, [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)])
+            {
+                exn::bail!(SqlError::invalid_sql("COUNT_DISTINCT expects one argument"));
+            }
+            distinct = true;
+        }
         let null_treatment = match (clause_null_treatment, func.null_treatment.clone()) {
             (Some(_), Some(_)) => {
                 exn::bail!(SqlError::invalid_sql(format!(
@@ -375,10 +389,11 @@ impl SqlBinder<'_> {
             .map(|desc| desc.func)
             .ok_or_else(|| SqlError::invalid_sql(format!("Unsupported window function {fname}")))?;
         let args = if kind == WindowFunc::Count
-            && matches!(
-                input.args,
-                [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
-            ) {
+            && (input.args.is_empty()
+                || matches!(
+                    input.args,
+                    [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
+                )) {
             Vec::new()
         } else {
             let args = self.lower_fn_args(input.args, ctx.scope, ctx.aliases)?;
@@ -472,17 +487,20 @@ impl SqlBinder<'_> {
         mods: AggregateModifiers<'_>,
         ctx: BindContext<'_>,
     ) -> exn::Result<UntypedExpr, SqlError> {
-        if kind == AggFunc::Count && input.args.is_empty() {
-            exn::bail!(SqlError::invalid_sql("COUNT expects one argument or *"));
-        }
         let mut args = if kind == AggFunc::Count
             && !input.distinct
-            && matches!(
-                input.args,
-                [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
-            ) {
+            && (input.args.is_empty()
+                || matches!(
+                    input.args,
+                    [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]
+                )) {
             Vec::new()
         } else {
+            if kind == AggFunc::Count && input.args.is_empty() {
+                exn::bail!(SqlError::invalid_sql(
+                    "COUNT(DISTINCT ...) expects one argument"
+                ));
+            }
             self.lower_fn_args(input.args, ctx.scope, ctx.aliases)?
         };
         let mut order_by = Vec::new();

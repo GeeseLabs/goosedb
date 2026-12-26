@@ -44,6 +44,8 @@ use crate::syntax::ast::OrderByExpr;
 use crate::syntax::ast::PivotValueSource;
 use crate::syntax::ast::Query;
 use crate::syntax::ast::QueryModifiers;
+use crate::syntax::ast::ScopeClause;
+use crate::syntax::ast::ScopeGroupBy;
 use crate::syntax::ast::SelectItem;
 use crate::syntax::ast::SetExpr;
 use crate::syntax::ast::Statement;
@@ -620,22 +622,18 @@ impl SourceCollector<'_> {
                 return self.set(right);
             }
             SetExpr::Values(rows) => return self.rows(rows),
+            SetExpr::ScopePipeline { source, clauses } => {
+                self.set(source);
+                for clause in clauses {
+                    self.scope_clause(clause);
+                }
+                return;
+            }
         };
         for t in &s.from {
             self.join(t);
         }
-        for item in &s.projection {
-            match item {
-                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                    self.expr(e)
-                }
-                SelectItem::Wildcard(w) | SelectItem::QualifiedWildcard(_, w) => {
-                    for rep in &w.opt_replace {
-                        self.expr(&rep.expr);
-                    }
-                }
-            }
-        }
+        self.select_items(&s.projection);
         if let Some(Distinct::On(exprs)) = &s.distinct {
             self.exprs(exprs);
         }
@@ -647,6 +645,109 @@ impl SourceCollector<'_> {
         }
         for w in &s.named_window {
             self.window(&w.1);
+        }
+    }
+
+    fn select_items(&mut self, items: &[SelectItem]) {
+        for item in items {
+            match item {
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                    self.expr(e)
+                }
+                SelectItem::Wildcard(w) | SelectItem::QualifiedWildcard(_, w) => {
+                    for rep in &w.opt_replace {
+                        self.expr(&rep.expr);
+                    }
+                }
+            }
+        }
+    }
+
+    fn scope_clause(&mut self, clause: &ScopeClause) {
+        match clause {
+            ScopeClause::Select {
+                distinct,
+                projection,
+                ..
+            } => {
+                self.select_items(projection);
+                if let Some(Distinct::On(exprs)) = distinct {
+                    self.exprs(exprs);
+                }
+            }
+            ScopeClause::Where { predicate, .. } => self.expr(predicate),
+            ScopeClause::Join { join, .. } => {
+                self.factor(&join.relation);
+                match &join.join_operator {
+                    JoinOperator::Cross => {}
+                    JoinOperator::Regular {
+                        constraint: JoinConstraint::On(e),
+                        ..
+                    } => self.expr(e),
+                    JoinOperator::Regular { .. } => {}
+                    JoinOperator::AsOf {
+                        match_condition,
+                        on,
+                        ..
+                    } => {
+                        self.optional(match_condition);
+                        self.optional(on);
+                    }
+                }
+            }
+            ScopeClause::Aggregate {
+                group_by,
+                within_group,
+                aggregates,
+                ..
+            } => {
+                match group_by {
+                    ScopeGroupBy::None | ScopeGroupBy::All => {}
+                    ScopeGroupBy::Items(items) => {
+                        for item in items {
+                            self.expr(&item.expr);
+                        }
+                    }
+                    ScopeGroupBy::LegacyExprs(exprs) => self.exprs(exprs),
+                }
+                self.order(within_group);
+                self.select_items(aggregates);
+            }
+            ScopeClause::Window {
+                partition_by,
+                within_group,
+                windows,
+                ..
+            } => {
+                self.exprs(partition_by);
+                self.order(within_group);
+                self.select_items(windows);
+            }
+            ScopeClause::Distinct { .. } | ScopeClause::Summarize { .. } => {}
+            ScopeClause::DistinctOn { keys, by, .. } => {
+                self.exprs(keys);
+                self.order(by);
+            }
+            ScopeClause::OrderBy { order_by, .. } => {
+                if let OrderBy::Expressions(order) = order_by {
+                    self.order(order);
+                }
+            }
+            ScopeClause::Limit {
+                limit_clause,
+                fetch,
+                ..
+            } => {
+                if let Some(l) = limit_clause {
+                    self.optional(&l.limit);
+                    self.optional(&l.offset);
+                }
+                if let Some(f) = fetch {
+                    self.optional(&f.quantity);
+                }
+            }
+            ScopeClause::Sample { sample, .. } => self.expr(&sample.quantity.value),
+            ScopeClause::SetOp { right, .. } => self.query(right),
         }
     }
 

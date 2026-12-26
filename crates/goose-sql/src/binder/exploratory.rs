@@ -562,7 +562,7 @@ fn summary_agg(func: AggFunc, args: Vec<Expr>, data_type: DataType, label: &str)
     )
 }
 
-fn summarize(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError> {
+pub(super) fn summarize(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError> {
     let columns = input.schema();
     let defs = [
         ("column_name", DataType::Utf8, false),

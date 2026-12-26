@@ -14,6 +14,7 @@
 
 mod cte;
 mod order;
+mod pipe;
 mod recursive_cte;
 mod set_operation;
 mod transform;
@@ -215,6 +216,9 @@ impl SqlBinder<'_> {
             SetExpr::Query(q) => self.bind_query_with_sites(q, sites),
             SetExpr::SetOperation { .. } => self.bind_set_operation(set_expr, sites),
             SetExpr::Values(values) => self.bind_values(values, sites),
+            SetExpr::ScopePipeline { source, clauses } => {
+                self.bind_scope_pipeline(source, clauses, sites)
+            }
         }
     }
 
@@ -349,7 +353,9 @@ impl SqlBinder<'_> {
         let previous_specials = self
             .specials
             .replace(super::expr::SelectSpecials::default());
+        let previous_pipeline = std::mem::replace(&mut self.in_scope_pipeline, false);
         let bound = self.bind_select_clauses_with_order(select, order_by, distinct, source, sites);
+        self.in_scope_pipeline = previous_pipeline;
         self.named_windows = previous;
         self.specials.replace(previous_specials);
         bound
@@ -361,10 +367,16 @@ impl SqlBinder<'_> {
         order_by: Option<&ast::OrderBy>,
         distinct: SelectDistinct<'_>,
         (mut plan, mut from_scope): BoundSelect,
-        sites: OutputSites<'_>,
+        mut sites: OutputSites<'_>,
     ) -> exn::Result<BoundSelect, SqlError> {
-        let (mut proj_exprs, mut aliases) =
-            self.bind_select_projection(&select.projection, &from_scope, sites)?;
+        let implicit_group_projection = select.projection.is_empty()
+            && matches!(&select.group_by, ast::GroupByExpr::Expressions(keys) if !keys.is_empty());
+
+        let (mut proj_exprs, mut aliases) = if implicit_group_projection {
+            (Vec::new(), SelectAliases::new())
+        } else {
+            self.bind_select_projection(&select.projection, &from_scope, sites.as_deref_mut())?
+        };
 
         if let Some(selection) = &select.selection {
             plan = self
@@ -381,6 +393,28 @@ impl SqlBinder<'_> {
             &proj_exprs,
             &aliases,
         )?;
+        if implicit_group_projection {
+            if grouping.exprs.is_empty() {
+                exn::bail!(SqlError::invalid_sql(
+                    "GROUP BY without grouping keys requires a SELECT clause"
+                ));
+            }
+            for expr in &grouping.exprs {
+                let name = match expr {
+                    Expr::Column { id, .. } => from_scope
+                        .cols
+                        .iter()
+                        .find(|col| col.id == *id)
+                        .map(|col| col.orig_name.clone())
+                        .unwrap_or_else(|| expr.output_name().to_owned()),
+                    _ => expr.output_name().to_owned(),
+                };
+                proj_exprs.push(NamedExpr::with_name(expr.clone(), name));
+            }
+            if let Some(sites) = sites {
+                sites.resize(proj_exprs.len(), OutputSite::default());
+            }
+        }
         let from_schema = plan.schema();
         let order = self.plan_select_order(
             order_by,
@@ -437,7 +471,10 @@ impl SqlBinder<'_> {
                 plan,
                 grouping,
                 proj_exprs,
-                select,
+                (
+                    select.having.as_ref().and_then(|e| e.span),
+                    select.qualify.as_ref().and_then(|e| e.span),
+                ),
                 (bound_having, bound_qualify),
                 order.visible_len,
                 &mut self.specials.borrow_mut(),
@@ -721,12 +758,23 @@ fn validate_select_clauses(
                 .with_span(having_span)
         );
     }
-    for (expr, span) in proj_exprs
-        .iter()
-        .map(|p| (&p.expr, p.span))
-        .chain(bound_having.as_ref().map(|e| (e, having_span)))
-        .chain(bound_qualify.as_ref().map(|e| (e, qualify_span)))
-    {
+    validate_expr_specials(
+        proj_exprs
+            .iter()
+            .map(|p| (&p.expr, p.span))
+            .chain(bound_having.as_ref().map(|e| (e, having_span)))
+            .chain(bound_qualify.as_ref().map(|e| (e, qualify_span))),
+        grouping,
+        specials,
+    )
+}
+
+fn validate_expr_specials<'a>(
+    items: impl IntoIterator<Item = (&'a Expr, Option<goose_parser::SourceSpan>)>,
+    grouping: &Grouping,
+    specials: &super::expr::SelectSpecials,
+) -> exn::Result<(), SqlError> {
+    for (expr, span) in items {
         // FILTER and ORDER BY evaluate per input row, like the arguments.
         let mut inputs = Vec::new();
         fn collect_agg_inputs<'a>(root: &'a Expr, inputs: &mut Vec<&'a Expr>) {

@@ -477,7 +477,10 @@ pub(super) fn build_aggregate_plan(
     mut plan: LogicalPlan,
     grouping: Grouping,
     proj_exprs: Vec<NamedExpr>,
-    select: &ast::Select,
+    clause_spans: (
+        Option<goose_parser::SourceSpan>,
+        Option<goose_parser::SourceSpan>,
+    ),
     (bound_having, bound_qualify): (Option<Expr>, Option<Expr>),
     visible_len: usize,
     specials: &mut SelectSpecials,
@@ -549,11 +552,11 @@ pub(super) fn build_aggregate_plan(
     let having = rewritten_having
         .map(|h| resolve(h, "HAVING"))
         .transpose()
-        .map_err(|err| SqlError::at_span(err, select.having.as_ref().and_then(|e| e.span)))?;
+        .map_err(|err| SqlError::at_span(err, clause_spans.0))?;
     let qualify = rewritten_qualify
         .map(|q| resolve(q, "QUALIFY"))
         .transpose()
-        .map_err(|err| SqlError::at_span(err, select.qualify.as_ref().and_then(|e| e.span)))?;
+        .map_err(|err| SqlError::at_span(err, clause_spans.1))?;
 
     let mut final_projs = Vec::with_capacity(rewritten_projs.len());
     for (idx, rp) in rewritten_projs.into_iter().enumerate() {

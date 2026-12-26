@@ -15,6 +15,7 @@
 //! SQL keyword/function vocabularies, lightweight lexical tokenizer, and bracket matching.
 
 pub(crate) const KEYWORDS: &[&str] = &[
+    "AGGREGATE",
     "ALTER",
     "ANALYZE",
     "AND",
@@ -72,9 +73,11 @@ pub(crate) const KEYWORDS: &[&str] = &[
     "OVER",
     "PARTITION",
     "QUALIFY",
+    "RENAME",
     "REPLACE",
     "RIGHT",
     "ROWS",
+    "SAMPLE",
     "SELECT",
     "SET",
     "SHOW",
@@ -94,6 +97,7 @@ pub(crate) const KEYWORDS: &[&str] = &[
     "WHERE",
     "WINDOW",
     "WITH",
+    "WITHIN",
 ];
 
 pub(crate) const FUNCTIONS: &[&str] = &[
@@ -114,6 +118,7 @@ pub(crate) const FUNCTIONS: &[&str] = &[
     "CONCAT_WS",
     "CONTAINS",
     "COUNT",
+    "COUNT_DISTINCT",
     "CURRENT_DATE",
     "CURRENT_TIMESTAMP",
     "DATEADD",

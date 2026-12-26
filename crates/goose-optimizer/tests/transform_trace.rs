@@ -2644,3 +2644,97 @@ fn unused_sum_preserves_accumulation_errors() {
         insta::assert_snapshot!(name, result.render_trace(&options));
     }
 }
+
+#[test]
+fn positive_scope_pipeline_select_where_pushdown_trace_snapshot() {
+    // Models `FROM t SELECT b, a WHERE a > 1`: pipeline SELECT projects [b, a] before WHERE a > 1.
+    // PredicatePushdown + ProjectionPruning push the filter into the scan and prune unused `c`.
+    let scan = bound_scan(
+        "t",
+        &[
+            (1, "a", DataType::Int64, true),
+            (2, "b", DataType::Int64, true),
+            (3, "c", DataType::Int64, true),
+        ],
+    );
+    let a = col_ref(scan.schema().field(0));
+    let b = col_ref(scan.schema().field(1));
+    let proj_schema = Schema::new(vec![
+        scan.schema().field(1).clone(),
+        scan.schema().field(0).clone(),
+    ]);
+    let plan = LogicalPlan::Filter {
+        predicate: a.gt(lit(1_i64)),
+        input: Box::new(LogicalPlan::Project {
+            input: Box::new(scan),
+            exprs: vec![b, col_with_id(ColumnId(1), None, "a", DataType::Int64)],
+            schema: proj_schema,
+        }),
+    };
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::with_rules(
+        vec![
+            Box::new(PredicatePushdown),
+            Box::new(ProjectionPruning::new()),
+        ],
+        2,
+    )
+    .optimize_with_trace_options(plan, None, &options)
+    .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let rendered = result.render_trace(&options);
+    assert!(
+        rendered.contains("PredicatePushdown (APPLIED) [verify: ok]"),
+        "expected PredicatePushdown to fire:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("ProjectionPruning (APPLIED) [verify: ok]"),
+        "expected ProjectionPruning to fire:\n{rendered}"
+    );
+    insta::assert_snapshot!("positive_scope_pipeline_select_where_pushdown", rendered);
+}
+
+#[test]
+fn negative_guard_scope_pipeline_limit_blocks_filter_pushdown_why_not() {
+    // Models `FROM t LIMIT 10 WHERE a > 1`: LIMIT is a row-slicing barrier that blocks filter
+    // pushdown.
+    let scan = bound_scan(
+        "t",
+        &[
+            (1, "a", DataType::Int64, true),
+            (2, "b", DataType::Int64, true),
+            (3, "c", DataType::Int64, true),
+        ],
+    );
+    let a = col_ref(scan.schema().field(0));
+    let plan = LogicalPlan::Filter {
+        predicate: a.gt(lit(1_i64)),
+        input: Box::new(LogicalPlan::Limit {
+            input: Box::new(scan),
+            skip: 0,
+            fetch: Some(10),
+        }),
+    };
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("PredicatePushdown");
+    let result = Optimizer::with_rules(vec![Box::new(PredicatePushdown)], 1)
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    assert!(
+        !result.trace.iter().any(|pass| pass.changed),
+        "PredicatePushdown must not cross LIMIT"
+    );
+    let rendered = result.render_trace(&options);
+    assert!(
+        rendered.contains("PredicatePushdown (unchanged) -- why-not:"),
+        "expected why-not diagnostic:\n{rendered}"
+    );
+    insta::assert_snapshot!(
+        "negative_guard_scope_pipeline_limit_blocks_filter_pushdown_why_not",
+        rendered
+    );
+}

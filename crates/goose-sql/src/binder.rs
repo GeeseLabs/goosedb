@@ -501,6 +501,7 @@ pub struct SqlBinder<'a> {
     statement_time: std::rc::Rc<std::cell::Cell<Option<i64>>>,
     folded_relation: std::rc::Rc<std::cell::Cell<bool>>,
     insert_csv_hint: Option<InsertCsvHint>,
+    in_scope_pipeline: bool,
 }
 
 impl<'a> SqlBinder<'a> {
@@ -518,6 +519,7 @@ impl<'a> SqlBinder<'a> {
             statement_time: Default::default(),
             folded_relation: Default::default(),
             insert_csv_hint: None,
+            in_scope_pipeline: false,
         }
     }
 
@@ -586,6 +588,7 @@ impl<'a> SqlBinder<'a> {
             statement_time: std::rc::Rc::clone(&self.statement_time),
             folded_relation: self.folded_relation.clone(),
             insert_csv_hint: None,
+            in_scope_pipeline: self.in_scope_pipeline,
         }
     }
 

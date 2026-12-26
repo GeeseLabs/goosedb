@@ -108,7 +108,17 @@ fn explain(i: Grammar<'_>) -> Parsed<'_, Statement> {
 fn statement_body(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let exploratory = exploratory::statement;
     let select =
-        rule! {&(#query_start | "(") ~ ^#query}.map(|(_, q)| Statement::Query(Box::new(q)));
+        rule! {&(#query_start | "(") ~ ^#query ~ #postfix_insert?}.map(|(_, q, ins)| match ins {
+            Some((table, columns)) => Statement::Insert {
+                options: Vec::new(),
+                table,
+                columns,
+                by_name: false,
+                source: Box::new(q),
+                overwrite: false,
+            },
+            None => Statement::Query(Box::new(q)),
+        });
     let catalog = catalog::command.map(|cmd| Statement::Catalog(Box::new(cmd)));
     let (create, copy, call) = (storage::create, storage::copy, storage::call);
     let (create_schema, drop_schema, alter) =
@@ -168,11 +178,18 @@ fn names(i: Grammar<'_>) -> Parsed<'_, Vec<ObjectName>> {
     comma1(name, true)(i)
 }
 
+fn postfix_insert(i: Grammar<'_>) -> Parsed<'_, (ObjectName, Vec<ObjectName>)> {
+    let columns = rule! { "(" ~ ^#names ~ ^")" }.map(|(_, cols, _)| cols);
+    rule! { "INSERT" ~ "INTO" ~ "TABLE"? ~ ^#name ~ #columns? }
+        .map(|(_, _, _, table, columns)| (table, columns.unwrap_or_default()))
+        .parse(i)
+}
+
 fn insert(i: Grammar<'_>) -> Parsed<'_, Statement> {
     // A parenthesized query starts the source, whereas a name starts the optional column list.
-    let query_start = rule! { "WITH" | "SELECT" | "VALUES" | "(" };
+    let source_start = rule! { #query_start | "(" };
     let columns =
-        rule! { "(" ~ !#query_start ~ #names ~ ^")" }.map(|(_, _, names, _)| (names, false));
+        rule! { "(" ~ !#source_start ~ #names ~ ^")" }.map(|(_, _, names, _)| (names, false));
     let by_name = rule! { "BY" ~ ^"NAME" }.map(|_| (Vec::new(), true));
     let target_cols = rule! { #by_name | #columns };
     let options = storage::options;

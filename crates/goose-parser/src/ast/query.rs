@@ -62,17 +62,112 @@ pub enum SetExpr {
         op: SetOperator,
         set_quantifier: SetQuantifier,
     },
+    ScopePipeline {
+        source: Box<SetExpr>,
+        clauses: Vec<ScopeClause>,
+    },
 }
-// A chain of set operators builds a left-deep tree; release it without recursion.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupByItem {
+    pub expr: Expr,
+    pub alias: Option<Ident>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScopeGroupBy {
+    None,
+    All,
+    Items(Vec<GroupByItem>),
+    LegacyExprs(Vec<Expr>),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScopeClause {
+    Select {
+        distinct: Option<Distinct>,
+        projection: Vec<SelectItem>,
+        span: SourceSpan,
+    },
+    Where {
+        predicate: Expr,
+        span: SourceSpan,
+    },
+    Join {
+        join: Join,
+        span: SourceSpan,
+    },
+    Aggregate {
+        group_by: ScopeGroupBy,
+        within_group: Vec<OrderByExpr>,
+        aggregates: Vec<SelectItem>,
+        span: SourceSpan,
+    },
+    Window {
+        partition_by: Vec<Expr>,
+        within_group: Vec<OrderByExpr>,
+        windows: Vec<SelectItem>,
+        span: SourceSpan,
+    },
+    Distinct {
+        span: SourceSpan,
+    },
+    DistinctOn {
+        keys: Vec<Expr>,
+        by: Vec<OrderByExpr>,
+        span: SourceSpan,
+    },
+    OrderBy {
+        order_by: OrderBy,
+        span: SourceSpan,
+    },
+    Limit {
+        limit_clause: Option<LimitClause>,
+        fetch: Option<FetchClause>,
+        span: SourceSpan,
+    },
+    Sample {
+        sample: TableSample,
+        span: SourceSpan,
+    },
+    SetOp {
+        op: SetOperator,
+        quantifier: SetQuantifier,
+        right: Box<Query>,
+        span: SourceSpan,
+    },
+    Summarize {
+        span: SourceSpan,
+    },
+}
+// A chain of set operators or nested pipelines can build a deep tree; release without recursion.
 impl Drop for SetExpr {
     fn drop(&mut self) {
         let mut pending = Vec::new();
-        let detach = |node: &mut SetExpr, pending: &mut Vec<SetExpr>| {
-            if let SetExpr::SetOperation { left, right, .. } = node {
+        let detach = |node: &mut SetExpr, pending: &mut Vec<SetExpr>| match node {
+            SetExpr::SetOperation { left, right, .. } => {
                 for child in [left, right] {
                     pending.push(std::mem::replace(&mut **child, SetExpr::Values(Vec::new())));
                 }
             }
+            SetExpr::Query(query) => {
+                pending.push(std::mem::replace(
+                    &mut *query.body,
+                    SetExpr::Values(Vec::new()),
+                ));
+            }
+            SetExpr::ScopePipeline { source, clauses } => {
+                pending.push(std::mem::replace(
+                    &mut **source,
+                    SetExpr::Values(Vec::new()),
+                ));
+                for clause in clauses.iter_mut() {
+                    if let ScopeClause::SetOp { right, .. } = clause {
+                        pending.push(std::mem::replace(
+                            &mut *right.body,
+                            SetExpr::Values(Vec::new()),
+                        ));
+                    }
+                }
+            }
+            SetExpr::Select(_) | SetExpr::Values(_) => {}
         };
         detach(self, &mut pending);
         while let Some(mut node) = pending.pop() {

@@ -304,7 +304,39 @@ impl SqlBinder<'_> {
                 "An INTERVAL value requires temporal arithmetic, a bucket width or a series step"
             )),
             ExprKind::Nested(inner) => self.lower_expr(inner, scope, aliases),
-            ExprKind::Value(val_span) => bind_value_untyped(self, &val_span.value),
+            ExprKind::Value(val_span) => {
+                if let Value::Placeholder(token) = &val_span.value
+                    && self.in_scope_pipeline
+                    && self.params.is_none_or(|p| p.is_empty())
+                    && let Some(digits) = token.strip_prefix('$')
+                    && !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    let idx = digits.parse::<usize>().map_err(|_| {
+                        SqlError::invalid_sql(format!(
+                            "Invalid positional column reference '{token}'"
+                        ))
+                    })?;
+                    let visible: Vec<_> = scope
+                        .cols
+                        .iter()
+                        .filter(|c| !c.hidden && !c.qualified_only)
+                        .collect();
+                    let col = visible.get(idx).ok_or_else(|| {
+                        SqlError::column_not_found(format!(
+                            "Positional column '{token}' is out of range (relation has {} column{})",
+                            visible.len(),
+                            if visible.len() == 1 { "" } else { "s" }
+                        ))
+                    })?;
+                    return Ok(UntypedExpr::Column {
+                        id: col.id,
+                        qualifier: None,
+                        name: col.ir_name.clone(),
+                    });
+                }
+                bind_value_untyped(self, &val_span.value)
+            }
             ExprKind::TypedString(ts) => bind_typed_string(ts),
             ExprKind::Trim {
                 expr,

@@ -12,10 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use api::cli::OutputFormat;
+use api::repl::ReplSettings;
 use api::repl::helper::*;
+use api::sql::LocalSql;
 use api::tui::Theme;
+use api::tui::WorkbenchApp;
 use api::tui::highlight_sql_line;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
 use goose_cli::test_utils as api;
+use goose_dataframe::Database;
 
 #[test]
 fn validator_keeps_multiline_sql_until_all_statements_are_complete() {
@@ -399,4 +407,163 @@ fn hierarchical_completion_expands_level_by_level_instead_of_flattening() {
     assert_eq!(set_keys.len(), 1);
     assert_eq!(set_keys[0].replacement, "format");
     assert!(set_keys[0].expandable);
+}
+
+#[test]
+fn scope_pipeline_completion_tracks_columns_and_highlights_keywords() {
+    let catalog = CatalogSnapshot::new(
+        vec!["lake".to_owned()],
+        [(
+            "lake.orders".to_owned(),
+            vec![
+                "order_id".to_owned(),
+                "status".to_owned(),
+                "total_price".to_owned(),
+            ],
+        )],
+    );
+
+    // After a leading-FROM table, ScopeQL stage keywords are offered.
+    let stage_cands = replacements(&catalog, "FROM lake.orders ");
+    for kw in [
+        "WHERE",
+        "SELECT",
+        "GROUP BY",
+        "AGGREGATE",
+        "WINDOW",
+        "DISTINCT ON",
+        "SAMPLE",
+        "SUMMARIZE",
+        "INSERT INTO",
+    ] {
+        assert!(
+            stage_cands.iter().any(|c| c == kw),
+            "expected `{kw}` in {stage_cands:?}"
+        );
+    }
+
+    // Completed SELECT replaces active columns and excludes dropped columns.
+    let after_select = replacements(
+        &catalog,
+        "FROM lake.orders SELECT order_id, total_price * 2 AS doubled WHERE ",
+    );
+    assert!(
+        after_select.iter().any(|c| c == "order_id"),
+        "{after_select:?}"
+    );
+    assert!(
+        after_select.iter().any(|c| c == "doubled"),
+        "{after_select:?}"
+    );
+    assert!(
+        !after_select.iter().any(|c| c == "status"),
+        "dropped column `status` should not be prioritized: {after_select:?}"
+    );
+    assert!(
+        !replacements(&catalog, "FROM lake.orders SELECT order_id WHERE sta")
+            .iter()
+            .any(|c| c == "status")
+    );
+
+    // Wildcard EXCLUDE and RENAME update the tracked pipeline columns.
+    let after_wildcard = replacements(
+        &catalog,
+        "FROM lake.orders SELECT * EXCLUDE (status) RENAME (total_price AS amount) WHERE ",
+    );
+    assert!(
+        after_wildcard.iter().any(|c| c == "amount"),
+        "{after_wildcard:?}"
+    );
+    assert!(
+        after_wildcard.iter().any(|c| c == "order_id"),
+        "{after_wildcard:?}"
+    );
+    assert!(
+        !after_wildcard.iter().any(|c| c == "status"),
+        "{after_wildcard:?}"
+    );
+    assert!(
+        !after_wildcard.iter().any(|c| c == "total_price"),
+        "{after_wildcard:?}"
+    );
+
+    // GROUP BY + AGGREGATE exposes group keys + aggregate aliases.
+    let after_agg = replacements(
+        &catalog,
+        "FROM lake.orders GROUP BY status AGGREGATE count() AS cnt WHERE ",
+    );
+    assert!(after_agg.iter().any(|c| c == "status"), "{after_agg:?}");
+    assert!(after_agg.iter().any(|c| c == "cnt"), "{after_agg:?}");
+    assert!(!after_agg.iter().any(|c| c == "order_id"), "{after_agg:?}");
+
+    // WINDOW preserves existing columns and appends window aliases.
+    let after_win = replacements(
+        &catalog,
+        "FROM lake.orders GROUP BY status WITHIN GROUP ORDER BY order_id WINDOW row_number() AS rn WHERE ",
+    );
+    assert!(after_win.iter().any(|c| c == "order_id"), "{after_win:?}");
+    assert!(after_win.iter().any(|c| c == "rn"), "{after_win:?}");
+
+    // Syntax highlighting recognizes ScopeQL keywords and COUNT_DISTINCT.
+    let dark = Theme::studio_dark();
+    let sql = "FROM orders SAMPLE 10 PERCENT GROUP BY status WITHIN GROUP ORDER BY id AGGREGATE COUNT_DISTINCT(id)";
+    let spans = highlight_sql_line(sql, 0, None, 0, 140, dark);
+    for kw in ["SAMPLE", "WITHIN", "AGGREGATE"] {
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == kw && s.style.fg == Some(dark.syn_kw)),
+            "expected `{kw}` to be highlighted as keyword in {spans:?}"
+        );
+    }
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.content == "COUNT_DISTINCT" && s.style.fg == Some(dark.syn_fn)),
+        "expected COUNT_DISTINCT to be highlighted as function in {spans:?}"
+    );
+
+    // TUI editor auto-triggers completion after ScopeQL pipeline clauses (`GROUP BY `, `AGGREGATE
+    // `).
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let local = LocalSql::new(&db).unwrap();
+    let snapshot = local.catalog_snapshot();
+    let mut settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    settings.editor.history_file = None;
+    let mut app = WorkbenchApp::new(
+        "local:memory/default".to_owned(),
+        "local".to_owned(),
+        vec!["sample".to_owned()],
+        snapshot,
+        settings,
+        None,
+    );
+    app.handle_paste("FROM sample.tpch.nation GROUP BY");
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 10);
+    let popup = app
+        .editor
+        .completion
+        .as_ref()
+        .expect("GROUP BY <space> should auto-trigger ScopeQL column completion");
+    assert!(
+        popup.items.iter().any(|c| c.replacement == "n_nationkey"),
+        "{:?}",
+        popup.items
+    );
+    app.editor.clear();
+    app.handle_paste("FROM sample.tpch.nation AGGREGATE");
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), 20);
+    let agg_popup = app
+        .editor
+        .completion
+        .as_ref()
+        .expect("AGGREGATE <space> should auto-trigger aggregate function completion");
+    assert!(
+        agg_popup
+            .items
+            .iter()
+            .any(|c| c.replacement == "COUNT_DISTINCT"),
+        "{:?}",
+        agg_popup.items
+    );
 }

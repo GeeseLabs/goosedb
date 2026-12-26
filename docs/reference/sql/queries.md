@@ -2,7 +2,7 @@
 
 GooseDB implements a declarative analytical SQL query grammar including leading-`FROM` queries, projection wildcard modifiers, streaming `ASOF JOIN`, `GROUP BY ALL`, `WINDOW` / `QUALIFY`, `PIVOT` / `UNPIVOT`, `UNNEST`, CTEs, and correlated subqueries. For built-in scalar, aggregate, window, and table functions, see [Functions Reference](./functions.md).
 
-**Quick Jump:** [Leading `FROM` & Wildcards](#select-leading-from-wildcard-modifiers) · [Patterns & Slicing](#pattern-matching-subscripting-slicing) · [Joins & `ASOF JOIN`](#joins-asof-join) · [Iceberg Time Travel](#iceberg-time-travel) · [Grouping & Ordering](#grouping-rollups-ordering) · [`WINDOW` & `QUALIFY`](#window-qualify) · [`PIVOT` / `UNPIVOT`](#pivot-unpivot)
+**Quick Jump:** [Leading `FROM` & Wildcards](#select-leading-from-wildcard-modifiers) · [ScopeQL Pipelines](#scopeql-pipelines) · [Patterns & Slicing](#pattern-matching-subscripting-slicing) · [Joins & `ASOF JOIN`](#joins-asof-join) · [Iceberg Time Travel](#iceberg-time-travel) · [Grouping & Ordering](#grouping-rollups-ordering) · [`WINDOW` & `QUALIFY`](#window-qualify) · [`PIVOT` / `UNPIVOT`](#pivot-unpivot)
 
 ## `SELECT`, Leading `FROM` & Wildcard Modifiers
 
@@ -31,6 +31,38 @@ SELECT id, COLUMNS('^cpu_') REPLACE (cpu_user / 100.0 AS cpu_user) FROM metrics;
 - The pattern matches anywhere in the name and ignores case. Anchor it with `^` and `$`, or start it with `(?-i)` to match case.
 - `COLUMNS` must be a whole `SELECT` item. It cannot be aliased or nested in an expression such as `SUM(COLUMNS('x'))`.
 - A pattern that is invalid or matches no column is an error.
+
+## ScopeQL Pipelines
+
+Queries starting with `FROM`, `VALUES`, or a parenthesized query can chain clauses in evaluation order without a pipe delimiter. Each clause consumes the relation produced by the previous clause, and clauses may be repeated or composed in any order:
+
+```sql
+FROM app_events
+WHERE time >= TIMESTAMP '2026-10-01 00:00:00'
+  AND time < TIMESTAMP '2026-10-02 00:00:00'
+GROUP BY service
+AGGREGATE COUNT() AS events, COUNT_DISTINCT(user_id) AS users
+WHERE events >= 10
+ORDER BY events DESC
+LIMIT 20;
+```
+
+| Clause | Behavior |
+| --- | --- |
+| `WHERE <predicate>` | Filters rows against the current pipeline schema, retaining existing column qualifiers. |
+| `SELECT [DISTINCT] <items>` | Replaces the current schema with `<items>`. Supports `*`, `* EXCLUDE (...)`, `* REPLACE (...)`, `* RENAME (...)`, and `SELECT *, expr AS alias` to append computed columns. |
+| `[GROUP BY <expr> [AS <alias>], ...] [WITHIN GROUP ORDER BY <sort>, ...] AGGREGATE <items>` | Groups and aggregates rows, outputting `[group keys..., aggregate items...]`. Supports 0-argument `COUNT()`, `COUNT_DISTINCT(expr)`, and `ROLLUP` / `CUBE` / `GROUPING SETS`. Standalone `GROUP BY <keys>` without `AGGREGATE` outputs distinct grouping keys. |
+| `[GROUP BY <expr>, ...] [WITHIN GROUP ORDER BY <sort>, ...] WINDOW <items>` | Appends window columns (`ROW_NUMBER()`, `RANK()`, `LAG(...)`, `SUM(...)`, etc.) to the current schema without dropping existing columns. `ROW_NUMBER()` is 1-based. |
+| `DISTINCT` / `DISTINCT ON <k1>, ... [BY <sort>, ...]` | Deduplicates rows across all columns, or keeps the first row per key group ordered by `BY` without constraining a later `ORDER BY`. |
+| `[LEFT \| RIGHT \| FULL \| INNER \| CROSS \| SEMI \| ANTI \| ASOF] JOIN <rel> [ON ... \| USING (...)]` | Joins another relation (or parenthesized pipeline) at any point in the chain. Plain `JOIN <rel>` without `ON` performs a cross join inside a pipeline. |
+| `ORDER BY <sort>, ...` / `LIMIT <n> [OFFSET <m>]` | Sorts or slices rows at the current pipeline stage (filters placed after `LIMIT` are evaluated on the sliced rows). |
+| `SAMPLE <n> PERCENT \| ROWS [SEED (<seed>)]` | Samples rows at the current pipeline stage. |
+| `(UNION \| INTERSECT \| EXCEPT) [ALL \| DISTINCT] [BY NAME] (<query>)` | Combines the current pipeline relation with another query. |
+| `SUMMARIZE` | Replaces the stream with the 12-column summary table of the current pipeline relation, which can be filtered or sorted further. |
+| `INSERT INTO <table> [(<cols>)]` | Trailing DML sink that inserts the pipeline output into `<table>`. |
+
+- **Positional columns**: Inside a pipeline with no bound query parameters, `$0`, `$1`, ... address columns of the current relation by 0-based position (for example, `VALUES (1, 'a'), (2, 'b') SELECT $0 AS id, $1 AS label WHERE id > 1`).
+- **Coexistence with SQL**: Queries beginning with `SELECT` remain standard SQL, and leading-`FROM` queries using `HAVING`, `QUALIFY`, or named `WINDOW w AS (...)` clauses retain standard SQL scoping. Pipeline queries also compose with `WITH [RECURSIVE]`, `EXPLAIN [ANALYZE]`, `CREATE VIEW`, `CREATE TABLE ... AS`, `INSERT INTO`, `COPY (...) TO`, and subqueries.
 
 ## Pattern Matching, Subscripting & Slicing
 
