@@ -30,7 +30,7 @@ use goose_vector::QueryDeadline;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-use crate::error::IoError;
+use crate::IoError;
 use crate::local_io::AdmittedFile;
 use crate::spill::governor::SpillExtentReservation;
 use crate::spill::governor::SpillGovernor;

@@ -41,6 +41,7 @@ use super::publish::local_file_len;
 use super::publish::write_metadata_and_hint;
 use super::schema::build_partition_spec;
 use super::schema::ir_schema_to_iceberg;
+use super::snapshot::DataFileDescriptor;
 use super::snapshot::apply_snapshot_to_metadata;
 use super::snapshot::build_commit_summary;
 use super::snapshot::build_data_manifest_entry;
@@ -48,8 +49,8 @@ use super::snapshot::compute_partition_summaries;
 use super::stats::compute_batch_bounds;
 use super::stats::compute_parquet_footer_stats;
 use super::stats::goose_file_stats;
+use crate::IoError;
 use crate::child_uri;
-use crate::error::IoError;
 use crate::goose_db::GooseFragment;
 use crate::goose_db::GooseWriteOptions;
 use crate::iceberg::deletion_vector::write_puffin_deletion_vectors;
@@ -59,6 +60,7 @@ use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::write_manifest_file_with_version;
 use crate::iceberg::manifest::write_manifest_list_with_meta;
 use crate::iceberg::metadata::IcebergDataFormat;
+use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::WRITE_FORMAT_DEFAULT;
 use crate::iceberg::metadata::path_to_file_uri;
 use crate::iceberg::partition::transform_value;
@@ -77,6 +79,16 @@ struct DeleteEntryParams<'a> {
     blob: Option<(i64, i64)>,
 }
 
+/// Options for [`IcebergTableWriter::write_table_with_options`].
+#[derive(Debug, Clone)]
+pub struct BatchTableWriteOptions<'a> {
+    pub partition: Option<PartitionConfig>,
+    pub max_row_group_size: usize,
+    pub positional_deletes: &'a [(usize, Vec<u64>)],
+    pub format_version: u8,
+    pub data_format: IcebergDataFormat,
+}
+
 impl IcebergTableWriter {
     /// Writes a backward-compatible Iceberg v2 table (used by existing v2 tests).
     pub fn write_table(
@@ -87,14 +99,17 @@ impl IcebergTableWriter {
         max_row_group_size: usize,
         positional_deletes: &[(usize, Vec<u64>)],
     ) -> exn::Result<(), IoError> {
-        Self::write_table_with_version(
+        Self::write_table_with_options(
             table_dir,
             schema,
             batches,
-            partition,
-            max_row_group_size,
-            positional_deletes,
-            2,
+            BatchTableWriteOptions {
+                partition,
+                max_row_group_size,
+                positional_deletes,
+                format_version: 2,
+                data_format: IcebergDataFormat::Parquet,
+            },
         )
     }
 
@@ -108,55 +123,36 @@ impl IcebergTableWriter {
         max_row_group_size: usize,
         deletion_vectors: &[(usize, Vec<u64>)],
     ) -> exn::Result<(), IoError> {
-        Self::write_table_with_version(
+        Self::write_table_with_options(
             table_dir,
             schema,
             batches,
-            partition,
-            max_row_group_size,
-            deletion_vectors,
-            3,
+            BatchTableWriteOptions {
+                partition,
+                max_row_group_size,
+                positional_deletes: deletion_vectors,
+                format_version: 3,
+                data_format: IcebergDataFormat::Parquet,
+            },
         )
     }
 
-    pub fn write_table_with_version(
+    /// Writes a local table configured by `options`, recording `data_format` as the table's
+    /// `write.format.default`. For `.goose` data files `max_row_group_size` is the stripe row
+    /// count, and each column stores its Iceberg field ID.
+    pub fn write_table_with_options(
         table_dir: &Path,
         schema: &Schema,
         batches: &[RowVector],
-        partition: Option<PartitionConfig>,
-        max_row_group_size: usize,
-        positional_deletes: &[(usize, Vec<u64>)],
-        format_version: u8,
+        options: BatchTableWriteOptions<'_>,
     ) -> exn::Result<(), IoError> {
-        Self::write_table_with_data_format(
-            table_dir,
-            schema,
-            batches,
+        let BatchTableWriteOptions {
             partition,
             max_row_group_size,
             positional_deletes,
             format_version,
-            IcebergDataFormat::Parquet,
-        )
-    }
-
-    /// Writes a local table whose data files use `data_format`, recorded as the table's
-    /// `write.format.default`. For `.goose` data files `max_row_group_size` is the stripe row
-    /// count, and each column stores its Iceberg field ID.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "extends the versioned table writer with the data file format"
-    )]
-    pub fn write_table_with_data_format(
-        table_dir: &Path,
-        schema: &Schema,
-        batches: &[RowVector],
-        partition: Option<PartitionConfig>,
-        max_row_group_size: usize,
-        positional_deletes: &[(usize, Vec<u64>)],
-        format_version: u8,
-        data_format: IcebergDataFormat,
-    ) -> exn::Result<(), IoError> {
+            data_format,
+        } = options;
         validate_format_version(format_version)?;
         let _lock = lock_sink_target(table_dir)?;
         if load_existing_metadata_version(table_dir)?.is_some() {
@@ -202,7 +198,7 @@ impl IcebergTableWriter {
             let rel_path = format!("data/part-{file_idx:05}.{}", data_format.extension());
             let abs_path = table_dir.join(&rel_path);
             let file = create_artifact(&abs_path, &mut artifacts)?;
-            let footer_stats = match data_format {
+            let mut footer_stats = match data_format {
                 IcebergDataFormat::Parquet => {
                     drop(file);
                     write_parquet_file_with_field_ids(
@@ -227,17 +223,14 @@ impl IcebergTableWriter {
             let file_len = local_file_len(&abs_path)?;
             let file_uri = child_uri(&table_uri, &rel_path);
 
-            let (lower_bounds, upper_bounds, null_value_counts, nan_value_counts) =
-                if footer_stats.lower_bounds.is_empty() && sub_batch.num_rows > 0 {
-                    compute_batch_bounds(schema, &sub_batch)
-                } else {
-                    (
-                        footer_stats.lower_bounds,
-                        footer_stats.upper_bounds,
-                        footer_stats.null_value_counts,
-                        footer_stats.nan_value_counts,
-                    )
-                };
+            if footer_stats.lower_bounds.is_empty() && sub_batch.num_rows > 0 {
+                let (lower_bounds, upper_bounds, null_value_counts, nan_value_counts) =
+                    compute_batch_bounds(schema, &sub_batch);
+                footer_stats.lower_bounds = lower_bounds;
+                footer_stats.upper_bounds = upper_bounds;
+                footer_stats.null_value_counts = null_value_counts;
+                footer_stats.nan_value_counts = nan_value_counts;
+            }
 
             let mut part_map = HashMap::new();
             if let Some(pc) = &partition {
@@ -245,24 +238,20 @@ impl IcebergTableWriter {
             }
 
             let rec_cnt = sub_batch.num_rows as i64;
+            footer_stats.record_count = rec_cnt;
             total_rows += rec_cnt;
             total_bytes += file_len;
 
             manifest_entries.push(build_data_manifest_entry(
                 snapshot_id,
                 1,
-                file_uri,
-                data_format,
-                part_map,
-                rec_cnt,
-                file_len,
-                footer_stats.column_sizes,
-                footer_stats.value_counts,
-                null_value_counts,
-                nan_value_counts,
-                lower_bounds,
-                upper_bounds,
-                footer_stats.split_offsets,
+                DataFileDescriptor {
+                    file_path: file_uri,
+                    file_format: data_format,
+                    partition: part_map,
+                    file_size_in_bytes: file_len,
+                },
+                footer_stats,
             ));
         }
 
@@ -356,15 +345,17 @@ impl IcebergTableWriter {
         )?;
         apply_snapshot_to_metadata(
             &mut metadata,
-            snapshot_id,
-            None,
-            1,
-            ts,
-            ml_uri,
-            0,
-            summary,
-            is_v3.then_some(0),
-            is_v3.then_some(total_rows),
+            IcebergSnapshot {
+                snapshot_id,
+                parent_snapshot_id: None,
+                sequence_number: 1,
+                timestamp_ms: ts,
+                manifest_list: ml_uri,
+                schema_id: Some(0),
+                summary,
+                first_row_id: is_v3.then_some(0),
+                added_rows: is_v3.then_some(total_rows),
+            },
             is_v3.then_some(total_rows),
         );
 

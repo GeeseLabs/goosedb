@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_io::pread::PreadFile;
+use goose_io::PreadFile;
 use goose_io::test_utils::local_scan::*;
 use goose_io::test_utils::uring::DIRECT_MIN_FILE_BYTES;
 use goose_io::test_utils::uring::uring_unavailable;

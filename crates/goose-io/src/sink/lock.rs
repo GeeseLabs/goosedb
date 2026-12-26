@@ -15,9 +15,17 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+use std::ffi::CString;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::marker::PhantomData;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -29,14 +37,16 @@ use super::SinkConfig;
 use super::SinkFormat;
 use super::SinkWriteMode;
 use super::StagedDataFile;
+use crate::IoError;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::child_uri;
-use crate::error::IoError;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
+#[cfg(windows)]
+use crate::windows_file::file_handle_identity;
 
 pub(super) const STAGING_DIR_PREFIX: &str = ".goose-tmp-";
 
@@ -65,7 +75,7 @@ pub(crate) fn is_generated_run_id(id: &str) -> bool {
         && seq.parse::<u64>().is_ok_and(|n| n.to_string() == seq)
 }
 
-pub fn validate_sink_run_id(run_id: &str) -> exn::Result<(), IoError> {
+pub(crate) fn validate_sink_run_id(run_id: &str) -> exn::Result<(), IoError> {
     if run_id.is_empty()
         || run_id.len() > 128
         || !run_id
@@ -91,7 +101,7 @@ pub(crate) fn validate_staging_dir_location(
         .and_then(|name| name.strip_prefix(STAGING_DIR_PREFIX))
         .ok_or_else(|| IoError::invalid_sql("Invalid sink staging directory name"))?;
     validate_sink_run_id(id)?;
-    if staging_dir_for_location(target_location, id) != dir {
+    if raw_staging_dir_for_location(target_location, id) != dir {
         return Err(exn::Exn::new(IoError::internal(
             "Sink staging directory is outside the target's parent",
         )));
@@ -171,7 +181,6 @@ impl Drop for SinkTargetLock {
 
 #[cfg(unix)]
 fn lock_entry_matches(file: &File, path: &Path) -> std::io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
     let opened = file.metadata()?;
     let linked = path.symlink_metadata()?;
     Ok(linked.is_file() && opened.ino() == linked.ino() && opened.dev() == linked.dev())
@@ -179,8 +188,6 @@ fn lock_entry_matches(file: &File, path: &Path) -> std::io::Result<bool> {
 
 #[cfg(windows)]
 fn lock_entry_matches(file: &File, path: &Path) -> std::io::Result<bool> {
-    use crate::windows_file::file_handle_identity;
-
     if !path.symlink_metadata()?.is_file() {
         return Ok(false);
     }
@@ -319,7 +326,6 @@ pub fn open_lock_file(path: &Path) -> std::io::Result<File> {
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     options.open(path)
@@ -342,7 +348,7 @@ fn reject_target_symlink(target: &Path) -> exn::Result<(), IoError> {
 /// mount point for atomic rename) or a remote object-storage URI (`s3://`, `gs://`, `az://`)
 /// using a purely logical virtual path (remote sinks encode 100% in memory with zero local
 /// filesystem touches).
-pub fn staging_dir_for_location(target_location: &str, run_id: &str) -> PathBuf {
+pub(super) fn raw_staging_dir_for_location(target_location: &str, run_id: &str) -> PathBuf {
     if is_remote_uri(target_location) {
         return PathBuf::from("remote-staging").join(format!("{STAGING_DIR_PREFIX}{run_id}"));
     }
@@ -359,7 +365,7 @@ pub fn staging_dir_for_location(target_location: &str, run_id: &str) -> PathBuf 
 /// so atomic renames never cross mount points and never pollute `target_path` on error.
 pub fn staging_dir_for(target_path: &Path, run_id: &str) -> PathBuf {
     let location = target_path.to_string_lossy();
-    let stage = staging_dir_for_location(&location, run_id);
+    let stage = raw_staging_dir_for_location(&location, run_id);
     // The coordinator allocates the stage before starting the input pipeline.
     // Drivers may open later, after a blocking aggregate has read the entire table.
     if !is_remote_uri(&location)
@@ -390,7 +396,7 @@ fn directory_inventory(target: &Path) -> exn::Result<Arc<Inventory>, IoError> {
     // for in-place changes and appends within existing Hive partitions.
     let mut dirs = vec![target.to_owned()];
     while let Some(dir) = dirs.pop() {
-        files.insert(dir.clone(), crate::caching::file_version(&dir)?);
+        files.insert(dir.clone(), crate::object_store::local::file_version(&dir)?);
         for entry in
             crate::local_io::read_dir(&dir).map_err(|e| crate::local_access_error(&dir, e))?
         {
@@ -400,12 +406,15 @@ fn directory_inventory(target: &Path) -> exn::Result<Arc<Inventory>, IoError> {
                 .file_type()
                 .map_err(|e| crate::local_access_error(&path, e))?;
             if kind.is_file() {
-                files.insert(path.clone(), crate::caching::file_version(&path)?);
+                files.insert(
+                    path.clone(),
+                    crate::object_store::local::file_version(&path)?,
+                );
             } else if kind.is_dir()
                 && entry
                     .file_name()
                     .to_str()
-                    .is_some_and(crate::location::dataset::hive_partition)
+                    .is_some_and(crate::location::hive_partition)
             {
                 dirs.push(path);
             }
@@ -616,7 +625,7 @@ pub(super) fn validate_local_dir_overwrite_target(config: &SinkConfig) -> exn::R
                 .to_str()
                 .filter(|name| !crate::glob_hive::hidden_entry(name))
                 .ok_or_else(unrelated)?;
-            if kind.is_dir() && crate::location::dataset::hive_partition(name) {
+            if kind.is_dir() && crate::location::hive_partition(name) {
                 dirs.push(path);
                 continue;
             }
@@ -629,11 +638,7 @@ pub(super) fn validate_local_dir_overwrite_target(config: &SinkConfig) -> exn::R
                             .any(|ext| e.eq_ignore_ascii_case(ext))
                 })
             } else {
-                crate::location::dataset::dataset_file(
-                    name,
-                    dir != target,
-                    config.part_file_extension(),
-                )
+                crate::location::dataset_file(name, dir != target, config.part_file_extension())
             };
             if !kind.is_file() || !matching {
                 exn::bail!(unrelated());
@@ -674,9 +679,6 @@ fn link_existing_tree(source: &Path, destination: &Path) -> exn::Result<(), IoEr
 
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 fn replace_directory(target: &Path, replacement: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
     let from = CString::new(replacement.as_os_str().as_bytes())?;
     let to = CString::new(target.as_os_str().as_bytes())?;
     // SAFETY: Both arguments are valid NUL-terminated paths and remain live for
@@ -758,8 +760,7 @@ fn single_file_commit_summary(
     SinkCommitSummary {
         output_files: vec![target_path.clone()],
         target_path,
-        format: config.format,
-        custom_driver: config.custom_driver.clone(),
+        format: config.format.clone(),
         write_mode: config.write_mode,
         rows_written,
         files_written: 1,
@@ -980,7 +981,7 @@ pub(super) fn commit_local_single_file(
     if let Some(sf) = staged_files.into_iter().next() {
         publish_single_file(config.write_mode, &sf.staged_path, target)?;
         let encode_reports = if config.format == SinkFormat::Parquet {
-            vec![sf.encode_report]
+            sf.encode_report.into_iter().collect()
         } else {
             Vec::new()
         };
@@ -1034,7 +1035,7 @@ pub(super) fn commit_remote_single_file(
             publish_remote_single_file(ctx.store, config.write_mode, ctx.trimmed, &sf)?;
         ctx.remote_artifacts.disarm();
         let encode_reports = if config.format == SinkFormat::Parquet {
-            vec![sf.encode_report]
+            sf.encode_report.into_iter().collect()
         } else {
             Vec::new()
         };
@@ -1149,8 +1150,8 @@ pub(super) fn commit_local_dir_atomic(
                     rows_written += sf.rows_written;
                     bytes_written += sf.bytes_written;
                     rel_outputs.push(PathBuf::from(sf.relative_path));
-                    if keep_encode_reports {
-                        encode_reports.push(sf.encode_report);
+                    if keep_encode_reports && let Some(report) = sf.encode_report {
+                        encode_reports.push(report);
                     }
                 }
             }
@@ -1189,8 +1190,7 @@ pub(super) fn commit_local_dir_atomic(
     let output_files: Vec<PathBuf> = rel_outputs.into_iter().map(|r| target.join(r)).collect();
     Ok(SinkCommitSummary {
         target_path: target.clone(),
-        format: config.format,
-        custom_driver: config.custom_driver.clone(),
+        format: config.format.clone(),
         write_mode: config.write_mode,
         rows_written,
         files_written: output_files.len() as u64,
@@ -1313,8 +1313,10 @@ pub(super) fn commit_remote_dataset_files(
             rows_written += sf.rows_written;
             bytes_written += sf.bytes_written;
             output_files.push(PathBuf::from(key));
-            if ctx.keep_encode_reports {
-                encode_reports.push(sf.encode_report);
+            if ctx.keep_encode_reports
+                && let Some(report) = sf.encode_report
+            {
+                encode_reports.push(report);
             }
         }
     }
@@ -1335,8 +1337,7 @@ pub(super) fn commit_remote_dataset_files(
 
     Ok(SinkCommitSummary {
         target_path: PathBuf::from(ctx.trimmed),
-        format: config.format,
-        custom_driver: config.custom_driver.clone(),
+        format: config.format.clone(),
         write_mode: config.write_mode,
         rows_written,
         files_written: output_files.len() as u64,

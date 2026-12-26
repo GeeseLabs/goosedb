@@ -29,6 +29,9 @@ use std::ptr;
 
 pub(crate) mod export;
 mod import;
+mod import_bytes;
+mod import_nested;
+mod import_schema;
 
 pub use export::export_arrow_array;
 pub use export::export_arrow_batch;
@@ -41,7 +44,6 @@ pub use import::import_arrow_parameter_row;
 pub use import::import_arrow_schema;
 pub use import::import_arrow_stream;
 pub use import::import_arrow_stream_checked;
-pub use import::import_query_arguments;
 
 pub const ARROW_FLAG_DICTIONARY_ORDERED: i64 = 1;
 pub const ARROW_FLAG_NULLABLE: i64 = 2;

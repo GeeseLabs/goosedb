@@ -258,7 +258,8 @@ pub fn refresh_tables<T: Send + 'static>(
 pub(crate) type FileStamp = (String, u64, u64);
 
 pub fn file_stamp(path: PathBuf) -> exn::Result<(String, u64, u64), ControlError> {
-    let (len, version) = goose_io::caching::file_version(&path).map_err(ControlError::from_io)?;
+    let (len, version) =
+        goose_io::object_store::file_version(&path).map_err(ControlError::from_io)?;
     Ok((path.to_string_lossy().into_owned(), len, version))
 }
 pub(crate) fn metadata_stamp(location: &Path) -> exn::Result<(String, u64, u64), ControlError> {

@@ -41,10 +41,7 @@ use crate::stage_scan::IoStageScanPayload;
 use crate::stage_scan::encode_io_stage_scan;
 
 pub(crate) mod test_internal {
-    use serde::Deserialize;
-    use serde::Serialize;
-
-    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
     pub struct RangeStageScan {
         pub(super) start: i64,
         pub(super) stop: i64,

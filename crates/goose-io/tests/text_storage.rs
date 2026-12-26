@@ -60,7 +60,7 @@ fn stage(config: &SinkConfig, schema: &Schema) -> goose_io::sink::DriverSinkOutc
     writer.finish().unwrap()
 }
 
-fn check_frame(bytes: &[u8], format: SinkFormat, gzip: bool, n: usize) {
+fn check_frame(bytes: &[u8], format: &SinkFormat, gzip: bool, n: usize) {
     let mut decoded = String::new();
     if gzip {
         flate2::read::MultiGzDecoder::new(bytes)
@@ -72,7 +72,7 @@ fn check_frame(bytes: &[u8], format: SinkFormat, gzip: bool, n: usize) {
             .read_to_string(&mut decoded)
             .unwrap();
     }
-    let expected = if format == SinkFormat::Csv {
+    let expected = if *format == SinkFormat::Csv {
         format!("id\n{}", "42\n".repeat(n))
     } else {
         "{\"id\":42}\n".repeat(n)
@@ -88,7 +88,7 @@ fn compressed_text_files_report_encoded_size_and_reopen() {
         for codec in ["gz", "zst"] {
             let path = dir.path().join(format!("data.{ext}.{codec}"));
             let config = SinkConfig {
-                format,
+                format: format.clone(),
                 ..SinkConfig::new(&path)
             };
             assert!(config.is_single_file_target());
@@ -101,7 +101,7 @@ fn compressed_text_files_report_encoded_size_and_reopen() {
             let summary = commit_sink(&config, &schema, vec![outcome]).unwrap();
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(summary.bytes_written, bytes.len() as u64);
-            check_frame(&bytes, format, codec == "gz", 6);
+            check_frame(&bytes, &format, codec == "gz", 6);
             let src = TextTableSource::open_paths("data", vec![path.clone()]).unwrap();
             let (splits, _) = src
                 .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
@@ -112,7 +112,7 @@ fn compressed_text_files_report_encoded_size_and_reopen() {
             let summary = commit_sink(&config, &schema, vec![]).unwrap();
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(summary.bytes_written, bytes.len() as u64);
-            check_frame(&bytes, format, codec == "gz", 0);
+            check_frame(&bytes, &format, codec == "gz", 0);
         }
     }
 }
@@ -139,7 +139,7 @@ async fn compressed_upload_and_empty_remote_output_finish_their_frames() {
             (SinkFormat::Jsonl, "rows.jsonl.gz"),
         ] {
             let config = SinkConfig {
-                format,
+                format: format.clone(),
                 credentials: StorageCredentials::from_properties(
                     "s3://archive-test",
                     [
@@ -160,12 +160,12 @@ async fn compressed_upload_and_empty_remote_output_finish_their_frames() {
                 .unwrap();
             let bytes = std::fs::read(root.path().join(staged)).unwrap();
             assert_eq!(outcome.bytes_written, bytes.len() as u64);
-            check_frame(&bytes, format, key.ends_with(".gz"), 6);
+            check_frame(&bytes, &format, key.ends_with(".gz"), 6);
 
             let summary = commit_sink(&config, &schema, vec![]).unwrap();
             let bytes = std::fs::read(root.path().join(key)).unwrap();
             assert_eq!(summary.bytes_written, bytes.len() as u64);
-            check_frame(&bytes, format, key.ends_with(".gz"), 0);
+            check_frame(&bytes, &format, key.ends_with(".gz"), 0);
         }
     })
     .await

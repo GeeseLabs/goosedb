@@ -25,6 +25,8 @@ use super::IcebergCommitMode;
 use super::IcebergCommitResult;
 use super::IcebergStagedFile;
 use super::IcebergTableWriter;
+use super::prepare::CommitStorageTarget;
+use super::prepare::CommitWriteSpec;
 use super::prepare::prepare_commit_state;
 use super::publish::CommitArtifacts;
 use super::publish::current_timestamp_ms;
@@ -35,9 +37,9 @@ use super::publish::write_metadata_and_hint;
 use super::snapshot::PreparedStagedEntry;
 use super::snapshot::build_snapshot_artifacts;
 use super::stats::compute_data_file_stats;
+use crate::IoError;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::iceberg::metadata::path_to_file_uri;
 use crate::sink::SinkWriteMode;
 use crate::sink::ensure_directories;
@@ -57,13 +59,16 @@ impl IcebergTableWriter {
         requested_format_version: u8,
     ) -> exn::Result<IcebergCommitResult, IoError> {
         let _lock = lock_sink_target(table_dir)?;
+        let write_mode = match mode {
+            IcebergCommitMode::Append => SinkWriteMode::Append,
+            IcebergCommitMode::Overwrite => SinkWriteMode::Overwrite,
+        };
         Self::commit_parquet_files_locked(
             table_dir,
             schema,
             partition_by,
             staged_files,
-            mode,
-            false,
+            write_mode,
             &SinkOptions::default().with_format_version(requested_format_version),
             &StorageCredentials::default(),
         )
@@ -81,13 +86,16 @@ impl IcebergTableWriter {
         options: &SinkOptions,
     ) -> exn::Result<IcebergCommitResult, IoError> {
         let _lock = lock_sink_target(table_dir)?;
+        let write_mode = match mode {
+            IcebergCommitMode::Append => SinkWriteMode::Append,
+            IcebergCommitMode::Overwrite => SinkWriteMode::Overwrite,
+        };
         Self::commit_parquet_files_locked(
             table_dir,
             schema,
             partition_by,
             staged_files,
-            mode,
-            false,
+            write_mode,
             options,
             &StorageCredentials::default(),
         )
@@ -95,19 +103,14 @@ impl IcebergTableWriter {
 
     /// Commits staged files while the caller holds the table's sink lock.
     ///
-    /// With `error_if_exists`, an existing table is checked under that lock and the
-    /// commit fails with a CAS conflict before any staged file moves.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the remote commit entry point plus the create-only flag"
-    )]
+    /// With [`SinkWriteMode::ErrorIfExists`], an existing table is checked under that lock
+    /// and the commit fails with a CAS conflict before any staged file moves.
     pub(crate) fn commit_parquet_files_locked(
         table_dir: &Path,
         schema: &Schema,
         partition_by: &[String],
         staged_files: &[IcebergStagedFile],
-        mode: IcebergCommitMode,
-        error_if_exists: bool,
+        write_mode: SinkWriteMode,
         options: &SinkOptions,
         credentials: &StorageCredentials,
     ) -> exn::Result<IcebergCommitResult, IoError> {
@@ -115,11 +118,6 @@ impl IcebergTableWriter {
         if options.iceberg_catalog.is_some() {
             // The object store writer rebases and retries conflicting appends without moving
             // staged files.
-            let write_mode = match mode {
-                IcebergCommitMode::Append => SinkWriteMode::Append,
-                IcebergCommitMode::Overwrite if error_if_exists => SinkWriteMode::ErrorIfExists,
-                IcebergCommitMode::Overwrite => SinkWriteMode::Overwrite,
-            };
             return Self::commit_uploaded_files(
                 &table_uri,
                 schema,
@@ -130,6 +128,11 @@ impl IcebergTableWriter {
                 credentials,
             );
         }
+        let (mode, error_if_exists) = match write_mode {
+            SinkWriteMode::Append => (IcebergCommitMode::Append, false),
+            SinkWriteMode::Overwrite => (IcebergCommitMode::Overwrite, false),
+            SinkWriteMode::ErrorIfExists => (IcebergCommitMode::Overwrite, true),
+        };
         validate_format_version(options.effective_iceberg_format_version())?;
         validate_distinct_staged_files(staged_files)?;
 
@@ -164,15 +167,19 @@ impl IcebergTableWriter {
         let state = prepare_commit_state(
             existing_uri,
             None,
-            None,
-            table_dir,
-            &table_uri,
-            true,
-            schema,
-            partition_by,
-            mode,
-            options,
-            now_ms,
+            CommitStorageTarget {
+                store: None,
+                table_dir,
+                table_uri: &table_uri,
+                force_file_uri_location: true,
+            },
+            CommitWriteSpec {
+                schema,
+                partition_by,
+                mode,
+                options,
+                now_ms,
+            },
         )?;
         ensure_directories(table_dir, Path::new("data"))?;
         ensure_directories(table_dir, Path::new("metadata"))?;
@@ -225,8 +232,6 @@ impl IcebergTableWriter {
         let next_ver = state.next_version;
         let (metadata, result) = build_snapshot_artifacts(
             state,
-            mode,
-            now_ms,
             &commit_id,
             prepared,
             committed_files,

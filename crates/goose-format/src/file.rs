@@ -297,7 +297,6 @@ pub(crate) mod footer_record {
 
     /// Self-contained single-table metadata serialized at `[footer_offset .. EOF - 56)`.
     #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-    #[rkyv(derive(Debug))]
     pub struct GooseFileFooter {
         pub schema: GooseSchema,
         pub total_rows: u64,

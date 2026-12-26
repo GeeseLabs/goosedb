@@ -20,8 +20,8 @@ use opendal::ErrorKind;
 use reqwest::StatusCode;
 use reqwest::Url;
 
+use crate::IoError;
 use crate::credentials::decode_safe_uri_segment;
-use crate::error::IoError;
 use crate::percent;
 use crate::percent::PercentDecodeError;
 

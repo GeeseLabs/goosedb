@@ -36,8 +36,8 @@ use super::schema::build_partition_spec;
 use super::schema::evolve_overwrite_partition_spec;
 use super::schema::evolve_overwrite_schema;
 use super::schema::ir_schema_to_iceberg;
+use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::path_to_file_uri;
@@ -93,7 +93,7 @@ impl IcebergTableWriter {
 
         if let Some(target) = &options.iceberg_catalog {
             let catalog =
-                crate::iceberg::catalog_commit::CatalogCommit::open(target, location, credentials)?
+                crate::iceberg::catalog::CatalogCommit::open(target, location, credentials)?
                     .with_write_origin(&options.write_origin);
             let remote = is_remote_uri(location);
             // A REST catalog owns the recorded location, whatever its spelling.

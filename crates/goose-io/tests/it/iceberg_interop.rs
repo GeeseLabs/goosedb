@@ -1209,7 +1209,7 @@ fn all_parquet_decimal_encodings_preserve_nulls_sign_and_row_group_bounds() {
         }
         assert_eq!(rows, expected, "{name}");
         let reader = SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap();
-        let stats = goose_io::parquet_reader::extract_rg_stats(
+        let stats = goose_io::test_utils::parquet_reader::extract_rg_stats(
             reader.metadata().row_group(0),
             source.schema(),
         );

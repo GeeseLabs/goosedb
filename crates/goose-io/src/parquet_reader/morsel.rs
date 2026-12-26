@@ -28,6 +28,7 @@ use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 use parquet::column::reader::ColumnReader;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::RowGroupMetaData;
@@ -38,13 +39,12 @@ use super::filter::collect_early_stages;
 use super::filter::reorder_stages_with_feedback;
 use super::page_index::PageScanPlan;
 use super::page_index::dictionary_bytes;
-use crate::error::IoError;
+use crate::IoError;
 use crate::object_store::ByteRange;
 use crate::parquet_decoder::is_all_dictionary_encoded;
 use crate::parquet_decoder::supports_native_col;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
-use crate::runtime_filter::RuntimeFilterKind;
 use crate::table_source::ParquetMorsel;
 
 pub(super) struct ColSlot {
@@ -90,49 +90,53 @@ pub(super) enum PayloadColumn {
     Sequential(Box<ColumnReader>),
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Window decoder eligibility checks share metadata, selection cardinality, and memory budgets"
-)]
+pub(super) struct WindowColumnSpec<'a> {
+    pub(super) group: &'a RowGroupMetaData,
+    pub(super) has_pages: bool,
+    pub(super) morsel_rows: usize,
+    pub(super) col: usize,
+    pub(super) dt: &'a DataType,
+    pub(super) active: Option<&'a [u32]>,
+}
+
+pub(super) struct WindowBudget {
+    pub(super) column: usize,
+    pub(super) scratch: usize,
+    pub(super) batch_size: usize,
+}
+
 pub(super) fn try_build_native_window_column(
-    group: &RowGroupMetaData,
-    has_pages: bool,
-    morsel_rows: usize,
-    col: usize,
-    dt: &DataType,
-    active: Option<&[u32]>,
-    column_budget: usize,
-    scratch_budget: usize,
-    batch_size: usize,
+    spec: &WindowColumnSpec<'_>,
+    budget: WindowBudget,
     load: impl FnOnce(u64, usize) -> exn::Result<ColumnChunkSlice, IoError>,
 ) -> exn::Result<Option<PayloadColumn>, IoError> {
-    let meta = group.column(col);
-    if has_pages
-        || !supports_native_col(group, col, dt)
-        || (dt.is_variable_width()
-            && (*dt != DataType::Utf8 || meta.dictionary_page_offset().is_none()))
+    let meta = spec.group.column(spec.col);
+    if spec.has_pages
+        || !supports_native_col(spec.group, spec.col, spec.dt)
+        || (spec.dt.is_variable_width()
+            && (*spec.dt != DataType::Utf8 || meta.dictionary_page_offset().is_none()))
     {
         return Ok(None);
     }
     let (start, len) = meta.byte_range();
     // Keep compressed inputs and decoded blocks bounded separately. The
     // remaining budget covers the callback batch and shared decoder scratch.
-    let share = column_budget / 3;
+    let share = budget.column / 3;
     if len > share as u64
         || meta.uncompressed_size() < 0
-        || meta.uncompressed_size() as u64 > column_budget as u64
+        || meta.uncompressed_size() as u64 > budget.column as u64
     {
         return Ok(None);
     }
-    let selected = active.map_or(morsel_rows, <[u32]>::len);
-    let row_width = dt.nominal_byte_width() + 1;
-    let usable = |rows: usize| rows >= batch_size && selected.div_ceil(rows.max(1)) <= 8;
+    let selected = spec.active.map_or(spec.morsel_rows, <[u32]>::len);
+    let row_width = spec.dt.nominal_byte_width() + 1;
+    let usable = |rows: usize| rows >= budget.batch_size && selected.div_ceil(rows.max(1)) <= 8;
     if !usable(share / row_width) {
         return Ok(None);
     }
     let chunk = load(start, len as usize)?;
     let Some((storage, max_value)) =
-        crate::parquet_decoder::window_decode_bounds(chunk.data(), dt, scratch_budget)
+        crate::parquet_decoder::window_decode_bounds(chunk.data(), spec.dt, budget.scratch)
     else {
         return Ok(None);
     };
@@ -271,20 +275,6 @@ pub(super) fn join_page_bytes(
     Ok(data.into())
 }
 
-/// Directly decodes a Parquet morsel into `RowVector` batches through the unified
-/// `ParquetMorselCursor` state machine.
-pub fn read_parquet_morsel(
-    morsel: &ParquetMorsel,
-    batch_size: usize,
-) -> exn::Result<Vec<RowVector>, IoError> {
-    let mut batches = Vec::new();
-    stream_planned_parquet_morsel(morsel, None, None, batch_size, usize::MAX, &mut |b| {
-        batches.push(b);
-        Ok(true)
-    })?;
-    Ok(batches)
-}
-
 /// Selects the column byte ranges to prefetch for a local Parquet row group using both
 /// static stage estimates and empirical `AdaptiveFilterFeedback` pass rates.
 pub(super) fn select_local_prefetch_ranges(
@@ -393,34 +383,10 @@ pub(crate) fn stream_planned_parquet_morsel(
         batch_size,
         max_window_bytes,
     )?;
-    super::cursor::drive_cursor_blocking(cursor, emit)
+    crate::table_source::drive_cursor_blocking(cursor, emit)
 }
 
-pub(crate) fn build_delete_selectivity(
-    chunk: usize,
-    batch_file_start: u64,
-    del_set: &roaring::RoaringTreemap,
-) -> Option<SelectivityVector> {
-    if del_set.is_empty() {
-        return None;
-    }
-    let mut any_deleted = false;
-    let mut mb = MutableBitmap::with_capacity(chunk);
-    for i in 0..chunk {
-        let pos = batch_file_start + i as u64;
-        if del_set.contains(pos) {
-            any_deleted = true;
-            mb.push(false);
-        } else {
-            mb.push(true);
-        }
-    }
-    if any_deleted {
-        Some(SelectivityVector::from_bitmap(mb.freeze()))
-    } else {
-        None
-    }
-}
+pub(crate) use crate::table_source::build_delete_selectivity;
 
 /// Builds a selectivity vector keeping only rows whose 0-based file position is present in
 /// `keep_set`.

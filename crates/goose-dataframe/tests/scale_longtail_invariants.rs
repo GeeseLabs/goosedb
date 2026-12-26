@@ -241,19 +241,21 @@ fn many_files_pruning_shuffle_and_partitioned_sink() {
         } else {
             "parquet"
         });
-        IcebergTableWriter::write_table_with_data_format(
+        IcebergTableWriter::write_table_with_options(
             &root,
             &schema,
             std::slice::from_ref(&data),
-            Some(PartitionConfig {
-                source_col: "p".into(),
-                partition_field_name: "partition_p".into(),
-                transform: PartitionTransform::Identity,
-            }),
-            256,
-            &[],
-            3,
-            format,
+            goose_io::iceberg::BatchTableWriteOptions {
+                partition: Some(PartitionConfig {
+                    source_col: "p".into(),
+                    partition_field_name: "partition_p".into(),
+                    transform: PartitionTransform::Identity,
+                }),
+                max_row_group_size: 256,
+                positional_deletes: &[],
+                format_version: 3,
+                data_format: format,
+            },
         )
         .unwrap();
         let source = IcebergTableSource::open("parts", &root, None).unwrap();

@@ -31,9 +31,9 @@ use super::maintain_guard::validate_snapshot_gc_transition;
 use super::retry_overtaken;
 use super::validate_maintenance_layout;
 use super::validate_maintenance_version;
+use crate::IoError;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::iceberg::manifest::parse_manifest_file_bytes;
 use crate::iceberg::manifest::parse_manifest_list_bytes;
 use crate::iceberg::manifest::read_manifest_file;
@@ -415,8 +415,73 @@ fn remove_orphan_files_local(
     dry_run: bool,
     origin: &WriteOriginWire,
 ) -> exn::Result<OrphanFilesReport, IoError> {
+    let backend = CompactBackend::Local(table_dir.to_path_buf());
+    remove_orphan_files_with_backend(&backend, older_than_ms, dry_run, origin)
+}
+
+/// Removes unreferenced orphan files for either a local path or a remote Iceberg location as
+/// `origin`.
+pub fn remove_orphan_files_location(
+    location: &str,
+    older_than_ms: Option<i64>,
+    dry_run: bool,
+    credentials: &StorageCredentials,
+    origin: &WriteOriginWire,
+) -> exn::Result<OrphanFilesReport, IoError> {
+    if !is_remote_uri(location) {
+        let local = local_path_from_location(location)?;
+        return remove_orphan_files_local(&local, older_than_ms, dry_run, origin);
+    }
+
+    let backend = CompactBackend::from_location(location, credentials)?;
+    remove_orphan_files_with_backend(&backend, older_than_ms, dry_run, origin)
+}
+
+/// Removes unreferenced orphan files for a table managed by an Iceberg catalog as `origin`.
+pub fn remove_orphan_files_catalog(
+    location: &str,
+    target: impl Into<CatalogTableTarget>,
+    older_than_ms: Option<i64>,
+    dry_run: bool,
+    credentials: &StorageCredentials,
+    origin: &WriteOriginWire,
+) -> exn::Result<OrphanFilesReport, IoError> {
+    let backend = CompactBackend::from_catalog(location, target.into(), credentials)?;
+    remove_orphan_files_with_backend(&backend, older_than_ms, dry_run, origin)
+}
+
+fn remove_orphan_files_with_backend(
+    backend: &CompactBackend,
+    older_than_ms: Option<i64>,
+    dry_run: bool,
+    origin: &WriteOriginWire,
+) -> exn::Result<OrphanFilesReport, IoError> {
     let cutoff_ms = orphan_cutoff_ms(older_than_ms, origin)?;
     let t0 = Instant::now();
+    let (orphan_paths, orphan_files_deleted, bytes_reclaimed) = match backend {
+        CompactBackend::Local(table_dir) => {
+            remove_orphan_files_local_inner(table_dir, cutoff_ms, dry_run, origin)?
+        }
+        CompactBackend::Remote { .. } => {
+            remove_orphan_files_remote_inner(backend, cutoff_ms, dry_run, origin)?
+        }
+    };
+    Ok(OrphanFilesReport {
+        dry_run,
+        orphan_files_found: orphan_paths.len(),
+        orphan_files_deleted,
+        bytes_reclaimed,
+        orphan_paths,
+        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+fn remove_orphan_files_local_inner(
+    table_dir: &Path,
+    cutoff_ms: i64,
+    dry_run: bool,
+    origin: &WriteOriginWire,
+) -> exn::Result<(Vec<String>, usize, u64), IoError> {
     let _lock = lock_sink_target(table_dir)?;
     validate_maintenance_layout(table_dir)?;
     let Some((_, active_meta_path, metadata)) =
@@ -513,55 +578,15 @@ fn remove_orphan_files_local(
         }
     }
 
-    Ok(OrphanFilesReport {
-        dry_run,
-        orphan_files_found: orphan_paths.len(),
-        orphan_files_deleted,
-        bytes_reclaimed,
-        orphan_paths,
-        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    })
+    Ok((orphan_paths, orphan_files_deleted, bytes_reclaimed))
 }
 
-/// Removes unreferenced orphan files for either a local path or a remote Iceberg location as
-/// `origin`.
-pub fn remove_orphan_files_location(
-    location: &str,
-    older_than_ms: Option<i64>,
-    dry_run: bool,
-    credentials: &StorageCredentials,
-    origin: &WriteOriginWire,
-) -> exn::Result<OrphanFilesReport, IoError> {
-    if !is_remote_uri(location) {
-        let local = local_path_from_location(location)?;
-        return remove_orphan_files_local(&local, older_than_ms, dry_run, origin);
-    }
-
-    let backend = CompactBackend::from_location(location, credentials)?;
-    remove_orphan_files_remote(&backend, older_than_ms, dry_run, origin)
-}
-
-/// Removes unreferenced orphan files for a table managed by an Iceberg catalog as `origin`.
-pub fn remove_orphan_files_catalog(
-    location: &str,
-    target: impl Into<CatalogTableTarget>,
-    older_than_ms: Option<i64>,
-    dry_run: bool,
-    credentials: &StorageCredentials,
-    origin: &WriteOriginWire,
-) -> exn::Result<OrphanFilesReport, IoError> {
-    let backend = CompactBackend::from_catalog(location, target.into(), credentials)?;
-    remove_orphan_files_remote(&backend, older_than_ms, dry_run, origin)
-}
-
-fn remove_orphan_files_remote(
+fn remove_orphan_files_remote_inner(
     backend: &CompactBackend,
-    older_than_ms: Option<i64>,
+    cutoff: i64,
     dry_run: bool,
     origin: &WriteOriginWire,
-) -> exn::Result<OrphanFilesReport, IoError> {
-    let cutoff = orphan_cutoff_ms(older_than_ms, origin)?;
-    let t0 = Instant::now();
+) -> exn::Result<(Vec<String>, usize, u64), IoError> {
     let mut head = backend.load_for_write("No Iceberg table found", origin)?;
     let CompactBackend::Remote {
         store, obj_store, ..
@@ -643,14 +668,7 @@ fn remove_orphan_files_remote(
         }
     }
 
-    Ok(OrphanFilesReport {
-        dry_run,
-        orphan_files_found: orphan_paths.len(),
-        orphan_files_deleted,
-        bytes_reclaimed,
-        orphan_paths,
-        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    })
+    Ok((orphan_paths, orphan_files_deleted, bytes_reclaimed))
 }
 
 fn retained_snapshot_ids(

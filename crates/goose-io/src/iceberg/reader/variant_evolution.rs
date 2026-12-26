@@ -165,7 +165,7 @@ fn member_id(ty: &Value, key: &str) -> exn::Result<i32, IoError> {
 }
 
 /// Restrict the logical schema before resolving stable field IDs and missing defaults.
-pub(super) fn project_struct(ty: &mut Value, paths: &[&[String]]) {
+pub(crate) fn project_struct(ty: &mut Value, paths: &[&[String]]) {
     if paths.iter().any(|path| path.is_empty()) || ty["type"] != "struct" {
         return;
     }
@@ -192,8 +192,15 @@ struct BuildContext<'a> {
     fallback: Option<&'a FallbackArena>,
 }
 
-impl super::EvolvedField {
-    pub(super) fn plan(
+#[derive(Debug)]
+pub(crate) struct EvolvedField {
+    pub(crate) logical: IcebergField,
+    pub(crate) names: Option<std::sync::Arc<Names>>,
+    pub(crate) leaf_start: usize,
+}
+
+impl EvolvedField {
+    pub(crate) fn plan(
         &self,
         schema: &ArrowSchema,
         root_idx: usize,

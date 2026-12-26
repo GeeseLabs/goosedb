@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 
+use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -30,7 +31,7 @@ use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 use parquet::schema::types::ColumnDescriptor;
 
-use crate::error::IoError;
+use crate::IoError;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::manifest::encode_iceberg_bound;
@@ -41,7 +42,6 @@ use crate::iceberg::partition::MICROS_PER_DAY;
 use crate::parquet_reader::extract_rg_col_stats_with_order;
 use crate::parquet_reader::map_parquet_type;
 use crate::pread::PreadFile;
-use crate::stats::ColumnStats;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ParquetFooterStats {

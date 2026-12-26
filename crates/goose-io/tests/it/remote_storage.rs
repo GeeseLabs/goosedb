@@ -288,7 +288,7 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
                 .unwrap()
                 .insert(key.clone(), b"prior object".to_vec());
             let config = SinkConfig {
-                format,
+                format: format.clone(),
                 credentials: credentials.clone(),
                 ..SinkConfig::new(&location)
             };
@@ -1241,7 +1241,7 @@ async fn goose_stage_workers_read_each_footer_once() {
             )
         };
         let open = || {
-            goose_io::stage_scan::decode_stage_source(
+            goose_io::test_utils::stage_scan::decode_stage_source(
                 "t",
                 &schema,
                 &payload,

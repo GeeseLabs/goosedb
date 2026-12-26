@@ -658,7 +658,7 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
     // Verify the last sibling morsel clears `SharedStripeMeta` eagerly so prefetched column
     // buffers are released before the full scan's morsel vector drops.
     if let Some(gm) = m8[0].downcast_custom::<GooseMorsel>()
-        && let Some(shared) = &gm.shared_meta
+        && let Some(shared) = gm.shared_meta()
     {
         assert_eq!(shared.remaining_morsels.load(Ordering::Acquire), 0);
         assert!(

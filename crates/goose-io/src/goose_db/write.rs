@@ -23,10 +23,10 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use exn::Result;
+pub use goose_format::catalog::ColumnWriteOptions as GooseColumnWriteOptions;
+pub use goose_format::catalog::WriteOptions as GooseWriteOptions;
 use goose_format::file::GooseFileWriter as FormatFileWriter;
-use goose_ir::ParquetEncoderProfile;
 use goose_ir::Schema;
-use goose_ir::SinkOptions;
 use goose_vector::RowVector;
 use serde::Deserialize;
 use serde::Serialize;
@@ -36,17 +36,93 @@ use super::catalog;
 use super::catalog::summarize_columns;
 use super::io_error;
 use crate::IoError;
-use crate::adaptive_encoder::EncoderProfile;
 use crate::sink::SinkWriteMode;
 use crate::sink::new_run_id;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GooseColumnWriteOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub encoding: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compression: Option<String>,
+pub(crate) mod write_options_serde {
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    #[serde(default)]
+    struct WireColumnWriteOptions {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        encoding: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compression: Option<String>,
+    }
+
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    #[serde(default)]
+    struct WireWriteOptions {
+        #[serde(with = "crate::adaptive_encoder::encoder_profile_serde")]
+        profile: crate::adaptive_encoder::EncoderProfile,
+        #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        column_options: std::collections::BTreeMap<String, WireColumnWriteOptions>,
+        compression: Option<String>,
+        target_stripe_bytes: Option<u64>,
+        target_column_chunk_bytes: Option<u64>,
+        stripe_rows: Option<usize>,
+        page_rows: Option<usize>,
+    }
+
+    pub(crate) fn serialize<S: serde::Serializer>(
+        value: &Option<super::GooseWriteOptions>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            None => serializer.serialize_none(),
+            Some(opts) => serde::Serialize::serialize(
+                &WireWriteOptions {
+                    profile: opts.profile,
+                    column_options: opts
+                        .column_options
+                        .iter()
+                        .map(|(k, v)| {
+                            (
+                                k.clone(),
+                                WireColumnWriteOptions {
+                                    encoding: v.encoding.clone(),
+                                    compression: v.compression.clone(),
+                                },
+                            )
+                        })
+                        .collect(),
+                    compression: opts.compression.clone(),
+                    target_stripe_bytes: opts.target_stripe_bytes,
+                    target_column_chunk_bytes: opts.target_column_chunk_bytes,
+                    stripe_rows: opts.stripe_rows,
+                    page_rows: opts.page_rows,
+                },
+                serializer,
+            ),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<super::GooseWriteOptions>, D::Error> {
+        <Option<WireWriteOptions> as serde::Deserialize>::deserialize(deserializer).map(|opt| {
+            opt.map(|wire| super::GooseWriteOptions {
+                profile: wire.profile,
+                column_options: wire
+                    .column_options
+                    .into_iter()
+                    .map(|(k, v)| {
+                        (
+                            k,
+                            super::GooseColumnWriteOptions {
+                                encoding: v.encoding,
+                                compression: v.compression,
+                            },
+                        )
+                    })
+                    .collect(),
+                compression: wire.compression,
+                target_stripe_bytes: wire.target_stripe_bytes,
+                target_column_chunk_bytes: wire.target_column_chunk_bytes,
+                stripe_rows: wire.stripe_rows,
+                page_rows: wire.page_rows,
+            })
+        })
+    }
 }
 
 /// Table-level sort / clustering key specification by column name.
@@ -86,156 +162,6 @@ pub struct GooseWriteSummary {
     pub footer_compressed_bytes: u64,
 }
 
-/// Write settings stored in a `.goose` file footer.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GooseWriteOptions {
-    pub profile: EncoderProfile,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub column_options: BTreeMap<String, GooseColumnWriteOptions>,
-    pub compression: Option<String>,
-    pub target_stripe_bytes: Option<u64>,
-    pub target_column_chunk_bytes: Option<u64>,
-    pub stripe_rows: Option<usize>,
-    /// Target rows per page (`None` = default 4,096).
-    pub page_rows: Option<usize>,
-}
-
-impl GooseWriteOptions {
-    pub fn from_sink_options(options: &SinkOptions) -> Self {
-        Self {
-            profile: match options.profile {
-                ParquetEncoderProfile::FastQuery => EncoderProfile::FastQuery,
-                ParquetEncoderProfile::Balanced => EncoderProfile::Balanced,
-                ParquetEncoderProfile::CompactArchive => EncoderProfile::CompactArchive,
-            },
-            column_options: options
-                .column_options
-                .iter()
-                .map(|(name, o)| {
-                    (
-                        name.clone(),
-                        GooseColumnWriteOptions {
-                            encoding: o.encoding.clone(),
-                            compression: o.compression.clone(),
-                        },
-                    )
-                })
-                .collect(),
-            compression: options.compression.clone(),
-            target_stripe_bytes: options.target_row_group_bytes,
-            target_column_chunk_bytes: options.target_column_chunk_bytes,
-            stripe_rows: options.row_group_rows,
-            page_rows: options.page_rows,
-        }
-    }
-
-    pub fn to_sink_options(&self) -> SinkOptions {
-        SinkOptions {
-            profile: match self.profile {
-                EncoderProfile::FastQuery => ParquetEncoderProfile::FastQuery,
-                EncoderProfile::Balanced => ParquetEncoderProfile::Balanced,
-                EncoderProfile::CompactArchive => ParquetEncoderProfile::CompactArchive,
-            },
-            column_options: self
-                .column_options
-                .iter()
-                .map(|(name, o)| {
-                    (
-                        name.clone(),
-                        goose_ir::ColumnWriteOptions {
-                            encoding: o.encoding.clone(),
-                            compression: o.compression.clone(),
-                        },
-                    )
-                })
-                .collect(),
-            compression: self.compression.clone(),
-            target_row_group_bytes: self.target_stripe_bytes,
-            target_column_chunk_bytes: self.target_column_chunk_bytes,
-            row_group_rows: self.stripe_rows,
-            page_rows: self.page_rows,
-            ..SinkOptions::default()
-        }
-    }
-
-    pub fn validate_for_schema(&self, schema: &Schema) -> Result<(), IoError> {
-        catalog::WriteOptions::from(self.clone()).validate(schema)
-    }
-}
-
-impl From<EncoderProfile> for goose_format::EncoderProfile {
-    fn from(profile: EncoderProfile) -> Self {
-        match profile {
-            EncoderProfile::Balanced => Self::Balanced,
-            EncoderProfile::FastQuery => Self::FastQuery,
-            EncoderProfile::CompactArchive => Self::CompactArchive,
-        }
-    }
-}
-
-impl From<goose_format::EncoderProfile> for EncoderProfile {
-    fn from(profile: goose_format::EncoderProfile) -> Self {
-        match profile {
-            goose_format::EncoderProfile::Balanced => Self::Balanced,
-            goose_format::EncoderProfile::FastQuery => Self::FastQuery,
-            goose_format::EncoderProfile::CompactArchive => Self::CompactArchive,
-        }
-    }
-}
-
-impl From<GooseWriteOptions> for catalog::WriteOptions {
-    fn from(o: GooseWriteOptions) -> Self {
-        Self {
-            profile: o.profile.into(),
-            column_options: o
-                .column_options
-                .into_iter()
-                .map(|(name, v)| {
-                    (
-                        name,
-                        catalog::ColumnWriteOptions {
-                            encoding: v.encoding,
-                            compression: v.compression,
-                        },
-                    )
-                })
-                .collect(),
-            compression: o.compression,
-            target_stripe_bytes: o.target_stripe_bytes,
-            target_column_chunk_bytes: o.target_column_chunk_bytes,
-            stripe_rows: o.stripe_rows,
-            page_rows: o.page_rows,
-        }
-    }
-}
-
-impl From<catalog::WriteOptions> for GooseWriteOptions {
-    fn from(o: catalog::WriteOptions) -> Self {
-        Self {
-            profile: o.profile.into(),
-            column_options: o
-                .column_options
-                .into_iter()
-                .map(|(name, v)| {
-                    (
-                        name,
-                        GooseColumnWriteOptions {
-                            encoding: v.encoding,
-                            compression: v.compression,
-                        },
-                    )
-                })
-                .collect(),
-            compression: o.compression,
-            target_stripe_bytes: o.target_stripe_bytes,
-            target_column_chunk_bytes: o.target_column_chunk_bytes,
-            stripe_rows: o.stripe_rows,
-            page_rows: o.page_rows,
-        }
-    }
-}
-
 fn resolve_sort_keys(
     schema: &Schema,
     sort_keys: &[GooseSortKey],
@@ -267,7 +193,7 @@ pub(crate) fn empty_goose_file_bytes(
     let writer = FormatFileWriter::new(
         Cursor::new(Vec::new()),
         schema,
-        options.clone().into(),
+        options.clone(),
         Vec::new(),
         BTreeMap::new(),
     )?;
@@ -391,7 +317,7 @@ impl GooseFileWriter {
         let inner = FormatFileWriter::new(
             admitted,
             schema,
-            options.into(),
+            options,
             resolved_sort_keys,
             BTreeMap::new(),
         )?;
@@ -467,7 +393,7 @@ impl<W: Write> GooseFragment<W> {
         let inner = FormatFileWriter::new_stream(
             out,
             schema,
-            options.clone().into(),
+            options.clone(),
             Vec::new(),
             BTreeMap::new(),
         )?;
@@ -485,7 +411,7 @@ impl<W: Write> GooseFragment<W> {
         let inner = FormatFileWriter::new_stream(
             out,
             schema,
-            options.clone().into(),
+            options.clone(),
             Vec::new(),
             BTreeMap::new(),
         )?

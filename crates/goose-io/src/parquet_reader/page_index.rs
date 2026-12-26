@@ -24,7 +24,7 @@ use parquet::file::reader::ChunkReader;
 
 use super::CachedParquetFile;
 use crate::CacheHint;
-use crate::error::IoError;
+use crate::IoError;
 use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
 use crate::object_store::JoinAllResults;
@@ -62,6 +62,14 @@ impl<'a> From<&'a CachedParquetFile> for IndexFile<'a> {
     }
 }
 
+pub(crate) struct PagePlanRequest<'a> {
+    pub(crate) rg_idx: usize,
+    pub(crate) projection: &'a [usize],
+    pub(crate) predicates: Option<&'a [(usize, Vec<EarlyPredicate>)]>,
+    pub(crate) store: Option<&'a Arc<dyn ObjectStore>>,
+    pub(crate) coalesce: CoalesceOptions,
+}
+
 impl PageIndexCache {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -76,25 +84,27 @@ impl PageIndexCache {
         store: Option<&Arc<dyn ObjectStore>>,
         coalesce: CoalesceOptions,
     ) -> exn::Result<Option<Arc<PageScanPlan>>, IoError> {
-        self.plan_probed(file, rg_idx, projection, predicates, store, coalesce, None)
+        self.plan_probed(
+            file,
+            &PagePlanRequest {
+                rg_idx,
+                projection,
+                predicates,
+                store,
+                coalesce,
+            },
+            None,
+        )
     }
 
     /// Plans candidate pages for one row group. The column indexes of the predicate
     /// columns are read first; offset indexes are read only when a column index
     /// rejects at least one page. `probe` skips predicate columns whose page index
     /// has stopped pruning and records the outcome for the rest.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Page planning threads file metadata, I/O options, and the scan's probe state"
-    )]
     pub(crate) fn plan_probed(
         &self,
         file: &IndexFile<'_>,
-        rg_idx: usize,
-        projection: &[usize],
-        predicates: Option<&[(usize, Vec<EarlyPredicate>)]>,
-        store: Option<&Arc<dyn ObjectStore>>,
-        coalesce: CoalesceOptions,
+        req: &PagePlanRequest<'_>,
         probe: Option<&mut PageIndexProbeState>,
     ) -> exn::Result<Option<Arc<PageScanPlan>>, IoError> {
         let index = goose_parquet::pruning::IndexFile {
@@ -104,10 +114,10 @@ impl PageIndexCache {
         };
         self.0.plan_probed(
             &index,
-            rg_idx,
-            projection,
-            predicates,
-            |ranges| read_metadata_ranges(file, store, ranges, coalesce),
+            req.rg_idx,
+            req.projection,
+            req.predicates,
+            |ranges| read_metadata_ranges(file, req.store, ranges, req.coalesce),
             probe,
         )
     }
@@ -260,4 +270,54 @@ impl IndexFile<'_> {
         }
         Ok(())
     }
+}
+
+pub use goose_parquet::pruning::bloom::BloomProbeState;
+
+/// Whether the on-disk Bloom filters prove that no row of `group` satisfies the
+/// conjunction of `predicates`. Called only for groups that survive zone maps,
+/// so a filter is fetched for a column only when one of its equality or IN
+/// predicates can be tested. Any failure to obtain a filter keeps the group.
+#[cfg(feature = "test-utils")]
+pub fn bloom_excludes(
+    file: &super::CachedParquetFile,
+    group: usize,
+    predicates: &[(usize, Vec<EarlyPredicate>)],
+    store: Option<&Arc<dyn ObjectStore>>,
+    coalesce: CoalesceOptions,
+    state: &BloomProbeState,
+) -> exn::Result<bool, IoError> {
+    bloom_excludes_leaves(
+        &file.into(),
+        &file.root_leaf_ranges,
+        group,
+        predicates,
+        store,
+        coalesce,
+        state,
+    )
+}
+
+pub(crate) fn bloom_excludes_leaves(
+    file: &IndexFile<'_>,
+    leaves: &[std::ops::Range<usize>],
+    group: usize,
+    predicates: &[(usize, Vec<EarlyPredicate>)],
+    store: Option<&Arc<dyn ObjectStore>>,
+    coalesce: CoalesceOptions,
+    state: &BloomProbeState,
+) -> exn::Result<bool, IoError> {
+    let index = goose_parquet::pruning::IndexFile {
+        metadata: file.metadata,
+        file_schema: file.file_schema,
+        file_size: file.file_size,
+    };
+    goose_parquet::pruning::bloom::excludes(
+        &index,
+        leaves,
+        group,
+        predicates,
+        |ranges| read_metadata_ranges(file, store, ranges, coalesce),
+        state,
+    )
 }

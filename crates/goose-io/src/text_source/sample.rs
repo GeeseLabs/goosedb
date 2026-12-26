@@ -15,10 +15,28 @@
 use std::collections::VecDeque;
 use std::io::BufRead;
 use std::io::BufReader;
+use std::path::Path;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::*;
+use super::SampleField;
+use super::TextFileEntry;
+use super::TextFormat;
+use super::TextScanOptions;
+use super::document;
+use super::infer_schema_from_sample;
+use super::open_text_file;
+use super::read_sample_prefix;
+use super::resolve_compression;
+use super::resolve_file_len;
+use super::sniff_delimiter;
+use crate::IoError;
+use crate::local_io::AdmittedFile;
+use crate::object_store::ObjectStore;
+use crate::opendal_store::is_remote_uri;
+use crate::text_stream::TextCompression;
+use crate::text_stream::read_prefix;
 
 #[derive(PartialEq, Eq)]
 struct SampleKey {
@@ -171,7 +189,7 @@ pub(super) fn sample_file(
     )?;
     if let (Some(cache), Some(key)) = (cache, cache_key)
         && fields_fit(&fields)
-        && crate::caching::file_version(path).ok() == Some(key.version)
+        && crate::object_store::local::file_version(path).ok() == Some(key.version)
     {
         let mut entries = cache.0.lock();
         entries.retain(|(k, _)| k != &key);

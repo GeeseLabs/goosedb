@@ -14,6 +14,8 @@
 
 use std::io::BufRead;
 
+use bytes::Buf;
+
 use super::jsonl::line_len;
 use crate::IoError;
 use crate::text_stream::text_read_error;
@@ -143,7 +145,6 @@ impl<R: BufRead> DocumentRecords<R> {
         limit: usize,
         truncated: bool,
     ) -> exn::Result<bool, IoError> {
-        use bytes::Buf;
         loop {
             if !self.pending.is_empty()
                 && let Some(n) =

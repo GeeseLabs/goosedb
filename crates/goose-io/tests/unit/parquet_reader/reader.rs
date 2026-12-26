@@ -12,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_function::stats::ColumnStats;
 use goose_io::parquet_decoder::EarlyPredicate;
-use goose_io::runtime_filter::RuntimeFilter;
-use goose_io::stats::ColumnStats;
-use goose_io::table_source::AdaptiveFilterFeedback;
 use goose_io::test_utils::parquet_reader::CachedParquetFileTestExt;
 use goose_io::test_utils::parquet_reader::ParquetTableSourceTestExt;
+use goose_io::test_utils::table_source::AdaptiveFilterFeedback;
 use goose_ir::BinaryOp;
 use goose_ir::ScalarValue;
 use goose_parquet::filter::FilterStage;
@@ -27,10 +26,11 @@ use goose_parquet::filter::reorder_stages_with_feedback;
 use goose_parquet::filter::scan_runtime_filters;
 use goose_parquet::test_utils::estimate_cmp_rg_selectivity;
 use goose_parquet::test_utils::estimate_rf_rg_selectivity;
+use goose_vector::runtime_filter::RuntimeFilter;
 
 #[test]
 fn stage_rows_bound_unloaded_files_only_with_recorded_counts() {
-    use goose_io::table_source::TableSource;
+    use goose_io::TableSource;
     use goose_io::test_utils::stage_scan::ParquetStageFile;
     use goose_io::test_utils::stage_scan::ParquetStageScan;
     use goose_io::test_utils::stage_scan::WireSchema;
@@ -57,13 +57,9 @@ fn stage_rows_bound_unloaded_files_only_with_recorded_counts() {
             fallback_rows_per_file: 12,
             fallback_bytes_per_file: 128,
         };
-        let table = goose_io::parquet_reader::ParquetTableSource::from_stage_scan(
-            "t",
-            scan,
-            &[],
-            Default::default(),
-        )
-        .unwrap();
+        let table =
+            goose_io::ParquetTableSource::from_stage_scan("t", scan, &[], Default::default())
+                .unwrap();
         assert_eq!(
             table.estimated_row_count(),
             Some(Estimate::Point { value: 12, source })
@@ -94,13 +90,9 @@ fn stage_rows_bound_unloaded_files_only_with_recorded_counts() {
         file("b.parquet", Some(9)),
         file("c.parquet", Some(4)),
     ];
-    let table = goose_io::parquet_reader::ParquetTableSource::from_stage_scan(
-        "t",
-        stage(counted),
-        &[],
-        Default::default(),
-    )
-    .unwrap();
+    let table =
+        goose_io::ParquetTableSource::from_stage_scan("t", stage(counted), &[], Default::default())
+            .unwrap();
     assert!(
         table
             .lazy_files_ref()
@@ -109,13 +101,9 @@ fn stage_rows_bound_unloaded_files_only_with_recorded_counts() {
     );
     assert_eq!(table.row_count_upper_bound(), Some(18));
     let partial = vec![file("a.parquet", Some(5)), file("b.parquet", None)];
-    let table = goose_io::parquet_reader::ParquetTableSource::from_stage_scan(
-        "t",
-        stage(partial),
-        &[],
-        Default::default(),
-    )
-    .unwrap();
+    let table =
+        goose_io::ParquetTableSource::from_stage_scan("t", stage(partial), &[], Default::default())
+            .unwrap();
     assert_eq!(table.row_count_upper_bound(), None);
 }
 
@@ -599,13 +587,7 @@ fn hive_schema_union_widens_before_filtering_hidden_columns() {
         }
         let schema = Arc::new(Schema::new(fields));
         let rows = RowVector::new(schema.clone(), columns).unwrap();
-        goose_io::parquet_writer::write_parquet_file(
-            &dir.join("events.parquet"),
-            &schema,
-            &[rows],
-            8,
-        )
-        .unwrap();
+        goose_io::write_parquet_file(&dir.join("events.parquet"), &schema, &[rows], 8).unwrap();
     }
     let table = ParquetTableSource::open_locations(
         "events",
@@ -1024,7 +1006,7 @@ fn on_disk_bloom_bails_out_on_unproductive_column_and_keeps_productive_column() 
 
 #[test]
 fn integer_membership_prunes_metadata_gaps_only_with_a_complete_key_set() {
-    use goose_io::stats::can_prune_with_filters;
+    use goose_function::stats::can_prune_with_filters;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::Schema;
@@ -1393,14 +1375,15 @@ fn parquet_wrapping_row_groups_use_witnessed_endpoints_without_inflating_repeats
         let file_meta = FileMetaData::new(2, total_rows, None, None, desc, Some(vec![col_order]));
         let metadata = Arc::new(ParquetMetaData::new(file_meta, row_groups));
         let cached = goose_io::test_utils::parquet_reader::metadata::build_cached_parquet_file(
-            std::path::PathBuf::from("synthetic.parquet"),
-            "synthetic.parquet".to_string(),
+            goose_io::test_utils::parquet_reader::metadata::ParquetFileInput {
+                path: std::path::PathBuf::from("synthetic.parquet"),
+                key: "synthetic.parquet".to_string(),
+                pread: None,
+                metadata,
+                footer_and_tail: None,
+                file_size: 0,
+            },
             None,
-            None,
-            metadata,
-            None,
-            None,
-            0,
         )
         .unwrap();
         goose_io::test_utils::parquet_reader::synthetic_parquet_table_source(cached)
@@ -1960,14 +1943,15 @@ fn weighted_interval_column_ndv_bounds_sliding_windows_and_fallbacks() {
         let file_meta = FileMetaData::new(2, total_rows, None, None, desc, Some(vec![col_order]));
         let metadata = Arc::new(ParquetMetaData::new(file_meta, row_groups));
         let cached = goose_io::test_utils::parquet_reader::metadata::build_cached_parquet_file(
-            std::path::PathBuf::from("synthetic.parquet"),
-            "synthetic.parquet".to_string(),
+            goose_io::test_utils::parquet_reader::metadata::ParquetFileInput {
+                path: std::path::PathBuf::from("synthetic.parquet"),
+                key: "synthetic.parquet".to_string(),
+                pread: None,
+                metadata,
+                footer_and_tail: None,
+                file_size: 0,
+            },
             None,
-            None,
-            metadata,
-            None,
-            None,
-            0,
         )
         .unwrap();
         goose_io::test_utils::parquet_reader::synthetic_parquet_table_source(cached)
@@ -2240,7 +2224,7 @@ fn remote_opens_skip_size_probes_and_read_every_row() {
     use std::sync::Arc;
 
     use goose_io::ObjectStore;
-    use goose_io::table_source::TableSource;
+    use goose_io::TableSource;
     use goose_io::test_utils::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
     use parquet::file::metadata::KeyValue;
     use parquet::file::properties::WriterProperties;
@@ -2302,7 +2286,7 @@ fn remote_opens_skip_size_probes_and_read_every_row() {
     for (suffix_reads, listed) in [(false, listed.clone()), (true, HashMap::new())] {
         let log = Arc::new(RequestLogStore::in_memory(objects.clone(), suffix_reads));
         let store: Arc<dyn ObjectStore> = log.clone();
-        let table = goose_io::parquet_reader::ParquetTableSource::open_expanded(
+        let table = goose_io::ParquetTableSource::open_expanded(
             "t",
             &expanded,
             &listed,
@@ -2392,12 +2376,12 @@ mod object_store_scan {
     use arrow_schema::Schema as ArrowSchema;
     use goose_io::ObjectStore;
     use goose_io::ObjectStoreScanOptions;
+    use goose_io::ParquetTableSource;
+    use goose_io::TableSource;
     use goose_io::parquet_decoder::EarlyPredicate;
-    use goose_io::parquet_reader::ParquetTableSource;
-    use goose_io::table_source::AdaptiveFilterFeedback;
-    use goose_io::table_source::TableSource;
     use goose_io::test_utils::parquet_reader::CachedParquetFileTestExt;
     use goose_io::test_utils::parquet_reader::ParquetTableSourceTestExt;
+    use goose_io::test_utils::table_source::AdaptiveFilterFeedback;
     use goose_ir::BinaryOp;
     use goose_ir::Expr;
     use goose_ir::ScalarValue;
@@ -2952,17 +2936,18 @@ mod object_store_scan {
         let p0 = make_file(0);
         let p1 = make_file(64);
         let mut table = ParquetTableSource::open("lazy_fb", vec![p0.clone(), p1.clone()]).unwrap();
-        let files = std::mem::take(table.files_mut());
-        *table.lazy_files_mut() = files
-            .into_iter()
+        let lazy = table
+            .files_ref()
+            .iter()
             .map(|cf| goose_io::test_utils::parquet_reader::LazyParquetFile {
-                path: cf.path,
-                key: cf.key,
+                path: cf.path.clone(),
+                key: cf.key.clone(),
                 known_size: Some(cf.file_size),
                 known_rows: None,
                 loaded: std::sync::OnceLock::new(),
             })
             .collect();
+        table.replace_with_lazy_files(lazy);
 
         let filters = [col("k").eq(lit(1i64))];
         let (morsels, _) = table
@@ -3028,7 +3013,7 @@ fn local_lookahead_preserves_logical_progress_and_tail_budgets() {
 
     // Supply a resident chunk directly so this also runs without a kernel read ring.
     let pm = whole[0]
-        .downcast_custom::<goose_io::table_source::ParquetMorsel>()
+        .downcast_custom::<goose_io::ParquetMorsel>()
         .unwrap();
     let (file, ranges) =
         goose_io::test_utils::parquet_reader::morsel::plan_local_morsel_prefetch(pm, None).unwrap();
@@ -3128,10 +3113,8 @@ fn parallel_local_open_plan_lazy_stats_and_cursor_metadata_parity() {
         let host = GlobalContext::isolated().parallelism(threads).build();
         let _guard = host.enter();
         let table = goose_io::ParquetTableSource::open("par_local", paths.clone()).unwrap();
-        // Opening must not eagerly decode any column's row-group stats or allocate
-        // SerializedFileReader.
+        // Opening must not eagerly decode any column's row-group stats.
         for cf in table.files() {
-            assert!(cf.reader.is_none());
             assert!(
                 cf.col_rg_stats_ref()
                     .iter()
@@ -3161,7 +3144,7 @@ fn parallel_local_open_plan_lazy_stats_and_cursor_metadata_parity() {
                 .iter()
                 .map(|m| {
                     let pm = m
-                        .downcast_custom::<goose_io::table_source::ParquetMorsel>()
+                        .downcast_custom::<goose_io::ParquetMorsel>()
                         .expect("ParquetMorsel");
                     assert!(pm.cached_metadata.is_some());
                     (
@@ -3355,7 +3338,7 @@ fn local_metadata_reader_matches_reference_across_single_and_prefix_tail_reads()
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
-    let pread = goose_io::pread::PreadFile::open(&path).unwrap();
+    let pread = goose_io::PreadFile::open(&path).unwrap();
     let reference = SerializedFileReader::new(pread.clone()).unwrap();
     let mut scratch = Vec::new();
     // Covers exact 8-byte trailer, overlapping prefix copy, and single-read tail paths.
@@ -3595,7 +3578,7 @@ fn narrow_bloom_and_prefix_page_index_skip_scan_work() {
 fn parquet_split_sort_bounds_report_exact_row_group_values() {
     use std::sync::Arc;
 
-    use goose_io::table_source::TableSource;
+    use goose_io::TableSource;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::Schema;
@@ -3640,7 +3623,7 @@ fn parquet_split_sort_bounds_report_exact_row_group_values() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bounds.parquet");
     goose_io::write_parquet_file(&path, &schema, &[batch], 8).unwrap();
-    let table = goose_io::parquet_reader::ParquetTableSource::open("t", vec![path]).unwrap();
+    let table = goose_io::ParquetTableSource::open("t", vec![path]).unwrap();
     let (splits, _) = table
         .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[2, 0, 1]), &[], 8))
         .unwrap();
@@ -3707,7 +3690,7 @@ fn parquet_split_sort_bounds_reject_truncated_bounds_and_keep_sql_order() {
     use arrow_schema::DataType as ArrowType;
     use arrow_schema::Field as ArrowField;
     use arrow_schema::Schema as ArrowSchema;
-    use goose_io::table_source::TableSource;
+    use goose_io::TableSource;
     use goose_vector::SplitSortBounds;
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
@@ -3765,7 +3748,7 @@ fn parquet_split_sort_bounds_reject_truncated_bounds_and_keep_sql_order() {
         writer.flush().unwrap();
     }
     writer.close().unwrap();
-    let table = goose_io::parquet_reader::ParquetTableSource::open("t", vec![path]).unwrap();
+    let table = goose_io::ParquetTableSource::open("t", vec![path]).unwrap();
     let (splits, _) = table
         .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4))
         .unwrap();
@@ -3841,7 +3824,7 @@ fn parquet_split_sort_bounds_reject_truncated_bounds_and_keep_sql_order() {
 fn parquet_split_sort_bounds_reserve_decoded_uuid_text() {
     use std::sync::Arc;
 
-    use goose_io::table_source::TableSource;
+    use goose_io::TableSource;
     use goose_vector::SplitSortBounds;
     use parquet::data_type::FixedLenByteArray;
     use parquet::data_type::FixedLenByteArrayType;
@@ -3874,7 +3857,7 @@ fn parquet_split_sort_bounds_reserve_decoded_uuid_text() {
     group.close().unwrap();
     writer.close().unwrap();
 
-    let table = goose_io::parquet_reader::ParquetTableSource::open("t", vec![path]).unwrap();
+    let table = goose_io::ParquetTableSource::open("t", vec![path]).unwrap();
     let (splits, _) = table
         .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4))
         .unwrap();

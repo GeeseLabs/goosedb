@@ -39,7 +39,7 @@ use super::ObjectStore;
 use super::ObjectStoreMetrics;
 use super::prepare_coalesced_requests;
 use super::reassemble_span_into_outputs;
-use crate::error::IoError;
+use crate::IoError;
 use crate::pread::PreadFile;
 
 const BYTES_PER_MB: f64 = 1_000_000.0;
@@ -208,7 +208,7 @@ struct SimulatedObjectStoreInner {
 
 impl SimulatedObjectStoreInner {
     fn open_or_get_file(&self, path: &Path) -> exn::Result<(u64, PreadFile), IoError> {
-        let (_, version) = crate::caching::file_version(path)?;
+        let (_, version) = crate::object_store::local::file_version(path)?;
         if let Some((stamp, f)) = self.files.read().get(path)
             && *stamp == version
         {
@@ -222,7 +222,7 @@ impl SimulatedObjectStoreInner {
             self.cache.write().retain(|(p, _, _, _), _| p != path);
         }
         let fd = std::fs::File::open(path).map_err(|e| IoError::transport(e.to_string()))?;
-        let (_, stamp) = crate::caching::file_handle_version(&fd)?;
+        let (_, stamp) = crate::object_store::local::file_handle_version(&fd)?;
         let opened = PreadFile::from_file(Arc::new(fd))?;
         files.insert(path.into(), (stamp, opened.clone()));
         Ok((stamp, opened))
@@ -280,7 +280,7 @@ impl SimulatedObjectStoreInner {
         }
 
         if self.config.enable_cache {
-            let hit = crate::caching::file_version(&path)
+            let hit = crate::object_store::local::file_version(&path)
                 .ok()
                 .and_then(|(_, version)| {
                     self.cache
@@ -373,7 +373,7 @@ impl ObjectStore for SimulatedObjectStore {
         &'a self,
         key: &'a str,
     ) -> BoxFuture<'a, exn::Result<Option<(u64, u64)>, IoError>> {
-        Box::pin(async move { crate::caching::file_version(Path::new(key)).map(Some) })
+        Box::pin(async move { crate::object_store::local::file_version(Path::new(key)).map(Some) })
     }
 
     fn file_len<'a>(&'a self, key: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {

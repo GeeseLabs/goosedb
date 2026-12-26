@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::ScalarValue;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
+
 use super::CachedNdv;
 use super::GooseTableSource;
 use super::SortedStripeBounds;
@@ -21,10 +25,6 @@ use crate::goose_db::stripe::DistinctCount;
 
 impl GooseTableSource {
     fn compute_column_ndv(&self, index: usize) -> Option<CachedNdv> {
-        use goose_ir::ScalarValue;
-        use goose_ir::stats::Estimate;
-        use goose_ir::stats::Provenance;
-
         let total_rows = self.total_rows;
         let summary = self.column_summaries.get(index)?;
         let non_null_rows = total_rows.saturating_sub(summary.null_count);
@@ -67,7 +67,7 @@ impl GooseTableSource {
             .min_value()
             .and_then(integer)
             .zip(summary.max_value().and_then(integer))
-            .and_then(|(lo, hi)| crate::stats::integer_domain_span(lo, hi));
+            .and_then(|(lo, hi)| goose_function::stats::integer_domain_span(lo, hi));
         let non_null_limit = span.unwrap_or(non_null_rows).min(non_null_rows);
         let incl_limit = non_null_limit
             .saturating_add(u64::from(has_null))

@@ -16,14 +16,17 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use bytes::Bytes;
+use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 pub use goose_parquet::metadata::compressed_leaf_bytes;
 pub use goose_parquet::metadata::extract_rg_col_stats_with_order;
+#[cfg(feature = "test-utils")]
 pub use goose_parquet::metadata::extract_rg_stats;
-pub use goose_parquet::metadata::extract_rg_stats_with_metadata;
-pub use goose_parquet::metadata::rg_compressed_bytes;
+pub(crate) use goose_parquet::metadata::extract_rg_stats_with_metadata;
+pub(crate) use goose_parquet::metadata::rg_compressed_bytes;
 pub use goose_parquet::metadata::row_group_rows;
 use goose_parquet::metadata::validate_chunk_range;
 pub(crate) use goose_parquet::schema::ScalarEncoding;
@@ -31,21 +34,18 @@ pub(crate) use goose_parquet::schema::map_parquet_type;
 pub use goose_parquet::schema::parquet_schema_from_metadata;
 pub(crate) use goose_parquet::schema::scalar_encoding;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 
 use super::CachedParquetFile;
-use crate::error::IoError;
+use crate::IoError;
+use crate::decoded_cache::Cache;
+use crate::decoded_cache::Key;
 use crate::object_store::ObjectStore;
-use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
-use crate::object_store::PARQUET_TRAILER_BYTES;
-use crate::object_store::decode_parquet_footer_metadata;
-use crate::object_store::fetch_parquet_footer_bytes;
-use crate::object_store::load_parquet_metadata_and_tail_with_len;
 use crate::object_store::meta_pipeline::local_metadata_threads;
 use crate::object_store::meta_pipeline::run_interleaved_fetch_decode;
 use crate::pread::PreadFile;
-use crate::stats::ColumnStats;
 
 pub fn load_remote_files<'a>(
     store: &Arc<dyn ObjectStore>,
@@ -125,13 +125,15 @@ pub(super) fn load_remote_files_with_known_sizes(
             interrupt()?;
             let (size, meta, footer, tail) = decode_parquet_footer_metadata(key, *listed_len, raw)?;
             build_cached_parquet_file_with(
-                PathBuf::from(key),
-                key.clone(),
-                None,
-                meta,
-                Some((footer, tail)),
+                ParquetFileInput {
+                    path: PathBuf::from(key),
+                    key: key.clone(),
+                    pread: None,
+                    metadata: meta,
+                    footer_and_tail: Some((footer, tail)),
+                    file_size: size,
+                },
                 table_schema,
-                size,
                 interrupt,
             )
         },
@@ -324,11 +326,6 @@ pub(crate) fn read_local_with_exactness(
     scratch: &mut Vec<u8>,
     interrupt: super::Interrupt<'_>,
 ) -> exn::Result<ParsedFooter, IoError> {
-    use parquet::file::metadata::ParquetMetaDataReader;
-
-    use crate::decoded_cache::Cache;
-    use crate::decoded_cache::Key;
-
     // A file can be rewritten in one filesystem timestamp tick. Bind the
     // metadata to the complete footer even for a still-open descriptor.
     let len = parquet::file::reader::Length::len(pread);
@@ -389,14 +386,15 @@ fn load_local_parquet_file(
     let file_size = parquet::file::reader::Length::len(&pread);
     let (meta, exactness) = read_local_with_exactness(&pread, &path, scratch, interrupt)?;
     let mut file = build_cached_parquet_file(
-        path,
-        key.to_owned(),
-        Some(pread),
-        None,
-        meta,
-        None,
+        ParquetFileInput {
+            path,
+            key: key.to_owned(),
+            pread: Some(pread),
+            metadata: meta,
+            footer_and_tail: None,
+            file_size,
+        },
         table_schema,
-        file_size,
     )?;
     file.exactness = exactness;
     Ok(file)
@@ -436,13 +434,15 @@ pub(super) fn load_single_parquet_file_with(
         let (file_size, meta, raw_footer, tail) =
             load_parquet_metadata_and_tail_with_len(st, key, footer_only, known_size)?;
         return build_cached_parquet_file_with(
-            PathBuf::from(key),
-            key.to_owned(),
-            None,
-            meta,
-            Some((raw_footer, tail)),
+            ParquetFileInput {
+                path: PathBuf::from(key),
+                key: key.to_owned(),
+                pread: None,
+                metadata: meta,
+                footer_and_tail: Some((raw_footer, tail)),
+                file_size,
+            },
             table_schema,
-            file_size,
             interrupt,
         );
     }
@@ -471,51 +471,38 @@ pub(crate) fn footer_exactness(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CachedParquetFile construction aggregates file paths, handles, metadata, and stats"
-)]
+/// Source metadata and handles used to construct a `CachedParquetFile`.
+pub struct ParquetFileInput {
+    pub path: PathBuf,
+    pub key: String,
+    pub pread: Option<PreadFile>,
+    pub metadata: Arc<ParquetMetaData>,
+    pub footer_and_tail: Option<(Bytes, Bytes)>,
+    pub file_size: u64,
+}
+
 pub fn build_cached_parquet_file(
-    path: PathBuf,
-    key: String,
-    pread: Option<PreadFile>,
-    reader: Option<Arc<SerializedFileReader<PreadFile>>>,
-    metadata: Arc<ParquetMetaData>,
-    footer_and_tail: Option<(bytes::Bytes, bytes::Bytes)>,
+    input: ParquetFileInput,
     table_schema: Option<&Schema>,
-    file_size: u64,
 ) -> exn::Result<CachedParquetFile, IoError> {
-    let mut file = build_cached_parquet_file_with(
+    build_cached_parquet_file_with(input, table_schema, &super::uninterrupted)
+}
+
+/// [`build_cached_parquet_file`] polling `interrupt` while the retained footer's exactness
+/// flags are decoded.
+fn build_cached_parquet_file_with(
+    input: ParquetFileInput,
+    table_schema: Option<&Schema>,
+    interrupt: super::Interrupt<'_>,
+) -> exn::Result<CachedParquetFile, IoError> {
+    let ParquetFileInput {
         path,
         key,
         pread,
         metadata,
         footer_and_tail,
-        table_schema,
         file_size,
-        &super::uninterrupted,
-    )?;
-    file.reader = reader;
-    Ok(file)
-}
-
-/// [`build_cached_parquet_file`] without a decoded reader, polling `interrupt` while the
-/// retained footer's exactness flags are decoded.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CachedParquetFile construction aggregates file paths, handles, metadata, and stats"
-)]
-fn build_cached_parquet_file_with(
-    path: PathBuf,
-    key: String,
-    pread: Option<PreadFile>,
-    metadata: Arc<ParquetMetaData>,
-    footer_and_tail: Option<(bytes::Bytes, bytes::Bytes)>,
-    table_schema: Option<&Schema>,
-    file_size: u64,
-    interrupt: super::Interrupt<'_>,
-) -> exn::Result<CachedParquetFile, IoError> {
-    let reader = None;
+    } = input;
     let (file_schema, unsupported) =
         crate::parquet_variant::top_level_parquet_schema_lenient(&metadata)?;
     let root_leaf_ranges = crate::parquet_variant::root_leaf_ranges(&metadata);
@@ -539,7 +526,6 @@ fn build_cached_parquet_file_with(
         path,
         key,
         pread,
-        reader,
         arrow_cache: crate::parquet_variant::has_nested_parquet_fields(&metadata)
             .then(Arc::default),
         metadata,
@@ -621,4 +607,257 @@ pub fn read_parquet_schema(path: &Path) -> exn::Result<Schema, IoError> {
         ))
     })?;
     parquet_schema_from_metadata(reader.metadata())
+}
+
+pub fn load_parquet_metadata_from_store(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+) -> exn::Result<(u64, Arc<ParquetMetaData>), IoError> {
+    load_parquet_metadata_from_store_with_len(store, key, None)
+}
+
+/// Loads Parquet metadata for an object whose length the caller already knows, so reading it
+/// needs no size probe (`HEAD`) before the footer range read.
+pub fn load_parquet_metadata_from_store_with_len(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    known_len: Option<u64>,
+) -> exn::Result<(u64, Arc<ParquetMetaData>), IoError> {
+    let (file_len, meta, _, _) =
+        load_parquet_metadata_and_tail_with_len(store, key, false, known_len)?;
+    Ok((file_len, meta))
+}
+
+pub(crate) use goose_parquet::metadata::PARQUET_FOOTER_PREFETCH_BYTES;
+pub(crate) use goose_parquet::metadata::PARQUET_MIN_FILE_BYTES;
+pub(crate) use goose_parquet::metadata::PARQUET_TRAILER_BYTES;
+
+/// Loads Parquet metadata and raw tail/footer bytes when the caller already knows the object
+/// length (from an Iceberg manifest or a listing), so no size probe is needed.
+pub(crate) fn load_parquet_metadata_and_tail_with_len(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    footer_only: bool,
+    listed_len: Option<u64>,
+) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
+    let store = Arc::clone(store);
+    let key = key.to_owned();
+    let deadline = crate::object_store::io_deadline();
+    let budget = goose_vector::ScanByteBudget::current();
+    crate::object_store::run_io(async move {
+        crate::object_store::query_read(&budget, deadline, async move {
+            let io = crate::IoGlobalContext::current();
+            io.read(
+                store.as_ref(),
+                PARQUET_FOOTER_PREFETCH_BYTES,
+                read_parquet_footer(&store, &key, footer_only, listed_len, None),
+            )
+            .await
+        })
+        .await
+    })
+}
+
+pub(crate) struct RawParquetFooter {
+    pub(crate) file_len: u64,
+    pub(crate) footer_start: u64,
+    pub(crate) raw_footer: Bytes,
+    pub(crate) tail: Bytes,
+}
+
+fn wrap_listed_len_footer_error(
+    key: &str,
+    listed_len: Option<u64>,
+    error: exn::Exn<IoError>,
+) -> exn::Exn<IoError> {
+    // A length taken from a manifest or a listing is another system's hint.
+    // When the object does not match it, point at the hint instead of at the
+    // file, but only for outcomes that are about the bytes: a corrupted
+    // footer is re-framed, a short or out-of-bounds read stays `Transport`
+    // so callers keep retrying with the recorded length named, and anything
+    // else (cancelled, expired) is passed through so it is not misreported.
+    match (listed_len, error.code) {
+        (Some(len), goose_ir::ErrorCode::DataCorruption) => {
+            error.raise(IoError::data_corruption(format!(
+                "Parquet footer of {} does not match the recorded length {len} bytes (from the \
+                 Iceberg manifest or listing)",
+                crate::redact_uri(key)
+            )))
+        }
+        (Some(len), goose_ir::ErrorCode::Transport) => error.raise(IoError::transport(format!(
+            "reading {} with the recorded length {len} bytes (from the Iceberg manifest \
+                 or listing) failed",
+            crate::redact_uri(key)
+        ))),
+        _ => error,
+    }
+}
+
+pub(crate) async fn read_parquet_footer(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    footer_only: bool,
+    listed_len: Option<u64>,
+    budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
+) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
+    let raw = fetch_parquet_footer_bytes(store, key, footer_only, listed_len, budget).await?;
+    decode_parquet_footer_metadata(key, listed_len, raw)
+}
+
+/// Fetches raw Parquet footer + tail bytes asynchronously without performing CPU Thrift parsing.
+pub(crate) async fn fetch_parquet_footer_bytes(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    footer_only: bool,
+    listed_len: Option<u64>,
+    budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
+) -> exn::Result<RawParquetFooter, IoError> {
+    fetch_parquet_footer_bytes_inner(store, key, footer_only, listed_len, budget)
+        .await
+        .map_err(|error| wrap_listed_len_footer_error(key, listed_len, error))
+}
+
+/// Parses previously fetched Parquet footer bytes on a CPU worker thread.
+pub(crate) fn decode_parquet_footer_metadata(
+    key: &str,
+    listed_len: Option<u64>,
+    raw: RawParquetFooter,
+) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
+    let RawParquetFooter {
+        file_len,
+        footer_start,
+        raw_footer,
+        tail,
+    } = raw;
+    let cache = crate::decoded_cache::Cache::<Arc<ParquetMetaData>>::current();
+    let version =
+        crate::decoded_cache::Key::new(key, file_len, &raw_footer, ("remote", footer_start));
+    if let Some(metadata) = cache.get(version) {
+        return Ok((file_len, metadata, raw_footer, tail));
+    }
+    let meta = goose_parquet::metadata::decode_parquet_footer_metadata(
+        raw_footer.clone(),
+        footer_start,
+        file_len,
+    )
+    .map_err(|e| {
+        wrap_listed_len_footer_error(
+            key,
+            listed_len,
+            exn::Exn::new(IoError::data_corruption(format!(
+                "Failed to parse Parquet metadata {}: {e}",
+                crate::redact_uri(key)
+            ))),
+        )
+    })?;
+    let meta = Arc::new(meta);
+    cache.insert(version, meta.clone(), meta.memory_size());
+    Ok((file_len, meta, raw_footer, tail))
+}
+
+async fn fetch_parquet_footer_bytes_inner(
+    store: &Arc<dyn ObjectStore>,
+    key: &str,
+    footer_only: bool,
+    listed_len: Option<u64>,
+    budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
+) -> exn::Result<RawParquetFooter, IoError> {
+    let limit = if footer_only {
+        PARQUET_TRAILER_BYTES
+    } else {
+        PARQUET_FOOTER_PREFETCH_BYTES
+    };
+    let too_small = |len: u64| {
+        IoError::data_corruption(format!(
+            "Parquet file {} too small ({len} bytes)",
+            crate::redact_uri(key)
+        ))
+    };
+    // A recorded length addresses the tail directly. Otherwise a suffix read returns the
+    // length and the tail in one request, and stores without one take a size probe first.
+    let suffix = if listed_len.is_none() {
+        store.try_read_suffix(key, limit as usize).await?
+    } else {
+        None
+    };
+    let (file_len, tail) = match suffix {
+        Some(suffix) => suffix,
+        None => {
+            let len = match listed_len {
+                Some(len) => len,
+                None => store.file_len(key).await?,
+            };
+            if len < PARQUET_MIN_FILE_BYTES {
+                exn::bail!(too_small(len));
+            }
+            let n = len.min(limit);
+            let bytes = store
+                .get_with_hint(key, len - n, n as usize, crate::CacheHint::HotMetadata)
+                .await?;
+            (len, bytes)
+        }
+    };
+    if file_len < PARQUET_MIN_FILE_BYTES {
+        exn::bail!(too_small(file_len));
+    }
+    let tail_len = file_len.min(limit) as usize;
+    let tail_start = file_len - tail_len as u64;
+    crate::object_store::validate_range_len(
+        crate::object_store::ByteRange::new(tail_start, tail_len),
+        tail.len(),
+    )?;
+    let total_footer_bytes =
+        goose_parquet::metadata::footer_length(&tail, file_len, || crate::redact_uri(key))?;
+
+    let footer_start = file_len - total_footer_bytes;
+    // Concurrent discovery shares one byte window. A single oversized footer
+    // takes the whole window and can still be opened just as in serial mode.
+    let _permit = if let Some((semaphore, capacity)) = budget {
+        Some(
+            semaphore
+                .acquire(
+                    usize::try_from(total_footer_bytes)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(2)
+                        .clamp(1, capacity),
+                )
+                .await,
+        )
+    } else {
+        None
+    };
+    let raw_footer: Bytes = if footer_start >= tail_start {
+        let offset = (footer_start - tail_start) as usize;
+        tail.slice(offset..)
+    } else {
+        let missing_len = usize::try_from(tail_start - footer_start).map_err(|_| {
+            IoError::data_corruption("Parquet footer prefix exceeds addressable size")
+        })?;
+        let combined_len = missing_len
+            .checked_add(tail.len())
+            .ok_or_else(|| IoError::overflow("Parquet footer size overflow"))?;
+        let prefix = store
+            .get_with_hint(
+                key,
+                footer_start,
+                missing_len,
+                crate::CacheHint::HotMetadata,
+            )
+            .await?;
+        crate::object_store::validate_range_len(
+            crate::object_store::ByteRange::new(footer_start, missing_len),
+            prefix.len(),
+        )?;
+        let mut combined = Vec::with_capacity(combined_len);
+        combined.extend_from_slice(&prefix);
+        combined.extend_from_slice(&tail);
+        Bytes::from(combined)
+    };
+
+    Ok(RawParquetFooter {
+        file_len,
+        footer_start,
+        raw_footer,
+        tail,
+    })
 }

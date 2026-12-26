@@ -19,6 +19,10 @@
 //! device is recognized by the model name its vendor gives it, so network volumes, the root
 //! disk and personal workstations never qualify.
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -142,9 +146,6 @@ fn has_instance_storage_model(host: &GlobalContext, device: &str) -> bool {
 /// Whether this process can create `dir` on `mount`, or already owns it privately.
 #[cfg(unix)]
 fn usable(mount: &Path, dir: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
-
     let target = match std::fs::symlink_metadata(dir) {
         Ok(found) => {
             // SAFETY: geteuid has no preconditions and cannot fail.

@@ -297,8 +297,10 @@ fn staging_enforces_not_null_empty_skip_raii_drop_and_location_policy() {
     // 5. Confining LocationPolicy strictly to `table_dir` still stages inside `table_dir`
     // (never escaping into `table_dir.parent()`), and remote URIs stage in OS temp dir rather
     // than creating a relative `./remote-staging/` directory in CWD.
-    let self_confined = StorageCredentials::default()
-        .with_location_policy(LocationPolicy::confined(vec![table_dir.clone()]));
+    let self_confined =
+        StorageCredentials::default().with_location_policy(LocationPolicy::confined(vec![
+            table_dir.canonicalize().unwrap(),
+        ]));
     let local_staged = stage_dml_batches_to_parquet(
         &staging_meta,
         std::slice::from_ref(&valid),

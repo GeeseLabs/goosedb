@@ -24,7 +24,7 @@ use std::collections::HashSet;
 use roaring::RoaringTreemap;
 
 use super::DmlConflictPolicy;
-use crate::error::IoError;
+use crate::IoError;
 use crate::iceberg::compact::CompactBackend;
 use crate::iceberg::compact::FileRefKey;
 use crate::iceberg::compact::LoadedSnapshotEntries;

@@ -27,14 +27,17 @@ use std::task::Waker;
 pub use bytes::Bytes;
 use goose_ir::ErrorCode;
 use parking_lot::Mutex;
-use parquet::file::metadata::ParquetMetaData;
 
-use crate::error::IoError;
+use crate::IoError;
 
+pub(crate) mod local;
+pub(crate) mod memory;
 pub(crate) mod meta_pipeline;
 #[cfg(feature = "test-utils")]
 pub(crate) mod sim;
 pub(crate) mod wire_reads;
+pub use local::LocalFileStore;
+pub use local::file_version;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub use sim::SimulatedObjectStore;
@@ -664,15 +667,13 @@ impl Wake for SlotWaker {
 }
 
 pub(crate) mod test_internal {
-    use super::*;
-
     /// Zero-dependency concurrent future join combinator for borrowed futures (`Pin<Box<dyn Future
     /// + Send + '_>>`) with O(1)-per-wakeup readiness tracking.
     pub struct JoinAllResults<'a, T> {
-        pub(super) futures: Vec<Option<BoxFuture<'a, exn::Result<T, IoError>>>>,
+        pub(super) futures: Vec<Option<super::BoxFuture<'a, exn::Result<T, crate::IoError>>>>,
         pub(super) results: Vec<Option<T>>,
-        pub(super) wakers: Vec<Waker>,
-        pub(super) ready: Arc<ReadyQueue>,
+        pub(super) wakers: Vec<std::task::Waker>,
+        pub(super) ready: std::sync::Arc<super::ReadyQueue>,
         pub(super) remaining: usize,
     }
 }
@@ -1062,273 +1063,6 @@ pub trait ObjectStore: Send + Sync {
 
 /// Loads Parquet file metadata via tail-read GET(s) through `ObjectStore` without
 /// touching local filesystem handles directly.
-pub fn load_parquet_metadata_from_store(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-) -> exn::Result<(u64, Arc<ParquetMetaData>), IoError> {
-    load_parquet_metadata_from_store_with_len(store, key, None)
-}
-
-/// Loads Parquet metadata for an object whose length the caller already knows, so reading it
-/// needs no size probe (`HEAD`) before the footer range read.
-pub fn load_parquet_metadata_from_store_with_len(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-    known_len: Option<u64>,
-) -> exn::Result<(u64, Arc<ParquetMetaData>), IoError> {
-    let (file_len, meta, _, _) =
-        load_parquet_metadata_and_tail_with_len(store, key, false, known_len)?;
-    Ok((file_len, meta))
-}
-
-/// Loads Parquet metadata from `store` and also returns the raw Parquet footer bytes
-/// (`footer_len + 8` bytes ending in `PAR1`) so self-contained stage scans can ship already-loaded
-/// footers directly to workers without re-reading them.
-pub fn load_parquet_metadata_with_footer_from_store(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes), IoError> {
-    let (len, metadata, footer, _) = load_parquet_metadata_and_tail_from_store(store, key, false)?;
-    Ok((len, metadata, footer))
-}
-
-pub(crate) use goose_parquet::metadata::PARQUET_FOOTER_PREFETCH_BYTES;
-pub(crate) use goose_parquet::metadata::PARQUET_MIN_FILE_BYTES;
-pub(crate) use goose_parquet::metadata::PARQUET_TRAILER_BYTES;
-
-pub(crate) fn load_parquet_metadata_and_tail_from_store(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-    footer_only: bool,
-) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
-    load_parquet_metadata_and_tail_with_len(store, key, footer_only, None)
-}
-
-/// Same as [`load_parquet_metadata_and_tail_from_store`], but the caller already knows the
-/// object length (from an Iceberg manifest or a listing), so no size probe is needed.
-pub(crate) fn load_parquet_metadata_and_tail_with_len(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-    footer_only: bool,
-    listed_len: Option<u64>,
-) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
-    let store = Arc::clone(store);
-    let key = key.to_owned();
-    let deadline = io_deadline();
-    let budget = goose_vector::ScanByteBudget::current();
-    run_io(async move {
-        query_read(&budget, deadline, async move {
-            let io = crate::IoGlobalContext::current();
-            io.read(
-                store.as_ref(),
-                PARQUET_FOOTER_PREFETCH_BYTES,
-                read_parquet_footer(&store, &key, footer_only, listed_len, None),
-            )
-            .await
-        })
-        .await
-    })
-}
-
-pub(crate) struct RawParquetFooter {
-    pub(crate) file_len: u64,
-    pub(crate) footer_start: u64,
-    pub(crate) raw_footer: Bytes,
-    pub(crate) tail: Bytes,
-}
-
-fn wrap_listed_len_footer_error(
-    key: &str,
-    listed_len: Option<u64>,
-    error: exn::Exn<IoError>,
-) -> exn::Exn<IoError> {
-    // A length taken from a manifest or a listing is another system's hint.
-    // When the object does not match it, point at the hint instead of at the
-    // file, but only for outcomes that are about the bytes: a corrupted
-    // footer is re-framed, a short or out-of-bounds read stays `Transport`
-    // so callers keep retrying with the recorded length named, and anything
-    // else (cancelled, expired) is passed through so it is not misreported.
-    match (listed_len, error.code) {
-        (Some(len), goose_ir::ErrorCode::DataCorruption) => {
-            error.raise(IoError::data_corruption(format!(
-                "Parquet footer of {} does not match the recorded length {len} bytes (from the \
-                 Iceberg manifest or listing)",
-                crate::redact_uri(key)
-            )))
-        }
-        (Some(len), goose_ir::ErrorCode::Transport) => error.raise(IoError::transport(format!(
-            "reading {} with the recorded length {len} bytes (from the Iceberg manifest \
-                 or listing) failed",
-            crate::redact_uri(key)
-        ))),
-        _ => error,
-    }
-}
-
-pub(crate) async fn read_parquet_footer(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-    footer_only: bool,
-    listed_len: Option<u64>,
-    budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
-) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
-    let raw = fetch_parquet_footer_bytes(store, key, footer_only, listed_len, budget).await?;
-    decode_parquet_footer_metadata(key, listed_len, raw)
-}
-
-/// Fetches raw Parquet footer + tail bytes asynchronously without performing CPU Thrift parsing.
-pub(crate) async fn fetch_parquet_footer_bytes(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-    footer_only: bool,
-    listed_len: Option<u64>,
-    budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
-) -> exn::Result<RawParquetFooter, IoError> {
-    fetch_parquet_footer_bytes_inner(store, key, footer_only, listed_len, budget)
-        .await
-        .map_err(|error| wrap_listed_len_footer_error(key, listed_len, error))
-}
-
-/// Parses previously fetched Parquet footer bytes on a CPU worker thread.
-pub(crate) fn decode_parquet_footer_metadata(
-    key: &str,
-    listed_len: Option<u64>,
-    raw: RawParquetFooter,
-) -> exn::Result<(u64, Arc<ParquetMetaData>, Bytes, Bytes), IoError> {
-    let RawParquetFooter {
-        file_len,
-        footer_start,
-        raw_footer,
-        tail,
-    } = raw;
-    use crate::decoded_cache::Cache;
-    use crate::decoded_cache::Key;
-    let cache = Cache::<Arc<ParquetMetaData>>::current();
-    let version = Key::new(key, file_len, &raw_footer, ("remote", footer_start));
-    if let Some(metadata) = cache.get(version) {
-        return Ok((file_len, metadata, raw_footer, tail));
-    }
-    let meta = goose_parquet::metadata::decode_parquet_footer_metadata(
-        raw_footer.clone(),
-        footer_start,
-        file_len,
-    )
-    .map_err(|e| {
-        wrap_listed_len_footer_error(
-            key,
-            listed_len,
-            exn::Exn::new(IoError::data_corruption(format!(
-                "Failed to parse Parquet metadata {}: {e}",
-                crate::redact_uri(key)
-            ))),
-        )
-    })?;
-    let meta = Arc::new(meta);
-    cache.insert(version, meta.clone(), meta.memory_size());
-    Ok((file_len, meta, raw_footer, tail))
-}
-
-async fn fetch_parquet_footer_bytes_inner(
-    store: &Arc<dyn ObjectStore>,
-    key: &str,
-    footer_only: bool,
-    listed_len: Option<u64>,
-    budget: Option<(&asyncband::semaphore::Semaphore, usize)>,
-) -> exn::Result<RawParquetFooter, IoError> {
-    let limit = if footer_only {
-        PARQUET_TRAILER_BYTES
-    } else {
-        PARQUET_FOOTER_PREFETCH_BYTES
-    };
-    let too_small = |len: u64| {
-        IoError::data_corruption(format!(
-            "Parquet file {} too small ({len} bytes)",
-            crate::redact_uri(key)
-        ))
-    };
-    // A recorded length addresses the tail directly. Otherwise a suffix read returns the
-    // length and the tail in one request, and stores without one take a size probe first.
-    let suffix = if listed_len.is_none() {
-        store.try_read_suffix(key, limit as usize).await?
-    } else {
-        None
-    };
-    let (file_len, tail) = match suffix {
-        Some(suffix) => suffix,
-        None => {
-            let len = match listed_len {
-                Some(len) => len,
-                None => store.file_len(key).await?,
-            };
-            if len < PARQUET_MIN_FILE_BYTES {
-                exn::bail!(too_small(len));
-            }
-            let n = len.min(limit);
-            let bytes = store
-                .get_with_hint(key, len - n, n as usize, crate::CacheHint::HotMetadata)
-                .await?;
-            (len, bytes)
-        }
-    };
-    if file_len < PARQUET_MIN_FILE_BYTES {
-        exn::bail!(too_small(file_len));
-    }
-    let tail_len = file_len.min(limit) as usize;
-    let tail_start = file_len - tail_len as u64;
-    validate_range_len(ByteRange::new(tail_start, tail_len), tail.len())?;
-    let total_footer_bytes =
-        goose_parquet::metadata::footer_length(&tail, file_len, || crate::redact_uri(key))?;
-
-    let footer_start = file_len - total_footer_bytes;
-    // Concurrent discovery shares one byte window. A single oversized footer
-    // takes the whole window and can still be opened just as in serial mode.
-    let _permit = if let Some((semaphore, capacity)) = budget {
-        Some(
-            semaphore
-                .acquire(
-                    usize::try_from(total_footer_bytes)
-                        .unwrap_or(usize::MAX)
-                        .saturating_mul(2)
-                        .clamp(1, capacity),
-                )
-                .await,
-        )
-    } else {
-        None
-    };
-    let raw_footer: Bytes = if footer_start >= tail_start {
-        let offset = (footer_start - tail_start) as usize;
-        tail.slice(offset..)
-    } else {
-        let missing_len = usize::try_from(tail_start - footer_start).map_err(|_| {
-            IoError::data_corruption("Parquet footer prefix exceeds addressable size")
-        })?;
-        let combined_len = missing_len
-            .checked_add(tail.len())
-            .ok_or_else(|| IoError::overflow("Parquet footer size overflow"))?;
-        let prefix = store
-            .get_with_hint(
-                key,
-                footer_start,
-                missing_len,
-                crate::CacheHint::HotMetadata,
-            )
-            .await?;
-        validate_range_len(ByteRange::new(footer_start, missing_len), prefix.len())?;
-        let mut combined = Vec::with_capacity(combined_len);
-        combined.extend_from_slice(&prefix);
-        combined.extend_from_slice(&tail);
-        Bytes::from(combined)
-    };
-
-    Ok(RawParquetFooter {
-        file_len,
-        footer_start,
-        raw_footer,
-        tail,
-    })
-}
-
 pub(crate) async fn admitted_range_async(
     store: &dyn ObjectStore,
     key: &str,

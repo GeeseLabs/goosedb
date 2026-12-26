@@ -24,15 +24,13 @@ use goose_vector::RowVector;
 
 use super::SinkConfig;
 use super::SinkFormat;
+use crate::IoError;
 use crate::TextCompression;
-use crate::adaptive_encoder::EncoderProfile;
-use crate::adaptive_encoder::ParquetEncodeReport;
-use crate::error::IoError;
 use crate::local_io::AdmittedFile;
-use crate::parquet_writer::upload_error;
+use crate::opendal_store::upload::upload_error;
 
 enum TextOutput {
-    Remote(crate::parquet_writer::Upload),
+    Remote(crate::opendal_store::upload::Upload),
     File {
         writer: BufWriter<AdmittedFile>,
         path: PathBuf,
@@ -116,7 +114,7 @@ pub(super) struct TextPartWriter {
 
 impl TextPartWriter {
     pub(super) fn new_remote(
-        upload: crate::parquet_writer::Upload,
+        upload: crate::opendal_store::upload::Upload,
         schema: &Schema,
         config: &SinkConfig,
     ) -> exn::Result<Self, IoError> {
@@ -128,7 +126,7 @@ impl TextPartWriter {
         let TextOutput::Remote(mut upload) = sink.output else {
             unreachable!("remote text upload")
         };
-        let uri = crate::parquet_writer::ObjectWriter::complete(&mut upload)?;
+        let uri = crate::opendal_store::upload::ObjectWriter::complete(&mut upload)?;
         Ok((uri, self.rows_written, sink.bytes))
     }
 
@@ -166,7 +164,7 @@ impl TextPartWriter {
     ) -> exn::Result<Self, IoError> {
         let compression = config.text_file_compression().unwrap_or_default();
         let mut this = Self {
-            format: config.format,
+            format: config.format.clone(),
             csv: config.csv_write_options()?,
             schema: schema.clone(),
             encoder: TextEncoder::new(TextSink { output, bytes: 0 }, compression)
@@ -335,25 +333,6 @@ impl TextPartWriter {
             unreachable!("memory text output")
         };
         Ok((buf, self.rows_written, sink.bytes))
-    }
-}
-
-pub(super) fn empty_text_encode_report(
-    rows_written: u64,
-    bytes_written: u64,
-) -> ParquetEncodeReport {
-    ParquetEncodeReport {
-        profile: EncoderProfile::Balanced,
-        chosen_row_group_rows: 0,
-        sample_rows_analyzed: 0,
-        rows_written,
-        uncompressed_estimate_bytes: bytes_written,
-        bytes_written,
-        compression_ratio: 1.0,
-        encode_time_ms: 0.0,
-        throughput_mb_s: 0.0,
-        columns: Vec::new(),
-        column_profiles: Vec::new(),
     }
 }
 

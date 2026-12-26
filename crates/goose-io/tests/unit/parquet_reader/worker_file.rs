@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
-use goose_io::parquet_reader::ParquetTableSource;
-use goose_io::table_source::TableSource;
+use goose_io::ParquetTableSource;
+use goose_io::TableSource;
 use goose_io::test_utils::parquet_reader::ParquetTableSourceTestExt;
 use goose_io::test_utils::stage_scan::IoStageScanPayload;
 use goose_io::test_utils::stage_scan::ParquetStageFile;

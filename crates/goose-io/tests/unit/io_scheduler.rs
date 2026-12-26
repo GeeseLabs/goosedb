@@ -21,7 +21,6 @@ use std::task::Poll;
 use std::task::Waker;
 
 use asyncband::semaphore::Semaphore;
-use goose_io::io_scheduler::*;
 use goose_io::test_utils::io_scheduler::*;
 use goose_ir::TenantTag;
 

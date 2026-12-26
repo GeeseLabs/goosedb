@@ -403,7 +403,10 @@ impl ParquetAdaptiveScanBench {
         let outcome = writer.finish().unwrap();
         let elapsed = start.elapsed();
         goose_io::cleanup_staging_dir(&stage);
-        let report = &outcome.staged_files[0].encode_report;
+        let report = outcome.staged_files[0]
+            .encode_report
+            .as_ref()
+            .expect("parquet sink emits an adaptive encode report");
         assert_eq!(report.rows_written as usize, BATCH);
         let payload = &report.columns[3];
         if tight {

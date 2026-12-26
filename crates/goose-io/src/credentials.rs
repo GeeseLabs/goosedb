@@ -19,9 +19,9 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
+use crate::IoError;
 use crate::aws_credentials::chain::Resolver;
 use crate::aws_credentials::chain::expiry;
-use crate::error::IoError;
 use crate::iceberg::rest_table::RestTable;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,12 +33,12 @@ pub enum WorkspacePosture {
 type GrantEntry = (ScopedGrant, Option<i64>);
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct StorageCredentials(
-    Vec<(ScopedGrant, Option<i64>)>,
-    crate::LocationPolicy,
-    Option<Workload>,
-    Option<TablePublisher>,
-);
+pub struct StorageCredentials {
+    grants: Vec<GrantEntry>,
+    location_policy: crate::LocationPolicy,
+    workload: Option<Workload>,
+    publisher: Option<TablePublisher>,
+}
 
 /// Catalog session that publishes commits of the table these credentials write. It never
 /// leaves the coordinator: wire grants omit it.
@@ -97,7 +97,7 @@ impl fmt::Debug for ScopedGrant {
 impl fmt::Debug for StorageCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StorageCredentials")
-            .field("count", &self.0.len())
+            .field("count", &self.grants.len())
             .finish()
     }
 }
@@ -260,31 +260,28 @@ pub(crate) fn current_epoch_ms() -> i64 {
 pub use goose_vector::WireGrantEntry;
 
 pub(crate) mod serde_wire_grants {
-    use goose_vector::WireGrantEntry;
-    use serde::Deserialize;
-    use serde::Deserializer;
-    use serde::Serialize;
-    use serde::Serializer;
-
     type RawWireGrantRef<'a> = (&'a str, &'a [(String, String)], Option<i64>);
     type RawWireGrant = (String, Vec<(String, String)>, Option<i64>);
 
-    pub(crate) fn serialize<S: Serializer>(
-        entries: &[WireGrantEntry],
+    pub(crate) fn serialize<S: serde::Serializer>(
+        entries: &[goose_vector::WireGrantEntry],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         let raw: Vec<RawWireGrantRef<'_>> = entries
             .iter()
             .map(|e| (e.0.as_str(), e.1.as_slice(), e.2))
             .collect();
-        raw.serialize(serializer)
+        <Vec<RawWireGrantRef<'_>> as serde::Serialize>::serialize(&raw, serializer)
     }
 
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Vec<WireGrantEntry>, D::Error> {
-        let raw = Vec::<RawWireGrant>::deserialize(deserializer)?;
-        Ok(raw.into_iter().map(WireGrantEntry::from).collect())
+    ) -> Result<Vec<goose_vector::WireGrantEntry>, D::Error> {
+        let raw = <Vec<RawWireGrant> as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(raw
+            .into_iter()
+            .map(goose_vector::WireGrantEntry::from)
+            .collect())
     }
 }
 
@@ -294,27 +291,27 @@ pub fn local_session_credentials_from(
     posture: WorkspacePosture,
 ) -> StorageCredentials {
     if posture == WorkspacePosture::RemoteUntrusted {
-        credentials.2 = None;
+        credentials.workload = None;
     }
     credentials
 }
 
 impl StorageCredentials {
     pub(crate) fn aws_workload(&self) -> Option<&Arc<Resolver>> {
-        self.2.as_ref().map(|w| &w.0)
+        self.workload.as_ref().map(|w| &w.0)
     }
 
     pub(crate) fn with_aws_workload(
         mut self,
         provider: Arc<Resolver>,
     ) -> exn::Result<Self, IoError> {
-        self.2 = Some(Workload(provider));
+        self.workload = Some(Workload(provider));
         let entry = self
-            .0
+            .grants
             .first()
             .ok_or_else(|| IoError::auth_required("Missing AWS workload scope"))?;
         let snapshot = self.active_entry(entry)?.into_owned();
-        self.0 = vec![snapshot];
+        self.grants = vec![snapshot];
         Ok(self)
     }
 
@@ -341,7 +338,7 @@ impl StorageCredentials {
         &self,
         entry: &'a (ScopedGrant, Option<i64>),
     ) -> exn::Result<Cow<'a, GrantEntry>, IoError> {
-        let Some(provider) = &self.2 else {
+        let Some(provider) = &self.workload else {
             return Ok(Cow::Borrowed(entry));
         };
         let lease = match provider.0.try_get_cached() {
@@ -359,7 +356,7 @@ impl StorageCredentials {
         &self,
         entry: &'a (ScopedGrant, Option<i64>),
     ) -> exn::Result<Cow<'a, GrantEntry>, IoError> {
-        let Some(provider) = &self.2 else {
+        let Some(provider) = &self.workload else {
             return Ok(Cow::Borrowed(entry));
         };
         let lease = provider
@@ -394,7 +391,10 @@ impl StorageCredentials {
             parsed.push((grant, exp));
         }
         parsed.sort_by_key(|(g, _)| std::cmp::Reverse(g.prefix.trim_end_matches('/').len()));
-        Ok(Self(parsed, Default::default(), None, None))
+        Ok(Self {
+            grants: parsed,
+            ..Self::default()
+        })
     }
 
     pub fn from_properties(
@@ -417,10 +417,10 @@ impl StorageCredentials {
         root: &str,
         expiry_ms: i64,
     ) -> exn::Result<Self, IoError> {
-        self.2 = None;
+        self.workload = None;
         let root = canonicalize_location_for_prefix(root)
             .ok_or_else(|| IoError::auth_required("Invalid delegated table location"))?;
-        self.0.retain_mut(|(grant, expires)| {
+        self.grants.retain_mut(|(grant, expires)| {
             let Some(prefix) = canonicalize_location_for_prefix(&grant.prefix) else {
                 return false;
             };
@@ -466,7 +466,7 @@ impl StorageCredentials {
 
     /// Exports grants in a deterministic serde-free form for the binary worker protocol.
     pub fn to_wire_entries(&self) -> Vec<WireGrantEntry> {
-        self.0
+        self.grants
             .iter()
             .map(|entry| {
                 // An unavailable source still exports a scoped, expired grant. Workers
@@ -516,19 +516,22 @@ impl StorageCredentials {
             ));
         }
         parsed.sort_by_key(|(g, _)| std::cmp::Reverse(g.prefix.trim_end_matches('/').len()));
-        Ok(Self(parsed, Default::default(), None, None))
+        Ok(Self {
+            grants: parsed,
+            ..Self::default()
+        })
     }
 
     pub fn with_location_policy(mut self, policy: crate::LocationPolicy) -> Self {
-        self.1 = policy;
+        self.location_policy = policy;
         self
     }
 
     /// Applies endpoint confinement to these grants, including on workers.
     pub fn with_endpoint_policy(mut self, policy: crate::HttpUrlPolicy) -> Self {
-        self.1.http = policy;
+        self.location_policy.http = policy;
         if policy == crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback {
-            for (grant, _) in &mut self.0 {
+            for (grant, _) in &mut self.grants {
                 grant
                     .config
                     .0
@@ -540,24 +543,26 @@ impl StorageCredentials {
 
     /// Authorizes commits of `table` through its REST catalog.
     pub fn with_table_publisher(mut self, table: RestTable) -> Self {
-        self.3 = Some(TablePublisher(Arc::new(table)));
+        self.publisher = Some(TablePublisher(Arc::new(table)));
         self
     }
 
     pub(crate) fn table_publisher(&self) -> Option<&RestTable> {
-        self.3.as_ref().map(|publisher| publisher.0.as_ref())
+        self.publisher
+            .as_ref()
+            .map(|publisher| publisher.0.as_ref())
     }
 
     pub fn location_policy(&self) -> &crate::LocationPolicy {
-        &self.1
+        &self.location_policy
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.grants.is_empty()
     }
 
     fn find_matching_entry(&self, norm_loc: &str) -> Option<&GrantEntry> {
-        self.0.iter().find(|(g, _)| {
+        self.grants.iter().find(|(g, _)| {
             canonicalize_location_for_prefix(&g.prefix)
                 .is_some_and(|prefix| path_within_prefix(norm_loc, &prefix))
         })
@@ -610,7 +615,7 @@ impl StorageCredentials {
     }
 
     fn find_enclosing_entry(&self, location: &str) -> exn::Result<Option<&GrantEntry>, IoError> {
-        if self.0.is_empty() {
+        if self.grants.is_empty() {
             return Ok(None);
         }
         let Some(norm_loc) = canonicalize_location_for_prefix(location) else {

@@ -39,7 +39,6 @@ use goose_io::iceberg::metadata::PartitionField;
 use goose_io::iceberg::metadata::PartitionSpec;
 use goose_io::iceberg::metadata::path_to_file_uri;
 use goose_io::iceberg::writer::IcebergTableWriter;
-use goose_io::parquet_writer::write_parquet_file_with_field_ids;
 use goose_io::sink::SinkWriteMode;
 use goose_io::test_utils::iceberg::metadata::IcebergTableMetadataTestExt;
 use goose_io::test_utils::iceberg::partition::MICROS_PER_DAY;
@@ -55,6 +54,7 @@ use goose_io::test_utils::iceberg::writer::schema::resolve_iceberg_write_layout_
 use goose_io::test_utils::iceberg::writer::stats::compute_data_file_stats;
 use goose_io::test_utils::iceberg::writer::stats::validate_precomputed_footer_stats;
 use goose_io::test_utils::iceberg::writer::write_metadata_and_hint;
+use goose_io::write_parquet_file_with_field_ids;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;

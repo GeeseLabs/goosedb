@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_io::policy::*;
+use goose_io::test_utils::policy::*;
 
 #[cfg(unix)]
 #[test]

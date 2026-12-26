@@ -17,7 +17,7 @@ use std::io::Write;
 use std::io::{self};
 use std::sync::Arc;
 
-use goose_io::pread::PreadFile;
+use goose_io::PreadFile;
 use goose_io::test_utils::pread::FdPool;
 use goose_io::test_utils::pread::PreadFileTestExt;
 use goose_io::test_utils::pread::classify_pread_io_error;

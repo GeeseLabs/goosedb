@@ -335,12 +335,7 @@ impl SecretSpec {
             .get("region")
             .map(String::as_str)
             .unwrap_or("us-east-1");
-        if region.is_empty()
-            || region.len() > 64
-            || !region
-                .bytes()
-                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-')
-        {
+        if !crate::aws_credentials::sigv4::is_scope_name(region) {
             exn::bail!(IoError::invalid_sql("Invalid AWS workload region"));
         }
         let suffix = if region.starts_with("cn-") {
@@ -391,12 +386,7 @@ impl SecretSpec {
             .or_else(|| crate::aws_credentials::resolve_aws_region_for_profile(profile.as_deref()))
             .map(|r| r.trim().to_owned())
             .unwrap_or_else(|| "us-east-1".to_owned());
-        if resolved_region.is_empty()
-            || resolved_region.len() > 64
-            || !resolved_region
-                .bytes()
-                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-')
-        {
+        if !crate::aws_credentials::sigv4::is_scope_name(&resolved_region) {
             exn::bail!(IoError::invalid_sql("Invalid AWS region"));
         }
         let chain = Chain {

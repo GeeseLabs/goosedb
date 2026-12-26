@@ -298,11 +298,9 @@ fn two_phase_late_materialization_yields_sole_worker_thread_instead_of_blocking_
     let payload_range = {
         let local: Arc<dyn ObjectStore> =
             Arc::new(LocalFileStore::with_policy(LocalPathPolicy::default()));
-        let (_, meta, _) = goose_io::object_store::load_parquet_metadata_with_footer_from_store(
-            &local,
-            padded_path.to_str().unwrap(),
-        )
-        .unwrap();
+        let (_, meta) =
+            goose_io::load_parquet_metadata_from_store(&local, padded_path.to_str().unwrap())
+                .unwrap();
         let (col_start, col_len) = meta.row_group(0).column(1).byte_range();
         col_start..(col_start + col_len)
     };

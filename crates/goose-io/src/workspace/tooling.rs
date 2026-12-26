@@ -166,7 +166,6 @@ pub fn json_schema() -> Value {
         let mut inferred = Vec::new();
         for variant in variants.iter() {
             let pattern = match variant["properties"]["type"]["const"].as_str() {
-                Some("goose") => r"\.goose$",
                 Some("directory") => r"^(?!.*\.goose$)(?!.*[^/]\.[^/]*$)[^:]+$",
                 _ => continue,
             };

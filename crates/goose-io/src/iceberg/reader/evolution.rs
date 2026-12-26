@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -25,7 +26,7 @@ use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::schema::types::ColumnDescriptor;
 
-use crate::error::IoError;
+use crate::IoError;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
@@ -37,7 +38,6 @@ use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
 use crate::iceberg::writer::POS_DELETE_POS_FIELD_ID;
 use crate::parquet_reader::extract_rg_col_stats_with_order;
 use crate::parquet_reader::map_parquet_type;
-use crate::stats::ColumnStats;
 
 #[derive(Debug, Clone)]
 pub enum FileColumnSource {
@@ -257,26 +257,35 @@ pub(super) fn build_file_column_mapping(
     Ok((mapping, is_identity))
 }
 
+/// Shared table-schema, partition, and lineage context for mapping data-file columns.
+pub(super) struct ColumnMappingContext<'a> {
+    pub(super) table_schema: &'a Schema,
+    pub(super) ice_fields: &'a [IcebergField],
+    pub(super) name_mapping: Option<&'a HashMap<String, i32>>,
+    pub(super) df: &'a DataFileEntry,
+    pub(super) part_spec: Option<&'a PartitionSpec>,
+    pub(super) lineage: (Option<i64>, i64),
+}
+
 /// Maps the columns of a `.goose` data file onto the table schema, like
 /// [`build_file_column_mapping`] for Parquet. Columns resolve by Iceberg field ID when the
 /// writer assigned the table's IDs (`file_ids`), and otherwise through the table's name
 /// mapping or by name. The mapping is the identity when every table column is stored at its
 /// own position with its own type. A renamed column keeps the identity: a scan reads it under
 /// the table's name.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors the Parquet column mapping inputs"
-)]
 pub(super) fn build_goose_column_mapping(
     file_schema: &Schema,
     file_ids: Option<&[u32]>,
-    table_schema: &Schema,
-    ice_fields: &[IcebergField],
-    name_mapping: Option<&HashMap<String, i32>>,
-    df: &DataFileEntry,
-    part_spec: Option<&PartitionSpec>,
-    lineage: (Option<i64>, i64),
+    ctx: &ColumnMappingContext<'_>,
 ) -> exn::Result<(Vec<FileColumnSource>, bool), IoError> {
+    let ColumnMappingContext {
+        table_schema,
+        ice_fields,
+        name_mapping,
+        df,
+        part_spec,
+        lineage,
+    } = *ctx;
     let by_id = |id: i32| {
         let id = u32::try_from(id).ok()?;
         file_ids?.iter().position(|&file_id| file_id == id)
@@ -470,7 +479,7 @@ pub(super) fn promote_vector(vec: &Vector, target_dt: &DataType) -> exn::Result<
                         |e| IoError::data_corruption(format!("Invalid Iceberg variant JSON: {e}")),
                     )?;
                     out.try_append_builder(&mut vb)
-                        .map_err(crate::error::from_vector)?;
+                        .map_err(IoError::from_vector)?;
                 }
             }
             Ok(Vector::Flat(out.finish()))

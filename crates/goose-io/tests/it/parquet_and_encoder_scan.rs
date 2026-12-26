@@ -28,6 +28,7 @@ use goose_ir::col;
 use goose_ir::lit;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::RuntimeFilter;
 
 use crate::common::TestDir;
 use crate::common::sample_batch;
@@ -748,7 +749,7 @@ fn parquet_stage_scan_preserves_nonzero_estimates_for_unloaded_hive_files() {
         .encode_stage_source(&[filter_b])
         .unwrap()
         .expect("ParquetTableSource must encode stage scan");
-    let decoded = goose_io::stage_scan::decode_stage_source(
+    let decoded = goose_io::test_utils::stage_scan::decode_stage_source(
         "hive_tbl",
         hive_src.schema(),
         &payload,
@@ -787,7 +788,7 @@ fn parquet_stage_scan_preserves_nonzero_estimates_for_unloaded_hive_files() {
         .encode_stage_source(&[])
         .unwrap()
         .expect("Plain ParquetTableSource must encode stage scan");
-    let plain_decoded = goose_io::stage_scan::decode_stage_source(
+    let plain_decoded = goose_io::test_utils::stage_scan::decode_stage_source(
         "plain_tbl",
         plain_src.schema(),
         &plain_payload,
@@ -806,7 +807,7 @@ fn parquet_stage_scan_preserves_nonzero_estimates_for_unloaded_hive_files() {
 
     // The same stage descriptor must reopen a replaced local file on the next job.
     std::fs::rename(file_b, plain_a).unwrap();
-    let replaced = goose_io::stage_scan::decode_stage_source(
+    let replaced = goose_io::test_utils::stage_scan::decode_stage_source(
         "plain_tbl",
         plain_src.schema(),
         &plain_payload,
@@ -1061,9 +1062,13 @@ async fn local_parquet_and_stage_scans_leave_process_cache_unopened() {
         .encode_stage_source(&[])
         .unwrap()
         .expect("local stage scan payload");
-    let decoded =
-        goose_io::stage_scan::decode_stage_source("sales", src.schema(), &payload, Vec::new())
-            .unwrap();
+    let decoded = goose_io::test_utils::stage_scan::decode_stage_source(
+        "sales",
+        src.schema(),
+        &payload,
+        Vec::new(),
+    )
+    .unwrap();
     let (dmorsels, _) = decoded
         .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
         .unwrap();
@@ -1151,12 +1156,20 @@ async fn local_snapshot_reuses_and_invalidates_on_in_place_rewrite_with_process_
         .encode_stage_source(&[])
         .unwrap()
         .expect("local stage scan payload");
-    let dec1 =
-        goose_io::stage_scan::decode_stage_source("orders", shared1.schema(), &payload_v1, vec![])
-            .unwrap();
-    let dec2 =
-        goose_io::stage_scan::decode_stage_source("orders", shared1.schema(), &payload_v1, vec![])
-            .unwrap();
+    let dec1 = goose_io::test_utils::stage_scan::decode_stage_source(
+        "orders",
+        shared1.schema(),
+        &payload_v1,
+        vec![],
+    )
+    .unwrap();
+    let dec2 = goose_io::test_utils::stage_scan::decode_stage_source(
+        "orders",
+        shared1.schema(),
+        &payload_v1,
+        vec![],
+    )
+    .unwrap();
     #[cfg(unix)]
     assert!(
         Arc::ptr_eq(&dec1, &dec2),
@@ -1194,9 +1207,13 @@ async fn local_snapshot_reuses_and_invalidates_on_in_place_rewrite_with_process_
         .encode_stage_source(&[])
         .unwrap()
         .expect("local stage scan payload v2");
-    let dec_v2 =
-        goose_io::stage_scan::decode_stage_source("orders", reopened.schema(), &payload_v2, vec![])
-            .unwrap();
+    let dec_v2 = goose_io::test_utils::stage_scan::decode_stage_source(
+        "orders",
+        reopened.schema(),
+        &payload_v2,
+        vec![],
+    )
+    .unwrap();
     let dec_rows_v2 = read_all_rows(dec_v2.as_ref());
     assert_eq!(dec_rows_v2, rows_v2);
 

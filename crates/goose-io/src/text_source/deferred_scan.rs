@@ -12,13 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::OnceLock;
+
 use bytes::Buf;
 use bytes::Bytes;
 use bytes::BytesMut;
 
+use super::CSV_SCAN_CHUNK_BYTES;
+use super::CsvColumns;
+use super::TextFormat;
+use super::TextMorsel;
+use super::TextMorselPayload;
+use super::TextScanOptions;
+use super::csv;
+use super::csv::CsvCursor;
 use super::csv::CsvProbe;
+use super::csv::CsvRecord;
 use super::csv::CsvStripeScanner;
-use super::*;
+use super::document;
+use super::format_csv_error;
+use super::open_text_file;
+use super::wrap_csv_error;
+use crate::IoError;
+use crate::local_io::AdmittedFile;
+use crate::object_store::ObjectStore;
+use crate::opendal_store::is_remote_uri;
+use crate::table_source::CustomMorsel;
+use crate::table_source::IoMorsel;
+use crate::text_stream::MAX_TEXT_RECORD_BYTES;
+use crate::text_stream::TextCompression;
+use crate::text_stream::TextRecords;
 
 pub(super) struct CsvScan {
     groups: Vec<parking_lot::Mutex<CsvFiles>>,
@@ -27,11 +53,21 @@ pub(super) struct CsvScan {
     estimated_splits: usize,
 }
 
+enum ActiveDeferredFile {
+    Csv(CsvFile),
+    Json(JsonFile),
+}
+
 struct CsvFiles {
     files: std::vec::IntoIter<TextMorsel>,
-    active: Option<CsvFile>,
-    stream: Option<JsonFile>,
+    active: Option<ActiveDeferredFile>,
     error: Option<IoError>,
+}
+
+enum CsvInput {
+    Local(AdmittedFile),
+    Decoded(Box<dyn std::io::BufRead + Send>),
+    Remote,
 }
 
 struct CsvFile {
@@ -43,8 +79,7 @@ struct CsvFile {
     line: usize,
     line_prev_cr: bool,
     pending: BytesMut,
-    local: Option<AdmittedFile>,
-    decoded: Option<Box<dyn std::io::BufRead + Send>>,
+    input: CsvInput,
 }
 
 pub(super) fn estimated_splits(files: &[TextMorsel], stripe_bytes: u64) -> usize {
@@ -74,7 +109,7 @@ impl CsvScan {
         // On-disk bytes do not bound how many decompressed blocks drivers can parse.
         let estimated_splits = if files
             .iter()
-            .any(|f| f.compression != TextCompression::None && !f.json_document)
+            .any(|f| f.compression != TextCompression::None && !f.is_json_document())
         {
             estimated_splits.max(drivers)
         } else {
@@ -94,7 +129,6 @@ impl CsvScan {
             groups.push(parking_lot::Mutex::new(CsvFiles {
                 files,
                 active: None,
-                stream: None,
                 error: None,
             }));
         }
@@ -114,7 +148,7 @@ impl goose_vector::MorselCursor for CsvScan {
             for file in files.files.as_mut_slice() {
                 file.project_variant_paths(fields);
             }
-            if let Some(active) = &mut files.stream {
+            if let Some(ActiveDeferredFile::Json(active)) = &mut files.active {
                 active.template.project_variant_paths(fields);
             }
         }
@@ -128,7 +162,7 @@ impl goose_vector::MorselCursor for CsvScan {
         let mut update = Vec::new();
         for group in &mut self.groups {
             let files = group.get_mut();
-            if files.active.is_some() || files.stream.is_some() {
+            if files.active.is_some() {
                 return false;
             }
             for file in files.files.as_mut_slice() {
@@ -139,7 +173,9 @@ impl goose_vector::MorselCursor for CsvScan {
             }
         }
         for (file, mapped) in update {
-            file.leaves = mapped;
+            if let TextMorselPayload::Jsonl { leaves, .. } = &mut file.payload {
+                *leaves = mapped;
+            }
         }
         true
     }
@@ -193,54 +229,61 @@ impl CsvFiles {
                     "CSV scan cancelled"
                 ));
             }
-            if let Some(stream) = &mut self.stream {
-                if let Some(morsel) = stream.next(stripe_bytes, max_window_bytes, cancelled)? {
-                    let bytes = morsel.buffered_text.as_ref().map_or(0, Bytes::len);
-                    return Ok(Some((IoMorsel::custom(morsel), bytes)));
-                }
-                self.stream = None;
-                continue;
-            }
             if self.active.is_none() {
                 let Some(file) = self.files.next() else {
                     return Ok(None);
                 };
-                if file.json_document {
+                if file.is_json_document() {
                     return Ok(Some((IoMorsel::custom(file), 0)));
                 }
                 if file.format == TextFormat::Jsonl {
-                    self.stream = Some(JsonFile::new(file, store, max_window_bytes)?);
-                    continue;
-                }
-                self.active = Some(if file.compression == TextCompression::None {
-                    CsvFile::new(file)?
+                    self.active = Some(ActiveDeferredFile::Json(JsonFile::new(
+                        file,
+                        store,
+                        max_window_bytes,
+                    )?));
                 } else {
-                    let input = open_text_file(&file.file_key, store, file.file_len)?;
-                    let decoder = file
-                        .compression
-                        .decode_with_window(input, max_window_bytes / 4)?;
-                    let mut csv = CsvFile::for_framing(file, None);
-                    csv.decoded = Some(decoder);
-                    csv
-                });
-            }
-            let active = self.active.as_mut().expect("CSV file opened");
-            if let Some(morsel) = active.next(store, stripe_bytes, max_window_bytes, cancelled)? {
-                let bytes = morsel.buffered_text.as_ref().map_or(0, Bytes::len);
-                return Ok(Some((IoMorsel::custom(morsel), bytes)));
-            }
-            if active.scanner.is_none() {
-                if active.decoded.is_none()
-                    && active.template.options.has_header()
-                    && active.columns.is_none()
-                {
-                    exn::bail!(IoError::data_corruption(format_csv_error(
-                        &active.template.file_key,
-                        Some(1),
-                        "CSV/TSV file has no header row",
-                    )));
+                    let csv = if file.compression == TextCompression::None {
+                        CsvFile::new(file)?
+                    } else {
+                        let input = open_text_file(&file.file_key, store, file.file_len)?;
+                        let decoder = file
+                            .compression
+                            .decode_with_window(input, max_window_bytes / 4)?;
+                        CsvFile::for_framing(file, CsvInput::Decoded(decoder))
+                    };
+                    self.active = Some(ActiveDeferredFile::Csv(csv));
                 }
-                self.active = None;
+            }
+            match self.active.as_mut().expect("active file opened") {
+                ActiveDeferredFile::Json(stream) => {
+                    if let Some(morsel) = stream.next(stripe_bytes, max_window_bytes, cancelled)? {
+                        let bytes = morsel.buffered_text.as_ref().map_or(0, Bytes::len);
+                        return Ok(Some((IoMorsel::custom(morsel), bytes)));
+                    }
+                    self.active = None;
+                }
+                ActiveDeferredFile::Csv(active) => {
+                    if let Some(morsel) =
+                        active.next(store, stripe_bytes, max_window_bytes, cancelled)?
+                    {
+                        let bytes = morsel.buffered_text.as_ref().map_or(0, Bytes::len);
+                        return Ok(Some((IoMorsel::custom(morsel), bytes)));
+                    }
+                    if active.scanner.is_none() {
+                        if !matches!(active.input, CsvInput::Decoded(_))
+                            && active.template.options.has_header()
+                            && active.columns.is_none()
+                        {
+                            exn::bail!(IoError::data_corruption(format_csv_error(
+                                &active.template.file_key,
+                                Some(1),
+                                "CSV/TSV file has no header row",
+                            )));
+                        }
+                        self.active = None;
+                    }
+                }
             }
         }
     }
@@ -248,18 +291,18 @@ impl CsvFiles {
 
 impl CsvFile {
     fn new(template: TextMorsel) -> exn::Result<Self, IoError> {
-        let local =
+        let input =
             if is_remote_uri(&template.file_key) {
-                None
+                CsvInput::Remote
             } else {
-                Some(AdmittedFile::open(&template.file_key).map_err(|error| {
+                CsvInput::Local(AdmittedFile::open(&template.file_key).map_err(|error| {
                     crate::local_access_error(Path::new(&template.file_key), error)
                 })?)
             };
-        Ok(Self::for_framing(template, local))
+        Ok(Self::for_framing(template, input))
     }
 
-    fn for_framing(template: TextMorsel, local: Option<AdmittedFile>) -> Self {
+    fn for_framing(template: TextMorsel, input: CsvInput) -> Self {
         let scanner = CsvStripeScanner::new(
             u64::MAX,
             template.options.delimiter_for(template.format),
@@ -274,8 +317,7 @@ impl CsvFile {
             line: 1,
             line_prev_cr: false,
             pending: BytesMut::new(),
-            local,
-            decoded: None,
+            input,
         }
     }
 
@@ -289,7 +331,7 @@ impl CsvFile {
         if self.scanner.is_none() {
             return Ok(None);
         }
-        if self.decoded.is_some() {
+        if matches!(self.input, CsvInput::Decoded(_)) {
             return self.next_decoded(stripe_bytes, window, cancelled);
         }
         let offset = self.base + self.pending.len() as u64;
@@ -309,22 +351,27 @@ impl CsvFile {
             }
             goose_vector::ScanByteBudget::current().charge(request)?;
             let previous = self.pending.len();
-            if let Some(file) = &mut self.local {
-                self.pending.resize(previous + request, 0);
-                file.read_exact(&mut self.pending[previous..])
-                    .map_err(crate::text_stream::text_read_error)?;
-            } else {
-                let store = store.ok_or_else(|| IoError::internal("Missing CSV object store"))?;
-                let bytes = crate::object_store::admitted_range(
-                    store,
-                    &self.template.file_key,
-                    offset,
-                    request,
-                )?;
-                if bytes.len() != request {
-                    exn::bail!(IoError::data_corruption("Incomplete CSV range"));
+            match &mut self.input {
+                CsvInput::Local(file) => {
+                    self.pending.resize(previous + request, 0);
+                    file.read_exact(&mut self.pending[previous..])
+                        .map_err(crate::text_stream::text_read_error)?;
                 }
-                self.pending.extend_from_slice(&bytes);
+                CsvInput::Remote => {
+                    let store =
+                        store.ok_or_else(|| IoError::internal("Missing CSV object store"))?;
+                    let bytes = crate::object_store::admitted_range(
+                        store,
+                        &self.template.file_key,
+                        offset,
+                        request,
+                    )?;
+                    if bytes.len() != request {
+                        exn::bail!(IoError::data_corruption("Incomplete CSV range"));
+                    }
+                    self.pending.extend_from_slice(&bytes);
+                }
+                CsvInput::Decoded(_) => unreachable!("decoded handled above"),
             }
             let scanner = self.scanner.as_mut().expect("CSV scanner active");
             scanner.feed_checked(&self.pending[previous..])?;
@@ -346,7 +393,9 @@ impl CsvFile {
         cancelled: &dyn Fn() -> bool,
     ) -> exn::Result<Option<TextMorsel>, IoError> {
         let target = stripe.min(CSV_SCAN_CHUNK_BYTES).min(window / 2).max(1);
-        let reader = self.decoded.as_mut().expect("compressed input");
+        let CsvInput::Decoded(reader) = &mut self.input else {
+            unreachable!("compressed input");
+        };
         let scanner = self.scanner.as_mut().expect("active CSV scanner");
         scanner.set_record_window(window / 4);
         let mut remaining = target.min(window.saturating_sub(self.pending.len()));
@@ -458,9 +507,12 @@ impl CsvFile {
         let mut morsel = self.template.clone();
         morsel.byte_start = start;
         morsel.byte_end = end;
-        morsel.csv_start_line = Some(start_line);
-        morsel.file_col_count = columns.count;
-        morsel.csv_positions = columns.positions.clone();
+        morsel.payload = TextMorselPayload::Csv {
+            prefix: None,
+            start_line: Some(start_line),
+            file_col_count: columns.count,
+            positions: columns.positions.clone(),
+        };
         morsel.buffered_text = Some(raw);
         self.template.stripe_idx += 1;
         morsel
@@ -486,7 +538,8 @@ impl JsonFile {
             template.compression.decode_with_window(input, window / 4)?,
             None,
         )?;
-        let mut records = document::DocumentRecords::new(buf.into_inner(), template.json_document);
+        let mut records =
+            document::DocumentRecords::new(buf.into_inner(), template.is_json_document());
         let mut row = Vec::new();
         let limit = (window / 4).clamp(1, MAX_TEXT_RECORD_BYTES);
         for _ in 0..template.options.skip_leading_records {
@@ -552,7 +605,9 @@ impl PositionalBlock {
         if !self.prefix.is_empty() {
             if let Some(end) = self.first_end {
                 self.prefix.extend_from_slice(&data.split_to(end));
-                self.morsel.csv_prefix = Some(self.prefix.freeze());
+                if let TextMorselPayload::Csv { prefix, .. } = &mut self.morsel.payload {
+                    *prefix = Some(self.prefix.freeze());
+                }
             } else {
                 self.prefix.extend_from_slice(data);
                 *data = self.prefix.freeze();
@@ -652,7 +707,10 @@ impl PositionalScan {
                 len: file.file_len,
                 next: Default::default(),
                 reader: Default::default(),
-                state: parking_lot::Mutex::new((CsvFile::for_framing(file, None), None)),
+                state: parking_lot::Mutex::new((
+                    CsvFile::for_framing(file, CsvInput::Remote),
+                    None,
+                )),
                 turn: Default::default(),
             })
             .collect();

@@ -60,7 +60,7 @@ fn explicit_parquet_readers_preserve_worker_configuration_with_and_without_hive(
             hive_partitioning
         );
         let payload = local.encode_stage_source(&[]).unwrap().unwrap();
-        let worker = goose_io::stage_scan::decode_stage_source(
+        let worker = goose_io::test_utils::stage_scan::decode_stage_source(
             "events",
             local.schema(),
             &payload,

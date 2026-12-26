@@ -23,8 +23,8 @@ use goose_ir::parse_date32;
 use super::SinkConfig;
 use super::SinkFormat;
 use super::StagedDataFile;
+use crate::IoError;
 use crate::adaptive_encoder::ParquetEncodeReport;
-use crate::error::IoError;
 use crate::glob_hive::HIVE_DEFAULT_PARTITION;
 use crate::iceberg::writer::IcebergStagedFile;
 
@@ -301,7 +301,9 @@ pub(super) fn staged_files_to_iceberg(
         }
         rows_written += sf.rows_written;
         bytes_written += sf.bytes_written;
-        encode_reports.push(sf.encode_report);
+        if let Some(report) = sf.encode_report {
+            encode_reports.push(report);
+        }
         ice_staged.push(IcebergStagedFile {
             staged_path: sf.staged_path,
             relative_name: sf.relative_path,

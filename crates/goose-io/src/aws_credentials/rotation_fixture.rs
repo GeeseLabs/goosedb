@@ -13,10 +13,14 @@
 // limitations under the License.
 
 //! Offline short-lived role used by the SQL integration test.
+use std::future::Future;
+use std::future::IntoFuture;
+use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 
 use bytes::Bytes;
 use reqsign_core::Context;
@@ -211,10 +215,6 @@ impl ObjectStore for RotatingStore {
         len: usize,
     ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
         Box::pin(async move {
-            use std::future::Future;
-            use std::future::IntoFuture;
-            use std::future::poll_fn;
-            use std::task::Poll;
             let _serial = self.serial.lock().await;
             let occupied = self.slots.acquire(1).await;
             let mut request = std::pin::pin!(

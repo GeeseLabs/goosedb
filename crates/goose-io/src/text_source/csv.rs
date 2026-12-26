@@ -20,9 +20,14 @@ use std::sync::Arc;
 use goose_ir::Schema;
 
 use super::TextScanOptions;
-use crate::error::IoError;
+use crate::IoError;
 use crate::local_io::AdmittedFile;
+use crate::object_store::JoinAllResults;
 use crate::object_store::ObjectStore;
+use crate::object_store::admitted_range_async;
+use crate::object_store::before_deadline;
+use crate::object_store::io_deadline;
+use crate::object_store::spawn_blocking_io;
 use crate::opendal_store::is_remote_uri;
 use crate::text_stream::MAX_TEXT_RECORD_BYTES;
 
@@ -465,11 +470,6 @@ pub(super) fn compute_quote_safe_csv_stripes_streaming(
     let mut scanner = CsvStripeScanner::new(stripe_bytes, delimiter, options, skip_records);
     if let Some(st) = store.filter(|_| is_remote_uri(key)) {
         let file_len = crate::object_store::admitted_file_len(st, key)?;
-        use crate::object_store::JoinAllResults;
-        use crate::object_store::admitted_range_async;
-        use crate::object_store::before_deadline;
-        use crate::object_store::io_deadline;
-        use crate::object_store::spawn_blocking_io;
         let mut cursor = 0u64;
         let options = Arc::new(options.clone());
         while cursor < file_len {

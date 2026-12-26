@@ -29,14 +29,15 @@ use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
 use goose_vector::SpillWorkspace;
+use goose_vector::SpillWriterCharge;
 use goose_vector::WireChunkSpan;
 use parking_lot::Mutex;
 
-use crate::error::IoError;
-use crate::memory::IoMemoryCharge;
-use crate::memory::SpillWriterCharge;
+use crate::IoError;
+use crate::local_io::IoMemoryCharge;
 use crate::pread::PreadFile;
 
+mod account;
 pub(crate) mod async_writer;
 mod codec;
 pub mod governor;
@@ -365,7 +366,7 @@ impl DiskSpillRuntime {
             SpillWriterBuffers::Compact { _charge: compact }
         };
         let is_memory_backed = if budget.is_some() {
-            crate::memory::memory_backed(&file)
+            crate::local_io::memory_backed(&file)
                 .map_err(|error| crate::local_access_error(&path, error))?
         } else {
             false
@@ -683,28 +684,20 @@ impl DiskSpillFileWriter {
                 });
             }
         };
-        if force_lz4 {
-            let mut finish_lz4 = |rows, total_uncompressed, chunks, bytes| {
-                finish_batch(rows, total_uncompressed, chunks, bytes, true);
-            };
-            codec::encode_row_batch_with_workspace(
-                batch,
-                streaming,
-                frame_scratch,
-                spill_workspace.as_ref(),
-                &mut emit_block,
-                &mut finish_lz4,
-            )
+        let mode = if force_lz4 {
+            codec::CompressionMode::ForceLz4
         } else {
-            codec::encode_row_batch_with_workspace_adaptive(
-                batch,
-                streaming,
-                frame_scratch,
-                spill_workspace.as_ref(),
-                &mut emit_block,
-                &mut finish_batch,
-            )
-        }
+            codec::CompressionMode::Adaptive
+        };
+        codec::encode_row_batch_with_workspace(
+            batch,
+            streaming,
+            mode,
+            frame_scratch,
+            spill_workspace.as_ref(),
+            &mut emit_block,
+            &mut finish_batch,
+        )
     }
 }
 impl SpillFileWriter for DiskSpillFileWriter {
@@ -810,51 +803,20 @@ impl SpillFileReader for DiskSpillFileReader {
             let Some(BatchIndex::Wire(block)) = self.index.get(idx) else {
                 exn::bail!(IoError::data_corruption("Invalid wire chunk spill index"));
             };
-            blocks.push(*block);
+            blocks.push(((), *block));
         }
         let pread = self.file.reader()?;
-        let mut out = Vec::new();
-        let mut pos = 0;
-        while pos < blocks.len() {
-            let first = blocks[pos];
-            let span_start = first.file_offset;
-            let mut span_end = first
-                .file_offset
-                .saturating_add(u64::from(first.compressed_len));
-            let mut end = pos + 1;
-            while end < blocks.len() {
-                let next = blocks[end];
-                let next_end = next
-                    .file_offset
-                    .saturating_add(u64::from(next.compressed_len));
-                if next.file_offset < span_end
-                    || next.file_offset - span_end > COALESCE_MAX_GAP_BYTES
-                    || next_end.saturating_sub(span_start) > COALESCE_MAX_SPAN_BYTES
-                {
-                    break;
-                }
-                span_end = next_end;
-                end += 1;
-            }
-            let span_len = usize::try_from(span_end - span_start)
-                .map_err(|_| IoError::overflow("Coalesced spill read span overflow"))?;
-            let mut buf = vec![0; span_len];
-            {
+        codec::read_coalesced_wire_chunks(
+            &blocks,
+            COALESCE_MAX_GAP_BYTES,
+            COALESCE_MAX_SPAN_BYTES,
+            |(), span_start, span_len| {
+                let mut buf = vec![0; span_len];
                 let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
                 pread.read_exact_at(span_start, &mut buf)?;
-            }
-            let mut ranges = Vec::with_capacity(end - pos);
-            for block in &blocks[pos..end] {
-                let rel = (block.file_offset - span_start) as usize;
-                let len = block.uncompressed_len as usize;
-                let slice = &buf[rel..rel + len];
-                codec::verify_wire_chunk(slice, block.crc32)?;
-                ranges.push(rel..rel + len);
-            }
-            out.push(WireChunkSpan { bytes: buf, ranges });
-            pos = end;
-        }
-        Ok(out)
+                Ok(buf)
+            },
+        )
     }
 
     fn read_batch(&self, idx: usize) -> exn::Result<RowVector, IoError> {

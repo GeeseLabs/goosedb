@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow_schema::Schema as ArrowSchema;
@@ -23,7 +24,13 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 use parquet::file::writer::SerializedFileWriter;
 
-use super::*;
+use super::ActiveAdaptiveArrowWriter;
+use super::AdaptiveParquetWriter;
+use super::GROUP_BUFFER_MAX_BYTES;
+use super::WriterState;
+use super::estimate_batch_bytes;
+use crate::IoError;
+use crate::arrow_batch::to_record_batch;
 use crate::io_channel::AsyncIoSignal;
 use crate::local_io::AdmittedFile;
 use crate::parquet_writer::EncodedColumn;
@@ -31,13 +38,13 @@ use crate::parquet_writer::GroupFactory;
 use crate::parquet_writer::append_group;
 
 pub(super) enum Output {
-    Remote(Box<SerializedFileWriter<crate::parquet_writer::Upload>>),
+    Remote(Box<SerializedFileWriter<crate::opendal_store::upload::Upload>>),
     File(AdmittedFile),
     Memory(Vec<u8>),
 }
 
 enum GroupFile {
-    Remote(SerializedFileWriter<crate::parquet_writer::Upload>),
+    Remote(SerializedFileWriter<crate::opendal_store::upload::Upload>),
     File(SerializedFileWriter<AdmittedFile>),
     Memory(SerializedFileWriter<Vec<u8>>),
 }
@@ -131,9 +138,25 @@ pub(super) struct ParallelGroups {
     commit: Arc<GroupCommit>,
     assigned: usize,
     rows_per_group: usize,
+    kind: GroupKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupKind {
+    Remote,
+    File,
+    Memory,
 }
 
 impl ParallelGroups {
+    pub(super) fn is_remote(&self) -> bool {
+        self.kind == GroupKind::Remote
+    }
+
+    pub(super) fn is_memory(&self) -> bool {
+        self.kind == GroupKind::Memory
+    }
+
     pub(super) fn bytes_written(&self) -> u64 {
         match &self.commit.state.lock().file {
             Some(GroupFile::Remote(f)) => f.bytes_written() as u64,
@@ -149,18 +172,18 @@ impl ParallelGroups {
         rows_per_group: usize,
         wait: Option<SinkIoWait>,
     ) -> exn::Result<Self, IoError> {
-        let (file, factory) = match writer {
+        let (file, factory, kind) = match writer {
             ActiveAdaptiveArrowWriter::Remote(w) => {
                 let (w, f) = w.into_serialized_writer().map_err(parquet_error)?;
-                (GroupFile::Remote(w), f)
+                (GroupFile::Remote(w), f, GroupKind::Remote)
             }
             ActiveAdaptiveArrowWriter::File(w) => {
                 let (w, f) = w.into_serialized_writer().map_err(parquet_error)?;
-                (GroupFile::File(w), f)
+                (GroupFile::File(w), f, GroupKind::File)
             }
             ActiveAdaptiveArrowWriter::Memory(w) => {
                 let (w, f) = w.into_serialized_writer().map_err(parquet_error)?;
-                (GroupFile::Memory(w), f)
+                (GroupFile::Memory(w), f, GroupKind::Memory)
             }
         };
         Ok(Self {
@@ -178,6 +201,7 @@ impl ParallelGroups {
             }),
             assigned: 0,
             rows_per_group,
+            kind,
         })
     }
 
@@ -242,28 +266,81 @@ impl AdaptiveParquetWriter {
         let bytes = estimate_batch_bytes(&batch);
         self.total_rows += batch.num_rows as u64;
         self.total_uncomp_est_bytes = self.total_uncomp_est_bytes.saturating_add(bytes as u64);
-        self.buffer(batch, bytes);
-        if self.parallel.is_none() {
-            if self.sampling() {
-                return Ok(None);
+        match &mut self.state {
+            WriterState::Buffering {
+                batches,
+                rows,
+                est_bytes,
+                ..
+            } => {
+                *rows += batch.num_rows;
+                *est_bytes = est_bytes.saturating_add(bytes);
+                batches.push(batch);
+                let br = *rows;
+                let bb = *est_bytes;
+                if self.sampling_window_open(br, bb) {
+                    return Ok(None);
+                }
+                let WriterState::Buffering {
+                    target,
+                    batches,
+                    rows,
+                    est_bytes,
+                    ..
+                } = std::mem::replace(&mut self.state, WriterState::Failed)
+                else {
+                    unreachable!();
+                };
+                let props = self.properties_for(&batches)?;
+                let path = target.path().map(Path::to_path_buf);
+                let writer = self.open_writer(target, props)?;
+                let groups = ParallelGroups::new(
+                    self.arrow_schema.clone(),
+                    writer,
+                    self.plan.chosen_row_group_rows,
+                    wait,
+                )?;
+                self.state = WriterState::Parallel {
+                    groups,
+                    path,
+                    batches,
+                    rows,
+                    est_bytes,
+                };
             }
-            let props = self.properties_for()?;
-            self.parallel = Some(ParallelGroups::new(
-                self.arrow_schema.clone(),
-                self.open_writer(props)?,
-                self.plan.chosen_row_group_rows,
-                wait,
-            )?);
+            WriterState::Parallel {
+                batches,
+                rows,
+                est_bytes,
+                ..
+            } => {
+                *rows += batch.num_rows;
+                *est_bytes = est_bytes.saturating_add(bytes);
+                batches.push(batch);
+            }
+            WriterState::Serial { .. } => {
+                exn::bail!(IoError::internal(
+                    "Cannot prepare shared batches on a serial Parquet writer"
+                ));
+            }
+            WriterState::Failed => unreachable!("checked above"),
         }
-        let groups = self.parallel.as_mut().expect("initialized");
-        if self.buffered_rows < groups.rows_per_group
-            && self.buffered_est_bytes < GROUP_BUFFER_MAX_BYTES
-        {
+        let WriterState::Parallel {
+            groups,
+            batches: buffered_batches,
+            rows: buffered_rows,
+            est_bytes: buffered_est_bytes,
+            ..
+        } = &mut self.state
+        else {
+            unreachable!("initialized above");
+        };
+        if *buffered_rows < groups.rows_per_group && *buffered_est_bytes < GROUP_BUFFER_MAX_BYTES {
             return Ok(None);
         }
-        let mut batches = std::mem::take(&mut self.buffered_batches);
-        let mut rows = std::mem::take(&mut self.buffered_rows);
-        self.buffered_est_bytes = 0;
+        let mut batches = std::mem::take(buffered_batches);
+        let mut rows = std::mem::take(buffered_rows);
+        *buffered_est_bytes = 0;
         // Keep the trailing slice for the next driver, unless byte pressure calls for
         // an early flush. Only the final input batch can cross this boundary in normal use.
         let left = rows % groups.rows_per_group;
@@ -273,27 +350,32 @@ impl AdaptiveParquetWriter {
                 let tail = batches.pop().expect("nonempty buffered group");
                 let count = remaining.min(tail.num_rows);
                 let split = tail.num_rows - count;
-                self.buffered_batches.push(tail.slice(split, count));
+                buffered_batches.push(tail.slice(split, count));
                 if split > 0 {
                     batches.push(tail.slice(0, split));
                 }
                 remaining -= count;
             }
-            self.buffered_batches.reverse();
-            self.buffered_est_bytes = self.buffered_batches.iter().map(estimate_batch_bytes).sum();
-            self.buffered_rows = left;
+            buffered_batches.reverse();
+            *buffered_est_bytes = buffered_batches.iter().map(estimate_batch_bytes).sum();
+            *buffered_rows = left;
             rows -= left;
         }
         Ok(Some(groups.task(batches, rows)))
     }
 
     pub(super) fn finish_parallel(&mut self) -> exn::Result<Output, IoError> {
-        let mut groups = self.parallel.take().expect("parallel writer initialized");
-        if self.buffered_rows > 0 {
-            groups.task(
-                std::mem::take(&mut self.buffered_batches),
-                self.buffered_rows,
-            )()?;
+        let WriterState::Parallel {
+            mut groups,
+            batches,
+            rows,
+            ..
+        } = std::mem::replace(&mut self.state, WriterState::Failed)
+        else {
+            unreachable!("parallel writer initialized");
+        };
+        if rows > 0 {
+            groups.task(batches, rows)()?;
         }
         let owned = Arc::try_unwrap(groups.commit)
             .map_err(|_| IoError::internal("Parquet producers still active at finish"))?;

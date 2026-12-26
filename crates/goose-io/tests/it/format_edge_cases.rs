@@ -2547,14 +2547,14 @@ mod text_files {
     use goose_io::SinkConfig;
     use goose_io::SinkFormat;
     use goose_io::TableSource;
+    use goose_io::TextFormat;
+    use goose_io::TextScanOptions;
     use goose_io::TextTableSource;
     use goose_io::commit_sink;
     use goose_io::credentials::StorageCredentials;
     use goose_io::glob_hive::ExpandedFile;
     use goose_io::new_run_id;
     use goose_io::staging_dir_for;
-    use goose_io::text_source::TextFormat;
-    use goose_io::text_source::TextScanOptions;
     use goose_ir::DataType;
     use goose_ir::ErrorCode;
     use goose_ir::Field;
@@ -3476,7 +3476,7 @@ mod text_files {
             (SinkFormat::Jsonl, "out.jsonl", TextFormat::Jsonl),
         ] {
             let path = dir.0.join(name);
-            sink(&path, format, &batch);
+            sink(&path, format.clone(), &batch);
             let bytes = std::fs::read(&path).unwrap();
             if format == SinkFormat::Jsonl {
                 for line in std::str::from_utf8(&bytes).unwrap().lines() {

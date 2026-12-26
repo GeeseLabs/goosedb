@@ -39,7 +39,7 @@ use super::io_deadline;
 use super::query_read;
 use super::query_scan;
 use super::spawn_io;
-use crate::error::IoError;
+use crate::IoError;
 use crate::io_channel::IoReceiver;
 use crate::io_channel::bounded_io_channel;
 

@@ -36,7 +36,7 @@ use super::ERRNO_EINVAL;
 use super::ERRNO_EIO;
 use super::VARIANT_EXTENSION_NAME;
 use super::catch_ffi_panic;
-use crate::error::IoError;
+use crate::IoError;
 
 struct SchemaPrivateData {
     _format: CString,

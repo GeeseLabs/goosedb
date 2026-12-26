@@ -13,7 +13,7 @@
 // limitations under the License.
 
 #[cfg(target_os = "linux")]
-use goose_io::pread::PreadFile;
+use goose_io::PreadFile;
 #[cfg(target_os = "linux")]
 use goose_io::test_utils::pread::PreadFileTestExt;
 use goose_io::test_utils::uring::*;

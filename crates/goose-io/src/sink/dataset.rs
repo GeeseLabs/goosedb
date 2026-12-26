@@ -27,8 +27,6 @@ use super::SinkConfig;
 use super::SinkFormat;
 use super::SinkWriteMode;
 use super::StagedDataFile;
-use super::TextPartWriter;
-use super::discover_parquet_files;
 use super::lock::RemoteDatasetCommit;
 use super::lock::RemoteSingleFileCommit;
 use super::lock::commit_local_dir_atomic;
@@ -37,6 +35,7 @@ use super::lock::commit_remote_dataset_files;
 use super::lock::commit_remote_single_file;
 use super::lock::dir_is_empty;
 use super::lock::validate_local_dir_overwrite_target;
+use super::text::TextPartWriter;
 use crate::IoError;
 use crate::ParquetTableSource;
 use crate::TableSource;
@@ -92,7 +91,7 @@ pub(super) fn validate_iceberg_overwrite(
         crate::iceberg::writer::resolve_existing_iceberg_write_format(
             location,
             &config.credentials,
-            config.iceberg_catalog.as_ref().map(|v| &v.0),
+            config.iceberg_catalog.as_ref(),
         )
         .map(|format| format.is_some())
     })
@@ -108,7 +107,7 @@ fn check_iceberg_directory(
     }
     let location = config.target_location();
     let mut occupied = false;
-    crate::location::dataset::visit_directory(&location, &config.credentials, |name, dir| {
+    crate::location::visit_directory(&location, &config.credentials, |name, dir| {
         if !dir || !matches!(name, "metadata" | "data" | ".goose-compaction") {
             exn::bail!(IoError::cas_conflict(
                 "Cannot overwrite Iceberg directory containing unrelated entries"
@@ -122,7 +121,7 @@ fn check_iceberg_directory(
     let creates = config
         .iceberg_catalog
         .as_ref()
-        .is_some_and(|bound| bound.0.base.is_none());
+        .is_some_and(|bound| bound.base.is_none());
     if !occupied || creates || existing(&location)? {
         return Ok(());
     }
@@ -174,11 +173,9 @@ fn existing_keys(
         }
         if overwrite {
             let owned = if entry.is_dir {
-                relative
-                    .split('/')
-                    .all(crate::location::dataset::hive_partition)
+                relative.split('/').all(crate::location::hive_partition)
             } else {
-                crate::location::dataset::dataset_member(relative, extension)
+                crate::location::dataset_member(relative, extension)
             };
             if !owned {
                 exn::bail!(IoError::cas_conflict(
@@ -197,7 +194,7 @@ fn existing_keys(
                 "Cannot publish dataset files in an Iceberg table"
             ));
         }
-        if crate::location::dataset::dataset_filename(relative, extension) {
+        if crate::location::dataset_filename(relative, extension) {
             keys.push(entry.uri);
         }
     }
@@ -309,8 +306,7 @@ pub(super) fn prepare_remote(
 fn empty_append(config: &SinkConfig, target_path: PathBuf) -> SinkCommitSummary {
     SinkCommitSummary {
         target_path,
-        format: config.format,
-        custom_driver: None,
+        format: config.format.clone(),
         write_mode: config.write_mode,
         rows_written: 0,
         files_written: 0,
@@ -545,4 +541,70 @@ pub(super) fn commit_local(
         parquet,
         empty_part,
     )
+}
+
+fn collect_local_files_by_extension(
+    dir: &Path,
+    ext: &str,
+    out: &mut Vec<PathBuf>,
+) -> exn::Result<(), IoError> {
+    let entries = crate::local_io::read_dir(dir).map_err(|e| {
+        IoError::internal(format!("Failed to read directory {}: {e}", dir.display()))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            IoError::internal(format!("Directory entry error in {}: {e}", dir.display()))
+        })?;
+        let path = entry.path();
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(crate::glob_hive::hidden_entry)
+        {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|e| {
+            IoError::internal(format!("Failed to read type of {}: {e}", path.display()))
+        })?;
+        if file_type.is_dir() {
+            collect_local_files_by_extension(&path, ext, out)?;
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Recursively discovers all `.parquet` files under `path` (or returns `[path]` if it is a
+/// single `.parquet` file), skipping hidden/staging directories (`.goose-tmp-*`, etc.),
+/// in deterministic sorted order.
+pub fn discover_parquet_files(path: &Path) -> exn::Result<Vec<PathBuf>, IoError> {
+    if !path.exists() {
+        return Err(exn::Exn::new(IoError::internal(format!(
+            "Path does not exist: {}",
+            path.display()
+        ))));
+    }
+    if path.is_file() {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("parquet"))
+        {
+            return Ok(vec![path.to_path_buf()]);
+        }
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "File is not a .parquet file: {}",
+            path.display()
+        ))));
+    }
+    let mut files = Vec::new();
+    collect_local_files_by_extension(path, "parquet", &mut files)?;
+    files.sort();
+    Ok(files)
 }

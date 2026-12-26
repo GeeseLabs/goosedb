@@ -137,7 +137,7 @@ impl CachingObjectStore {
                 break;
             };
             let mut charge =
-                crate::memory::IoMemoryCharge::new(goose_vector::ContainerMemory::current());
+                crate::local_io::IoMemoryCharge::new(goose_vector::ContainerMemory::current());
             if charge.grow_to(bytes, "Object cache refill").is_err() {
                 break;
             }
@@ -168,7 +168,7 @@ impl CachingObjectStore {
         size: usize,
         slot: OwnedSemaphorePermit,
         credit: OwnedSemaphorePermit,
-        charge: crate::memory::IoMemoryCharge,
+        charge: crate::local_io::IoMemoryCharge,
     ) {
         let tier = self.scan.clone();
         let refill = self.refill.clone();

@@ -83,7 +83,7 @@ impl ParquetListing {
             .iter()
             .map(|file| {
                 let path = crate::local_path_from_location(&file.uri).ok()?;
-                crate::caching::regular_file_version(&path)
+                crate::object_store::local::regular_file_version(&path)
             })
             .collect()
     }
@@ -133,29 +133,34 @@ impl ParquetListing {
         if let Some(versions) = versions {
             // Compare the actual open descriptors with the pre-open stat. A concurrent
             // rename may have replaced and even restored the pathname during parsing.
-            let bytes = source.files.iter().fold(0usize, |total, file| {
-                // Include the reader's footer copy, derived statistics and schemas, and
-                // headroom for the decoded page indexes referenced by the footer.
-                let mut size = file.metadata.memory_size().saturating_mul(4);
-                for col in file
-                    .metadata
-                    .row_groups()
-                    .iter()
-                    .flat_map(|rg| rg.columns())
-                {
-                    for len in [col.offset_index_length(), col.column_index_length()]
-                        .into_iter()
-                        .flatten()
+            let bytes = source
+                .files
+                .eager_slice()
+                .iter()
+                .fold(0usize, |total, file| {
+                    // Include the reader's footer copy, derived statistics and schemas, and
+                    // headroom for the decoded page indexes referenced by the footer.
+                    let mut size = file.metadata.memory_size().saturating_mul(4);
+                    for col in file
+                        .metadata
+                        .row_groups()
+                        .iter()
+                        .flat_map(|rg| rg.columns())
                     {
-                        size = size.saturating_add((len as usize).saturating_mul(16));
+                        for len in [col.offset_index_length(), col.column_index_length()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            size = size.saturating_add((len as usize).saturating_mul(16));
+                        }
                     }
-                }
-                total.saturating_add(size)
-            });
+                    total.saturating_add(size)
+                });
             if bytes <= max_metadata_bytes()
-                && source.files.len() == versions.len()
+                && source.files.eager_slice().len() == versions.len()
                 && source
                     .files
+                    .eager_slice()
                     .iter()
                     .zip(&versions)
                     .all(|(file, v)| file.pread.as_ref().and_then(|p| p.version().ok()) == Some(*v))

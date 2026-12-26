@@ -492,7 +492,7 @@ async fn tunnel_only_workers_run_distributed_auto_object_store_shuffle_and_scan_
     let http_url = format!("http://{}", http_server.addr);
 
     // 1. Unauthenticated WebSocket upgrade is rejected, and REST register cannot spoof tunnel://.
-    let unauth_ws = goose_io::ws::connect_websocket(
+    let unauth_ws = goose_io::websocket::connect_websocket(
         &format!("{http_url}/api/v1/internal/worker/channel"),
         &[],
         std::time::Duration::from_secs(5),

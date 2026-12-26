@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use arrow_array::Int64Array;
-use goose_io::adaptive_encoder::*;
+use goose_io::test_utils::adaptive_encoder::*;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;

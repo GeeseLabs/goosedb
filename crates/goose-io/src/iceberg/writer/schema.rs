@@ -22,8 +22,8 @@ use goose_ir::SinkOptions;
 use goose_ir::plan::IcebergTemporalType;
 
 use super::prepare::validate_bound_table;
+use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;

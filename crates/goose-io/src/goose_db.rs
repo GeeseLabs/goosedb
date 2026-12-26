@@ -63,7 +63,7 @@ use crate::decoded_cache::Cache;
 use crate::decoded_cache::Key;
 use crate::local_path_from_location;
 use crate::object_store::ObjectStore;
-use crate::prefetch::ObjectStoreScanOptions;
+use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
 use crate::sink::SinkWriteMode;
 
 fn io_error(e: io::Error) -> IoError {
@@ -248,7 +248,7 @@ impl GooseFile {
     }
 
     pub fn write_options(&self) -> GooseWriteOptions {
-        self.view.options.clone().into()
+        self.view.options.clone()
     }
 
     /// Returns declared sort keys resolved to column names.
@@ -290,7 +290,7 @@ impl GooseFile {
             total_rows: self.view.total_rows,
             total_storage_bytes: self.view.total_storage_bytes,
             column_summaries: self.view.column_summaries.clone(),
-            write_options: self.view.options.clone().into(),
+            write_options: self.view.options.clone(),
             scan_options: ObjectStoreScanOptions::default(),
             credentials: self.credentials.clone(),
             scan_metrics: Arc::new(GooseScanCounters::default()),
@@ -301,7 +301,7 @@ impl GooseFile {
     }
 }
 
-pub(crate) type ColumnSummaries = Vec<(u32, u64, crate::stats::ColumnStats)>;
+pub(crate) type ColumnSummaries = Vec<(u32, u64, goose_function::stats::ColumnStats)>;
 
 impl GooseTableSource {
     /// Opens a single `.goose` file as a [`GooseTableSource`].
@@ -415,7 +415,7 @@ impl GooseTableSource {
     pub(crate) fn stripe_column_stats(
         &self,
         stripe_idx: usize,
-    ) -> Result<Vec<Option<crate::stats::ColumnStats>>, IoError> {
+    ) -> Result<Vec<Option<goose_function::stats::ColumnStats>>, IoError> {
         let f = self.single_file()?;
         let sv = f.file.stripe(stripe_idx)?;
         Ok(self
@@ -429,5 +429,16 @@ impl GooseTableSource {
                     .flatten()
             })
             .collect())
+    }
+}
+
+impl GooseFile {
+    pub fn from_bytes(key: String, data: bytes::Bytes) -> exn::Result<Self, IoError> {
+        let store = crate::object_store::memory::MemoryBytesStore {
+            key: key.clone(),
+            data,
+            local_replay: false,
+        };
+        Self::open_with_store(&key, Arc::new(store))
     }
 }

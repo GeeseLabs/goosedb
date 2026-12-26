@@ -42,9 +42,9 @@ use self::staged::StagedIngestCtx;
 use self::staged::ingest_staged_file;
 pub use self::staged::stage_dml_batches_to_parquet;
 pub use self::staged::stage_dml_batches_with_row_ids;
+use crate::IoError;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::iceberg::compact::Attempt;
 use crate::iceberg::compact::CatalogTableTarget;
 use crate::iceberg::compact::CompactBackend;
@@ -81,7 +81,7 @@ use crate::sink::new_run_id;
 
 /// Default delete-density threshold (`20%`) at or above which an affected data file switches
 /// from a sparse MoR Puffin Deletion Vector to a streaming CoW Parquet rewrite.
-pub const DEFAULT_COW_REWRITE_RATIO: f64 = 0.20;
+pub(crate) const DEFAULT_COW_REWRITE_RATIO: f64 = 0.20;
 
 /// Policy governing adaptive MoR Puffin DV vs CoW Parquet rewrite decisions during row-level DML.
 #[derive(Debug, Clone, Copy)]
@@ -549,14 +549,16 @@ fn commit_once(
 
     let delete_files_before = loaded.deletes.len();
     let mut surviving_deletes = retain_live_deletes(
-        backend,
-        &base_uri,
+        &DeleteRetentionContext {
+            backend,
+            base_uri: &base_uri,
+            dropped_data: &dropped_data_keys,
+            replaced_dvs: &replaced_dv_keys,
+            all_data: &all_data,
+            partition_specs: &partition_specs,
+        },
         loaded.deletes,
-        &dropped_data_keys,
-        &replaced_dv_keys,
-        &all_data,
-        &partition_specs,
-        &mut dirty_manifests,
+        Some(&mut dirty_manifests),
     );
     let removed_delete_files = delete_files_before.saturating_sub(surviving_deletes.len());
     let (dv_files_written, added_delete_entries) = write_pending_dvs(
@@ -796,25 +798,27 @@ pub(super) fn load_existing_dv(
     Ok((bitmap, has_non_dv))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Retains surviving delete entries while marking any manifest that lost a delete entry dirty"
-)]
-fn retain_live_deletes(
-    backend: &CompactBackend,
-    base_uri: &str,
+pub(crate) struct DeleteRetentionContext<'a> {
+    pub(crate) backend: &'a CompactBackend,
+    pub(crate) base_uri: &'a str,
+    pub(crate) dropped_data: &'a HashSet<FileRefKey>,
+    pub(crate) replaced_dvs: &'a HashSet<FileRefKey>,
+    pub(crate) all_data: &'a [TrackedManifestEntry],
+    pub(crate) partition_specs: &'a HashMap<i32, PartitionSpec>,
+}
+
+pub(crate) fn retain_live_deletes(
+    ctx: &DeleteRetentionContext<'_>,
     deletes: Vec<TrackedManifestEntry>,
-    dropped_data: &HashSet<FileRefKey>,
-    replaced_dvs: &HashSet<FileRefKey>,
-    all_data: &[TrackedManifestEntry],
-    partition_specs: &HashMap<i32, PartitionSpec>,
-    dirty_manifests: &mut HashSet<usize>,
+    mut dirty_manifests: Option<&mut HashSet<usize>>,
 ) -> Vec<TrackedManifestEntry> {
-    let live_data: Vec<_> = all_data
+    let live_data: Vec<_> = ctx
+        .all_data
         .iter()
         .map(|d| {
             (
-                backend.file_key(base_uri, &d.entry.data_file.file_path),
+                ctx.backend
+                    .file_key(ctx.base_uri, &d.entry.data_file.file_path),
                 d.as_tracked_file(),
             )
         })
@@ -826,9 +830,9 @@ fn retain_live_deletes(
             let keep = match del.entry.data_file.content {
                 1 => match &del.entry.data_file.referenced_data_file {
                     Some(rf) => {
-                        let rk = backend.file_key(base_uri, rf);
-                        !(dropped_data.contains(&rk)
-                            || (is_puffin_dv(&del.entry) && replaced_dvs.contains(&rk)))
+                        let rk = ctx.backend.file_key(ctx.base_uri, rf);
+                        !(ctx.dropped_data.contains(&rk)
+                            || (is_puffin_dv(&del.entry) && ctx.replaced_dvs.contains(&rk)))
                             && live_data
                                 .iter()
                                 .any(|(dk, d_tf)| *dk == rk && pos_delete_applies(&del_tf, d_tf))
@@ -839,15 +843,17 @@ fn retain_live_deletes(
                 },
                 2 => live_data
                     .iter()
-                    .any(|(_, d_tf)| eq_delete_applies(&del_tf, d_tf, partition_specs)),
+                    .any(|(_, d_tf)| eq_delete_applies(&del_tf, d_tf, ctx.partition_specs)),
                 _ => true,
             };
             if keep {
                 del.entry.status = 0;
                 Some(del)
             } else {
-                if let Some(idx) = del.source_manifest {
-                    dirty_manifests.insert(idx);
+                if let (Some(idx), Some(dirty)) =
+                    (del.source_manifest, dirty_manifests.as_deref_mut())
+                {
+                    dirty.insert(idx);
                 }
                 None
             }

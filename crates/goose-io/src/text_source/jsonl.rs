@@ -14,8 +14,10 @@
 
 use std::sync::Arc;
 
+use serde::de::DeserializeSeed;
+
 use super::read_byte_range;
-use crate::error::IoError;
+use crate::IoError;
 use crate::object_store::ObjectStore;
 use crate::text_stream::MAX_TEXT_RECORD_BYTES;
 
@@ -181,7 +183,6 @@ impl<'a> Cell<'a> {
         map: &mut M,
         capture: bool,
     ) -> Result<(), M::Error> {
-        use serde::de::DeserializeSeed;
         if capture {
             if let Some(previous) = self.value.replace(map.next_value()?) {
                 super::infer::JsonTypeVisitor::VALIDATE
@@ -244,7 +245,6 @@ impl Projection {
         cells: &mut [Cell<'a>],
         lower: &mut String,
     ) -> exn::Result<(), IoError> {
-        use serde::de::DeserializeSeed;
         cells.fill_with(Cell::default);
         let mut de = serde_json::Deserializer::from_str(line);
         ProjectedRow {

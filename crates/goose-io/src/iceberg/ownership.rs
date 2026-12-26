@@ -30,7 +30,7 @@ use goose_ir::WriteOriginWire;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::error::IoError;
+use crate::IoError;
 
 /// Converts the writer identity carried by a plan into the catalog's.
 pub fn write_origin(origin: &WriteOriginWire) -> WriteOrigin {

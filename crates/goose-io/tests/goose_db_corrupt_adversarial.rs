@@ -51,7 +51,7 @@ use goose_io::IoError;
 use goose_io::ObjectStore;
 use goose_io::SinkWriteMode;
 use goose_io::credentials::StorageCredentials;
-use goose_io::stage_scan::decode_stage_source;
+use goose_io::test_utils::stage_scan::decode_stage_source;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;

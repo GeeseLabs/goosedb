@@ -19,6 +19,7 @@
 use std::cell::RefCell;
 use std::fmt::Display;
 use std::sync::Arc;
+use std::thread::LocalKey;
 
 use goose_ir::ErrorCode;
 use goose_vector::GooseFrame;
@@ -28,8 +29,18 @@ use goose_vector::RowVector;
 use goose_vector::SpillPermit;
 use goose_vector::SpillWorkspace;
 use goose_vector::Vector;
+use goose_vector::WireChunkSpan;
 
-use crate::error::IoError;
+use crate::IoError;
+
+/// Compression policy for encoded spill frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompressionMode {
+    /// Always LZ4-compress every chunk (remote object spill and compact local spill).
+    ForceLz4,
+    /// Store small or poorly compressible frames raw to skip decode decompression.
+    Adaptive,
+}
 
 /// Maximum uncompressed bytes per spill block (`4 MiB`).
 pub(crate) const SPILL_LZ4_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -143,12 +154,13 @@ fn encode_and_compress_bound(batch: &RowVector) -> usize {
 }
 
 /// Acquires a FIFO [`SpillPermit`] from `workspace` (when metered) and encodes `batch` into
-/// 4 MiB LZ4 blocks. When `streaming` is true and the batch's worst-case encoding bound
-/// exceeds the dedicated workspace's available scratch capacity (`TooLarge`), subdivides
-/// recursively in row order while holding zero permits.
+/// 4 MiB blocks using `mode` (`ForceLz4` or `Adaptive`). When `streaming` is true and the
+/// batch's worst-case encoding bound exceeds the dedicated workspace's available scratch
+/// capacity (`TooLarge`), subdivides recursively in row order while holding zero permits.
 pub(crate) fn encode_row_batch_with_workspace<B, F>(
     batch: &RowVector,
     streaming: bool,
+    mode: CompressionMode,
     frame_scratch: &mut Vec<u8>,
     workspace: Option<&Arc<SpillWorkspace>>,
     emit_block: &mut B,
@@ -156,17 +168,22 @@ pub(crate) fn encode_row_batch_with_workspace<B, F>(
 ) -> exn::Result<u64, IoError>
 where
     B: FnMut(&[u8], u32, u32) -> exn::Result<ChunkIndex, IoError>,
-    F: FnMut(usize, usize, Vec<ChunkIndex>, u64),
+    F: FnMut(usize, usize, Vec<ChunkIndex>, u64, bool),
 {
     let Some(workspace) = workspace else {
-        return encode_unmetered_batch(batch, frame_scratch, emit_block, finish_batch);
+        return encode_unmetered_batch(batch, mode, frame_scratch, emit_block, finish_batch);
     };
 
     let upfront = encode_and_compress_bound(batch);
     match workspace.acquire_permit(upfront, "Spill frame encoding") {
-        Ok(mut permit) => {
-            encode_row_batch(batch, frame_scratch, &mut permit, emit_block, finish_batch)
-        }
+        Ok(mut permit) => encode_row_batch(
+            batch,
+            mode,
+            frame_scratch,
+            &mut permit,
+            emit_block,
+            finish_batch,
+        ),
         Err(error) if error.code == ErrorCode::MemoryLimitExceeded => {
             if !streaming || batch.active_rows() <= 1 {
                 return Err(IoError::from_vector(error));
@@ -181,6 +198,7 @@ where
                     written += encode_row_batch_with_workspace(
                         &part,
                         true,
+                        mode,
                         frame_scratch,
                         Some(workspace),
                         emit_block,
@@ -194,165 +212,31 @@ where
     }
 }
 
-/// Encodes and compresses `batch` under an explicitly held [`SpillPermit`], shrinking or
-/// resizing the permit to the exact post-encode compression scratch requirement.
-pub(crate) fn encode_row_batch<B, F>(
-    batch: &RowVector,
-    frame_scratch: &mut Vec<u8>,
-    permit: &mut SpillPermit,
-    emit_block: &mut B,
-    finish_batch: &mut F,
-) -> exn::Result<u64, IoError>
-where
-    B: FnMut(&[u8], u32, u32) -> exn::Result<ChunkIndex, IoError>,
-    F: FnMut(usize, usize, Vec<ChunkIndex>, u64),
-{
-    let mut frame = std::mem::take(frame_scratch);
-    frame.clear();
-    GooseFrame::try_encode_batch_into(batch, &mut frame).map_err(IoError::from_vector)?;
-    let total_uncompressed = frame.len();
-    let chunk_bytes = total_uncompressed.min(SPILL_LZ4_CHUNK_BYTES);
-    // The LZ4 block encoder uses a 4K-entry lookup table and allocates a
-    // worst-case output buffer before shrinking it to the compressed length.
-    let compression_bytes = frame
-        .capacity()
-        .saturating_add(lz4_flex::block::get_maximum_output_size(chunk_bytes))
-        .saturating_add(4096 * size_of::<u32>());
-    if compression_bytes <= permit.bytes() {
-        permit.shrink_to(compression_bytes);
-    } else {
-        permit
-            .resize(compression_bytes, "Spill compression")
-            .map_err(IoError::from_vector)?;
-    }
-
-    let mut chunks = Vec::with_capacity(total_uncompressed.div_ceil(SPILL_LZ4_CHUNK_BYTES));
-    let mut batch_compressed_bytes = 0u64;
-    for slice in frame.chunks(SPILL_LZ4_CHUNK_BYTES) {
-        let compressed = lz4_flex::block::compress(slice);
-        let crc = crc32fast::hash(&compressed);
-        let block = emit_block(&compressed, slice.len() as u32, crc)?;
-        batch_compressed_bytes += u64::from(block.compressed_len);
-        chunks.push(block);
-    }
-    // Metered writers do not retain `frame` in `frame_scratch` across batches.
-    drop(frame);
-    finish_batch(
-        batch.active_rows(),
-        total_uncompressed,
-        chunks,
-        batch_compressed_bytes,
-    );
-    Ok(batch_compressed_bytes)
-}
-
-fn encode_unmetered_batch<B, F>(
-    batch: &RowVector,
-    frame_scratch: &mut Vec<u8>,
-    emit_block: &mut B,
-    finish_batch: &mut F,
-) -> exn::Result<u64, IoError>
-where
-    B: FnMut(&[u8], u32, u32) -> exn::Result<ChunkIndex, IoError>,
-    F: FnMut(usize, usize, Vec<ChunkIndex>, u64),
-{
-    let mut frame = std::mem::take(frame_scratch);
-    frame.clear();
-    GooseFrame::try_encode_batch_into(batch, &mut frame).map_err(IoError::from_vector)?;
-    let total_uncompressed = frame.len();
-    let mut chunks = Vec::with_capacity(total_uncompressed.div_ceil(SPILL_LZ4_CHUNK_BYTES));
-    let mut batch_compressed_bytes = 0u64;
-    for slice in frame.chunks(SPILL_LZ4_CHUNK_BYTES) {
-        let compressed = lz4_flex::block::compress(slice);
-        let crc = crc32fast::hash(&compressed);
-        let block = emit_block(&compressed, slice.len() as u32, crc)?;
-        batch_compressed_bytes += u64::from(block.compressed_len);
-        chunks.push(block);
-    }
-    *frame_scratch = frame;
-    finish_batch(
-        batch.active_rows(),
-        total_uncompressed,
-        chunks,
-        batch_compressed_bytes,
-    );
-    Ok(batch_compressed_bytes)
-}
-
-/// Acquires a FIFO [`SpillPermit`] from `workspace` (when metered) and adaptively encodes
-/// `batch` for local-disk scratch: tiny frames (`< 8 KiB`) and incompressible frames (where
-/// LZ4 saves `< 25%`) are stored raw (`compressed = false`) to skip decode decompression,
-/// while highly compressible frames use LZ4 into a reused scratch buffer to avoid 10x+ disk
-/// I/O and cgroup page-cache amplification.
-pub(crate) fn encode_row_batch_with_workspace_adaptive<B, F>(
-    batch: &RowVector,
-    streaming: bool,
-    frame_scratch: &mut Vec<u8>,
-    workspace: Option<&Arc<SpillWorkspace>>,
-    emit_block: &mut B,
-    finish_batch: &mut F,
-) -> exn::Result<u64, IoError>
-where
-    B: FnMut(&[u8], u32, u32) -> exn::Result<ChunkIndex, IoError>,
-    F: FnMut(usize, usize, Vec<ChunkIndex>, u64, bool),
-{
-    let Some(workspace) = workspace else {
-        return encode_unmetered_batch_adaptive(batch, frame_scratch, emit_block, finish_batch);
-    };
-
-    let upfront = encode_and_compress_bound(batch);
-    match workspace.acquire_permit(upfront, "Spill frame encoding") {
-        Ok(mut permit) => {
-            encode_row_batch_adaptive(batch, frame_scratch, &mut permit, emit_block, finish_batch)
-        }
-        Err(error) if error.code == ErrorCode::MemoryLimitExceeded => {
-            if !streaming || batch.active_rows() <= 1 {
-                return Err(IoError::from_vector(error));
-            }
-            let middle = batch.num_rows / 2;
-            let mut written = 0;
-            for (offset, len) in [(0, middle), (middle, batch.num_rows - middle)] {
-                let part = batch.slice(offset, len);
-                if part.active_rows() != 0 {
-                    written += encode_row_batch_with_workspace_adaptive(
-                        &part,
-                        true,
-                        frame_scratch,
-                        Some(workspace),
-                        emit_block,
-                        finish_batch,
-                    )?;
-                }
-            }
-            Ok(written)
-        }
-        Err(error) => Err(IoError::from_vector(error)),
-    }
-}
-
-fn with_lz4_compress_scratch<R>(
-    max_out_len: usize,
+fn with_tls_scratch<R>(
+    tls: &'static LocalKey<RefCell<Vec<u8>>>,
+    len: usize,
     f: impl FnOnce(&mut [u8]) -> exn::Result<R, IoError>,
 ) -> exn::Result<R, IoError> {
-    if max_out_len <= DECODE_SCRATCH_BYTES {
-        ENCODE_LZ4_SCRATCH.with(|cell| {
+    if len <= DECODE_SCRATCH_BYTES {
+        tls.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            if scratch.len() < max_out_len {
-                let missing = max_out_len - scratch.len();
+            if scratch.len() < len {
+                let missing = len - scratch.len();
                 scratch.reserve_exact(missing);
-                scratch.resize(max_out_len, 0);
+                scratch.resize(len, 0);
             }
-            f(&mut scratch[..max_out_len])
+            f(&mut scratch[..len])
         })
     } else {
-        let mut owned = vec![0u8; max_out_len];
+        let mut owned = vec![0u8; len];
         f(&mut owned)
     }
 }
 
-fn emit_frame_adaptive<B, F>(
+fn emit_frame_chunks<B, F>(
     rows: usize,
     frame: &[u8],
+    mode: CompressionMode,
     emit_block: &mut B,
     finish_batch: &mut F,
 ) -> exn::Result<u64, IoError>
@@ -362,6 +246,25 @@ where
 {
     let total_uncompressed = frame.len();
     let mut chunks = Vec::with_capacity(total_uncompressed.div_ceil(SPILL_LZ4_CHUNK_BYTES));
+    if mode == CompressionMode::ForceLz4 {
+        let mut batch_compressed_bytes = 0u64;
+        for slice in frame.chunks(SPILL_LZ4_CHUNK_BYTES) {
+            let compressed = lz4_flex::block::compress(slice);
+            let crc = crc32fast::hash(&compressed);
+            let block = emit_block(&compressed, slice.len() as u32, crc)?;
+            batch_compressed_bytes += u64::from(block.compressed_len);
+            chunks.push(block);
+        }
+        finish_batch(
+            rows,
+            total_uncompressed,
+            chunks,
+            batch_compressed_bytes,
+            true,
+        );
+        return Ok(batch_compressed_bytes);
+    }
+
     if total_uncompressed < ADAPTIVE_LZ4_MIN_BYTES {
         let mut batch_bytes = 0u64;
         for slice in frame.chunks(SPILL_LZ4_CHUNK_BYTES) {
@@ -379,7 +282,7 @@ where
     let mut iter = frame.chunks(SPILL_LZ4_CHUNK_BYTES);
     let first = iter.next().expect("non-empty frame");
     let first_max = lz4_flex::block::get_maximum_output_size(first.len());
-    let (use_lz4, first_block) = with_lz4_compress_scratch(first_max, |comp_buf| {
+    let (use_lz4, first_block) = with_tls_scratch(&ENCODE_LZ4_SCRATCH, first_max, |comp_buf| {
         let comp_len = lz4_flex::block::compress_into(first, comp_buf).map_err(|e| {
             exn::Exn::new(IoError::internal(format!(
                 "LZ4 compression failed for local spill block: {e}"
@@ -402,7 +305,7 @@ where
     for slice in iter {
         if use_lz4 {
             let max_out = lz4_flex::block::get_maximum_output_size(slice.len());
-            let block = with_lz4_compress_scratch(max_out, |comp_buf| {
+            let block = with_tls_scratch(&ENCODE_LZ4_SCRATCH, max_out, |comp_buf| {
                 let comp_len = lz4_flex::block::compress_into(slice, comp_buf).map_err(|e| {
                     exn::Exn::new(IoError::internal(format!(
                         "LZ4 compression failed for local spill block: {e}"
@@ -425,8 +328,11 @@ where
     Ok(batch_bytes)
 }
 
-fn encode_row_batch_adaptive<B, F>(
+/// Encodes and compresses `batch` under an explicitly held [`SpillPermit`], shrinking or
+/// resizing the permit to the exact post-encode compression scratch requirement.
+fn encode_row_batch<B, F>(
     batch: &RowVector,
+    mode: CompressionMode,
     frame_scratch: &mut Vec<u8>,
     permit: &mut SpillPermit,
     emit_block: &mut B,
@@ -440,10 +346,13 @@ where
     frame.clear();
     GooseFrame::try_encode_batch_into(batch, &mut frame).map_err(IoError::from_vector)?;
     let total_uncompressed = frame.len();
-    let needed = if total_uncompressed < ADAPTIVE_LZ4_MIN_BYTES {
+    let needed = if mode == CompressionMode::Adaptive && total_uncompressed < ADAPTIVE_LZ4_MIN_BYTES
+    {
         frame.capacity()
     } else {
         let chunk_bytes = total_uncompressed.min(SPILL_LZ4_CHUNK_BYTES);
+        // The LZ4 block encoder uses a 4K-entry lookup table and allocates a
+        // worst-case output buffer before shrinking it to the compressed length.
         frame
             .capacity()
             .saturating_add(lz4_flex::block::get_maximum_output_size(chunk_bytes))
@@ -457,13 +366,15 @@ where
             .map_err(IoError::from_vector)?;
     }
 
-    let written = emit_frame_adaptive(batch.active_rows(), &frame, emit_block, finish_batch)?;
+    let written = emit_frame_chunks(batch.active_rows(), &frame, mode, emit_block, finish_batch)?;
+    // Metered writers do not retain `frame` in `frame_scratch` across batches.
     drop(frame);
     Ok(written)
 }
 
-fn encode_unmetered_batch_adaptive<B, F>(
+fn encode_unmetered_batch<B, F>(
     batch: &RowVector,
+    mode: CompressionMode,
     frame_scratch: &mut Vec<u8>,
     emit_block: &mut B,
     finish_batch: &mut F,
@@ -475,29 +386,66 @@ where
     let mut frame = std::mem::take(frame_scratch);
     frame.clear();
     GooseFrame::try_encode_batch_into(batch, &mut frame).map_err(IoError::from_vector)?;
-    let written = emit_frame_adaptive(batch.active_rows(), &frame, emit_block, finish_batch)?;
+    let written = emit_frame_chunks(batch.active_rows(), &frame, mode, emit_block, finish_batch)?;
     *frame_scratch = frame;
     Ok(written)
+}
+
+/// Coalesces consecutive wire-chunk blocks within the same group (`seg_idx` or `()`) up to
+/// `max_gap` / `max_span`, reads each coalesced span once, and verifies per-chunk CRC32s.
+pub(crate) fn read_coalesced_wire_chunks<G: Copy + Eq>(
+    items: &[(G, ChunkIndex)],
+    max_gap: u64,
+    max_span: u64,
+    mut read_span: impl FnMut(G, u64, usize) -> exn::Result<Vec<u8>, IoError>,
+) -> exn::Result<Vec<WireChunkSpan>, IoError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < items.len() {
+        let (group, first) = items[pos];
+        let span_start = first.file_offset;
+        let mut span_end = first
+            .file_offset
+            .saturating_add(u64::from(first.compressed_len));
+        let mut end = pos + 1;
+        while end < items.len() {
+            let (next_group, next) = items[end];
+            if next_group != group {
+                break;
+            }
+            let next_end = next
+                .file_offset
+                .saturating_add(u64::from(next.compressed_len));
+            if next.file_offset < span_end
+                || next.file_offset - span_end > max_gap
+                || next_end.saturating_sub(span_start) > max_span
+            {
+                break;
+            }
+            span_end = next_end;
+            end += 1;
+        }
+        let span_len = usize::try_from(span_end - span_start)
+            .map_err(|_| IoError::overflow("Coalesced spill read span overflow"))?;
+        let buf = read_span(group, span_start, span_len)?;
+        let mut ranges = Vec::with_capacity(end - pos);
+        for &(_, block) in &items[pos..end] {
+            let rel = (block.file_offset - span_start) as usize;
+            let len = block.uncompressed_len as usize;
+            verify_wire_chunk(&buf[rel..rel + len], block.crc32)?;
+            ranges.push(rel..rel + len);
+        }
+        out.push(WireChunkSpan { bytes: buf, ranges });
+        pos = end;
+    }
+    Ok(out)
 }
 
 fn with_decode_scratch<R>(
     len: usize,
     f: impl FnOnce(&mut [u8]) -> exn::Result<R, IoError>,
 ) -> exn::Result<R, IoError> {
-    if len <= DECODE_SCRATCH_BYTES {
-        DECODE_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            if scratch.len() < len {
-                let missing = len - scratch.len();
-                scratch.reserve_exact(missing);
-                scratch.resize(len, 0);
-            }
-            f(&mut scratch[..len])
-        })
-    } else {
-        let mut owned = vec![0u8; len];
-        f(&mut owned)
-    }
+    with_tls_scratch(&DECODE_SCRATCH, len, f)
 }
 
 fn decompress_small_chunk_into_buffer(

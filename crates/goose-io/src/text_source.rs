@@ -17,11 +17,8 @@
 //! and quote/newline-safe byte-range parallel [`CustomMorsel`] stripes.
 
 use std::any::Any;
-use std::collections::HashMap;
 use std::io::Cursor;
 use std::io::Read;
-use std::io::Seek;
-use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,23 +27,26 @@ use std::sync::OnceLock;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::ConstantVector;
 use goose_vector::RowVector;
-use goose_vector::Vector;
 
-use crate::CachedObjectReader;
-use crate::CachedObjectStream;
+use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::glob_hive::ExpandedFile;
 use crate::glob_hive::HivePartitionSpec;
 use crate::glob_hive::discover_hive_partitions;
 use crate::glob_hive::expand_locations_with_roots;
 use crate::glob_hive::is_text_data_extension;
-use crate::local_io::AdmittedFile;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::open_store_for_location;
+use crate::stage_scan::IoStageScanPayload;
+use crate::stage_scan::TextStageFile;
+use crate::stage_scan::TextStageScan;
+use crate::stage_scan::WireField;
+use crate::stage_scan::WireScalar;
+use crate::stage_scan::WireSchema;
+use crate::stage_scan::WireTextFormat;
+use crate::stage_scan::encode_io_stage_scan;
 use crate::table_source::CustomMorsel;
 use crate::table_source::IoMorsel;
 use crate::table_source::ScanPlanStats;
@@ -58,10 +58,12 @@ use crate::text_stream::read_prefix;
 
 pub(crate) mod column;
 pub(crate) mod csv;
-mod csv_scan;
+mod deferred_scan;
 mod document;
 pub(crate) mod infer;
 pub(crate) mod jsonl;
+mod options;
+mod output;
 mod sample;
 
 use csv::CsvCursor;
@@ -75,6 +77,17 @@ use infer::SampleField;
 use infer::infer_schema_from_sample;
 use infer::sample_schema;
 use jsonl::read_jsonl_aligned_stripe;
+pub use options::StdinBuffer;
+pub use options::TextFormat;
+pub use options::TextScanOptions;
+pub(crate) use options::capture_input;
+use options::format_csv_error;
+pub use options::is_stdin_location;
+pub(crate) use options::open_text_file;
+pub(crate) use options::read_byte_range;
+use options::read_sample_prefix;
+use options::wrap_csv_error;
+use output::TextOutput;
 
 /// Default byte-range stripe size for parallel CSV/TSV/JSONL scans (16 MiB).
 pub const DEFAULT_TEXT_STRIPE_BYTES: u64 = 16 * 1024 * 1024;
@@ -83,387 +96,20 @@ const SCHEMA_INFER_SAMPLE_BYTES: usize = 2 * 1024 * 1024;
 const STDIN_MAX_BYTES: usize = 64 * 1024 * 1024;
 const CSV_SCAN_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
-/// Input captured once for an explicitly stdin-enabled SQL session.
-#[derive(Default)]
-pub struct StdinBuffer {
-    bytes: OnceLock<exn::Result<Arc<[u8]>, IoError>>,
-}
-
-fn is_stdin_path(path: &Path) -> bool {
-    use std::path::Component::Normal;
-    let path_parts = path.components().collect::<Vec<_>>();
-    match path_parts.as_slice() {
-        [std::path::Component::RootDir, Normal(dev), Normal(stdin)] => {
-            dev == &"dev" && stdin == &"stdin"
-        }
-        [
-            std::path::Component::RootDir,
-            Normal(dev),
-            Normal(fd),
-            Normal(number),
-        ] => dev == &"dev" && fd == &"fd" && number == &"0",
-        [
-            std::path::Component::RootDir,
-            Normal(proc),
-            Normal(process),
-            Normal(fd),
-            Normal(number),
-        ] => {
-            proc == &"proc"
-                && fd == &"fd"
-                && number == &"0"
-                && (process == &"self"
-                    || process == &"thread-self"
-                    || process
-                        .to_str()
-                        .is_some_and(|pid| pid.bytes().all(|b| b.is_ascii_digit())))
-        }
-        _ => false,
-    }
-}
-
-/// Recognizes standard input and local aliases before opening the path.
-pub fn is_stdin_location(location: &str) -> bool {
-    let location = location.trim();
-    if location == "-" {
-        return true;
-    }
-    if is_remote_uri(location) || location.starts_with("goose_scan://") {
-        return false;
-    }
-    let Ok(mut path) = crate::local_path_from_location(location) else {
-        return false;
-    };
-    for _ in 0..=16 {
-        if is_stdin_path(&path) {
-            return true;
-        }
-        if let Some((parent, name)) = path.parent().zip(path.file_name()) {
-            let parent = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            if let Ok(parent) = parent.canonicalize() {
-                path = parent.join(name);
-                if is_stdin_path(&path) {
-                    return true;
-                }
-            }
-        }
-        match std::fs::read_link(&path) {
-            Ok(target) => path = path.parent().unwrap_or(Path::new("")).join(target),
-            Err(_) => {
-                return path
-                    .canonicalize()
-                    .is_ok_and(|resolved| is_stdin_path(&resolved));
-            }
-        }
-    }
-    path.canonicalize()
-        .is_ok_and(|resolved| is_stdin_path(&resolved))
-}
-
-pub(crate) fn capture_input(reader: impl Read, limit: usize) -> exn::Result<Arc<[u8]>, IoError> {
-    let (bytes, truncated) = read_prefix(reader, limit)?;
-    if truncated {
-        exn::bail!(IoError::new(
-            goose_ir::ErrorCode::MemoryLimitExceeded,
-            format!("Stdin exceeds the {limit}-byte input limit"),
-        ));
-    }
-    Ok(bytes.into())
-}
-
-/// Parsing policy shared by schema inference, stripe planning and worker scans.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct TextScanOptions {
-    pub delimiter: Option<u8>,
-    pub has_header: Option<bool>,
-    /// Discard this many records before any optional column-name header.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub skip_leading_records: usize,
-    pub quote: u8,
-    pub escape: Option<u8>,
-    pub sample_size: usize,
-    pub all_varchar: bool,
-    pub null_padding: bool,
-    pub null_strings: Option<Vec<String>>,
-    pub ignore_errors: bool,
-    pub filename: bool,
-    #[serde(
-        default,
-        skip_serializing_if = "std::collections::BTreeMap::is_empty",
-        with = "column_types_serde"
-    )]
-    pub column_types: std::collections::BTreeMap<String, goose_ir::DataType>,
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        with = "positional_column_types_serde"
-    )]
-    pub positional_column_types: Vec<goose_ir::DataType>,
-    #[serde(default)]
-    pub allow_unmatched_column_types: bool,
-}
-
-impl TextScanOptions {
-    /// Parses a canonical `DataType::Display` or SQL type name (e.g. `Utf8`, `VARCHAR`,
-    /// `Decimal(18,4)`, `DECIMAL(18, 4)`).
-    pub fn parse_column_type(raw: &str) -> exn::Result<goose_ir::DataType, IoError> {
-        use goose_ir::DataType as D;
-        let s = raw.trim();
-        let lower = s.to_ascii_lowercase();
-        if let Some(inner) = lower
-            .strip_prefix("decimal(")
-            .and_then(|v| v.strip_suffix(')'))
-        {
-            let Some((p, sc)) = inner.split_once(',') else {
-                exn::bail!(IoError::invalid_sql(format!(
-                    "Invalid Decimal scan column type '{raw}'"
-                )));
-            };
-            let precision = p.trim().parse::<i32>().map_err(|_| {
-                IoError::invalid_sql(format!("Invalid Decimal precision in '{raw}'"))
-            })?;
-            let scale = sc
-                .trim()
-                .parse::<i32>()
-                .map_err(|_| IoError::invalid_sql(format!("Invalid Decimal scale in '{raw}'")))?;
-            return goose_ir::decimal::decimal_type(precision, scale)
-                .map_err(|e| IoError::invalid_sql(e.to_string()).into());
-        }
-        Ok(match lower.as_str() {
-            "boolean" | "bool" => D::Boolean,
-            "int8" | "tinyint" => D::Int8,
-            "int16" | "smallint" => D::Int16,
-            "int32" | "int" | "integer" => D::Int32,
-            "int64" | "bigint" => D::Int64,
-            "uint8" | "utinyint" => D::UInt8,
-            "uint16" | "usmallint" => D::UInt16,
-            "uint32" | "uinteger" => D::UInt32,
-            "uint64" | "ubigint" => D::UInt64,
-            "float32" | "real" | "float" => D::Float32,
-            "float64" | "double" => D::Float64,
-            "utf8" | "varchar" | "text" | "string" => D::Utf8,
-            "binary" | "varbinary" | "bytea" => D::Binary,
-            "date32" | "date" => D::Date32,
-            "timestampmicros" | "timestamp" => D::TimestampMicros,
-            "variant" | "json" => D::Variant,
-            "null" => D::Null,
-            _ => exn::bail!(IoError::invalid_sql(format!(
-                "Invalid scan column type '{raw}'"
-            ))),
-        })
-    }
-}
-
-mod column_types_serde {
-    use std::collections::BTreeMap;
-
-    use serde::Deserialize;
-    use serde::Deserializer;
-    use serde::Serialize;
-    use serde::Serializer;
-
-    use super::TextScanOptions;
-
-    pub fn serialize<S: Serializer>(
-        map: &BTreeMap<String, goose_ir::DataType>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let encoded: BTreeMap<&str, String> = map
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.to_string()))
-            .collect();
-        encoded.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<BTreeMap<String, goose_ir::DataType>, D::Error> {
-        let encoded = BTreeMap::<String, String>::deserialize(deserializer)?;
-        encoded
-            .into_iter()
-            .map(|(k, v)| {
-                TextScanOptions::parse_column_type(&v)
-                    .map(|dt| (k, dt))
-                    .map_err(serde::de::Error::custom)
-            })
-            .collect()
-    }
-}
-
-mod positional_column_types_serde {
-    use serde::Deserialize;
-    use serde::Deserializer;
-    use serde::Serialize;
-    use serde::Serializer;
-
-    use super::TextScanOptions;
-
-    pub fn serialize<S: Serializer>(
-        list: &[goose_ir::DataType],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let encoded: Vec<String> = list.iter().map(ToString::to_string).collect();
-        encoded.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<goose_ir::DataType>, D::Error> {
-        let encoded = Vec::<String>::deserialize(deserializer)?;
-        encoded
-            .into_iter()
-            .map(|v| TextScanOptions::parse_column_type(&v).map_err(serde::de::Error::custom))
-            .collect()
-    }
-}
-
-impl Default for TextScanOptions {
-    fn default() -> Self {
-        Self {
-            delimiter: None,
-            has_header: None,
-            skip_leading_records: 0,
-            quote: b'"',
-            escape: None,
-            sample_size: SCHEMA_INFER_MAX_RECORDS,
-            all_varchar: false,
-            null_padding: false,
-            null_strings: None,
-            ignore_errors: false,
-            filename: false,
-            column_types: std::collections::BTreeMap::new(),
-            positional_column_types: Vec::new(),
-            allow_unmatched_column_types: false,
-        }
-    }
-}
-
-fn is_zero(value: &usize) -> bool {
-    *value == 0
-}
-
-impl TextScanOptions {
-    fn delimiter_for(&self, format: TextFormat) -> u8 {
-        self.delimiter.or(format.delimiter()).unwrap_or(b',')
-    }
-
-    fn has_header(&self) -> bool {
-        self.has_header.unwrap_or(true)
-    }
-
-    pub(super) fn column_type_override(
-        &self,
-        name: &str,
-        position: usize,
-    ) -> Option<goose_ir::DataType> {
-        if let Some(dt) = self.positional_column_types.get(position) {
-            return Some(dt.clone());
-        }
-        if self.column_types.is_empty() {
-            return None;
-        }
-        if let Some(dt) = self.column_types.get(name) {
-            return Some(dt.clone());
-        }
-        self.column_types
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, dt)| dt.clone())
-    }
-    pub(super) fn validate_column_types(&self, schema: &Schema) -> exn::Result<(), IoError> {
-        if self.allow_unmatched_column_types || self.column_types.is_empty() {
-            return Ok(());
-        }
-        for name in self.column_types.keys() {
-            if !schema
-                .fields
-                .iter()
-                .any(|f| f.name.eq_ignore_ascii_case(name))
-            {
-                let available: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
-                exn::bail!(IoError::invalid_sql(format!(
-                    "Unknown column '{name}' in CSV column type overrides; available columns: [{}]",
-                    available.join(", ")
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
-pub(super) fn format_csv_error(file_key: &str, line: Option<usize>, detail: &str) -> String {
-    match line {
-        Some(line) => format!("CSV error in '{file_key}' at line {line}: {detail}"),
-        None => format!("CSV error in '{file_key}': {detail}"),
-    }
-}
-
-pub(super) fn wrap_csv_error(
-    file_key: &str,
-    line: Option<usize>,
-    error: exn::Exn<IoError>,
-) -> exn::Exn<IoError> {
-    if error.message.starts_with("CSV error in '") {
-        return error;
-    }
-    let code = error.code;
-    let message = format_csv_error(file_key, line, &error.message);
-    error.raise(IoError::new(code, message))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextFormat {
-    Csv,
-    Tsv,
-    Jsonl,
-}
-
-impl TextFormat {
-    pub fn from_location(location: &str) -> Option<Self> {
-        let clean = crate::glob_hive::data_path(location);
-        let clean = match clean.rsplit_once('.') {
-            Some((stem, ext))
-                if ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("zst") =>
-            {
-                stem
-            }
-            _ => clean,
-        };
-        let (stem, ext) = clean.rsplit_once('.')?;
-        if ext.eq_ignore_ascii_case("json")
-            && stem
-                .rsplit('.')
-                .next()
-                .is_some_and(|s| s.eq_ignore_ascii_case("metadata"))
-        {
-            return None;
-        }
-        if ext.eq_ignore_ascii_case("csv") {
-            Some(Self::Csv)
-        } else if ext.eq_ignore_ascii_case("tsv") {
-            Some(Self::Tsv)
-        } else if ext.eq_ignore_ascii_case("jsonl")
-            || ext.eq_ignore_ascii_case("ndjson")
-            || ext.eq_ignore_ascii_case("json")
-        {
-            Some(Self::Jsonl)
-        } else {
-            None
-        }
-    }
-
-    pub fn delimiter(self) -> Option<u8> {
-        match self {
-            Self::Csv => Some(b','),
-            Self::Tsv => Some(b'\t'),
-            Self::Jsonl => None,
-        }
-    }
+#[derive(Debug, Clone)]
+pub(crate) enum TextMorselPayload {
+    Csv {
+        // Completed record spanning the preceding positional read, if any.
+        prefix: Option<bytes::Bytes>,
+        start_line: Option<usize>,
+        file_col_count: usize,
+        positions: Arc<[Option<usize>]>,
+    },
+    Jsonl {
+        document: bool,
+        leaves: Vec<goose_vector::VariantLeaf>,
+        variant_fields: Vec<(usize, Arc<goose_ir::variant::json::FieldProjection>)>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -474,20 +120,13 @@ pub struct TextMorsel {
     pub byte_end: u64,
     pub format: TextFormat,
     compression: TextCompression,
-    json_document: bool,
     buffered_text: Option<bytes::Bytes>,
-    // Completed record spanning the preceding positional read, if any.
-    csv_prefix: Option<bytes::Bytes>,
-    csv_start_line: Option<usize>,
+    pub(crate) payload: TextMorselPayload,
     pub(crate) options: Arc<TextScanOptions>,
-    file_col_count: usize,
-    csv_positions: Arc<[Option<usize>]>,
     pub physical_schema: Schema,
     pub full_schema: Schema,
     pub projection: Option<Vec<usize>>,
     pub hive_values: Vec<ScalarValue>,
-    leaves: Vec<goose_vector::VariantLeaf>,
-    variant_fields: Vec<(usize, Arc<goose_ir::variant::json::FieldProjection>)>,
     /// True when `byte_start..byte_end` is already aligned to exact record boundaries (CSV/TSV
     /// or single-stripe JSONL); false for lazy JSONL mid-file byte ranges that trim the partial
     /// leading line and extend through the trailing newline.
@@ -496,6 +135,36 @@ pub struct TextMorsel {
 }
 
 impl TextMorsel {
+    pub(super) fn is_json_document(&self) -> bool {
+        matches!(
+            self.payload,
+            TextMorselPayload::Jsonl { document: true, .. }
+        )
+    }
+
+    pub(super) fn json_leaves(&self) -> &[goose_vector::VariantLeaf] {
+        match &self.payload {
+            TextMorselPayload::Jsonl { leaves, .. } => leaves,
+            TextMorselPayload::Csv { .. } => &[],
+        }
+    }
+
+    pub(super) fn json_variant_fields(
+        &self,
+    ) -> &[(usize, Arc<goose_ir::variant::json::FieldProjection>)] {
+        match &self.payload {
+            TextMorselPayload::Jsonl { variant_fields, .. } => variant_fields,
+            TextMorselPayload::Csv { .. } => &[],
+        }
+    }
+
+    pub(super) fn csv_start_line(&self) -> Option<usize> {
+        match &self.payload {
+            TextMorselPayload::Csv { start_line, .. } => *start_line,
+            TextMorselPayload::Jsonl { .. } => None,
+        }
+    }
+
     fn physical_leaves(
         &self,
         leaves: &[goose_vector::VariantLeaf],
@@ -531,8 +200,8 @@ impl CustomMorsel for TextMorsel {
     }
 
     fn project_variant_paths(&mut self, fields: &[(usize, Arc<[Vec<String>]>)]) {
-        if self.format == TextFormat::Jsonl {
-            self.variant_fields = fields
+        if let TextMorselPayload::Jsonl { variant_fields, .. } = &mut self.payload {
+            *variant_fields = fields
                 .iter()
                 .filter_map(|(output, keys)| {
                     let phys = match &self.projection {
@@ -568,8 +237,11 @@ impl CustomMorsel for TextMorsel {
         &self,
         leaves: &[goose_vector::VariantLeaf],
     ) -> Option<Arc<dyn CustomMorsel>> {
+        let mapped = self.physical_leaves(leaves)?;
         let mut split = self.clone();
-        split.leaves = split.physical_leaves(leaves)?;
+        if let TextMorselPayload::Jsonl { leaves: slot, .. } = &mut split.payload {
+            *slot = mapped;
+        }
         Some(Arc::new(split))
     }
 
@@ -1134,6 +806,20 @@ impl TextTableSource {
     ) -> TextMorsel {
         let (entry, file_len) = file;
         let (stripe_idx, byte_start, byte_end, aligned_boundaries) = span;
+        let payload = if self.format == TextFormat::Jsonl {
+            TextMorselPayload::Jsonl {
+                document: entry.json_document.get().copied().unwrap_or(false),
+                leaves: Vec::new(),
+                variant_fields: Vec::new(),
+            }
+        } else {
+            TextMorselPayload::Csv {
+                prefix: None,
+                start_line: Some(1),
+                file_col_count: columns.map_or(0, |c| c.count),
+                positions: columns.map_or_else(|| Arc::from([]), |c| c.positions.clone()),
+            }
+        };
         TextMorsel {
             file_key: entry.key.clone(),
             stripe_idx,
@@ -1142,14 +828,8 @@ impl TextTableSource {
             format: self.format,
             compression,
             buffered_text: None,
-            csv_prefix: None,
-            csv_start_line: Some(1),
-            json_document: entry.json_document.get().copied().unwrap_or(false),
+            payload,
             options: self.options.clone(),
-            file_col_count: columns.map_or(0, |c| c.count),
-            variant_fields: Vec::new(),
-            leaves: Vec::new(),
-            csv_positions: columns.map_or_else(|| Arc::from([]), |c| c.positions.clone()),
             physical_schema: self.physical_schema.clone(),
             full_schema: self.schema.clone(),
             projection,
@@ -1287,10 +967,12 @@ impl TextTableSource {
                             proj_opt.clone(),
                             hive_values.clone(),
                         );
-                        morsel.csv_start_line = start_lines
-                            .as_ref()
-                            .and_then(|lines| lines.get(stripe_idx).copied())
-                            .or_else(|| (start == 0).then_some(1));
+                        if let TextMorselPayload::Csv { start_line, .. } = &mut morsel.payload {
+                            *start_line = start_lines
+                                .as_ref()
+                                .and_then(|lines| lines.get(stripe_idx).copied())
+                                .or_else(|| (start == 0).then_some(1));
+                        }
                         morsels.push(morsel);
                     }
                 }
@@ -1435,15 +1117,6 @@ impl TableSource for TextTableSource {
     }
 
     fn encode_stage_source(&self, filters: &[Expr]) -> exn::Result<Option<Vec<u8>>, IoError> {
-        use crate::stage_scan::IoStageScanPayload;
-        use crate::stage_scan::TextStageFile;
-        use crate::stage_scan::TextStageScan;
-        use crate::stage_scan::WireField;
-        use crate::stage_scan::WireScalar;
-        use crate::stage_scan::WireSchema;
-        use crate::stage_scan::WireTextFormat;
-        use crate::stage_scan::encode_io_stage_scan;
-
         if !self.supports_distributed_scan() {
             return Ok(None);
         }
@@ -1570,7 +1243,7 @@ impl TableSource for TextTableSource {
         }
         let (files, _, stripe_bytes) =
             self.plan_stripes(req.projection, req.filters, self.stripe_bytes, None, true)?;
-        Ok(csv_scan::estimated_splits(&files, stripe_bytes))
+        Ok(deferred_scan::estimated_splits(&files, stripe_bytes))
     }
 
     fn plan_local_morsels(
@@ -1596,10 +1269,11 @@ impl TableSource for TextTableSource {
                 file.format != TextFormat::Jsonl && file.compression == TextCompression::None
             })
         {
-            let cursor = csv_scan::PositionalScan::new(files, stripe_bytes, self.store.clone());
+            let cursor =
+                deferred_scan::PositionalScan::new(files, stripe_bytes, self.store.clone());
             return Ok((goose_vector::ScanMorsels::Deferred(Box::new(cursor)), stats));
         }
-        let scan = csv_scan::CsvScan::new(files, self.store.clone(), stripe_bytes, drivers);
+        let scan = deferred_scan::CsvScan::new(files, self.store.clone(), stripe_bytes, drivers);
         Ok((goose_vector::ScanMorsels::Deferred(Box::new(scan)), stats))
     }
 
@@ -1626,7 +1300,7 @@ impl TableSource for TextTableSource {
         let sequential = tm.buffered_text.is_none()
             && (tm.compression != TextCompression::None
                 || self.stdin.is_some()
-                || tm.json_document);
+                || tm.is_json_document());
         let max_record = (max_window_bytes / 4).clamp(1, MAX_TEXT_RECORD_BYTES);
         let mut output = TextOutput::new(
             tm,
@@ -1666,7 +1340,7 @@ impl TableSource for TextTableSource {
             let mut record = Vec::new();
             if csv.is_none() {
                 let mut objects =
-                    document::DocumentRecords::new(records.into_inner(), tm.json_document);
+                    document::DocumentRecords::new(records.into_inner(), tm.is_json_document());
                 let mut skip = tm.options.skip_leading_records;
                 while objects.next(&mut record, max_record, false)? {
                     if skip > 0 {
@@ -1736,12 +1410,23 @@ impl TableSource for TextTableSource {
                 )?;
                 &loaded
             };
+            let TextMorselPayload::Csv {
+                prefix,
+                file_col_count,
+                positions,
+                ..
+            } = &tm.payload
+            else {
+                exn::bail!(IoError::data_corruption(
+                    "CSV scan received non-CSV morsel payload"
+                ));
+            };
             let mut columns = Some(CsvColumns {
-                positions: tm.csv_positions.clone(),
-                count: tm.file_col_count,
+                positions: positions.clone(),
+                count: *file_col_count,
             });
             let mut fields = CsvRecord::default();
-            if let Some(prefix) = &tm.csv_prefix
+            if let Some(prefix) = prefix
                 && !output.csv_records(prefix, &mut fields, &mut columns)?
             {
                 return Ok(());
@@ -1752,524 +1437,6 @@ impl TableSource for TextTableSource {
         }
         output.flush()?;
         Ok(())
-    }
-}
-
-struct TextOutput<'a> {
-    morsel: &'a TextMorsel,
-    schema: Arc<Schema>,
-    projection: Vec<usize>,
-    needed_phys: Vec<usize>,
-    phys_pos_map: HashMap<usize, usize>,
-    extra_leaves: Vec<(usize, usize)>,
-    value_copies: usize,
-    csv_validate: Vec<(usize, String)>,
-    strict_inferred_int: Vec<bool>,
-    csv_line: Option<usize>,
-    csv_prev_cr: bool,
-    json_validate: Vec<usize>,
-    json_projection: jsonl::Projection,
-    json_line: usize,
-    variant_fields: Vec<Option<&'a goose_ir::variant::json::FieldProjection>>,
-    builders: Vec<column::Column>,
-    buffered_rows: usize,
-    buffered_bytes: usize,
-    batch_size: usize,
-    batch_bytes: usize,
-    emit: &'a mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
-}
-
-impl<'a> TextOutput<'a> {
-    fn new(
-        morsel: &'a TextMorsel,
-        batch_size: usize,
-        batch_bytes: usize,
-        emit: &'a mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
-    ) -> exn::Result<Self, IoError> {
-        let projection = morsel
-            .projection
-            .clone()
-            .unwrap_or_else(|| (0..morsel.full_schema.len()).collect());
-        let schema = morsel
-            .full_schema
-            .project(&projection)
-            .map_err(IoError::from)?;
-        let requested = morsel
-            .leaves
-            .iter()
-            .map(|leaf| goose_vector::VariantLeaf {
-                output: projection
-                    .iter()
-                    .position(|&physical| physical == leaf.output)
-                    .expect("projected leaf root"),
-                ..leaf.clone()
-            })
-            .collect::<Vec<_>>();
-        let (schema, _) = goose_vector::VariantLeaf::projected_schema(&requested, schema)
-            .ok_or_else(|| IoError::internal("Variant leaf root outside the projection"))?;
-        // Disjoint leaves share the original raw row-byte bound. Reading both
-        // an ancestor and a descendant can retain the same bytes more than once.
-        let value_copies = requested
-            .iter()
-            .map(|leaf| {
-                requested
-                    .iter()
-                    .filter(|other| {
-                        other.output == leaf.output && leaf.path.starts_with(&other.path)
-                    })
-                    .count()
-            })
-            .max()
-            .unwrap_or(1);
-        let mut seen = HashMap::new();
-        let mut extra_leaves = Vec::new();
-        for leaf in &morsel.leaves {
-            let ordinal = seen.entry(leaf.output).or_insert(0usize);
-            if *ordinal != 0 {
-                extra_leaves.push((leaf.output, *ordinal));
-            }
-            *ordinal += 1;
-        }
-        let schema = Arc::new(schema);
-        let mut needed_phys = projection
-            .iter()
-            .copied()
-            .filter(|&i| i < morsel.physical_schema.len())
-            .collect::<Vec<_>>();
-        needed_phys.sort_unstable();
-        needed_phys.dedup();
-        let phys_pos_map = needed_phys
-            .iter()
-            .enumerate()
-            .map(|(p, &i)| (i, p))
-            .collect();
-        let builders = needed_phys
-            .iter()
-            .map(|&i| {
-                let leaves: Vec<_> = morsel.leaves.iter().filter(|l| l.output == i).collect();
-                if !leaves.is_empty() {
-                    return column::Column::leaves(&leaves, batch_size.min(4096));
-                }
-                column::Column::new(
-                    &morsel.physical_schema.fields[i].data_type,
-                    batch_size.min(4096),
-                )
-            })
-            .collect();
-        // Projection must preserve the row set: invalid typed CSV fields reject
-        // the whole record even for COUNT(*) with an empty projection.
-        let csv_validate = (0..morsel.physical_schema.len())
-            .filter(|i| {
-                needed_phys.binary_search(i).is_err()
-                    && !matches!(
-                        morsel.physical_schema.fields[*i].data_type,
-                        goose_ir::DataType::Null
-                            | goose_ir::DataType::Utf8
-                            | goose_ir::DataType::Variant
-                    )
-            })
-            .map(|i| (i, String::new()))
-            .collect();
-        let strict_inferred_int: Vec<bool> = morsel
-            .physical_schema
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(phys, field)| {
-                matches!(
-                    field.data_type,
-                    goose_ir::DataType::Int64 | goose_ir::DataType::UInt64
-                ) && morsel
-                    .options
-                    .column_type_override(&field.name, phys)
-                    .is_none()
-            })
-            .collect();
-        let json_validate: Vec<_> = (0..morsel.physical_schema.len())
-            .filter(|i| {
-                needed_phys.binary_search(i).is_err()
-                    && !matches!(
-                        morsel.physical_schema.fields[*i].data_type,
-                        goose_ir::DataType::Null
-                            | goose_ir::DataType::Utf8
-                            | goose_ir::DataType::Variant
-                    )
-            })
-            .collect();
-        let json_fields: Vec<_> = needed_phys.iter().chain(&json_validate).copied().collect();
-        let variant_fields = needed_phys
-            .iter()
-            .map(|phys| {
-                morsel
-                    .variant_fields
-                    .iter()
-                    .find(|(index, _)| index == phys)
-                    .map(|(_, keys)| keys.as_ref())
-            })
-            .collect();
-        let json_projection = jsonl::Projection::new(&morsel.physical_schema, &json_fields);
-        Ok(Self {
-            morsel,
-            schema,
-            projection,
-            needed_phys,
-            phys_pos_map,
-            extra_leaves,
-            value_copies,
-            csv_validate,
-            strict_inferred_int,
-            csv_line: morsel.csv_start_line.map(|line| line.max(1)),
-            csv_prev_cr: false,
-            json_validate,
-            json_projection,
-            json_line: 0,
-            variant_fields,
-            builders,
-
-            buffered_rows: 0,
-            buffered_bytes: 0,
-            batch_size: batch_size.max(1),
-            batch_bytes,
-            emit,
-        })
-    }
-
-    fn advance_csv_lines(&mut self, bytes: &[u8]) {
-        let delta = csv::count_newlines(bytes, &mut self.csv_prev_cr);
-        if let Some(line) = &mut self.csv_line {
-            *line += delta;
-        }
-    }
-
-    fn csv_records(
-        &mut self,
-        data: &[u8],
-        fields: &mut CsvRecord,
-        columns: &mut Option<CsvColumns>,
-    ) -> exn::Result<bool, IoError> {
-        let options = &self.morsel.options;
-        let delimiter = options.delimiter_for(self.morsel.format);
-        if let Some(columns) = columns.as_ref()
-            && delimiter.is_ascii()
-            && !data.contains(&options.quote)
-            && let Ok(text) = std::str::from_utf8(data)
-        {
-            return csv::plain_records(text, delimiter, |start, ends, bytes| {
-                let row_line = self.csv_line;
-                if let Some(line) = &mut self.csv_line {
-                    *line += 1;
-                }
-                self.csv_row(
-                    ends.len(),
-                    |i| {
-                        let from = if i == 0 { start } else { ends[i - 1] + 1 };
-                        Ok((&text[from..ends[i]], false))
-                    },
-                    columns,
-                    bytes,
-                    row_line,
-                )
-            });
-        }
-        let track_lines = self.csv_line.is_some();
-        let mut cursor = CsvCursor::new(data, delimiter, options);
-        cursor.pos = 0; // Framing has already removed the initial file BOM.
-        cursor.line = self.csv_line.unwrap_or(1);
-        cursor.record_line = cursor.line;
-        cursor.line_prev_cr = self.csv_prev_cr;
-        let mut start = 0;
-        let result = loop {
-            match cursor.next_fields(
-                fields,
-                options.ignore_errors && (columns.is_some() || !options.has_header()),
-            ) {
-                Ok(false) => break Ok(true),
-                Err(err) => {
-                    break Err(wrap_csv_error(
-                        &self.morsel.file_key,
-                        track_lines.then_some(cursor.record_line),
-                        err,
-                    ));
-                }
-                Ok(true) => {}
-            }
-            let row_bytes = cursor.pos - start;
-            let row_line = track_lines.then_some(cursor.record_line);
-            start = cursor.pos;
-            if columns.is_none() {
-                *columns = Some(CsvColumns::from_record(
-                    data,
-                    fields,
-                    &self.morsel.physical_schema,
-                    options.has_header(),
-                )?);
-                if options.has_header() {
-                    continue;
-                }
-            }
-            match self.csv_row(
-                fields.len(),
-                |i| Ok((fields.get(data, i)?, fields.quoted(i))),
-                columns.as_ref().expect("CSV columns set"),
-                row_bytes,
-                row_line,
-            ) {
-                Ok(true) => {}
-                other => break other,
-            }
-        };
-        if track_lines {
-            self.csv_line = Some(cursor.line);
-        }
-        self.csv_prev_cr = cursor.line_prev_cr;
-        result
-    }
-
-    /// `field` yields the text of a field and whether it was quoted.
-    fn csv_row<'r>(
-        &mut self,
-        count: usize,
-        field: impl Fn(usize) -> exn::Result<(&'r str, bool), IoError>,
-        columns: &CsvColumns,
-        bytes: usize,
-        row_line: Option<usize>,
-    ) -> exn::Result<bool, IoError> {
-        let opts = &self.morsel.options;
-        if count == 1
-            && columns.count > 1
-            && field(0).map_err(|err| wrap_csv_error(&self.morsel.file_key, row_line, err))?
-                == ("", false)
-        {
-            return Ok(true);
-        }
-        if count > columns.count || (!opts.null_padding && count < columns.count) {
-            if opts.ignore_errors {
-                return Ok(true);
-            }
-            exn::bail!(IoError::data_corruption(format_csv_error(
-                &self.morsel.file_key,
-                row_line,
-                &format!("record has {} columns, expected {}", count, columns.count),
-            )));
-        }
-        for (phys, previous) in &mut self.csv_validate {
-            let phys = *phys;
-            if let Some(pos) = columns.positions[phys].filter(|&i| i < count) {
-                let (raw, _) = field(pos)
-                    .map_err(|err| wrap_csv_error(&self.morsel.file_key, row_line, err))?;
-                let dt = &self.morsel.physical_schema.fields[phys].data_type;
-                // Dates and timestamps commonly repeat within a file. Reuse only a
-                // successful validation, and bound the space retained per column.
-                let cacheable = matches!(
-                    dt,
-                    goose_ir::DataType::Date32 | goose_ir::DataType::TimestampMicros
-                ) && !raw.is_empty()
-                    && raw.len() <= 64;
-                if (cacheable && raw == previous) || infer::csv_value_fits(raw.as_bytes(), dt) {
-                    continue;
-                }
-                let strict_col = self.strict_inferred_int[phys]
-                    .then_some(self.morsel.physical_schema.fields[phys].name.as_str());
-                match infer::csv_word_with_column(raw, dt, opts, strict_col, None) {
-                    Err(_) if opts.ignore_errors => return Ok(true),
-                    Err(err) => {
-                        return Err(wrap_csv_error(&self.morsel.file_key, row_line, err));
-                    }
-                    Ok(_) => {}
-                }
-                if cacheable {
-                    previous.clear();
-                    previous.push_str(raw);
-                }
-            }
-        }
-        if !self.reserve_row(bytes)? {
-            return Ok(false);
-        }
-        for (&phys, builder) in self.needed_phys.iter().zip(&mut self.builders) {
-            let raw = columns.positions[phys]
-                .filter(|&i| i < count)
-                .map(&field)
-                .transpose()
-                .map_err(|err| wrap_csv_error(&self.morsel.file_key, row_line, err))?;
-            let dt = &self.morsel.physical_schema.fields[phys].data_type;
-            let (raw, quoted) = raw.unzip();
-            let strict_col = self.strict_inferred_int[phys]
-                .then_some(self.morsel.physical_schema.fields[phys].name.as_str());
-            if let Err(error) = builder.csv(raw, quoted == Some(true), dt, opts, strict_col) {
-                if opts.ignore_errors && error.code == goose_ir::ErrorCode::DataCorruption {
-                    self.rollback_row();
-                    return Ok(true);
-                }
-                return Err(wrap_csv_error(&self.morsel.file_key, row_line, error));
-            }
-        }
-        self.finish_row(bytes)
-    }
-
-    fn json_records(&mut self, records: &[u8]) -> exn::Result<bool, IoError> {
-        let records = records.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(records);
-        self.json_lines(
-            document::sequence(records, false).map(|raw| (raw.len(), std::str::from_utf8(raw))),
-        )
-    }
-
-    fn json_lines<'r>(
-        &mut self,
-        lines: impl Iterator<Item = (usize, Result<&'r str, std::str::Utf8Error>)>,
-    ) -> exn::Result<bool, IoError> {
-        let mut cells: Vec<_> = (0..self.json_projection.cells)
-            .map(|_| jsonl::Cell::default())
-            .collect();
-        let mut lower = String::new();
-        let ignore = self.morsel.options.ignore_errors;
-        let track_lines = self.morsel.stripe_idx == 0 && self.morsel.byte_start == 0;
-        'records: for (len, line) in lines {
-            self.json_line += 1;
-            let line_number = track_lines.then_some(self.json_line);
-            if line.is_ok_and(|s| s.as_bytes().iter().all(u8::is_ascii_whitespace)) {
-                continue;
-            }
-            if len > MAX_TEXT_RECORD_BYTES {
-                let msg = match line_number {
-                    Some(n) => format!("JSONL record at line {n} exceeds the size limit"),
-                    None => "JSONL record exceeds the size limit".to_owned(),
-                };
-                exn::bail!(IoError::data_corruption(msg));
-            }
-            let line = match line {
-                Ok(line) => line,
-                Err(_) if ignore => continue,
-                Err(e) => {
-                    let msg = match line_number {
-                        Some(n) => format!("Invalid JSONL text at line {n}: {e}"),
-                        None => format!("Invalid JSONL text: {e}"),
-                    };
-                    exn::bail!(IoError::data_corruption(msg));
-                }
-            };
-            match self
-                .json_projection
-                .read_at(line, line_number, &mut cells, &mut lower)
-            {
-                Err(_) if ignore => continue,
-                result => result?,
-            }
-            for (&phys, cell) in self
-                .json_validate
-                .iter()
-                .zip(&cells[self.needed_phys.len()..])
-            {
-                if let Some(raw) = cell.get() {
-                    let dt = &self.morsel.physical_schema.fields[phys].data_type;
-                    let result = infer::json_word(raw.get(), dt, None);
-                    match result {
-                        Err(_) if ignore => continue 'records,
-                        result => {
-                            result?;
-                        }
-                    }
-                }
-            }
-            let bytes = line.len();
-            if !self.reserve_row(bytes)? {
-                return Ok(false);
-            }
-            for (((&phys, builder), cell), fields) in self
-                .needed_phys
-                .iter()
-                .zip(&mut self.builders)
-                .zip(&cells)
-                .zip(&self.variant_fields)
-            {
-                let dt = &self.morsel.physical_schema.fields[phys].data_type;
-                if let Err(error) = builder.json(cell.get(), dt, *fields) {
-                    if ignore && error.code == goose_ir::ErrorCode::DataCorruption {
-                        self.rollback_row();
-                        continue 'records;
-                    }
-                    return Err(error);
-                }
-            }
-            if !self.finish_row(bytes)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    // A malformed value can follow fields already appended by the same record.
-    fn rollback_row(&mut self) {
-        for column in &mut self.builders {
-            column.truncate(self.buffered_rows);
-        }
-    }
-
-    fn row_bytes(&self, bytes: usize) -> usize {
-        bytes.saturating_mul(self.value_copies).saturating_add(
-            (self.needed_phys.len() + self.extra_leaves.len()) * std::mem::size_of::<ScalarValue>(),
-        )
-    }
-
-    fn reserve_row(&mut self, bytes: usize) -> exn::Result<bool, IoError> {
-        if self.buffered_bytes.saturating_add(self.row_bytes(bytes)) > self.batch_bytes {
-            self.flush()
-        } else {
-            Ok(true)
-        }
-    }
-
-    fn finish_row(&mut self, bytes: usize) -> exn::Result<bool, IoError> {
-        let bytes = self.row_bytes(bytes);
-        self.buffered_rows += 1;
-        self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
-        if self.buffered_rows == self.batch_size {
-            self.flush()
-        } else {
-            Ok(true)
-        }
-    }
-
-    fn flush(&mut self) -> exn::Result<bool, IoError> {
-        if self.buffered_rows == 0 {
-            return Ok(true);
-        }
-        let out_schema = &self.schema;
-        let proj_indices = &self.projection;
-        let phys_pos_map = &self.phys_pos_map;
-        let builders = &mut self.builders;
-        let hive_values = &self.morsel.hive_values;
-        let phys_len = self.morsel.physical_schema.len();
-        let num_rows = self.buffered_rows;
-        let mut columns: Vec<Vector> = Vec::with_capacity(proj_indices.len());
-        let mut built = vec![None::<Vector>; builders.len()];
-        for (out_idx, &col_idx) in proj_indices.iter().enumerate() {
-            let dt = &out_schema.fields[out_idx].data_type;
-            if col_idx < phys_len {
-                let b_idx = phys_pos_map[&col_idx];
-                if built[b_idx].is_none() {
-                    let values = builders[b_idx].take(dt, num_rows.min(4096));
-                    built[b_idx] = Some(values);
-                }
-                columns.push(built[b_idx].as_ref().expect("batch column built").clone());
-            } else {
-                let h_idx = col_idx - phys_len;
-                let sv = hive_values
-                    .get(h_idx)
-                    .cloned()
-                    .unwrap_or_else(|| ScalarValue::Null(dt.clone()));
-                columns.push(Vector::Constant(ConstantVector::new(sv, num_rows)));
-            }
-        }
-        for &(phys, leaf) in &self.extra_leaves {
-            let dt = &out_schema.field(columns.len()).data_type;
-            columns.push(builders[phys_pos_map[&phys]].take_leaf(leaf, dt, num_rows.min(4096)));
-        }
-        let batch = RowVector::new_with_rows(Arc::clone(out_schema), columns, num_rows)
-            .map_err(IoError::from_vector)?;
-        self.buffered_rows = 0;
-        self.buffered_bytes = 0;
-        (self.emit)(batch)
     }
 }
 
@@ -2306,63 +1473,4 @@ fn resolve_compression(
     }
     let _ = entry.compression.set(compression);
     Ok(compression)
-}
-
-pub(crate) fn open_text_file(
-    key: &str,
-    store: Option<&Arc<dyn ObjectStore>>,
-    len: u64,
-) -> exn::Result<Box<dyn Read + Send>, IoError> {
-    if let Some(store) = store.filter(|_| is_remote_uri(key)) {
-        Ok(Box::new(CachedObjectStream::new(
-            CachedObjectReader::new(store.clone(), key).without_scan_byte_budget(),
-            len,
-        )))
-    } else {
-        Ok(Box::new(AdmittedFile::open(key).map_err(|e| {
-            crate::local_access_error(Path::new(key), e)
-        })?))
-    }
-}
-
-fn read_sample_prefix(
-    key: &str,
-    store: Option<&Arc<dyn ObjectStore>>,
-    file_len: u64,
-    max_bytes: usize,
-) -> exn::Result<(Vec<u8>, bool), IoError> {
-    let raw = read_byte_range(key, store, 0, file_len.min(max_bytes as u64) as usize)?;
-    Ok((raw, file_len > max_bytes as u64))
-}
-
-pub(crate) fn read_byte_range(
-    key: &str,
-    store: Option<&Arc<dyn ObjectStore>>,
-    start: u64,
-    len: usize,
-) -> exn::Result<Vec<u8>, IoError> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    if let Some(st) = store.filter(|_| is_remote_uri(key)) {
-        let bytes = crate::object_store::admitted_range(st, key, start, len)?;
-        return Ok(bytes.to_vec());
-    }
-    let mut f =
-        AdmittedFile::open(key).map_err(|e| crate::local_access_error(Path::new(key), e))?;
-    f.seek(SeekFrom::Start(start))
-        .map_err(|e| IoError::transport(format!("Failed to seek '{key}': {e}")))?;
-    let mut buf = vec![0u8; len];
-    let mut filled = 0usize;
-    while filled < len {
-        let n = f
-            .read(&mut buf[filled..])
-            .map_err(|e| crate::local_access_error(Path::new(key), e))?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
-    buf.truncate(filled);
-    Ok(buf)
 }

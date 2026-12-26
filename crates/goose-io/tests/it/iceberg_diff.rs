@@ -971,15 +971,18 @@ fn fail_closed_non_ancestor_expired_equality_delete_and_column_collision() {
     save_local_metadata(&table_dir, ver, &orig_meta);
 
     // 3. Reserved virtual column collision (_weight / _file / _pos) fails closed.
-    for col_name in ["_file", "_pos", "_weight", "_WEIGHT"] {
-        let col_dir = dir.path().join(format!("collision_{col_name}"));
+    for (idx, col_name) in ["_file", "_pos", "_weight", "_WEIGHT"]
+        .into_iter()
+        .enumerate()
+    {
+        let col_dir = dir.path().join(format!("collision_{idx}_{col_name}"));
         let bad_schema = Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new(col_name, DataType::Int64, false),
         ]);
         let f = stage_parquet(
             &staging,
-            &format!("{col_name}.parquet"),
+            &format!("{idx}_{col_name}.parquet"),
             &bad_schema,
             &[1],
             &[2],

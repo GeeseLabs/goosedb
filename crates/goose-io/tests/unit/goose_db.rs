@@ -19,9 +19,9 @@ use goose_format::file::GooseFileView;
 use goose_format::fsst;
 use goose_format::paged;
 use goose_io::IoError;
+use goose_io::ObjectStoreScanOptions;
 use goose_io::credentials::StorageCredentials;
 use goose_io::object_store::ObjectStore;
-use goose_io::prefetch::ObjectStoreScanOptions;
 use goose_io::sink::SinkWriteMode;
 use goose_io::test_utils::goose_db::GooseFragment;
 use goose_ir::Schema;
@@ -63,6 +63,7 @@ use goose_format::test_utils::SUPPORTED_FILE_RO_COMPAT_FEATURES;
 use goose_format::test_utils::StripeMeta;
 use goose_format::test_utils::StripeOptions;
 use goose_format::test_utils::StripeSizing;
+use goose_io::ObjectStoreScanMode;
 use goose_io::goose_db::*;
 use goose_io::goose_format::paged::PageDecodeScratch;
 use goose_io::goose_format::paged::PageMinMax;
@@ -75,7 +76,6 @@ use goose_io::goose_format::test_utils::write_stripe;
 use goose_io::goose_format::test_utils::write_stripe_with_threads;
 use goose_io::object_store::SimulatedObjectStore;
 use goose_io::object_store::SimulatedObjectStoreConfig;
-use goose_io::prefetch::ObjectStoreScanMode;
 use goose_io::sink::DriverSinkWriter;
 use goose_io::sink::SinkConfig;
 use goose_io::sink::SinkFormat;
@@ -426,7 +426,8 @@ fn projected_remote_ranges_and_stage_pruning() {
 
     let encoded = source.encode_stage_source(&[filter]).unwrap().unwrap();
     let reopened =
-        goose_io::stage_scan::decode_stage_source("data", &schema, &encoded, vec![]).unwrap();
+        goose_io::test_utils::stage_scan::decode_stage_source("data", &schema, &encoded, vec![])
+            .unwrap();
     let (_, stats) = reopened
         .plan_morsels(goose_vector::ScanPlanRequest::new(
             None,
@@ -904,12 +905,12 @@ fn remote_dict_scan(path: &Path, filter: Expr) -> (usize, usize, u64, u64) {
     }));
     let file = GooseFile::open_with_store(&path.to_string_lossy(), store.clone()).unwrap();
     // Serial reads keep speculative cross-stripe prefetch out of the measured requests.
-    let source =
-        file.open_table("data")
-            .with_scan_options(goose_io::prefetch::ObjectStoreScanOptions {
-                mode: goose_io::prefetch::ObjectStoreScanMode::NaiveSerial,
-                ..Default::default()
-            });
+    let source = file
+        .open_table("data")
+        .with_scan_options(goose_io::ObjectStoreScanOptions {
+            mode: goose_io::ObjectStoreScanMode::NaiveSerial,
+            ..Default::default()
+        });
     let (morsels, _) = source
         .plan_morsels(goose_vector::ScanPlanRequest::new(
             None,

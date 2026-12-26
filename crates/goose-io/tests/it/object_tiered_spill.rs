@@ -569,7 +569,7 @@ fn many_partition_budget_bounds_physical_uploaders_and_workspace_memory() {
     }
 
     // Write across all 200 open writers from 8 concurrent threads.
-    let writer_chunks: Vec<Vec<(usize, goose_io::spill::object::ObjectSpillFileWriter)>> = {
+    let writer_chunks: Vec<Vec<(usize, goose_io::test_utils::spill::ObjectSpillFileWriter)>> = {
         let mut buckets: Vec<Vec<_>> = (0..8).map(|_| Vec::new()).collect();
         for (idx, w) in writers.into_iter().enumerate() {
             buckets[idx % 8].push((idx, w));

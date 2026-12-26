@@ -25,7 +25,6 @@ use goose_io::ObjectStore;
 use goose_io::ObjectStoreScanMode;
 use goose_io::ObjectStoreScanOptions;
 use goose_io::ParquetTableSource;
-use goose_io::RuntimeFilter;
 use goose_io::SimulatedObjectStore;
 use goose_io::TableSource;
 use goose_io::write_parquet_file;
@@ -37,6 +36,7 @@ use goose_ir::col;
 use goose_ir::lit;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::RuntimeFilter;
 
 use super::common::TestDir;
 
@@ -952,7 +952,7 @@ fn shared_object_admission_covers_footer_and_demand_reads() {
     let (local_splits, _) = local
         .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 256))
         .unwrap();
-    let slots = goose_io::prefetch::global_io_semaphore();
+    let slots = goose_io::test_utils::prefetch::global_io_semaphore();
     let counter = || {
         io.weighted_io
             .snapshot()
