@@ -1,0 +1,35 @@
+statement ok
+CREATE TABLE documents AS
+SELECT id, PARSE_JSON(s) AS doc FROM (VALUES
+  (1,'{"a":[1,"1",true,null],"b":{"x":false}}'),
+  (2,'{"a":[],"b":{}}'),(3,'{}'),(4,'null'),(5,NULL),
+  (6,'{"a":null,"b":{"y":3}}')) t(id,s)
+
+# A JSON null element has an index. Only padding lacks one.
+query ITIT
+SELECT id, VARIANT_TYPEOF(doc), f.index, TO_JSON(f.value)
+FROM documents LEFT JOIN LATERAL FLATTEN(JSON_EXTRACT(doc,'$.a')) f ON TRUE
+ORDER BY id, f.index
+----
+1 object 0 1
+1 object 1 "1"
+1 object 2 true
+1 object 3 null
+2 object NULL NULL
+3 object NULL NULL
+4 null NULL NULL
+5 NULL NULL NULL
+6 object NULL NULL
+
+# A nonempty object with no matching key must also yield one padded row.
+query ITTT
+SELECT id, TO_JSON(doc['b']), f.key, TO_JSON(f.value)
+FROM documents LEFT JOIN LATERAL FLATTEN(doc,'$.b') f ON f.key='x'
+ORDER BY id
+----
+1 {"x":false} x false
+2 {} NULL NULL
+3 NULL NULL NULL
+4 NULL NULL NULL
+5 NULL NULL NULL
+6 {"y":3} NULL NULL

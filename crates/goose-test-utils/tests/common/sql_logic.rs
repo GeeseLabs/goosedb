@@ -22,6 +22,7 @@ use goose_io::PartitionConfig;
 use goose_io::PartitionTransform;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -31,8 +32,27 @@ use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::register_tpch_memory;
 use goose_test_utils::run_slt_str;
 use goose_test_utils::sql_fixture::SqlFixture;
+use goose_test_utils::test_utils::error_matches;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+
+#[test]
+fn error_expectations_require_a_specific_non_internal_failure() {
+    for pattern in ["", "Internal", "broken invariant"] {
+        assert!(!error_matches(
+            pattern,
+            ErrorCode::Internal,
+            "broken invariant"
+        ));
+    }
+    let mut ctx = SessionContext::new();
+    for directive in ["query", "statement"] {
+        for pattern in ["", " Overflow"] {
+            let input = format!("{directive} error{pattern}\nSELECT 1 / 0");
+            assert!(run_slt_str(&mut ctx, &input, "case").is_err());
+        }
+    }
+}
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -65,7 +85,9 @@ macro_rules! slt_tests {
             analytical_queries,
             basic,
             column_write_options,
+            correlated_three_valued_logic,
             ddl_and_try,
+            decimal_overflow_masks,
             describe_views_and_ctes,
             distinct_and_try,
             exploratory,
@@ -85,12 +107,15 @@ macro_rules! slt_tests {
             quantile_columns_json,
             quoted_and_builtin_functions,
             quoted_identifiers,
+            recursive_grouping_nulls,
             scalar_functions_batch1,
             scope_and_contracts,
             subqueries_and_set_ops,
             variant,
             variant_flatten_batch3,
+            variant_lateral_nulls,
             window_and_agg_batch2,
+            window_timezone_boundaries,
             windows,
         }
     };

@@ -128,6 +128,7 @@ pub fn format_rows(rows: Vec<Vec<ScalarValue>>) -> Vec<Vec<String>> {
 pub fn plan_is_ordered(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Sort { .. } => true,
+        LogicalPlan::WithCtes { body, .. } => plan_is_ordered(body),
         LogicalPlan::Limit { input, .. } | LogicalPlan::Project { input, .. } => {
             plan_is_ordered(input)
         }
@@ -196,8 +197,13 @@ fn query_rows(ctx: &SessionContext, sql: &str) -> exn::Result<QueryRows, crate::
     let df = ctx
         .fixture_query(sql)
         .map_err(crate::TestUtilError::from_dataframe)?;
-    let schema = df.schema();
-    let batches = df.collect().map_err(crate::TestUtilError::from_dataframe)?;
+    let stream = df
+        .execute_stream()
+        .map_err(crate::TestUtilError::from_dataframe)?;
+    let schema = stream.schema().clone();
+    let (batches, _) = stream
+        .collect_with_profile()
+        .map_err(crate::TestUtilError::from_dataframe)?;
     let rows = concat_batches_to_rows(Arc::new(schema.clone()), &batches)
         .map_err(crate::TestUtilError::from_vector)?;
     Ok(QueryRows {
@@ -252,11 +258,14 @@ pub fn compare_with_oracle_under(
         .fixture_query(sql)
         .map_err(crate::TestUtilError::from_dataframe)?;
     let plan = query.logical_plan();
+    let schema = plan.schema();
     let expected = crate::eval_oracle(plan, reference)?;
     let policy = with_columns(ResultPolicy::new(plan_order(plan)), columns);
     for ctx in contexts {
         let actual = query_rows(ctx, sql)?;
-        if let Err(err) = compare_rows(&expected, &actual.rows, &policy) {
+        let checked = compare_schemas(&schema, &actual.schema)
+            .and_then(|()| compare_rows(&expected, &actual.rows, &policy));
+        if let Err(err) = checked {
             exn::bail!(crate::TestUtilError::new(
                 err.code,
                 format!(

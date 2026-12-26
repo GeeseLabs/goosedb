@@ -151,13 +151,13 @@ SELECT TRY_CAST(X'ff' AS VARCHAR)
 ----
 NULL
 
-statement error
+statement error TypeMismatch
 SELECT CAST(X'ff' AS VARCHAR)
 
-statement error
+statement error InvalidSql
 SELECT X'0'
 
-statement error
+statement error InvalidSql
 SELECT UNHEX('zz')
 
 statement error overflow
@@ -166,16 +166,16 @@ SELECT CAST(256 AS UINT8)
 statement error Overflow
 SELECT CAST(255 AS UINT8) + CAST(1 AS UINT8)
 
-statement error
+statement error Overflow
 SELECT CAST(1 AS UINT8) << CAST(8 AS UINT8)
 
-statement error
+statement error Overflow
 SELECT CAST(1 AS INT) << -1
 
-statement error
+statement error TypeMismatch
 SELECT -CAST(1 AS UINT8)
 
-statement error
+statement error TypeMismatch
 SELECT CAST(1 AS UINT64) & CAST(1 AS BIGINT)
 
 statement error Overflow

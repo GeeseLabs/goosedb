@@ -1,0 +1,37 @@
+# Real NULL keys and the grand total have different grouping bits.
+query IIII rowsort
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<4),
+     t AS (SELECT n, NULLIF(n%2,0) AS k FROM r)
+SELECT k, GROUPING(k), COUNT(k), SUM(n) FROM t GROUP BY GROUPING SETS ((k),())
+----
+1 0 2 4
+NULL 0 0 6
+NULL 1 2 10
+
+# The anchor survives an empty recursive step.
+query III rowsort
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<1)
+SELECT NULLIF(n,1), GROUPING(NULLIF(n,1)), COUNT(*) FROM r GROUP BY ROLLUP(NULLIF(n,1))
+----
+NULL 0 1
+NULL 1 1
+
+query IIII rowsort
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<2),
+     t AS (SELECT n, NULLIF(n,2) AS k FROM r)
+SELECT k,n,GROUPING(k,n),COUNT(*) FROM t GROUP BY CUBE(k,n)
+----
+1 1 0 1
+NULL 2 0 1
+1 NULL 1 1
+NULL NULL 1 1
+NULL 1 2 1
+NULL 2 2 1
+NULL NULL 3 2
+
+# No anchor rows means only the empty grouping set emits a row.
+query IIII
+WITH RECURSIVE r(n) AS (SELECT 1 WHERE FALSE UNION ALL SELECT n+1 FROM r WHERE n<3)
+SELECT n,GROUPING(n),COUNT(*),SUM(n) FROM r GROUP BY ROLLUP(n)
+----
+NULL 1 0 NULL

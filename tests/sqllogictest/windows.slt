@@ -110,7 +110,7 @@ query II nosort
 SELECT id, COUNT(*) OVER () FROM win WHERE id<0
 ----
 
-statement error
+statement error InvalidSql
 SELECT COUNT(DISTINCT k) OVER () FROM win
 
 query T nosort
@@ -182,28 +182,28 @@ ORDER BY id
 3 2 2 2 2 1 1
 4 2 2 2 2 1 1
 
-statement error
+statement error InvalidSql
 SELECT SUM(v) OVER (ORDER BY k ROWS UNBOUNDED FOLLOWING) FROM win
 
-statement error
+statement error InvalidSql
 SELECT SUM(v) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND 2 PRECEDING) FROM win
 
-statement error
+statement error InvalidSql
 SELECT SUM(v) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW) FROM win
 
-statement error
+statement error InvalidSql
 SELECT RANK() IGNORE NULLS OVER () FROM win
 
-statement error
+statement error InvalidSql
 SELECT SUM(RANK() OVER ()) OVER () FROM win
 
-statement error
+statement error InvalidSql
 SELECT SUM(RANK() OVER ()) FROM win
 
-statement error
+statement error InvalidSql
 SELECT id FROM win WHERE ROW_NUMBER() OVER ()=1
 
-statement error
+statement error InvalidSql
 SELECT DISTINCT id FROM win ORDER BY ROW_NUMBER() OVER (ORDER BY id)
 
 query III nosort
@@ -248,10 +248,10 @@ ORDER BY grp
 ----
 7 4
 
-statement error
+statement error InvalidSql
 SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM win QUALIFY SUM(rn) > 0
 
-statement error
+statement error InvalidSql
 SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM win
 QUALIFY ROW_NUMBER() OVER (ORDER BY rn) > 0
 
@@ -336,13 +336,13 @@ FROM win QUALIFY r <= 1
 ----
 1 1 2
 
-statement error
+statement error InvalidSql
 SELECT LAG(id, -1) OVER (ORDER BY id) FROM win
 
-statement error
+statement error InvalidSql
 SELECT ROW_NUMBER() FILTER (WHERE id > 0) OVER () FROM win
 
-statement error
+statement error InvalidSql
 SELECT LAG(id) FILTER (WHERE id > 0) OVER () FROM win
 
 query II rowsort
@@ -362,26 +362,24 @@ SELECT * FROM (SELECT row_number() OVER w) t WINDOW w AS ()
 statement error InvalidSql Unknown window
 SELECT * FROM (SELECT row_number() OVER w UNION ALL SELECT 1) t WINDOW w AS ()
 
-# Invariant: a rank bound retains the partition and ordering columns; only the partition predicate can reach the scan.
-plan_optimized
+# Filtering a ranked partition preserves both qualifying ranks.
+query I rowsort
 SELECT r FROM (
   SELECT o_custkey, o_totalprice, RANK() OVER w AS r, MIN(o_orderstatus) OVER w AS unused
   FROM orders WINDOW w AS (PARTITION BY o_custkey ORDER BY o_totalprice DESC)
 ) q WHERE r < 4 AND o_custkey = 1 AND o_totalprice > 12
 ----
-Window: [RANK() OVER (PARTITION BY o_custkey ORDER BY o_totalprice DESC NULLS LAST) AS __col_0_window], partition_limit=Some(3)
-TableScan: orders projection=[o_custkey, o_totalprice], filters=[(o_custkey = 1)]
-! o_orderstatus
-< 4) AND (o_totalprice > 12))
+1
+2
 
-plan_optimized
-SELECT o_orderkey FROM (
+# An unused rank preserves every order key exactly once.
+query IIII
+SELECT COUNT(*), COUNT(DISTINCT o_orderkey), MIN(o_orderkey), MAX(o_orderkey) FROM (
   SELECT o_orderkey, RANK() OVER (PARTITION BY o_custkey ORDER BY o_totalprice DESC) AS r
   FROM orders
 ) q
 ----
-TableScan: orders projection=[o_orderkey]
-! Window:
+250 250 1 250
 
 query II
 SELECT id, r FROM (

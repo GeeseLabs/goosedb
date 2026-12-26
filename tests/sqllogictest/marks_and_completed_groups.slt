@@ -49,7 +49,7 @@ r(k) AS (VALUES ('two different long prefixes'),('z')) SELECT k FROM l WHERE k N
 a
 a
 
-statement error
+statement error TypeMismatch
 WITH l(k) AS (VALUES ('bad'),('7')), r(k) AS (VALUES (CAST(NULL AS BIGINT)))
 SELECT k FROM l WHERE CAST(k AS BIGINT) NOT IN (SELECT k FROM r)
 

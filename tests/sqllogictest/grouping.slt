@@ -162,28 +162,28 @@ SELECT GROUPING(a),COUNT(*) FROM grouping_data WHERE a=999 GROUP BY ROLLUP(a) HA
 statement error InvalidSql GROUPING
 SELECT GROUPING(a) FROM grouping_data
 
-statement error
+statement error InvalidSql
 SELECT GROUPING(c) FROM grouping_data GROUP BY ROLLUP(a,b)
 
-statement error
+statement error InvalidSql
 SELECT GROUPING() FROM grouping_data GROUP BY a
 
-statement error
+statement error InvalidSql
 SELECT COUNT(*) FROM grouping_data WHERE GROUPING(a)=0 GROUP BY a
 
-statement error
+statement error InvalidSql
 SELECT SUM(GROUPING(a)) FROM grouping_data GROUP BY a
 
-statement error
+statement error InvalidSql
 SELECT COUNT(*) FROM grouping_data GROUP BY GROUPING(a)
 
-statement error
+statement error InvalidSql
 SELECT x.a FROM grouping_data x JOIN grouping_data y ON GROUPING(x.a)=0 GROUP BY x.a
 
-statement error
+statement error InvalidSql
 SELECT a FROM grouping_data GROUP BY CUBE(a,a,a,a,a,a,a,a,a,a,a,a,a)
 
-statement error
+statement error InvalidSql
 SELECT GROUPING(a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a) FROM grouping_data GROUP BY a
 
 query II nosort
@@ -240,22 +240,22 @@ SELECT k+1 AS k FROM (VALUES (1),(2)) t(k) WHERE k=1
 ----
 2
 
-statement error
+statement error InvalidSql
 SELECT COUNT(*) AS c FROM (VALUES (1)) t(k) WHERE c>0
 
-statement error
+statement error AmbiguousColumn
 SELECT k AS a, k+1 AS A FROM (VALUES (1)) t(k) WHERE a=1
 
-statement error
+statement error InvalidSql
 SELECT k FROM (VALUES (1)) t(k) GROUP BY 0
 
-statement error
+statement error InvalidSql
 SELECT COUNT(*) FROM (VALUES (1)) t(k) GROUP BY 1
 
-statement error
+statement error InvalidSql
 SELECT t.* EXCLUDE (absent) FROM (VALUES (1)) t(k)
 
-statement error
+statement error InvalidSql
 SELECT * EXCLUDE (k) REPLACE (2 AS k) FROM (VALUES (1)) t(k)
 
 query I nosort
@@ -269,10 +269,10 @@ SELECT * REPLACE (b*2 AS b, a+1 AS a) FROM (VALUES (1,2)) t(a,b)
 ----
 2 4
 
-statement error
+statement error InvalidSql
 SELECT t.* REPLACE (3 AS k, 4 AS K) FROM (VALUES (1)) t(k)
 
-statement error
+statement error InvalidSql
 SELECT k FROM (VALUES (1)) t(k) ORDER BY ALL, k
 
 # Sparse equal join keys can carry different labels. A NULL key never matches.
