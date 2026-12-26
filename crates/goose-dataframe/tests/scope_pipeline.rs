@@ -420,6 +420,31 @@ fn scope_pipeline_boundary_cases_empty_nulls_subqueries_set_ops_and_within_group
         ctx.execute_etl_sql("FROM events WHERE id = 1 SELECT *, val * 2 AS val WHERE val = 20")
             .is_err()
     );
+
+    // USING join + ORDER BY ordinal sorts by visible columns (col #2 = id, not hidden
+    // events.service), while qualified ORDER BY events.service still resolves.
+    assert_eq!(
+        query_rows(
+            &mut ctx,
+            "FROM events JOIN meta USING (service) ORDER BY 2 DESC LIMIT 3 SELECT id, service"
+        ),
+        vec![
+            vec![ScalarValue::Int64(5), ScalarValue::Utf8("api".to_owned())],
+            vec![ScalarValue::Int64(4), ScalarValue::Utf8("api".to_owned())],
+            vec![ScalarValue::Int64(3), ScalarValue::Utf8("auth".to_owned())],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &mut ctx,
+            "FROM events JOIN meta USING (service) ORDER BY events.service ASC, 2 ASC LIMIT 3 SELECT id, service"
+        ),
+        vec![
+            vec![ScalarValue::Int64(4), ScalarValue::Utf8("api".to_owned())],
+            vec![ScalarValue::Int64(5), ScalarValue::Utf8("api".to_owned())],
+            vec![ScalarValue::Int64(1), ScalarValue::Utf8("auth".to_owned())],
+        ]
+    );
 }
 
 #[test]

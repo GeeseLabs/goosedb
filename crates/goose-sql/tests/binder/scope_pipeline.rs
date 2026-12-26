@@ -103,11 +103,35 @@ fn scope_pipeline_top_to_bottom_scoping_and_qualifier_preservation() {
     );
     assert_eq!(names(&qualified), ["a", "d", "rn"]);
 
-    // Mid-pipeline USING join strips qualified_only duplicates at pipeline exit and schema stages.
+    // Mid-pipeline USING join strips qualified_only duplicates at pipeline exit and schema stages,
+    // while ORDER BY resolves ordinals against visible columns and still allows qualified names.
     let using_join = bind_plan("FROM t JOIN w USING (a)");
     assert_eq!(names(&using_join), ["a", "b", "c", "b", "e"]);
     let using_where = bind_plan("FROM t JOIN w USING (a) WHERE t.a > 1");
     assert_eq!(names(&using_where), ["a", "b", "c", "b", "e"]);
+    let using_ord = bind_plan("FROM t JOIN w USING (a) ORDER BY 2");
+    assert_eq!(names(&using_ord), ["a", "b", "c", "b", "e"]);
+    let visible_second_id = using_ord.schema().fields[1].id;
+    let LogicalPlan::Project { input, .. } = &using_ord else {
+        panic!("expected Project materializing visible USING columns: {using_ord:?}");
+    };
+    let LogicalPlan::Sort { exprs, .. } = input.as_ref() else {
+        panic!("expected Sort below Project: {input:?}");
+    };
+    assert!(
+        matches!(exprs[0].expr, goose_ir::Expr::Column { id, .. } if id == visible_second_id),
+        "ORDER BY 2 must reference visible column #2 (b), got: {:?}",
+        exprs[0].expr
+    );
+    let using_qual_order = bind_plan("FROM t JOIN w USING (a) ORDER BY t.a");
+    assert_eq!(names(&using_qual_order), ["a", "b", "c", "b", "e"]);
+    let using_order_all_where = bind_plan("FROM t JOIN w USING (a) ORDER BY ALL WHERE t.a > 1");
+    assert_eq!(names(&using_order_all_where), ["a", "b", "c", "b", "e"]);
+    let using_ord_oob = bind_err("FROM t JOIN w USING (a) ORDER BY 6");
+    assert!(
+        using_ord_oob.contains("outside the SELECT list"),
+        "expected out-of-range error for ORDER BY 6 on 5 visible columns, got: {using_ord_oob}"
+    );
 }
 
 #[test]

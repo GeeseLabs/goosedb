@@ -201,9 +201,6 @@ impl SqlBinder<'_> {
                     current_sites.resize(plan.schema().len(), OutputSite::default());
                 }
                 ScopeClause::OrderBy { order_by, span } => {
-                    if matches!(order_by, ast::OrderBy::All(_)) {
-                        (plan, scope) = materialize_visible(plan, scope);
-                    }
                     plan = self.bind_order_by(plan, &scope, order_by).map_err(|err| {
                         let err = attach_dropped_column_hint(err, &dropped_by_select, "ORDER BY");
                         SqlError::at_span(err, Some(*span))

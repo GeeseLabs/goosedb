@@ -383,10 +383,14 @@ impl SqlBinder<'_> {
         out_scope: &BindScope,
         order_by: &ast::OrderBy,
     ) -> exn::Result<LogicalPlan, SqlError> {
+        let visible_cols: Vec<_> = out_scope
+            .cols
+            .iter()
+            .filter(|c| !c.hidden && !c.qualified_only)
+            .collect();
         if let Some((asc, nulls_first)) = order_all_options(order_by) {
-            let exprs = out_scope
-                .cols
-                .iter()
+            let exprs = visible_cols
+                .into_iter()
                 .map(|c| {
                     SortExpr::new(
                         col_with_id(c.id, None, &c.ir_name, c.data_type.clone()),
@@ -407,8 +411,8 @@ impl SqlBinder<'_> {
         let mut sort_exprs = Vec::with_capacity(order_exprs.len());
         for oe in order_exprs {
             let (asc, nulls_first) = parse_sort_options(&oe.options);
-            let ir = if let Some(pos) = parse_order_ordinal(&oe.expr, out_scope.cols.len())? {
-                let c = &out_scope.cols[pos];
+            let ir = if let Some(pos) = parse_order_ordinal(&oe.expr, visible_cols.len())? {
+                let c = visible_cols[pos];
                 col_with_id(c.id, None, &c.ir_name, c.data_type.clone())
             } else {
                 self.bind_expr(&oe.expr, out_scope)?
