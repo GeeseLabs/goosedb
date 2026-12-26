@@ -140,7 +140,6 @@ pub const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-cli/src/profile/export/heap.rs", 0, 0, 1),
     ("crates/goose-cli/src/profile/memory.rs", 0, 0, 1),
     ("crates/goose-cli/src/profile/samples.rs", 0, 0, 1),
-    ("crates/goose-cli/src/repl/progress.rs", 1, 0, 0),
     ("crates/goose-cli/src/serve.rs", 2, 0, 1),
     ("crates/goose-cli/src/serve/reload.rs", 1, 0, 5),
     ("crates/goose-cli/src/sql.rs", 0, 0, 1),

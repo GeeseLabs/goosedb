@@ -12,15 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Interactive session settings, dot-command dispatch, and piped SQL execution.
+//! Interactive session settings, converged dot-command planning, and piped SQL execution.
 
-pub(crate) mod helper;
+pub(crate) mod catalog;
+pub(crate) mod complete;
 pub(crate) mod history;
-pub(crate) use history::path as history_path;
-pub(crate) use history::safe_to_echo_sql;
+pub(crate) mod ident;
 pub(crate) mod lexer;
 pub(crate) mod progress;
 pub(crate) mod registry;
+pub(crate) mod settings;
+pub(crate) mod syntax;
+
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io;
 use std::io::BufRead;
@@ -30,20 +34,23 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+pub(crate) use catalog::CatalogSnapshot;
 use goose_control::split_sql_prefix;
 use goose_control::split_sql_statement_ranges;
-pub(crate) use helper::CatalogSnapshot;
-pub(crate) use helper::first_sql_word;
+pub(crate) use history::path as history_path;
+pub(crate) use history::safe_to_echo_sql;
+pub(crate) use ident::expand_path;
+pub(crate) use ident::quote_table;
+pub(crate) use ident::table_matches;
 pub(crate) use progress::ProgressLine;
-pub(crate) use registry::expand_path;
-pub(crate) use registry::quote_table;
-pub(crate) use registry::table_matches;
+pub(crate) use syntax::first_sql_word;
 
 use crate::cli::OutputFormat;
 use crate::error::CliError;
 use crate::output::RenderOptions;
 
 pub const DEFAULT_HISTORY_SIZE: usize = 2_000;
+pub(crate) const MAX_READ_DEPTH: usize = 16;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct EditorSettings {
@@ -183,13 +190,12 @@ pub fn run(
     let mut session = Session::new(settings, None);
     let mut history = history::ReplHistory::with_limit(history_size);
     let mut first_error = None;
-    let mut output = Destination::Stream(&mut out);
     loop {
         line.clear();
         let eof = input.read_line(&mut line).map_err(input_error)? == 0;
         let result = if pending.trim().is_empty() && !eof && registry::is_meta(line.trim()) {
             pending.clear();
-            session.submit(line.trim(), &mut output, &mut history, &mut execute)
+            session.submit(line.trim(), &mut out, &mut history, &mut execute)
         } else {
             pending.push_str(&line);
             let mut statements = Vec::new();
@@ -214,7 +220,7 @@ pub fn run(
             pending.drain(..offset);
             for sql in statements {
                 let result =
-                    session.execute_statement(&sql, 0..sql.len(), "SQL", &mut output, &mut execute);
+                    session.execute_statement(&sql, 0..sql.len(), "SQL", &mut out, &mut execute);
                 if let Err(error) = result {
                     if !interactive || error.is_interrupted() {
                         return Err(error);
@@ -282,23 +288,12 @@ fn record_error(
     Ok(())
 }
 
-pub enum Destination<'a> {
-    Stream(&'a mut dyn Write),
-}
-
-impl Destination<'_> {
-    fn with_writer(
-        &mut self,
-        write: impl FnOnce(&mut dyn Write) -> exn::Result<(), CliError>,
-    ) -> exn::Result<(), CliError> {
-        match self {
-            Self::Stream(out) => with_buffer(&mut **out, write),
-        }
-    }
-
-    fn message(&mut self, args: std::fmt::Arguments<'_>) -> exn::Result<(), CliError> {
-        self.with_writer(|out| out.write_fmt(args).map_err(|err| output_error(err).into()))
-    }
+fn write_message(out: &mut dyn Write, text: &str) -> exn::Result<(), CliError> {
+    with_buffer(out, |writer| {
+        writer
+            .write_all(text.as_bytes())
+            .map_err(|err| output_error(err).into())
+    })
 }
 
 fn with_buffer(
@@ -318,7 +313,7 @@ pub struct OutputFile {
 
 impl OutputFile {
     fn open(value: &str) -> exn::Result<Self, CliError> {
-        let path = registry::expand_path(value);
+        let path = ident::expand_path(value);
         let file = File::create(&path).map_err(|err| {
             CliError::invalid_arg(format!(
                 "Could not open output file '{}': {err}",
@@ -334,6 +329,31 @@ pub(crate) enum ScriptEntry {
     Sql {
         range: std::ops::Range<usize>,
         expanded: bool,
+    },
+}
+
+/// Converged meta-command execution plan shared by line-oriented [`run`] and the TUI workbench.
+pub(crate) enum MetaPlan {
+    Quit,
+    Clear,
+    Print {
+        command: String,
+        text: String,
+    },
+    Updated {
+        command: String,
+        value: String,
+        changed_cwd: bool,
+    },
+    RunSql {
+        sql: String,
+        table_pattern: Option<String>,
+        trailing_output: Option<String>,
+    },
+    Connect(Option<String>),
+    ReadScript {
+        path: PathBuf,
+        display_arg: String,
     },
 }
 
@@ -481,7 +501,7 @@ impl Session {
         &mut self,
         sql: &str,
         table_pattern: Option<&str>,
-        output: &mut Destination<'_>,
+        output: &mut dyn Write,
         execute: &mut impl FnMut(
             &str,
             &ReplSettings,
@@ -514,7 +534,7 @@ impl Session {
                 }
             })
         } else {
-            output.with_writer(write)
+            with_buffer(output, write)
         }
     }
 
@@ -523,7 +543,7 @@ impl Session {
         source: &str,
         range: std::ops::Range<usize>,
         name: &str,
-        output: &mut Destination<'_>,
+        output: &mut dyn Write,
         execute: &mut impl FnMut(
             &str,
             &ReplSettings,
@@ -549,16 +569,294 @@ impl Session {
         result
     }
 
+    /// Parses and applies local state mutations for one meta-command line, returning a converged
+    /// [`MetaPlan`] that both line-oriented REPL and the TUI workbench execute uniformly.
+    pub(crate) fn plan_meta(
+        &mut self,
+        text: &str,
+        history: &mut history::ReplHistory,
+    ) -> exn::Result<MetaPlan, CliError> {
+        let (command, value) = registry::parse(text);
+        let Some(spec) = registry::lookup_command(&command) else {
+            return Err(registry::unknown_command_error(&command).into());
+        };
+        let missing = || CliError::invalid_arg(format!("{} requires an argument", spec.name));
+        let print = |text: String| MetaPlan::Print {
+            command: command.clone(),
+            text,
+        };
+        let updated = |changed_cwd: bool| MetaPlan::Updated {
+            command: command.clone(),
+            value: value.to_owned(),
+            changed_cwd,
+        };
+        match spec.id {
+            registry::CommandId::Quit => Ok(MetaPlan::Quit),
+            registry::CommandId::Clear => Ok(MetaPlan::Clear),
+            registry::CommandId::Help => Ok(print(registry::help(value)?)),
+            registry::CommandId::Config => Ok(print(settings::dispatch_repl_config(
+                &self.settings,
+                value,
+            )?)),
+            registry::CommandId::Workspace => Ok(MetaPlan::RunSql {
+                sql: text.to_owned(),
+                table_pattern: None,
+                trailing_output: None,
+            }),
+            registry::CommandId::Connect => {
+                let target = (!value.is_empty()).then(|| value.to_owned());
+                Ok(MetaPlan::Connect(target))
+            }
+            registry::CommandId::Settings => {
+                if !value.is_empty()
+                    && let Some(val) = settings::format_setting(&self.settings, value)
+                {
+                    let canonical_key = registry::lookup_setting(value).map_or(value, |s| s.key);
+                    return Ok(print(format!("{canonical_key} = {val}\n")));
+                }
+                let trailing_output = value
+                    .is_empty()
+                    .then(|| settings::format_all_settings(&self.settings));
+                Ok(MetaPlan::RunSql {
+                    sql: text.to_owned(),
+                    table_pattern: None,
+                    trailing_output,
+                })
+            }
+            registry::CommandId::Catalogs => Ok(MetaPlan::RunSql {
+                sql: "SHOW CATALOGS".to_owned(),
+                table_pattern: None,
+                trailing_output: None,
+            }),
+            registry::CommandId::Use => {
+                if value.is_empty() {
+                    return Err(missing().into());
+                }
+                let target = ident::format_use_target(value)?;
+                Ok(MetaPlan::RunSql {
+                    sql: format!("USE {target}"),
+                    table_pattern: None,
+                    trailing_output: None,
+                })
+            }
+            registry::CommandId::Tables => Ok(MetaPlan::RunSql {
+                sql: "SHOW TABLES".to_owned(),
+                table_pattern: Some(ident::unquote(value).to_owned()),
+                trailing_output: None,
+            }),
+            registry::CommandId::Schema if value.is_empty() => Ok(MetaPlan::RunSql {
+                sql: "SHOW TABLES".to_owned(),
+                table_pattern: None,
+                trailing_output: None,
+            }),
+            registry::CommandId::Schema
+            | registry::CommandId::Describe
+            | registry::CommandId::Summarize => {
+                if value.is_empty() {
+                    return Err(missing().into());
+                }
+                let table = ident::quote_table(value)?;
+                let verb = if spec.id == registry::CommandId::Summarize {
+                    "SUMMARIZE"
+                } else {
+                    "DESCRIBE"
+                };
+                Ok(MetaPlan::RunSql {
+                    sql: format!("{verb} {table}"),
+                    table_pattern: None,
+                    trailing_output: None,
+                })
+            }
+            registry::CommandId::Read => {
+                if value.is_empty() {
+                    return Err(missing().into());
+                }
+                Ok(MetaPlan::ReadScript {
+                    path: ident::expand_path(value),
+                    display_arg: value.to_owned(),
+                })
+            }
+            registry::CommandId::Mode => self.plan_setting("format", value, &command, history),
+            registry::CommandId::MaxRows => {
+                if value.is_empty() {
+                    Ok(print(format!("{}\n", self.settings.render.max_rows)))
+                } else {
+                    self.plan_setting("max_rows", value, &command, history)
+                }
+            }
+            registry::CommandId::Expanded => {
+                if value.is_empty() {
+                    if text.trim_start().to_ascii_lowercase().starts_with("\\x") {
+                        self.settings.render.expanded = match self.settings.render.expanded {
+                            crate::config::ExpandedMode::Off => crate::config::ExpandedMode::On,
+                            crate::config::ExpandedMode::On | crate::config::ExpandedMode::Auto => {
+                                crate::config::ExpandedMode::Off
+                            }
+                        };
+                        Ok(print(format!(
+                            "Expanded display is {}.\n",
+                            self.settings.render.expanded.name()
+                        )))
+                    } else {
+                        Ok(print(format!("{}\n", self.settings.render.expanded.name())))
+                    }
+                } else {
+                    self.plan_setting("expanded", value, &command, history)
+                }
+            }
+            registry::CommandId::NullValue => {
+                self.plan_setting("null_value", value, &command, history)
+            }
+            registry::CommandId::Headers => self.plan_setting("headers", value, &command, history),
+            registry::CommandId::Timer => self.plan_setting("timing", value, &command, history),
+            registry::CommandId::Echo => self.plan_setting("echo", value, &command, history),
+            registry::CommandId::Set => {
+                if value.is_empty() {
+                    Ok(print(settings::format_all_settings(&self.settings)))
+                } else if let Some((key, raw)) =
+                    value.split_once(|c: char| c == '=' || c.is_whitespace())
+                {
+                    let raw = raw.trim_start();
+                    let rhs = raw.strip_prefix('=').unwrap_or(raw).trim();
+                    self.apply_setting(key.trim(), rhs, history)?;
+                    Ok(updated(false))
+                } else if let Some(val) = settings::format_setting(&self.settings, value) {
+                    let canonical_key = registry::lookup_setting(value).map_or(value, |s| s.key);
+                    Ok(print(format!("{canonical_key} = {val}\n")))
+                } else {
+                    exn::bail!(CliError::invalid_arg(format!(
+                        "Unknown REPL setting '{value}'. Run `.set` to list available settings."
+                    )));
+                }
+            }
+            registry::CommandId::Perf => {
+                let first = value.split_whitespace().next();
+                if matches!(first, Some("export" | "--export")) {
+                    let token = first.unwrap();
+                    let args = value.trim_start()[token.len()..].trim();
+                    let (path, no_sql) = if args.split_whitespace().next() == Some("--no-sql") {
+                        (args["--no-sql".len()..].trim_start(), true)
+                    } else if args.split_whitespace().last() == Some("--no-sql") {
+                        (args[..args.len() - "--no-sql".len()].trim_end(), true)
+                    } else {
+                        (args, false)
+                    };
+                    if ident::unquote(path).is_empty() {
+                        exn::bail!(CliError::invalid_arg(".perf export requires a file path"));
+                    }
+                    let path = ident::expand_path(path);
+                    crate::profile::export::validate_html_path(&path)
+                        .map_err(CliError::invalid_arg)?;
+                    self.settings.render.no_sql = no_sql;
+                    self.settings.render.profile_export = Some(path);
+                    self.settings.profile = true;
+                    Ok(updated(false))
+                } else if let Some(line) = toggle(value, &mut self.settings.profile)? {
+                    Ok(print(line))
+                } else {
+                    if !self.settings.profile {
+                        self.settings.render.profile_export = None;
+                        self.settings.render.no_sql = false;
+                    }
+                    Ok(updated(false))
+                }
+            }
+            registry::CommandId::Explain => {
+                if let Some(line) = toggle(value, &mut self.settings.explain)? {
+                    Ok(print(line))
+                } else {
+                    Ok(updated(false))
+                }
+            }
+            registry::CommandId::Output => {
+                if value.is_empty() {
+                    if let Some(file) = &self.output {
+                        Ok(print(format!("{}\n", file.path.display())))
+                    } else {
+                        Ok(print("stdout\n".to_owned()))
+                    }
+                } else if value.eq_ignore_ascii_case("stdout") {
+                    self.output = None;
+                    Ok(updated(false))
+                } else {
+                    self.output = Some(OutputFile::open(value)?);
+                    Ok(updated(false))
+                }
+            }
+            registry::CommandId::Once => {
+                if value.is_empty() {
+                    return Err(missing().into());
+                }
+                self.once = Some(OutputFile::open(value)?);
+                Ok(updated(false))
+            }
+            registry::CommandId::History => {
+                if value.eq_ignore_ascii_case("clear") {
+                    history::clear(history, self.history_path.as_deref())
+                        .map_err(|e| history::error("clear", e))?;
+                    Ok(updated(false))
+                } else {
+                    let count = if value.is_empty() {
+                        20
+                    } else {
+                        settings::parse_limit(value, &[])?
+                    };
+                    let start = history.len().saturating_sub(count);
+                    let mut out = String::new();
+                    for (index, entry) in history.iter().enumerate().skip(start) {
+                        writeln!(out, "{:>4}  {entry}", index + 1).expect("write to String");
+                    }
+                    if out.is_empty() {
+                        Ok(updated(false))
+                    } else {
+                        Ok(print(out))
+                    }
+                }
+            }
+            registry::CommandId::Cd => {
+                let path = if value.is_empty() {
+                    goose_ir::GlobalContext::current()
+                        .home_dir()
+                        .ok_or_else(|| CliError::invalid_arg("Home directory is unavailable"))?
+                } else {
+                    ident::expand_path(value)
+                };
+                std::env::set_current_dir(&path).map_err(|err| {
+                    CliError::invalid_arg(format!(
+                        "Could not change directory to '{}': {err}",
+                        path.display()
+                    ))
+                })?;
+                Ok(updated(true))
+            }
+        }
+    }
+
     pub(crate) fn submit(
         &mut self,
         text: &str,
-        output: &mut Destination<'_>,
+        output: &mut dyn Write,
         history: &mut history::ReplHistory,
         execute: &mut impl FnMut(
             &str,
             &ReplSettings,
             &mut dyn Write,
         ) -> exn::Result<Option<f64>, CliError>,
+    ) -> exn::Result<bool, CliError> {
+        self.submit_with_depth(text, output, history, execute, 0)
+    }
+
+    fn submit_with_depth(
+        &mut self,
+        text: &str,
+        output: &mut dyn Write,
+        history: &mut history::ReplHistory,
+        execute: &mut impl FnMut(
+            &str,
+            &ReplSettings,
+            &mut dyn Write,
+        ) -> exn::Result<Option<f64>, CliError>,
+        read_depth: usize,
     ) -> exn::Result<bool, CliError> {
         if !registry::is_meta(text.trim()) {
             let mut first = None;
@@ -592,224 +890,48 @@ impl Session {
             }
             return first.map_or(Ok(false), Err);
         }
-        let (command, value) = registry::parse(text);
-        let Some(spec) = registry::lookup_command(&command) else {
-            return Err(registry::unknown_command_error(&command).into());
-        };
-        let missing = || CliError::invalid_arg(format!("{} requires an argument", spec.name));
-        match spec.id {
-            registry::CommandId::Workspace | registry::CommandId::Connect => {
+        match self.plan_meta(text, history)? {
+            MetaPlan::Quit => return Ok(true),
+            MetaPlan::Clear => {
+                if self.settings.render.terminal {
+                    write_message(output, "\x1b[2J\x1b[H")?;
+                }
+            }
+            MetaPlan::Print { text, .. } => {
+                write_message(output, &text)?;
+            }
+            MetaPlan::Updated { .. } => {}
+            MetaPlan::Connect(_) => {
                 self.execute(text, None, output, execute)?;
             }
-            registry::CommandId::Settings => {
-                if !value.is_empty()
-                    && let Some(val) = registry::format_setting(&self.settings, value)
-                {
-                    let canonical_key = registry::lookup_setting(value).map_or(value, |s| s.key);
-                    output.message(format_args!("{canonical_key} = {val}\n"))?;
-                } else {
-                    self.execute(text, None, output, execute)?;
-                    if value.is_empty() {
-                        let repl_vals = registry::format_all_settings(&self.settings);
-                        output.message(format_args!("{repl_vals}"))?;
-                    }
+            MetaPlan::RunSql {
+                sql,
+                table_pattern,
+                trailing_output,
+            } => {
+                self.execute(&sql, table_pattern.as_deref(), output, execute)?;
+                if let Some(trailing) = trailing_output {
+                    write_message(output, &trailing)?;
                 }
             }
-            registry::CommandId::Config => {
-                let message = crate::config::export::dispatch_repl_config(&self.settings, value)?;
-                output.message(format_args!("{message}"))?;
-            }
-            registry::CommandId::Quit => return Ok(true),
-            registry::CommandId::Help => {
-                output.message(format_args!("{}", registry::help(value)?))?
-            }
-            registry::CommandId::Catalogs => {
-                self.execute("SHOW CATALOGS", None, output, execute)?;
-            }
-            registry::CommandId::Use => {
-                if value.is_empty() {
-                    return Err(missing().into());
-                }
-                let target = registry::format_use_target(value)?;
-                self.execute(&format!("USE {target}"), None, output, execute)?;
-            }
-            registry::CommandId::Tables => {
-                let pattern = registry::unquote(value);
-                self.execute("SHOW TABLES", Some(pattern), output, execute)?;
-            }
-            registry::CommandId::Schema if value.is_empty() => {
-                self.execute("SHOW TABLES", None, output, execute)?;
-            }
-            registry::CommandId::Schema
-            | registry::CommandId::Describe
-            | registry::CommandId::Summarize => {
-                if value.is_empty() {
-                    return Err(missing().into());
-                }
-                let table = registry::quote_table(value)?;
-                let verb = if spec.id == registry::CommandId::Summarize {
-                    "SUMMARIZE"
-                } else {
-                    "DESCRIBE"
-                };
-                self.execute(&format!("{verb} {table}"), None, output, execute)?;
-            }
-            registry::CommandId::Mode => {
-                self.dispatch_setting("format", value, output, history)?;
-            }
-            registry::CommandId::MaxRows => {
-                if value.is_empty() {
-                    output.message(format_args!("{}\n", self.settings.render.max_rows))?;
-                } else {
-                    self.dispatch_setting("max_rows", value, output, history)?;
-                }
-            }
-            registry::CommandId::Expanded => {
-                if value.is_empty() {
-                    if text.trim_start().to_ascii_lowercase().starts_with("\\x") {
-                        self.settings.render.expanded = match self.settings.render.expanded {
-                            crate::config::ExpandedMode::Off => crate::config::ExpandedMode::On,
-                            crate::config::ExpandedMode::On | crate::config::ExpandedMode::Auto => {
-                                crate::config::ExpandedMode::Off
-                            }
-                        };
-                        output.message(format_args!(
-                            "Expanded display is {}.\n",
-                            self.settings.render.expanded.name()
-                        ))?;
-                    } else {
-                        output
-                            .message(format_args!("{}\n", self.settings.render.expanded.name()))?;
-                    }
-                } else {
-                    self.dispatch_setting("expanded", value, output, history)?;
-                }
-            }
-            registry::CommandId::NullValue => {
-                self.dispatch_setting("null_value", value, output, history)?;
-            }
-            registry::CommandId::Headers => {
-                self.dispatch_setting("headers", value, output, history)?;
-            }
-            registry::CommandId::Timer => {
-                self.dispatch_setting("timing", value, output, history)?;
-            }
-            registry::CommandId::Echo => {
-                self.dispatch_setting("echo", value, output, history)?;
-            }
-            registry::CommandId::Set => {
-                if value.is_empty() {
-                    let all = registry::format_all_settings(&self.settings);
-                    output.message(format_args!("{all}"))?;
-                } else if let Some((key, raw)) =
-                    value.split_once(|c: char| c == '=' || c.is_whitespace())
-                {
-                    let raw = raw.trim_start();
-                    let rhs = raw.strip_prefix('=').unwrap_or(raw).trim();
-                    self.apply_setting(key.trim(), rhs, history)?;
-                } else if let Some(val) = registry::format_setting(&self.settings, value) {
-                    let canonical_key = registry::lookup_setting(value).map_or(value, |s| s.key);
-                    output.message(format_args!("{canonical_key} = {val}\n"))?;
-                } else {
+            MetaPlan::ReadScript { path, .. } => {
+                if read_depth >= MAX_READ_DEPTH {
                     exn::bail!(CliError::invalid_arg(format!(
-                        "Unknown REPL setting '{value}'. Run `.set` to list available settings."
+                        ".read nesting depth exceeded (max {MAX_READ_DEPTH})"
                     )));
                 }
-            }
-            registry::CommandId::Perf => {
-                let first = value.split_whitespace().next();
-                if matches!(first, Some("export" | "--export")) {
-                    let token = first.unwrap();
-                    let args = value.trim_start()[token.len()..].trim();
-                    let (path, no_sql) = if args.split_whitespace().next() == Some("--no-sql") {
-                        (args["--no-sql".len()..].trim_start(), true)
-                    } else if args.split_whitespace().last() == Some("--no-sql") {
-                        (args[..args.len() - "--no-sql".len()].trim_end(), true)
-                    } else {
-                        (args, false)
-                    };
-                    if registry::unquote(path).is_empty() {
-                        exn::bail!(CliError::invalid_arg(".perf export requires a file path"));
-                    }
-                    let path = registry::expand_path(path);
-                    crate::profile::export::validate_html_path(&path)
-                        .map_err(CliError::invalid_arg)?;
-                    self.settings.render.no_sql = no_sql;
-                    self.settings.render.profile_export = Some(path);
-                    self.settings.profile = true;
-                } else {
-                    toggle(value, &mut self.settings.profile, output)?;
-                    if !self.settings.profile {
-                        self.settings.render.profile_export = None;
-                        self.settings.render.no_sql = false;
-                    }
-                }
-            }
-            registry::CommandId::Explain => toggle(value, &mut self.settings.explain, output)?,
-            registry::CommandId::Output => {
-                if value.is_empty() {
-                    if let Some(file) = &self.output {
-                        output.message(format_args!("{}\n", file.path.display()))?;
-                    } else {
-                        output.message(format_args!("stdout\n"))?;
-                    }
-                } else if value.eq_ignore_ascii_case("stdout") {
-                    self.output = None;
-                } else {
-                    self.output = Some(OutputFile::open(value)?);
-                }
-            }
-            registry::CommandId::Once => {
-                if value.is_empty() {
-                    return Err(missing().into());
-                }
-                self.once = Some(OutputFile::open(value)?);
-            }
-            registry::CommandId::History => {
-                if value.eq_ignore_ascii_case("clear") {
-                    history::clear(history, self.history_path.as_deref())
-                        .map_err(|e| history::error("clear", e))?;
-                } else {
-                    let count = if value.is_empty() {
-                        20
-                    } else {
-                        registry::parse_limit(value, &[])?
-                    };
-                    let start = history.len().saturating_sub(count);
-                    output.with_writer(|out| {
-                        for (index, entry) in history.iter().enumerate().skip(start) {
-                            writeln!(out, "{:>4}  {entry}", index + 1).map_err(output_error)?;
-                        }
-                        Ok(())
-                    })?;
-                }
-            }
-            registry::CommandId::Cd => {
-                let path = if value.is_empty() {
-                    goose_ir::GlobalContext::current()
-                        .home_dir()
-                        .ok_or_else(|| CliError::invalid_arg("Home directory is unavailable"))?
-                } else {
-                    registry::expand_path(value)
-                };
-                std::env::set_current_dir(&path).map_err(|err| {
-                    CliError::invalid_arg(format!(
-                        "Could not change directory to '{}': {err}",
-                        path.display()
-                    ))
-                })?;
-            }
-            registry::CommandId::Read => {
-                if value.is_empty() {
-                    return Err(missing().into());
-                }
-                let path = registry::expand_path(value);
                 let script = read_script(&path)?;
                 let mut first = None;
                 for entry in split_script_entries(&script) {
                     match entry {
                         ScriptEntry::Meta(line) => {
-                            if self.submit(&line, output, history, execute)? {
+                            if self.submit_with_depth(
+                                &line,
+                                output,
+                                history,
+                                execute,
+                                read_depth + 1,
+                            )? {
                                 return Ok(true);
                             }
                         }
@@ -834,29 +956,36 @@ impl Session {
                 }
                 return first.map_or(Ok(false), Err);
             }
-            registry::CommandId::Clear => {
-                if self.settings.render.terminal {
-                    output.message(format_args!("\x1b[2J\x1b[H"))?;
-                }
-            }
         }
         Ok(false)
     }
 
-    fn dispatch_setting(
+    fn plan_setting(
         &mut self,
         key: &str,
         value: &str,
-        output: &mut Destination<'_>,
+        command: &str,
         history: &mut history::ReplHistory,
-    ) -> exn::Result<(), CliError> {
+    ) -> exn::Result<MetaPlan, CliError> {
         if value.is_empty() {
-            if let Some(current) = registry::format_setting(&self.settings, key) {
-                output.message(format_args!("{current}\n"))?;
+            if let Some(current) = settings::format_setting(&self.settings, key) {
+                return Ok(MetaPlan::Print {
+                    command: command.to_owned(),
+                    text: format!("{current}\n"),
+                });
             }
-            return Ok(());
+            return Ok(MetaPlan::Updated {
+                command: command.to_owned(),
+                value: String::new(),
+                changed_cwd: false,
+            });
         }
-        self.apply_setting(key, value, history)
+        self.apply_setting(key, value, history)?;
+        Ok(MetaPlan::Updated {
+            command: command.to_owned(),
+            value: value.to_owned(),
+            changed_cwd: false,
+        })
     }
 
     fn apply_setting(
@@ -865,12 +994,12 @@ impl Session {
         raw_value: &str,
         history: &mut history::ReplHistory,
     ) -> exn::Result<(), CliError> {
-        match registry::apply_setting(&mut self.settings, key, raw_value, color_enabled())? {
-            registry::SettingMutation::Applied => {}
-            registry::SettingMutation::HistorySize(size) => {
+        match settings::apply_setting(&mut self.settings, key, raw_value, color_enabled())? {
+            settings::SettingMutation::Applied => {}
+            settings::SettingMutation::HistorySize(size) => {
                 history.set_max_len(size);
             }
-            registry::SettingMutation::HistoryFile(path) => {
+            settings::SettingMutation::HistoryFile(path) => {
                 if self.history_path.as_ref() != Some(&path) {
                     let mut next =
                         history::ReplHistory::with_limit(self.settings.editor.history_size);
@@ -888,10 +1017,10 @@ impl Session {
     }
 }
 
-fn toggle(value: &str, flag: &mut bool, output: &mut Destination<'_>) -> exn::Result<(), CliError> {
+fn toggle(value: &str, flag: &mut bool) -> exn::Result<Option<String>, CliError> {
     if value.is_empty() {
-        return output.message(format_args!("{}\n", if *flag { "on" } else { "off" }));
+        return Ok(Some(format!("{}\n", if *flag { "on" } else { "off" })));
     }
-    *flag = registry::parse_bool(value)?;
-    Ok(())
+    *flag = settings::parse_bool(value)?;
+    Ok(None)
 }

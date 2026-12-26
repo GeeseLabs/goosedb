@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use asyncband::event::ManualResetEvent;
 use goose_dataframe::Database;
 
 use super::local::LocalSql;
@@ -27,6 +28,35 @@ use crate::config;
 use crate::error::CliError;
 use crate::platform::prepare_local_warehouse;
 use crate::repl;
+
+pub(super) enum ConnectCancel<'a> {
+    Interrupt(&'a mut repl::Interrupt),
+    Flag {
+        flag: &'a AtomicBool,
+        notify: &'a ManualResetEvent,
+    },
+}
+
+impl ConnectCancel<'_> {
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Interrupt(_) => false,
+            Self::Flag { flag, .. } => flag.load(Ordering::Acquire),
+        }
+    }
+
+    async fn cancelled(&mut self) -> exn::Result<(), CliError> {
+        match self {
+            Self::Interrupt(interrupt) => interrupt.recv().await,
+            Self::Flag { flag, notify } => {
+                if !flag.load(Ordering::Acquire) {
+                    notify.wait().await;
+                }
+                Ok(())
+            }
+        }
+    }
+}
 
 pub(super) enum Connection {
     Local { sql: Arc<LocalSql>, label: String },
@@ -88,7 +118,7 @@ impl Connection {
         }
     }
 
-    fn open(args: &str, interrupt: &mut repl::Interrupt) -> exn::Result<Self, CliError> {
+    pub(super) fn open(args: &str, mut cancel: ConnectCancel<'_>) -> exn::Result<Self, CliError> {
         let words = connection_words(args)?;
         let (target, flags) = words
             .split_first()
@@ -103,6 +133,9 @@ impl Connection {
                 "Expected .connect <target> [--token <token> | --token-file <path>]"
             )),
         };
+        if cancel.is_cancelled() {
+            exn::bail!(CliError::interrupted());
+        }
         if let Some(resolved) = crate::config::client::resolve_remote_target(
             target,
             token.clone(),
@@ -111,8 +144,12 @@ impl Connection {
             let remote = client::Remote::from_target(&resolved)?;
             tokio::runtime::Handle::current().block_on(async {
                 tokio::select! {
+                    biased;
+                    received = cancel.cancelled() => {
+                        received?;
+                        Err(CliError::interrupted().into())
+                    }
                     result = remote.check_connection() => result,
-                    received = interrupt.recv() => { received?; Err(CliError::interrupted().into()) }
                 }
             })?;
             return Ok(Self::remote(remote));
@@ -124,6 +161,9 @@ impl Connection {
             exn::bail!(CliError::invalid_arg(
                 "Expected a local path, local, :memory:, http(s)://URL, flock://<name>, or [connection.<name>]"
             ));
+        }
+        if cancel.is_cancelled() {
+            exn::bail!(CliError::interrupted());
         }
         let target_raw = if target.eq_ignore_ascii_case("local") {
             ":memory:"
@@ -154,7 +194,7 @@ impl Connection {
             .split_once(char::is_whitespace)
             .filter(|(word, _)| word.eq_ignore_ascii_case(".connect"))
         {
-            *self = Self::open(args, interrupt)?;
+            *self = Self::open(args, ConnectCancel::Interrupt(interrupt))?;
             return Ok(None);
         }
         if text
@@ -248,56 +288,11 @@ pub(super) fn connection_catalog_names(connection: &Connection) -> Vec<String> {
     names
 }
 
-pub(super) fn open_connection_cancellable(
+#[cfg(feature = "test-utils")]
+pub fn open_connection_cancellable(
     args: &str,
-    cancel: &AtomicBool,
-) -> exn::Result<Connection, CliError> {
-    let words = connection_words(args)?;
-    let (target, flags) = words
-        .split_first()
-        .ok_or_else(|| CliError::invalid_arg(".connect requires a target"))?;
-    let token = match flags {
-        [] => None,
-        [flag, value] if flag == "--token" => Some(value.clone()),
-        [flag, value] if flag == "--token-file" => {
-            Some(config::read_token(&repl::expand_path(value))?)
-        }
-        _ => exn::bail!(CliError::invalid_arg(
-            "Expected .connect <target> [--token <token> | --token-file <path>]"
-        )),
-    };
-    if cancel.load(Ordering::Acquire) {
-        exn::bail!(CliError::interrupted());
-    }
-    if let Some(resolved) = crate::config::client::resolve_remote_target(
-        target,
-        token.clone(),
-        &crate::cli::ConfigFiles::default(),
-    )? {
-        let remote = client::Remote::from_target(&resolved)?;
-        tokio::runtime::Handle::current().block_on(remote.check_connection())?;
-        return Ok(Connection::remote(remote));
-    }
-    if token.is_some()
-        || (target.contains("://") && !goose_sample::is_sample_uri(target))
-        || target.is_empty()
-    {
-        exn::bail!(CliError::invalid_arg(
-            "Expected a local path, local, :memory:, http(s)://URL, flock://<name>, or [connection.<name>]"
-        ));
-    }
-    let target_raw = if target.eq_ignore_ascii_case("local") {
-        ":memory:"
-    } else {
-        target.as_str()
-    };
-    let path = repl::expand_path(target_raw);
-    let target = path
-        .to_str()
-        .ok_or_else(|| CliError::invalid_arg("Expected a UTF-8 database path"))?;
-    if target != ":memory:" {
-        prepare_local_warehouse(Some(target), true)?;
-    }
-    let db = Database::open(target, Default::default()).map_err(CliError::from_dataframe)?;
-    Ok(Connection::local(LocalSql::new(&db)?, Some(target)))
+    flag: &AtomicBool,
+    notify: &ManualResetEvent,
+) -> exn::Result<(), CliError> {
+    Connection::open(args, ConnectCancel::Flag { flag, notify }).map(|_| ())
 }

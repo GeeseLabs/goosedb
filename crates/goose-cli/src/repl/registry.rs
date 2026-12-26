@@ -18,14 +18,9 @@
 //! [`SETTINGS`] so they can never drift.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
 
 use crate::cli::OutputFormat;
-use crate::config::CompletionStyle;
-use crate::config::EditMode;
-use crate::config::ExpandedMode;
 use crate::error::CliError;
-use crate::repl::ReplSettings;
 
 /// Logical grouping shown in `.help`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +33,7 @@ pub enum CommandCategory {
 }
 
 impl CommandCategory {
-    pub const ALL: [Self; 5] = [
+    const ALL: [Self; 5] = [
         Self::Catalog,
         Self::Workspace,
         Self::Execution,
@@ -46,7 +41,7 @@ impl CommandCategory {
         Self::Session,
     ];
 
-    pub const fn heading(self) -> &'static str {
+    const fn heading(self) -> &'static str {
         match self {
             Self::Catalog => "Catalog & Exploration",
             Self::Workspace => "Workspace & Connection",
@@ -530,7 +525,7 @@ pub fn lookup_setting(key: &str) -> Option<&'static SettingSpec> {
 }
 
 /// Returns completion options for a setting key.
-pub fn setting_value_choices(key: &str) -> &'static [&'static str] {
+pub(crate) fn setting_value_choices(key: &str) -> &'static [&'static str] {
     if key.eq_ignore_ascii_case("format") {
         return OutputFormat::names();
     }
@@ -538,7 +533,7 @@ pub fn setting_value_choices(key: &str) -> &'static [&'static str] {
 }
 
 /// Returns true when `key` has predefined completion choices.
-pub fn setting_has_choices(key: &str) -> bool {
+pub(crate) fn setting_has_choices(key: &str) -> bool {
     !setting_value_choices(key).is_empty()
 }
 
@@ -548,12 +543,12 @@ pub fn canonical(command: &str) -> &str {
 }
 
 /// Returns the one-line summary for a command or alias.
-pub fn description(name: &str) -> Option<&'static str> {
+pub(crate) fn description(name: &str) -> Option<&'static str> {
     lookup_command(name).map(|spec| spec.summary)
 }
 
 /// Iterates over every canonical command name and slash alias (for completion and help).
-pub fn command_tokens() -> impl Iterator<Item = &'static str> {
+pub(crate) fn command_tokens() -> impl Iterator<Item = &'static str> {
     COMMANDS.iter().flat_map(|spec| {
         std::iter::once(spec.name).chain(
             spec.aliases
@@ -565,7 +560,7 @@ pub fn command_tokens() -> impl Iterator<Item = &'static str> {
 }
 
 /// Returns true when a single-line input starts with a meta-command token.
-pub fn is_meta(line: &str) -> bool {
+pub(crate) fn is_meta(line: &str) -> bool {
     if line.contains(['\r', '\n']) {
         return false;
     }
@@ -576,13 +571,13 @@ pub fn is_meta(line: &str) -> bool {
     lookup_command(value).is_some()
 }
 
-pub(crate) fn trim_command(line: &str) -> &str {
+fn trim_command(line: &str) -> &str {
     let line = line.trim();
     line.strip_suffix(';').unwrap_or(line).trim_end()
 }
 
 /// Parses a meta-command line into `(canonical_command_name, trimmed_args)`.
-pub fn parse(line: &str) -> (String, &str) {
+pub(crate) fn parse(line: &str) -> (String, &str) {
     let trimmed = trim_command(line);
     let (command, args) = trimmed
         .split_once(char::is_whitespace)
@@ -610,7 +605,7 @@ pub fn suggest_command(input: &str) -> Option<&'static str> {
 }
 
 /// Formats an "Unknown command" error with a typo suggestion when one is close.
-pub fn unknown_command_error(command: &str) -> CliError {
+pub(crate) fn unknown_command_error(command: &str) -> CliError {
     match suggest_command(command) {
         Some(suggestion) => CliError::invalid_arg(format!(
             "Unknown command '{command}'. Did you mean '{suggestion}'?"
@@ -681,402 +676,4 @@ pub fn help(topic: &str) -> exn::Result<String, CliError> {
         "  CALL load_sample('tpch', sf = 0.01) materializes TPC-H tables in a writable warehouse or standalone session.\n",
     ));
     Ok(text)
-}
-
-/// Formats one REPL setting value from [`ReplSettings`].
-pub fn format_setting(settings: &ReplSettings, key: &str) -> Option<String> {
-    let r = &settings.render;
-    let e = &settings.editor;
-    let on_off = |b: bool| if b { "on" } else { "off" }.to_owned();
-    let val = match key.to_ascii_lowercase().as_str() {
-        "format" => {
-            if r.agent_table {
-                "agent-markdown".to_owned()
-            } else {
-                r.format.name().to_owned()
-            }
-        }
-        "expanded" => r.expanded.name().to_owned(),
-        "max_rows" => {
-            if r.max_rows == 0 {
-                "unlimited".to_owned()
-            } else {
-                r.max_rows.to_string()
-            }
-        }
-        "max_width" => {
-            if r.max_width == 0 {
-                "auto".to_owned()
-            } else {
-                r.max_width.to_string()
-            }
-        }
-        "max_col_width" => r
-            .max_col_width
-            .map_or_else(|| "auto".to_owned(), |n| n.to_string()),
-        "null_value" => r.human_null().to_owned(),
-        "headers" => on_off(r.headers),
-        "show_types" => on_off(r.show_types),
-        "float_digits" => r
-            .float_digits
-            .map_or_else(|| "auto".to_owned(), |n| n.to_string()),
-        "timing" => on_off(settings.timer),
-        "echo" => on_off(settings.echo),
-        "color" => on_off(e.color),
-        "edit_mode" => e.edit_mode.name().to_owned(),
-        "completion" => e.completion.name().to_owned(),
-        "history_hints" => on_off(e.hints),
-        "history_size" => e.history_size.to_string(),
-        "history_file" => e
-            .history_file
-            .as_ref()
-            .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string()),
-        _ => return None,
-    };
-    Some(val)
-}
-
-/// Formats all unified REPL settings in registry order.
-pub fn format_all_settings(settings: &ReplSettings) -> String {
-    let mut out = String::new();
-    for spec in SETTINGS {
-        if let Some(val) = format_setting(settings, spec.key) {
-            writeln!(out, "{} = {val}", spec.key).expect("write to String");
-        }
-    }
-    out
-}
-
-/// Outcome of mutating one setting via `.set <key> <value>`.
-pub(crate) enum SettingMutation {
-    Applied,
-    HistorySize(usize),
-    HistoryFile(PathBuf),
-}
-
-/// Applies a single typed setting mutation directly to `settings`.
-pub(crate) fn apply_setting(
-    settings: &mut ReplSettings,
-    key: &str,
-    raw_value: &str,
-    color_supported: bool,
-) -> exn::Result<SettingMutation, CliError> {
-    let value = unquote(raw_value.trim());
-    match key.trim().to_ascii_lowercase().as_str() {
-        "format" => {
-            settings.render.format = OutputFormat::parse(value)?;
-            settings.render.agent_table = false;
-        }
-        "expanded" => {
-            settings.render.expanded = ExpandedMode::parse(value)?;
-        }
-        "max_rows" => {
-            settings.render.max_rows = parse_limit(value, &["off", "unlimited"])?;
-            settings.render.max_rows_explicit = true;
-        }
-        "max_width" => {
-            settings.render.max_width = parse_limit(value, &["auto"])?;
-        }
-        "max_col_width" => {
-            let cap = parse_limit(value, &["auto", "off", "unlimited"])?;
-            settings.render.max_col_width = (cap > 0).then_some(cap);
-        }
-        "null_value" => {
-            settings.render.null_value = if value.eq_ignore_ascii_case("default") {
-                None
-            } else {
-                Some(value.to_owned())
-            };
-        }
-        "headers" => {
-            settings.render.headers = parse_bool(value)?;
-        }
-        "show_types" => {
-            settings.render.show_types = parse_bool(value)?;
-        }
-        "float_digits" => {
-            if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("off") {
-                settings.render.float_digits = None;
-            } else {
-                let d: usize = value.parse().map_err(|_| {
-                    CliError::invalid_arg("float_digits expects auto or an integer 0..=15")
-                })?;
-                if d > 15 {
-                    exn::bail!(CliError::invalid_arg(
-                        "float_digits must be between 0 and 15"
-                    ));
-                }
-                settings.render.float_digits = Some(d);
-            }
-        }
-        "timing" => {
-            settings.timer = parse_bool(value)?;
-        }
-        "echo" => {
-            settings.echo = parse_bool(value)?;
-        }
-        "color" => {
-            let enabled = parse_bool(value)? && color_supported;
-            settings.editor.color = enabled;
-            settings.render.color = enabled;
-        }
-        "edit_mode" => {
-            settings.editor.edit_mode = EditMode::parse(value)?;
-        }
-        "completion" => {
-            settings.editor.completion = CompletionStyle::parse(value)?;
-        }
-        "history_hints" => {
-            settings.editor.hints = parse_bool(value)?;
-        }
-        "history_size" => {
-            let size = parse_limit(value, &[])?;
-            settings.editor.history_size = size;
-            return Ok(SettingMutation::HistorySize(size));
-        }
-        "history_file" => {
-            if !settings.render.terminal || value.is_empty() {
-                exn::bail!(CliError::invalid_arg(
-                    "history_file requires an interactive terminal and a path"
-                ));
-            }
-            let path = std::path::absolute(expand_path(value))
-                .map_err(|err| CliError::invalid_arg(format!("Invalid history path: {err}")))?;
-            return Ok(SettingMutation::HistoryFile(path));
-        }
-        other => {
-            exn::bail!(CliError::invalid_arg(format!(
-                "Unknown REPL setting '{other}'. Run `.set` to list available settings."
-            )));
-        }
-    }
-    Ok(SettingMutation::Applied)
-}
-
-pub(crate) fn parse_bool(value: &str) -> exn::Result<bool, CliError> {
-    if ["on", "true", "1"]
-        .iter()
-        .any(|v| value.eq_ignore_ascii_case(v))
-    {
-        Ok(true)
-    } else if ["off", "false", "0"]
-        .iter()
-        .any(|v| value.eq_ignore_ascii_case(v))
-    {
-        Ok(false)
-    } else {
-        Err(CliError::invalid_arg(format!("Expected on or off, found '{value}'")).into())
-    }
-}
-
-pub(crate) fn parse_limit(value: &str, zero_words: &[&str]) -> exn::Result<usize, CliError> {
-    if zero_words
-        .iter()
-        .any(|word| value.eq_ignore_ascii_case(word))
-    {
-        return Ok(0);
-    }
-    value.parse().map_err(|_| {
-        CliError::invalid_arg(format!("Expected a non-negative integer, found '{value}'")).into()
-    })
-}
-
-pub(crate) fn unquote(value: &str) -> &str {
-    for quote in ['\'', '"'] {
-        if let Some(inner) = value
-            .strip_prefix(quote)
-            .and_then(|v| v.strip_suffix(quote))
-        {
-            return inner;
-        }
-    }
-    value
-}
-
-pub(crate) fn expand_path(value: &str) -> PathBuf {
-    let inner = unquote(value);
-    let quote = (inner.len() != value.len()).then(|| value.chars().next().unwrap());
-    resolve_path(&unescape_path(inner, quote))
-}
-
-pub(super) fn unescape_path(value: &str, quote: Option<char>) -> std::borrow::Cow<'_, str> {
-    match quote {
-        Some(quote) if value.contains(quote) => {
-            std::borrow::Cow::Owned(value.replace(&format!("{quote}{quote}"), &quote.to_string()))
-        }
-        _ => std::borrow::Cow::Borrowed(value),
-    }
-}
-
-pub(super) fn resolve_path(value: &str) -> PathBuf {
-    if let Some(home) = goose_ir::GlobalContext::current().home_dir() {
-        if value == "~" {
-            return home;
-        }
-        if let Some(relative) = value.strip_prefix("~/") {
-            return home.join(relative);
-        }
-    }
-    PathBuf::from(value)
-}
-
-fn single_quoted_path_literal(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    let inner = trimmed.strip_prefix('\'')?.strip_suffix('\'')?;
-    if inner.is_empty() {
-        return None;
-    }
-    let mut chars = inner.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            chars.next_if_eq(&'\'')?;
-        }
-    }
-    Some(trimmed.to_owned())
-}
-
-fn is_local_data_file(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.contains(['"', '\'']) {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let has_data_ext = [
-        ".parquet", ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".goose",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext));
-    has_data_ext && std::path::Path::new(trimmed).is_file()
-}
-
-/// Formats a `.use <catalog[.namespace]>` target for SQL `USE`, folding unquoted ASCII
-/// identifiers to lowercase while preserving explicit double-quoted identifiers.
-pub(crate) fn format_use_target(value: &str) -> exn::Result<String, CliError> {
-    let invalid = || {
-        CliError::invalid_arg(
-            "Expected a catalog or catalog.namespace target with nonempty segments",
-        )
-    };
-    let mut parts: Vec<(String, bool)> = Vec::new();
-    let mut part = String::new();
-    let mut quoted = false;
-    let mut was_quoted = false;
-    let mut chars = value.trim().chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' if quoted && chars.next_if_eq(&'"').is_some() => part.push('"'),
-            '"' => {
-                quoted = !quoted;
-                was_quoted = true;
-            }
-            '.' if !quoted => {
-                let seg = if was_quoted {
-                    std::mem::take(&mut part)
-                } else {
-                    std::mem::take(&mut part).trim().to_ascii_lowercase()
-                };
-                if seg.is_empty() {
-                    return Err(invalid().into());
-                }
-                parts.push((seg, std::mem::take(&mut was_quoted)));
-            }
-            ch => part.push(ch),
-        }
-    }
-    let last = if was_quoted {
-        part
-    } else {
-        part.trim().to_ascii_lowercase()
-    };
-    if quoted || last.is_empty() {
-        return Err(invalid().into());
-    }
-    parts.push((last, was_quoted));
-    if parts.len() > 2 {
-        return Err(invalid().into());
-    }
-    let is_simple_ident = |s: &str| {
-        let mut bytes = s.bytes();
-        bytes
-            .next()
-            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    };
-    Ok(parts
-        .into_iter()
-        .map(|(seg, explicit_quote)| {
-            if !explicit_quote && is_simple_ident(&seg) {
-                seg
-            } else {
-                format!("\"{}\"", seg.replace('"', "\"\""))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("."))
-}
-
-/// Quotes a table or catalog.namespace.table identifier (or preserves a quoted file path).
-pub(crate) fn quote_table(value: &str) -> exn::Result<String, CliError> {
-    if let Some(literal) = single_quoted_path_literal(value) {
-        return Ok(literal);
-    }
-    if is_local_data_file(value) {
-        let escaped = value.trim().replace('\'', "''");
-        return Ok(format!("'{escaped}'"));
-    }
-    let invalid =
-        || CliError::invalid_arg("Expected a table name with nonempty identifier segments");
-    let mut parts = Vec::new();
-    let mut part = String::new();
-    let mut quoted = false;
-    let mut chars = value.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' if quoted && chars.next_if_eq(&'"').is_some() => part.push('"'),
-            '"' => quoted = !quoted,
-            '.' if !quoted => {
-                if part.trim().is_empty() {
-                    return Err(invalid().into());
-                }
-                parts.push(std::mem::take(&mut part));
-            }
-            ch => part.push(ch),
-        }
-    }
-    if quoted || part.trim().is_empty() {
-        return Err(invalid().into());
-    }
-    parts.push(part);
-    Ok(parts
-        .into_iter()
-        .map(|part| format!("\"{}\"", part.trim().replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join("."))
-}
-
-/// Wildcard table filter matching (`*`, `%`, `?`, `_`).
-pub fn table_matches(table: &str, pattern: &str) -> bool {
-    let pattern = pattern.to_lowercase();
-    let table = table.to_lowercase();
-    if !pattern.contains(['*', '%', '?']) {
-        return table.contains(&pattern);
-    }
-    let sql_wildcard = pattern.contains('%');
-    let table: Vec<char> = table.chars().collect();
-    let mut matches = vec![false; table.len() + 1];
-    matches[0] = true;
-    for ch in pattern.chars() {
-        if matches!(ch, '*' | '%') {
-            for i in 1..matches.len() {
-                matches[i] |= matches[i - 1];
-            }
-        } else {
-            for i in (1..matches.len()).rev() {
-                matches[i] = matches[i - 1]
-                    && (ch == '?' || (sql_wildcard && ch == '_') || ch == table[i - 1]);
-            }
-            matches[0] = false;
-        }
-    }
-    matches[table.len()]
 }

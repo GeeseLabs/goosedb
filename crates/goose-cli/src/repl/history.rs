@@ -74,7 +74,7 @@ impl ReplHistory {
         self.add_owned(line.to_owned())
     }
 
-    pub fn add_owned(&mut self, line: String) -> bool {
+    fn add_owned(&mut self, line: String) -> bool {
         if self.limit == 0 || line.is_empty() || line.starts_with(char::is_whitespace) {
             return false;
         }
@@ -155,16 +155,16 @@ pub(crate) fn safe_to_echo_sql(entry: &str) -> bool {
     {
         return false;
     }
-    contains_secret_ddl_or_literal(entry)
+    !contains_secret_ddl_or_literal(entry)
 }
 
 fn contains_secret_ddl_or_literal(entry: &str) -> bool {
-    let tokens: Vec<(&str, super::helper::Token)> = super::helper::tokens(entry)
+    use super::syntax::Token;
+
+    let tokens: Vec<(&str, Token)> = super::syntax::tokens(entry)
         .filter_map(|(start, end, token)| {
             let text = &entry[start..end];
-            if token == super::helper::Token::Comment
-                || (token == super::helper::Token::Other && text.trim().is_empty())
-            {
+            if token == Token::Comment || (token == Token::Other && text.trim().is_empty()) {
                 None
             } else {
                 Some((text, token))
@@ -174,39 +174,29 @@ fn contains_secret_ddl_or_literal(entry: &str) -> bool {
     let mut ddl_prefix = false;
     for (idx, &(text, token)) in tokens.iter().enumerate() {
         match token {
-            super::helper::Token::Word if text.eq_ignore_ascii_case("SECRET") => {
+            Token::Word if text.eq_ignore_ascii_case("SECRET") => {
                 if ddl_prefix
                     || matches!(
                         tokens.get(idx + 1..idx + 4),
-                        Some([
-                            (_, super::helper::Token::Word),
-                            (_, super::helper::Token::Word),
-                            ("{", _)
-                        ])
+                        Some([(_, Token::Word), (_, Token::Word), ("{", _)])
                     )
                 {
-                    return false;
+                    return true;
                 }
                 match (tokens.get(idx + 1), tokens.get(idx + 2)) {
-                    (
-                        Some((_, super::helper::Token::String | super::helper::Token::OpenString)),
-                        _,
-                    ) => {
-                        return false;
+                    (Some((_, Token::String | Token::OpenString)), _) => {
+                        return true;
                     }
-                    (Some((op, super::helper::Token::Other)), _) if matches!(*op, "=" | "(") => {
-                        return false;
+                    (Some((op, Token::Other)), _) if matches!(*op, "=" | "(") => {
+                        return true;
                     }
-                    (
-                        Some((_, super::helper::Token::Word)),
-                        Some((op, super::helper::Token::Other)),
-                    ) if *op == "(" => {
-                        return false;
+                    (Some((_, Token::Word)), Some((op, Token::Other))) if *op == "(" => {
+                        return true;
                     }
                     _ => {}
                 }
             }
-            super::helper::Token::Word => {
+            Token::Word => {
                 if ["CREATE", "REPLACE", "ALTER", "DROP"]
                     .iter()
                     .any(|kw| text.eq_ignore_ascii_case(kw))
@@ -227,11 +217,11 @@ fn contains_secret_ddl_or_literal(entry: &str) -> bool {
                     ddl_prefix = false;
                 }
             }
-            super::helper::Token::Other if text == ";" => ddl_prefix = false,
+            Token::Other if text == ";" => ddl_prefix = false,
             _ => {}
         }
     }
-    true
+    false
 }
 
 fn open_private() -> OpenOptions {

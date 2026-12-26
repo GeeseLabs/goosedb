@@ -39,10 +39,10 @@ use crate::tui::app::EXPORT_FORMATS;
 use crate::tui::app::InspectorTab;
 use crate::tui::app::Modal;
 use crate::tui::app::WorkbenchApp;
-use crate::tui::catalog::truncate_ellipsis;
 use crate::tui::grid::centered_rect;
 use crate::tui::grid::render_cell_inspector;
 use crate::tui::theme::Theme;
+use crate::tui::theme::truncate_ellipsis;
 
 pub(crate) fn render_modal(
     app: &mut WorkbenchApp,

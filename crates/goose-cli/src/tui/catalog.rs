@@ -34,8 +34,10 @@ use ratatui::widgets::ListItem;
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr as _;
 
-use crate::repl::helper::CatalogSnapshot;
+use crate::repl::CatalogSnapshot;
+use crate::repl::ident::split_qualified;
 use crate::tui::theme::Theme;
+use crate::tui::theme::truncate_ellipsis;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogNodeKind {
@@ -74,7 +76,7 @@ pub struct CatalogRow {
 }
 
 #[derive(Clone, Debug)]
-pub enum CatalogAction {
+pub(crate) enum CatalogAction {
     PreviewSql(String),
     InsertText(String),
     Describe(String),
@@ -83,12 +85,12 @@ pub enum CatalogAction {
 
 pub struct CatalogExplorer {
     pub visible: bool,
-    pub filter: String,
-    pub filtering: bool,
+    pub(crate) filter: String,
+    pub(crate) filtering: bool,
     expanded: BTreeSet<String>,
     rows: Vec<CatalogRow>,
-    pub selected: usize,
-    pub scroll: usize,
+    pub(crate) selected: usize,
+    pub(crate) scroll: usize,
     local_files: Vec<(String, String)>,
     snapshot: CatalogSnapshot,
 }
@@ -100,7 +102,7 @@ impl Default for CatalogExplorer {
 }
 
 impl CatalogExplorer {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut expanded = BTreeSet::new();
         expanded.insert("cat:sample".to_owned());
         expanded.insert("cat:main".to_owned());
@@ -119,7 +121,7 @@ impl CatalogExplorer {
         }
     }
 
-    pub fn update(&mut self, snapshot: CatalogSnapshot, cwd: Option<&Path>) {
+    pub(crate) fn update(&mut self, snapshot: CatalogSnapshot, cwd: Option<&Path>) {
         // Auto-expand top-level catalogs if only a few exist.
         if snapshot.databases.len() <= 4 {
             for db in &snapshot.databases {
@@ -131,12 +133,12 @@ impl CatalogExplorer {
         self.rebuild();
     }
 
-    pub fn set_filter(&mut self, filter: String) {
+    pub(crate) fn set_filter(&mut self, filter: String) {
         self.filter = filter;
         self.rebuild();
     }
 
-    pub fn toggle_visible(&mut self) {
+    pub(crate) fn toggle_visible(&mut self) {
         self.visible = !self.visible;
     }
 
@@ -145,29 +147,29 @@ impl CatalogExplorer {
         self.rows.get(self.selected)
     }
 
-    pub fn move_up(&mut self) {
+    pub(crate) fn move_up(&mut self) {
         if self.selected > 0 {
             self.selected -= 1;
         }
     }
 
-    pub fn move_down(&mut self) {
+    pub(crate) fn move_down(&mut self) {
         if self.selected + 1 < self.rows.len() {
             self.selected += 1;
         }
     }
 
-    pub fn scroll_up(&mut self, n: usize) {
+    pub(crate) fn scroll_up(&mut self, n: usize) {
         self.selected = self.selected.saturating_sub(n);
     }
 
-    pub fn scroll_down(&mut self, n: usize) {
+    pub(crate) fn scroll_down(&mut self, n: usize) {
         if !self.rows.is_empty() {
             self.selected = (self.selected + n).min(self.rows.len() - 1);
         }
     }
 
-    pub fn toggle_expand(&mut self) {
+    pub(crate) fn toggle_expand(&mut self) {
         let Some(row) = self.rows.get(self.selected).cloned() else {
             return;
         };
@@ -180,7 +182,7 @@ impl CatalogExplorer {
         self.rebuild();
     }
 
-    pub fn expand_selected(&mut self) {
+    pub(crate) fn expand_selected(&mut self) {
         let Some(row) = self.rows.get(self.selected).cloned() else {
             return;
         };
@@ -189,7 +191,7 @@ impl CatalogExplorer {
         }
     }
 
-    pub fn collapse_selected(&mut self) {
+    pub(crate) fn collapse_selected(&mut self) {
         let Some(row) = self.rows.get(self.selected).cloned() else {
             return;
         };
@@ -208,7 +210,7 @@ impl CatalogExplorer {
         }
     }
 
-    pub fn activate_selected(&mut self) -> Option<CatalogAction> {
+    pub(crate) fn activate_selected(&mut self) -> Option<CatalogAction> {
         let row = self.rows.get(self.selected)?.clone();
         match row.kind {
             CatalogNodeKind::Catalog { .. } | CatalogNodeKind::Namespace { .. } => {
@@ -229,7 +231,7 @@ impl CatalogExplorer {
         }
     }
 
-    pub fn insert_selected(&self) -> Option<CatalogAction> {
+    pub(crate) fn insert_selected(&self) -> Option<CatalogAction> {
         let row = self.rows.get(self.selected)?;
         match &row.kind {
             CatalogNodeKind::Table { full_name, .. } => {
@@ -248,7 +250,7 @@ impl CatalogExplorer {
         }
     }
 
-    pub fn describe_selected(&self) -> Option<CatalogAction> {
+    pub(crate) fn describe_selected(&self) -> Option<CatalogAction> {
         let row = self.rows.get(self.selected)?;
         match &row.kind {
             CatalogNodeKind::Table { full_name, .. } => {
@@ -262,7 +264,7 @@ impl CatalogExplorer {
         }
     }
 
-    pub fn summarize_selected(&self) -> Option<CatalogAction> {
+    pub(crate) fn summarize_selected(&self) -> Option<CatalogAction> {
         let row = self.rows.get(self.selected)?;
         match &row.kind {
             CatalogNodeKind::Table { full_name, .. } => {
@@ -276,7 +278,7 @@ impl CatalogExplorer {
         }
     }
 
-    pub fn click_row(&mut self, rel_y: usize) {
+    pub(crate) fn click_row(&mut self, rel_y: usize) {
         let idx = self.scroll + rel_y;
         if idx < self.rows.len() {
             self.selected = idx;
@@ -485,7 +487,13 @@ impl CatalogExplorer {
         Some(rows)
     }
 
-    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect, theme: Theme, focused: bool) {
+    pub(crate) fn render(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        theme: Theme,
+        focused: bool,
+    ) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(theme.border_style(focused))
@@ -634,30 +642,6 @@ impl CatalogExplorer {
     }
 }
 
-fn split_qualified(name: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    for ch in name.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                current.push(ch);
-            }
-            '.' if !in_quotes => {
-                if !current.is_empty() {
-                    parts.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-    parts
-}
-
 fn discover_local_files(dir: &Path) -> Vec<(String, String)> {
     let scan = goose_control::scan_local_data_files(dir);
     scan.files
@@ -665,29 +649,4 @@ fn discover_local_files(dir: &Path) -> Vec<(String, String)> {
         .take(30)
         .map(|entry| (entry.rel_path, entry.kind.to_ascii_lowercase()))
         .collect()
-}
-
-pub(crate) fn truncate_ellipsis(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if text.width() <= max_width {
-        return text.to_owned();
-    }
-    if max_width == 1 {
-        return "…".to_owned();
-    }
-    let mut out = String::new();
-    let mut width = 0usize;
-    let target = max_width - 1;
-    for ch in text.chars() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + w > target {
-            break;
-        }
-        out.push(ch);
-        width += w;
-    }
-    out.push('…');
-    out
 }

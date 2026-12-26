@@ -12,215 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Multiline validation, context-aware completion, catalog snapshots, and SQL tokenization.
+//! Context-aware SQL, dot-command, setting, catalog, and filesystem path completion.
 
-#[cfg(feature = "test-utils")]
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-pub use lexer::declaration_prefix;
-pub use lexer::ends_with_expanded_terminator;
-pub use lexer::is_complete;
-use serde_json::Value;
-
-use super::lexer;
+use super::catalog::CatalogSnapshot;
+use super::ident::resolve_path;
+use super::ident::split_dotted_first;
+use super::ident::unescape_path;
 use super::registry;
 use super::registry::ArgCompleter;
+use super::syntax::FUNCTIONS;
+use super::syntax::KEYWORDS;
+use super::syntax::TABLE_FUNCTIONS;
+use super::syntax::Token;
+use super::syntax::tokens;
 use crate::cli::OutputFormat;
 
-const KEYWORDS: &[&str] = &[
-    "ALTER",
-    "ANALYZE",
-    "AND",
-    "AS",
-    "ASC",
-    "MOUNT",
-    "BETWEEN",
-    "BY",
-    "CALL",
-    "CASE",
-    "CAST",
-    "COPY",
-    "CREATE",
-    "CROSS",
-    "DELETE",
-    "DESC",
-    "DESCRIBE",
-    "UNMOUNT",
-    "DISTINCT",
-    "DROP",
-    "ELSE",
-    "END",
-    "EXCEPT",
-    "EXISTS",
-    "EXPLAIN",
-    "FALSE",
-    "FETCH",
-    "FILTER",
-    "FIRST",
-    "FROM",
-    "FULL",
-    "GROUP",
-    "HAVING",
-    "ILIKE",
-    "IN",
-    "INNER",
-    "INSERT",
-    "INTERSECT",
-    "INTO",
-    "IS",
-    "JOIN",
-    "LAST",
-    "LEFT",
-    "LIKE",
-    "LIMIT",
-    "NOT",
-    "NULL",
-    "NULLS",
-    "OFFSET",
-    "ON",
-    "OPTIMIZE",
-    "OR",
-    "ORDER",
-    "OUTER",
-    "OVER",
-    "PARTITION",
-    "QUALIFY",
-    "REPLACE",
-    "RIGHT",
-    "ROWS",
-    "SELECT",
-    "SET",
-    "SHOW",
-    "SUMMARIZE",
-    "TABLE",
-    "TABLES",
-    "THEN",
-    "TRUE",
-    "TRY_CAST",
-    "UNION",
-    "UNNEST",
-    "UPDATE",
-    "USE",
-    "USING",
-    "VALUES",
-    "WHEN",
-    "WHERE",
-    "WINDOW",
-    "WITH",
-];
-
-const FUNCTIONS: &[&str] = &[
-    "ABS",
-    "ANY_VALUE",
-    "APPROX_COUNT_DISTINCT",
-    "ARG_MAX",
-    "ARG_MIN",
-    "ARRAY_AGG",
-    "ARRAY_LENGTH",
-    "AVG",
-    "BOOL_AND",
-    "BOOL_OR",
-    "CEIL",
-    "CEILING",
-    "COALESCE",
-    "CONCAT",
-    "CONCAT_WS",
-    "CONTAINS",
-    "COUNT",
-    "CURRENT_DATE",
-    "CURRENT_TIMESTAMP",
-    "DATEADD",
-    "DATE_DIFF",
-    "DATE_PART",
-    "DATE_TRUNC",
-    "DENSE_RANK",
-    "ENDS_WITH",
-    "EXTRACT",
-    "FIRST_VALUE",
-    "FLOOR",
-    "GENERATE_SERIES",
-    "GREATEST",
-    "HEX",
-    "LAG",
-    "LAST_VALUE",
-    "LEAD",
-    "LEAST",
-    "LENGTH",
-    "LOAD_SAMPLE",
-    "LOWER",
-    "LPAD",
-    "LTRIM",
-    "MAX",
-    "MEDIAN",
-    "MIN",
-    "NOW",
-    "NULLIF",
-    "OCTET_LENGTH",
-    "PARSE_JSON",
-    "PERCENTILE_CONT",
-    "POWER",
-    "RANGE",
-    "RANK",
-    "READ_GOOSE",
-    "READ_CSV",
-    "READ_ICEBERG",
-    "READ_JSONL",
-    "READ_PARQUET",
-    "READ_TSV",
-    "REGEXP_EXTRACT",
-    "REGEXP_LIKE",
-    "REGEXP_REPLACE",
-    "REPEAT",
-    "REPLACE",
-    "REVERSE",
-    "ROUND",
-    "ROW_NUMBER",
-    "RPAD",
-    "RTRIM",
-    "SAMPLE",
-    "SAMPLE_DATASETS",
-    "SAMPLE_QUERIES",
-    "SAMPLE_QUERY",
-    "SPLIT_PART",
-    "SQRT",
-    "STARTS_WITH",
-    "STDDEV_SAMP",
-    "STRFTIME",
-    "STRPOS",
-    "STRPTIME",
-    "STRING_AGG",
-    "SUBSTRING",
-    "SUM",
-    "TRIM",
-    "TRY_STRPTIME",
-    "UNHEX",
-    "UPPER",
-];
-
-const TABLE_FUNCTIONS: &[&str] = &[
-    "READ_PARQUET",
-    "READ_CSV",
-    "READ_JSON",
-    "READ_AVRO",
-    "READ_GOOSE",
-    "READ_ICEBERG",
-    "GENERATE_SERIES",
-    "RANGE",
-    "SAMPLE",
-    "SAMPLE_QUERIES",
-    "SAMPLE_DATASETS",
-];
-
-pub(crate) fn is_keyword(word: &str) -> bool {
-    KEYWORDS.iter().any(|kw| word.eq_ignore_ascii_case(kw))
-}
-
-pub(crate) fn is_function(word: &str) -> bool {
-    FUNCTIONS.iter().any(|f| word.eq_ignore_ascii_case(f))
-        || TABLE_FUNCTIONS.iter().any(|f| word.eq_ignore_ascii_case(f))
-}
+const MAX_PATH_COMPLETIONS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompletionKind {
@@ -258,281 +68,6 @@ pub struct Completion {
     /// True when this candidate opens a deeper completion level (namespace, directory,
     /// argument-taking command, or `.set` key).
     pub expandable: bool,
-}
-
-#[derive(Clone, Default, Debug)]
-pub struct CatalogSnapshot {
-    pub databases: Vec<String>,
-    pub tables: Vec<String>,
-    pub columns_by_table: BTreeMap<String, Vec<String>>,
-    pub column_types_by_table: BTreeMap<String, Vec<(String, String)>>,
-    pub all_columns: Vec<String>,
-    short_names: BTreeMap<String, String>,
-}
-
-impl CatalogSnapshot {
-    pub fn catalogs(&self) -> &[String] {
-        &self.databases
-    }
-
-    pub fn local(session: &goose_dataframe::Session) -> Self {
-        fn ident(part: &str) -> String {
-            if part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                part.to_owned()
-            } else {
-                format!("\"{}\"", part.replace('"', "\"\""))
-            }
-        }
-        let metadata = session.catalog_metadata();
-        let mut short_names = BTreeMap::new();
-        let mut entries = Vec::with_capacity(metadata.tables.len());
-        let mut typed = BTreeMap::new();
-        for (parts, schema) in metadata.tables {
-            let Some(leaf) = parts.last() else { continue };
-            let name = parts
-                .iter()
-                .map(|part| ident(part))
-                .collect::<Vec<_>>()
-                .join(".");
-            short_names.insert(name.clone(), ident(leaf));
-            let col_types: Vec<(String, String)> = schema
-                .fields
-                .iter()
-                .map(|f| {
-                    (
-                        f.name.clone(),
-                        goose_control::catalog::format_data_type(&f.data_type).to_ascii_lowercase(),
-                    )
-                })
-                .collect();
-            let col_names = schema.fields.into_iter().map(|f| f.name).collect();
-            typed.insert(name.clone(), col_types);
-            entries.push((name, col_names));
-        }
-        let mut snapshot = Self::new(metadata.databases, entries);
-        snapshot.column_types_by_table = typed;
-        snapshot.short_names = short_names;
-        snapshot
-    }
-
-    pub fn remote(view: &Value) -> Self {
-        let databases = view["catalogs"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(key, _)| key.clone())
-            .collect();
-        let mut tables: BTreeMap<_, _> = BTreeMap::new();
-        let mut typed: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        for entry in view["tables"].as_array().into_iter().flatten() {
-            let Some(name) = entry["name"].as_str().map(str::to_owned) else {
-                continue;
-            };
-            let mut cols = Vec::new();
-            let mut col_types = Vec::new();
-            for field in entry["schema_fields"].as_array().into_iter().flatten() {
-                if let Some(fname) = field["name"].as_str() {
-                    cols.push(fname.to_owned());
-                    let dtype = field["data_type"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    col_types.push((fname.to_owned(), dtype));
-                }
-            }
-            typed.insert(name.clone(), col_types);
-            tables.insert(name, cols);
-        }
-        let mut short_names = BTreeMap::new();
-        for name in view["catalogs"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(_, members)| members.as_array())
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if let std::collections::btree_map::Entry::Vacant(entry) = tables.entry(name.to_owned())
-            {
-                entry.insert(Vec::new());
-                short_names.insert(
-                    name.to_owned(),
-                    name.rsplit('.').next().unwrap_or(name).to_owned(),
-                );
-            }
-        }
-        let mut snapshot = Self::new(databases, tables);
-        snapshot.column_types_by_table = typed;
-        snapshot.short_names = short_names;
-        snapshot
-    }
-
-    fn table_completions(&self, prefix: &str) -> Vec<Completion> {
-        let mut namespaces: BTreeMap<String, (BTreeSet<String>, usize)> = BTreeMap::new();
-        let mut direct_tables: Vec<Completion> = Vec::new();
-
-        for name in &self.tables {
-            let (head, rest) = split_dotted_first(name);
-            if let Some(tail) = rest {
-                let entry = namespaces.entry(head.to_owned()).or_default();
-                entry.1 += 1;
-                let (child, deeper) = split_dotted_first(tail);
-                if deeper.is_some() {
-                    entry.0.insert(child.to_owned());
-                }
-            } else if starts(name, prefix) {
-                direct_tables.push(completion_with_detail(
-                    name.clone(),
-                    CompletionKind::Table,
-                    self.table_col_detail(name),
-                ));
-            }
-        }
-
-        let mut result: Vec<Completion> = Vec::new();
-        for (ns, (schemas, table_count)) in namespaces {
-            if starts(&ns, prefix) {
-                let detail = if !schemas.is_empty() {
-                    format!(
-                        "{} {}, {} {}",
-                        schemas.len(),
-                        plural(schemas.len(), "schema", "schemas"),
-                        table_count,
-                        plural(table_count, "table", "tables")
-                    )
-                } else {
-                    format!("{table_count} {}", plural(table_count, "table", "tables"))
-                };
-                result.push(Completion {
-                    display: format!("{ns}."),
-                    replacement: format!("{ns}."),
-                    kind: CompletionKind::Namespace,
-                    detail,
-                    expandable: true,
-                });
-            }
-        }
-        result.extend(direct_tables);
-
-        // When the user types a non-empty leaf prefix (e.g. `nat` -> `sample.tpch.nation`),
-        // keep direct leaf shortcuts accessible alongside top-level namespaces.
-        if !prefix.is_empty() {
-            for name in &self.tables {
-                if split_dotted_first(name).1.is_none() {
-                    continue;
-                }
-                let leaf = self.short_name(name);
-                if !starts(leaf, prefix) {
-                    continue;
-                }
-                // Local names retain their catalog and namespace even when the user
-                // searches by leaf. The suggested SQL must work in the active workspace.
-                let replacement = if self.short_names.contains_key(name) {
-                    name
-                } else {
-                    leaf
-                };
-                let col_detail = self.table_col_detail(name);
-                result.push(completion_with_detail(
-                    replacement.to_owned(),
-                    CompletionKind::Table,
-                    col_detail,
-                ));
-            }
-        }
-
-        result
-    }
-
-    fn table_col_detail(&self, name: &str) -> String {
-        self.column_types_by_table
-            .get(name)
-            .filter(|cols| !cols.is_empty())
-            .map(|cols| format!("{} cols", cols.len()))
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn column_type(&self, table: Option<&str>, col: &str) -> String {
-        if let Some(tbl) = table
-            && let Some(cols) = self.column_types_by_table.get(tbl)
-            && let Some((_, dtype)) = cols.iter().find(|(name, _)| name.eq_ignore_ascii_case(col))
-        {
-            return dtype.clone();
-        }
-        for cols in self.column_types_by_table.values() {
-            if let Some((_, dtype)) = cols.iter().find(|(name, _)| name.eq_ignore_ascii_case(col))
-                && !dtype.is_empty()
-            {
-                return dtype.clone();
-            }
-        }
-        String::new()
-    }
-
-    pub(crate) fn short_name<'a>(&'a self, name: &'a str) -> &'a str {
-        self.short_names
-            .get(name)
-            .map(String::as_str)
-            .unwrap_or_else(|| name.rsplit_once('.').map_or(name, |(_, short)| short))
-    }
-
-    pub fn new(
-        databases: Vec<String>,
-        entries: impl IntoIterator<Item = (String, Vec<String>)>,
-    ) -> Self {
-        let columns_by_table: BTreeMap<_, _> = entries.into_iter().collect();
-        let tables: Vec<String> = columns_by_table.keys().cloned().collect();
-        let column_types_by_table: BTreeMap<String, Vec<(String, String)>> = columns_by_table
-            .iter()
-            .map(|(table, cols)| {
-                (
-                    table.clone(),
-                    cols.iter().map(|c| (c.clone(), String::new())).collect(),
-                )
-            })
-            .collect();
-        let all_columns: BTreeSet<_> = columns_by_table.values().flatten().cloned().collect();
-        Self {
-            databases,
-            tables,
-            columns_by_table,
-            column_types_by_table,
-            all_columns: all_columns.into_iter().collect(),
-            short_names: BTreeMap::new(),
-        }
-    }
-}
-
-#[cfg(feature = "test-utils")]
-pub struct GooseReplHelper<'a> {
-    pub(super) pending: std::rc::Rc<std::cell::RefCell<String>>,
-    catalog: Box<dyn Fn() -> CatalogSnapshot + 'a>,
-    pub(super) color: bool,
-}
-
-#[cfg(feature = "test-utils")]
-impl<'a> GooseReplHelper<'a> {
-    pub fn new(catalog: impl Fn() -> CatalogSnapshot + 'a, color: bool) -> Self {
-        Self::with_pending(
-            catalog,
-            color,
-            std::rc::Rc::new(std::cell::RefCell::new(String::new())),
-        )
-    }
-
-    pub fn with_pending(
-        catalog: impl Fn() -> CatalogSnapshot + 'a,
-        color: bool,
-        pending: std::rc::Rc<std::cell::RefCell<String>>,
-    ) -> Self {
-        Self {
-            catalog: Box::new(catalog),
-            pending,
-            color,
-        }
-    }
 }
 
 /// Extract `(referenced_tables, alias_or_table_lowercase -> canonical_table_name)` from
@@ -610,7 +145,7 @@ fn contains_ci(candidate: &str, needle: &str) -> bool {
             .contains(&needle.to_ascii_lowercase())
 }
 
-pub(crate) fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, Vec<Completion>) {
+pub fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, Vec<Completion>) {
     let trimmed = before.trim_start();
     let leading = before.len() - trimmed.len();
     if !trimmed.contains('\n') && trimmed.starts_with(['.', '\\']) {
@@ -758,7 +293,7 @@ pub(crate) fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, V
             complete_qualified(qualifier, tail, catalog, &aliases, true),
         );
     }
-    if previous.eq_ignore_ascii_case("USE") || previous.eq_ignore_ascii_case("UNMOUNT") {
+    if previous.eq_ignore_ascii_case("UNMOUNT") {
         return (
             start,
             matches(
@@ -853,74 +388,6 @@ pub(crate) fn complete_sql(before: &str, catalog: &CatalogSnapshot) -> (usize, V
     (start, result)
 }
 
-#[cfg(feature = "test-utils")]
-impl GooseReplHelper<'_> {
-    pub fn complete_line(&self, current: &str) -> (usize, Vec<Completion>) {
-        let pending = self.pending.borrow();
-        if pending.is_empty() {
-            self.candidates(current)
-        } else {
-            let mut full = String::with_capacity(pending.len() + current.len());
-            full.push_str(&pending);
-            full.push_str(current);
-            let (start, items) = self.candidates(&full);
-            let rel = start.saturating_sub(pending.len()).min(current.len());
-            (rel, items)
-        }
-    }
-
-    pub fn candidates(&self, before: &str) -> (usize, Vec<Completion>) {
-        let catalog = (self.catalog)();
-        complete_sql(before, &catalog)
-    }
-
-    pub fn highlight<'l>(&self, line: &'l str, pos: usize) -> Cow<'l, str> {
-        if !self.color || line.is_empty() {
-            return Cow::Borrowed(line);
-        }
-        if line.trim_start().starts_with(['.', '\\']) {
-            let start = line.len() - line.trim_start().len();
-            let end = line[start..]
-                .find(char::is_whitespace)
-                .map_or(line.len(), |n| start + n);
-            return Cow::Owned(format!(
-                "{}\x1b[36m{}\x1b[0m{}",
-                &line[..start],
-                &line[start..end],
-                &line[end..]
-            ));
-        }
-        let brackets = bracket_pair(line, pos);
-        let mut out = String::with_capacity(line.len());
-        for (start, end, token) in tokens(line) {
-            let text = &line[start..end];
-            let style = match token {
-                Token::Word
-                    if KEYWORDS
-                        .iter()
-                        .chain(FUNCTIONS)
-                        .any(|word| text.eq_ignore_ascii_case(word)) =>
-                {
-                    "\x1b[36m"
-                }
-                Token::Number => "\x1b[33m",
-                Token::String | Token::OpenString => "\x1b[32m",
-                Token::Comment => "\x1b[2m",
-                Token::Other if brackets.is_some_and(|(a, b)| start == a || start == b) => {
-                    "\x1b[1;34m"
-                }
-                _ => "",
-            };
-            out.push_str(style);
-            out.push_str(text);
-            if !style.is_empty() {
-                out.push_str("\x1b[0m");
-            }
-        }
-        Cow::Owned(out)
-    }
-}
-
 fn completion(replacement: String, kind: CompletionKind) -> Completion {
     let detail = match kind {
         CompletionKind::Command => registry::description(&replacement)
@@ -974,7 +441,11 @@ fn complete_catalog_target(prefix: &str, catalog: &CatalogSnapshot) -> Vec<Compl
     items
 }
 
-fn completion_with_detail(replacement: String, kind: CompletionKind, detail: String) -> Completion {
+pub(super) fn completion_with_detail(
+    replacement: String,
+    kind: CompletionKind,
+    detail: String,
+) -> Completion {
     Completion {
         display: replacement.clone(),
         replacement,
@@ -1075,22 +546,7 @@ fn complete_qualified(
     items
 }
 
-fn split_dotted_first(name: &str) -> (&str, Option<&str>) {
-    let mut in_quotes = false;
-    let bytes = name.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => in_quotes = !in_quotes,
-            b'.' if !in_quotes => return (&name[..i], Some(&name[i + 1..])),
-            _ => {}
-        }
-        i += 1;
-    }
-    (name, None)
-}
-
-fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
+pub(super) fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
     if count == 1 { singular } else { plural }
 }
 
@@ -1173,7 +629,7 @@ pub(crate) fn completion_scope(before: &str) -> String {
     String::new()
 }
 
-fn starts(value: &str, prefix: &str) -> bool {
+pub(super) fn starts(value: &str, prefix: &str) -> bool {
     value
         .get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
@@ -1211,8 +667,6 @@ fn matches<'a>(
     items
 }
 
-const MAX_PATH_COMPLETIONS: usize = 256;
-
 fn paths(prefix: &str, quote: Option<char>) -> Vec<Completion> {
     let (directory, name) = prefix
         .rsplit_once('/')
@@ -1220,12 +674,12 @@ fn paths(prefix: &str, quote: Option<char>) -> Vec<Completion> {
     let folder = if directory.is_empty() {
         std::path::PathBuf::from(".")
     } else {
-        registry::resolve_path(&registry::unescape_path(directory, quote))
+        resolve_path(&unescape_path(directory, quote))
     };
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
-    let name = registry::unescape_path(name, quote);
+    let name = unescape_path(name, quote);
     let mut result = Vec::new();
     for entry in entries.flatten() {
         let Ok(filename) = entry.file_name().into_string() else {
@@ -1283,115 +737,4 @@ fn open_string(input: &str) -> Option<usize> {
         (end == input.len() && token == Token::OpenString && input[start..].starts_with('\''))
             .then_some(start + 1)
     })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Token {
-    Word,
-    Number,
-    String,
-    OpenString,
-    Comment,
-    Other,
-}
-
-pub(crate) fn tokens(input: &str) -> impl Iterator<Item = (usize, usize, Token)> + '_ {
-    let mut pos = 0;
-    std::iter::from_fn(move || {
-        let start = pos;
-        let rest = input.get(pos..)?.as_bytes();
-        let first = *rest.first()?;
-        let (len, token) = if rest.starts_with(b"--") {
-            (
-                rest.iter()
-                    .position(|&b| matches!(b, b'\n' | b'\r'))
-                    .unwrap_or(rest.len()),
-                Token::Comment,
-            )
-        } else if rest.starts_with(b"/*") {
-            let mut depth = 1;
-            let mut i = 2;
-            while i + 1 < rest.len() && depth > 0 {
-                match &rest[i..i + 2] {
-                    b"/*" => {
-                        depth += 1;
-                        i += 2;
-                    }
-                    b"*/" => {
-                        depth -= 1;
-                        i += 2;
-                    }
-                    _ => i += 1,
-                }
-            }
-            (if depth == 0 { i } else { rest.len() }, Token::Comment)
-        } else if matches!(first, b'\'' | b'"' | b'`') {
-            let mut i = 1;
-            let mut token = Token::OpenString;
-            while i < rest.len() {
-                if rest[i] == first {
-                    if rest.get(i + 1) == Some(&first) {
-                        i += 2;
-                        continue;
-                    }
-                    token = Token::String;
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            (i, token)
-        } else if first.is_ascii_digit() {
-            (
-                rest.iter()
-                    .take_while(|b| b.is_ascii_digit() || **b == b'.')
-                    .count(),
-                Token::Number,
-            )
-        } else if input[pos..].starts_with(|ch: char| ch.is_alphanumeric() || ch == '_') {
-            let end = input[pos..].find(|ch: char| !ch.is_alphanumeric() && ch != '_');
-            (end.unwrap_or(rest.len()), Token::Word)
-        } else {
-            (input[pos..].chars().next()?.len_utf8(), Token::Other)
-        };
-        pos += len;
-        Some((start, pos, token))
-    })
-}
-
-pub fn first_sql_word(input: &str) -> Option<&str> {
-    let (start, end, token) = tokens(input).find(|&(start, end, token)| {
-        token != Token::Comment && !input[start..end].trim().is_empty()
-    })?;
-    (token == Token::Word).then(|| &input[start..end])
-}
-
-pub(crate) fn bracket_pair(line: &str, cursor: usize) -> Option<(usize, usize)> {
-    let brackets = b"()[]{}";
-    let focus = [Some(cursor), cursor.checked_sub(1)]
-        .into_iter()
-        .flatten()
-        .find(|&pos| {
-            line.as_bytes()
-                .get(pos)
-                .is_some_and(|b| brackets.contains(b))
-        })?;
-    let mut stack = Vec::new();
-    for (start, end, token) in tokens(line) {
-        if token != Token::Other || end != start + 1 {
-            continue;
-        }
-        let byte = line.as_bytes()[start];
-        if let Some(kind) = brackets.iter().position(|b| *b == byte) {
-            if kind % 2 == 0 {
-                stack.push((kind, start));
-            } else if let Some((open, at)) = stack.pop()
-                && kind == open + 1
-                && (at == focus || start == focus)
-            {
-                return Some((at, start));
-            }
-        }
-    }
-    None
 }
