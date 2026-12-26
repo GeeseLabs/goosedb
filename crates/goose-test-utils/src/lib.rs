@@ -27,7 +27,10 @@ pub mod oracle;
 pub mod slt;
 
 pub use comparison::Comparison;
+pub use comparison::QueryOutcome;
+pub use comparison::REFINEMENT_ERROR_QUERIES;
 pub use comparison::ResultPolicy;
+pub use comparison::check_refines;
 pub use data_gen::TpchPaths;
 pub use data_gen::lineitem_schema;
 pub use data_gen::register_tpch_memory;
@@ -49,3 +52,19 @@ pub use slt::run_slt_str;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod test_utils;
+
+#[cfg(feature = "test-utils")]
+pub trait FixtureOutcomeExt {
+    fn execute_outcome(&self) -> QueryOutcome;
+}
+
+#[cfg(feature = "test-utils")]
+impl FixtureOutcomeExt for sql_fixture::FixtureQuery<'_> {
+    fn execute_outcome(&self) -> QueryOutcome {
+        let batches = self.collect().map_err(|e| (e.code, format!("{e:?}")))?;
+        Ok(
+            fixtures::concat_batches_to_rows(std::sync::Arc::new(self.schema()), &batches)
+                .expect("batches match fixture query schema"),
+        )
+    }
+}

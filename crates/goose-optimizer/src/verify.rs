@@ -190,6 +190,20 @@ pub fn verify_plan(plan: &LogicalPlan, phase: Phase) -> Result<VerifyReport, Pla
     plan.verify_with(phase, &RegistryTypeOracle)
 }
 
+/// Check the rewritten plan before comparing its output with the previous contract.
+/// A tighter NOT NULL declaration must first pass the plan's own schema derivation.
+pub fn verify_plan_invariants(
+    before: Option<&LogicalPlan>,
+    after: &LogicalPlan,
+    phase: Phase,
+) -> Result<(), PlanVerifyError> {
+    verify_plan(after, phase)?;
+    if let Some(before) = before {
+        after.verify_output_schema(&before.schema_ref())?;
+    }
+    Ok(())
+}
+
 /// A canonical-form invariant violation detected by [`verify_canonical`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalError {
@@ -278,7 +292,7 @@ pub(crate) struct RuleChecks {
 impl RuleChecks {
     #[cfg(feature = "test-utils")]
     pub(crate) fn for_input(plan: &LogicalPlan) -> Self {
-        Self::for_input_with_mode(plan, cfg!(debug_assertions))
+        Self::for_input_with_mode(plan, crate::verify_each_default())
     }
 
     pub(crate) fn for_input_with_mode(plan: &LogicalPlan, verify_each: bool) -> Self {
@@ -310,7 +324,7 @@ impl RuleChecks {
             return Ok(());
         }
         if let Some(before) = before.filter(|_| changed)
-            && let Err(error) = verify_plan(after, Phase::Bound)
+            && let Err(error) = verify_plan_invariants(Some(&before), after, Phase::Bound)
         {
             return Err(IrError::invalid_plan(format!(
                 "Optimizer rule {rule} produced an invalid plan: {error}\n\

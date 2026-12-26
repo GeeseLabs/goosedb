@@ -268,6 +268,13 @@ pub struct VerifyReport {
 }
 
 impl LogicalPlan {
+    /// Checks that this plan can supply the expected output types and NOT NULL guarantees.
+    pub fn verify_output_schema(&self, expected: &Schema) -> Result<(), PlanVerifyError> {
+        Verifier::new(Phase::Bound, None).scoped(format!("{} output", label(self)), |v| {
+            v.same_schema(expected, &self.schema_ref())
+        })
+    }
+
     /// Checks the structural invariants of this plan for `phase`.
     pub fn verify(&self, phase: Phase) -> Result<(), PlanVerifyError> {
         Verifier::new(phase, None).run(self).map(|_| ())
@@ -294,6 +301,8 @@ struct Verifier<'a> {
     pending: Vec<u64>,
     /// Lexical scopes for outer references, innermost last.
     outer: Vec<Schema>,
+    /// Inputs before grouping, keyed by lexical query level for outer aggregate arguments.
+    group_inputs: Vec<(usize, Schema)>,
     /// Left inputs of enclosing joins, visible to a lateral right input. Innermost last.
     lateral: Vec<Schema>,
     report: VerifyReport,
@@ -349,6 +358,7 @@ impl<'a> Verifier<'a> {
             ctes: Vec::new(),
             pending: Vec::new(),
             outer: Vec::new(),
+            group_inputs: Vec::new(),
             lateral: Vec::new(),
             report: VerifyReport::default(),
         }
@@ -435,6 +445,30 @@ impl<'a> Verifier<'a> {
     }
 
     fn node(&mut self, plan: &LogicalPlan) -> Check {
+        // A SELECT or HAVING subquery can aggregate a column from before GROUP BY.
+        let input = match plan {
+            LogicalPlan::Project { input, exprs, .. }
+                if exprs.iter().any(Expr::contains_subquery) =>
+            {
+                input
+            }
+            LogicalPlan::Filter { input, predicate } if predicate.contains_subquery() => input,
+            _ => return self.check_node(plan),
+        };
+        let mut source = input.as_ref();
+        while let LogicalPlan::Filter { input, .. } | LogicalPlan::Window { input, .. } = source {
+            source = input;
+        }
+        let LogicalPlan::Aggregate { input, .. } = source else {
+            return self.check_node(plan);
+        };
+        self.group_inputs.push((self.outer.len(), input.schema()));
+        let result = self.check_node(plan);
+        self.group_inputs.pop();
+        result
+    }
+
+    fn check_node(&mut self, plan: &LogicalPlan) -> Check {
         match plan {
             LogicalPlan::TableScan(spec) => {
                 if let Err(e) = spec.try_projected_schema() {
@@ -843,12 +877,17 @@ impl<'a> Verifier<'a> {
         })
     }
 
-    #[stacksafe::stacksafe]
     fn expr(&mut self, expr: &Expr, schema: &Schema) -> Check {
+        self.expr_in(expr, schema, false)
+    }
+
+    #[stacksafe::stacksafe]
+    fn expr_in(&mut self, expr: &Expr, schema: &Schema, aggregate_arg: bool) -> Check {
         if let Some(construct) = self.binder_only(expr) {
             return self.fail(VerifyErrorKind::BinderOnly { construct });
         }
-        expr.try_for_each_child(|child| self.expr(child, schema))?;
+        let aggregate_arg = aggregate_arg || matches!(expr, Expr::Aggregate { .. });
+        expr.try_for_each_child(|child| self.expr_in(child, schema, aggregate_arg))?;
         match expr {
             Expr::Column {
                 id,
@@ -909,10 +948,18 @@ impl<'a> Verifier<'a> {
                             resolved,
                         })
                     }
-                    None => {
+                    None if aggregate_arg
+                        && self.group_inputs.iter().any(|(level, input)| {
+                            *level == self.outer.len() - depth
+                                && input
+                                    .resolve_column(*id, qualifier.as_deref(), name)
+                                    .is_some_and(|i| input.field(i).data_type == *data_type)
+                        }) =>
+                    {
                         self.note_correlated(&column);
                         Ok(())
                     }
+                    None => self.fail(VerifyErrorKind::UnresolvedColumn { column }),
                 }
             }
             Expr::ScalarSubquery(subquery)

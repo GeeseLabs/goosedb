@@ -29,4 +29,5 @@ pub mod variant;
 pub mod wire;
 
 pub use mutate::Mutator;
+pub use mutate::malformed;
 pub use mutate::smoke;

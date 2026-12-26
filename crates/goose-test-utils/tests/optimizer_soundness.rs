@@ -16,12 +16,7 @@
 //!
 //! Every query runs through the full engine (rewrite, physical planning and
 //! execution) with one and four drivers and is compared against the row
-//! interpreter on the unoptimized bound plan. The interpreter evaluates both
-//! operands of `AND` and `OR`, while the engine skips the right operand once the
-//! left one decides the result, so short-circuit cases compare against an
-//! equivalent reference query instead.
-
-use std::sync::Arc;
+//! interpreter on the unoptimized bound plan.
 
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
@@ -30,10 +25,13 @@ use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_test_utils::FixtureOutcomeExt;
+use goose_test_utils::QueryOutcome;
+use goose_test_utils::REFINEMENT_ERROR_QUERIES;
+use goose_test_utils::check_refines;
 use goose_test_utils::eval_oracle;
-use goose_test_utils::fixtures::concat_batches_to_rows;
-use goose_test_utils::fixtures::normalize_for_plan;
 use goose_test_utils::fixtures::normalize_rows;
+use goose_test_utils::fixtures::plan_is_ordered;
 use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::sql_fixture::SqlFixture;
 
@@ -41,24 +39,6 @@ use goose_test_utils::sql_fixture::SqlFixture;
 const DAY_MICROS: i64 = 86_400_000_000;
 /// 2024-01-01 as days since the Unix epoch.
 const JAN_1_2024: i32 = 19_723;
-
-#[derive(Debug, PartialEq)]
-enum Outcome {
-    Rows(Vec<Vec<String>>),
-    Error(ErrorCode, String),
-}
-
-impl Outcome {
-    /// Rows must match exactly and errors must share an error code, so an
-    /// internal planning failure cannot stand in for the expected SQL error.
-    fn same_kind(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Outcome::Rows(a), Outcome::Rows(b)) => a == b,
-            (Outcome::Error(a, _), Outcome::Error(b, _)) => a == b,
-            _ => false,
-        }
-    }
-}
 
 struct Suite {
     contexts: Vec<SessionContext>,
@@ -235,46 +215,27 @@ impl Suite {
         }
     }
 
-    fn oracle(&self, sql: &str, sorted: bool) -> Outcome {
+    fn oracle(&self, sql: &str) -> QueryOutcome {
         let ctx = &self.contexts[0];
         let query = ctx
             .fixture_query(sql)
             .unwrap_or_else(|error| panic!("binding failed for {sql}: {error:?}"));
-        let plan = query.logical_plan();
-        match eval_oracle(plan, ctx) {
-            Ok(rows) if sorted => Outcome::Rows(normalize_rows(rows)),
-            Ok(rows) => Outcome::Rows(normalize_for_plan(plan, rows)),
-            Err(error) => Outcome::Error(error.code, format!("{error:?}")),
-        }
+        eval_oracle(query.logical_plan(), ctx).map_err(|e| (e.code, format!("{e:?}")))
     }
 
-    fn engine(ctx: &SessionContext, sql: &str, sorted: bool) -> Outcome {
-        let query = ctx
-            .fixture_query(sql)
-            .unwrap_or_else(|error| panic!("binding failed for {sql}: {error:?}"));
-        let batches = match query.collect() {
-            Ok(batches) => batches,
-            Err(error) => return Outcome::Error(error.code, format!("{error:?}")),
-        };
-        let rows = concat_batches_to_rows(Arc::new(query.schema()), &batches).unwrap();
-        if sorted {
-            Outcome::Rows(normalize_rows(rows))
-        } else {
-            Outcome::Rows(normalize_for_plan(query.logical_plan(), rows))
-        }
-    }
-
-    fn compare(&mut self, sql: &str, expected: &Outcome, sorted: bool) {
+    fn compare(&mut self, sql: &str, expected: &QueryOutcome, sorted: bool) {
         self.checked += 1;
         for ctx in &self.contexts {
-            let actual = Self::engine(ctx, sql, sorted);
-            if !actual.same_kind(expected) {
+            let query = ctx.fixture_query(sql).unwrap();
+            let ordered = !sorted && plan_is_ordered(query.logical_plan());
+            let actual = query.execute_outcome();
+            if let Err(error) = check_refines(expected, &actual, ordered) {
                 let plan = ctx
                     .fixture_query(sql)
                     .and_then(|q| q.optimized_plan())
                     .map_or_else(|e| format!("{e:?}"), |p| p.to_string());
                 self.failures.push(format!(
-                    "{} drivers: {sql}\n  expected: {expected:?}\n  actual:   {actual:?}\n  optimized plan:\n{plan}",
+                    "{} drivers: {sql}\n  {error}\n  optimized plan:\n{plan}",
                     ctx.config().num_drivers
                 ));
                 return;
@@ -284,20 +245,20 @@ impl Suite {
 
     /// Compares the engine with the interpreter on the same query.
     fn same(&mut self, sql: &str) {
-        let expected = self.oracle(sql, false);
+        let expected = self.oracle(sql);
         self.compare(sql, &expected, false);
     }
 
     fn succeeds(&mut self, sql: &str) {
-        let expected = self.oracle(sql, false);
-        assert!(matches!(expected, Outcome::Rows(_)), "{sql}: {expected:?}");
+        let expected = self.oracle(sql);
+        assert!(expected.is_ok(), "{sql}: {expected:?}");
         self.compare(sql, &expected, false);
     }
 
     /// Compares the engine on `sql` with the interpreter on an equivalent
     /// `reference` query whose evaluation does not depend on short-circuiting.
     fn equiv(&mut self, sql: &str, reference: &str) {
-        let expected = self.oracle(reference, true);
+        let expected = self.oracle(reference);
         self.compare(sql, &expected, true);
     }
 
@@ -306,10 +267,13 @@ impl Suite {
     fn one_of(&mut self, sql: &str, allowed: &[&[&str]]) {
         self.checked += 1;
         for ctx in &self.contexts {
-            let actual = Self::engine(ctx, sql, true);
+            let actual = ctx
+                .fixture_query(sql)
+                .unwrap()
+                .execute_outcome()
+                .map(normalize_rows);
             let matches = |rows: &&[&str]| {
-                actual
-                    == Outcome::Rows(rows.iter().map(|value| vec![(*value).to_owned()]).collect())
+                actual == Ok(rows.iter().map(|value| vec![(*value).to_owned()]).collect())
             };
             if !allowed.iter().any(matches) {
                 self.failures.push(format!(
@@ -323,9 +287,9 @@ impl Suite {
 
     /// Requires the engine to fail on `sql`, as the interpreter does.
     fn fails(&mut self, sql: &str) {
-        let expected = self.oracle(sql, false);
+        let expected = self.oracle(sql);
         assert!(
-            matches!(expected, Outcome::Error(..)),
+            expected.is_err(),
             "the interpreter should reject {sql}, got {expected:?}"
         );
         self.compare(sql, &expected, false);
@@ -902,4 +866,49 @@ fn equivalences_respect_types_and_join_boundaries() {
          GROUP BY l.k ORDER BY l.k NULLS LAST LIMIT 3) q",
     );
     s.finish(30);
+}
+
+#[test]
+fn deterministic_errors_and_unknown_guards() {
+    let mut suite = Suite::new();
+    for &(sql, code) in REFINEMENT_ERROR_QUERIES {
+        let expected = suite.oracle(sql);
+        let (actual, message) = expected.as_ref().unwrap_err();
+        assert_eq!(*actual, code, "{sql}: {message}");
+        if code == ErrorCode::InvalidSql {
+            assert!(message.contains("Scalar subquery returned more than one row"));
+            assert!(
+                check_refines(&expected, &Err((code, "planning failed".into())), false).is_err()
+            );
+        }
+        assert!(check_refines(&expected, &Ok(vec![]), false).is_err());
+        assert!(
+            check_refines(&expected, &Err((ErrorCode::Internal, String::new())), false).is_err()
+        );
+        suite.compare(sql, &expected, false);
+    }
+    suite.succeeds("SELECT FALSE AND 1 DIV x = 1 FROM (VALUES (0)) t(x)");
+    suite.finish(REFINEMENT_ERROR_QUERIES.len() + 1);
+}
+
+#[test]
+fn refinement_preserves_typed_rows_and_multiplicity() {
+    let rows = |a, b| Ok(vec![vec![a], vec![b]]);
+    let nan = float(Some(f64::NAN));
+    let negative = float(Some(-0.0));
+    let expected = rows(nan.clone(), negative.clone());
+    let swapped = rows(negative.clone(), nan.clone());
+    check_refines(&expected, &swapped, false).unwrap();
+    assert!(check_refines(&expected, &swapped, true).is_err());
+    for other in [nan.clone(), float(Some(0.0)), int(Some(0)), float(None)] {
+        assert!(check_refines(&expected, &rows(nan.clone(), other), false).is_err());
+    }
+    assert!(
+        check_refines(
+            &rows(int(None), int(None)),
+            &rows(float(None), float(None)),
+            false
+        )
+        .is_err()
+    );
 }

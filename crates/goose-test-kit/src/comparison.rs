@@ -31,6 +31,7 @@ use std::fmt;
 use std::fmt::Write as _;
 
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::types::canonical_f64_bits;
@@ -282,6 +283,67 @@ fn batches_schema(batches: &[RowVector]) -> Result<Option<Schema>, TestKitError>
     Ok(Some(first.schema.as_ref().clone()))
 }
 
+/// Raw results before text formatting or SQL float normalization.
+pub type QueryOutcome = Result<Vec<Vec<ScalarValue>>, (ErrorCode, String)>;
+
+/// Deterministic runtime-error queries used to verify optimizer and physical refinement.
+pub const REFINEMENT_ERROR_QUERIES: &[(&str, ErrorCode)] = &[
+    (
+        "SELECT (SELECT x FROM (VALUES (1),(2)) t(x))",
+        ErrorCode::InvalidSql,
+    ),
+    (
+        "SELECT 1 DIV x FROM (VALUES (0),(1)) t(x) JOIN (VALUES (0),(2)) u(y) ON x = y",
+        ErrorCode::DivisionByZero,
+    ),
+    (
+        "SELECT SUM(x) FROM (VALUES (9223372036854775807),(1)) t(x)",
+        ErrorCode::Overflow,
+    ),
+    (
+        "SELECT SUM(CAST(x AS DECIMAL(38,0))) FROM (VALUES ('99999999999999999999999999999999999999'),('1')) t(x)",
+        ErrorCode::Overflow,
+    ),
+    (
+        "SELECT CAST(x AS BIGINT) FROM (VALUES ('bad')) t(x)",
+        ErrorCode::TypeMismatch,
+    ),
+    (
+        "SELECT NULL AND 1 DIV x = 1 FROM (VALUES (0)) t(x)",
+        ErrorCode::DivisionByZero,
+    ),
+];
+
+/// Require the same typed rows (including float bits) or the same runtime failure.
+pub fn check_refines(
+    reference: &QueryOutcome,
+    alternative: &QueryOutcome,
+    ordered: bool,
+) -> Result<(), TestKitError> {
+    // Scalar cardinality violations share InvalidSql with planning errors.
+    let cardinality =
+        |message: &str| message.contains("Scalar subquery returned more than one row");
+    match (reference, alternative) {
+        (Ok(expected), Ok(actual)) => {
+            let order = if ordered {
+                RowOrder::Ordered
+            } else {
+                RowOrder::Unordered
+            };
+            compare_rows(expected, actual, &ResultPolicy::new(order).bitwise())
+        }
+        (Err((code, message)), Err((other, detail)))
+            if code == other
+                && (*code != ErrorCode::InvalidSql
+                    || cardinality(message) == cardinality(detail)) =>
+        {
+            Ok(())
+        }
+        _ => Err(TestKitError::internal(format!(
+            "execution outcome changed: expected {reference:?}, got {alternative:?}"
+        ))),
+    }
+}
 /// Compares two typed row sets under `policy`.
 pub fn compare_rows(
     expected: &[Vec<ScalarValue>],
@@ -374,7 +436,8 @@ pub fn compare_values(
     identity: FloatIdentity,
 ) -> Result<(), TestKitError> {
     match (expected.is_null(), actual.is_null()) {
-        (true, true) => return Ok(()),
+        (true, true) if identity == FloatIdentity::Sql => return Ok(()),
+        (true, true) => {}
         (false, false) => {}
         _ => {
             return Err(TestKitError::internal(format!(
@@ -391,6 +454,9 @@ pub fn compare_values(
             describe(expected),
             describe(actual)
         )));
+    }
+    if expected.is_null() {
+        return Ok(());
     }
     let outcome = match (expected, actual) {
         (ScalarValue::Float64(e), ScalarValue::Float64(a)) => {
@@ -581,7 +647,8 @@ fn render_sides(expected: &[Vec<ScalarValue>], actual: &[Vec<ScalarValue>]) -> S
 /// value or by bit pattern, matching the equality the comparison applies.
 fn exact_order(a: &ScalarValue, b: &ScalarValue, identity: FloatIdentity) -> Ordering {
     match (a.is_null(), b.is_null()) {
-        (true, true) => return Ordering::Equal,
+        (true, true) if identity == FloatIdentity::Sql => return Ordering::Equal,
+        (true, true) => {}
         (true, false) => return Ordering::Less,
         (false, true) => return Ordering::Greater,
         (false, false) => {}

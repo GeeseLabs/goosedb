@@ -156,3 +156,56 @@ pub fn smoke(seed: u64, iterations: usize, corpus: &[Vec<u8>], mut fuzz_once: im
         run(corpus.len() + case, &input);
     }
 }
+
+/// Exercise every prefix and boundary offset, then combine edits with a fixed xorshift64* stream.
+/// Arbitrary edits can be valid. Only a bomb at a known length field must be rejected.
+pub fn malformed(seed: &[u8], scale: usize, decode: impl Fn(&[u8]) -> bool) {
+    let edits: &[&[u8]] = &[
+        &[0],
+        &[0x7f],
+        &[0x80],
+        &[0xff],
+        &[0x80; 9],
+        &[0xff; 10],
+        &u16::MAX.to_le_bytes(),
+        &i32::MAX.to_le_bytes(),
+        &u32::MAX.to_le_bytes(),
+        &u64::MAX.to_le_bytes(),
+    ];
+    let run = |input: &[u8]| {
+        if catch_unwind(AssertUnwindSafe(|| decode(input))).is_err() {
+            panic!("decoder panicked on {input:02x?}");
+        }
+    };
+    let mut data = seed.to_vec();
+    for offset in 0..=seed.len() {
+        run(&seed[..offset]);
+        for &edit in edits {
+            // Extend short tails so even eight-byte scalar seeds see ten-byte chains.
+            let end = offset + edit.len();
+            data.resize(end.max(seed.len()), 0);
+            data[offset..end].copy_from_slice(edit);
+            run(&data);
+            data.truncate(seed.len());
+            data.copy_from_slice(seed);
+        }
+    }
+    let mut state = 0x600d_f00d_5eed_1234_u64;
+    let mut next = |n: usize| {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        (state.wrapping_mul(0x2545_f491_4f6c_dd1d) % n as u64) as usize
+    };
+    for _ in 0..scale.saturating_mul(32) {
+        data.copy_from_slice(seed);
+        for _ in 0..2 {
+            let edit = edits[next(edits.len())];
+            if edit.len() <= seed.len() {
+                let at = next(seed.len() + 1 - edit.len());
+                data[at..at + edit.len()].copy_from_slice(edit);
+            }
+        }
+        run(&data);
+    }
+}
