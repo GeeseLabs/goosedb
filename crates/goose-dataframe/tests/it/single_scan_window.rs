@@ -24,8 +24,7 @@ use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::parse_date32;
-
-use crate::common::make_batch;
+use goose_test_kit::fixtures::row_batch;
 
 const CAST_BOUND: &str = "CAST('2000-04-26' AS DATE)";
 const LITERAL_BOUND: &str = "DATE '2000-04-26'";
@@ -78,7 +77,7 @@ fn context(config: &ExecutionConfig) -> SessionContext {
         Field::new("i_item_sk", DataType::Int64, false),
         Field::new("i_manufact_id", DataType::Int64, false),
     ]);
-    let batch = make_batch(&items, vec![int(&[1, 2, 3]), int(&[977, 350, 1])]);
+    let batch = row_batch(&items, &[int(&[1, 2, 3]), int(&[977, 350, 1])]);
     ctx.register_memory("item", items, vec![batch]);
 
     let days = Schema::new(vec![
@@ -88,7 +87,7 @@ fn context(config: &ExecutionConfig) -> SessionContext {
     let dates = ["2000-01-26", "2000-01-27", "2000-04-26", "2000-04-27"]
         .map(|day| ScalarValue::Date32(parse_date32(day).unwrap()))
         .to_vec();
-    let batch = make_batch(&days, vec![int(&[1, 2, 3, 4]), dates]);
+    let batch = row_batch(&days, &[int(&[1, 2, 3, 4]), dates]);
     ctx.register_memory("date_dim", days, vec![batch]);
 
     // (day, item, discount in cents)
@@ -111,9 +110,9 @@ fn context(config: &ExecutionConfig) -> SessionContext {
             Field::new(format!("{prefix}_item_sk"), DataType::Int64, false),
             Field::new(format!("{prefix}_ext_discount_amt"), money.clone(), true),
         ]);
-        let batch = make_batch(
+        let batch = row_batch(
             &schema,
-            vec![
+            &[
                 int(&sales.map(|(day, ..)| day)),
                 int(&sales.map(|(_, item, _)| item)),
                 sales

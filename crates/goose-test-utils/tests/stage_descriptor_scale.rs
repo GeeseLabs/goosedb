@@ -15,9 +15,6 @@
 //! A `.goose` stage request stays small however many stripes the table holds, and the workers
 //! of a stage share one plan and one scan descriptor.
 
-#[path = "common/rows.rs"]
-mod rows;
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -42,7 +39,7 @@ use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_ir::lit;
-use rows::make_batch;
+use goose_test_utils::fixtures::row_batch;
 
 const STRIPE_ROWS: i64 = 4;
 const WORKERS: usize = 20;
@@ -86,7 +83,7 @@ fn write_table(path: &Path, first_id: i64, stripes: i64) {
                 .collect(),
         );
         columns.extend((0..13).map(|m| ints(&|i| (i * 31 + m) % 1_009)));
-        writer.write_batch(&make_batch(&schema, columns)).unwrap();
+        writer.write_batch(&row_batch(&schema, &columns)).unwrap();
     }
     writer.finish().unwrap();
 }

@@ -21,7 +21,7 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-pub use goose_test_utils::fixtures::TestDir;
+pub use goose_test_kit::fixtures::TestDir;
 
 pub use crate::rows::make_batch;
 

@@ -45,6 +45,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::col;
+use goose_test_kit::fixtures::row_batch;
 use goose_vector::CustomMorsel;
 use goose_vector::IoError;
 use goose_vector::IoMorsel;
@@ -53,8 +54,6 @@ use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::ScanPlanStats;
 use goose_vector::TableSource;
-
-use crate::common::make_batch;
 
 fn batch_from_rows(schema: &Schema, rows: &[Vec<ScalarValue>]) -> RowVector {
     let ncols = schema.len();
@@ -65,7 +64,7 @@ fn batch_from_rows(schema: &Schema, rows: &[Vec<ScalarValue>]) -> RowVector {
             cols[c].push(v.clone());
         }
     }
-    make_batch(schema, cols)
+    row_batch(schema, &cols)
 }
 
 fn collect_sorted_rows(schema: &Schema, batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {

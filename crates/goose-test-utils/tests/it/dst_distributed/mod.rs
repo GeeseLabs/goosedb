@@ -52,6 +52,7 @@ use goose_ir::Schema;
 use goose_ir::StageExecutionMode;
 use goose_ir::runtime::EntropyDomain;
 use goose_ir::runtime::SplitMix64;
+use goose_test_utils::fixtures::row_batch;
 use goose_vector::ContainerMemory;
 use goose_vector::FragmentAttempt;
 use goose_vector::RowVector;
@@ -67,7 +68,6 @@ use self::network::HUNG;
 use self::network::Network;
 use self::network::Observed;
 use self::network::Request;
-use crate::rows::make_batch;
 
 const NODES: usize = 4;
 /// Worlds that may still start, over all tests. Each holds some hundred sockets.
@@ -122,9 +122,9 @@ fn session(config: ExecutionConfig) -> SessionContext {
             1..4 => V::Int64(7),
             _ => V::Int64(i * 31 % 61),
         };
-        make_batch(
+        row_batch(
             &fact,
-            vec![
+            &[
                 ids.clone().map(V::Int64).collect(),
                 ids.clone().map(key).collect(),
                 ids.clone()
@@ -141,9 +141,9 @@ fn session(config: ExecutionConfig) -> SessionContext {
         Field::new("name", DataType::Utf8, false),
         Field::new("w", DataType::Int64, false),
     ]);
-    let batch = make_batch(
+    let batch = row_batch(
         &dim,
-        vec![
+        &[
             (0..40).map(V::Int64).collect(),
             (0..40).map(|k| V::Utf8(format!("dim-{}", k % 9))).collect(),
             (0..40).map(|k| V::Int64(k * k)).collect(),

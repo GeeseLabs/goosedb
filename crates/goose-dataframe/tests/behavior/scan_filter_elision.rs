@@ -193,3 +193,49 @@ fn physical_planner_never_mutates_scan_filters_or_pushes_past_limit() {
         other => panic!("expected FilterExec above limited scan, got {other:?}"),
     }
 }
+
+fn scan_join(predicate: &str) -> (String, String) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("items.csv");
+    std::fs::write(&path, "id,v,x,y\n1,10,2,3\n1,20,4,2\n2,30,3,2\n").unwrap();
+    let scan = format!("read_csv('{}')", path.display());
+    let ctx = SessionContext::new();
+    let run = |prefix: &str, source: &str| {
+        let sql = format!(
+            "{prefix} SELECT a.v, b.v FROM {source} a JOIN {source} b ON a.id = b.id
+             WHERE {predicate} ORDER BY a.v, b.v"
+        );
+        let logical = ctx.query_logical_plan(&sql).unwrap();
+        let plan = ctx.physical_query_plan(&logical).unwrap();
+        let (batches, _) = ctx.execute_physical(&plan).unwrap();
+        let mut rows = Vec::new();
+        for batch in batches {
+            let batch = batch.compact();
+            rows.extend((0..batch.num_rows).map(|i| batch.get_row(i)));
+        }
+        (plan.display_tree(), rows)
+    };
+    let (direct, expected) = run("", &scan);
+    let (inlined, rows) = run(&format!("WITH src AS (SELECT * FROM {scan})"), "src");
+    assert!(!expected.is_empty());
+    assert_eq!(rows, expected);
+    (inlined, direct)
+}
+
+#[test]
+fn repeated_scan_cte_matches_direct_scans() {
+    for predicate in ["b.v > 12", "b.v > a.v"] {
+        let (inlined, direct) = scan_join(predicate);
+        assert!(!inlined.contains("ProjectExec"), "{inlined}");
+        assert_eq!(inlined, direct);
+    }
+}
+
+#[test]
+fn residual_filter_keeps_predicate_columns_until_projection() {
+    let (plan, _) = scan_join("b.x > b.y");
+    assert!(
+        plan.contains("ProjectExec: [id, v]\n      └─ FilterExec: (x > y)"),
+        "{plan}"
+    );
+}

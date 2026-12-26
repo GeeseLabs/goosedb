@@ -57,6 +57,7 @@ rustix = { workspace = true }
 tikv-jemalloc-sys = { workspace = true }
 
 [dev-dependencies]
+fastant = { workspace = true }
 goose-dataframe = { workspace = true, features = ["test-utils"] }
 goose-exec = { workspace = true, features = ["test-utils"] }
 goose-io = { workspace = true, features = [
@@ -65,4 +66,5 @@ goose-io = { workspace = true, features = [
 ] }
 goose-test-kit = { workspace = true }
 insta.workspace = true
+proptest = { workspace = true }
 tempfile = { workspace = true }
