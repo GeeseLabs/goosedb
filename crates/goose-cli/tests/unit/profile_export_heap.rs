@@ -61,3 +61,21 @@ MAPPED_LIBRARIES:
     let small = unbias_sampled_bytes(10, 640 * 1024, Some(524_288));
     assert!(small > 5_000_000 && small < 6_000_000, "got {small}");
 }
+
+#[cfg(unix)]
+#[test]
+fn run_symbolizer_handles_large_input_without_pipe_deadlock_and_reaps_failures() {
+    // >200 KiB of hex offsets exceeds the typical 64 KiB OS pipe buffer; staging stdin
+    // through an anonymous tempfile prevents writer/reader pipe deadlock.
+    let offsets: Vec<u64> = (0u64..20_000).map(|i| 0x1000 + i * 16).collect();
+    let out = run_symbolizer("/bin/cat", &[], &offsets).expect("cat symbolizer output");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), offsets.len());
+    assert_eq!(lines.first().copied(), Some("0x1000"));
+    assert_eq!(
+        lines.last().copied(),
+        Some(format!("0x{:x}", offsets[offsets.len() - 1]).as_str())
+    );
+
+    assert!(run_symbolizer("/bin/sh", &["-c", "exit 1"], &[0x1]).is_none());
+}

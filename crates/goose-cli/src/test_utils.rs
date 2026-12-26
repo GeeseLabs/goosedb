@@ -26,8 +26,8 @@ pub mod cli {
     pub use crate::cli::OutputFormat;
     pub use crate::cli::ShuffleCompressionArg;
     pub use crate::cli::ShuffleModeArg;
+    pub use crate::cli::TableJsonFormat as WorkerOutputFormat;
     pub use crate::cli::WorkerCommand;
-    pub use crate::cli::WorkerOutputFormat;
     pub use crate::cli::parse_cli_from;
 }
 pub mod execution_log {
@@ -38,6 +38,7 @@ pub mod client {
     pub use crate::client::JobRef;
     pub use crate::client::Remote;
     pub use crate::client::RemoteCatalogCache;
+    pub use crate::client::fetch_oauth2_token;
     pub use crate::client::parse_http_error;
 }
 pub mod config {
@@ -60,8 +61,6 @@ pub mod config {
     pub mod export {
         pub use crate::config::export::dispatch_repl_config;
         pub use crate::config::export::render_cli_export;
-        pub use crate::config::export::render_redacted_config;
-        pub use crate::config::export::render_repl_config;
     }
     pub mod layers {
         pub use crate::config::layers::Layer;
@@ -102,6 +101,10 @@ pub mod flock {
         pub use crate::flock::profile::max_local_nodes;
     }
 }
+pub mod mcp {
+    pub use crate::mcp::LineRead;
+    pub use crate::mcp::read_bounded_line;
+}
 pub mod output {
     pub use crate::output::HumanRows;
     pub use crate::output::OutputColumn;
@@ -135,6 +138,7 @@ pub mod profile {
         }
         pub mod heap {
             pub use crate::profile::export::heap::flame_from_str;
+            pub use crate::profile::export::heap::run_symbolizer;
             pub use crate::profile::export::heap::unbias_sampled_bytes;
         }
         pub mod memory {
@@ -146,6 +150,8 @@ pub mod profile {
     }
     pub mod memory {
         pub use crate::profile::memory::MemoryCapture;
+        pub use crate::profile::memory::Sampler;
+        pub use crate::profile::memory::SamplerThreadProbe;
         #[cfg(target_os = "linux")]
         pub use crate::profile::memory::parse_statm_rss_bytes;
         #[cfg(target_os = "linux")]

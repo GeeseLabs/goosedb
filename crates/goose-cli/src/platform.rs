@@ -12,8 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fs;
+use std::io;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use crate::cli::ObjectCacheArgs;
 use crate::config;
@@ -58,10 +64,6 @@ impl ShutdownSignal {
             let _ = tokio::signal::ctrl_c().await;
         }
     }
-}
-
-pub(crate) async fn wait_for_shutdown_signal() {
-    ShutdownSignal::install().wait().await;
 }
 
 /// Keep running when the shell exits or an operator signals every `goose` process to reload:
@@ -317,6 +319,142 @@ pub(crate) fn prepare_local_warehouse(
         })?;
     }
     Ok(Some(dir))
+}
+
+/// Validates a lowercase identifier (`[a-z][a-z0-9_-]{0,62}`) shared by Flock names and job tags.
+pub(crate) fn is_lower_slug(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Ensures `path` exists as a private (`0o700` on Unix) directory. Existing directories are not
+/// re-chmodded unless `tighten_existing` is requested so shared parent directories such as `/tmp`
+/// never fail with `EPERM`.
+pub(crate) fn create_private_dir(path: &Path, tighten_existing: bool) -> io::Result<()> {
+    let existed = path.exists();
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    #[cfg(unix)]
+    if tighten_existing || !existed {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (existed, tighten_existing);
+    Ok(())
+}
+
+/// Opens a file with `0o600` creation mode on Unix.
+pub(crate) fn open_private_file(
+    path: &Path,
+    options: &mut fs::OpenOptions,
+) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Creates or truncates `path` with `0o600` permissions on Unix and writes `content`.
+pub(crate) fn write_private_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    let mut file = open_private_file(
+        path,
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(content)
+}
+
+/// Coordinates non-overlapping background reconciliation of deferred spill files, aborted uploads,
+/// and remote shuffle cleanup jobs across long-running `serve` and `worker` loops.
+#[derive(Clone, Default)]
+pub(crate) struct BackgroundReconciler {
+    inflight: Arc<AtomicBool>,
+}
+
+impl BackgroundReconciler {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Spawns a single background reconciliation pass if spill reconciliation is due or pending
+    /// upload/shuffle cleanups exist and no pass is currently running.
+    pub(crate) fn maybe_spawn(&self, spill_due: bool, owner_label: Option<&str>) {
+        let shuffle_due = goose_io::IoGlobalContext::current().pending_segment_aborts() > 0
+            || goose_exec::ExecGlobalContext::current().pending_shuffle_cleanups() > 0;
+        if !(spill_due || shuffle_due) {
+            return;
+        }
+        if self
+            .inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let inflight = Arc::clone(&self.inflight);
+        let label = owner_label.map(str::to_owned);
+        goose_exec::ExecGlobalContext::current().spawn_background_reconcile(move || {
+            struct ResetGuard(Arc<AtomicBool>);
+            impl Drop for ResetGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _reset = ResetGuard(inflight);
+            if spill_due {
+                let reconciled = goose_io::IoGlobalContext::current()
+                    .spill_governor()
+                    .reconcile_cleanup();
+                if reconciled > 0 {
+                    if let Some(prefix) = label.as_deref() {
+                        log::info!(
+                            "{prefix} spill governor reconciled {reconciled} deferred spill file(s)"
+                        );
+                    } else {
+                        log::info!("Spill governor reconciled {reconciled} deferred spill file(s)");
+                    }
+                }
+            }
+            let shuffle_reconciled =
+                goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup_due();
+            if shuffle_reconciled > 0 && label.is_none() {
+                log::info!(
+                    "Shuffle cleanup reconciled {shuffle_reconciled} deferred remote shuffle job(s)"
+                );
+            }
+            let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads_due();
+        });
+    }
+}
+
+/// Synchronously reconciles deferred spill files, aborted uploads, and remote shuffle cleanups
+/// during daemon shutdown.
+pub(crate) fn reconcile_shutdown() {
+    let _ = goose_io::IoGlobalContext::current()
+        .spill_governor()
+        .reconcile_cleanup();
+    let _ = goose_io::IoGlobalContext::current().reconcile_aborted_uploads();
+    let _ = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup();
 }
 
 /// The Goose writer already synced the contents. Only the Unix mode change

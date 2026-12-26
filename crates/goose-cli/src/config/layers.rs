@@ -60,16 +60,12 @@ impl Settings {
     pub fn load(flags: &ConfigFiles, server: bool) -> exn::Result<Self, CliError> {
         let mut paths = Vec::new();
         let disabled = flags.no_config
-            || match non_empty_env("GOOSE_NO_CONFIG")
-                .map(|v| v.to_ascii_lowercase())
-                .as_deref()
-            {
-                None | Some("0" | "false") => false,
-                Some("1" | "true") => true,
-                _ => exn::bail!(CliError::invalid_arg(
-                    "GOOSE_NO_CONFIG must be 0, 1, false or true"
-                )),
-            };
+            || super::parse_bool_env(
+                "GOOSE_NO_CONFIG",
+                false,
+                "GOOSE_NO_CONFIG must be 0, 1, false or true",
+            )?
+            .unwrap_or(false);
         if !disabled {
             paths.push((Layer::System, PathBuf::from("/etc/goose/config.toml")));
             let user = non_empty_env("XDG_CONFIG_HOME")

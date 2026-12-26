@@ -18,6 +18,8 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -199,26 +201,42 @@ fn basename(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-fn symbolize_with_llvm(binary: &str, offsets: &[u64]) -> Option<Vec<String>> {
-    let mut child = Command::new("llvm-symbolizer")
-        .args(["--demangle", "--inlines=false", "--functions=short", "-e"])
-        .arg(binary)
-        .stdin(Stdio::piped())
+/// Runs an external symbolizer (`llvm-symbolizer` or `addr2line`) by staging all offsets into an
+/// anonymous temporary file for `stdin` so stdout can be drained directly via `wait_with_output`
+/// without pipe deadlocks on large dumps or zombie leaks on early errors.
+pub fn run_symbolizer(program: &str, args: &[&str], offsets: &[u64]) -> Option<String> {
+    let mut input = tempfile::tempfile().ok()?;
+    for &off in offsets {
+        writeln!(input, "0x{off:x}").ok()?;
+    }
+    input.flush().ok()?;
+    input.seek(SeekFrom::Start(0)).ok()?;
+    let child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::from(input))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    {
-        let mut stdin = child.stdin.take()?;
-        for &off in offsets {
-            writeln!(stdin, "0x{off:x}").ok()?;
-        }
-    }
     let output = child.wait_with_output().ok()?;
     if !output.status.success() {
         return None;
     }
-    let stdout = String::from_utf8(output.stdout).ok()?;
+    String::from_utf8(output.stdout).ok()
+}
+
+fn symbolize_with_llvm(binary: &str, offsets: &[u64]) -> Option<Vec<String>> {
+    let stdout = run_symbolizer(
+        "llvm-symbolizer",
+        &[
+            "--demangle",
+            "--inlines=false",
+            "--functions=short",
+            "-e",
+            binary,
+        ],
+        offsets,
+    )?;
     // Each address produces 2+ lines separated by a blank line: function name, file:line, blank.
     let mut names = Vec::with_capacity(offsets.len());
     for block in stdout.split("\n\n") {
@@ -231,24 +249,7 @@ fn symbolize_with_llvm(binary: &str, offsets: &[u64]) -> Option<Vec<String>> {
 }
 
 fn symbolize_with_addr2line(binary: &str, offsets: &[u64]) -> Option<Vec<String>> {
-    let mut child = Command::new("addr2line")
-        .args(["-e", binary, "-f", "-C"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    {
-        let mut stdin = child.stdin.take()?;
-        for &off in offsets {
-            writeln!(stdin, "0x{off:x}").ok()?;
-        }
-    }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8(output.stdout).ok()?;
+    let stdout = run_symbolizer("addr2line", &["-e", binary, "-f", "-C"], offsets)?;
     let lines: Vec<&str> = stdout.lines().collect();
     if lines.len() < offsets.len() * 2 {
         return None;

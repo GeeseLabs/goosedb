@@ -85,3 +85,24 @@ fn finish_reports_distinguishes_html_and_svg_report_labels() {
     assert!(log.contains("CPU flame graph: skipped"), "{log}");
     assert!(!log.contains("samply load"), "{log}");
 }
+
+#[test]
+fn memory_sampler_drop_stops_and_joins_background_thread() {
+    let ctx = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_PROFILE_MEMORY", "1")
+        .env("GOOSE_PROFILE_MEMORY_INTERVAL_MS", "5")
+        .build();
+    let _guard = ctx.enter();
+    let origin_ns = ctx.monotonic_ns();
+    let sampler = api::profile::memory::Sampler::start(origin_ns)
+        .unwrap()
+        .expect("sampler enabled");
+    let probe = sampler.thread_probe();
+    assert!(probe.is_alive(), "sampler thread should be running");
+    // Dropping without `finish()` must signal the condvar and join the sampler thread.
+    drop(sampler);
+    assert!(
+        !probe.is_alive(),
+        "sampler thread should be stopped and joined before Drop returns"
+    );
+}

@@ -72,7 +72,7 @@ pub fn render_cli_export(args: &ConfigExportArgs) -> exn::Result<String, CliErro
 }
 
 /// Renders the live interactive REPL settings into a redacted [`ServerConfigFile`] document.
-pub fn render_repl_config(
+fn render_repl_config(
     settings: &ReplSettings,
     format: ConfigExportFormat,
 ) -> exn::Result<String, CliError> {
@@ -93,7 +93,7 @@ pub fn render_repl_config(
 
 /// Scrubs inline credentials and URI secrets from `cfg`, prunes empty sections and arrays so
 /// exported files compose safely across config layers, and serializes to TOML or JSON.
-pub fn render_redacted_config(
+fn render_redacted_config(
     cfg: &ServerConfigFile,
     format: ConfigExportFormat,
 ) -> exn::Result<String, CliError> {

@@ -13,13 +13,12 @@
 // limitations under the License.
 
 //! Local query sampling and remote coordinator profile capture.
-mod clocks;
-mod counters;
 pub(crate) mod export;
 pub(crate) mod memory;
 pub(crate) mod recorder;
 pub(crate) mod samples;
 pub(crate) mod scheduler;
+mod sys;
 use std::ffi::OsString;
 use std::fs;
 use std::io;

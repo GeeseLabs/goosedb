@@ -325,24 +325,21 @@ fn reload_remote(
             token: Some(admin_token),
         })?
     } else {
-        let opts = crate::cli::SqlOptions {
-            remote: crate::cli::ConnectionArgs {
-                files: crate::cli::ConfigFiles {
-                    config: files.config.clone(),
-                    no_config: files.no_config,
-                },
-                connect: url.map(str::to_owned),
-                token: token.map(str::to_owned),
-                token_file: token_file.map(Path::to_path_buf),
+        let remote_args = crate::cli::ConnectionArgs {
+            files: crate::cli::ConfigFiles {
+                config: files.config.clone(),
+                no_config: files.no_config,
             },
-            ..Default::default()
+            connect: url.map(str::to_owned),
+            token: token.map(str::to_owned),
+            token_file: token_file.map(Path::to_path_buf),
         };
-        let client = crate::config::client::ClientSettings::resolve(&opts, false, false)?;
-        let target = client.target()?.ok_or_else(|| {
-            CliError::invalid_arg(
-                "workspace reload requires a coordinator URL. Pass --url <URL> (or --connect <URL>) or configure [client].connect.",
-            )
-        })?;
+        let target = crate::config::client::resolve_coordinator_target(&remote_args, false)?
+            .ok_or_else(|| {
+                CliError::invalid_arg(
+                    "workspace reload requires a coordinator URL. Pass --url <URL> (or --connect <URL>) or configure [client].connect.",
+                )
+            })?;
         crate::client::Remote::from_target(&target)?
     };
 
@@ -502,7 +499,7 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
     }
 }
 
-pub fn run(args: &Tools) -> i32 {
+pub(crate) fn run(args: &Tools) -> i32 {
     let (output, status) = match execute(args) {
         Ok(text) => (text, 0),
         Err(e) => {

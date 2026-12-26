@@ -39,9 +39,9 @@ use serde::Serialize;
 use crate::error::CliError;
 
 /// Reserved tag naming the most recent detached submission.
-pub const LAST: &str = "last";
+pub(crate) const LAST: &str = "last";
 /// Goosefile table URI scheme for a cached job result, as in `uri = "job:@last"`.
-pub const TABLE_URI_PREFIX: &str = "job:";
+pub(crate) const TABLE_URI_PREFIX: &str = "job:";
 const RECENT_FILE: &str = "recent_jobs.jsonl";
 const RECENT_KEEP: usize = 1000;
 const RECENT_COMPACT_AT: usize = 2 * RECENT_KEEP;
@@ -136,11 +136,7 @@ pub fn tag_name(tag: &str) -> exn::Result<&str, CliError> {
 }
 
 fn is_compute_name(name: &str) -> bool {
-    name.len() <= 63
-        && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    crate::platform::is_lower_slug(name)
 }
 
 fn is_compute_target(name: &str) -> bool {
@@ -158,7 +154,7 @@ fn is_scope(id: &str) -> bool {
 }
 
 /// Root of per-user client state: `$XDG_CACHE_HOME/goose` or `~/.cache/goose`.
-pub fn client_state_root() -> PathBuf {
+pub(crate) fn client_state_root() -> PathBuf {
     if let Some(cache) = crate::config::non_empty_env("XDG_CACHE_HOME") {
         return PathBuf::from(cache).join("goose");
     }
@@ -169,7 +165,7 @@ pub fn client_state_root() -> PathBuf {
 }
 
 /// `$GOOSE_FLOCK_DIR/../recent_jobs.jsonl`, defaulting beside the Flock registry.
-pub fn recent_jobs_path() -> PathBuf {
+pub(crate) fn recent_jobs_path() -> PathBuf {
     if let Some(dir) = crate::config::non_empty_env("GOOSE_FLOCK_DIR") {
         let dir = PathBuf::from(dir);
         if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -184,26 +180,6 @@ fn now_ms() -> u64 {
     u64::try_from(goose_ir::GlobalContext::current().now_unix_millis()).unwrap_or(0)
 }
 
-fn private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
-}
-
-fn open_private(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
 /// Appends a detached submission to the local history. History is advisory:
 /// callers report a failure as a warning rather than failing the submission.
 pub fn record(path: &Path, mut job: RecentJob) -> io::Result<()> {
@@ -211,12 +187,13 @@ pub fn record(path: &Path, mut job: RecentJob) -> io::Result<()> {
         job.submitted_at_ms = now_ms();
     }
     if let Some(parent) = path.parent() {
-        private_dir(parent)?;
+        crate::platform::create_private_dir(parent, false)?;
     }
     let mut line = serde_json::to_vec(&job).map_err(io::Error::other)?;
     line.push(b'\n');
     // One write of a short line in append mode keeps concurrent submitters from interleaving.
-    open_private(path, fs::OpenOptions::new().create(true).append(true))?.write_all(&line)?;
+    crate::platform::open_private_file(path, fs::OpenOptions::new().create(true).append(true))?
+        .write_all(&line)?;
     let entries = load(path)?;
     if entries.len() >= RECENT_COMPACT_AT {
         let mut text = Vec::new();
@@ -225,8 +202,11 @@ pub fn record(path: &Path, mut job: RecentJob) -> io::Result<()> {
             text.push(b'\n');
         }
         let staged = path.with_extension(format!("jsonl.{}", goose_io::new_run_id()));
-        open_private(&staged, fs::OpenOptions::new().create_new(true).write(true))?
-            .write_all(&text)?;
+        crate::platform::open_private_file(
+            &staged,
+            fs::OpenOptions::new().create_new(true).write(true),
+        )?
+        .write_all(&text)?;
         fs::rename(&staged, path)?;
     }
     Ok(())
@@ -282,7 +262,7 @@ pub fn resolve(spec: &JobSpec, history: &[RecentJob]) -> exn::Result<RecentJob, 
 }
 
 /// Parses and resolves a reference against the history file.
-pub fn lookup(raw: &str) -> exn::Result<RecentJob, CliError> {
+pub(crate) fn lookup(raw: &str) -> exn::Result<RecentJob, CliError> {
     let spec = JobSpec::parse(raw)?;
     let history = match spec {
         JobSpec::Id(_) | JobSpec::Qualified { .. } => load(&recent_jobs_path()).unwrap_or_default(),
@@ -392,7 +372,7 @@ impl ResultCache {
             exn::bail!(CliError::internal("Invalid job cache key"));
         }
         let dir = self.root.join(scope);
-        private_dir(&dir).map_err(CliError::from_output)?;
+        crate::platform::create_private_dir(&dir, false).map_err(CliError::from_output)?;
         let dest = dir.join(format!("{job_id}.goose"));
         let staged = dir.join(format!(".{job_id}.{}.tmp", goose_io::new_run_id()));
         let written = goose_io::write_goose_file(

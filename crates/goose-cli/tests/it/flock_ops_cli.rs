@@ -205,3 +205,53 @@ fn coordinator_shutdown_delivers_the_result_of_a_running_query() {
     assert_eq!(String::from_utf8_lossy(&query.stdout).trim(), "10000000");
     assert!(server.0.wait().unwrap().success());
 }
+
+#[cfg(unix)]
+#[test]
+fn flock_drains_cleanly_on_sigterm_and_cleans_up_state() {
+    let home = CliFixture::new();
+    let up = run(
+        &home.0,
+        &[
+            "flock",
+            "up",
+            "sigtest",
+            "--workers",
+            "1",
+            "--threads",
+            "1",
+            "--memory-limit",
+            "128MiB",
+        ],
+    );
+    assert!(up.status.success(), "{}", stderr(&up));
+    let state_dir = home.0.join("flocks").join("sigtest");
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(state_dir.join("state.json")).unwrap())
+            .unwrap();
+    let pid = state["pid"].as_u64().unwrap().to_string();
+
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    wait_until("flock state directory cleanup on SIGTERM", || {
+        !state_dir.exists()
+    });
+
+    let log = std::fs::read_to_string(home.0.join("flocks").join("sigtest.log")).unwrap();
+    let events: Vec<Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "shutdown" && e["reason"] == "signal"),
+        "expected graceful signal shutdown log event: {log}"
+    );
+}

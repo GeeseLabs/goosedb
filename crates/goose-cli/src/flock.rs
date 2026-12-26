@@ -83,4 +83,11 @@ impl LocalWorkers {
         }
         Ok(())
     }
+
+    pub(crate) fn stop_all(&self) {
+        let workers = std::mem::take(&mut *self.workers.lock());
+        for (_, mut worker) in workers {
+            worker.stop();
+        }
+    }
 }

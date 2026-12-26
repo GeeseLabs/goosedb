@@ -31,3 +31,11 @@ fn capacity_counts_whole_nodes_and_uses_both_limits() {
     assert!(LocalFlockSpec::resolve(Some("unknown"), None, None, 1).is_err());
     assert!(LocalFlockSpec::resolve(None, Some(1), None, 0).is_ok());
 }
+
+#[test]
+fn byte_size_display_handles_zero_and_binary_units() {
+    assert_eq!(ByteSize(0).to_string(), "0B");
+    assert_eq!(ByteSize(1023).to_string(), "1023B");
+    assert_eq!(ByteSize(512 << 20).to_string(), "512MiB");
+    assert_eq!(ByteSize(1 << 40).to_string(), "1TiB");
+}

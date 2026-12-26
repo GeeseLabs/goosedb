@@ -158,7 +158,7 @@ pub fn from_capture(dir: &Path, path: &Path, no_sql: bool) -> io::Result<()> {
     from_capture_with_budget(dir, path, no_sql, profile_v1::DEFAULT_MAX_BYTES)
 }
 
-pub fn from_capture_with_budget(
+pub(crate) fn from_capture_with_budget(
     dir: &Path,
     path: &Path,
     no_sql: bool,

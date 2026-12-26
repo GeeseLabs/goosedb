@@ -307,3 +307,50 @@ fn goose_ui_rejects_external_host_binding_flag() {
         "goose ui must not expose a --host flag for 0.0.0.0 binding"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn goose_ui_drains_cleanly_on_immediate_sigterm() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_goose"))
+            .args(["ui"])
+            .arg(dir.path())
+            .args(["--port", "0", "--no-open"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn goose ui"),
+    );
+
+    let stderr = child.0.stderr.take().expect("stderr piped");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(rest) = line.trim().strip_prefix("URL        :") {
+                let _ = tx.send(rest.trim().to_owned());
+            }
+            line.clear();
+        }
+    });
+
+    let _url = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("timed out waiting for goose ui startup URL");
+    let pid = child.0.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = child.0.wait().expect("wait goose ui");
+    let _ = reader_thread.join();
+    assert!(
+        status.success(),
+        "goose ui must exit cleanly on immediate SIGTERM after URL banner, got {status:?}"
+    );
+}

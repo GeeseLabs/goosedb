@@ -116,6 +116,180 @@ pub(crate) fn resolve_remote_target(
     Ok(None)
 }
 
+struct ResolvedConnection {
+    connect_target: Option<Value<String>>,
+    endpoint: Option<Value<String>>,
+    named: Option<Value<String>>,
+    credential: Option<Value<Credential>>,
+}
+
+impl ResolvedConnection {
+    fn into_target(self) -> exn::Result<Option<CoordinatorTarget>, CliError> {
+        let Some(endpoint) = self.endpoint else {
+            return Ok(None);
+        };
+        let token = match self.credential.map(|v| v.value) {
+            Some(Credential::Inline(token)) => Some(token),
+            Some(Credential::File(path)) => Some(super::read_token(&path)?),
+            None => None,
+        };
+        Ok(Some(CoordinatorTarget {
+            endpoint: endpoint.value.trim_end_matches('/').to_owned(),
+            token,
+        }))
+    }
+}
+
+fn resolve_connection_state(
+    settings: &Settings,
+    remote: &crate::cli::ConnectionArgs,
+    has_local_catalog: bool,
+    quiet: bool,
+) -> exn::Result<ResolvedConnection, CliError> {
+    let file = &settings.file;
+    let configured = |section, key| settings.source(section, key).map_or("default", Layer::name);
+    let env_connect = non_empty_env("GOOSE_CONNECT");
+    // Choose local catalog or remote target (`http(s)://...`, `flock://<name>`, or
+    // `[connection.<name>]`) at each precedence level.
+    let connect_target = if let Some(target) = &remote.connect {
+        Some(Value::new(target.clone(), "command line"))
+    } else if has_local_catalog {
+        None
+    } else if let Some(target) = &env_connect {
+        Some(Value::new(target.clone(), "environment"))
+    } else {
+        file.client
+            .connect
+            .as_ref()
+            .map(|target| Value::new(target.clone(), configured("client", "connect")))
+    };
+    let mut endpoint: Option<Value<String>> = None;
+    let mut named: Option<Value<String>> = None;
+    let mut selected_token = None;
+    if let Some(target) = &connect_target {
+        if is_http_target(&target.value) {
+            endpoint = Some(target.clone());
+        } else if let Some(flock_name) = target.value.strip_prefix("flock://") {
+            if target.source == "project" {
+                exn::bail!(CliError::invalid_arg(
+                    "Select a local Flock with --connect, GOOSE_CONNECT or a trusted default"
+                ));
+            }
+            let Some((flock_endpoint, token_file)) = crate::flock::lookup_live(flock_name) else {
+                exn::bail!(crate::flock::not_running(flock_name));
+            };
+            named = Some(target.clone());
+            endpoint = Some(Value::new(flock_endpoint, "local flock"));
+            selected_token = Some(Value::new(Credential::File(token_file), "local flock"));
+        } else if let Some(conn) = file.connection.get(&target.value) {
+            if target.source == "project" && conn.token_file.is_some() {
+                exn::bail!(CliError::invalid_arg(
+                    "Select the authenticated connection with --connect, GOOSE_CONNECT or a trusted default"
+                ));
+            }
+            let origin = configured("connection", &target.value);
+            named = Some(target.clone());
+            endpoint = Some(Value::new(conn.endpoint.clone(), origin));
+            selected_token = conn
+                .token_file
+                .clone()
+                .map(|p| Value::new(Credential::File(p), origin));
+        } else if crate::flock::lookup_live(&target.value).is_some() {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Unknown connection '{}' (use flock://{} to connect to the running local Flock)",
+                target.value, target.value
+            )));
+        } else {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Unknown connection '{}' (expected http(s)://URL, flock://<name>, or [connection.<name>])",
+                target.value
+            )));
+        }
+    }
+    // A project can select an anonymous URL, but cannot supply the destination
+    // for an ambient or command-line credential. A different explicit URL also
+    // cannot pick up a token belonging to the environment's coordinator.
+    let project_target = connect_target
+        .as_ref()
+        .is_some_and(|v| v.source == "project")
+        || endpoint.as_ref().is_some_and(|v| v.source == "project");
+    if project_target {
+        if remote.token.is_some() || remote.token_file.is_some() {
+            exn::bail!(CliError::invalid_arg(
+                "Explicit credentials require an explicitly selected or trusted endpoint"
+            ));
+        }
+        if let Some(destination) = endpoint.as_ref().filter(|_| !quiet) {
+            eprintln!(
+                "Queries will be sent to {} (from ./goose.toml)",
+                crate::client::coordinator_url(&destination.value)?
+                    .origin()
+                    .ascii_serialization()
+            );
+        }
+    }
+    let credential = if endpoint.is_none() || project_target {
+        None
+    } else {
+        let explicit = remote
+            .token
+            .clone()
+            .map(Credential::Inline)
+            .or_else(|| remote.token_file.clone().map(Credential::File));
+        let same_env_endpoint = env_connect
+            .as_deref()
+            .filter(|url| is_http_target(url))
+            .map_or(named.is_none(), |url| {
+                endpoint
+                    .as_ref()
+                    .is_some_and(|v| v.value.trim_end_matches('/') == url.trim_end_matches('/'))
+            });
+        explicit
+            .map(|cred| Value::new(cred, "command line"))
+            .or_else(|| {
+                if !same_env_endpoint {
+                    return None;
+                }
+                non_empty_env("GOOSE_TOKEN")
+                    .map(Credential::Inline)
+                    .or_else(|| {
+                        non_empty_env("GOOSE_TOKEN_FILE").map(|p| Credential::File(p.into()))
+                    })
+                    .map(|cred| Value::new(cred, "environment"))
+            })
+            .or(selected_token)
+    };
+    Ok(ResolvedConnection {
+        connect_target,
+        endpoint,
+        named,
+        credential,
+    })
+}
+
+/// Resolves a coordinator target and bearer credential directly from `ConnectionArgs` using the
+/// same target/credential precedence and project-config trust rules as [`ClientSettings::resolve`].
+pub(crate) fn resolve_coordinator_target(
+    remote: &crate::cli::ConnectionArgs,
+    quiet: bool,
+) -> exn::Result<Option<CoordinatorTarget>, CliError> {
+    let settings = Settings::load(&remote.files, false)?;
+    resolve_connection_state(&settings, remote, false, quiet)?.into_target()
+}
+
+/// Resolves only the workspace location and explicit-trust flag for local non-SQL commands.
+pub(crate) fn resolve_workspace_only(
+    files: &crate::cli::ConfigFiles,
+    workspace: Option<String>,
+) -> exn::Result<(Option<String>, bool), CliError> {
+    let settings = Settings::load(files, false)?;
+    let configured = settings.file.client.workspace.clone();
+    let explicit =
+        workspace.is_some() || non_empty_env("GOOSE_WORKSPACE").is_some() || configured.is_some();
+    let location = crate::workspace::location(workspace, configured, true)?;
+    Ok((location, explicit))
+}
+
 impl ClientSettings {
     pub fn resolve(
         opts: &SqlOptions,
@@ -135,125 +309,23 @@ impl ClientSettings {
                 configured(section, key)
             }
         };
-        let env_connect = non_empty_env("GOOSE_CONNECT");
         let env_catalog = non_empty_env("GOOSE_CATALOG");
         let catalog = opts
             .catalog
             .clone()
             .or(env_catalog.clone())
             .or_else(|| file.client.catalog.clone());
-        // Choose local catalog or remote target (`http(s)://...`, `flock://<name>`, or
-        // `[connection.<name>]`) at each precedence level.
-        let connect_target = if let Some(target) = &opts.remote.connect {
-            Some(Value::new(target.clone(), "command line"))
-        } else if opts.catalog.is_some() || env_catalog.is_some() {
-            None
-        } else if let Some(target) = &env_connect {
-            Some(Value::new(target.clone(), "environment"))
-        } else {
-            file.client
-                .connect
-                .as_ref()
-                .map(|target| Value::new(target.clone(), configured("client", "connect")))
-        };
-        let mut endpoint: Option<Value<String>> = None;
-        let mut named: Option<Value<String>> = None;
-        let mut selected_token = None;
-        if let Some(target) = &connect_target {
-            if is_http_target(&target.value) {
-                endpoint = Some(target.clone());
-            } else if let Some(flock_name) = target.value.strip_prefix("flock://") {
-                if target.source == "project" {
-                    exn::bail!(CliError::invalid_arg(
-                        "Select a local Flock with --connect, GOOSE_CONNECT or a trusted default"
-                    ));
-                }
-                let Some((flock_endpoint, token_file)) = crate::flock::lookup_live(flock_name)
-                else {
-                    exn::bail!(crate::flock::not_running(flock_name));
-                };
-                named = Some(target.clone());
-                endpoint = Some(Value::new(flock_endpoint, "local flock"));
-                selected_token = Some(Value::new(Credential::File(token_file), "local flock"));
-            } else if let Some(conn) = file.connection.get(&target.value) {
-                if target.source == "project" && conn.token_file.is_some() {
-                    exn::bail!(CliError::invalid_arg(
-                        "Select the authenticated connection with --connect, GOOSE_CONNECT or a trusted default"
-                    ));
-                }
-                let origin = configured("connection", &target.value);
-                named = Some(target.clone());
-                endpoint = Some(Value::new(conn.endpoint.clone(), origin));
-                selected_token = conn
-                    .token_file
-                    .clone()
-                    .map(|p| Value::new(Credential::File(p), origin));
-            } else if crate::flock::lookup_live(&target.value).is_some() {
-                exn::bail!(CliError::invalid_arg(format!(
-                    "Unknown connection '{}' (use flock://{} to connect to the running local Flock)",
-                    target.value, target.value
-                )));
-            } else {
-                exn::bail!(CliError::invalid_arg(format!(
-                    "Unknown connection '{}' (expected http(s)://URL, flock://<name>, or [connection.<name>])",
-                    target.value
-                )));
-            }
-        }
-        // A project can select an anonymous URL, but cannot supply the destination
-        // for an ambient or command-line credential. A different explicit URL also
-        // cannot pick up a token belonging to the environment's coordinator.
-        let project_target = connect_target
-            .as_ref()
-            .is_some_and(|v| v.source == "project")
-            || endpoint.as_ref().is_some_and(|v| v.source == "project");
-        if project_target {
-            if opts.remote.token.is_some() || opts.remote.token_file.is_some() {
-                exn::bail!(CliError::invalid_arg(
-                    "Explicit credentials require an explicitly selected or trusted endpoint"
-                ));
-            }
-            if let Some(destination) = endpoint.as_ref().filter(|_| !describe) {
-                eprintln!(
-                    "Queries will be sent to {} (from ./goose.toml)",
-                    crate::client::coordinator_url(&destination.value)?
-                        .origin()
-                        .ascii_serialization()
-                );
-            }
-        }
-        let credential = if endpoint.is_none() || project_target {
-            None
-        } else {
-            let explicit = opts
-                .remote
-                .token
-                .clone()
-                .map(Credential::Inline)
-                .or_else(|| opts.remote.token_file.clone().map(Credential::File));
-            let same_env_endpoint = env_connect
-                .as_deref()
-                .filter(|url| is_http_target(url))
-                .map_or(named.is_none(), |url| {
-                    endpoint
-                        .as_ref()
-                        .is_some_and(|v| v.value.trim_end_matches('/') == url.trim_end_matches('/'))
-                });
-            explicit
-                .map(|cred| Value::new(cred, "command line"))
-                .or_else(|| {
-                    if !same_env_endpoint {
-                        return None;
-                    }
-                    non_empty_env("GOOSE_TOKEN")
-                        .map(Credential::Inline)
-                        .or_else(|| {
-                            non_empty_env("GOOSE_TOKEN_FILE").map(|p| Credential::File(p.into()))
-                        })
-                        .map(|cred| Value::new(cred, "environment"))
-                })
-                .or(selected_token)
-        };
+        let ResolvedConnection {
+            connect_target,
+            endpoint,
+            named,
+            credential,
+        } = resolve_connection_state(
+            &settings,
+            &opts.remote,
+            opts.catalog.is_some() || env_catalog.is_some(),
+            describe,
+        )?;
 
         let (agent_mode, agent_mode_source) =
             crate::cli::resolve_agent_mode(opts.agent, opts.no_agent, interactive)?;
@@ -279,14 +351,12 @@ impl ClientSettings {
         let timing = if opts.timing || opts.no_timing {
             opts.timing
         } else {
-            match non_empty_env("GOOSE_TIMING").as_deref() {
-                None => file.output.timing.unwrap_or(false),
-                Some("true" | "1") => true,
-                Some("false" | "0") => false,
-                _ => exn::bail!(CliError::invalid_arg(
-                    "GOOSE_TIMING expects true, false, 1 or 0"
-                )),
-            }
+            super::parse_bool_env(
+                "GOOSE_TIMING",
+                false,
+                "GOOSE_TIMING expects true, false, 1 or 0",
+            )?
+            .unwrap_or_else(|| file.output.timing.unwrap_or(false))
         };
         let editor = crate::repl::EditorSettings {
             hints: file.repl.history_hints.unwrap_or(true),

@@ -137,7 +137,7 @@ impl LocalFlockSpec {
         let capacity = max_local_nodes(resolved_threads, resolved_memory, cores, host_mem);
         if total_nodes > capacity {
             let mem_desc = resolved_memory
-                .map(|m| format!(" and {}", format_bytes(m)))
+                .map(|m| format!(" and {}", ByteSize(m as u64)))
                 .unwrap_or_default();
             exn::bail!(CliError::invalid_arg(format!(
                 "Requested {total_nodes} local node(s) (1 coordinator + {workers} workers) with {resolved_threads} thread(s){mem_desc} per node exceeds local capacity ({capacity} node(s) fit on this host). Lower --threads, --memory-limit, or --workers."
@@ -151,16 +151,6 @@ impl LocalFlockSpec {
             workers,
         })
     }
-}
-
-pub(crate) fn format_bytes(bytes: usize) -> String {
-    for (suffix, shift) in [("TiB", 40usize), ("GiB", 30), ("MiB", 20), ("KiB", 10)] {
-        let unit = 1usize << shift;
-        if bytes.is_multiple_of(unit) {
-            return format!("{}{suffix}", bytes >> shift);
-        }
-    }
-    format!("{bytes}B")
 }
 
 pub(crate) fn show_profiles(
@@ -195,7 +185,7 @@ pub(crate) fn show_profiles(
                     "name": p.name,
                     "threads": p.threads,
                     "memory_bytes": p.memory_bytes,
-                    "memory_limit": format_bytes(p.memory_bytes),
+                    "memory_limit": ByteSize(p.memory_bytes as u64).to_string(),
                     "description": p.description,
                     "fits_locally": nodes > 0,
                     "max_local_workers": nodes.saturating_sub(1),
@@ -218,7 +208,7 @@ pub(crate) fn show_profiles(
     if let Some(spec) = resolved {
         let mem = spec
             .memory_bytes
-            .map(format_bytes)
+            .map(|b| ByteSize(b as u64).to_string())
             .unwrap_or_else(|| "unlimited".to_owned());
         return stdout_line(format_args!(
             "Resolved Flock: {} thread(s), {} memory per node, {} worker(s)",
@@ -240,7 +230,7 @@ pub(crate) fn show_profiles(
             "{:<8} {:>7} {:>8}   {:<17}   {}",
             p.name,
             p.threads,
-            format_bytes(p.memory_bytes),
+            ByteSize(p.memory_bytes as u64),
             workers,
             p.description
         ))?;

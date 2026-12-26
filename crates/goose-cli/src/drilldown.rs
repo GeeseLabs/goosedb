@@ -156,14 +156,14 @@ fn staging_dir(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
     builder.tempdir_in(parent)
 }
 
-pub fn identifier(name: &str) -> bool {
+pub(crate) fn identifier(name: &str) -> bool {
     name.bytes()
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-pub fn bind(script: &str, params: &[String]) -> exn::Result<String, CliError> {
+pub(crate) fn bind(script: &str, params: &[String]) -> exn::Result<String, CliError> {
     let mut values = BTreeMap::new();
     for param in params {
         let (key, raw) = param
@@ -185,18 +185,10 @@ pub fn bind(script: &str, params: &[String]) -> exn::Result<String, CliError> {
     goose_control::jobs::bind_params(script, &values).map_err(CliError::from_control)
 }
 
-pub fn prepare(dir: &Path) -> io::Result<PathBuf> {
+pub(crate) fn prepare(dir: &Path) -> io::Result<PathBuf> {
     let dir = local_path(dir)?;
     if !dir.try_exists()? {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            builder.create(&dir)?;
-        }
-        #[cfg(not(unix))]
-        fs::DirBuilder::new().create(&dir)?;
+        crate::platform::create_private_dir(&dir, false)?;
     }
     if !dir.is_dir() {
         return Err(io::Error::other("Expected a local scratch directory"));
@@ -209,7 +201,7 @@ pub fn prepare(dir: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn add_inputs(
+pub(crate) fn add_inputs(
     spec: &mut WorkspaceSpec,
     inputs: BTreeMap<String, String>,
     scratch: Option<&Path>,

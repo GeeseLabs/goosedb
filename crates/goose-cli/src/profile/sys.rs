@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Correlate one SQL execution with a system sampler.
+//! System clocks, thread IDs, and process resource counters for profiling captures.
+
 use serde::Serialize;
 
 #[derive(Clone, Copy, Serialize)]
@@ -48,6 +49,7 @@ fn monotonic_ns() -> Option<u64> {
         .checked_mul(1_000_000_000)?
         .checked_add(ts.tv_nsec.try_into().ok()?)
 }
+
 #[cfg(not(unix))]
 fn monotonic_ns() -> Option<u64> {
     None
@@ -58,13 +60,64 @@ pub(super) fn tid() -> Option<u64> {
     // SAFETY: gettid has no pointer arguments.
     u64::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).ok()
 }
+
 #[cfg(target_os = "macos")]
 pub(super) fn tid() -> Option<u64> {
     let mut id = 0;
     // SAFETY: pthread_self returns the live calling thread and id points to writable memory.
     (unsafe { libc::pthread_threadid_np(libc::pthread_self(), &mut id) } == 0).then_some(id)
 }
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(super) fn tid() -> Option<u64> {
+    None
+}
+
+/// Process counters attributable to the one query in the isolated child.
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct Counts {
+    instructions: u64,
+    cycles: u64,
+}
+
+impl Counts {
+    pub(super) fn since(self, start: Self) -> Option<Self> {
+        let delta = Self {
+            instructions: self.instructions.checked_sub(start.instructions)?,
+            cycles: self.cycles.checked_sub(start.cycles)?,
+        };
+        (delta.instructions != 0 && delta.cycles != 0).then_some(delta)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn proc_rusage_v4() -> Option<libc::rusage_info_v4> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
+    // SAFETY: `RUSAGE_INFO_V4` selects the exact layout matching `libc::rusage_info_v4` and
+    // the kernel fills the caller-owned buffer before returning 0.
+    unsafe {
+        if libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V4,
+            usage.as_mut_ptr().cast(),
+        ) != 0
+        {
+            return None;
+        }
+        Some(usage.assume_init())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn read_counts() -> Option<Counts> {
+    let usage = proc_rusage_v4()?;
+    Some(Counts {
+        instructions: usage.ri_instructions,
+        cycles: usage.ri_cycles,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn read_counts() -> Option<Counts> {
     None
 }

@@ -600,3 +600,21 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
         Some(std::path::Path::new("/tmp/goose-cache"))
     );
 }
+
+#[test]
+fn tag_option_value_with_goose_suffix_is_not_promoted_to_catalog() {
+    for args in [
+        &["goose", "sql", "--detach", "--tag", "foo.goose", "SELECT 1"][..],
+        &["goose", "--detach", "--tag", "foo.goose", "SELECT 1"][..],
+        &["goose", "--detach", "--tag=foo.goose", "SELECT 1"][..],
+        &["goose", "--tag", "foo.goose", "sql", "--detach", "SELECT 1"][..],
+    ] {
+        let Command::Sql(sql) = parse_cli_from(args.iter().copied()).unwrap().command else {
+            panic!("expected Sql command for {args:?}");
+        };
+        assert!(sql.detach, "{args:?}");
+        assert_eq!(sql.tag.as_deref(), Some("foo.goose"), "{args:?}");
+        assert!(sql.options.catalog.is_none(), "{args:?}");
+        assert_eq!(sql.sql.as_deref(), Some("SELECT 1"), "{args:?}");
+    }
+}
