@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::execution::SinkRegistration;
+use crate::cluster::monotonic_now_ns;
 
 impl ControlPlane {
     fn execute_context_statement_with_cancel(
@@ -298,9 +298,9 @@ impl ControlPlane {
         query_id: &str,
         stmt: SqlStatement,
         max_rows: Option<usize>,
-        t0: Instant,
+        started_ns: u64,
         cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
-    ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
+    ) -> exn::Result<QueryExecutionResponse, ControlError> {
         let session = self.catalog.read_session();
         self.validate_statement_output(&session, &stmt)?;
         let referenced_tables = match &stmt {
@@ -405,22 +405,20 @@ impl ControlPlane {
                     .map_err(|err| self.adapt_stateless_error(ControlError::from_dataframe(err)))?;
                 match outcome.output {
                     goose_dataframe::internal::SqlOutput::Explain(explain_text) => {
-                        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        return Ok((
-                            QueryExecutionResponse {
-                                logical_plan: explain_text.clone(),
-                                optimized_plan: explain_text.clone(),
-                                physical_plan: explain_text.clone(),
-                                referenced_tables: Some(referenced_tables),
-                                explain_text: Some(explain_text),
-                                ..QueryExecutionResponse::empty(
-                                    query_id,
-                                    RoutingMode::LocalScaleUp,
-                                    wall_ms,
-                                )
-                            },
-                            None,
-                        ));
+                        let wall_ms =
+                            (monotonic_now_ns().saturating_sub(started_ns) as f64) / 1_000_000.0;
+                        return Ok(QueryExecutionResponse {
+                            logical_plan: explain_text.clone(),
+                            optimized_plan: explain_text.clone(),
+                            physical_plan: explain_text.clone(),
+                            referenced_tables: Some(referenced_tables),
+                            explain_text: Some(explain_text),
+                            ..QueryExecutionResponse::empty(
+                                query_id,
+                                RoutingMode::LocalScaleUp,
+                                wall_ms,
+                            )
+                        });
                     }
                     goose_dataframe::internal::SqlOutput::Rows {
                         schema, batches, ..
@@ -456,7 +454,7 @@ impl ControlPlane {
                                     Ok(None) => {}
                                     Err(error) => {
                                         log::warn!(
-                                            "DELETE committed but registration refresh failed for '{}': {error}",
+                                            "{label} committed but registration refresh failed for '{}': {error}",
                                             record.name
                                         );
                                     }
@@ -534,55 +532,46 @@ impl ControlPlane {
                 (schema, batches, label, 0, mutates_catalog)
             }
         };
-        let (mut response, update) = self.finish_direct_response(
+        let mut response = self.finish_direct_response(
             query_id,
-            t0,
+            started_ns,
             max_rows,
             schema,
             batches,
             label.into(),
-            None,
         )?;
         response.referenced_tables = Some(referenced_tables);
         response.committed = committed;
         if workers_used != 0 {
             response.routing_mode = RoutingMode::DistributedCluster;
         }
-        Ok((response, update))
+        Ok(response)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Builds a uniform QueryExecutionResponse for direct DDL/introspection statements"
-    )]
-    pub(super) fn finish_direct_response(
+    pub(crate) fn finish_direct_response(
         &self,
         query_id: &str,
-        t0: Instant,
+        started_ns: u64,
         max_rows: Option<usize>,
         out_schema: Schema,
         batches: Vec<RowVector>,
         plan_label: String,
-        post_commit: Option<Box<SinkRegistration>>,
-    ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
-        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    ) -> exn::Result<QueryExecutionResponse, ControlError> {
+        let wall_ms = (monotonic_now_ns().saturating_sub(started_ns) as f64) / 1_000_000.0;
         let (columns, rows, total_rows, truncated) =
             crate::execution::summarize_batches(&out_schema, &batches, max_rows);
-        Ok((
-            QueryExecutionResponse {
-                schema: out_schema,
-                batches,
-                columns,
-                rows,
-                total_rows,
-                truncated,
-                logical_plan: plan_label.clone(),
-                optimized_plan: plan_label.clone(),
-                physical_plan: plan_label,
-                ..QueryExecutionResponse::empty(query_id, RoutingMode::LocalScaleUp, wall_ms)
-            },
-            post_commit,
-        ))
+        Ok(QueryExecutionResponse {
+            schema: out_schema,
+            batches,
+            columns,
+            rows,
+            total_rows,
+            truncated,
+            logical_plan: plan_label.clone(),
+            optimized_plan: plan_label.clone(),
+            physical_plan: plan_label,
+            ..QueryExecutionResponse::empty(query_id, RoutingMode::LocalScaleUp, wall_ms)
+        })
     }
 }
 

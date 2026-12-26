@@ -12,13 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
 
 use super::*;
+use crate::execution::FinalizePlanRequest;
+use crate::execution::render_physical_plan;
 use crate::planning::PlanCapture;
 use crate::planning::PreparedSql;
 use crate::planning::PreparedStatement;
+
+/// Logical plan, optional sink, and scan-byte estimate routed together.
+#[derive(Clone, Copy)]
+pub(crate) struct RouteTarget<'a> {
+    pub(crate) plan: &'a LogicalPlan,
+    pub(crate) sink: Option<&'a goose_ir::SinkSpec>,
+    pub(crate) bytes: u64,
+}
 
 /// Compare parallel work saved against the scheduling/exchange overhead of each barrier.
 /// Both sides of the inequality are expressed in equivalent local scan bytes.
@@ -160,6 +169,7 @@ impl WorkerDemand {
         self.estimated_memory_bytes = bytes;
         self
     }
+
     pub fn warm_width(
         &self,
         cfg: &PoolConfig,
@@ -229,14 +239,12 @@ impl ControlPlane {
 
     pub(super) fn choose_routing(
         &self,
-        plan: &LogicalPlan,
-        sink: Option<&goose_ir::SinkSpec>,
-        bytes: u64,
+        target: RouteTarget<'_>,
         state: &catalog::CatalogState,
-        session: &SessionContext,
         roster: Option<&[WorkerEntry]>,
     ) -> (RoutingMode, Vec<String>) {
-        if state.can_distribute_with_session(plan, sink, session) {
+        let session = &state.session;
+        if state.can_distribute(target.plan, target.sink) {
             let workers = roster.map_or_else(
                 || self.cluster.healthy_workers(),
                 |entries| {
@@ -252,8 +260,8 @@ impl ControlPlane {
             if !workers.is_empty()
                 && pays_for_exchange(
                     routed_scan_bytes(
-                        plan,
-                        bytes,
+                        target.plan,
+                        target.bytes,
                         threshold,
                         &session.effective_catalog(),
                         session,
@@ -264,7 +272,7 @@ impl ControlPlane {
                         .iter()
                         .map(|w| w.cpu_cores.max(1))
                         .fold(0usize, usize::saturating_add),
-                    exchange_barriers(plan),
+                    exchange_barriers(target.plan),
                 )
             {
                 let addrs: Vec<_> = workers.into_iter().map(|w| w.rpc_addr).collect();
@@ -276,36 +284,30 @@ impl ControlPlane {
         (RoutingMode::LocalScaleUp, Vec::new())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Carries the lifted sink alongside the logical plan for distribution routing"
-    )]
     pub(super) fn worker_demand(
         &self,
-        plan: &LogicalPlan,
-        sink: Option<&goose_ir::SinkSpec>,
-        bytes: u64,
+        target: RouteTarget<'_>,
         cfg: &PoolConfig,
         state: &catalog::CatalogState,
-        session: &SessionContext,
         trace: Option<&std::cell::RefCell<goose_optimizer::JoinTrace>>,
     ) -> WorkerDemand {
+        let session = &state.session;
         let effective = session.effective_catalog();
-        let splits = pool::split_count(plan, &effective, session.config().morsel_size);
+        let splits = pool::split_count(target.plan, &effective, session.config().morsel_size);
         // The local scan limit is a hard cap on what a query may read, not a cost.
-        let routed_bytes = if cfg.requires_workers(bytes) {
-            bytes
+        let routed_bytes = if cfg.requires_workers(target.bytes) {
+            target.bytes
         } else {
             let threshold = cfg.scale_out_threshold_bytes;
-            routed_scan_bytes(plan, bytes, threshold, &effective, session)
+            routed_scan_bytes(target.plan, target.bytes, threshold, &effective, session)
         };
         let workers = self.cluster.healthy_workers();
         // Without remote workers, EXPLAIN, admission and the worker plan agree
         // that a local-eligible query needs no remote nodes.
-        let cold_local = workers.is_empty() && cfg.runs_locally_when_cold(bytes);
+        let cold_local = workers.is_empty() && cfg.runs_locally_when_cold(target.bytes);
         let need = cfg.needed(
             !cold_local
-                && state.can_distribute_with_session(plan, sink, session)
+                && state.can_distribute(target.plan, target.sink)
                 && (goose_vector::ScanByteBudget::current()
                     .remaining()
                     .is_none()
@@ -323,16 +325,21 @@ impl ControlPlane {
             routed_bytes,
             splits,
             session.config().num_drivers,
-            exchange_barriers(plan),
+            exchange_barriers(target.plan),
         )
-        .with_affinity_keys(plan_affinity_keys(plan, state))
-        .with_estimated_memory_bytes(estimate_distributed_query_memory_bytes(plan, bytes));
+        .with_affinity_keys(plan_affinity_keys(target.plan, state))
+        .with_estimated_memory_bytes(estimate_distributed_query_memory_bytes(
+            target.plan,
+            target.bytes,
+        ));
         if need > 0 && demand.warm_limit.min(workers.len()) > need {
             let shaped = goose_optimizer::rules::JoinReorder::admission_shape_with_trace(
-                plan, session, trace,
+                target.plan,
+                session,
+                trace,
             );
             demand.fanout = goose_exec::planner::FanoutEstimate::new(
-                shaped.as_ref().unwrap_or(plan),
+                shaped.as_ref().unwrap_or(target.plan),
                 &effective,
                 Some(session),
                 session.config(),
@@ -351,19 +358,19 @@ impl ControlPlane {
         let _tenant = self.enter_tenant();
         let _limits = self.enter_inspection_limits(None);
         let (control, state) = self.inspection_snapshot()?;
-        let session = &state.session;
         let PreparedStatement::Plan(p) = control.prepare_sql(sql, &state, PlanCapture::None)?
         else {
             return Ok(0);
         };
         Ok(control
             .worker_demand(
-                &p.optimized.plan,
-                p.sink.as_deref(),
-                p.bytes,
+                RouteTarget {
+                    plan: &p.optimized.plan,
+                    sink: p.sink.as_deref(),
+                    bytes: p.bytes,
+                },
                 cfg,
                 &state,
-                session,
                 None,
             )
             .cold)
@@ -384,15 +391,12 @@ impl ControlPlane {
 
     pub(super) fn preview_route(
         &self,
-        plan: &LogicalPlan,
-        sink: Option<&goose_ir::SinkSpec>,
-        bytes: u64,
+        target: RouteTarget<'_>,
         state: &catalog::CatalogState,
-        session: &SessionContext,
         trace: Option<&std::cell::RefCell<goose_optimizer::JoinTrace>>,
     ) -> (RoutingMode, ExecutionMode) {
         if let Some(pool) = self.cluster.pool.get() {
-            let demand = self.worker_demand(plan, sink, bytes, &pool.cfg, state, session, trace);
+            let demand = self.worker_demand(target, &pool.cfg, state, trace);
             let n = pool.preview_width(&self.cluster, &demand);
             if n > 0 {
                 // Physical planning only needs the partition count.
@@ -403,7 +407,7 @@ impl ControlPlane {
             }
             return (RoutingMode::LocalScaleUp, ExecutionMode::Local);
         }
-        let (mode, worker_addrs) = self.choose_routing(plan, sink, bytes, state, session, None);
+        let (mode, worker_addrs) = self.choose_routing(target, state, None);
         match mode {
             RoutingMode::DistributedCluster => {
                 (mode, ExecutionMode::DistributedTcp { worker_addrs })
@@ -436,62 +440,44 @@ impl ControlPlane {
             };
 
             let (routing, mode) = control.preview_route(
-                &opt_res.plan,
-                sink.as_deref(),
-                est_bytes,
+                RouteTarget {
+                    plan: &opt_res.plan,
+                    sink: sink.as_deref(),
+                    bytes: est_bytes,
+                },
                 &state,
-                session,
                 None,
             );
-            let effective_cat = control.catalog_for_plan(session, &opt_res.plan, true)?;
             let exec_cfg = session.config().clone().with_execution_mode(mode);
-            let workers = exec_cfg.planning_workers(1);
-            let mut finalized = session
-                .optimizer()
-                .finalize_for_topology(
-                    opt_res,
-                    workers,
-                    exec_cfg.effective_broadcast_threshold_bytes(workers),
-                    Some(session),
-                )
-                .map_err(ControlError::from)?;
-            let mut plan_memo = finalized.take_memo();
-            let routed = finalized.plan;
-            let rbo_trace = rbo_trace_to_dtos(&finalized.trace);
+            let finalized = control.finalize_physical_plan(
+                opt_res,
+                FinalizePlanRequest {
+                    session,
+                    exec_cfg: &exec_cfg,
+                    target_workers: 1,
+                    plan_sink: sink.as_deref(),
+                    schema_only: true,
+                    capture_rbo_trace: true,
+                    record_choices: true,
+                },
+            )?;
+            let pruning = finalized
+                .phys_plan
+                .scan_pruning(&finalized.catalog_snapshot)
+                .map_err(ControlError::from_exec)?;
             let format = explain.unwrap_or_default().format;
             let render =
                 |node: ExplainNode| node.render_redacted(format, goose_io::redact_uri_in_text);
-            let (phys, choices, _) =
-                PhysicalPlanner::new_with_stats(&exec_cfg, &effective_cat, Some(session))
-                    .plan_optional_sink_with_memo_and_trace(
-                        &routed,
-                        sink.as_deref(),
-                        &mut plan_memo,
-                        1,
-                        true,
-                        false,
-                    )
-                    .map_err(ControlError::from_exec)?;
-            let pruning = phys
-                .scan_pruning(&effective_cat)
-                .map_err(ControlError::from_exec)?;
-            let physical = match format {
-                ExplainFormat::Text => goose_io::redact_uri_in_text(
-                    &PhysicalPlanner::display_choices(&phys, &choices, &pruning),
-                ),
-                ExplainFormat::Json => render(phys.explain_tree(&pruning).optional(
-                    "physical_alternatives",
-                    (!choices.is_empty()).then(|| choices.join("\n")),
-                )),
-            };
+            let physical =
+                render_physical_plan(&finalized.phys_plan, &finalized.choices, &pruning, format);
             let routed_tree = match sink.as_ref() {
-                Some(spec) => spec.explain_node(routed.explain_tree()),
-                None => routed.explain_tree(),
+                Some(spec) => spec.explain_node(finalized.opt_plan.explain_tree()),
+                None => finalized.opt_plan.explain_tree(),
             };
             (
                 render(*logical_tree.expect("EXPLAIN captures the bound plan")),
                 render(routed_tree),
-                rbo_trace,
+                finalized.rbo_trace,
                 est_bytes,
                 routing,
                 physical,

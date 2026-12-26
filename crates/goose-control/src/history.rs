@@ -34,7 +34,7 @@ use crate::catalog::FieldDto;
 use crate::catalog::schema_to_field_dtos;
 
 mod journal;
-mod redaction;
+pub(crate) mod redaction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoutingMode {

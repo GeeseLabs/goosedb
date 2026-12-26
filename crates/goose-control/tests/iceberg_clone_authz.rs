@@ -140,4 +140,19 @@ fn clone_table_requires_query_read_and_write_scopes() {
         )
         .unwrap_err();
     assert_eq!(policy_err.code, ErrorCode::AccessDenied, "{policy_err}");
+
+    // B6: iceberg_diff resolves registered table names through TableAuthorizer just like
+    // iceberg_snapshot and iceberg_metadata.
+    control
+        .execute_sql("INSERT INTO secret_src VALUES (2, 'second')", None)
+        .unwrap();
+    let v4_path = meta_dir.join("v4.metadata.json");
+    let v4_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&v4_path).unwrap()).unwrap();
+    let snap2 = v4_json["current-snapshot-id"].as_i64().unwrap();
+    let diff_sql = format!("SELECT * FROM iceberg_diff('secret_src', {snap_id}, {snap2})");
+    let diff_rows = control.execute_sql(&diff_sql, Some(10)).unwrap();
+    assert_eq!(diff_rows.rows.len(), 1);
+    let diff_err = denied_control.execute_sql(&diff_sql, Some(10)).unwrap_err();
+    assert_eq!(diff_err.code, ErrorCode::AccessDenied, "{diff_err}");
 }

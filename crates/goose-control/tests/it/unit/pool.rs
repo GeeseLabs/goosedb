@@ -104,17 +104,17 @@ fn saturated_queue_admits_shortest_first_and_aged_jobs_take_priority() {
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 3);
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
     });
-    let t0 = Instant::now();
-    let t1 = t0 + Duration::from_secs(31);
+    let t0 = goose_control::cluster::monotonic_now_ns_for_test();
+    let t1 = t0 + 31_000_000_000;
     let aged = Waiting {
         tenant: Default::default(),
         bytes: 900,
-        since: t0,
+        since_ns: t0,
     };
     let fresh = Waiting {
         tenant: Default::default(),
         bytes: 10,
-        since: t1,
+        since_ns: t1,
     };
     assert!(aged.priority_at(t1) < fresh.priority_at(t1));
 }
@@ -126,7 +126,7 @@ fn pending_requests_age_across_tenant_weights() {
     let a = goose_ir::TenantTag::new("bulk", 100).unwrap();
     let b = goose_ir::TenantTag::new("priority", 300).unwrap();
     let mut state = pool.state.lock();
-    let now = Instant::now();
+    let now = goose_control::cluster::monotonic_now_ns_for_test();
     for (id, tag, bytes) in [
         (21, a.clone(), 1),
         (22, b.clone(), 500),
@@ -138,15 +138,15 @@ fn pending_requests_age_across_tenant_weights() {
             Waiting {
                 tenant: tag,
                 bytes,
-                since: now,
+                since_ns: now,
             },
         );
     }
     state.clock.charge(&a, 1000);
-    let later = now + Duration::from_secs(31);
+    let later = now + 31_000_000_000;
     assert_eq!(state.head_at(now), Some("23"));
     for id in [22, 23] {
-        state.pending.get_mut(&id.to_string()).unwrap().since = later;
+        state.pending.get_mut(&id.to_string()).unwrap().since_ns = later;
     }
     assert_eq!(state.head_at(later), Some("21"));
     for id in [21, 22, 23] {

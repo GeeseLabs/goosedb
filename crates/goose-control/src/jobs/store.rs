@@ -389,10 +389,7 @@ impl ObjectStoreJobStore {
         job.result_uri = None;
         job.state_id
             .get_or_insert_with(|| self.lease.state_id().to_owned());
-        job.finish(
-            JobState::Failed,
-            Some((ErrorCode::Transport, INTERRUPTED.into())),
-        );
+        job.finish_with_error(&ControlError::new(ErrorCode::Transport, INTERRUPTED), None);
         Self::mark_interrupted(&mut job);
         match self.publish(&job) {
             Ok(Some(winner)) => return winner,
@@ -490,7 +487,7 @@ impl JobStore for ObjectStoreJobStore {
                     // Fence a delayed PUT with the failure against the same version.
                     let _cleanup = goose_vector::QueryDeadline::default().replace();
                     let timeout = super::StopReason::Timeout.error();
-                    failed.finish_error(&timeout);
+                    failed.finish_with_error(&timeout, None);
                     match self.publish(&failed) {
                         Ok(Some(winner)) => failed = winner,
                         Ok(None) => {}
@@ -498,9 +495,9 @@ impl JobStore for ObjectStoreJobStore {
                     }
                     (failed, timeout.into())
                 } else {
-                    failed.finish(
-                        JobState::Failed,
-                        Some((e.code, "Cannot persist job state".into())),
+                    failed.finish_with_error(
+                        &ControlError::new(e.code, "Cannot persist job state"),
+                        None,
                     );
                     (failed, e)
                 }

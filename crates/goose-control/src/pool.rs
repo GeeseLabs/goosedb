@@ -19,7 +19,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use fastant::Instant;
 use goose_io::TableSource;
 use goose_ir::ErrorCode;
 use goose_ir::LogicalPlan;
@@ -32,10 +31,22 @@ use crate::ClusterState;
 use crate::ControlError;
 use crate::JobState;
 use crate::WorkerEntry;
+use crate::cluster::monotonic_now_ns;
 use crate::routing::WorkerDemand;
 
 /// Default concurrent slot capacity per worker when `auto_slots_per_worker` is disabled.
 pub const DEFAULT_SLOTS_PER_WORKER: usize = 4;
+
+const AGING_THRESHOLD_NS: u64 = 30 * 1_000_000_000;
+
+/// Slot, scan-size, affinity, and memory demand passed to pool admission.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolAcquireRequest<'a> {
+    pub need: usize,
+    pub bytes: u64,
+    pub affinity_keys: &'a [String],
+    pub estimated_memory_bytes: u64,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -172,12 +183,12 @@ pub fn split_count(
 pub struct Waiting {
     pub tenant: goose_ir::TenantTag,
     pub bytes: u64,
-    pub since: Instant,
+    pub since_ns: u64,
 }
 
 impl Waiting {
-    pub fn priority_at(&self, now: Instant) -> (bool, u64) {
-        let old = now.saturating_duration_since(self.since) >= Duration::from_secs(30);
+    pub fn priority_at(&self, now_ns: u64) -> (bool, u64) {
+        let old = now_ns.saturating_sub(self.since_ns) >= AGING_THRESHOLD_NS;
         (!old, if old { 0 } else { self.bytes })
     }
 }
@@ -191,7 +202,7 @@ pub struct State {
     pub clock: goose_ir::WfqClock,
     pub pending: BTreeMap<String, Waiting>,
     tenant_queues: BTreeMap<String, BTreeSet<(u64, String)>>,
-    since_order: BTreeSet<(Instant, String)>,
+    since_order: BTreeSet<(u64, String)>,
     waiters: BTreeMap<String, Arc<Condvar>>,
     active_leases: BTreeMap<String, ActiveLease>,
     leased_slots: BTreeMap<String, usize>,
@@ -223,7 +234,7 @@ impl State {
             .entry(waiting.tenant.id().to_owned())
             .or_default()
             .insert((waiting.bytes, id.clone()));
-        self.since_order.insert((waiting.since, id.clone()));
+        self.since_order.insert((waiting.since_ns, id.clone()));
         self.waiters.insert(id.clone(), wake);
         self.pending.insert(id, waiting);
     }
@@ -238,19 +249,19 @@ impl State {
                     self.tenant_queues.remove(tenant_id);
                 }
             }
-            self.since_order.remove(&(waiting.since, id.to_owned()));
+            self.since_order.remove(&(waiting.since_ns, id.to_owned()));
         }
     }
 
     fn head(&self) -> Option<&str> {
-        self.head_at(Instant::now())
+        self.head_at(monotonic_now_ns())
     }
 
-    pub fn head_at(&self, now: Instant) -> Option<&str> {
+    pub fn head_at(&self, now_ns: u64) -> Option<&str> {
         if self.waiters.len() == self.pending.len() {
             let mut aged_head: Option<&str> = None;
-            for (since, id) in &self.since_order {
-                if now.saturating_duration_since(*since) < Duration::from_secs(30) {
+            for (since_ns, id) in &self.since_order {
+                if now_ns.saturating_sub(*since_ns) < AGING_THRESHOLD_NS {
                     break;
                 }
                 if aged_head.is_none_or(|cur| id.as_str() < cur) {
@@ -278,7 +289,7 @@ impl State {
         self.pending
             .iter()
             .min_by_key(|(id, waiting)| {
-                let (young, bytes) = waiting.priority_at(now);
+                let (young, bytes) = waiting.priority_at(now_ns);
                 (
                     young,
                     if young {
@@ -370,7 +381,7 @@ impl Drop for Registration<'_> {
 
 pub struct Lease<'a> {
     tenant: goose_ir::TenantTag,
-    granted: Instant,
+    granted_ns: u64,
     pool: &'a Pool,
     job_id: String,
     leases: Vec<(String, u64)>,
@@ -386,11 +397,12 @@ impl Lease<'_> {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
+        let elapsed_ms = monotonic_now_ns().saturating_sub(self.granted_ns) / 1_000_000;
         let mut state = self.pool.state.lock();
         state.active_leases.remove(&self.job_id);
         state.clock.charge(
             &self.tenant,
-            (self.leases.len() as u64).saturating_mul(self.granted.elapsed().as_millis() as u64),
+            (self.leases.len() as u64).saturating_mul(elapsed_ms),
         );
         state.clock.deactivate(&self.tenant);
         state.release_worker_leases(&self.leases);
@@ -549,6 +561,31 @@ impl Pool {
         }
     }
 
+    fn worker_exclusion_reason(
+        &self,
+        state: &State,
+        worker: &WorkerEntry,
+        req_mem: u64,
+    ) -> Option<&'static str> {
+        let limit = self.cfg.effective_worker_slots(worker);
+        match worker.state {
+            crate::cluster::WorkerLifecycleState::Offline => {
+                worker.offline_reason.or(Some("offline"))
+            }
+            crate::cluster::WorkerLifecycleState::Joining => Some("joining"),
+            crate::cluster::WorkerLifecycleState::Draining => Some("draining"),
+            _ if state.slots_on(&worker.worker_id) >= limit => Some("slots_leased"),
+            _ if limit == 1 && worker.active_tasks > 0 => Some("active_tasks"),
+            _ if !self.worker_fits_memory(state, worker, req_mem) => Some("memory_budget"),
+            _ => None,
+        }
+    }
+
+    fn worker_eligible(&self, state: &State, worker: &WorkerEntry, req_mem: u64) -> bool {
+        self.worker_exclusion_reason(state, worker, req_mem)
+            .is_none()
+    }
+
     #[cfg(feature = "test-utils")]
     pub fn worker_reserved_memory(&self, worker_id: &str) -> u64 {
         self.state.lock().memory_on(worker_id)
@@ -602,8 +639,10 @@ impl Pool {
                 .max(avg_ceil)
                 .min(slot_limit.saturating_sub(1));
             let cur_load = load(w);
-            let slots_full = state.slots_on(&w.worker_id) >= slot_limit
-                || (slot_limit == 1 && w.active_tasks > 0);
+            let slots_full = matches!(
+                self.worker_exclusion_reason(state, w, 0),
+                Some("slots_leased" | "active_tasks")
+            );
             let mem_blocked = !self.worker_fits_memory(state, w, req_mem);
             let overloaded = slots_full || mem_blocked || cur_load > load_bound;
             let score = rendezvous_score(&table_hash, &w.worker_id);
@@ -635,12 +674,7 @@ impl Pool {
             self.ranked_workers(&state, cluster.healthy_workers(), affinity_keys, req_mem);
         workers
             .into_iter()
-            .filter(|w| {
-                let limit = self.cfg.effective_worker_slots(w);
-                state.slots_on(&w.worker_id) < limit
-                    && (limit > 1 || w.active_tasks == 0)
-                    && self.worker_fits_memory(&state, w, req_mem)
-            })
+            .filter(|w| self.worker_eligible(&state, w, req_mem))
             .take(width)
             .map(|w| w.worker_id)
             .collect()
@@ -683,29 +717,26 @@ impl Pool {
         let healthy_count = healthy.len();
         let effective_required = required.min(healthy_count);
         let req_mem = per_worker_memory_bytes(demand.estimated_memory_bytes, effective_required);
-        let reason = |w: &WorkerEntry| {
-            let limit = self.cfg.effective_worker_slots(w);
-            match w.state {
-                crate::cluster::WorkerLifecycleState::Offline => {
-                    w.offline_reason.or(Some("offline"))
-                }
-                crate::cluster::WorkerLifecycleState::Joining => Some("joining"),
-                crate::cluster::WorkerLifecycleState::Draining => Some("draining"),
-                _ if state.slots_on(&w.worker_id) >= limit => Some("slots_leased"),
-                _ if limit == 1 && w.active_tasks > 0 => Some("active_tasks"),
-                _ if !self.worker_fits_memory(&state, w, req_mem) => Some("memory_budget"),
-                _ => None,
-            }
-        };
         goose_io::execution_log::event("admission_candidates", || {
             serde_json::json!({
-                "job_id":id,"requested_workers":required,"retry":retry,"estimated_memory_per_worker":req_mem,"candidates":snapshot.iter().map(|w| {
+                "job_id": id,
+                "requested_workers": required,
+                "retry": retry,
+                "estimated_memory_per_worker": req_mem,
+                "candidates": snapshot.iter().map(|w| {
                     let limit = self.cfg.effective_worker_slots(w);
-                    serde_json::json!({"worker_id":w.worker_id,"state":w.state,"excluded_reason":reason(w),
-                        "rpc_addr":w.rpc_addr,"instance_id":w.instance_id,
-                        "leased_slots":state.slots_on(&w.worker_id),"active_tasks":w.active_tasks,"slot_limit":limit,
-                        "reserved_memory_bytes":state.memory_on(&w.worker_id),
-                        "memory_budget_bytes":self.worker_memory_budget(w)})
+                    serde_json::json!({
+                        "worker_id": w.worker_id,
+                        "state": w.state,
+                        "excluded_reason": self.worker_exclusion_reason(&state, w, req_mem),
+                        "rpc_addr": w.rpc_addr,
+                        "instance_id": w.instance_id,
+                        "leased_slots": state.slots_on(&w.worker_id),
+                        "active_tasks": w.active_tasks,
+                        "slot_limit": limit,
+                        "reserved_memory_bytes": state.memory_on(&w.worker_id),
+                        "memory_budget_bytes": self.worker_memory_budget(w)
+                    })
                 }).collect::<Vec<_>>()
             })
         });
@@ -717,12 +748,7 @@ impl Pool {
             .sum();
         let workers: Vec<_> = workers
             .into_iter()
-            .filter(|w| {
-                let w_limit = self.cfg.effective_worker_slots(w);
-                state.slots_on(&w.worker_id) < w_limit
-                    && (w_limit > 1 || w.active_tasks == 0)
-                    && self.worker_fits_memory(&state, w, req_mem)
-            })
+            .filter(|w| self.worker_eligible(&state, w, req_mem))
             .collect();
         if state.stopped || !state.pending.is_empty() || minimum == 0 || workers.len() < minimum {
             return WarmAdmission::Unavailable;
@@ -747,8 +773,11 @@ impl Pool {
         if width < required {
             goose_io::execution_log::warning("reduced_worker_count", || {
                 serde_json::json!({
-                    "job_id":id,"requested_workers":required,"needed_workers":width,
-                    "available_workers":chosen.len(),"reason":"partial_warm_grant"
+                    "job_id": id,
+                    "requested_workers": required,
+                    "needed_workers": width,
+                    "available_workers": chosen.len(),
+                    "reason": "partial_warm_grant"
                 })
             });
         }
@@ -791,7 +820,7 @@ impl Pool {
         );
         Lease {
             tenant,
-            granted: Instant::now(),
+            granted_ns: monotonic_now_ns(),
             pool: self,
             job_id: id.into(),
             leases,
@@ -810,36 +839,31 @@ impl Pool {
         cancel: Option<&AtomicBool>,
         status: impl FnMut(JobState) -> exn::Result<(), ControlError>,
     ) -> exn::Result<Lease<'a>, ControlError> {
-        self.acquire_with_demand(cluster, id, need, bytes, &[], 0, cancel, status)
+        self.acquire_with_demand(
+            cluster,
+            id,
+            PoolAcquireRequest {
+                need,
+                bytes,
+                affinity_keys: &[],
+                estimated_memory_bytes: 0,
+            },
+            cancel,
+            status,
+        )
     }
 
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Test helper exposing table affinity and memory reservation admission"
-    )]
     pub fn acquire_with_demand<'a>(
         &'a self,
         cluster: &'a ClusterState,
         id: &str,
-        need: usize,
-        bytes: u64,
-        affinity_keys: &[String],
-        estimated_memory_bytes: u64,
+        req: PoolAcquireRequest<'_>,
         cancel: Option<&AtomicBool>,
         status: impl FnMut(JobState) -> exn::Result<(), ControlError>,
     ) -> exn::Result<Lease<'a>, ControlError> {
-        match self.acquire_outcome_with_demand(
-            cluster,
-            id,
-            need,
-            bytes,
-            affinity_keys,
-            estimated_memory_bytes,
-            cancel,
-            status,
-        )? {
+        match self.acquire_outcome_with_demand(cluster, id, req, cancel, status)? {
             AcquireOutcome::Leased(lease) => Ok(lease),
             AcquireOutcome::NoWorkers => Err(exn::Exn::new(ControlError::transport(
                 "No healthy workers available in static cluster",
@@ -857,21 +881,25 @@ impl Pool {
         cancel: Option<&AtomicBool>,
         status: impl FnMut(JobState) -> exn::Result<(), ControlError>,
     ) -> exn::Result<AcquireOutcome<'a>, ControlError> {
-        self.acquire_outcome_with_demand(cluster, id, need, bytes, &[], 0, cancel, status)
+        self.acquire_outcome_with_demand(
+            cluster,
+            id,
+            PoolAcquireRequest {
+                need,
+                bytes,
+                affinity_keys: &[],
+                estimated_memory_bytes: 0,
+            },
+            cancel,
+            status,
+        )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Carries slot, memory, and table-affinity requirements through the WFQ admission loop"
-    )]
     pub fn acquire_outcome_with_demand<'a>(
         &'a self,
         cluster: &'a ClusterState,
         id: &str,
-        need: usize,
-        bytes: u64,
-        affinity_keys: &[String],
-        estimated_memory_bytes: u64,
+        req: PoolAcquireRequest<'_>,
         cancel: Option<&AtomicBool>,
         mut status: impl FnMut(JobState) -> exn::Result<(), ControlError>,
     ) -> exn::Result<AcquireOutcome<'a>, ControlError> {
@@ -890,8 +918,8 @@ impl Pool {
             id.into(),
             Waiting {
                 tenant: tenant.clone(),
-                bytes,
-                since: Instant::now(),
+                bytes: req.bytes,
+                since_ns: monotonic_now_ns(),
             },
             Arc::clone(&my_wake),
         );
@@ -917,19 +945,14 @@ impl Pool {
                 .map(|w| self.cfg.effective_worker_slots(w))
                 .sum();
             let room = cluster_max_slots.saturating_sub(state.total_leased_slots());
-            let effective_need = need.min(healthy_count);
+            let effective_need = req.need.min(healthy_count);
             if head == Some(id) && room > 0 {
-                let req_mem = per_worker_memory_bytes(estimated_memory_bytes, effective_need);
+                let req_mem = per_worker_memory_bytes(req.estimated_memory_bytes, effective_need);
                 let (ranked, _) =
-                    self.ranked_workers(&state, healthy.clone(), affinity_keys, req_mem);
+                    self.ranked_workers(&state, healthy.clone(), req.affinity_keys, req_mem);
                 let mut free: Vec<_> = ranked
                     .into_iter()
-                    .filter(|w| {
-                        let w_slots = self.cfg.effective_worker_slots(w);
-                        state.slots_on(&w.worker_id) < w_slots
-                            && (w_slots > 1 || w.active_tasks == 0)
-                            && self.worker_fits_memory(&state, w, req_mem)
-                    })
+                    .filter(|w| self.worker_eligible(&state, w, req_mem))
                     .collect();
                 if free.len() >= effective_need {
                     free.truncate(effective_need);
@@ -944,7 +967,8 @@ impl Pool {
                 if !free.is_empty() {
                     let mut partial = free;
                     let partial_mem = loop {
-                        let mem = per_worker_memory_bytes(estimated_memory_bytes, partial.len());
+                        let mem =
+                            per_worker_memory_bytes(req.estimated_memory_bytes, partial.len());
                         let before = partial.len();
                         partial.retain(|w| self.worker_fits_memory(&state, w, mem));
                         if partial.is_empty() || partial.len() == before {

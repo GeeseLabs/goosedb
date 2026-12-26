@@ -241,8 +241,7 @@ fn heartbeats_use_the_same_liveness_rule_as_worker_listing() {
                 0,
                 None,
                 None,
-                expired,
-                expired_ns
+                (expired, expired_ns),
             )
             .is_err()
     );
@@ -316,8 +315,7 @@ fn drain_activity_cannot_replace_a_newer_heartbeat_or_another_instance() {
             2,
             None,
             None,
-            hb_at,
-            monotonic_now_ns_for_test() + 1_000_000_000,
+            (hb_at, monotonic_now_ns_for_test() + 1_000_000_000),
         )
         .unwrap();
     let load = || state.healthy_workers()[0].active_tasks;
@@ -424,4 +422,86 @@ fn a_worker_must_finish_sync_and_heartbeat_its_current_registration() {
             .is_err()
     );
     assert_eq!(state.list_workers()[0].state, WorkerLifecycleState::Offline);
+}
+
+#[test]
+fn drain_worker_rejects_offline_and_stale_workers_without_resurrection() {
+    let runtime = goose_ir::runtime::SimRuntime::from_seed(42);
+    let context = goose_ir::GlobalContext::isolated()
+        .simulation(runtime.clone())
+        .build();
+    let _entered = context.enter();
+    let state = ClusterState::new(0);
+    let timeout_ns = duration_ns_for_test(state.stale_timeout_for_test());
+
+    // 1. Explicitly Offline worker cannot be resurrected to Draining.
+    let w1 = state
+        .start_worker_registration_for_test(
+            "w1".into(),
+            "127.0.0.1:4101".into(),
+            None,
+            (2, 2),
+            1,
+            None,
+        )
+        .unwrap();
+    let w1 = state.finish_worker_registration_for_test(&w1).unwrap();
+    runtime.advance_by(timeout_ns + 1);
+    assert_eq!(state.evict_stale_workers(), 1);
+    let err = state
+        .drain_worker_generation_for_test("w1", Some(w1.generation))
+        .unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::Conflict);
+    let listed_w1 = state
+        .list_workers()
+        .into_iter()
+        .find(|w| w.worker_id == "w1")
+        .unwrap();
+    assert_eq!(listed_w1.state, WorkerLifecycleState::Offline);
+
+    // 2. Stale (timed-out, not yet evicted) worker transitions to Offline and rejects drain.
+    let w2 = state
+        .start_worker_registration_for_test(
+            "w2".into(),
+            "127.0.0.1:4102".into(),
+            None,
+            (2, 2),
+            2,
+            None,
+        )
+        .unwrap();
+    let w2 = state.finish_worker_registration_for_test(&w2).unwrap();
+    runtime.advance_by(timeout_ns + 1);
+    let err = state
+        .drain_worker_generation_for_test("w2", Some(w2.generation))
+        .unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::Conflict);
+    let listed_w2 = state
+        .list_workers()
+        .into_iter()
+        .find(|w| w.worker_id == "w2")
+        .unwrap();
+    assert_eq!(listed_w2.state, WorkerLifecycleState::Offline);
+    assert!(state.healthy_workers().is_empty());
+
+    // 3. Joining -> Draining and idempotent Draining -> Draining remain permitted.
+    let w3 = state
+        .start_worker_registration_for_test(
+            "w3".into(),
+            "127.0.0.1:4103".into(),
+            None,
+            (2, 2),
+            3,
+            None,
+        )
+        .unwrap();
+    assert_eq!(w3.state, WorkerLifecycleState::Joining);
+    let drained = state
+        .drain_worker_generation_for_test("w3", Some(w3.generation))
+        .unwrap();
+    assert_eq!(drained.state, WorkerLifecycleState::Draining);
+    let drained_again = state
+        .drain_worker_generation_for_test("w3", Some(w3.generation))
+        .unwrap();
+    assert_eq!(drained_again.state, WorkerLifecycleState::Draining);
 }

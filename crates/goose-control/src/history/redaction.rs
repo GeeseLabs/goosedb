@@ -53,6 +53,15 @@ fn sensitive(text: &str) -> bool {
     .any(|key| lower.contains(key))
 }
 
+pub(crate) fn redact_log_preview(text: &str, max_bytes: usize) -> String {
+    let mut safe = goose_io::opendal_store::redact_storage_error(text);
+    if sensitive(&safe) {
+        return "[redacted]".to_owned();
+    }
+    safe.truncate(safe.floor_char_boundary(max_bytes));
+    safe
+}
+
 // Cover plans, errors, sink details and arbitrary nested profile metadata too.
 fn redact(value: &mut Value) {
     match value {
