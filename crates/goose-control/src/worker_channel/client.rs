@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use asyncband::mpsc;
 use goose_exec::WorkerNode;
+use goose_exec::WorkerTunnelDispatcher;
 use goose_exec::distributed::transport::TUNNEL_FRAME_CONTROL;
 use goose_exec::distributed::transport::TUNNEL_FRAME_REPLY;
 use goose_exec::distributed::transport::TunnelSession;
@@ -121,6 +122,8 @@ pub struct WorkerChannelClient {
     closed: Arc<AtomicBool>,
     heartbeat_waiters: Arc<Mutex<HeartbeatWaiterState>>,
     coord_session: Arc<TunnelSession>,
+    dispatcher: Option<Arc<WorkerTunnelDispatcher>>,
+    dispatcher_close_lock: Arc<Mutex<()>>,
     reader_task: Option<tokio::task::JoinHandle<()>>,
     writer_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -216,7 +219,8 @@ impl WorkerChannelClient {
         let coord_session = TunnelSession::new_worker_client(Arc::clone(&send_tx));
         let coord_addr = tunnel_coordinator_addr(&rpc_addr);
         register_worker_tunnel(coord_addr.clone(), Arc::clone(&coord_session));
-        let dispatcher = worker.tunnel_dispatcher(send_tx);
+        let dispatcher = Arc::new(worker.tunnel_dispatcher(send_tx));
+        let dispatcher_close_lock = Arc::new(Mutex::new(()));
 
         let global = goose_ir::GlobalContext::current();
         let writer_waiters = Arc::clone(&heartbeat_waiters);
@@ -242,6 +246,8 @@ impl WorkerChannelClient {
         let reader_waiters = Arc::clone(&heartbeat_waiters);
         let reader_coord = Arc::clone(&coord_session);
         let reader_coord_addr = coord_addr.clone();
+        let reader_dispatcher = Arc::clone(&dispatcher);
+        let reader_close_lock = Arc::clone(&dispatcher_close_lock);
         let reader_task = tokio::spawn(global.scope(async move {
             let mut graceful_close = false;
             loop {
@@ -294,7 +300,7 @@ impl WorkerChannelClient {
                         }
                         if kind == TUNNEL_FRAME_REPLY && call_id.is_multiple_of(2) {
                             reader_coord.deliver_reply_slice(call_id, payload);
-                        } else if dispatcher.dispatch_frame(&frame).is_err() {
+                        } else if reader_dispatcher.dispatch_frame(&frame).is_err() {
                             break;
                         }
                     }
@@ -306,12 +312,18 @@ impl WorkerChannelClient {
                 .fail_all("Coordinator control channel closed");
             reader_coord.close("Coordinator control channel closed");
             unregister_worker_tunnel(&reader_coord_addr, &reader_coord);
-            dispatcher.close();
+            // Close the outbound queue BEFORE joining dispatcher worker threads so any
+            // stage/data thread blocked in `push_data_blocking` wakes immediately.
             if graceful_close {
                 reader_queue.close_with_frame();
             } else {
                 reader_queue.close_abort();
             }
+            let _ = crate::spawn_control_cancel(move || {
+                let _guard = reader_close_lock.lock();
+                reader_dispatcher.close();
+            })
+            .await;
         }));
 
         Ok(Self {
@@ -323,6 +335,8 @@ impl WorkerChannelClient {
             closed,
             heartbeat_waiters,
             coord_session,
+            dispatcher: Some(dispatcher),
+            dispatcher_close_lock,
             reader_task: Some(reader_task),
             writer_task: Some(writer_task),
         })
@@ -492,6 +506,15 @@ impl WorkerChannelClient {
             reader.abort();
             let _ = reader.await;
         }
+        self.queue.close_abort();
+        if let Some(dispatcher) = self.dispatcher.take() {
+            let close_lock = Arc::clone(&self.dispatcher_close_lock);
+            let _ = crate::spawn_control_cancel(move || {
+                let _guard = close_lock.lock();
+                dispatcher.close();
+            })
+            .await;
+        }
     }
 }
 
@@ -509,6 +532,13 @@ impl Drop for WorkerChannelClient {
         }
         if let Some(writer) = self.writer_task.take() {
             writer.abort();
+        }
+        if let Some(dispatcher) = self.dispatcher.take() {
+            let close_lock = Arc::clone(&self.dispatcher_close_lock);
+            crate::submit_control_cancel(move || {
+                let _guard = close_lock.lock();
+                dispatcher.close();
+            });
         }
     }
 }

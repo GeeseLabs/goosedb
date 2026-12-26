@@ -414,15 +414,6 @@ impl ObjectStoreJobStore {
         job
     }
 
-    /// Unfinished records belong to this coordinator only when it issued them;
-    /// anything an earlier epoch left unfinished can no longer complete.
-    fn issued_here(&self, job: &JobRecord) -> bool {
-        match super::job_epoch(&job.job_id) {
-            Some(epoch) => self.lease.issued(epoch),
-            None => job.coordinator_id == self.coordinator_id,
-        }
-    }
-
     fn reconcile_uncertain(&self, mut job: JobRecord) -> JobRecord {
         let mut clean = job.clone();
         clean.publication_uncertain = false;
@@ -446,6 +437,9 @@ impl ObjectStoreJobStore {
         }
     }
 
+    /// Unfinished records belong to an earlier coordinator (`epoch < first_epoch`),
+    /// this coordinator (`first_epoch <= epoch <= held.epoch`), or a newer
+    /// successor coordinator (`epoch > held.epoch`).
     fn load(&self, id: &str, missing: impl FnOnce() -> Option<JobRecord>) -> Option<JobRecord> {
         if let Some(job) = self.hot.get(id) {
             return Some(if job.publication_uncertain {
@@ -460,10 +454,34 @@ impl ObjectStoreJobStore {
         let job = match self.read_job(id) {
             Ok(Some(job)) if job.job_id != id => return None,
             Ok(Some(job)) if job.state.terminal() => job,
-            // Our initial PUT may be visible before the claim or hot insertion.
-            Ok(Some(job)) if self.issued_here(&job) => return self.hot.get(id),
-            Ok(Some(job)) => self.interrupted(job),
-            Ok(None) => self.interrupted(missing()?),
+            Ok(Some(job)) => match super::job_epoch(&job.job_id) {
+                Some(epoch) if epoch < self.lease.first_epoch() => self.interrupted(job),
+                // Our initial PUT may be visible before the claim or hot insertion.
+                Some(epoch) if self.lease.issued(epoch) => return self.hot.get(id),
+                // A newer coordinator holds the lease and owns this live job; mark
+                // our lease lost and return it without persisting a bogus INTERRUPTED
+                // state or caching a non-terminal remote record in `self.hot`.
+                Some(_) => {
+                    self.lease.mark_lost();
+                    return Some(job);
+                }
+                None if job.coordinator_id == self.coordinator_id => return self.hot.get(id),
+                None => self.interrupted(job),
+            },
+            Ok(None) => {
+                let missing_job = missing()?;
+                match super::job_epoch(&missing_job.job_id) {
+                    Some(epoch) if epoch < self.lease.first_epoch() => {
+                        self.interrupted(missing_job)
+                    }
+                    Some(epoch) if self.lease.issued(epoch) => return self.hot.get(id),
+                    Some(_) => {
+                        self.lease.mark_lost();
+                        return Some(missing_job);
+                    }
+                    None => self.interrupted(missing_job),
+                }
+            }
             Err(e) => {
                 log::warn!("Cannot read coordinator state: {e}");
                 return None;

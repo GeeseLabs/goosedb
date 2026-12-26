@@ -632,6 +632,9 @@ impl JobManager {
     }
 
     fn stop(&self, id: &str, reason: StopReason) -> exn::Result<JobRecord, ControlError> {
+        // Declared before `_publishing` so if anything unwinds before explicit drop,
+        // `_publishing` is released before `JobReservation::drop` acquires `publication`.
+        let mut removed_task = None;
         let publication = self.publication(id);
         let _publishing = publication.as_ref().map(|lock| lock.lock());
         let mut active = self.active.lock();
@@ -658,8 +661,10 @@ impl JobManager {
         let cluster = a.cluster.upgrade();
         let reason = *a.reason.get_or_insert(reason);
         a.flag.store(true, Ordering::Release);
-        let queued = matches!(job.state, JobState::Queued);
-        if queued {
+        if matches!(job.state, JobState::Queued) {
+            removed_task = self.exec_pool.cancel_queued(id);
+        }
+        if removed_task.is_some() {
             a.stop_timers();
             a.observe_pool_wait(&mut job.progress);
             a.pool_wait_ns = None;
@@ -670,15 +675,14 @@ impl JobManager {
         if let Some(c) = cluster {
             c.wake_pool();
         }
-        if queued {
-            self.store.update(&job)?;
-            // Release `_publishing` before dropping a removed queued task so its `JobReservation`
+        if let Some(task) = removed_task {
+            let update_result = self.store.update(&job);
+            // Release `_publishing` before dropping the removed queued task so its `JobReservation`
             // drop can acquire `publication` and immediately free the admission slot without
             // waiting for occupied execution threads.
             drop(_publishing);
-            if let Some(task) = self.exec_pool.cancel_queued(id) {
-                drop(task);
-            }
+            drop(task);
+            update_result?;
         }
         Ok(job)
     }

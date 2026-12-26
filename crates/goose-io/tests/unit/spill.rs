@@ -289,3 +289,302 @@ fn coalesced_wire_chunks_read_into_zero_copy_spans_and_verify_crc32() {
     drop(r);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn governor_clears_pressure_without_reclaimers_on_unlink_cancel_and_reserve() {
+    use std::path::Path;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    use goose_io::QuerySpillAccount;
+    use goose_io::SpillCapacityPolicy;
+    use goose_io::SpillGovernor;
+    use goose_io::SpillPressureState;
+    use goose_io::SpillVolumeProbe;
+    use goose_io::SpillVolumeSnapshot;
+
+    struct StaticProbe {
+        available: AtomicU64,
+        reflects_committed: bool,
+    }
+
+    impl SpillVolumeProbe for StaticProbe {
+        fn snapshot(
+            &self,
+            _path: &Path,
+        ) -> exn::Result<Option<SpillVolumeSnapshot>, goose_io::IoError> {
+            Ok(Some(SpillVolumeSnapshot {
+                device_id: 401,
+                available_bytes: self.available.load(Ordering::Acquire),
+                total_bytes: 1_000_000,
+                available_inodes: Some(10_000),
+                memory_backed: false,
+                shares_root: false,
+            }))
+        }
+
+        fn reflects_committed_writes(&self) -> bool {
+            self.reflects_committed
+        }
+    }
+
+    let probe = Arc::new(StaticProbe {
+        available: AtomicU64::new(100_000),
+        reflects_committed: false,
+    });
+    let gov = Arc::new(SpillGovernor::with_probe(
+        SpillCapacityPolicy::explicit(Some(100_000), 0),
+        probe,
+    ));
+    let account = QuerySpillAccount::new("q-no-reclaimer", None);
+    let path = std::env::temp_dir().join("no_reclaimer_spill.gsf");
+
+    // Push utilization to 95% (Overflow) with zero reclaimers registered (`fills_suspended ==
+    // false`).
+    let res = gov.reserve(401, &path, &account, 95_000).unwrap();
+    res.commit(95_000);
+    assert_eq!(gov.device_pressure(401), SpillPressureState::Overflow);
+    assert_eq!(gov.pressure_for_path(&path), SpillPressureState::Overflow);
+
+    // Unlink 100% of spill files: pressure must drop back to Normal even without reclaimers.
+    gov.release_file(401, &path, &account, 95_000, Ok(()));
+    assert_eq!(gov.device_pressure(401), SpillPressureState::Normal);
+    assert_eq!(gov.pressure_for_path(&path), SpillPressureState::Normal);
+
+    // Cancelling a high-utilization reservation must also clear pressure back to Normal.
+    let pending = gov.reserve(401, &path, &account, 92_000).unwrap();
+    assert_eq!(gov.device_pressure(401), SpillPressureState::Overflow);
+    drop(pending);
+    assert_eq!(gov.device_pressure(401), SpillPressureState::Normal);
+
+    // Hitting Critical and then admitting a low-utilization reservation resets pressure to Normal.
+    let err = gov.reserve(401, &path, &account, 100_000);
+    assert!(err.is_ok());
+    let reject = gov.reserve(401, &path, &account, 10_000);
+    assert!(reject.is_err());
+    drop(err.unwrap());
+    let small = gov.reserve(401, &path, &account, 10_000).unwrap();
+    assert_eq!(gov.device_pressure(401), SpillPressureState::Normal);
+    drop(small);
+}
+
+#[test]
+fn governor_resumes_fills_under_reflecting_probe_after_hitting_reserve() {
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use goose_io::QuerySpillAccount;
+    use goose_io::ReclaimOutcome;
+    use goose_io::SpillCapacityPolicy;
+    use goose_io::SpillGovernor;
+    use goose_io::SpillPressureState;
+    use goose_io::SpillSpaceReclaimer;
+    use goose_io::SpillVolumeProbe;
+    use goose_io::SpillVolumeSnapshot;
+
+    struct OsLikeProbe {
+        available: AtomicU64,
+    }
+
+    impl SpillVolumeProbe for OsLikeProbe {
+        fn snapshot(
+            &self,
+            _path: &Path,
+        ) -> exn::Result<Option<SpillVolumeSnapshot>, goose_io::IoError> {
+            Ok(Some(SpillVolumeSnapshot {
+                device_id: 402,
+                available_bytes: self.available.load(Ordering::Acquire),
+                total_bytes: 1_000_000,
+                available_inodes: Some(10_000),
+                memory_backed: false,
+                shares_root: false,
+            }))
+        }
+
+        fn reflects_committed_writes(&self) -> bool {
+            true
+        }
+    }
+
+    struct TrackingReclaimer {
+        suspended: AtomicBool,
+        resumes: AtomicUsize,
+    }
+
+    impl SpillSpaceReclaimer for TrackingReclaimer {
+        fn suspend_fills(&self, _device_id: u64) {
+            self.suspended.store(true, Ordering::Release);
+        }
+
+        fn reclaim(
+            &self,
+            _device_id: u64,
+            _target_bytes: u64,
+        ) -> exn::Result<ReclaimOutcome, goose_io::IoError> {
+            Ok(ReclaimOutcome::default())
+        }
+
+        fn resume_fills(&self, _device_id: u64) {
+            self.suspended.store(false, Ordering::Release);
+            self.resumes.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    // Reserve = 200_000, initial available = 1_000_000 -> effective budget = 800_000.
+    let probe = Arc::new(OsLikeProbe {
+        available: AtomicU64::new(1_000_000),
+    });
+    let gov = Arc::new(SpillGovernor::with_probe(
+        SpillCapacityPolicy::explicit(None, 200_000),
+        Arc::clone(&probe) as Arc<dyn SpillVolumeProbe>,
+    ));
+    let reclaimer = Arc::new(TrackingReclaimer {
+        suspended: AtomicBool::new(false),
+        resumes: AtomicUsize::new(0),
+    });
+    gov.register_reclaimer(Arc::clone(&reclaimer) as Arc<dyn SpillSpaceReclaimer>);
+    let account = QuerySpillAccount::new("q-os-reflect", None);
+    let path = std::env::temp_dir().join("os_reflect_spill.gsf");
+
+    // Commit 800_000 bytes and reflect the physical write in the OS-like probe (`available ==
+    // reserve`).
+    let res = gov.reserve(402, &path, &account, 800_000).unwrap();
+    res.commit(800_000);
+    probe.available.store(200_000, Ordering::Release);
+
+    // Trigger Critical pressure + suspended fills when disk is at the reserve floor.
+    let err = gov
+        .reserve(402, &path, &account, 10_000)
+        .err()
+        .expect("must reject at reserve floor");
+    assert_eq!(err.code, ErrorCode::QuotaExceeded);
+    assert!(reclaimer.suspended.load(Ordering::Acquire));
+    assert_eq!(gov.device_pressure(402), SpillPressureState::Critical);
+    assert!(gov.device_snapshot(402).unwrap().fills_suspended);
+
+    // Unlink the 800_000-byte file: OS frees blocks back to 1_000_000 before `release_file`.
+    probe.available.store(1_000_000, Ordering::Release);
+    gov.release_file(402, &path, &account, 800_000, Ok(()));
+
+    assert!(
+        !reclaimer.suspended.load(Ordering::Acquire),
+        "reclaimer fills must resume once OS-reflected spill space is freed"
+    );
+    assert_eq!(reclaimer.resumes.load(Ordering::Acquire), 1);
+    assert_eq!(gov.device_pressure(402), SpillPressureState::Normal);
+    assert!(!gov.device_snapshot(402).unwrap().fills_suspended);
+    assert_eq!(gov.pressure_for_path(&path), SpillPressureState::Normal);
+}
+
+#[test]
+fn disk_spill_writer_fences_quota_exceeded_without_poisoning_finish_disk() {
+    use std::path::Path;
+
+    use goose_io::QuerySpillAccount;
+    use goose_io::SpillCapacityPolicy;
+    use goose_io::SpillGovernor;
+    use goose_io::SpillVolumeProbe;
+    use goose_io::SpillVolumeSnapshot;
+
+    struct FixedProbe;
+    impl SpillVolumeProbe for FixedProbe {
+        fn snapshot(
+            &self,
+            _path: &Path,
+        ) -> exn::Result<Option<SpillVolumeSnapshot>, goose_io::IoError> {
+            Ok(Some(SpillVolumeSnapshot {
+                device_id: 403,
+                available_bytes: 512 * 1024,
+                total_bytes: 1024 * 1024,
+                available_inodes: Some(10_000),
+                memory_backed: false,
+                shares_root: false,
+            }))
+        }
+
+        fn reflects_committed_writes(&self) -> bool {
+            false
+        }
+    }
+
+    let context = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(5 << 20))
+        .build();
+    let _guard = context.enter();
+    let root = std::env::temp_dir().join(format!("goose_quota_fence_{}", goose_io::new_run_id()));
+
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "payload",
+        DataType::Utf8,
+        false,
+    )]));
+    let distinct: Vec<_> = (0..1000)
+        .map(|i| ScalarValue::Utf8(format!("{i}{}", "a".repeat(1024))))
+        .collect();
+    let dictionary = Vector::from_scalars(&DataType::Utf8, &distinct).unwrap();
+    let inner = Vector::from_dictionary(
+        goose_vector::AlignedBuffer::from_slice(&(0..1000).map(|i| i % 1000).collect::<Vec<_>>()),
+        dictionary,
+        None,
+    )
+    .unwrap();
+    let indices: Vec<_> = (0..600u32).map(|i| i % 7).collect();
+    let col = Vector::from_dictionary(
+        goose_vector::AlignedBuffer::from_slice(&indices),
+        inner,
+        None,
+    )
+    .unwrap();
+    let selection = goose_vector::SelectivityVector::from_bitmap(goose_vector::Bitmap::from_bools(
+        &(0..600).map(|i| i % 2 == 1).collect::<Vec<_>>(),
+    ));
+    let batch = RowVector::new(schema, vec![col])
+        .unwrap()
+        .with_selection(selection);
+
+    // Measure how much one streaming subdivision batch takes, then cap right between
+    // sub-batch 0 and the full batch so `emitted_blocks > 0` before `QuotaExceeded`.
+    let probe_rt = DiskSpillRuntime::new(root.join("probe"));
+    let mut probe_writer = probe_rt.create_disk_spill_file("probe").unwrap();
+    let full_bytes = probe_writer.write_streaming_batch(&batch).unwrap();
+    let probe_reader = probe_writer.finish_disk().unwrap();
+    assert!(probe_reader.num_batches() >= 2);
+    drop(probe_reader);
+    drop(probe_rt);
+
+    let cap = (full_bytes / 2).max(1);
+    let gov = Arc::new(SpillGovernor::with_probe(
+        SpillCapacityPolicy::explicit(Some(cap), 0),
+        Arc::new(FixedProbe),
+    ));
+    let account = QuerySpillAccount::new("q-quota-fence", None);
+    let rt = DiskSpillRuntime::with_governor(root.join("actual"), gov, account);
+    let mut writer = rt.create_disk_spill_file("fenced").unwrap();
+    let err = writer
+        .write_streaming_batch(&batch)
+        .expect_err("second sub-batch must hit local quota");
+    assert_eq!(err.code, ErrorCode::QuotaExceeded);
+
+    // Subsequent appends on the same local writer are fenced with QuotaExceeded.
+    let second_err = writer
+        .write_wire_chunk(b"tiny")
+        .expect_err("fenced local writer must reject further appends");
+    assert_eq!(second_err.code, ErrorCode::QuotaExceeded);
+
+    // Finishing the local writer must succeed and expose all already-committed sub-batches.
+    let reader = writer
+        .finish_disk()
+        .expect("finish_disk must seal committed sub-batches");
+    assert!(reader.num_batches() >= 1);
+    let mut rows = 0;
+    for idx in 0..reader.num_batches() {
+        rows += reader.read_batch(idx).unwrap().active_rows();
+    }
+    assert!(rows > 0 && rows < batch.active_rows());
+    drop(reader);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&root);
+}

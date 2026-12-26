@@ -795,3 +795,97 @@ fn shared_provider_binds_quota_and_cancel_at_open() {
         .write_wire_chunk(&[1; 32])
         .unwrap();
 }
+
+#[test]
+fn tiered_streaming_subdivision_quota_exceeded_seals_local_and_overflows_tail_remotely() {
+    let context = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(5 << 20))
+        .build();
+    let _guard = context.enter();
+    let dir = TestDir::new("tiered_streaming_quota_failover");
+    let local_root = dir.path().join("local");
+
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "payload",
+        DataType::Utf8,
+        false,
+    )]));
+    let distinct: Vec<_> = (0..1000)
+        .map(|i| ScalarValue::Utf8(format!("{i}{}", "a".repeat(1024))))
+        .collect();
+    let dictionary = Vector::from_scalars(&DataType::Utf8, &distinct).unwrap();
+    let inner = Vector::from_dictionary(
+        goose_vector::AlignedBuffer::from_slice(&(0..1000).map(|i| i % 1000).collect::<Vec<_>>()),
+        dictionary,
+        None,
+    )
+    .unwrap();
+    let indices: Vec<_> = (0..600u32).map(|i| i % 7).collect();
+    let col = Vector::from_dictionary(
+        goose_vector::AlignedBuffer::from_slice(&indices),
+        inner,
+        None,
+    )
+    .unwrap();
+    let selection = goose_vector::SelectivityVector::from_bitmap(goose_vector::Bitmap::from_bools(
+        &(0..600).map(|i| i % 2 == 1).collect::<Vec<_>>(),
+    ));
+    let batch = RowVector::new(Arc::clone(&schema), vec![col])
+        .unwrap()
+        .with_selection(selection);
+
+    // Measure full subdivided local footprint, then set local cap to half so sub-batch 0
+    // commits locally (`emitted_blocks > 0`) and a later sub-batch hits `QuotaExceeded`.
+    let measure_rt = DiskSpillRuntime::new(dir.path().join("measure"));
+    let mut measure_writer = measure_rt.create_disk_spill_file("measure").unwrap();
+    let full_bytes = measure_writer.write_streaming_batch(&batch).unwrap();
+    let measure_reader = measure_writer.finish_disk().unwrap();
+    assert!(measure_reader.num_batches() >= 2);
+    drop(measure_reader);
+    drop(measure_rt);
+
+    let local_cap = (full_bytes / 2).max(1);
+    let probe = Arc::new(FixedVolumeProbe {
+        device_id: 309,
+        available_bytes: local_cap,
+        total_bytes: 1024 * 1024,
+    });
+    let gov = Arc::new(SpillGovernor::with_probe(
+        SpillCapacityPolicy::explicit(Some(local_cap), 0),
+        probe,
+    ));
+    let account = QuerySpillAccount::new("q-tiered-subdivision-failover", None);
+    let local =
+        DiskSpillRuntime::with_governor(&local_root, Arc::clone(&gov), Arc::clone(&account));
+    let backend = SimulatedSpillBackend::new();
+    let remote = ObjectStoreSpillRuntime::with_backend(
+        "s3://sim-bucket/subdivision-failover",
+        Arc::clone(&backend) as Arc<dyn RemoteSpillBackend>,
+        Arc::clone(&account),
+        SpillUploadPolicy {
+            part_bytes: 32 * 1024,
+            max_worker_uploads: 4,
+            max_query_uploads: 2,
+            max_workspace_bytes: 256 * 1024,
+            max_part_retries: 1,
+        },
+        None,
+    );
+    let tiered = TieredSpillRuntime::new(Some(local), Some(remote));
+
+    let mut writer = tiered.create_tiered_spill_file("sort_run").unwrap();
+    let written = writer
+        .write_streaming_batch(&batch)
+        .expect("mid-subdivision QuotaExceeded must seamlessly overflow to remote");
+    assert!(written > 0);
+    let reader = writer.finish_tiered().unwrap();
+    assert_eq!(reader.local_segment_count(), 1);
+    assert_eq!(reader.remote_segment_count(), 1);
+
+    let parts: Vec<RowVector> = (0..reader.num_batches())
+        .map(|i| reader.read_batch(i).unwrap())
+        .collect();
+    assert_eq!(RowVector::concat(schema, &parts).unwrap(), batch.compact());
+    drop(reader);
+    assert!(backend.object_keys().is_empty());
+}

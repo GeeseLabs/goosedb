@@ -599,9 +599,14 @@ impl ClusterState {
     }
 
     fn evict_stale_workers_at(&self, now_ns: u64) -> usize {
-        self.workers
+        let evicted = self
+            .workers
             .write()
-            .evict_stale(now_ns, self.stale_timeout())
+            .evict_stale(now_ns, self.stale_timeout());
+        if evicted > 0 {
+            self.wake_pool();
+        }
+        evicted
     }
 
     pub(super) fn stale_timeout(&self) -> std::time::Duration {

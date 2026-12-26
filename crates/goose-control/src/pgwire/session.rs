@@ -754,16 +754,89 @@ impl<'a> Session<'a> {
         let sandbox_out = Arc::new(parking_lot::Mutex::new(self.sandbox));
         let mut request = self.request(refusal.as_ref(), sql, params);
         request.sandbox_out = Some(sandbox_out.clone());
+        enum SubmitCancelState {
+            Pending,
+            Bound(String),
+            Abandoned,
+        }
+        struct SubmitCancelGuard {
+            state: Arc<parking_lot::Mutex<SubmitCancelState>>,
+            jobs: Arc<crate::JobManager>,
+        }
+        impl Drop for SubmitCancelGuard {
+            fn drop(&mut self) {
+                let mut st = self.state.lock();
+                if let SubmitCancelState::Bound(id) =
+                    std::mem::replace(&mut *st, SubmitCancelState::Abandoned)
+                {
+                    drop(st);
+                    let jobs = self.jobs.clone();
+                    crate::submit_control_cancel(move || {
+                        if let Err(e) = jobs.cancel_job(&id) {
+                            log::warn!("Cancelling abandoned PostgreSQL query {id}: {e}");
+                        }
+                    });
+                }
+            }
+        }
+
+        let shared = active.shared.clone();
+        let key = active.key;
+        let submit_state = Arc::new(parking_lot::Mutex::new(SubmitCancelState::Pending));
+        let cancel_guard = SubmitCancelGuard {
+            state: Arc::clone(&submit_state),
+            jobs: plane.jobs.clone(),
+        };
+        let submit_state_bg = Arc::clone(&submit_state);
         let control = plane.clone();
         let submitted = spawn_checked("Query submission failed", move || {
             let access = Access::classify(&request)?;
             if request.read_only && access.is_write() {
                 return Ok(None);
             }
+            if matches!(*submit_state_bg.lock(), SubmitCancelState::Abandoned) {
+                return Ok(None);
+            }
             let job = control.jobs.submit(control.clone(), request)?;
+            let id = job.job_id.clone();
+            let should_cancel = {
+                let mut st = submit_state_bg.lock();
+                if matches!(*st, SubmitCancelState::Abandoned) {
+                    true
+                } else {
+                    *st = SubmitCancelState::Bound(id.clone());
+                    let mut running = shared.running.lock();
+                    match running.get_mut(&key) {
+                        Some(super::Running::Active {
+                            cancelled,
+                            job: slot,
+                        }) => {
+                            *slot = Some(id.clone());
+                            *cancelled
+                        }
+                        _ => true,
+                    }
+                }
+            };
+            if should_cancel {
+                let jobs = control.jobs.clone();
+                crate::submit_control_cancel(move || {
+                    if let Err(e) = jobs.cancel_job(&id) {
+                        log::warn!("Cancelling abandoned PostgreSQL query {id}: {e}");
+                    }
+                });
+            }
             Ok(Some((access, job)))
         });
-        let Some((access, mut job)) = submitted.await? else {
+        let submitted_outcome = tokio::select! {
+            res = submitted => res?,
+            () = self.wire.disconnected() => {
+                return Err(Fault::Io(ErrorKind::ConnectionAborted.into()));
+            }
+        };
+        *submit_state.lock() = SubmitCancelState::Abandoned;
+        drop(cancel_guard);
+        let Some((access, mut job)) = submitted_outcome else {
             return Err(refusal.take().unwrap_or_else(PgError::cancelled).into());
         };
         let id = job.job_id.clone();

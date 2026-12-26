@@ -4096,3 +4096,63 @@ async fn failed_rebind_restores_original_binding() {
     shutdown.request_shutdown();
     task.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_coordinator_returns_newer_epoch_live_job_and_marks_lease_lost() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+
+    // Coordinator A takes epoch 1 with a long lease check interval so it has not
+    // yet polled lease.json after Coordinator B takes over.
+    let coord_a = durable_plane(addr, Duration::from_secs(3600));
+    assert_eq!(lease(&data)["epoch"], 1);
+
+    // Coordinator B takes epoch 2 and creates a live (non-terminal) job with an idempotency key.
+    let coord_b = durable_plane(addr, Duration::from_secs(3600));
+    assert_eq!(lease(&data)["epoch"], 2);
+    let mut req = goose_control::JobRequest::sql("SELECT 42");
+    req.idempotency_key = Some("newer-epoch-live-key".into());
+    let (live_job, reservation_b) = coord_b
+        .jobs
+        .reserve_for_test(&coord_b, &req, |_| Ok(()))
+        .unwrap();
+    assert!(!live_job.state.terminal());
+
+    // Coordinator A must NOT mistake epoch 2 for its own unpublished PUT (returning None/404)
+    // and must NOT overwrite Coordinator B's live job with INTERRUPTED.
+    let fetched = coord_a
+        .jobs
+        .store
+        .get(&live_job.job_id)
+        .expect("stale coordinator must return newer-epoch live job instead of 404");
+    assert_eq!(fetched.job_id, live_job.job_id);
+    assert!(!fetched.state.terminal());
+
+    let found_by_key = coord_a
+        .jobs
+        .store
+        .find_for_owner(
+            &live_job.tenant_id,
+            &live_job.owner_subject,
+            "newer-epoch-live-key",
+        )
+        .expect("stale coordinator find_for_owner must return newer-epoch live job");
+    assert_eq!(found_by_key.job_id, live_job.job_id);
+    assert!(!found_by_key.state.terminal());
+
+    // Seeing an epoch > held.epoch must immediately mark Coordinator A's lease lost.
+    tokio::time::timeout(Duration::from_secs(2), coord_a.jobs.lease_lost())
+        .await
+        .expect("observing a newer-epoch job must mark the old coordinator lease lost");
+
+    // Coordinator B's stored object in S3 must remain untouched (non-terminal).
+    let stored: serde_json::Value = {
+        let objects = data.objects.read().unwrap();
+        serde_json::from_slice(&objects[&format!("state/jobs/{}.json", live_job.job_id)]).unwrap()
+    };
+    assert_eq!(stored["state"], "QUEUED");
+
+    drop(reservation_b);
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}

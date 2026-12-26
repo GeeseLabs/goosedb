@@ -1687,3 +1687,29 @@ async fn pgwire_liveness_flush_reload_quotas_lexer_params_and_explain_dml() {
     flusher.send(&second).await;
     flusher.closed_with("57P01").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_disconnect_during_submit_cancels_submitted_job_without_orphan() {
+    let control = plane(Default::default(), Default::default());
+    let _paced = register_paced_source(&control);
+    let server = Server::start(control.clone()).await;
+
+    let mut client = server.client().await;
+    // Send a Simple Query against the paced table and immediately disconnect TCP
+    // while submission/execution is in flight.
+    client.send(&frame('Q', &cstr("SELECT n FROM paced"))).await;
+    drop(client);
+
+    // Every submitted job must be cancelled cleanly so no orphaned active job remains.
+    let deadline = fastant::Instant::now() + Duration::from_secs(5);
+    while control.jobs.active_job_count() > 0 {
+        assert!(
+            fastant::Instant::now() < deadline,
+            "disconnected PGWire client left an orphaned active job"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    server.shutdown.request_shutdown();
+    server.task.await.unwrap().unwrap();
+}

@@ -75,6 +75,9 @@ struct DeviceLedger {
     /// Bytes committed to this device since `last_probe_ns` that may not yet be reflected
     /// in `last_volume.available_bytes` while using a cached probe snapshot.
     committed_since_probe: u64,
+    /// Monotonic counter incremented on each commit so out-of-lock release probes never
+    /// clear `committed_since_probe` recorded by a concurrent commit.
+    commit_seq: u64,
     /// Available bytes observed on the first probe of this device (anchors adaptive small-volume
     /// reserve calculation so the protected reserve never shrinks as spill consumes space).
     baseline_available: Option<u64>,
@@ -93,6 +96,7 @@ impl Default for DeviceLedger {
             reserved_pending_bytes: 0,
             cleanup_pending_bytes: 0,
             committed_since_probe: 0,
+            commit_seq: 0,
             baseline_available: None,
             last_volume: None,
             last_probe_ns: None,
@@ -645,6 +649,8 @@ impl SpillGovernor {
                                     ledger.fills_suspended = true;
                                     suspend_reclaimers = reclaimers_snapshot;
                                 }
+                            } else if !ledger.fills_suspended {
+                                ledger.pressure = SpillPressureState::Normal;
                             }
                             Decision::Admitted { suspend_reclaimers }
                         }
@@ -708,13 +714,24 @@ impl SpillGovernor {
         ledger.reserved_pending_bytes = ledger.reserved_pending_bytes.saturating_sub(reserved);
         ledger.committed_live_bytes = ledger.committed_live_bytes.saturating_add(written);
         ledger.committed_since_probe = ledger.committed_since_probe.saturating_add(written);
+        ledger.commit_seq = ledger.commit_seq.wrapping_add(1);
     }
 
     fn cancel_reservation(&self, device_id: u64, account: &QuerySpillAccount, reserved: u64) {
         account.release_pending(reserved);
-        let mut state = self.state.lock();
-        if let Some(ledger) = state.devices.get_mut(&device_id) {
-            ledger.reserved_pending_bytes = ledger.reserved_pending_bytes.saturating_sub(reserved);
+        let resume_reclaimers = {
+            let mut state = self.state.lock();
+            let reclaimers_snapshot = state.reclaimers.clone();
+            if let Some(ledger) = state.devices.get_mut(&device_id) {
+                ledger.reserved_pending_bytes =
+                    ledger.reserved_pending_bytes.saturating_sub(reserved);
+                self.maybe_resume_fills(ledger, &reclaimers_snapshot)
+            } else {
+                Vec::new()
+            }
+        };
+        for reclaimer in resume_reclaimers {
+            reclaimer.resume_fills(device_id);
         }
     }
 
@@ -743,17 +760,29 @@ impl SpillGovernor {
             }
         };
 
-        let resume_reclaimers = {
+        let mut needs_probe = None;
+        let mut resume_reclaimers = {
             let mut state = self.state.lock();
             let reclaimers_snapshot = state.reclaimers.clone();
             let ledger = state.devices.entry(device_id).or_default();
             ledger.committed_live_bytes =
                 ledger.committed_live_bytes.saturating_sub(committed_bytes);
             if removed {
+                let reflected_freed = committed_bytes.saturating_sub(ledger.committed_since_probe);
                 ledger.committed_since_probe =
                     ledger.committed_since_probe.saturating_sub(committed_bytes);
                 account.release_local_live(committed_bytes, false);
-                self.maybe_resume_fills(ledger, &reclaimers_snapshot)
+                if self.probe.reflects_committed_writes()
+                    && (ledger.fills_suspended || ledger.pressure != SpillPressureState::Normal)
+                {
+                    needs_probe = Some((ledger.commit_seq, reflected_freed));
+                    Vec::new()
+                } else {
+                    if self.probe.reflects_committed_writes() {
+                        Self::credit_unlinked_available(ledger, reflected_freed);
+                    }
+                    self.maybe_resume_fills(ledger, &reclaimers_snapshot)
+                }
             } else {
                 ledger.cleanup_pending_bytes =
                     ledger.cleanup_pending_bytes.saturating_add(committed_bytes);
@@ -768,6 +797,22 @@ impl SpillGovernor {
                 Vec::new()
             }
         };
+
+        if let Some((commit_seq, reflected_freed)) = needs_probe {
+            let fresh_snap = self.probe.snapshot(path).ok().flatten();
+            let mut state = self.state.lock();
+            let reclaimers_snapshot = state.reclaimers.clone();
+            if let Some(ledger) = state.devices.get_mut(&device_id) {
+                self.apply_release_volume_refresh(
+                    ledger,
+                    device_id,
+                    fresh_snap,
+                    commit_seq,
+                    reflected_freed,
+                );
+                resume_reclaimers = self.maybe_resume_fills(ledger, &reclaimers_snapshot);
+            }
+        }
 
         for reclaimer in resume_reclaimers {
             reclaimer.resume_fills(device_id);
@@ -823,6 +868,7 @@ impl SpillGovernor {
         for (device_id, items) in pending_by_device {
             let mut still_pending = Vec::new();
             let mut freed_bytes = 0u64;
+            let mut last_freed_path = None;
             for item in items {
                 let res = self.unlink_path(&item.path);
                 let gone = matches!(res, Ok(()))
@@ -839,19 +885,46 @@ impl SpillGovernor {
                     {
                         let _ = std::fs::remove_dir(parent);
                     }
+                    last_freed_path = Some(item.path);
                 } else {
                     still_pending.push(item);
                 }
             }
+            let pre_probe_seq = if freed_bytes > 0 && self.probe.reflects_committed_writes() {
+                self.state
+                    .lock()
+                    .devices
+                    .get(&device_id)
+                    .map(|l| l.commit_seq)
+            } else {
+                None
+            };
+            let fresh_snap = if freed_bytes > 0 && self.probe.reflects_committed_writes() {
+                last_freed_path
+                    .as_deref()
+                    .and_then(|p| self.probe.snapshot(p).ok().flatten())
+            } else {
+                None
+            };
             let mut state = self.state.lock();
             let reclaimers_snapshot = state.reclaimers.clone();
             if let Some(ledger) = state.devices.get_mut(&device_id) {
+                let reflected_freed = freed_bytes.saturating_sub(ledger.committed_since_probe);
                 ledger.cleanup_pending_bytes =
                     ledger.cleanup_pending_bytes.saturating_sub(freed_bytes);
                 ledger.committed_since_probe =
                     ledger.committed_since_probe.saturating_sub(freed_bytes);
                 ledger.pending_cleanups.extend(still_pending);
                 if freed_bytes > 0 {
+                    if let Some(commit_seq) = pre_probe_seq {
+                        self.apply_release_volume_refresh(
+                            ledger,
+                            device_id,
+                            fresh_snap,
+                            commit_seq,
+                            reflected_freed,
+                        );
+                    }
                     let resume = self.maybe_resume_fills(ledger, &reclaimers_snapshot);
                     if !resume.is_empty() {
                         to_resume.push((device_id, resume));
@@ -905,31 +978,79 @@ impl SpillGovernor {
         let Ok(Some(snap)) = self.probe.snapshot(path) else {
             return SpillPressureState::Normal;
         };
-        let state = self.state.lock();
-        if let Some(ledger) = state.devices.get(&snap.device_id) {
-            if matches!(
-                ledger.pressure,
-                SpillPressureState::Overflow | SpillPressureState::Critical
-            ) {
-                return ledger.pressure;
-            }
-            let reserve = self
-                .policy
-                .reserve_headroom_for_baseline(&snap, ledger.baseline_available);
-            let usable = snap.available_bytes.saturating_sub(reserve);
-            let unreflected = ledger.unreflected_bytes(self.probe.reflects_committed_writes());
-            if unreflected >= usable {
-                return SpillPressureState::Critical;
-            }
-            ledger.pressure
-        } else {
-            let reserve = self.policy.reserve_headroom(&snap);
-            if snap.available_bytes <= reserve {
-                SpillPressureState::Critical
+        let (pressure, resume_reclaimers) = {
+            let mut state = self.state.lock();
+            let reclaimers_snapshot = state.reclaimers.clone();
+            if let Some(ledger) = state.devices.get_mut(&snap.device_id) {
+                let resume =
+                    if ledger.fills_suspended || ledger.pressure != SpillPressureState::Normal {
+                        let (_, effective_budget) = self.effective_budget_for(
+                            &snap,
+                            ledger.baseline_available,
+                            ledger
+                                .committed_live_bytes
+                                .saturating_add(ledger.cleanup_pending_bytes),
+                            self.probe.reflects_committed_writes(),
+                        );
+                        if effective_budget > 0 {
+                            let used = ledger.total_accounted();
+                            let util_pct = u64::try_from(
+                                u128::from(used)
+                                    .saturating_mul(100)
+                                    .checked_div(u128::from(effective_budget))
+                                    .unwrap_or(100),
+                            )
+                            .unwrap_or(100);
+                            if util_pct < RESUME_PCT {
+                                ledger.pressure = SpillPressureState::Normal;
+                                if ledger.fills_suspended {
+                                    ledger.fills_suspended = false;
+                                    reclaimers_snapshot
+                                } else {
+                                    Vec::new()
+                                }
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                if matches!(
+                    ledger.pressure,
+                    SpillPressureState::Overflow | SpillPressureState::Critical
+                ) {
+                    (ledger.pressure, resume)
+                } else {
+                    let reserve = self
+                        .policy
+                        .reserve_headroom_for_baseline(&snap, ledger.baseline_available);
+                    let usable = snap.available_bytes.saturating_sub(reserve);
+                    let unreflected =
+                        ledger.unreflected_bytes(self.probe.reflects_committed_writes());
+                    let pressure = if unreflected >= usable {
+                        SpillPressureState::Critical
+                    } else {
+                        ledger.pressure
+                    };
+                    (pressure, resume)
+                }
             } else {
-                SpillPressureState::Normal
+                let reserve = self.policy.reserve_headroom(&snap);
+                let pressure = if snap.available_bytes <= reserve {
+                    SpillPressureState::Critical
+                } else {
+                    SpillPressureState::Normal
+                };
+                (pressure, Vec::new())
             }
+        };
+        for reclaimer in resume_reclaimers {
+            reclaimer.resume_fills(snap.device_id);
         }
+        pressure
     }
 
     /// Returns `(used_bytes, effective_budget_bytes)` for the filesystem backing `path`.
@@ -969,15 +1090,56 @@ impl SpillGovernor {
             .collect()
     }
 
+    fn credit_unlinked_available(ledger: &mut DeviceLedger, reflected_freed: u64) {
+        if reflected_freed == 0 {
+            return;
+        }
+        if let Some(snap) = &mut ledger.last_volume {
+            let credited = snap.available_bytes.saturating_add(reflected_freed);
+            snap.available_bytes = if snap.total_bytes > 0 {
+                credited.min(snap.total_bytes)
+            } else {
+                credited
+            };
+        }
+    }
+
+    fn apply_release_volume_refresh(
+        &self,
+        ledger: &mut DeviceLedger,
+        device_id: u64,
+        fresh_snap: Option<SpillVolumeSnapshot>,
+        pre_probe_commit_seq: u64,
+        reflected_freed: u64,
+    ) {
+        if let Some(snap) = fresh_snap
+            && snap.device_id == device_id
+        {
+            ledger
+                .baseline_available
+                .get_or_insert(snap.available_bytes);
+            ledger.last_volume = Some(snap);
+            ledger.last_probe_ns = Some(GlobalContext::current().monotonic_ns());
+            if ledger.commit_seq == pre_probe_commit_seq {
+                ledger.committed_since_probe = 0;
+            }
+        } else {
+            Self::credit_unlinked_available(ledger, reflected_freed);
+        }
+    }
+
     fn maybe_resume_fills(
         &self,
         ledger: &mut DeviceLedger,
         reclaimers: &[Arc<dyn SpillSpaceReclaimer>],
     ) -> Vec<Arc<dyn SpillSpaceReclaimer>> {
-        if !ledger.fills_suspended {
+        if !ledger.fills_suspended && ledger.pressure == SpillPressureState::Normal {
             return Vec::new();
         }
         let Some(snap) = ledger.last_volume else {
+            if !ledger.fills_suspended {
+                ledger.pressure = SpillPressureState::Normal;
+            }
             return Vec::new();
         };
         let (_, effective_budget) = self.effective_budget_for(
@@ -1000,9 +1162,13 @@ impl SpillGovernor {
         )
         .unwrap_or(100);
         if util_pct < RESUME_PCT {
-            ledger.fills_suspended = false;
             ledger.pressure = SpillPressureState::Normal;
-            reclaimers.to_vec()
+            if ledger.fills_suspended {
+                ledger.fills_suspended = false;
+                reclaimers.to_vec()
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         }

@@ -407,6 +407,7 @@ impl DiskSpillRuntime {
             uncompressed_bytes: 0,
             compressed_bytes: 0,
             force_lz4,
+            quota_fenced: None,
         })
     }
 }
@@ -532,6 +533,7 @@ pub struct DiskSpillFileWriter {
     uncompressed_bytes: u64,
     compressed_bytes: u64,
     force_lz4: bool,
+    quota_fenced: Option<IoError>,
 }
 
 impl DiskSpillFileWriter {
@@ -622,6 +624,9 @@ impl DiskSpillFileWriter {
     }
 
     fn append(&mut self, batch: &RowVector, streaming: bool) -> exn::Result<u64, IoError> {
+        if let Some(err) = &self.quota_fenced {
+            return Err(exn::Exn::new(err.clone()));
+        }
         let Self {
             sink,
             spill_workspace,
@@ -633,6 +638,7 @@ impl DiskSpillFileWriter {
             uncompressed_bytes,
             compressed_bytes,
             force_lz4,
+            quota_fenced,
             ..
         } = self;
         let force_lz4 = *force_lz4;
@@ -647,10 +653,15 @@ impl DiskSpillFileWriter {
                     Ok(block)
                 }
                 Err(err) => {
-                    // Once at least one block of a multi-block batch has been appended,
-                    // poison the writer so a subsequent `finish_disk()` cannot expose an
-                    // incomplete physical record.
-                    if emitted_blocks > 0 {
+                    if err.code == ErrorCode::QuotaExceeded {
+                        // Fence further local appends without poisoning `AsyncSpillFile` so
+                        // `TieredSpillFileWriter` can flush and seal all already-committed
+                        // `self.index` batches before overflowing the tail to remote storage.
+                        *quota_fenced = Some((*err).clone());
+                    } else if emitted_blocks > 0 {
+                        // Once at least one block of a multi-block batch has been appended,
+                        // poison the writer so a subsequent `finish_disk()` cannot expose an
+                        // incomplete physical record.
                         sink.latch_error((*err).clone());
                     }
                     Err(err)
@@ -718,10 +729,21 @@ impl SpillFileWriter for DiskSpillFileWriter {
     }
 
     fn write_wire_chunk(&mut self, bytes: &[u8]) -> exn::Result<u64, IoError> {
+        if let Some(err) = &self.quota_fenced {
+            return Err(exn::Exn::new(err.clone()));
+        }
         let len = u32::try_from(bytes.len())
             .map_err(|_| IoError::overflow("Spill chunk exceeds u32::MAX"))?;
         let crc = crc32fast::hash(bytes);
-        let block = self.append_block(bytes, len, crc)?;
+        let block = match self.append_block(bytes, len, crc) {
+            Ok(block) => block,
+            Err(err) => {
+                if err.code == ErrorCode::QuotaExceeded {
+                    self.quota_fenced = Some((*err).clone());
+                }
+                return Err(err);
+            }
+        };
         self.index.push(BatchIndex::Wire(block));
         let written = u64::from(len);
         self.compressed_bytes += written;

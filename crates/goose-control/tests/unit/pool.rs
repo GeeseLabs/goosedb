@@ -640,3 +640,66 @@ fn wfq_targeted_wakeup_orders_many_waiters_deterministically() {
         assert_eq!(admitted, expected);
     });
 }
+
+#[test]
+fn draining_worker_leases_do_not_reduce_healthy_worker_slot_room() {
+    let cluster = Arc::new(ClusterState::new(0));
+    let w1 = cluster
+        .start_worker_registration_for_test(
+            "w1".into(),
+            "127.0.0.1:9201".into(),
+            None,
+            (2, 2),
+            1,
+            None,
+        )
+        .unwrap();
+    let w1 = cluster.finish_worker_registration_for_test(&w1).unwrap();
+    let cfg = PoolConfig {
+        slots_per_worker: 2,
+        ..Default::default()
+    };
+    let guard = cluster.start_pool(cfg).unwrap();
+    let pool = guard.pool_for_test();
+
+    // Hold both slots on w1 before w2 joins.
+    let lease_a = pool
+        .acquire(&cluster, "job_a", 1, 1, None, |_| Ok(()))
+        .unwrap();
+    let lease_b = pool
+        .acquire(&cluster, "job_b", 1, 1, None, |_| Ok(()))
+        .unwrap();
+    assert_eq!(lease_a.addrs, ["127.0.0.1:9201"]);
+    assert_eq!(lease_b.addrs, ["127.0.0.1:9201"]);
+
+    // Register healthy w2 (2 slots) and drain w1 (which still holds 2 active leases).
+    register(&cluster, "w2", "127.0.0.1:9202");
+    cluster
+        .drain_worker_generation_for_test("w1", Some(w1.generation))
+        .unwrap();
+
+    // try_publish_warm must compute room strictly across healthy workers (w2 = 2),
+    // not subtract draining w1's 2 leased slots.
+    let demand = WorkerDemand::new(1, 256 << 20, Some(4), 1, 1);
+    let warm = pool.try_publish_warm(&cluster, "job_warm", &demand, 1, false);
+    let warm_lease = match warm {
+        WarmAdmission::Published(lease) => lease,
+        WarmAdmission::Unavailable => {
+            panic!("draining worker leases must not block warm admission on healthy worker w2")
+        }
+        WarmAdmission::Local => panic!("expected warm distributed lease on healthy worker w2"),
+    };
+    assert_eq!(warm_lease.addrs, ["127.0.0.1:9202"]);
+    drop(warm_lease);
+
+    // acquire_outcome_with_demand must likewise admit immediately onto healthy w2.
+    let outcome = pool
+        .acquire_outcome(&cluster, "job_c", 1, 1, None, |_| Ok(()))
+        .unwrap();
+    let lease_c = match outcome {
+        AcquireOutcome::Leased(lease) => lease,
+        AcquireOutcome::NoWorkers => panic!("expected lease on healthy worker w2"),
+    };
+    assert_eq!(lease_c.addrs, ["127.0.0.1:9202"]);
+    drop((lease_c, lease_b, lease_a));
+}
