@@ -119,7 +119,7 @@ jobs:
       - name: Check test tolerances
         run: |
           python3 scripts/check-test-tolerances.py
-          python3 -m unittest scripts/test_check_test_tolerances.py scripts/bench/test_check.py benchmarks/ops_funcs/test_ops_funcs.py
+          python3 -m unittest scripts/test_check_test_tolerances.py scripts/bench/test_check.py scripts/bench/test_microbench_report.py benchmarks/ops_funcs/test_ops_funcs.py benchmarks/tests/test_benchmarks.py
       - run: rustup toolchain install stable --profile minimal --component clippy
       - if: ${{ needs.changes.outputs.code == 'true' }}
         run: rustup toolchain install nightly --profile minimal --component rustfmt

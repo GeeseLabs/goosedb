@@ -17,16 +17,20 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::process::Stdio;
 
 use goose_bench::suite::BenchConfig;
 use goose_bench::suite::BenchSuiteKind;
 use goose_bench::suite::ComparisonVerdict;
 use goose_bench::suite::DEFAULT_BENCH_SEED;
+use goose_bench::suite::FloatCell;
 use goose_bench::suite::compare_reports;
+use goose_bench::suite::fast_paths::run_fast_path_matrix;
 use goose_bench::suite::generate_or_load_dataset;
 use goose_bench::suite::load_baseline;
 use goose_bench::suite::run_benchmark;
 use goose_bench::suite::save_baseline;
+use goose_exec::FastPath;
 
 fn temp_bench_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -126,6 +130,26 @@ fn deterministic_dataset_manifest_caching_and_eight_workloads_verify_checksums()
     partial.workloads.pop();
     assert!(!compare_reports(&partial, &r1, 15.0).passed);
     assert!(allowed(&partial, &r1));
+    assert!(compare_reports(&r1, &partial, 15.0).has_hard_failure(false));
+    let mut duplicate = r1.clone();
+    duplicate.workloads.push(r1.workloads[0].clone());
+    assert!(compare_reports(&r1, &duplicate, 15.0).has_hard_failure(true));
+    for filter in ["", ", ", "q09_no_match"] {
+        let invalid = BenchConfig {
+            filter: Some(filter.into()),
+            ..cfg.clone()
+        };
+        assert!(
+            run_benchmark(&invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("No queries matched")
+        );
+    }
+    let mut subset = loaded.clone();
+    subset.retain_matching("q01, q03");
+    assert_eq!(subset.workloads.len(), 2);
+    assert!(compare_reports(&subset, &subset, 15.0).passed);
 
     // The simulated timing and noise are independent of CI runner load.
     let mut quiet = loaded.clone();
@@ -158,7 +182,7 @@ fn bench_cli_save_and_compare_baseline_exit_codes() {
     let base_path = dir.join("baseline.json");
     let bin = env!("CARGO_BIN_EXE_goose-bench");
 
-    // 1. Save baseline with 2 workloads for speed
+    // 1. Save a baseline with one bounded workload.
     let save_out = Command::new(bin)
         .args([
             "--rows",
@@ -186,6 +210,35 @@ fn bench_cli_save_and_compare_baseline_exit_codes() {
         String::from_utf8_lossy(&save_out.stderr)
     );
     assert!(base_path.exists());
+
+    // The reporting job sends saved results to the same comparator. Allow
+    // adjacent values in Q01's bounded SUM, but reject a different answer.
+    let mut base = load_baseline(&base_path).unwrap();
+    let FloatCell::Float64 { f64: sum } = base.workloads[0].float_values.as_ref().unwrap()[0]
+    else {
+        panic!("expected a Float64 SUM");
+    };
+    for (value, agrees) in [(sum.next_up(), true), (sum * 2.0, false)] {
+        let mut current = base.clone();
+        current.workloads[0].checksum = "0x0000000000000001".to_owned();
+        current.workloads[0].float_values.as_mut().unwrap()[0] = FloatCell::Float64 { f64: value };
+        assert_eq!(compare_reports(&base, &current, 15.0).passed, agrees);
+        let mut child = Command::new(bin)
+            .arg("--check-results")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), &[&base, &current]).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), agrees);
+        let changed: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+        let expected: Vec<_> = (!agrees)
+            .then_some("q01_scan_filter_prune")
+            .into_iter()
+            .collect();
+        assert_eq!(changed, expected);
+    }
 
     // 2. Compare against generous threshold -> exits 0
     let pass_out = Command::new(bin)
@@ -219,7 +272,6 @@ fn bench_cli_save_and_compare_baseline_exit_codes() {
     );
 
     // 3. Rewrite baseline median to tiny 0.0001 ms so current run must fail with exit code 1
-    let mut base = load_baseline(&base_path).unwrap();
     base.workloads[0].median_ms = 0.0001;
     save_baseline(&base_path, &base).unwrap();
 
@@ -485,6 +537,19 @@ fn blindspot_suite_executes_all_workloads_with_deterministic_checksums() {
     for row in &cmp.rows {
         assert_ne!(row.verdict, ComparisonVerdict::ChecksumMismatch, "{row:?}");
     }
+
+    // Changing the probe path can change the reduction order for Z09's SUM.
+    let matrix = run_fast_path_matrix(
+        &BenchConfig {
+            filter: Some("z09_".into()),
+            threads: 1,
+            ..cfg
+        },
+        [FastPath::JoinDirectLookup].into_iter().collect(),
+    )
+    .unwrap();
+    assert_eq!(matrix.rows[0].queries.len(), 1);
+    assert!(matrix.results_match());
 
     let base_path = dir.join("blindspot-base.json");
     save_baseline(&base_path, &r1).unwrap();

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import base64
+from decimal import Decimal
 import subprocess
 import sys
 import tempfile
@@ -245,22 +246,27 @@ class TestPublicBenchmarks(unittest.TestCase):
         md = render_scorecard_markdown("Demo", [("GooseDB (S-32)", sc)])
         self.assertIn("`2/3`", md)
 
-        # Passing unverified queries (e.g., P4 without --oracle-json or peer engine OOM on DS78)
-        # remain completed unless require_verified=True; actual mismatches (status="mismatch") fail.
+        # Exploratory timing may include unverified rows. Published results must not.
         mixed = {
             "DS01": {"status": "ok", "verified": True, "wall_s": 4.0},
             "DS78": {"status": "ok", "verified": False, "verify_mode": "unverified", "wall_s": 16.0},
             "DS79": {"status": "mismatch", "verified": False, "wall_s": 2.0},
         }
-        sc_mixed = compute_suite_scorecard(mixed, tier_name="S-32", total_expected_queries=3)
+        sc_mixed = compute_suite_scorecard(mixed, tier_name="S-32", require_verified=False)
         self.assertEqual(sc_mixed["completed_label"], "2/3")
         self.assertEqual(sc_mixed["verified_queries"], 1)
         self.assertEqual(sc_mixed["unverified_queries"], 1)
         self.assertEqual(sc_mixed["failed_queries"], ["DS79"])
         self.assertAlmostEqual(sc_mixed["total_wall_s"], 20.0, places=2)
-        sc_strict = compute_suite_scorecard(mixed, tier_name="S-32", total_expected_queries=3, require_verified=True)
-        self.assertEqual(sc_strict["completed_label"], "1/3")
-        self.assertEqual(sc_strict["failed_queries"], ["DS78", "DS79"])
+        mixed["DS80"] = {"status": "ok", "verified": True, "verify_mode": "oracle_row_count", "wall_s": 7.0}
+        sc_strict = compute_suite_scorecard(mixed, tier_name="S-32")
+        self.assertEqual(sc_strict["completed_label"], "1/4")
+        self.assertEqual(sc_strict["unverified_queries"], 2)
+        self.assertEqual(sc_strict["row_count_only_queries"], 1)
+        self.assertIn("2 unverified queries, including 1 checked by row count alone",
+                      render_scorecard_markdown("Demo", [("GooseDB", sc_strict)]))
+        self.assertEqual(sc_strict["geomean_s"], 4.0)
+        self.assertEqual(sc_strict["failed_queries"], ["DS78", "DS79", "DS80"])
 
     def test_oracle_exact_int64_str_suite_scoped_ties_and_top_level_order_by(self) -> None:
         # 64-bit hashes differing in low bits must NOT collapse via float rounding.
@@ -269,6 +275,16 @@ class TestPublicBenchmarks(unittest.TestCase):
         # Numeric-looking strings remain exact strings (leading zeros preserved).
         self.assertFalse(values_equal("00123", "123"))
         self.assertTrue(values_equal(1.00001, 1.00002))
+        for left, right in [
+            (Decimal("10000.00"), Decimal("10000.99")),
+            (Decimal("9007199254740992.01"), Decimal("9007199254740992.02")),
+            (2**53 + 1, float(2**53)), ("abc", "abc "), ("", " "), (False, 0),
+        ]:
+            with self.subTest(left=left, right=right), self.assertRaises(ValueError):
+                verify_query_results("audit", "SELECT v FROM t", [[left]], [[right]])
+        for left, right in [(Decimal("1.0"), Decimal("1.00")), (-0.0, 0.0),
+                            (float("nan"), float("nan")), (None, None)]:
+            self.assertTrue(values_equal(left, right))
 
         # Q11 tie relaxation applies ONLY to suite="tpch", never ClickBench Q11.
         self.assertEqual(

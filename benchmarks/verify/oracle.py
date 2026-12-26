@@ -47,7 +47,7 @@ def _temporal_iso(val: Any) -> str | None:
     if isinstance(val, dt.date):
         return val.isoformat()
     if isinstance(val, str):
-        s = val.strip()
+        s = val
         if _ISO_TS_RE.match(s):
             return s.replace(" ", "T", 1)
         if _ISO_DATE_RE.match(s):
@@ -67,16 +67,17 @@ def normalize_cell(val: Any, float_digits: int = 4) -> str:
     if isinstance(val, int):
         return str(val)
     if isinstance(val, decimal.Decimal):
-        if val == val.to_integral_value():
-            return str(int(val))
-        return f"{float(val):.{float_digits}f}"
+        if not val.is_finite():
+            return str(val)
+        text = format(val, "f")
+        return text.rstrip("0").rstrip(".") if "." in text else text
     if isinstance(val, float):
         if math.isnan(val):
             return "NaN"
         if math.isinf(val):
             return "Inf" if val > 0 else "-Inf"
         return f"{val:.{float_digits}f}"
-    return str(val).strip()
+    return str(val)
 
 
 def normalized_rows_digest(rows: list[list[Any]], *, ordered: bool = True) -> str:
@@ -98,9 +99,6 @@ def values_equal(expected: Any, actual: Any, rel_tol: float = 1e-4, abs_tol: flo
         return False
     if isinstance(expected, bool) or isinstance(actual, bool):
         return isinstance(expected, bool) and isinstance(actual, bool) and expected == actual
-    # Strict exact equality for integers (preserves 64-bit hashes/IDs without float rounding).
-    if isinstance(expected, int) and isinstance(actual, int):
-        return expected == actual
     # Normalize datetime/date values against ISO-8601 oracle strings.
     if isinstance(expected, (dt.date, dt.datetime)) or isinstance(actual, (dt.date, dt.datetime)):
         et = _temporal_iso(expected)
@@ -108,21 +106,13 @@ def values_equal(expected: Any, actual: Any, rel_tol: float = 1e-4, abs_tol: flo
         if et is not None and at is not None:
             return et == at
         return False
-    # Exact string equality; never coerce arbitrary strings to floats.
-    if isinstance(expected, str) or isinstance(actual, str):
-        return str(expected).strip() == str(actual).strip()
-    # Exact Decimal comparison when both are Decimal; otherwise bounded float tolerance.
-    if isinstance(expected, decimal.Decimal) and isinstance(actual, decimal.Decimal):
-        if expected == actual:
+    # Only a pair of floating results may depend on reduction order. Python
+    # compares integers with floats and Decimals without first rounding the integer.
+    if isinstance(expected, float) and isinstance(actual, float):
+        if math.isnan(expected) and math.isnan(actual):
             return True
-        return math.isclose(float(expected), float(actual), rel_tol=rel_tol, abs_tol=abs_tol)
-    if isinstance(expected, (int, float, decimal.Decimal)) and isinstance(actual, (int, float, decimal.Decimal)):
-        ef = float(expected)
-        af = float(actual)
-        if math.isnan(ef) and math.isnan(af):
-            return True
-        return math.isclose(ef, af, rel_tol=rel_tol, abs_tol=abs_tol)
-    return str(expected).strip() == str(actual).strip()
+        return math.isclose(expected, actual, rel_tol=rel_tol, abs_tol=abs_tol)
+    return expected == actual
 
 
 def _row_sort_key(row: list[Any]) -> tuple[tuple[int, str], ...]:

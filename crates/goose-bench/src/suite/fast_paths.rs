@@ -21,7 +21,6 @@ use goose_exec::FastPathSet;
 
 use super::BenchConfig;
 use super::BenchReport;
-use super::reports_agree;
 use super::run_benchmark;
 use crate::BenchError;
 
@@ -113,7 +112,7 @@ pub fn run_fast_path_matrix(
                     name: base.name.clone(),
                     baseline_ms: base.median_ms,
                     disabled_ms: current.median_ms,
-                    results_match: reports_agree(base, current, None),
+                    results_match: baseline.results_agree(base, current),
                 })
             })
             .collect::<exn::Result<_, BenchError>>()?;

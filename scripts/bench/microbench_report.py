@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -108,30 +109,36 @@ def parse_divan_log(path: Path) -> list[dict[str, Any]]:
 
 def load_goose_bench_json(path: Path) -> dict[str, Any]:
     raw = json.loads(path.read_text())
-    workloads = []
-    for w in raw.get("workloads", []):
-        workloads.append(
-            {
-                "name": w["name"],
-                "median_ms": round(float(w["median_ms"]), 4),
-                "min_ms": round(float(w["min_ms"]), 4),
-                "p95_ms": round(float(w.get("p95_ms", w["median_ms"])), 4),
-                "mad_ms": round(float(w.get("mad_ms", 0.0)), 4),
-                "rows_out": int(w.get("rows_out", 0)),
-                "exact_checksum": w.get("exact_checksum"),
-                "checksum": w.get("checksum"),
-                "spilled_bytes": int(w.get("spilled_bytes", 0)),
-            }
+    # Retain the full typed report, including manifest policies and bounded cells.
+    names = [w["name"] for w in raw["workloads"]]
+    if not names or len(names) != len(set(names)):
+        raise ValueError(f"{path} must contain unique, non-empty workloads")
+    return {**raw, "kind": "goose-bench"}
+
+
+def changed_answers(base: dict[str, Any], current: dict[str, Any], binary: Path | None) -> set[str]:
+    if binary is not None and "checksum_algorithm" in base:
+        run = subprocess.run(
+            [binary, "--check-results"], input=json.dumps([base, current]),
+            text=True, capture_output=True,
         )
-    return {
-        "kind": "goose-bench",
-        "git_sha": raw.get("git_sha", "unknown"),
-        "os": raw.get("os", ""),
-        "arch": raw.get("arch", ""),
-        "threads": raw.get("threads", 0),
-        "rows": raw.get("rows", 0),
-        "workloads": workloads,
-    }
+        if run.returncode not in (0, 1) or not run.stdout.strip():
+            raise ValueError(f"Cannot compare benchmark reports: {run.stderr.strip()}")
+        return set(json.loads(run.stdout))
+
+    # Version-one bundles discarded bounded cells. Without the Rust comparator
+    # and two complete reports, require exact agreement of the full checksums.
+    previous = {w["name"]: w for w in base["workloads"]}
+    changed = set()
+    for row in current["workloads"]:
+        old = previous.get(row["name"])
+        if old is None:
+            continue
+        if (any(old.get(k) is None or old[k] != row.get(k)
+                for k in ("rows_out", "exact_checksum", "checksum"))
+                or ("float_values" in old and old["float_values"] != row.get("float_values"))):
+            changed.add(row["name"])
+    return changed
 
 
 def compare_bundles(
@@ -139,6 +146,7 @@ def compare_bundles(
     current: dict[str, Any],
     max_regression_pct: float,
     min_abs_ms: float,
+    goose_bench: Path | None = None,
 ) -> dict[str, Any]:
     suite_summaries: list[dict[str, Any]] = []
     regressions: list[dict[str, Any]] = []
@@ -147,10 +155,18 @@ def compare_bundles(
     per_suite_rows: dict[str, list[dict[str, Any]]] = {}
 
     base_suites = (baseline or {}).get("suites", {})
+    missing_suites = base_suites.keys() - current["suites"].keys()
+    if missing_suites:
+        raise ValueError(f"Missing benchmark suites: {sorted(missing_suites)}")
     for suite_name, sdata in current["suites"].items():
-        base_map = {
-            w["name"]: w for w in (base_suites.get(suite_name, {}).get("workloads") or [])
-        }
+        base = base_suites.get(suite_name)
+        base_map = {w["name"]: w for w in (base or {}).get("workloads", [])}
+        changed = set()
+        if sdata["kind"] == "goose-bench" and base is not None:
+            missing = base_map.keys() - {w["name"] for w in sdata["workloads"]}
+            if missing:
+                raise ValueError(f"Missing workloads in {suite_name}: {sorted(missing)}")
+            changed = changed_answers(base, sdata, goose_bench)
         rows: list[dict[str, Any]] = []
         tot_base = 0.0
         tot_curr = 0.0
@@ -179,18 +195,7 @@ def compare_bundles(
             abs_diff = curr_ms - base_ms
             noise_band = 3.0 * (float(bw.get("mad_ms", 0.0)) + float(w.get("mad_ms", 0.0)))
 
-            chk_bad = (
-                bw.get("exact_checksum") is not None
-                and w.get("exact_checksum") is not None
-                and bw.get("rows_out") == w.get("rows_out")
-                and bw.get("exact_checksum") != w.get("exact_checksum")
-            ) or (
-                bw.get("rows_out") is not None
-                and w.get("rows_out") is not None
-                and bw.get("rows_out") != w.get("rows_out")
-            )
-
-            if chk_bad:
+            if w["name"] in changed:
                 verdict = "CHECKSUM_MISMATCH"
                 n_chk += 1
             elif (
@@ -351,26 +356,21 @@ def main() -> None:
     parser.add_argument("--out-pr-md", type=Path, default=None, help="Optional compact PR-comment Markdown path")
     parser.add_argument("--max-regression-pct", type=float, default=15.0)
     parser.add_argument("--min-abs-ms", type=float, default=0.5)
+    parser.add_argument("--goose-bench", type=Path, help="Use the native result comparator for complete reports")
     parser.add_argument("--fail-on-checksum", action="store_true")
     args = parser.parse_args()
 
     suites: dict[str, Any] = {}
     for spec in args.suite_json:
         name, path_s = spec.split("=", 1)
-        p = Path(path_s)
-        if p.is_file():
-            suites[name] = load_goose_bench_json(p)
+        suites[name] = load_goose_bench_json(Path(path_s))
     for spec in args.divan_log:
         name, path_s = spec.split("=", 1)
         p = Path(path_s)
-        if p.is_file():
-            suites[name] = {
-                "kind": "divan",
-                "workloads": parse_divan_log(p),
-            }
+        suites[name] = {"kind": "divan", "workloads": parse_divan_log(p)}
 
     bundle = {
-        "schema_version": 1,
+        "schema_version": 2,
         "git_sha": args.git_sha,
         "arch": args.arch,
         "suites": suites,
@@ -379,10 +379,10 @@ def main() -> None:
     args.out_bundle.write_text(json.dumps(bundle, indent=2) + "\n")
 
     baseline = None
-    if args.baseline is not None and args.baseline.is_file():
+    if args.baseline is not None:
         baseline = json.loads(args.baseline.read_text())
 
-    cmp = compare_bundles(baseline, bundle, args.max_regression_pct, args.min_abs_ms)
+    cmp = compare_bundles(baseline, bundle, args.max_regression_pct, args.min_abs_ms, args.goose_bench)
     md = render_markdown(cmp, include_details=True)
     if args.out_md is not None:
         args.out_md.parent.mkdir(parents=True, exist_ok=True)

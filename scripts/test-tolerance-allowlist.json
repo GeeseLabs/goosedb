@@ -28,5 +28,11 @@
     "rule": "py-approx-helper",
     "symbol": "_compare_value",
     "justification": "Class 2 cross-implementation answers: check.py compares benchmark rows from two independent engines, whose float SUM/AVG/STDDEV results come from different reduction orders and math libraries. Only float-versus-float (and explicitly enabled mixed) pairs get the documented DEFAULT_ABS_TOL/DEFAULT_REL_TOL bound; integers, decimals, booleans and strings compare exactly."
+  },
+  {
+    "path": "benchmarks/verify/oracle.py",
+    "rule": "py-approx-helper",
+    "symbol": "values_equal",
+    "justification": "Cross-engine float reductions can differ by evaluation order. Only float pairs use the documented benchmark tolerance. Decimal, integer and string results compare exactly."
   }
 ]
