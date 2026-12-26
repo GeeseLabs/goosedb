@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use goose_io::LocationPolicy;
+use goose_io::ParquetTableSource;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::DmlStagingMetadata;
@@ -25,6 +28,7 @@ use goose_io::iceberg::PartitionConfig;
 use goose_io::iceberg::PartitionTransform;
 use goose_io::iceberg::commit_iceberg_dml_location;
 use goose_io::iceberg::stage_dml_batches_to_parquet;
+use goose_io::iceberg::stage_dml_batches_with_row_ids;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
@@ -344,4 +348,245 @@ fn staging_enforces_not_null_empty_skip_raii_drop_and_location_policy() {
     );
     drop(remote_staged);
     assert!(!remote_stage_dir.exists());
+}
+
+fn read_parquet_rows_in_order(path: &std::path::Path) -> Vec<Vec<ScalarValue>> {
+    let src = ParquetTableSource::open("staged", vec![path.to_path_buf()]).unwrap();
+    let (morsels, _) = src
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
+    let mut rows = Vec::new();
+    for m in morsels {
+        for batch in src.read_morsel(&m, 1024).unwrap() {
+            let dense = batch.compact();
+            for r in 0..dense.num_rows {
+                rows.push(dense.columns.iter().map(|c| c.get_scalar(r)).collect());
+            }
+        }
+    }
+    rows
+}
+
+fn partition_key_oracle(val: &ScalarValue) -> Option<String> {
+    match val {
+        ScalarValue::Null(_) => None,
+        ScalarValue::Utf8(s) => Some(s.clone()),
+        other => panic!("unexpected partition scalar {other:?}"),
+    }
+}
+
+/// Reference per-row Slow oracle for partitioned DML staging: independently groups visible rows
+/// by partition value preserving exact intra-partition batch/row arrival order.
+fn slow_partition_oracle(
+    batches: &[RowVector],
+    part_col_idx: usize,
+) -> BTreeMap<Option<String>, Vec<Vec<ScalarValue>>> {
+    let mut grouped: BTreeMap<Option<String>, Vec<Vec<ScalarValue>>> = BTreeMap::new();
+    for batch in batches {
+        let dense = batch.compact();
+        for r in 0..dense.num_rows {
+            let row: Vec<ScalarValue> = dense.columns.iter().map(|c| c.get_scalar(r)).collect();
+            let key = partition_key_oracle(&row[part_col_idx]);
+            grouped.entry(key).or_default().push(row);
+        }
+    }
+    grouped
+}
+
+#[test]
+fn partitioned_staging_fast_equiv_slow_nulls_full_batch_mixed_and_row_id_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("diff_part_tbl");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, true),
+        Field::new("val", DataType::Int64, false),
+    ]);
+    let row3 = |id: i64, reg: Option<&str>, val: i64| {
+        vec![
+            ScalarValue::Int64(id),
+            reg.map_or(ScalarValue::Null(DataType::Utf8), |s| {
+                ScalarValue::Utf8(s.into())
+            }),
+            ScalarValue::Int64(val),
+        ]
+    };
+    let row4 = |id: i64, reg: Option<&str>, val: i64, rid: Option<i64>| {
+        vec![
+            ScalarValue::Int64(id),
+            reg.map_or(ScalarValue::Null(DataType::Utf8), |s| {
+                ScalarValue::Utf8(s.into())
+            }),
+            ScalarValue::Int64(val),
+            rid.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64),
+        ]
+    };
+    let initial = batch_from_rows(&schema, &[row3(1, Some("us"), 10), row3(2, None, 20)]);
+    IcebergTableWriter::write_table_v3(
+        &table_dir,
+        &schema,
+        &[initial],
+        Some(PartitionConfig {
+            source_col: "region".to_owned(),
+            partition_field_name: "region".to_owned(),
+            transform: PartitionTransform::Identity,
+        }),
+        1024,
+        &[],
+    )
+    .unwrap();
+
+    let creds = StorageCredentials::default();
+    let loc = table_dir.to_str().unwrap();
+    let staging_meta =
+        DmlStagingMetadata::load_location(loc, &creds, &WriteOriginWire::Adhoc).unwrap();
+
+    let mut row_id_fields = schema.fields.clone();
+    row_id_fields.push(Field::new("_row_id", DataType::Int64, true));
+    let staged_schema = Schema::new(row_id_fields);
+
+    // Batch 0: pure single-partition dense batch ("us") -> exercises full-batch direct write.
+    let batch_full_us = batch_from_rows(
+        &staged_schema,
+        &[
+            row4(10, Some("us"), 100, Some(1001)),
+            row4(11, Some("us"), 110, None),
+            row4(12, Some("us"), 120, Some(1003)),
+        ],
+    );
+    // Batch 1: pure NULL-partition dense batch -> full-batch direct write for NULL partition.
+    let batch_full_null = batch_from_rows(
+        &staged_schema,
+        &[row4(20, None, 200, Some(2001)), row4(21, None, 210, None)],
+    );
+    // Batch 2: mixed partitions + non-trivial selection vector -> exercises gather path and
+    // cross-batch order preservation when appending onto existing "us" and NULL partitions.
+    let batch_mixed = batch_from_rows(
+        &staged_schema,
+        &[
+            row4(999, Some("skip"), 0, Some(9999)),
+            row4(30, Some("eu"), 300, Some(3001)),
+            row4(31, Some("us"), 310, Some(3002)),
+            row4(32, None, 320, Some(3003)),
+            row4(33, Some("eu"), 330, None),
+        ],
+    )
+    .with_selection(SelectivityVector::from_sorted_u32_indices(5, &[1, 2, 3, 4]));
+    // Batch 3: another pure single-partition batch ("eu") following a mixed batch.
+    let batch_full_eu = batch_from_rows(
+        &staged_schema,
+        &[
+            row4(40, Some("eu"), 400, Some(4001)),
+            row4(41, Some("eu"), 410, Some(4002)),
+        ],
+    );
+
+    let inputs = vec![batch_full_us, batch_full_null, batch_mixed, batch_full_eu];
+    let expected = slow_partition_oracle(&inputs, 1);
+
+    let staged = stage_dml_batches_with_row_ids(&staging_meta, &inputs, loc, &creds).unwrap();
+    assert_eq!(staged.files().len(), expected.len());
+
+    let mut actual: BTreeMap<Option<String>, Vec<Vec<ScalarValue>>> = BTreeMap::new();
+    for file in staged.files() {
+        let pv = file
+            .partition_values
+            .get("region")
+            .expect("partition_values must carry 'region'");
+        let key = pv.as_ref().map(|v| match v {
+            ScalarValue::Utf8(s) => s.clone(),
+            other => panic!("unexpected partition value {other:?}"),
+        });
+        let rows = read_parquet_rows_in_order(&file.staged_path);
+        assert_eq!(rows.len() as u64, file.rows_written);
+        assert!(
+            actual.insert(key, rows).is_none(),
+            "duplicate staged file for same partition"
+        );
+    }
+
+    assert_eq!(
+        actual, expected,
+        "Fast staged output (rows, order, _row_id, partition map) must match Slow oracle identically"
+    );
+}
+
+#[test]
+fn partitioned_staging_high_cardinality_adversary_matches_oracle() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_dir = dir.path().join("high_card_tbl");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("part_key", DataType::Utf8, true),
+    ]);
+    let initial = batch_from_rows(
+        &schema,
+        &[vec![
+            ScalarValue::Int64(0),
+            ScalarValue::Utf8("seed".into()),
+        ]],
+    );
+    IcebergTableWriter::write_table_v3(
+        &table_dir,
+        &schema,
+        &[initial],
+        Some(PartitionConfig {
+            source_col: "part_key".to_owned(),
+            partition_field_name: "part_key".to_owned(),
+            transform: PartitionTransform::Identity,
+        }),
+        1024,
+        &[],
+    )
+    .unwrap();
+
+    let creds = StorageCredentials::default();
+    let loc = table_dir.to_str().unwrap();
+    let staging_meta =
+        DmlStagingMetadata::load_location(loc, &creds, &WriteOriginWire::Adhoc).unwrap();
+
+    // Almost every row maps to a distinct partition (256 distinct keys across 260 rows, including
+    // NULL and 4 collisions across two batches).
+    let mut rows_b0 = Vec::with_capacity(130);
+    let mut rows_b1 = Vec::with_capacity(130);
+    for i in 0..260i64 {
+        let pk = if i == 0 || i == 259 {
+            ScalarValue::Null(DataType::Utf8)
+        } else if i >= 256 {
+            ScalarValue::Utf8(format!("p-{:03}", i - 255))
+        } else {
+            ScalarValue::Utf8(format!("p-{i:03}"))
+        };
+        let row = vec![ScalarValue::Int64(i + 1), pk];
+        if i < 130 {
+            rows_b0.push(row);
+        } else {
+            rows_b1.push(row);
+        }
+    }
+    let inputs = vec![
+        batch_from_rows(&schema, &rows_b0),
+        batch_from_rows(&schema, &rows_b1),
+    ];
+    let expected = slow_partition_oracle(&inputs, 1);
+    assert_eq!(expected.len(), 256);
+
+    let staged = stage_dml_batches_to_parquet(&staging_meta, &inputs, loc, &creds).unwrap();
+    assert_eq!(staged.files().len(), expected.len());
+
+    let mut actual: BTreeMap<Option<String>, Vec<Vec<ScalarValue>>> = BTreeMap::new();
+    for file in staged.files() {
+        let mut expected_map = HashMap::new();
+        let pv = file.partition_values.get("part_key").unwrap().clone();
+        expected_map.insert("part_key".to_owned(), pv.clone());
+        assert_eq!(file.partition_values, expected_map);
+        let key = pv.map(|v| match v {
+            ScalarValue::Utf8(s) => s,
+            other => panic!("unexpected partition value {other:?}"),
+        });
+        let rows = read_parquet_rows_in_order(&file.staged_path);
+        assert_eq!(rows.len() as u64, file.rows_written);
+        assert!(actual.insert(key, rows).is_none());
+    }
+    assert_eq!(actual, expected);
 }

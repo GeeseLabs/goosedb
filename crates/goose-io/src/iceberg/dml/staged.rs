@@ -589,12 +589,14 @@ fn stage_dml_batches_inner(
     }
 
     type PartitionValues = HashMap<String, Option<ScalarValue>>;
-    type PartitionRowRefs = BTreeMap<usize, Vec<u32>>;
+    type PartitionRowRefs = Vec<(usize, Vec<u32>)>;
     let mut partitions: BTreeMap<Vec<u8>, (PartitionValues, PartitionRowRefs)> = BTreeMap::new();
+    let mut key_buf = Vec::new();
+    let mut transformed_vals: Vec<Option<ScalarValue>> = Vec::with_capacity(part_configs.len());
     for (batch_idx, compacted) in compacted_batches.iter().enumerate() {
         for r in 0..compacted.num_rows {
-            let mut key = Vec::new();
-            let mut part_map = HashMap::with_capacity(part_configs.len());
+            key_buf.clear();
+            transformed_vals.clear();
             for (cfg, &col_idx) in part_configs.iter().zip(&source_col_indices) {
                 let raw = compacted.columns[col_idx].get_scalar(r);
                 let transformed = transform_value(cfg.transform, raw)?;
@@ -603,18 +605,26 @@ fn stage_dml_batches_inner(
                 } else {
                     Some(transformed)
                 };
-                append_partition_key_bytes(&mut key, opt.as_ref());
-                part_map.insert(cfg.partition_field_name.clone(), opt);
+                append_partition_key_bytes(&mut key_buf, opt.as_ref());
+                transformed_vals.push(opt);
             }
             let r_u32 = u32::try_from(r)
                 .map_err(|_| IoError::overflow("Batch row index exceeds u32::MAX"))?;
-            partitions
-                .entry(key)
-                .or_insert_with(|| (part_map, BTreeMap::new()))
-                .1
-                .entry(batch_idx)
-                .or_default()
-                .push(r_u32);
+            if let Some((_, refs)) = partitions.get_mut(key_buf.as_slice()) {
+                if let Some((last_batch, indices)) = refs.last_mut()
+                    && *last_batch == batch_idx
+                {
+                    indices.push(r_u32);
+                } else {
+                    refs.push((batch_idx, vec![r_u32]));
+                }
+            } else {
+                let mut part_map = HashMap::with_capacity(part_configs.len());
+                for (cfg, opt) in part_configs.iter().zip(transformed_vals.drain(..)) {
+                    part_map.insert(cfg.partition_field_name.clone(), opt);
+                }
+                partitions.insert(key_buf.clone(), (part_map, vec![(batch_idx, vec![r_u32])]));
+            }
         }
     }
 
@@ -632,11 +642,28 @@ fn stage_dml_batches_inner(
         writer.set_iceberg_types(&write_ice_fields)?;
         let mut rows_written = 0u64;
         for (batch_idx, indices) in batch_rows {
-            let slice = compacted_batches[batch_idx].take(&indices);
-            rows_written = rows_written
-                .checked_add(u64::try_from(slice.num_rows).unwrap_or(u64::MAX))
-                .ok_or_else(|| IoError::overflow("Staged DML row count overflow"))?;
-            writer.write_batch(&slice)?;
+            let batch = &compacted_batches[batch_idx];
+            if indices.len() == batch.num_rows {
+                // `r` is visited strictly ascending `0..batch.num_rows` with at most one push per
+                // row, so `indices.len() == batch.num_rows` guarantees the full dense batch.
+                debug_assert!(
+                    batch.selection.is_none()
+                        && indices
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &idx)| idx as usize == i)
+                );
+                rows_written = rows_written
+                    .checked_add(u64::try_from(batch.num_rows).unwrap_or(u64::MAX))
+                    .ok_or_else(|| IoError::overflow("Staged DML row count overflow"))?;
+                writer.write_batch(batch)?;
+            } else {
+                let slice = batch.take(&indices);
+                rows_written = rows_written
+                    .checked_add(u64::try_from(slice.num_rows).unwrap_or(u64::MAX))
+                    .ok_or_else(|| IoError::overflow("Staged DML row count overflow"))?;
+                writer.write_batch(&slice)?;
+            }
         }
         if rows_written == 0 {
             continue;
