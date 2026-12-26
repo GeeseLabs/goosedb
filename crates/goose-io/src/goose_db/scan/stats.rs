@@ -34,9 +34,9 @@ impl GooseTableSource {
             _ => v.as_integer(),
         };
 
-        let is_const = summary.min.as_ref().is_some_and(|lo| {
+        let is_const = summary.min_value().is_some_and(|lo| {
             !matches!(lo, ScalarValue::Float32(_) | ScalarValue::Float64(_))
-                && summary.max.as_ref() == Some(lo)
+                && summary.max_value() == Some(lo)
         });
         if non_null_rows == 0 {
             return Some(CachedNdv {
@@ -64,10 +64,9 @@ impl GooseTableSource {
         }
 
         let span = summary
-            .min
-            .as_ref()
+            .min_value()
             .and_then(integer)
-            .zip(summary.max.as_ref().and_then(integer))
+            .zip(summary.max_value().and_then(integer))
             .and_then(|(lo, hi)| crate::stats::integer_domain_span(lo, hi));
         let non_null_limit = span.unwrap_or(non_null_rows).min(non_null_rows);
         let incl_limit = non_null_limit

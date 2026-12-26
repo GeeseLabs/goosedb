@@ -21,7 +21,7 @@ use goose_ir::VariantBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
-use super::UuidLayout;
+use super::arrow_convert::UuidLayout;
 use crate::IoError;
 
 fn invalid() -> IoError {
@@ -168,7 +168,7 @@ fn decode_shredded(
             }
             out.end_array().map_err(IoError::from)?;
         } else {
-            super::encode_arrow_row(typed, row, out, uuid)?;
+            super::arrow_convert::encode_arrow_row(typed, row, out, uuid)?;
         }
     }
     Ok(true)

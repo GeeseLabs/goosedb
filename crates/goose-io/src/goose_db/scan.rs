@@ -29,7 +29,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use exn::Result;
-use goose_format::predicate::EarlyPredicate;
+use goose_function::predicate::EarlyPredicate;
 use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::CustomMorsel;
@@ -47,7 +47,7 @@ use super::fsst::FsstTable;
 use super::paged::PageDecodeScratch;
 use super::paged::PageIndex;
 use super::paged::SharedDict;
-use super::paged::V2StripeDecomp;
+use super::paged::StripeDecomp;
 use super::root::LocationReader;
 use super::write::GooseWriteOptions;
 use crate::IoError;
@@ -310,7 +310,7 @@ pub(crate) struct GooseMorselSourceCtx {
     pub(super) reader: LocationReader,
     pub(super) scan_options: ObjectStoreScanOptions,
     pub(super) scan_metrics: Arc<GooseScanCounters>,
-    pub(super) scratch_pool: Arc<parking_lot::Mutex<Vec<(PageDecodeScratch, V2StripeDecomp)>>>,
+    pub(super) scratch_pool: Arc<parking_lot::Mutex<Vec<(PageDecodeScratch, StripeDecomp)>>>,
 }
 
 impl std::fmt::Debug for GooseMorselSourceCtx {
@@ -767,10 +767,6 @@ impl GooseTableSource {
                 stripe.column(i)?.stats(&self.schema.field(i).data_type)?,
             ));
         }
-        let stats: Vec<Option<crate::stats::ColumnStats>> = stats
-            .into_iter()
-            .map(|s| s.map(super::to_io_column_stats))
-            .collect();
         Ok(can_prune_with_filters(filters, &self.schema, &stats))
     }
 

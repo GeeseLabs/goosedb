@@ -187,7 +187,7 @@ pub(super) fn read_varint_u32(src: &[u8], pos: &mut usize) -> Result<u32, IoErro
     let mut v = 0u32;
     loop {
         if *pos >= src.len() || shift >= 35 {
-            exn::bail!(IoError::data_corruption("Invalid Goose v2 varint"));
+            exn::bail!(IoError::data_corruption("Invalid Goose varint"));
         }
         let b = src[*pos];
         *pos += 1;
@@ -269,7 +269,7 @@ pub(super) fn decode_null_header(
     num_rows: usize,
 ) -> Result<(Option<Bitmap>, usize, bool), IoError> {
     if raw.is_empty() {
-        exn::bail!(IoError::data_corruption("Empty Goose v2 page"));
+        exn::bail!(IoError::data_corruption("Empty Goose page"));
     }
     match raw[0] {
         0 => Ok((None, 1, false)),
@@ -279,13 +279,11 @@ pub(super) fn decode_null_header(
             let end = 1usize
                 .checked_add(nbytes)
                 .filter(|&e| e <= raw.len())
-                .ok_or_else(|| IoError::data_corruption("Truncated Goose v2 null bitmap"))?;
+                .ok_or_else(|| IoError::data_corruption("Truncated Goose null bitmap"))?;
             let bm = bitmap_from_le_bytes(&raw[1..end], num_rows);
             Ok((Some(bm), end, false))
         }
-        _ => exn::bail!(IoError::data_corruption(
-            "Invalid Goose v2 null header mode"
-        )),
+        _ => exn::bail!(IoError::data_corruption("Invalid Goose null header mode")),
     }
 }
 
@@ -297,7 +295,7 @@ pub(super) fn decode_null_header_selected(
     active_rows: &[u32],
 ) -> Result<(Option<Bitmap>, usize, bool), IoError> {
     if raw.is_empty() {
-        exn::bail!(IoError::data_corruption("Empty Goose v2 page"));
+        exn::bail!(IoError::data_corruption("Empty Goose page"));
     }
     match raw[0] {
         0 => Ok((None, 1, false)),
@@ -307,7 +305,7 @@ pub(super) fn decode_null_header_selected(
             let end = 1usize
                 .checked_add(nbytes)
                 .filter(|&e| e <= raw.len())
-                .ok_or_else(|| IoError::data_corruption("Truncated Goose v2 null bitmap"))?;
+                .ok_or_else(|| IoError::data_corruption("Truncated Goose null bitmap"))?;
             let bm_bytes = &raw[1..end];
             let mut out = MutableBitmap::with_capacity(active_rows.len());
             let mut any_null = false;
@@ -330,9 +328,7 @@ pub(super) fn decode_null_header_selected(
                 Ok((Some(out.freeze()), end, false))
             }
         }
-        _ => exn::bail!(IoError::data_corruption(
-            "Invalid Goose v2 null header mode"
-        )),
+        _ => exn::bail!(IoError::data_corruption("Invalid Goose null header mode")),
     }
 }
 
@@ -351,7 +347,7 @@ pub fn compress_page(
         PageCodec::Lz4 => Ok(lz4_flex::block::compress(raw)),
         PageCodec::Snappy => super::snappy::compress(raw),
         PageCodec::Zstd => zstd::bulk::compress(raw, zstd_level).map_err(|e| {
-            IoError::internal(format!("Failed to compress Goose v2 Zstd page: {e}")).into()
+            IoError::internal(format!("Failed to compress Goose Zstd page: {e}")).into()
         }),
         PageCodec::ZstdDict => {
             let dict = zstd_dict.ok_or_else(|| IoError::internal("Missing Zstd dict for page"))?;
@@ -369,48 +365,36 @@ pub fn compress_page(
 /// Reusable per-driver decompression state shared across all columns of a stripe and pooled on
 /// `GooseTableSource`, avoiding per-column/per-stripe `ZSTD_createDCtx` allocations and buffer
 /// zero-fills.
-pub struct V2StripeDecomp {
+pub struct StripeDecomp {
     zstd: Option<zstd::bulk::Decompressor<'static>>,
     scratch: Vec<u8>,
 }
 
-impl Default for V2StripeDecomp {
+impl Default for StripeDecomp {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl V2StripeDecomp {
+impl StripeDecomp {
     pub fn new() -> Self {
         Self {
             zstd: None,
             scratch: Vec::new(),
         }
     }
-
-    fn ensure_zstd(&mut self) -> Result<(), IoError> {
-        if self.zstd.is_none() {
-            let mut dec = zstd::bulk::Decompressor::new()
-                .map_err(|e| IoError::internal(format!("Failed to init Zstd decompressor: {e}")))?;
-            let _ = dec.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
-                MAX_ZSTD_WINDOW_LOG,
-            ));
-            self.zstd = Some(dec);
-        }
-        Ok(())
-    }
 }
 
-pub struct V2PageDecompressor {
+pub struct PageDecompressor {
     zstd_dict: Option<zstd::bulk::Decompressor<'static>>,
 }
 
-impl V2PageDecompressor {
+impl PageDecompressor {
     pub fn new(zstd_dict_bytes: Option<&[u8]>) -> Result<Self, IoError> {
         let zstd_dict = match zstd_dict_bytes {
             Some(d) => {
                 let mut dec = zstd::bulk::Decompressor::with_dictionary(d).map_err(|e| {
-                    IoError::data_corruption(format!("Invalid Goose v2 Zstd dictionary: {e}"))
+                    IoError::data_corruption(format!("Invalid Goose Zstd dictionary: {e}"))
                 })?;
                 let _ = dec.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
                     MAX_ZSTD_WINDOW_LOG,
@@ -422,82 +406,113 @@ impl V2PageDecompressor {
         Ok(Self { zstd_dict })
     }
 
-    pub fn decompress<'a>(
+    fn decompress_into_vec(
         &mut self,
-        src: &'a [u8],
+        src: &[u8],
         uncompressed_len: usize,
         codec: PageCodec,
-        ctx: &'a mut V2StripeDecomp,
-    ) -> Result<&'a [u8], IoError> {
+        zstd: &mut Option<zstd::bulk::Decompressor<'static>>,
+        dst: &mut Vec<u8>,
+    ) -> Result<(), IoError> {
         match codec {
             PageCodec::None => {
                 if src.len() != uncompressed_len {
                     exn::bail!(IoError::data_corruption(
-                        "Goose v2 uncompressed page length mismatch"
+                        "Goose uncompressed page length mismatch"
                     ));
                 }
-                Ok(src)
+                dst.clear();
+                dst.extend_from_slice(src);
             }
             PageCodec::Lz4 => {
-                if ctx.scratch.len() < uncompressed_len {
-                    ctx.scratch.resize(uncompressed_len, 0);
+                if dst.len() < uncompressed_len {
+                    dst.resize(uncompressed_len, 0);
                 }
-                let n = lz4_flex::block::decompress_into(src, &mut ctx.scratch[..uncompressed_len])
+                let n = lz4_flex::block::decompress_into(src, &mut dst[..uncompressed_len])
                     .map_err(|e| {
-                        IoError::data_corruption(format!("Invalid Goose v2 LZ4 page: {e}"))
+                        IoError::data_corruption(format!("Invalid Goose LZ4 page: {e}"))
                     })?;
                 if n != uncompressed_len {
                     exn::bail!(IoError::data_corruption(
-                        "Goose v2 LZ4 page decoded length mismatch"
+                        "Goose LZ4 page decoded length mismatch"
                     ));
                 }
-                Ok(&ctx.scratch[..uncompressed_len])
+                dst.truncate(uncompressed_len);
             }
             PageCodec::Snappy => {
-                if ctx.scratch.len() < uncompressed_len {
-                    ctx.scratch.resize(uncompressed_len, 0);
+                if dst.len() < uncompressed_len {
+                    dst.resize(uncompressed_len, 0);
                 }
-                super::snappy::decompress(src, &mut ctx.scratch[..uncompressed_len])?;
-                Ok(&ctx.scratch[..uncompressed_len])
+                super::snappy::decompress(src, &mut dst[..uncompressed_len])?;
+                dst.truncate(uncompressed_len);
             }
             PageCodec::Zstd => {
-                ctx.ensure_zstd()?;
-                ctx.scratch.clear();
-                ctx.scratch.reserve(uncompressed_len);
-                let n = ctx
-                    .zstd
+                if zstd.is_none() {
+                    let mut dec = zstd::bulk::Decompressor::new().map_err(|e| {
+                        IoError::internal(format!("Failed to init Zstd decompressor: {e}"))
+                    })?;
+                    let _ = dec.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
+                        MAX_ZSTD_WINDOW_LOG,
+                    ));
+                    *zstd = Some(dec);
+                }
+                dst.clear();
+                dst.reserve(uncompressed_len);
+                let n = zstd
                     .as_mut()
                     .unwrap()
-                    .decompress_to_buffer(src, &mut ctx.scratch)
+                    .decompress_to_buffer(src, dst)
                     .map_err(|e| {
-                        IoError::data_corruption(format!("Invalid Goose v2 Zstd page: {e}"))
+                        IoError::data_corruption(format!("Invalid Goose Zstd page: {e}"))
                     })?;
                 if n != uncompressed_len {
                     exn::bail!(IoError::data_corruption(
-                        "Goose v2 Zstd page decoded length mismatch"
+                        "Goose Zstd page decoded length mismatch"
                     ));
                 }
-                Ok(&ctx.scratch[..uncompressed_len])
             }
             PageCodec::ZstdDict => {
                 let dec = self.zstd_dict.as_mut().ok_or_else(|| {
                     IoError::data_corruption("Missing Zstd dictionary for ZstdDict page")
                 })?;
-                ctx.scratch.clear();
-                ctx.scratch.reserve(uncompressed_len);
-                let n = dec
-                    .decompress_to_buffer(src, &mut ctx.scratch)
-                    .map_err(|e| {
-                        IoError::data_corruption(format!("Invalid Goose v2 ZstdDict page: {e}"))
-                    })?;
+                dst.clear();
+                dst.reserve(uncompressed_len);
+                let n = dec.decompress_to_buffer(src, dst).map_err(|e| {
+                    IoError::data_corruption(format!("Invalid Goose ZstdDict page: {e}"))
+                })?;
                 if n != uncompressed_len {
                     exn::bail!(IoError::data_corruption(
-                        "Goose v2 ZstdDict page decoded length mismatch"
+                        "Goose ZstdDict page decoded length mismatch"
                     ));
                 }
-                Ok(&ctx.scratch[..uncompressed_len])
             }
         }
+        Ok(())
+    }
+
+    pub fn decompress<'a>(
+        &mut self,
+        src: &'a [u8],
+        uncompressed_len: usize,
+        codec: PageCodec,
+        ctx: &'a mut StripeDecomp,
+    ) -> Result<&'a [u8], IoError> {
+        if codec == PageCodec::None {
+            if src.len() != uncompressed_len {
+                exn::bail!(IoError::data_corruption(
+                    "Goose uncompressed page length mismatch"
+                ));
+            }
+            return Ok(src);
+        }
+        self.decompress_into_vec(
+            src,
+            uncompressed_len,
+            codec,
+            &mut ctx.zstd,
+            &mut ctx.scratch,
+        )?;
+        Ok(&ctx.scratch[..uncompressed_len])
     }
 
     /// Decompresses directly into a freshly allocated owned `Vec<u8>` without zero-filling
@@ -508,68 +523,11 @@ impl V2PageDecompressor {
         src: &[u8],
         uncompressed_len: usize,
         codec: PageCodec,
-        ctx: &mut V2StripeDecomp,
+        ctx: &mut StripeDecomp,
     ) -> Result<Vec<u8>, IoError> {
-        match codec {
-            PageCodec::None => {
-                if src.len() != uncompressed_len {
-                    exn::bail!(IoError::data_corruption(
-                        "Goose v2 uncompressed page length mismatch"
-                    ));
-                }
-                Ok(src.to_vec())
-            }
-            PageCodec::Lz4 => {
-                let mut out = vec![0u8; uncompressed_len];
-                let n = lz4_flex::block::decompress_into(src, &mut out).map_err(|e| {
-                    IoError::data_corruption(format!("Invalid Goose v2 LZ4 page: {e}"))
-                })?;
-                if n != uncompressed_len {
-                    exn::bail!(IoError::data_corruption(
-                        "Goose v2 LZ4 page decoded length mismatch"
-                    ));
-                }
-                Ok(out)
-            }
-            PageCodec::Snappy => {
-                let mut out = vec![0u8; uncompressed_len];
-                super::snappy::decompress(src, &mut out)?;
-                Ok(out)
-            }
-            PageCodec::Zstd => {
-                ctx.ensure_zstd()?;
-                let mut out = Vec::with_capacity(uncompressed_len);
-                let n = ctx
-                    .zstd
-                    .as_mut()
-                    .unwrap()
-                    .decompress_to_buffer(src, &mut out)
-                    .map_err(|e| {
-                        IoError::data_corruption(format!("Invalid Goose v2 Zstd page: {e}"))
-                    })?;
-                if n != uncompressed_len {
-                    exn::bail!(IoError::data_corruption(
-                        "Goose v2 Zstd page decoded length mismatch"
-                    ));
-                }
-                Ok(out)
-            }
-            PageCodec::ZstdDict => {
-                let dec = self.zstd_dict.as_mut().ok_or_else(|| {
-                    IoError::data_corruption("Missing Zstd dictionary for ZstdDict page")
-                })?;
-                let mut out = Vec::with_capacity(uncompressed_len);
-                let n = dec.decompress_to_buffer(src, &mut out).map_err(|e| {
-                    IoError::data_corruption(format!("Invalid Goose v2 ZstdDict page: {e}"))
-                })?;
-                if n != uncompressed_len {
-                    exn::bail!(IoError::data_corruption(
-                        "Goose v2 ZstdDict page decoded length mismatch"
-                    ));
-                }
-                Ok(out)
-            }
-        }
+        let mut out = Vec::with_capacity(uncompressed_len);
+        self.decompress_into_vec(src, uncompressed_len, codec, &mut ctx.zstd, &mut out)?;
+        Ok(out)
     }
 }
 

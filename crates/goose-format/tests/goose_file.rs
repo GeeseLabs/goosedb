@@ -22,26 +22,27 @@ use bytes::Bytes;
 use goose_format::MAGIC;
 use goose_format::WriteOptions;
 use goose_format::catalog::SortKey;
-use goose_format::file::DATA_START;
 use goose_format::file::DEFAULT_TAIL_READ_BYTES;
 use goose_format::file::FILE_HEADER_BYTES;
 use goose_format::file::FILE_TRAILER_BYTES;
 use goose_format::file::FILE_VERSION;
-use goose_format::file::FOOTER_CODEC_LZ4;
-use goose_format::file::FOOTER_CODEC_NONE;
 use goose_format::file::FileHeader;
 use goose_format::file::FileTrailer;
 use goose_format::file::GooseFileView;
 use goose_format::file::GooseFileWriter;
 use goose_format::file::MAX_FOOTER_BYTES;
 use goose_format::fsst::FsstTable;
+use goose_format::paged::ColumnDecodeContext;
 use goose_format::paged::PageDecodeScratch;
+use goose_format::paged::PageDecompressor;
 use goose_format::paged::PageIndex;
 use goose_format::paged::SharedDict;
-use goose_format::paged::V2PageDecompressor;
-use goose_format::paged::V2StripeDecomp;
+use goose_format::paged::StripeDecomp;
 use goose_format::paged::decode_dict_vector;
-use goose_format::paged::decode_v2_page;
+use goose_format::paged::decode_page;
+use goose_format::test_utils::DATA_START;
+use goose_format::test_utils::FOOTER_CODEC_LZ4;
+use goose_format::test_utils::FOOTER_CODEC_NONE;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
@@ -290,8 +291,14 @@ fn multi_stripe_all_types_round_trip_and_page_decode() {
                 &bytes
                     [span.offset as usize..(span.offset + u64::from(span.compressed_len)) as usize]
             });
-            let mut decomp = V2PageDecompressor::new(zstd_dict).unwrap();
-            let mut ctx = V2StripeDecomp::new();
+            let mut decomp = PageDecompressor::new(zstd_dict).unwrap();
+            let mut ctx = StripeDecomp::new();
+            let decode_ctx = ColumnDecodeContext {
+                field,
+                narrow_decimal_i64: narrow_dec,
+                dict: dict.as_ref(),
+                fsst: fsst.as_ref(),
+            };
 
             let mut decoded_rows = 0usize;
             for entry in &page_index.pages {
@@ -301,20 +308,11 @@ fn multi_stripe_all_types_round_trip_and_page_decode() {
                     .decompress(
                         &bytes[page_start..page_end],
                         entry.uncompressed_len as usize,
-                        entry.codec,
+                        entry.codec(),
                         &mut ctx,
                     )
                     .unwrap();
-                let vec = decode_v2_page(
-                    raw,
-                    entry,
-                    field,
-                    narrow_dec,
-                    dict.as_ref(),
-                    fsst.as_ref(),
-                    &mut scratch,
-                )
-                .unwrap();
+                let vec = decode_page(raw, entry, decode_ctx, &mut scratch).unwrap();
                 for r in 0..vec.len() {
                     let got = vec.get_scalar(r);
                     let want = expected_batch.columns[col_idx].get_scalar(decoded_rows + r);

@@ -13,7 +13,15 @@
 // limitations under the License.
 
 mod tests {
-    use goose_format::fsst::*;
+    use goose_format::fsst::FsstTable;
+    use goose_format::paged::PageDecodeScratch;
+    use goose_format::test_utils::FsstPageRef;
+    use goose_format::test_utils::decode_utf8_fsst_selected_to_vector;
+    use goose_format::test_utils::decode_utf8_fsst_to_vector;
+    use goose_format::test_utils::encode_utf8_fsst_rows;
+    use goose_format::test_utils::eval_fsst_eq_page;
+    use goose_format::test_utils::eval_fsst_like_page;
+    use goose_format::test_utils::eval_fsst_prefix_page;
     use goose_vector::MutableBitmap;
 
     struct SplitMix64(u64);
@@ -58,8 +66,7 @@ mod tests {
         let refs: Vec<&[u8]> = samples.iter().map(|s| s.as_bytes()).collect();
         let table = FsstTable::train(&refs).expect("train valid table");
         let mut dec_out = Vec::new();
-        let mut slab = Vec::new();
-        let mut spans = Vec::new();
+        let mut scratch = PageDecodeScratch::new();
 
         for _ in 0..50_000 {
             let len = rng.next_usize(96);
@@ -75,20 +82,16 @@ mod tests {
             let active: Vec<u32> = (0..nrows as u32).step_by(3).collect();
             let _ =
                 decode_utf8_fsst_selected_to_vector(&buf, nrows, None, &active, &table, &mut tmp);
-            let _ = eval_fsst_like_page(
-                &buf,
-                nrows,
-                None,
-                None,
-                &table,
-                "%https%://%",
-                false,
-                &mut tmp,
-                &mut slab,
-                &mut spans,
-            );
-            let _ = eval_fsst_eq_page(&buf, nrows, None, None, &table, b"https://", &mut tmp);
-            let _ = eval_fsst_prefix_page(&buf, nrows, None, None, &table, b"https://", &mut tmp);
+            let page_ref = FsstPageRef {
+                body: &buf,
+                num_rows: nrows,
+                nulls: None,
+                initial_active: None,
+                fsst: &table,
+            };
+            let _ = eval_fsst_like_page(page_ref, "%https%://%", false, &mut scratch);
+            let _ = eval_fsst_eq_page(page_ref, b"https://", &mut tmp);
+            let _ = eval_fsst_prefix_page(page_ref, b"https://", &mut tmp);
         }
     }
 
@@ -163,16 +166,14 @@ mod tests {
                 .flatten()
                 .next()
                 .map_or("missing", String::as_str);
-            let eq_sel = eval_fsst_eq_page(
-                &page,
-                nrows,
-                Some(&nulls),
-                None,
-                &table,
-                target.as_bytes(),
-                &mut tmp,
-            )
-            .unwrap();
+            let page_ref = FsstPageRef {
+                body: &page,
+                num_rows: nrows,
+                nulls: Some(&nulls),
+                initial_active: None,
+                fsst: &table,
+            };
+            let eq_sel = eval_fsst_eq_page(page_ref, target.as_bytes(), &mut tmp).unwrap();
             for (i, r) in rows.iter().enumerate() {
                 assert_eq!(
                     eq_sel.is_selected(i),
@@ -182,9 +183,7 @@ mod tests {
             }
 
             let prefix = b"https://api.example.com/";
-            let pfx_sel =
-                eval_fsst_prefix_page(&page, nrows, Some(&nulls), None, &table, prefix, &mut tmp)
-                    .unwrap();
+            let pfx_sel = eval_fsst_prefix_page(page_ref, prefix, &mut tmp).unwrap();
             for (i, r) in rows.iter().enumerate() {
                 assert_eq!(
                     pfx_sel.is_selected(i),

@@ -30,7 +30,9 @@ use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::index_reader::decode_column_index;
 use parquet::file::page_index::index_reader::decode_offset_index;
 
+pub use super::ADAPTIVE_BAILOUT_PROBES;
 use super::IndexFile;
+use super::ProbeBailout;
 use crate::ByteRange;
 use crate::ColumnChunkSlice;
 use crate::decoder::EarlyPredicate;
@@ -147,43 +149,29 @@ impl PageScanPlan {
     }
 }
 
-/// Number of probed row groups in which a predicate column's page index rejected no
-/// page before an object-store scan stops reading that column's page index. Each
-/// probe is a synchronous metadata GET, so a column whose values are spread across
-/// every page would otherwise cost one round trip per surviving row group.
-pub const ADAPTIVE_BAILOUT_PROBES: usize = 16;
-
-#[derive(Debug, Default, Clone, Copy)]
-struct ColumnPageProbe {
-    probes: usize,
-    pruned: usize,
-}
-
 /// Per-scan adaptive state tracking whether page-index reads prune pages for each
 /// predicate column.
 #[derive(Debug, Default)]
 pub struct PageIndexProbeState {
-    columns: Vec<(usize, ColumnPageProbe)>,
+    columns: Vec<(usize, ProbeBailout)>,
 }
 
 impl PageIndexProbeState {
     pub fn is_disabled(&self, col_idx: usize) -> bool {
-        self.columns.iter().any(|&(col, st)| {
-            col == col_idx && st.probes >= ADAPTIVE_BAILOUT_PROBES && st.pruned == 0
-        })
+        self.columns
+            .iter()
+            .any(|&(col, st)| col == col_idx && st.is_disabled(ADAPTIVE_BAILOUT_PROBES))
     }
 
     pub fn record(&mut self, col_idx: usize, pruned_any_page: bool) {
         let index = match self.columns.iter().position(|(col, _)| *col == col_idx) {
             Some(index) => index,
             None => {
-                self.columns.push((col_idx, ColumnPageProbe::default()));
+                self.columns.push((col_idx, ProbeBailout::default()));
                 self.columns.len() - 1
             }
         };
-        let st = &mut self.columns[index].1;
-        st.probes += 1;
-        st.pruned += usize::from(pruned_any_page);
+        self.columns[index].1.record(pruned_any_page);
     }
 }
 
@@ -440,7 +428,6 @@ fn page_bounds(
     descr: &parquet::schema::types::ColumnDescriptor,
     dt: &DataType,
 ) -> (Option<ScalarValue>, Option<ScalarValue>) {
-    use ColumnIndexMetaData as I;
     let decode = |bytes: &[u8]| crate::metadata::decode_statistic_bound(bytes, dt, descr);
     macro_rules! le_bounds {
         ($index:expr) => {
@@ -455,19 +442,19 @@ fn page_bounds(
         };
     }
     match bounds {
-        I::BOOLEAN(i) => (
+        ColumnIndexMetaData::BOOLEAN(i) => (
             i.min_value(index).map(|v| ScalarValue::Boolean(*v)),
             i.max_value(index).map(|v| ScalarValue::Boolean(*v)),
         ),
-        I::INT32(i) => le_bounds!(i),
-        I::INT64(i) => le_bounds!(i),
-        I::FLOAT(i) => le_bounds!(i),
-        I::DOUBLE(i) => le_bounds!(i),
-        I::BYTE_ARRAY(i) | I::FIXED_LEN_BYTE_ARRAY(i) => (
+        ColumnIndexMetaData::INT32(i) => le_bounds!(i),
+        ColumnIndexMetaData::INT64(i) => le_bounds!(i),
+        ColumnIndexMetaData::FLOAT(i) => le_bounds!(i),
+        ColumnIndexMetaData::DOUBLE(i) => le_bounds!(i),
+        ColumnIndexMetaData::BYTE_ARRAY(i) | ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(i) => (
             i.min_value(index).and_then(decode),
             i.max_value(index).and_then(decode),
         ),
-        I::INT96(_) => (None, None),
+        ColumnIndexMetaData::INT96(_) => (None, None),
     }
 }
 
@@ -546,7 +533,7 @@ fn bounds_may_match(
         }
         EarlyPredicate::Runtime(filter) => {
             if let Some(keys) = filter.sorted_integer_keys(dt) {
-                return !crate::filter::sparse_keys_exclude(keys, min, max);
+                return !goose_function::predicate::sparse_keys_exclude_scalars(keys, min, max);
             }
             let overlaps = |low: &ScalarValue, high: &ScalarValue| {
                 max.sql_partial_cmp(low) != Some(Ordering::Less)
@@ -620,7 +607,14 @@ fn intersect(left: &[Range<usize>], right: &[Range<usize>]) -> Vec<Range<usize>>
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod test_utils {
-    use super::*;
+    use std::sync::Arc;
+
+    use goose_ir::DataType;
+    use goose_ir::ScalarValue;
+    use parquet::file::metadata::ColumnChunkMetaData;
+
+    use super::IndexedPage;
+    use crate::decoder::EarlyPredicate;
 
     pub fn indexed_pages(
         column: &ColumnChunkMetaData,

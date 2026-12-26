@@ -795,7 +795,9 @@ fn bloom_filters_live_in_the_data_area_after_their_stripe() {
     assert_eq!(tv.num_stripes(), 8);
     let mut bloom_bytes = 0u64;
     for s in 0..tv.num_stripes() {
-        let stripe = tv.stripe(s).unwrap().to_owned_meta(&tv.ir_schema).unwrap();
+        let stripe =
+            goose_format::test_utils::stripe_to_owned_meta(tv.stripe(s).unwrap(), &tv.ir_schema)
+                .unwrap();
         // The stripe's filters are contiguous, in column order, right after its column chunks.
         let chunks_end = stripe
             .columns
@@ -814,7 +816,6 @@ fn bloom_filters_live_in_the_data_area_after_their_stripe() {
         for (c, col) in stripe.columns.iter().enumerate() {
             let span = col.bloom.unwrap_or_else(|| panic!("stripe {s} column {c}"));
             assert_eq!(span.offset, next, "stripe {s} column {c}");
-            assert!(col.paged.bloom_filter.is_none());
             next += u64::from(span.compressed_len);
             bloom_bytes += u64::from(span.compressed_len);
             assert_eq!(
@@ -970,11 +971,12 @@ fn page_dict_masks_live_in_the_data_area_after_their_stripe() {
     page_dict_table(&path);
     let db = inspect(&path);
     let tv = db.view();
-    let stripe = tv.stripe(0).unwrap().to_owned_meta(&tv.ir_schema).unwrap();
+    let stripe =
+        goose_format::test_utils::stripe_to_owned_meta(tv.stripe(0).unwrap(), &tv.ir_schema)
+            .unwrap();
     let (cat, v) = (&stripe.columns[0], &stripe.columns[1]);
     let span = cat.page_dict_mask.expect("bitmap span");
     assert!(v.page_dict_mask.is_none());
-    assert!(cat.paged.page_dict_masks.is_none());
 
     // The bitmap immediately follows the column's page index (contiguous with `[dict ..
     // page_index]` for single-GET filtered metadata reads, yet outside the `[data ..
@@ -1120,7 +1122,9 @@ fn dataset_commit_preserves_page_dict_masks_across_parts() {
         let image = std::fs::read(part_path).unwrap();
         let tv = file.view();
         assert_eq!(tv.num_stripes(), 1);
-        let stripe = tv.stripe(0).unwrap().to_owned_meta(&tv.ir_schema).unwrap();
+        let stripe =
+            goose_format::test_utils::stripe_to_owned_meta(tv.stripe(0).unwrap(), &tv.ir_schema)
+                .unwrap();
         let span = stripe.columns[0].page_dict_mask.expect("bitmap span");
         assert!(stripe.columns[1].page_dict_mask.is_none());
         let page_index = stripe.columns[0].paged.page_index;

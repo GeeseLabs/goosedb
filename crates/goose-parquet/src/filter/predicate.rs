@@ -171,23 +171,21 @@ fn comparison<'a>(schema: &Schema, expr: &'a Expr) -> Option<(usize, BinaryOp, &
 }
 
 fn inverse(op: BinaryOp, dt: &DataType) -> Option<BinaryOp> {
-    use BinaryOp::*;
     Some(match op {
-        Eq => NotEq,
-        NotEq => Eq,
-        IsDistinctFrom => IsNotDistinctFrom,
-        IsNotDistinctFrom => IsDistinctFrom,
+        BinaryOp::Eq => BinaryOp::NotEq,
+        BinaryOp::NotEq => BinaryOp::Eq,
+        BinaryOp::IsDistinctFrom => BinaryOp::IsNotDistinctFrom,
+        BinaryOp::IsNotDistinctFrom => BinaryOp::IsDistinctFrom,
         _ if dt.is_float() => return None,
-        Lt => GtEq,
-        LtEq => Gt,
-        Gt => LtEq,
-        GtEq => Lt,
+        BinaryOp::Lt => BinaryOp::GtEq,
+        BinaryOp::LtEq => BinaryOp::Gt,
+        BinaryOp::Gt => BinaryOp::LtEq,
+        BinaryOp::GtEq => BinaryOp::Lt,
         _ => return None,
     })
 }
 
 pub fn column_predicate(schema: &Schema, mut expr: &Expr) -> Option<(usize, ColumnPredicate)> {
-    use ColumnPredicate::Early;
     let mut not = false;
     while let Expr::UnaryExpr {
         op: UnaryOp::Not,
@@ -212,7 +210,10 @@ pub fn column_predicate(schema: &Schema, mut expr: &Expr) -> Option<(usize, Colu
                 column = Some(idx);
                 values.push(literal(lit, &schema.field(idx).data_type)?);
             }
-            Some((column?, Early(EarlyPredicate::InSet(values))))
+            Some((
+                column?,
+                ColumnPredicate::Early(EarlyPredicate::InSet(values)),
+            ))
         }
         Expr::BinaryExpr { .. } => {
             let (idx, op, lit) = comparison(schema, expr)?;
@@ -221,7 +222,7 @@ pub fn column_predicate(schema: &Schema, mut expr: &Expr) -> Option<(usize, Colu
             if op.is_distinct_comparison() && lit.is_null() {
                 return Some((
                     idx,
-                    Early(if op == BinaryOp::IsDistinctFrom {
+                    ColumnPredicate::Early(if op == BinaryOp::IsDistinctFrom {
                         EarlyPredicate::IsNotNull
                     } else {
                         EarlyPredicate::IsNull
@@ -237,13 +238,13 @@ pub fn column_predicate(schema: &Schema, mut expr: &Expr) -> Option<(usize, Colu
             } else {
                 op
             };
-            Some((idx, Early(EarlyPredicate::Cmp { op, lit })))
+            Some((idx, ColumnPredicate::Early(EarlyPredicate::Cmp { op, lit })))
         }
         Expr::IsNull(value) | Expr::IsNotNull(value) => {
             let is_null = matches!(expr, Expr::IsNull(_)) ^ not;
             Some((
                 slot(schema, value)?,
-                Early(if is_null {
+                ColumnPredicate::Early(if is_null {
                     EarlyPredicate::IsNull
                 } else {
                     EarlyPredicate::IsNotNull
@@ -267,7 +268,7 @@ pub fn column_predicate(schema: &Schema, mut expr: &Expr) -> Option<(usize, Colu
                 if *negated ^ not {
                     ColumnPredicate::NotBetween(low, high)
                 } else {
-                    Early(EarlyPredicate::Between { low, high })
+                    ColumnPredicate::Early(EarlyPredicate::Between { low, high })
                 },
             ))
         }
@@ -307,12 +308,12 @@ pub fn column_predicate(schema: &Schema, mut expr: &Expr) -> Option<(usize, Colu
             }
             let pred = if exclude {
                 if has_null {
-                    Early(EarlyPredicate::InSet(Vec::new()))
+                    ColumnPredicate::Early(EarlyPredicate::InSet(Vec::new()))
                 } else {
                     ColumnPredicate::NotIn(values)
                 }
             } else {
-                Early(EarlyPredicate::InSet(values))
+                ColumnPredicate::Early(EarlyPredicate::InSet(values))
             };
             Some((idx, pred))
         }
@@ -327,19 +328,19 @@ fn string_predicate(
     args: &[Expr],
     negated: bool,
 ) -> Option<(usize, ColumnPredicate)> {
-    use ScalarFunc::Contains;
-    use ScalarFunc::EndsWith;
-    use ScalarFunc::Like;
-    use ScalarFunc::Lower;
-    use ScalarFunc::StartsWith;
-    if !matches!(func, Like | StartsWith | EndsWith | Contains) {
+    if !matches!(
+        func,
+        ScalarFunc::Like | ScalarFunc::StartsWith | ScalarFunc::EndsWith | ScalarFunc::Contains
+    ) {
         return None;
     }
     let [input, pattern] = args else { return None };
     // The binder lowers ILIKE to LIKE(LOWER(input), LOWER(pattern)).
     let (input, lower) = match input {
         Expr::ScalarFunction {
-            func: Lower, args, ..
+            func: ScalarFunc::Lower,
+            args,
+            ..
         } if args.len() == 1 => (&args[0], true),
         _ => (input, false),
     };
@@ -350,7 +351,9 @@ fn string_predicate(
     let literal = match pattern {
         Expr::Literal(v) => v.clone(),
         Expr::ScalarFunction {
-            func: Lower, args, ..
+            func: ScalarFunc::Lower,
+            args,
+            ..
         } if matches!(args.as_slice(), [Expr::Literal(ScalarValue::Utf8(_))]) => {
             FuncRegistry::get().eval_constant_expr(pattern)?
         }
@@ -360,7 +363,7 @@ fn string_predicate(
         return None;
     };
     // A literal substring may itself contain LIKE metacharacters.
-    if lower || (func != Like && s.contains(['%', '_'])) {
+    if lower || (func != ScalarFunc::Like && s.contains(['%', '_'])) {
         return Some((
             idx,
             ColumnPredicate::StringMatch {
@@ -372,9 +375,9 @@ fn string_predicate(
         ));
     }
     let pattern = match func {
-        StartsWith => format!("{s}%"),
-        EndsWith => format!("%{s}"),
-        Contains => format!("%{s}%"),
+        ScalarFunc::StartsWith => format!("{s}%"),
+        ScalarFunc::EndsWith => format!("%{s}"),
+        ScalarFunc::Contains => format!("%{s}%"),
         _ => s.clone(),
     };
     Some((

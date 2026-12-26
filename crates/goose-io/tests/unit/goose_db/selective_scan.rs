@@ -505,14 +505,21 @@ fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
         b"unusual special pending requests for order".as_slice(),
         b"regularly slyly ironic accounts wake carefully".as_slice(),
     ];
-    fsst::encode_utf8_fsst_rows(rows_in.len(), |i| Some(rows_in[i]), &trained, &mut body);
-    let mut tmp = Vec::new();
-    let eq_sel = fsst::eval_fsst_eq_page(
-        &body,
+    goose_format::test_utils::encode_utf8_fsst_rows(
         rows_in.len(),
-        None,
-        None,
-        &deser,
+        |i| Some(rows_in[i]),
+        &trained,
+        &mut body,
+    );
+    let mut tmp = Vec::new();
+    let eq_sel = goose_format::test_utils::eval_fsst_eq_page(
+        goose_format::test_utils::FsstPageRef {
+            body: &body,
+            num_rows: rows_in.len(),
+            nulls: None,
+            initial_active: None,
+            fsst: &deser,
+        },
         rows_in[0],
         &mut tmp,
     )
@@ -523,23 +530,28 @@ fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
     // Invalid UTF-8 bytes encoded in FSST must return DataCorruption on decode & LIKE.
     let mut bad_body = Vec::new();
     let bad_rows = [b"\xFF\xFEinvalid".as_slice()];
-    fsst::encode_utf8_fsst_rows(1, |i| Some(bad_rows[i]), &trained, &mut bad_body);
-    let err = fsst::decode_utf8_fsst_to_vector(&bad_body, 1, None, &deser, &mut tmp)
-        .expect_err("invalid UTF-8 must error");
-    assert_eq!(err.code, ErrorCode::DataCorruption);
-    let mut slab = Vec::new();
-    let mut spans = Vec::new();
-    let like_err = fsst::eval_fsst_like_page(
-        &bad_body,
+    goose_format::test_utils::encode_utf8_fsst_rows(
         1,
-        None,
-        None,
-        &deser,
+        |i| Some(bad_rows[i]),
+        &trained,
+        &mut bad_body,
+    );
+    let err =
+        goose_format::test_utils::decode_utf8_fsst_to_vector(&bad_body, 1, None, &deser, &mut tmp)
+            .expect_err("invalid UTF-8 must error");
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+    let mut scratch = PageDecodeScratch::new();
+    let like_err = goose_format::test_utils::eval_fsst_like_page(
+        goose_format::test_utils::FsstPageRef {
+            body: &bad_body,
+            num_rows: 1,
+            nulls: None,
+            initial_active: None,
+            fsst: &deser,
+        },
         "%invalid%",
         false,
-        &mut tmp,
-        &mut slab,
-        &mut spans,
+        &mut scratch,
     )
     .expect_err("invalid UTF-8 in LIKE must error");
     assert_eq!(like_err.code, ErrorCode::DataCorruption);
@@ -952,7 +964,7 @@ fn plain_bytes_zero_copy_owned_and_selective_decode_handles_utf8_nulls_and_corru
     bad_raw.push(0u8); // bw = 0 (fixed length 1)
     bad_raw.extend_from_slice("é".as_bytes());
     let mut scratch = PageDecodeScratch::new();
-    let err = decode_v2_plain_bytes_owned(bad_raw, 2, &DataType::Utf8, &mut scratch).unwrap_err();
+    let err = decode_plain_bytes_owned(bad_raw, 2, &DataType::Utf8, &mut scratch).unwrap_err();
     assert!(
         err.to_string().contains("Invalid UTF-8"),
         "expected split multi-byte UTF-8 rejection, got: {err}"

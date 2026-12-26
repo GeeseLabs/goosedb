@@ -27,20 +27,42 @@ mod pruning;
 
 mod tests {
     use goose_format::EncoderProfile;
-    use goose_format::codec::CodecChoice;
-    use goose_format::codec::ColumnCodec;
-    use goose_format::codec::DEFAULT_ZSTD_LEVEL;
-    use goose_format::encoding::EncodingChoice;
-    use goose_format::paged::*;
-    use goose_format::predicate::EarlyPredicate;
-    use goose_format::predicate::eval_early_predicates;
+    use goose_format::paged::ColumnDecodeContext;
+    use goose_format::paged::PAGE_ROWS;
+    use goose_format::paged::PageCodec;
+    use goose_format::paged::PageDecodeScratch;
+    use goose_format::paged::PageDecompressor;
+    use goose_format::paged::PageEncoding;
+    use goose_format::paged::PageEntry;
+    use goose_format::paged::PageIndex;
+    use goose_format::paged::PageLayout;
+    use goose_format::paged::PageMinMax;
+    use goose_format::paged::PagePredicates;
+    use goose_format::paged::PagedColumnMeta;
+    use goose_format::paged::SharedDict;
+    use goose_format::paged::StripeDecomp;
+    use goose_format::paged::SubBlockEntry;
+    use goose_format::paged::decode_page;
+    use goose_format::paged::decode_page_selected;
+    use goose_format::paged::decode_sub_blocks;
+    use goose_format::paged::eval_page_predicates;
+    use goose_format::paged::precompute_dict_pred_mask;
     use goose_format::schema::PhysicalType;
+    use goose_format::test_utils::CodecChoice;
+    use goose_format::test_utils::ColumnCodec;
+    use goose_format::test_utils::DEFAULT_ZSTD_LEVEL;
+    use goose_format::test_utils::EncodingChoice;
     use goose_format::test_utils::IntLikeKind;
+    use goose_format::test_utils::WriteColOpts;
     use goose_format::test_utils::compress_page;
     use goose_format::test_utils::decode_byte_stream_split;
     use goose_format::test_utils::encode_null_header;
     use goose_format::test_utils::encode_utf8_plain_body;
+    use goose_format::test_utils::pack_u64_lanes;
+    use goose_format::test_utils::write_paged_column;
     use goose_format::test_utils::write_u64_column;
+    use goose_function::predicate::EarlyPredicate;
+    use goose_function::predicate::eval_early_predicates;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
     use goose_ir::Field;
@@ -65,9 +87,15 @@ mod tests {
         )
         .unwrap();
         let narrow = meta.is_narrow_decimal(&field.data_type);
-        let mut decomp = V2PageDecompressor::new(None).unwrap();
-        let mut ctx = V2StripeDecomp::new();
+        let mut decomp = PageDecompressor::new(None).unwrap();
+        let mut ctx = StripeDecomp::new();
         let mut scratch = PageDecodeScratch::new();
+        let decode_ctx = ColumnDecodeContext {
+            field,
+            narrow_decimal_i64: narrow,
+            dict: None,
+            fsst: None,
+        };
         let (mut encodings, mut full, mut selected) = (Vec::new(), Vec::new(), Vec::new());
         for entry in &index.pages {
             let start = (meta.data_offset + u64::from(entry.rel_offset)) as usize;
@@ -77,26 +105,16 @@ mod tests {
                 .decompress(
                     stored,
                     entry.uncompressed_len as usize,
-                    entry.codec,
+                    entry.codec(),
                     &mut ctx,
                 )
                 .unwrap()
                 .to_vec();
-            encodings.push(entry.encoding);
-            let page =
-                decode_v2_page(&raw, entry, field, narrow, None, None, &mut scratch).unwrap();
+            encodings.push(entry.encoding());
+            let page = decode_page(&raw, entry, decode_ctx, &mut scratch).unwrap();
             full.extend((0..page.len()).map(|r| page.get_scalar(r)));
-            let page = decode_v2_page_selected(
-                &raw,
-                entry,
-                field,
-                narrow,
-                None,
-                None,
-                active_rows,
-                &mut scratch,
-            )
-            .unwrap();
+            let page =
+                decode_page_selected(&raw, entry, decode_ctx, active_rows, &mut scratch).unwrap();
             selected.extend((0..page.len()).map(|r| page.get_scalar(r)));
         }
         (encodings, full, selected)
@@ -157,8 +175,19 @@ mod tests {
         ] {
             let mut out = std::io::Cursor::new(vec![0u8; 16]);
             out.set_position(16);
-            let written =
-                write_u64_column(&mut out, &vals, Some(&nulls), 48, codec, 4096, choice).unwrap();
+            let written = write_u64_column(
+                &mut out,
+                &vals,
+                Some(&nulls),
+                WriteColOpts {
+                    logical_bytes: 48,
+                    encoding_choice: choice,
+                    codec_choice: codec,
+                    profile: EncoderProfile::default(),
+                    page_rows: 4096,
+                },
+            )
+            .unwrap();
             let (encodings, full, selected) =
                 decode_column(out.get_ref(), &written.meta, &field, &active);
             assert_eq!(encodings, [encoding], "{vals:?} {choice:?}");
@@ -369,10 +398,11 @@ mod tests {
             crc32: crc32fast::hash(&raw),
             num_rows: codes.len() as u32,
             null_count,
-            encoding: PageEncoding::DictBitPack,
-            codec: PageCodec::None,
+            layout: PageLayout::Single {
+                encoding: PageEncoding::DictBitPack,
+                codec: PageCodec::None,
+            },
             min_max: PageMinMax::None,
-            sub_blocks: Vec::new(),
         };
         (entry, raw)
     }
@@ -407,7 +437,7 @@ mod tests {
                     .unwrap(),
                 );
                 let mask: Vec<bool> = (0..dict_len).map(|_| next() % 3 == 0).collect();
-                for num_rows in [V2_PAGE_ROWS, 1_000] {
+                for num_rows in [PAGE_ROWS, 1_000] {
                     let valid_codes = dict_len.min(span) as u64;
                     let codes: Vec<u64> = (0..num_rows).map(|_| next() % valid_codes).collect();
                     let validity: Vec<bool> = (0..num_rows).map(|i| i % 7 != 3).collect();
@@ -418,21 +448,26 @@ mod tests {
                     let sparse = SelectivityVector::from_bitmap(Bitmap::from_bools(
                         &(0..num_rows).map(|i| i % 11 == 0).collect::<Vec<_>>(),
                     ));
+                    let decode_ctx = ColumnDecodeContext {
+                        field: &field,
+                        narrow_decimal_i64: false,
+                        dict: Some(&dict),
+                        fsst: None,
+                    };
                     for nulls in [None, Some(&null_bitmap)] {
                         let (entry, raw) = dict_bitpack_page(&codes, bw, nulls);
                         for active in [None, Some(&dense), Some(&sparse)] {
                             for need_output in [false, true] {
-                                let (sel, vec) = eval_v2_page_predicates(
+                                let (sel, vec) = eval_page_predicates(
                                     &raw,
                                     &entry,
-                                    &field,
-                                    false,
-                                    Some(&dict),
-                                    Some(&mask),
-                                    None,
-                                    &pred,
-                                    active,
-                                    need_output,
+                                    decode_ctx,
+                                    PagePredicates {
+                                        preds: &pred,
+                                        dict_match_mask: Some(&mask),
+                                        initial_active: active,
+                                        need_output_vector: need_output,
+                                    },
                                     &mut scratch,
                                 )
                                 .unwrap();
@@ -476,17 +511,16 @@ mod tests {
                         bad[num_rows - 2] = dict_len as u64;
                         let (entry, raw) = dict_bitpack_page(&bad, bw, None);
                         for need_output in [false, true] {
-                            let err = eval_v2_page_predicates(
+                            let err = eval_page_predicates(
                                 &raw,
                                 &entry,
-                                &field,
-                                false,
-                                Some(&dict),
-                                Some(&mask),
-                                None,
-                                &pred,
-                                None,
-                                need_output,
+                                decode_ctx,
+                                PagePredicates {
+                                    preds: &pred,
+                                    dict_match_mask: Some(&mask),
+                                    initial_active: None,
+                                    need_output_vector: need_output,
+                                },
                                 &mut scratch,
                             )
                             .err()
@@ -503,19 +537,24 @@ mod tests {
         let dict = SharedDict::from_vector(
             Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap(),
         );
+        let decode_ctx = ColumnDecodeContext {
+            field: &field,
+            narrow_decimal_i64: false,
+            dict: Some(&dict),
+            fsst: None,
+        };
         let (entry, raw) = dict_bitpack_page(&[0; 100], 0, None);
         for (mask, expected) in [(vec![true], 100), (vec![false], 0)] {
-            let (sel, _) = eval_v2_page_predicates(
+            let (sel, _) = eval_page_predicates(
                 &raw,
                 &entry,
-                &field,
-                false,
-                Some(&dict),
-                Some(&mask),
-                None,
-                &pred,
-                None,
-                false,
+                decode_ctx,
+                PagePredicates {
+                    preds: &pred,
+                    dict_match_mask: Some(&mask),
+                    initial_active: None,
+                    need_output_vector: false,
+                },
                 &mut scratch,
             )
             .unwrap();
@@ -527,8 +566,8 @@ mod tests {
     fn snappy_pages_require_the_exact_decoded_length() {
         let raw: Vec<u8> = (0..4096u32).map(|i| (i % 7) as u8).collect();
         let compressed = compress_page(&raw, PageCodec::Snappy, DEFAULT_ZSTD_LEVEL, None).unwrap();
-        let mut decomp = V2PageDecompressor::new(None).unwrap();
-        let mut ctx = V2StripeDecomp::new();
+        let mut decomp = PageDecompressor::new(None).unwrap();
+        let mut ctx = StripeDecomp::new();
         let got = decomp
             .decompress(&compressed, raw.len(), PageCodec::Snappy, &mut ctx)
             .unwrap();
@@ -584,10 +623,8 @@ mod tests {
             crc32: crc32fast::hash(&payload),
             num_rows: rows.len() as u32,
             null_count: 1,
-            encoding: PageEncoding::SubBlocks,
-            codec: PageCodec::None,
+            layout: PageLayout::SubBlocks(sub_blocks.into_boxed_slice()),
             min_max: PageMinMax::None,
-            sub_blocks,
         };
         let expected: Vec<ScalarValue> = rows
             .iter()
@@ -597,12 +634,12 @@ mod tests {
             })
             .collect();
 
-        let mut decomp = V2PageDecompressor::new(Some(&dict)).unwrap();
-        let mut ctx = V2StripeDecomp::new();
+        let mut decomp = PageDecompressor::new(Some(&dict)).unwrap();
+        let mut ctx = StripeDecomp::new();
         let mut scratch = PageDecodeScratch::new();
         // The pooled state is reused across pages without carrying anything between them.
         for _ in 0..2 {
-            let page = decode_v2_sub_blocks(
+            let page = decode_sub_blocks(
                 &payload,
                 &entry,
                 &field,
@@ -615,8 +652,8 @@ mod tests {
             assert_eq!(got, expected);
         }
 
-        let mut without_dict = V2PageDecompressor::new(None).unwrap();
-        let error = decode_v2_sub_blocks(
+        let mut without_dict = PageDecompressor::new(None).unwrap();
+        let error = decode_sub_blocks(
             &payload,
             &entry,
             &field,
@@ -627,7 +664,7 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
-        let truncated = decode_v2_sub_blocks(
+        let truncated = decode_sub_blocks(
             &payload[..payload.len() - 1],
             &entry,
             &field,
@@ -760,8 +797,8 @@ mod tests {
             meta.data_len,
         )
         .unwrap();
-        let mut decomp = V2PageDecompressor::new(None).unwrap();
-        let mut ctx = V2StripeDecomp::new();
+        let mut decomp = PageDecompressor::new(None).unwrap();
+        let mut ctx = StripeDecomp::new();
         index
             .pages
             .into_iter()
@@ -772,7 +809,7 @@ mod tests {
                     .decompress(
                         stored,
                         entry.uncompressed_len as usize,
-                        entry.codec,
+                        entry.codec(),
                         &mut ctx,
                     )
                     .unwrap()
@@ -909,10 +946,16 @@ mod tests {
         assert!(
             pages
                 .iter()
-                .all(|(entry, _)| entry.encoding == PageEncoding::PforFastLanes1024)
+                .all(|(entry, _)| entry.encoding() == PageEncoding::PforFastLanes1024)
         );
+        let decode_ctx = ColumnDecodeContext {
+            field: &field,
+            narrow_decimal_i64: false,
+            dict: None,
+            fsst: None,
+        };
         for (entry, raw) in &pages {
-            let page = decode_v2_page(raw, entry, &field, false, None, None, &mut scratch).unwrap();
+            let page = decode_page(raw, entry, decode_ctx, &mut scratch).unwrap();
             let rows = entry.num_rows as usize;
             let sparse = SelectivityVector::from_bitmap(Bitmap::from_bools(
                 &(0..rows).map(|i| i % 13 == 0).collect::<Vec<_>>(),
@@ -920,17 +963,16 @@ mod tests {
             for preds in &cases {
                 for initial in [None, Some(&sparse)] {
                     for need in [false, true] {
-                        let (sel, vec) = eval_v2_page_predicates(
+                        let (sel, vec) = eval_page_predicates(
                             raw,
                             entry,
-                            &field,
-                            false,
-                            None,
-                            None,
-                            None,
-                            preds,
-                            initial,
-                            need,
+                            decode_ctx,
+                            PagePredicates {
+                                preds,
+                                dict_match_mask: None,
+                                initial_active: initial,
+                                need_output_vector: need,
+                            },
                             &mut scratch,
                         )
                         .unwrap();
@@ -1026,7 +1068,7 @@ mod tests {
                 EncodingChoice::Auto,
                 CodecChoice::default(),
                 EncoderProfile::default(),
-                V2_PAGE_ROWS,
+                PAGE_ROWS,
             )
             .unwrap();
             assert_eq!(written.meta.physical_type, physical_type, "{name}");
@@ -1036,7 +1078,7 @@ mod tests {
                 decode_column(out.get_ref(), &written.meta, &field, &active);
             assert_eq!(full, *scalars, "{name}");
             let expected: Vec<_> = (0..scalars.len())
-                .step_by(V2_PAGE_ROWS)
+                .step_by(PAGE_ROWS)
                 .flat_map(|page| active.iter().map(move |&r| page + r as usize))
                 .map(|r| scalars[r].clone())
                 .collect();

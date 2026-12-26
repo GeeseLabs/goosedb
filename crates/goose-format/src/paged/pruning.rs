@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_function::predicate::EarlyPredicate;
+use goose_function::predicate::sparse_keys_exclude;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -22,7 +24,6 @@ use goose_vector::RuntimeFilterKind;
 use super::index::PageEntry;
 use super::index::PageMinMax;
 use crate::fsst::literal_like_prefix;
-use crate::predicate::EarlyPredicate;
 use crate::schema::micros_to_nanos;
 
 #[inline]
@@ -192,15 +193,6 @@ fn single_pred_prunes_page(entry: &PageEntry, data_type: &DataType, pred: &Early
         EarlyPredicate::NotLike(_) => all_null,
         EarlyPredicate::Runtime(rf) => runtime_filter_prunes_page(entry, data_type, rf),
     }
-}
-
-/// True when no key of the complete sorted join-key set falls inside `[lo, hi]`, so interior gaps
-/// between sparse keys prune pages that the filter's overall bounds still cover.
-fn sparse_keys_exclude(keys: &[i64], lo: i64, hi: i64) -> bool {
-    lo <= hi
-        && keys
-            .get(keys.partition_point(|k| *k < lo))
-            .is_none_or(|k| *k > hi)
 }
 
 fn runtime_filter_prunes_page(entry: &PageEntry, data_type: &DataType, rf: &RuntimeFilter) -> bool {

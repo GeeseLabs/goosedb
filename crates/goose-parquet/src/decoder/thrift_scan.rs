@@ -12,7 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use std::cell::RefCell;
+
+use goose_vector::IoError;
+use parquet::basic::Compression;
+use parquet::basic::Encoding;
+
+use super::plain::ParsedDataPage;
+use super::rle_bitpack::decode_def_levels_1;
 
 #[derive(Clone, Copy, Debug)]
 pub enum RawPageKind {
@@ -49,8 +56,18 @@ pub enum FastPageError {
 
 #[inline(always)]
 pub(crate) fn read_thrift_varint_u64(data: &[u8], pos: &mut usize) -> Result<u64, FastPageError> {
-    let mut shift = 0u32;
-    let mut result = 0u64;
+    if *pos >= data.len() {
+        return Err(FastPageError::Invalid(
+            "Unexpected EOF reading Thrift Compact varint".into(),
+        ));
+    }
+    let b0 = data[*pos];
+    *pos += 1;
+    if (b0 & 0x80) == 0 {
+        return Ok(u64::from(b0));
+    }
+    let mut result = u64::from(b0 & 0x7F);
+    let mut shift = 7u32;
     loop {
         if *pos >= data.len() {
             return Err(FastPageError::Invalid(
@@ -64,7 +81,7 @@ pub(crate) fn read_thrift_varint_u64(data: &[u8], pos: &mut usize) -> Result<u64
                 "Thrift Compact varint overflow".into(),
             ));
         }
-        result |= ((b & 0x7F) as u64) << shift;
+        result |= u64::from(b & 0x7F) << shift;
         if (b & 0x80) == 0 {
             return Ok(result);
         }
@@ -791,7 +808,6 @@ pub fn parse_raw_data_page<'a>(
     kind: &RawPageKind,
     buf: &'a [u8],
     max_def: i16,
-    scratch: &mut Vec<u32>,
 ) -> exn::Result<Option<ParsedDataPage<'a>>, IoError> {
     match kind {
         RawPageKind::DataV1 {
@@ -817,7 +833,7 @@ pub fn parse_raw_data_page<'a>(
                         "Truncated DataPage def level bytes",
                     )));
                 }
-                let res = decode_def_levels_1(&buf[off..off + def_len], page_rows, scratch)?;
+                let res = decode_def_levels_1(&buf[off..off + def_len], page_rows)?;
                 off += def_len;
                 res
             } else {
@@ -850,7 +866,7 @@ pub fn parse_raw_data_page<'a>(
                 )));
             }
             let (non_null_count, valid_bm) = if max_def == 1 {
-                let (non_null, valid) = decode_def_levels_1(&buf[..def_len], page_rows, scratch)?;
+                let (non_null, valid) = decode_def_levels_1(&buf[..def_len], page_rows)?;
                 if page_rows - non_null != *num_nulls {
                     return Err(exn::Exn::new(IoError::data_corruption(
                         "DataPageV2 null count disagrees with definition levels",

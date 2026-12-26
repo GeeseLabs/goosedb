@@ -17,7 +17,7 @@
 //! string pushdown, dictionary-level predicate pruning, and direct vectorized decode into
 //! `goose_vector::Vector`.
 
-pub mod alp;
+mod alp;
 mod bitpack;
 mod decode;
 mod decode_bytes;
@@ -25,47 +25,49 @@ mod encode;
 mod encode_bytes;
 mod fastlanes;
 mod index;
+mod int_like;
 mod pfor;
 mod pruning;
 mod snappy;
 mod variant;
 mod zstd_dict;
 
-use bytes::Bytes;
 use exn::Result;
 use goose_ir::DataType;
 
-pub use self::bitpack::V2PageDecompressor;
-pub use self::bitpack::V2StripeDecomp;
-pub use self::bitpack::bit_width_u64;
-pub use self::bitpack::pack_u64_lanes;
-pub use self::bitpack::unpack_u64_lanes;
+pub use self::bitpack::PageDecompressor;
+pub use self::bitpack::StripeDecomp;
+pub(crate) use self::bitpack::bit_width_u64;
+pub(crate) use self::bitpack::pack_u64_lanes;
+pub(crate) use self::bitpack::unpack_u64_lanes;
+pub use self::decode::ColumnDecodeContext;
 pub use self::decode::PageDecodeScratch;
+pub use self::decode::PagePredicates;
+pub use self::decode::decode_page;
+pub use self::decode::decode_page_selected;
 pub use self::decode::decode_sub_block_raw;
-pub use self::decode::decode_v2_page;
-pub use self::decode::decode_v2_page_selected;
-pub use self::decode::decode_v2_sub_blocks;
-pub use self::decode::eval_v2_page_predicates;
+pub use self::decode::decode_sub_blocks;
+pub use self::decode::eval_page_predicates;
 pub use self::decode::precompute_dict_pred_mask;
 pub use self::decode_bytes::SharedDict;
 pub use self::decode_bytes::decode_dict_vector;
-pub use self::decode_bytes::decode_v2_plain_bytes_owned;
-pub use self::encode::write_paged_column;
+pub use self::decode_bytes::decode_plain_bytes_owned;
+pub(crate) use self::encode::write_block_span;
+pub(crate) use self::encode::write_paged_column;
 pub use self::index::PageEntry;
 pub use self::index::PageIndex;
+pub use self::index::PageLayout;
 pub use self::index::PageMinMax;
 pub use self::index::SubBlockEntry;
 pub use self::pruning::page_pruned_by_predicates;
-pub use self::zstd_dict::write_zstd_dict_utf8_column;
-use super::file::DATA_START;
 use super::stripe;
 use super::stripe::BlockSpan;
 use crate::IoError;
 use crate::schema::PhysicalType;
 
-pub const V2_PAGE_ROWS: usize = 4_096;
+pub const PAGE_ROWS: usize = 4_096;
 /// Maximum uncompressed byte target per physical sub-block inside a large variable-width page.
-pub const MAX_PAGE_SUB_BLOCK_BYTES: usize = 1 << 20;
+pub(crate) const MAX_PAGE_SUB_BLOCK_BYTES: usize = 1 << 20;
 const MAX_DICT_CARD: usize = 65_536;
 /// Set in the leading entry count of a dictionary sidecar whose entries follow as
 /// `[raw_len: u32][Zstd frame]` instead of inline. `MAX_DICT_CARD` leaves the bit free, and readers
@@ -74,8 +76,8 @@ const DICT_ENTRIES_ZSTD: u32 = 1 << 31;
 /// Largest raw entry payload a dictionary sidecar is compressed from, and so the largest a reader
 /// inflates one to.
 const MAX_ZSTD_DICT_ENTRY_BYTES: usize = 64 << 20;
-pub const PAGE_INDEX_MAGIC: &[u8; 4] = b"PGI1";
-pub const PAGE_INDEX_VERSION: u16 = 1;
+pub(crate) const PAGE_INDEX_MAGIC: &[u8; 4] = b"PGI1";
+pub(crate) const PAGE_INDEX_VERSION: u16 = 1;
 const PAGE_INDEX_HEADER_BYTES: usize = 16;
 const PAGE_INDEX_FIXED_ENTRY_BYTES: u16 = 26;
 const PAGE_INDEX_INCOMPAT_SUB_BLOCKS: u16 = 1 << 0;
@@ -101,21 +103,12 @@ pub struct PagedColumnMeta {
     pub zstd_dict: Option<BlockSpan>,
     pub page_count: u32,
     pub physical_type: PhysicalType,
-    /// Optional page-level dictionary inverted bitmap (see `skip_index`), held only between
-    /// encoding the chunk and writing it immediately after the chunk's `page_index`. Read metadata
-    /// never carries the bytes; `ColumnChunkMeta::page_dict_mask` locates them instead.
-    pub page_dict_masks: Option<Bytes>,
-    /// Optional stripe Bloom filter over the chunk's non-null values (see `skip_index`).
-    pub bloom_filter: Option<Bytes>,
 }
 
 impl PagedColumnMeta {
     #[inline]
     pub fn is_narrow_decimal(&self, dt: &DataType) -> bool {
         matches!(dt, DataType::Decimal(..)) && self.physical_type == PhysicalType::Int64
-    }
-    pub fn validate(&self, end: u64) -> Result<(), IoError> {
-        self.validate_range(DATA_START, end)
     }
 
     pub fn validate_range(&self, data_start: u64, end: u64) -> Result<(), IoError> {
@@ -213,7 +206,7 @@ impl PageEncoding {
             11 => Self::AlpFloat,
             12 => Self::VariantShredded,
             _ => exn::bail!(IoError::data_corruption(format!(
-                "Unknown Goose v2 page encoding {v}"
+                "Unknown Goose page encoding {v}"
             ))),
         })
     }
@@ -238,7 +231,7 @@ impl PageCodec {
             3 => Self::ZstdDict,
             4 => Self::Snappy,
             _ => exn::bail!(IoError::data_corruption(format!(
-                "Unknown Goose v2 page codec {v}"
+                "Unknown Goose page codec {v}"
             ))),
         })
     }
@@ -246,17 +239,29 @@ impl PageCodec {
 
 #[cfg(feature = "test-utils")]
 pub(crate) mod test_utils {
+    pub const MAX_PAGE_SUB_BLOCK_BYTES: usize = super::MAX_PAGE_SUB_BLOCK_BYTES;
+    pub const PAGE_INDEX_MAGIC: &[u8; 4] = super::PAGE_INDEX_MAGIC;
+    pub const PAGE_INDEX_VERSION: u16 = super::PAGE_INDEX_VERSION;
+    pub use super::alp::decode_alp_f32_selected;
+    pub use super::alp::decode_alp_f32_to_buffer;
+    pub use super::alp::decode_alp_f64_selected;
+    pub use super::alp::decode_alp_f64_to_buffer;
+    pub use super::alp::try_encode_alp_f32_body;
+    pub use super::alp::try_encode_alp_f64_body;
+    pub use super::bitpack::bit_width_u64;
     pub use super::bitpack::compress_page;
     pub use super::bitpack::encode_null_header;
     pub use super::bitpack::low_bits_mask;
+    pub use super::bitpack::pack_u64_lanes;
+    pub use super::bitpack::unpack_u64_lanes;
     pub use super::bitpack::unpack_u64_selected;
     pub use super::decode::decode_byte_stream_split;
     pub use super::decode_bytes::decode_dict_codes;
     pub use super::decode_bytes::decode_dict_codes_selected;
-    pub use super::encode::IntLikeKind;
     pub use super::encode::PagedColumnWriteResult;
     pub use super::encode::WriteColOpts;
     pub use super::encode::sample_page_ranges;
+    pub use super::encode::write_paged_column;
     pub use super::encode::write_u64_column;
     pub use super::encode_bytes::dict_pays_off;
     pub use super::encode_bytes::dict_prefix_too_distinct;
@@ -274,6 +279,7 @@ pub(crate) mod test_utils {
     pub use super::fastlanes::fastlanes_packed_len;
     pub use super::fastlanes::pack_fastlanes_1024;
     pub use super::fastlanes::unpack_fastlanes_1024_selected;
+    pub use super::int_like::IntLikeKind;
     pub use super::pfor::PforPage;
     pub use super::pfor::decode_pfor_selected;
     pub use super::pfor::decode_pfor_to_vector;

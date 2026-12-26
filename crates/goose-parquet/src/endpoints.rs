@@ -282,7 +282,7 @@ impl FooterExactness {
 /// type must match the Parquet sort order the writer used: integers, dates, integer-backed
 /// timestamps, decimals, strings and binary qualify. Floating bounds omit NaN, and nested
 /// values are not ordered by the statistics of their leaves.
-pub fn provable_type(data_type: &DataType) -> bool {
+pub(crate) fn provable_type(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Int8

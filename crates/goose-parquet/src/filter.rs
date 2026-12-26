@@ -28,6 +28,9 @@ use std::collections::HashMap;
 
 pub use feedback::AdaptiveFilterFeedback;
 pub use feedback::ColumnFilterFeedback;
+use goose_function::predicate::EarlyPredicate;
+use goose_function::predicate::sparse_keys_exclude_scalars;
+use goose_function::stats::ColumnStats;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -44,22 +47,6 @@ pub use predicate::ColumnPredicate;
 pub use predicate::column_predicate;
 
 use super::metadata::extract_rg_col_stats_with_order;
-use crate::decoder::EarlyPredicate;
-use crate::stats::ColumnStats;
-
-/// Metadata bounds were normalized to the table schema when the footer was cached.
-/// Missing, incompatible or reversed bounds cannot exclude a row group.
-pub(crate) fn sparse_keys_exclude(keys: &[i64], low: &ScalarValue, high: &ScalarValue) -> bool {
-    let (low, high) = match (low, high) {
-        (ScalarValue::Int32(a), ScalarValue::Int32(b)) => (i64::from(*a), i64::from(*b)),
-        (ScalarValue::Int64(a), ScalarValue::Int64(b)) => (*a, *b),
-        _ => return false,
-    };
-    low <= high
-        && keys
-            .get(keys.partition_point(|k| *k < low))
-            .is_none_or(|k| *k > high)
-}
 
 pub struct SparseRowGroups<'a>(Vec<(usize, &'a [i64])>);
 
@@ -84,7 +71,7 @@ impl<'a> SparseRowGroups<'a> {
                     .min
                     .as_ref()
                     .zip(stats.max.as_ref())
-                    .is_some_and(|(lo, hi)| sparse_keys_exclude(keys, lo, hi))
+                    .is_some_and(|(lo, hi)| sparse_keys_exclude_scalars(keys, lo, hi))
             })
         })
     }
@@ -636,7 +623,10 @@ fn estimate_int_rf_selectivity(
     clamped
 }
 
-pub fn estimate_rf_rg_selectivity(rf: &RuntimeFilter, col_stats: Option<&ColumnStats>) -> f64 {
+pub(crate) fn estimate_rf_rg_selectivity(
+    rf: &RuntimeFilter,
+    col_stats: Option<&ColumnStats>,
+) -> f64 {
     match &rf.kind {
         RuntimeFilterKind::Empty => 0.0,
         RuntimeFilterKind::Int {
@@ -657,7 +647,8 @@ pub fn estimate_rf_rg_selectivity(rf: &RuntimeFilter, col_stats: Option<&ColumnS
     }
 }
 
-pub fn estimate_cmp_rg_selectivity(
+#[cfg(feature = "test-utils")]
+pub(crate) fn estimate_cmp_rg_selectivity(
     op: BinaryOp,
     lit: &ScalarValue,
     col_stats: Option<&ColumnStats>,
@@ -688,15 +679,6 @@ pub fn select_prefetch_columns(
     stages: &[FilterStage],
     rg_rows: usize,
 ) -> Vec<usize> {
-    select_prefetch_columns_with_feedback(proj_indices, stages, rg_rows, None)
-}
-
-pub fn select_prefetch_columns_with_feedback(
-    proj_indices: &[usize],
-    stages: &[FilterStage],
-    rg_rows: usize,
-    feedback: Option<&AdaptiveFilterFeedback>,
-) -> Vec<usize> {
     let mut cols = Vec::with_capacity(proj_indices.len() + stages.len());
     if stages.is_empty() {
         for &ci in proj_indices {
@@ -705,12 +687,7 @@ pub fn select_prefetch_columns_with_feedback(
         return cols;
     }
 
-    let stage_sel = |s: &FilterStage| {
-        feedback
-            .and_then(|fb| fb.observed_pass_rate(s.col_idx))
-            .unwrap_or(s.est_selectivity)
-    };
-    let combined_sel: f64 = stages.iter().map(stage_sel).product();
+    let combined_sel: f64 = stages.iter().map(|s| s.est_selectivity).product();
     let expected_surviving = combined_sel * (rg_rows as f64);
     if expected_surviving >= 1.0 {
         for stage in stages {
@@ -726,7 +703,7 @@ pub fn select_prefetch_columns_with_feedback(
     let mut running_expected = rg_rows as f64;
     for stage in stages {
         push_unique_col(&mut cols, stage.col_idx);
-        running_expected *= stage_sel(stage);
+        running_expected *= stage.est_selectivity;
         if running_expected < 1.0 {
             break;
         }

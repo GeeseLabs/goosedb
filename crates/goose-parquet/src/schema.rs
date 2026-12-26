@@ -27,8 +27,6 @@ pub fn parquet_schema_from_metadata(meta: &ParquetMetaData) -> exn::Result<Schem
     crate::variant::top_level_parquet_schema_lenient(meta).map(|(schema, _)| schema)
 }
 
-pub use parquet_schema_from_metadata as parquet_schema_to_goose_schema;
-
 pub fn map_parquet_type(col: &ColumnDescriptor) -> exn::Result<DataType, IoError> {
     if let Some((data_type, _)) = annotated_scalar_layout(col)? {
         return Ok(data_type);
@@ -165,13 +163,11 @@ pub enum ScalarEncoding {
 fn annotated_scalar_layout(
     descr: &ColumnDescriptor,
 ) -> exn::Result<Option<(DataType, Option<ScalarEncoding>)>, IoError> {
-    use ScalarEncoding::*;
-
     let timestamp = |unit| {
         let encoding = match unit {
-            TimeUnit::MILLIS => Some(TimestampMillis),
+            TimeUnit::MILLIS => Some(ScalarEncoding::TimestampMillis),
             TimeUnit::MICROS => None,
-            TimeUnit::NANOS => Some(TimestampNanos),
+            TimeUnit::NANOS => Some(ScalarEncoding::TimestampNanos),
         };
         (
             DataType::TimestampMicros,
@@ -182,9 +178,9 @@ fn annotated_scalar_layout(
     };
     let time = |unit| {
         let (encoding, physical) = match unit {
-            TimeUnit::MILLIS => (Some(TimeMillis), PhysicalType::INT32),
-            TimeUnit::MICROS => (Some(TimeMicros), PhysicalType::INT64),
-            TimeUnit::NANOS => (Some(TimeNanos), PhysicalType::INT64),
+            TimeUnit::MILLIS => (Some(ScalarEncoding::TimeMillis), PhysicalType::INT32),
+            TimeUnit::MICROS => (Some(ScalarEncoding::TimeMicros), PhysicalType::INT64),
+            TimeUnit::NANOS => (Some(ScalarEncoding::TimeNanos), PhysicalType::INT64),
         };
         (DataType::Int64, encoding, physical, None)
     };
@@ -193,13 +189,13 @@ fn annotated_scalar_layout(
         Some(LogicalType::Time(t)) => time(t.unit),
         Some(LogicalType::Uuid) => (
             DataType::Utf8,
-            Some(Uuid),
+            Some(ScalarEncoding::Uuid),
             PhysicalType::FIXED_LEN_BYTE_ARRAY,
             Some(16),
         ),
         Some(LogicalType::Float16) => (
             DataType::Float32,
-            Some(Float16),
+            Some(ScalarEncoding::Float16),
             PhysicalType::FIXED_LEN_BYTE_ARRAY,
             Some(2),
         ),
@@ -246,13 +242,13 @@ pub fn is_direct_fixed_storage(descr: &ColumnDescriptor, dt: &DataType) -> bool 
         )
 }
 
-pub fn checked_timestamp_millis(value: i64) -> exn::Result<i64, IoError> {
+pub(crate) fn checked_timestamp_millis(value: i64) -> exn::Result<i64, IoError> {
     value.checked_mul(1_000).ok_or_else(|| {
         IoError::overflow("Parquet timestamp in milliseconds exceeds microsecond range").into()
     })
 }
 
-pub fn int96_to_micros(words: &[u32]) -> exn::Result<i64, IoError> {
+pub(crate) fn int96_to_micros(words: &[u32]) -> exn::Result<i64, IoError> {
     const NANOS_PER_DAY: u64 = 86_400_000_000_000;
     let [lo, hi, julian_day] = words else {
         exn::bail!(IoError::data_corruption("Invalid Parquet INT96 timestamp"));
@@ -287,7 +283,7 @@ pub fn uuid_text(bytes: &[u8]) -> exn::Result<[u8; 36], IoError> {
     Ok(out)
 }
 
-pub fn float16_to_f32(bits: u16) -> f32 {
+pub(crate) fn float16_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
     let exponent = u32::from((bits >> 10) & 0x1f);
     let fraction = u32::from(bits & 0x03ff);
@@ -308,7 +304,7 @@ const SECS_PER_DAY: i64 = 86_400;
 const MILLIS_PER_DAY: i64 = 86_400_000;
 const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 
-pub fn checked_time_secs(value: i64) -> exn::Result<i64, IoError> {
+pub(crate) fn checked_time_secs(value: i64) -> exn::Result<i64, IoError> {
     if !(0..SECS_PER_DAY).contains(&value) {
         exn::bail!(IoError::data_corruption(format!(
             "Parquet TIME value ({value} s) out of range [0, {SECS_PER_DAY})"
@@ -317,7 +313,7 @@ pub fn checked_time_secs(value: i64) -> exn::Result<i64, IoError> {
     Ok(value * 1_000_000)
 }
 
-pub fn checked_time_millis(value: i64) -> exn::Result<i64, IoError> {
+pub(crate) fn checked_time_millis(value: i64) -> exn::Result<i64, IoError> {
     if !(0..MILLIS_PER_DAY).contains(&value) {
         exn::bail!(IoError::data_corruption(format!(
             "Parquet TIME_MILLIS value ({value} ms) out of range [0, {MILLIS_PER_DAY})"
@@ -326,7 +322,7 @@ pub fn checked_time_millis(value: i64) -> exn::Result<i64, IoError> {
     Ok(value * 1_000)
 }
 
-pub fn checked_time_micros(value: i64) -> exn::Result<i64, IoError> {
+pub(crate) fn checked_time_micros(value: i64) -> exn::Result<i64, IoError> {
     if !(0..MICROS_PER_DAY).contains(&value) {
         exn::bail!(IoError::data_corruption(format!(
             "Parquet TIME_MICROS value ({value} us) out of range [0, {MICROS_PER_DAY})"
@@ -335,7 +331,7 @@ pub fn checked_time_micros(value: i64) -> exn::Result<i64, IoError> {
     Ok(value)
 }
 
-pub fn checked_time_nanos(value: i64) -> exn::Result<i64, IoError> {
+pub(crate) fn checked_time_nanos(value: i64) -> exn::Result<i64, IoError> {
     if !(0..NANOS_PER_DAY).contains(&value) {
         exn::bail!(IoError::data_corruption(format!(
             "Parquet TIME_NANOS value ({value} ns) out of range [0, {NANOS_PER_DAY})"

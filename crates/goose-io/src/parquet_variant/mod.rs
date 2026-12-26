@@ -18,6 +18,7 @@ pub(crate) mod iceberg_evolution;
 use std::sync::Arc;
 
 use goose_ir::Schema;
+use goose_ir::VariantBuilder;
 use goose_parquet::variant;
 use goose_vector::RowVector;
 use parquet::file::metadata::ParquetMetaData;
@@ -25,7 +26,6 @@ pub use variant::arrow_array_to_variant_vector;
 pub(crate) use variant::has_nested_parquet_fields;
 pub(crate) use variant::ipc_array_to_vector;
 pub(crate) use variant::root_leaf_ranges;
-pub use variant::serde_json_to_variant_value;
 pub(crate) use variant::top_level_parquet_schema_lenient;
 
 use crate::IoError;
@@ -195,30 +195,75 @@ pub(crate) fn read_arrow_rows(
                     Some(crate::ByteRange::new(start, len))
                 }),
         );
-        return variant::read_arrow_rows(
-            chunk_reader,
-            &rows,
+        let spec = variant::ArrowReadSpec {
             metadata,
             cache,
             proj_indices,
             proj_schema,
             batch_size,
             selected,
-        );
+        };
+        return variant::read_arrow_rows(chunk_reader, &rows, &spec);
     }
 
     let pread = match &morsel.pread_file {
         Some(pread) => pread.clone(),
         None => crate::pread::PreadFile::open(&crate::local_path_from_location(&morsel.file_key)?)?,
     };
-    variant::read_arrow_rows(
-        pread,
-        &rows,
+    let spec = variant::ArrowReadSpec {
         metadata,
         cache,
         proj_indices,
         proj_schema,
         batch_size,
         selected,
-    )
+    };
+    variant::read_arrow_rows(pread, &rows, &spec)
+}
+
+/// Converts a `serde_json::Value` directly into a Goose binary [`goose_ir::VariantValue`].
+pub fn serde_json_to_variant_value(
+    v: &serde_json::Value,
+) -> exn::Result<goose_ir::VariantValue, IoError> {
+    let mut vb = VariantBuilder::new();
+    encode_serde_json(v, &mut vb).map_err(IoError::from)?;
+    Ok(vb.finish().map_err(IoError::from)?)
+}
+
+fn encode_serde_json(
+    v: &serde_json::Value,
+    vb: &mut VariantBuilder,
+) -> Result<(), goose_ir::IrError> {
+    match v {
+        serde_json::Value::Null => vb.add_json_null(),
+        serde_json::Value::Bool(b) => vb.add_bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                vb.add_i64(i);
+            } else if let Some(u) = n.as_u64() {
+                vb.add_u64(u);
+            } else if let Some(f) = n.as_f64() {
+                vb.add_f64(f);
+            } else {
+                vb.add_json_null();
+            }
+        }
+        serde_json::Value::String(s) => vb.add_string(s)?,
+        serde_json::Value::Array(arr) => {
+            vb.begin_array();
+            for item in arr {
+                encode_serde_json(item, vb)?;
+            }
+            vb.end_array()?;
+        }
+        serde_json::Value::Object(map) => {
+            vb.begin_object();
+            for (k, val) in map {
+                vb.add_string(k)?;
+                encode_serde_json(val, vb)?;
+            }
+            vb.end_object()?;
+        }
+    }
+    Ok(())
 }

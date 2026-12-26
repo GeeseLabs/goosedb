@@ -13,8 +13,6 @@
 // limitations under the License.
 
 mod tests {
-    use goose_format::predicate::EarlyPredicate;
-    use goose_format::predicate::eval_early_predicates;
     use goose_format::test_utils::IntLikeKind;
     use goose_format::test_utils::PforPage;
     use goose_format::test_utils::decode_pfor_selected;
@@ -25,6 +23,8 @@ mod tests {
     use goose_format::test_utils::fastlanes_packed_len;
     use goose_format::test_utils::low_bits_mask;
     use goose_format::test_utils::pfor_supports_predicate;
+    use goose_function::predicate::EarlyPredicate;
+    use goose_function::predicate::eval_early_predicates;
     use goose_ir::BinaryOp;
     use goose_ir::DataType;
     use goose_ir::ScalarValue;

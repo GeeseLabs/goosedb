@@ -12,7 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use goose_ir::DataType;
+use goose_vector::AlignedBuffer;
+use goose_vector::Bitmap;
+use goose_vector::FlatVector;
+use goose_vector::MutableBuffer;
+use goose_vector::Vector;
 
 pub trait FixedLe: Copy + Default + Send + Sync + 'static {
     const SIZE: usize;
@@ -272,6 +277,71 @@ impl TypedSink {
     }
 }
 
-// ============================================================================
-// Single-pass InSet & EarlyPredicate vector evaluation
-// ============================================================================
+/// Batched writer into `MutableBuffer<i128>` for single-pass integer-backed DECIMAL gather.
+pub struct DecimalSink {
+    out: MutableBuffer<i128>,
+    stage: [i128; 64],
+    stage_len: usize,
+    precision: u8,
+    scale: i8,
+}
+
+impl DecimalSink {
+    pub fn with_capacity(cap: usize, precision: u8, scale: i8) -> Self {
+        Self {
+            out: MutableBuffer::with_capacity(cap),
+            stage: [0; 64],
+            stage_len: 0,
+            precision,
+            scale,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn push(&mut self, v: i128) {
+        self.stage[self.stage_len] = v;
+        self.stage_len += 1;
+        if self.stage_len == 64 {
+            self.out.extend_from_slice(&self.stage);
+            self.stage_len = 0;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn extend_slice(&mut self, slice: &[i128]) {
+        if self.stage_len > 0 {
+            self.out.extend_from_slice(&self.stage[..self.stage_len]);
+            self.stage_len = 0;
+        }
+        self.out.extend_from_slice(slice);
+    }
+
+    pub fn len(&self) -> usize {
+        self.out.len() + self.stage_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn finish(mut self) -> Vector {
+        if self.stage_len > 0 {
+            self.out.extend_from_slice(&self.stage[..self.stage_len]);
+            self.stage_len = 0;
+        }
+        Vector::Flat(FlatVector::Decimal128 {
+            values: self.out.freeze(),
+            precision: self.precision,
+            scale: self.scale,
+            nulls: None,
+        })
+    }
+}
+
+pub(super) fn flush_decimal_sink(sink: &mut Option<DecimalSink>, plain_pieces: &mut Vec<Vector>) {
+    if let Some(s) = sink.take()
+        && !s.is_empty()
+    {
+        plain_pieces.push(s.finish());
+    }
+}

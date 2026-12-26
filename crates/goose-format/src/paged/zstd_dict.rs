@@ -12,31 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::Seek;
 use std::io::Write;
 
 use exn::Result;
-use goose_ir::DataType;
-use goose_vector::Bitmap;
-use goose_vector::StringView;
 
 use super::PageCodec;
-use super::PageEncoding;
-use super::PagedColumnMeta;
-use super::bitpack::compress_page;
-use super::bitpack::encode_null_header;
+use super::encode::PagePayload;
 use super::encode::PageSink;
-use super::encode::PagedColumnWriteResult;
 use super::encode::page_len;
-use super::encode::write_block_span;
-use super::encode_bytes::encode_utf8_plain_body;
 use super::index::PageEntry;
-use super::index::PageMinMax;
+use super::index::PageLayout;
 use crate::IoError;
-use crate::codec::DEFAULT_ZSTD_LEVEL;
-use crate::encoding::fixed_bytes;
 use crate::io_error;
-use crate::schema::PhysicalType;
 
 /// Smallest capacity of a trained column dictionary. It is stored once per column chunk as the
 /// `zstd_dict` sidecar, so it stays small next to the pages it primes.
@@ -117,108 +104,33 @@ impl ZstdDictPageCompressor {
             .map_err(|e| IoError::internal(format!("Failed to compress ZstdDict page: {e}")).into())
     }
 
-    /// Appends `raw` as one `ZstdDict` page, or uncompressed when compression does not shrink it.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "One argument per fixed PGI1 page entry field"
-    )]
+    /// Appends `payload.raw` as one `ZstdDict` page, or uncompressed when compression does not
+    /// shrink it.
     pub(super) fn push_page(
         &mut self,
         sink: &mut PageSink,
         out: &mut impl Write,
-        raw: &[u8],
-        encoding: PageEncoding,
-        num_rows: usize,
-        null_count: u32,
-        min_max: PageMinMax,
+        payload: PagePayload<'_>,
     ) -> Result<(), IoError> {
-        let compressed = self.compress(raw)?;
-        let (bytes, codec) = if compressed.len() < raw.len() {
+        let compressed = self.compress(payload.raw)?;
+        let (bytes, codec) = if compressed.len() < payload.raw.len() {
             (compressed.as_slice(), PageCodec::ZstdDict)
         } else {
-            (raw, PageCodec::None)
+            (payload.raw, PageCodec::None)
         };
         out.write_all(bytes).map_err(io_error)?;
         sink.record(PageEntry {
             rel_offset: sink.rel_offset,
             compressed_len: page_len(bytes.len())?,
-            uncompressed_len: page_len(raw.len())?,
+            uncompressed_len: page_len(payload.raw.len())?,
             crc32: crc32fast::hash(bytes),
-            num_rows: num_rows as u32,
-            null_count,
-            encoding,
-            codec,
-            min_max,
-            sub_blocks: Vec::new(),
+            num_rows: payload.num_rows as u32,
+            null_count: payload.null_count,
+            layout: PageLayout::Single {
+                encoding: payload.encoding,
+                codec,
+            },
+            min_max: payload.min_max,
         })
     }
-}
-
-/// Writes a nullable `Utf8` column as `Plain` pages compressed with `PageCodec::ZstdDict` against
-/// a fixed `dictionary`, which is stored as the column's `zstd_dict` sidecar. The compatibility
-/// corpus uses this to freeze the reader's support for `ZstdDict` pages independently of the
-/// automatic writer's codec choice.
-pub fn write_zstd_dict_utf8_column(
-    out: &mut (impl Seek + Write),
-    rows: &[Option<&str>],
-    dictionary: &[u8],
-    page_rows: usize,
-) -> Result<PagedColumnWriteResult, IoError> {
-    let validity: Vec<bool> = rows.iter().map(Option::is_some).collect();
-    let nulls = Bitmap::from_bools(&validity);
-    let mut sink = PageSink::new(out, rows.len(), page_rows, DEFAULT_ZSTD_LEVEL)?;
-    let mut raw = Vec::new();
-    for page_start in (0..rows.len()).step_by(page_rows) {
-        let len = (rows.len() - page_start).min(page_rows);
-        raw.clear();
-        let null_count = encode_null_header(len, Some(&nulls), page_start, &mut raw);
-        encode_utf8_plain_body(len, |i| rows[page_start + i].map(str::as_bytes), &mut raw);
-        let page = compress_page(
-            &raw,
-            PageCodec::ZstdDict,
-            DEFAULT_ZSTD_LEVEL,
-            Some(dictionary),
-        )?;
-        out.write_all(&page).map_err(io_error)?;
-        sink.record(PageEntry {
-            rel_offset: sink.rel_offset,
-            compressed_len: page_len(page.len())?,
-            uncompressed_len: page_len(raw.len())?,
-            crc32: crc32fast::hash(&page),
-            num_rows: len as u32,
-            null_count,
-            encoding: PageEncoding::Plain,
-            codec: PageCodec::ZstdDict,
-            min_max: PageMinMax::None,
-            sub_blocks: Vec::new(),
-        })?;
-    }
-    let zstd_dict = write_block_span(out, dictionary)?;
-    let summary = sink.finish(out)?;
-    let payload: usize = rows
-        .iter()
-        .flatten()
-        .filter(|s| s.len() > StringView::INLINE_MAX)
-        .map(|s| s.len())
-        .sum();
-    let logical_bytes = fixed_bytes(&DataType::Utf8, rows.len())
-        + payload
-        + if summary.null_count > 0 {
-            rows.len().div_ceil(8)
-        } else {
-            0
-        };
-    Ok(PagedColumnWriteResult {
-        meta: PagedColumnMeta {
-            zstd_dict: Some(zstd_dict),
-            ..summary.meta(PhysicalType::Binary)
-        },
-        uncompressed_len: summary.uncompressed_len,
-        logical_bytes: logical_bytes as u64,
-        null_count: summary.null_count,
-        distinct_count: None,
-        min: None,
-        max: None,
-        hll: None,
-    })
 }

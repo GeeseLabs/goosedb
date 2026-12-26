@@ -14,6 +14,8 @@
 
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_parquet::decoder::test_utils::PageSlice;
+use goose_parquet::decoder::test_utils::RleStream;
 use goose_parquet::decoder::test_utils::compiled_pred::*;
 use goose_parquet::decoder::test_utils::filter::*;
 use goose_parquet::decoder::test_utils::rle_bitpack::*;
@@ -67,12 +69,15 @@ fn plain_bitset_probe_keeps_offsets_values_and_dense_fallback() {
                     filter_plain_page_in_place(
                         &pred,
                         &raw,
-                        40,
-                        54,
-                        9,
-                        9 + len,
-                        63,
-                        None,
+                        PageSlice {
+                            morsel_start: 40,
+                            page_row_base: 54,
+                            local_start: 9,
+                            local_end: 9 + len,
+                            ov_start: 63,
+                            ov_end: 63 + len,
+                            active: None,
+                        },
                         &mut rows,
                         &mut sink,
                     );
@@ -106,14 +111,24 @@ fn sparse_and_dense_active_dictionary_stages_preserve_order_and_validate_ids() {
         let active = (0..128).step_by(stride).collect::<Vec<u32>>();
         let mut rows = vec![11];
         let mut ids = vec![3];
+        let slice = PageSlice {
+            morsel_start: 0,
+            page_row_base: 0,
+            local_start: 0,
+            local_end: 128,
+            ov_start: 0,
+            ov_end: 128,
+            active: Some(&active),
+        };
         filter_rle_active_with(
-            &packed,
-            2,
-            128,
-            0,
-            0,
+            RleStream {
+                data: &packed,
+                bit_width: 2,
+                non_null_count: 128,
+                dict_len: 4,
+            },
+            slice,
             &active,
-            4,
             &mut Vec::new(),
             &mut rows,
             Some(&mut ids),
@@ -135,13 +150,22 @@ fn sparse_and_dense_active_dictionary_stages_preserve_order_and_validate_ids() {
         let active = (3..128).step_by(step).collect::<Vec<_>>();
         assert!(
             filter_rle_active_with(
-                &packed,
-                2,
-                128,
-                0,
-                0,
+                RleStream {
+                    data: &packed,
+                    bit_width: 2,
+                    non_null_count: 128,
+                    dict_len: 3,
+                },
+                PageSlice {
+                    morsel_start: 0,
+                    page_row_base: 0,
+                    local_start: 0,
+                    local_end: 128,
+                    ov_start: 0,
+                    ov_end: 128,
+                    active: Some(&active),
+                },
                 &active,
-                3,
                 &mut Vec::new(),
                 &mut Vec::new(),
                 None,
@@ -256,19 +280,27 @@ fn word_wise_nullable_rle_filter_matches_reference_across_word_boundaries() {
                     |id| id == 0 || id == 3,
                 );
 
+                let stream = RleStream {
+                    data: &rle,
+                    bit_width: 2,
+                    non_null_count: non_null,
+                    dict_len: 4,
+                };
+                let slice = PageSlice {
+                    morsel_start,
+                    page_row_base,
+                    local_start,
+                    local_end,
+                    ov_start,
+                    ov_end,
+                    active: page_active,
+                };
                 let mut out_rows = Vec::new();
                 let mut out_ids = Vec::new();
                 filter_rle_nullable_with(
                     &bm,
-                    &rle,
-                    2,
-                    non_null,
-                    4,
-                    local_start,
-                    local_end,
-                    ov_start,
-                    morsel_start,
-                    page_active,
+                    stream,
+                    slice,
                     &mut Vec::new(),
                     &mut out_rows,
                     Some(&mut out_ids),
@@ -281,15 +313,8 @@ fn word_wise_nullable_rle_filter_matches_reference_across_word_boundaries() {
                 let mut out_rows_only = Vec::new();
                 filter_rle_nullable_with(
                     &bm,
-                    &rle,
-                    2,
-                    non_null,
-                    4,
-                    local_start,
-                    local_end,
-                    ov_start,
-                    morsel_start,
-                    page_active,
+                    stream,
+                    slice,
                     &mut Vec::new(),
                     &mut out_rows_only,
                     None,
@@ -309,17 +334,11 @@ fn word_wise_nullable_rle_filter_matches_reference_across_word_boundaries() {
                 let mut all_rows_no_ids = Vec::new();
                 filter_rle_all_pass(
                     Some(&bm),
-                    &[],
-                    2,
-                    non_null,
-                    4,
-                    local_start,
-                    local_end,
-                    ov_start,
-                    ov_end,
-                    morsel_start,
-                    page_row_base,
-                    page_active,
+                    RleStream {
+                        data: &[],
+                        ..stream
+                    },
+                    slice,
                     &mut Vec::new(),
                     &mut all_rows_no_ids,
                     None,
@@ -334,17 +353,8 @@ fn word_wise_nullable_rle_filter_matches_reference_across_word_boundaries() {
                 let mut all_ids = Vec::new();
                 filter_rle_all_pass(
                     Some(&bm),
-                    &rle,
-                    2,
-                    non_null,
-                    4,
-                    local_start,
-                    local_end,
-                    ov_start,
-                    ov_end,
-                    morsel_start,
-                    page_row_base,
-                    page_active,
+                    stream,
+                    slice,
                     &mut Vec::new(),
                     &mut all_rows_with_ids,
                     Some(&mut all_ids),
@@ -365,20 +375,25 @@ fn all_pass_non_null_fast_path_skips_rle_when_not_keeping_values() {
     let mut packed = vec![33];
     packed.extend([0b1110_0100; 32]);
 
+    let slice = PageSlice {
+        morsel_start: 200,
+        page_row_base: 200,
+        local_start: 10,
+        local_end: 95,
+        ov_start: 210,
+        ov_end: 295,
+        active: None,
+    };
     let mut rows = Vec::new();
     filter_rle_all_pass(
         None,
-        &[],
-        2,
-        128,
-        4,
-        10,
-        95,
-        210,
-        295,
-        200,
-        200,
-        None,
+        RleStream {
+            data: &[],
+            bit_width: 2,
+            non_null_count: 128,
+            dict_len: 4,
+        },
+        slice,
         &mut Vec::new(),
         &mut rows,
         None,
@@ -390,17 +405,13 @@ fn all_pass_non_null_fast_path_skips_rle_when_not_keeping_values() {
     let mut ids = Vec::new();
     filter_rle_all_pass(
         None,
-        &packed,
-        2,
-        128,
-        4,
-        10,
-        95,
-        210,
-        295,
-        200,
-        200,
-        None,
+        RleStream {
+            data: &packed,
+            bit_width: 2,
+            non_null_count: 128,
+            dict_len: 4,
+        },
+        slice,
         &mut Vec::new(),
         &mut rows,
         Some(&mut ids),

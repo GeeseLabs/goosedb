@@ -35,6 +35,8 @@
 //! same width.
 
 use exn::Result;
+use goose_function::predicate::EarlyPredicate;
+use goose_function::predicate::eval_early_predicates;
 use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
@@ -45,8 +47,6 @@ use super::bitpack::bit_width_u64;
 use super::bitpack::low_bits_mask;
 use super::bitpack::pack_u64_lanes;
 use super::bitpack::read_packed_bits;
-use super::encode::IntLikeFill;
-use super::encode::IntLikeKind;
 use super::fastlanes::FlCmp;
 use super::fastlanes::FlPredicate;
 use super::fastlanes::PackedLanes;
@@ -55,9 +55,9 @@ use super::fastlanes::eval_fastlanes_1024_cmp_bitmap;
 use super::fastlanes::fastlanes_packed_len;
 use super::fastlanes::pack_fastlanes_1024;
 use super::fastlanes::unpack_fastlanes_1024_selected;
+use super::int_like::IntLikeFill;
+use super::int_like::IntLikeKind;
 use crate::IoError;
-use crate::predicate::EarlyPredicate;
-use crate::predicate::eval_early_predicates;
 
 /// `base` + `bw` + `exc_count`.
 const PFOR_HEADER_BYTES: usize = 8 + 1 + 2;
@@ -329,18 +329,16 @@ pub fn eval_pfor_predicate(page: &PforPage<'_>, pred: &FlPredicate<'_>) -> Bitma
 /// The stored `i64` of a literal compared against a column of `kind`, when comparing stored
 /// integers gives the same answer as comparing decoded values.
 fn stored_literal(kind: IntLikeKind, lit: &ScalarValue) -> Option<i64> {
-    use ScalarValue as S;
     match (kind, lit) {
-        (IntLikeKind::Int8, S::Int8(v)) => Some(i64::from(*v)),
-        (IntLikeKind::Int16, S::Int16(v)) => Some(i64::from(*v)),
-        (IntLikeKind::Int32, S::Int32(v)) | (IntLikeKind::Date32, S::Date32(v)) => {
-            Some(i64::from(*v))
-        }
-        (IntLikeKind::Int64, S::Int64(v)) => Some(*v),
-        (IntLikeKind::UInt8, S::UInt8(v)) => Some(i64::from(*v)),
-        (IntLikeKind::UInt16, S::UInt16(v)) => Some(i64::from(*v)),
-        (IntLikeKind::UInt32, S::UInt32(v)) => Some(i64::from(*v)),
-        (IntLikeKind::NarrowDecimal(_, scale), S::Decimal128(v, _, lit_scale))
+        (IntLikeKind::Int8, ScalarValue::Int8(v)) => Some(i64::from(*v)),
+        (IntLikeKind::Int16, ScalarValue::Int16(v)) => Some(i64::from(*v)),
+        (IntLikeKind::Int32, ScalarValue::Int32(v))
+        | (IntLikeKind::Date32, ScalarValue::Date32(v)) => Some(i64::from(*v)),
+        (IntLikeKind::Int64, ScalarValue::Int64(v)) => Some(*v),
+        (IntLikeKind::UInt8, ScalarValue::UInt8(v)) => Some(i64::from(*v)),
+        (IntLikeKind::UInt16, ScalarValue::UInt16(v)) => Some(i64::from(*v)),
+        (IntLikeKind::UInt32, ScalarValue::UInt32(v)) => Some(i64::from(*v)),
+        (IntLikeKind::NarrowDecimal(_, scale), ScalarValue::Decimal128(v, _, lit_scale))
             if scale == *lit_scale =>
         {
             i64::try_from(*v).ok()

@@ -14,12 +14,12 @@
 
 use std::sync::Arc;
 
+use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_parquet::decoder::EarlyPredicate;
 use goose_parquet::filter::*;
-use goose_parquet::stats::ColumnStats;
 use goose_vector::BloomFilter;
 use goose_vector::runtime_filter::IntFilterWidth;
 use goose_vector::runtime_filter::IntMembership;

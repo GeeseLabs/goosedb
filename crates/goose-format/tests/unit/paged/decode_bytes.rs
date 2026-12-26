@@ -17,16 +17,19 @@ mod tests {
 
     use exn::Result;
     use goose_format::IoError;
+    use goose_format::paged::ColumnDecodeContext;
+    use goose_format::paged::PageCodec;
     use goose_format::paged::PageDecodeScratch;
     use goose_format::paged::PageEncoding;
     use goose_format::paged::PageEntry;
+    use goose_format::paged::PageLayout;
     use goose_format::paged::PageMinMax;
     use goose_format::paged::SharedDict;
-    use goose_format::paged::decode_v2_page;
-    use goose_format::paged::pack_u64_lanes;
-    use goose_format::paged::unpack_u64_lanes;
+    use goose_format::paged::decode_page;
     use goose_format::test_utils::decode_dict_codes;
     use goose_format::test_utils::decode_dict_codes_selected;
+    use goose_format::test_utils::pack_u64_lanes;
+    use goose_format::test_utils::unpack_u64_lanes;
     use goose_format::test_utils::unpack_u64_selected;
     use goose_ir::DataType;
     use goose_ir::Field;
@@ -61,14 +64,13 @@ mod tests {
                     })
                     .collect();
                 let body = page(&codes, bw);
-                let full = decode_dict_codes(&body, rows, dict_len, &mut tmp).unwrap();
+                let full = decode_dict_codes(&body, rows, dict_len).unwrap();
                 let expected: Vec<u32> = codes.iter().map(|&c| c as u32).collect();
                 assert_eq!(full.as_slice(), expected.as_slice(), "bw {bw} rows {rows}");
 
                 // Selected rows, including positions past the page, match the lane unpacker.
                 let active: Vec<u32> = (0..rows as u32 + 3).step_by(3).collect();
-                let selected =
-                    decode_dict_codes_selected(&body, rows, dict_len, &active, &mut tmp).unwrap();
+                let selected = decode_dict_codes_selected(&body, rows, dict_len, &active).unwrap();
                 unpack_u64_selected(&body[1..], &active, bw, &mut tmp);
                 let expected: Vec<u32> = tmp.iter().map(|&c| c as u32).collect();
                 assert_eq!(
@@ -82,33 +84,30 @@ mod tests {
 
     #[test]
     fn dict_codes_reject_corrupt_pages() {
-        let mut tmp = Vec::new();
         let corrupt = |r: Result<AlignedBuffer<u32>, IoError>| {
             assert_eq!(r.err().unwrap().code, goose_ir::ErrorCode::DataCorruption);
         };
         // Codes 0..=4 against a 4-entry dictionary, at a byte-aligned and an unaligned width.
         for bw in [3u8, 8, 16] {
             let body = page(&[0, 1, 2, 3, 4], bw);
-            corrupt(decode_dict_codes(&body, 5, 4, &mut tmp));
-            corrupt(decode_dict_codes_selected(&body, 5, 4, &[4], &mut tmp));
-            assert!(decode_dict_codes_selected(&body, 5, 4, &[0, 3], &mut tmp).is_ok());
-            assert!(decode_dict_codes(&body, 5, 5, &mut tmp).is_ok());
+            corrupt(decode_dict_codes(&body, 5, 4));
+            corrupt(decode_dict_codes_selected(&body, 5, 4, &[4]));
+            assert!(decode_dict_codes_selected(&body, 5, 4, &[0, 3]).is_ok());
+            assert!(decode_dict_codes(&body, 5, 5).is_ok());
             // Truncated packed codes.
-            corrupt(decode_dict_codes(&body[..body.len() - 1], 5, 5, &mut tmp));
+            corrupt(decode_dict_codes(&body[..body.len() - 1], 5, 5));
         }
-        corrupt(decode_dict_codes(&[], 0, 1, &mut tmp));
-        corrupt(decode_dict_codes(&[33], 0, 1, &mut tmp));
-        corrupt(decode_dict_codes(&[0], 3, 0, &mut tmp));
+        corrupt(decode_dict_codes(&[], 0, 1));
+        corrupt(decode_dict_codes(&[33], 0, 1));
+        corrupt(decode_dict_codes(&[0], 3, 0));
         assert_eq!(
-            decode_dict_codes(&[0], 3, 1, &mut tmp).unwrap().as_slice(),
+            decode_dict_codes(&[0], 3, 1).unwrap().as_slice(),
             &[0, 0, 0]
         );
         // A 65,536-entry dictionary takes 16-bit codes.
         let body = page(&[0, 65_535, 300], 16);
         assert_eq!(
-            decode_dict_codes(&body, 3, 65_536, &mut tmp)
-                .unwrap()
-                .as_slice(),
+            decode_dict_codes(&body, 3, 65_536).unwrap().as_slice(),
             &[0, 65_535, 300]
         );
     }
@@ -165,32 +164,21 @@ mod tests {
             num_rows: 256,
             null_count: 0,
             crc32: 0,
-            encoding: PageEncoding::DictBitPack,
-            codec: goose_format::paged::PageCodec::None,
+            layout: PageLayout::Single {
+                encoding: PageEncoding::DictBitPack,
+                codec: PageCodec::None,
+            },
             min_max: PageMinMax::None,
-            sub_blocks: Vec::new(),
         };
         let mut scratch = PageDecodeScratch::new();
-        let vec_a = decode_v2_page(
-            &raw_a,
-            &entry,
-            &field,
-            false,
-            Some(&shared),
-            None,
-            &mut scratch,
-        )
-        .unwrap();
-        let vec_b = decode_v2_page(
-            &raw_b,
-            &entry,
-            &field,
-            false,
-            Some(&shared),
-            None,
-            &mut scratch,
-        )
-        .unwrap();
+        let ctx = ColumnDecodeContext {
+            field: &field,
+            narrow_decimal_i64: false,
+            dict: Some(&shared),
+            fsst: None,
+        };
+        let vec_a = decode_page(&raw_a, &entry, ctx, &mut scratch).unwrap();
+        let vec_b = decode_page(&raw_b, &entry, ctx, &mut scratch).unwrap();
         let (Vector::Dictionary(da), Vector::Dictionary(db)) = (&vec_a, &vec_b) else {
             panic!("expected DictionaryVector output for compact Utf8 dictionary");
         };

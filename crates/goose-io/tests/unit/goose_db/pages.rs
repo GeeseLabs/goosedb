@@ -360,12 +360,13 @@ fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
 
 #[test]
 fn pgi1_forward_compat_skips_unknown_stats_and_extra_fixed_bytes() {
-    use goose_io::goose_format::paged::PAGE_INDEX_MAGIC;
-    use goose_io::goose_format::paged::PAGE_INDEX_VERSION;
     use goose_io::goose_format::paged::PageCodec;
     use goose_io::goose_format::paged::PageEncoding;
     use goose_io::goose_format::paged::PageEntry;
+    use goose_io::goose_format::paged::PageLayout;
     use goose_io::goose_format::paged::PageMinMax;
+    use goose_io::goose_format::test_utils::PAGE_INDEX_MAGIC;
+    use goose_io::goose_format::test_utils::PAGE_INDEX_VERSION;
 
     // Craft a future PGI1 index with:
     // - fixed_entry_bytes = 30 (4 extra trailing bytes per entry)
@@ -425,14 +426,15 @@ fn pgi1_forward_compat_skips_unknown_stats_and_extra_fixed_bytes() {
             crc32: 1,
             num_rows: 10,
             null_count: 0,
-            encoding: PageEncoding::Plain,
-            codec: PageCodec::None,
+            layout: PageLayout::Single {
+                encoding: PageEncoding::Plain,
+                codec: PageCodec::None,
+            },
             min_max: PageMinMax::Bytes {
                 lo: b"abc".to_vec(),
                 hi: b"xyz".to_vec(),
                 truncated_flags: 0,
             },
-            sub_blocks: Vec::new(),
         }],
     };
     let enc = idx.encode().unwrap();
@@ -443,8 +445,8 @@ fn pgi1_forward_compat_skips_unknown_stats_and_extra_fixed_bytes() {
 #[test]
 fn page_index_encode_rejects_oversized_stats_block_instead_of_truncating() {
     use goose_io::goose_format::paged::PageCodec;
-    use goose_io::goose_format::paged::PageEncoding;
     use goose_io::goose_format::paged::PageEntry;
+    use goose_io::goose_format::paged::PageLayout;
     use goose_io::goose_format::paged::PageMinMax;
     use goose_io::goose_format::paged::SubBlockEntry;
 
@@ -455,23 +457,24 @@ fn page_index_encode_rejects_oversized_stats_block_instead_of_truncating() {
         crc32: 0,
         num_rows: 0,
         null_count: 0,
-        encoding: PageEncoding::SubBlocks,
-        codec: PageCodec::None,
+        layout: PageLayout::SubBlocks(
+            (0..sub_blocks)
+                .map(|i| SubBlockEntry {
+                    rel_offset: i as u32,
+                    compressed_len: 1,
+                    uncompressed_len: 1,
+                    crc32: 0,
+                    num_rows: 1,
+                    codec: PageCodec::None,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
         min_max: PageMinMax::Bytes {
             lo: vec![b'a'; bound_len],
             hi: vec![b'z'; bound_len],
             truncated_flags: 0,
         },
-        sub_blocks: (0..sub_blocks)
-            .map(|i| SubBlockEntry {
-                rel_offset: i as u32,
-                compressed_len: 1,
-                uncompressed_len: 1,
-                crc32: 0,
-                num_rows: 1,
-                codec: PageCodec::None,
-            })
-            .collect(),
     };
     // The min/max record (4,009 bytes) and the sub-block directory (63,005 bytes) each fit a
     // `u16` length, but their 67,014-byte stats block does not.
@@ -675,10 +678,11 @@ fn table_level_hll_merges_accurately_across_stripes_and_timestamps_store_nanos()
 
 #[test]
 fn decimal_scale_mismatch_and_int32_rf_never_unsoundly_prune_page() {
-    use goose_format::predicate::EarlyPredicate;
+    use goose_function::predicate::EarlyPredicate;
     use goose_io::goose_format::paged::PageCodec;
     use goose_io::goose_format::paged::PageEncoding;
     use goose_io::goose_format::paged::PageEntry;
+    use goose_io::goose_format::paged::PageLayout;
     use goose_io::goose_format::paged::PageMinMax;
 
     let entry = PageEntry {
@@ -688,10 +692,11 @@ fn decimal_scale_mismatch_and_int32_rf_never_unsoundly_prune_page() {
         crc32: 0,
         num_rows: 100,
         null_count: 0,
-        encoding: PageEncoding::ForBitPack,
-        codec: PageCodec::None,
+        layout: PageLayout::Single {
+            encoding: PageEncoding::ForBitPack,
+            codec: PageCodec::None,
+        },
         min_max: PageMinMax::I128(100, 200),
-        sub_blocks: Vec::new(),
     };
     let dec_col = DataType::Decimal(18, 2);
     // Different scale (scale 0 vs column scale 2) must NOT prune.

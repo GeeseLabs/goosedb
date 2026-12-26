@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use goose_ir::ScalarValue;
+use goose_parquet::decoder::test_utils::PageSlice;
+use goose_parquet::decoder::test_utils::RleStream;
 use goose_parquet::decoder::test_utils::gather::*;
 
 fn encode_rle_bitpacked(ids: &[u32], bw: u8) -> Vec<u8> {
@@ -65,19 +67,31 @@ fn gather_rle_raw_decimal_page_dense_sparse_full_and_precision_bounds() {
     // 1. Dense selection excluding overflowing row 50 must succeed and match exact i128 values.
     let dense_rows: Vec<u32> = (0..count).filter(|&i| i != 50).map(|i| i as u32).collect();
     let mut sink = DecimalSink::with_capacity(dense_rows.len(), 5, 2);
+    let dict = RawDecimalDict {
+        raw_buf: &raw_i64,
+        is_i64: true,
+        precision: 5,
+        scale: 2,
+    };
+    let stream = RleStream {
+        data: &rle,
+        bit_width: 2,
+        non_null_count: count,
+        dict_len: dict_vals.len(),
+    };
+    let slice = |active| PageSlice {
+        morsel_start: 0,
+        page_row_base: 0,
+        local_start: 0,
+        local_end: count,
+        ov_start: 0,
+        ov_end: count,
+        active,
+    };
     gather_rle_raw_decimal_page(
-        &raw_i64,
-        true,
-        5,
-        2,
-        &rle,
-        2,
-        count,
-        0,
-        0,
-        0,
-        count,
-        Some(&dense_rows),
+        dict,
+        stream,
+        slice(Some(&dense_rows)),
         &mut rle_buf,
         &mut sink,
     )
@@ -95,18 +109,9 @@ fn gather_rle_raw_decimal_page_dense_sparse_full_and_precision_bounds() {
     let sparse_ok = vec![0u32, 7, 22, 99];
     let mut sink_ok = DecimalSink::with_capacity(sparse_ok.len(), 5, 2);
     gather_rle_raw_decimal_page(
-        &raw_i64,
-        true,
-        5,
-        2,
-        &rle,
-        2,
-        count,
-        0,
-        0,
-        0,
-        count,
-        Some(&sparse_ok),
+        dict,
+        stream,
+        slice(Some(&sparse_ok)),
         &mut rle_buf,
         &mut sink_ok,
     )
@@ -123,18 +128,9 @@ fn gather_rle_raw_decimal_page_dense_sparse_full_and_precision_bounds() {
     let mut sink_bad = DecimalSink::with_capacity(sparse_bad.len(), 5, 2);
     assert!(
         gather_rle_raw_decimal_page(
-            &raw_i64,
-            true,
-            5,
-            2,
-            &rle,
-            2,
-            count,
-            0,
-            0,
-            0,
-            count,
-            Some(&sparse_bad),
+            dict,
+            stream,
+            slice(Some(&sparse_bad)),
             &mut rle_buf,
             &mut sink_bad,
         )
@@ -147,18 +143,27 @@ fn gather_rle_raw_decimal_page_dense_sparse_full_and_precision_bounds() {
     let rle_ext = encode_rle_bitpacked(&[0, 1, 2], 2);
     let mut sink_ext = DecimalSink::with_capacity(3, 19, 0);
     gather_rle_raw_decimal_page(
-        &raw_ext,
-        true,
-        19,
-        0,
-        &rle_ext,
-        2,
-        3,
-        0,
-        0,
-        0,
-        3,
-        None,
+        RawDecimalDict {
+            raw_buf: &raw_ext,
+            is_i64: true,
+            precision: 19,
+            scale: 0,
+        },
+        RleStream {
+            data: &rle_ext,
+            bit_width: 2,
+            non_null_count: 3,
+            dict_len: extreme_i64.len(),
+        },
+        PageSlice {
+            morsel_start: 0,
+            page_row_base: 0,
+            local_start: 0,
+            local_end: 3,
+            ov_start: 0,
+            ov_end: 3,
+            active: None,
+        },
         &mut rle_buf,
         &mut sink_ext,
     )
@@ -179,18 +184,27 @@ fn gather_rle_raw_decimal_page_dense_sparse_full_and_precision_bounds() {
     let med_rows: Vec<u32> = (0..64).step_by(2).map(|i| i as u32).collect();
     let mut sink_i32 = DecimalSink::with_capacity(med_rows.len(), 3, 1);
     gather_rle_raw_decimal_page(
-        &raw_i32,
-        false,
-        3,
-        1,
-        &rle_i32,
-        2,
-        64,
-        0,
-        0,
-        0,
-        64,
-        Some(&med_rows),
+        RawDecimalDict {
+            raw_buf: &raw_i32,
+            is_i64: false,
+            precision: 3,
+            scale: 1,
+        },
+        RleStream {
+            data: &rle_i32,
+            bit_width: 2,
+            non_null_count: 64,
+            dict_len: i32_vals.len(),
+        },
+        PageSlice {
+            morsel_start: 0,
+            page_row_base: 0,
+            local_start: 0,
+            local_end: 64,
+            ov_start: 0,
+            ov_end: 64,
+            active: Some(&med_rows),
+        },
         &mut rle_buf,
         &mut sink_i32,
     )

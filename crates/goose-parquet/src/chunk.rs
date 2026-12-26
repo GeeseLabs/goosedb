@@ -14,6 +14,9 @@
 
 use std::fs::File;
 use std::io::Cursor;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -193,9 +196,6 @@ impl Length for FileChunkReader {
 
 impl ChunkRangeReader for FileChunkReader {
     fn read_column_chunk(&self, start: u64, len: usize) -> exn::Result<ColumnChunkSlice, IoError> {
-        use std::io::Read;
-        use std::io::Seek;
-        use std::io::SeekFrom;
         if ByteRange::new(start, len).checked_end()? > self.len {
             exn::bail!(IoError::data_corruption(
                 "Parquet range exceeds file length"

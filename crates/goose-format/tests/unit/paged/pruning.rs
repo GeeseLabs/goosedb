@@ -16,9 +16,10 @@ mod tests {
     use goose_format::paged::PageCodec;
     use goose_format::paged::PageEncoding;
     use goose_format::paged::PageEntry;
+    use goose_format::paged::PageLayout;
     use goose_format::paged::PageMinMax;
-    use goose_format::paged::*;
-    use goose_format::predicate::EarlyPredicate;
+    use goose_format::paged::page_pruned_by_predicates;
+    use goose_function::predicate::EarlyPredicate;
     use goose_ir::DataType;
     use goose_vector::RuntimeFilter;
 
@@ -30,10 +31,11 @@ mod tests {
             crc32: 0,
             num_rows: 4096,
             null_count: 0,
-            encoding: PageEncoding::ForBitPack,
-            codec: PageCodec::None,
+            layout: PageLayout::Single {
+                encoding: PageEncoding::ForBitPack,
+                codec: PageCodec::None,
+            },
             min_max: PageMinMax::I64(lo, hi),
-            sub_blocks: Vec::new(),
         }
     }
 

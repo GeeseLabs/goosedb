@@ -35,6 +35,7 @@
 use std::collections::HashSet;
 
 use bytes::Bytes;
+use goose_function::predicate::EarlyPredicate;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -42,13 +43,11 @@ use goose_ir::hash::hash_bytes;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 
-use crate::predicate::EarlyPredicate;
-
 /// Largest dictionary that receives a page-level inverted bitmap.
-pub const MAX_PAGE_DICT_MASK_CODES: usize = 4_096;
+pub(crate) const MAX_PAGE_DICT_MASK_CODES: usize = 4_096;
 /// Upper bound on one column chunk's page-level dictionary bitmap, which keeps the read that a
 /// filtered scan adds for it small. Readers treat a longer span as absent.
-pub const MAX_PAGE_DICT_MASK_BYTES: usize = 4 << 10;
+pub(crate) const MAX_PAGE_DICT_MASK_BYTES: usize = 4 << 10;
 /// Fewest bucket rows a bucketed page-level bitmap has. With fewer, each row unions so many codes
 /// that it rarely skips a page, so no bitmap is written.
 const MIN_PAGE_DICT_MASK_BUCKETS: usize = 64;
@@ -68,7 +67,8 @@ const MAX_BLOOM_BLOCKS: usize = 8_192;
 pub(crate) const MAX_BLOOM_KEYS: usize =
     MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BITS / BLOOM_MIN_BITS_PER_KEY;
 /// Largest encoded filter: the header and `MAX_BLOOM_BLOCKS` blocks.
-pub const MAX_BLOOM_FILTER_BYTES: usize = BLOOM_HEADER_BYTES + MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BYTES;
+pub(crate) const MAX_BLOOM_FILTER_BYTES: usize =
+    BLOOM_HEADER_BYTES + MAX_BLOOM_BLOCKS * BLOOM_BLOCK_BYTES;
 /// Smaller chunks are cheap to scan and their zone maps are already tight.
 const MIN_BLOOM_VALUES: usize = 1_024;
 /// Smaller dictionaries already provide a cheap exact membership test.
@@ -115,7 +115,7 @@ fn page_dict_mask_row(code: usize, rows: usize, dict_len: usize) -> usize {
 /// the dictionary is too large for one row per code. Returns `None` when the chunk has one page,
 /// its dictionary is empty, a code is out of range, or even the bucketed bitmap would be too
 /// coarse to skip pages.
-pub fn build_page_dict_masks(
+pub(crate) fn build_page_dict_masks(
     codes: &[u32],
     nulls: Option<&Bitmap>,
     page_rows: usize,
@@ -280,7 +280,7 @@ fn hash_literal(data_type: &DataType, lit: &ScalarValue) -> Option<u64> {
 /// Builds a stripe Bloom filter for a non-dictionary column chunk of a supported type when it has
 /// at least `MIN_BLOOM_VALUES` non-null values and few enough distinct values to keep
 /// `BLOOM_MIN_BITS_PER_KEY` within `MAX_BLOOM_BLOCKS`.
-pub fn build_flat_bloom(
+pub(crate) fn build_flat_bloom(
     data_type: &DataType,
     flat: &FlatVector,
     nulls: Option<&Bitmap>,
@@ -310,7 +310,7 @@ pub fn build_flat_bloom(
 }
 
 /// Distinct dictionary entries are already deduplicated. Hash them directly into the blocks.
-pub fn build_stripe_bloom(
+pub(crate) fn build_stripe_bloom(
     non_null: u64,
     hashes: impl ExactSizeIterator<Item = u64>,
 ) -> Option<Bytes> {

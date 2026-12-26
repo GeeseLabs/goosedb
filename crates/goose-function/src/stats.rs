@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_function::eval_expr_range_with;
+//! Format-agnostic column zone-map statistics, range aggregation, and `eval_range` pruning.
+
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::DataRange;
+
+use crate::eval_expr_range_with;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnStats {
@@ -70,8 +73,8 @@ impl ColumnStats {
         if self.min.is_none() && self.max.is_none() {
             return None;
         }
-        // Parquet and Iceberg can omit NaNs from physical upper bounds. SQL orders
-        // NaN last, so a finite maximum alone cannot exclude it during pruning.
+        // Physical upper bounds may omit NaNs. SQL orders NaN last, so a finite
+        // maximum alone cannot exclude it during pruning.
         let max = match (data_type, self.max.as_ref()) {
             (_, max) if self.nan_count == Some(0) => max,
             (DataType::Float32, Some(_)) => Some(&ScalarValue::Float32(f32::NAN)),

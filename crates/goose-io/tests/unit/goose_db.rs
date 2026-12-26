@@ -42,36 +42,37 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use goose_format::catalog::MergedColumnSummary;
 use goose_format::catalog::SortKey;
+use goose_format::catalog::SummaryBound;
 use goose_format::catalog::WriteOptions;
-use goose_format::file::DATA_START;
 use goose_format::file::DEFAULT_TAIL_READ_BYTES;
 use goose_format::file::FILE_TRAILER_BYTES;
 use goose_format::file::FILE_VERSION;
-use goose_format::file::FOOTER_CODEC_LZ4;
-use goose_format::file::FOOTER_CODEC_NONE;
 use goose_format::file::FileTrailer;
-use goose_format::file::GooseFileFooter;
-use goose_format::file::SUPPORTED_FILE_INCOMPAT_FEATURES;
-use goose_format::file::SUPPORTED_FILE_RO_COMPAT_FEATURES;
 use goose_format::paged::PageCodec;
 use goose_format::paged::PageEncoding;
 use goose_format::paged::PageIndex;
 use goose_format::schema::GooseSchema;
 use goose_format::stripe::BlockSpan;
 use goose_format::stripe::ColumnChunkMeta;
-use goose_format::stripe::StripeMeta;
+use goose_format::test_utils::DATA_START;
+use goose_format::test_utils::FOOTER_CODEC_LZ4;
+use goose_format::test_utils::FOOTER_CODEC_NONE;
+use goose_format::test_utils::GooseFileFooter;
+use goose_format::test_utils::SUPPORTED_FILE_INCOMPAT_FEATURES;
+use goose_format::test_utils::SUPPORTED_FILE_RO_COMPAT_FEATURES;
+use goose_format::test_utils::StripeMeta;
+use goose_format::test_utils::StripeOptions;
+use goose_format::test_utils::StripeSizing;
 use goose_io::goose_db::*;
-use goose_io::goose_format::codec::CodecChoice;
-use goose_io::goose_format::encoding::EncodingChoice;
 use goose_io::goose_format::paged::PageDecodeScratch;
 use goose_io::goose_format::paged::PageMinMax;
 use goose_io::goose_format::paged::PagedColumnMeta;
-use goose_io::goose_format::paged::decode_v2_plain_bytes_owned;
+use goose_io::goose_format::paged::decode_plain_bytes_owned;
 use goose_io::goose_format::paged::page_pruned_by_predicates;
-use goose_io::goose_format::stripe::StripeOptions;
-use goose_io::goose_format::stripe::StripeSizing;
-use goose_io::goose_format::stripe::write_stripe;
-use goose_io::goose_format::stripe::write_stripe_with_threads;
+use goose_io::goose_format::test_utils::CodecChoice;
+use goose_io::goose_format::test_utils::EncodingChoice;
+use goose_io::goose_format::test_utils::write_stripe;
+use goose_io::goose_format::test_utils::write_stripe_with_threads;
 use goose_io::object_store::SimulatedObjectStore;
 use goose_io::object_store::SimulatedObjectStoreConfig;
 use goose_io::prefetch::ObjectStoreScanMode;
@@ -167,9 +168,7 @@ fn rewrite_v3_footer(path: &Path, edit: impl FnOnce(&mut EditableFooter)) {
     let raw = std::fs::read(path).unwrap();
     let stripes: Vec<StripeMeta> = (0..view.num_stripes())
         .map(|i| {
-            view.stripe(i)
-                .unwrap()
-                .to_owned_meta(&view.ir_schema)
+            goose_format::test_utils::stripe_to_owned_meta(view.stripe(i).unwrap(), &view.ir_schema)
                 .unwrap()
         })
         .collect();
@@ -638,8 +637,8 @@ fn explicit_codecs_write_paged_pages_and_check_page_crc() {
             };
             assert_eq!(index.pages.len(), 4, "{name} {encoding}");
             for page in &index.pages {
-                assert_eq!(page.encoding, expected_encoding, "{name} {encoding}");
-                assert_eq!(page.codec, codec, "{name} {encoding}");
+                assert_eq!(page.encoding(), expected_encoding, "{name} {encoding}");
+                assert_eq!(page.codec(), codec, "{name} {encoding}");
             }
             assert_eq!(table_rows(&db), rows_of(&data));
 
@@ -690,7 +689,7 @@ fn zstd_level_reaches_page_compressor() {
                 read_page_index(&path, &chunk)
                     .pages
                     .iter()
-                    .all(|page| page.codec == PageCodec::Zstd)
+                    .all(|page| page.codec() == PageCodec::Zstd)
             );
             assert_eq!(table_rows(&db), rows_of(&data));
             chunk.paged.data_len
@@ -746,9 +745,8 @@ fn frame_encoding_keeps_stripe_zone_maps_for_ordered_types() {
             read_page_index(&path, &chunk)
                 .pages
                 .iter()
-                .all(
-                    |page| page.encoding == PageEncoding::Frame && page.min_max == PageMinMax::None
-                )
+                .all(|page| page.encoding() == PageEncoding::Frame
+                    && page.min_max == PageMinMax::None)
         );
         assert_eq!(
             chunk.min.clone().zip(chunk.max.clone()),
@@ -823,9 +821,9 @@ fn explicit_integer_encodings_write_their_page_encoding() {
         let db = write_with_options(&path, &data, &[("id", Some(name), None)]);
         let index = read_page_index(&path, &first_chunk(&db, 0));
         assert!(
-            index.pages.iter().all(|page| page.encoding == expected),
+            index.pages.iter().all(|page| page.encoding() == expected),
             "{name}: {:?}",
-            index.pages.iter().map(|p| p.encoding).collect::<Vec<_>>()
+            index.pages.iter().map(|p| p.encoding()).collect::<Vec<_>>()
         );
         assert_eq!(table_rows(&db), rows_of(&data));
     }
@@ -857,7 +855,7 @@ fn dict_mask_table(path: &Path, pages: &[Option<&[&str]>]) -> (GooseFile, usize)
     let mut flags = Vec::new();
     let mut nulls = 0;
     for page in pages {
-        for row in 0..paged::V2_PAGE_ROWS {
+        for row in 0..paged::PAGE_ROWS {
             match page {
                 Some(values) if values.len() == 1 || row % 7 != 0 => {
                     flags.push(ScalarValue::Utf8(values[row % values.len()].into()));
@@ -947,7 +945,7 @@ fn all_false_dictionary_mask_skips_every_data_page() {
         index
             .pages
             .iter()
-            .all(|p| p.encoding == PageEncoding::DictBitPack)
+            .all(|p| p.encoding() == PageEncoding::DictBitPack)
     );
     let dict = flag.paged.dict.expect("dictionary sidecar");
     let mask = flag.page_dict_mask.expect("page dict mask");
@@ -974,7 +972,7 @@ fn all_false_dictionary_mask_skips_every_data_page() {
     };
     let (_, null_rows, _, _) = remote_dict_scan(&path, not_distinct_null);
     assert_eq!(null_rows, nulls);
-    let air = (0..paged::V2_PAGE_ROWS)
+    let air = (0..paged::PAGE_ROWS)
         .filter(|row| row % 7 != 0 && row % 3 == 0)
         .count();
     let (rows, _, _, _) = remote_dict_scan(&path, like("%IR"));
@@ -989,7 +987,7 @@ fn all_false_dictionary_mask_keeps_non_dictionary_pages() {
     let (db, nulls) = dict_mask_table(&path, &[Some(&["SHIP"]), Some(cycle), None, Some(cycle)]);
     let flag = first_chunk(&db, 0);
     let index = read_page_index(&path, &flag);
-    let encodings: Vec<_> = index.pages.iter().map(|p| p.encoding).collect();
+    let encodings: Vec<_> = index.pages.iter().map(|p| p.encoding()).collect();
     assert_eq!(
         encodings,
         [
@@ -1010,7 +1008,7 @@ fn all_false_dictionary_mask_keeps_non_dictionary_pages() {
     assert_eq!(fetched, meta + u64::from(index.pages[0].compressed_len));
 
     let (rows, _, _, _) = remote_dict_scan(&path, like("SH%"));
-    assert!(rows > paged::V2_PAGE_ROWS);
+    assert!(rows > paged::PAGE_ROWS);
     let (rows, null_rows, _, _) = remote_dict_scan(&path, goose_ir::is_null(flag_column()));
     assert_eq!((rows, null_rows), (nulls, nulls));
 }

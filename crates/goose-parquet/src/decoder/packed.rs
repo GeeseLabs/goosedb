@@ -17,12 +17,13 @@
 
 use std::ops::RangeInclusive;
 
-use super::ColumnChunkMetaData;
-use super::Encoding;
-use super::IoError;
+use goose_vector::IoError;
+use parquet::basic::Encoding;
+use parquet::basic::Type as T;
+use parquet::file::metadata::ColumnChunkMetaData;
+
 use super::MAX_NATIVE_PAGE_BYTES;
-use super::ParsedDataPage;
-use super::PhysicalType as T;
+use super::plain::ParsedDataPage;
 use super::thrift_scan::read_thrift_varint_u64;
 
 pub(super) fn supported(enc: Encoding, ty: T) -> bool {

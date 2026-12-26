@@ -29,9 +29,10 @@ use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_parquet::BytesChunkReader;
 use goose_parquet::decoder::EarlyPredicate;
-use goose_parquet::decoder::filter_column_morsel;
-use goose_parquet::decoder::gather_payload_column;
+use goose_parquet::decoder::MorselWindow;
 use goose_parquet::decoder::supports_native_col;
+use goose_parquet::decoder::test_utils::filter_column_morsel;
+use goose_parquet::decoder::test_utils::gather_payload_column;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::basic::Encoding;
@@ -66,9 +67,19 @@ fn check(
     assert!(supports_native_col(rg, 0, &ty));
     let input = BytesChunkReader::new(bytes);
     for selection in [None, Some(&[0, 1, 13, 127, 252, 256, 518, 997][..])] {
-        let v = gather_payload_column(&input, rg, 0, &ty, 3, n - 3, selection)
-            .unwrap()
-            .expect("native gather");
+        let v = gather_payload_column(
+            &input,
+            rg,
+            0,
+            &ty,
+            MorselWindow {
+                start: 3,
+                rows: n - 3,
+                active: selection,
+            },
+        )
+        .unwrap()
+        .expect("native gather");
         assert_eq!(v.len(), selection.map_or(n - 3, <[u32]>::len));
         for i in 0..v.len() {
             let row = 3 + selection.map_or(i, |s| s[i] as usize);
@@ -89,9 +100,11 @@ fn check(
         rg,
         0,
         &ty,
-        0,
-        n,
-        None,
+        MorselWindow {
+            start: 0,
+            rows: n,
+            active: None,
+        },
         &[EarlyPredicate::Cmp {
             op: BinaryOp::Eq,
             lit,

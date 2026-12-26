@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_format::ColumnStats;
-use goose_format::predicate::EarlyPredicate;
+use goose_function::predicate::EarlyPredicate;
+use goose_function::stats::ColumnStats;
 use goose_io::test_utils::goose_db::scan::packed_exec::*;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -26,6 +26,7 @@ fn stripe_always_true_certificates_are_sound_across_bounds_nulls_like_and_runtim
         min: Some(ScalarValue::Date32(10_000)),
         max: Some(ScalarValue::Date32(10_400)),
         null_count: Some(0),
+        nan_count: None,
     };
     assert!(stripe_always_true_by_predicates(
         &stats,
@@ -67,6 +68,7 @@ fn stripe_always_true_certificates_are_sound_across_bounds_nulls_like_and_runtim
         min: Some(ScalarValue::Int64(20)),
         max: Some(ScalarValue::Int64(30)),
         null_count: Some(0),
+        nan_count: None,
     };
     assert!(!stripe_always_true_by_predicates(
         &int_stats,
@@ -80,6 +82,7 @@ fn stripe_always_true_certificates_are_sound_across_bounds_nulls_like_and_runtim
         min: Some(ScalarValue::Utf8("PROMO-AAA".to_owned())),
         max: Some(ScalarValue::Utf8("PROMO-ZZZ".to_owned())),
         null_count: Some(0),
+        nan_count: None,
     };
     assert!(stripe_always_true_by_predicates(
         &str_stats,

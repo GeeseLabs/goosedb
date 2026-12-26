@@ -28,7 +28,6 @@ mod unit {
     mod metadata;
     mod pruning_page_index;
     mod reader;
-    mod stats;
     mod variant;
     mod variant_binary;
     mod variant_nested_projection;

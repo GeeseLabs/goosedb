@@ -160,9 +160,7 @@ impl GooseWriteOptions {
     }
 
     pub fn validate_for_schema(&self, schema: &Schema) -> Result<(), IoError> {
-        catalog::WriteOptions::from(self.clone())
-            .prepare(schema)
-            .map(|_| ())
+        catalog::WriteOptions::from(self.clone()).validate(schema)
     }
 }
 
@@ -516,10 +514,7 @@ impl<W: Write> GooseFragment<W> {
     /// directly from the footer summaries it wrote, requiring no post-write readback.
     pub fn finish_with_columns(self) -> Result<(W, u64, u64, ColumnSummaries), IoError> {
         let (out, receipt) = self.inner.finish()?;
-        let columns = super::to_io_column_summaries(summarize_columns(
-            &receipt.schema,
-            &receipt.column_summaries,
-        ));
+        let columns = summarize_columns(&receipt.schema, &receipt.column_summaries);
         Ok((out, receipt.rows, receipt.file_bytes, columns))
     }
 }

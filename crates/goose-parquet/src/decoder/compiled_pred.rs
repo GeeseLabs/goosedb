@@ -14,159 +14,16 @@
 
 use std::hash::Hash;
 
+use goose_ir::BinaryOp;
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
+use goose_vector::runtime_filter::BloomFilter;
 use goose_vector::runtime_filter::ExactBitset;
 use goose_vector::runtime_filter::IntMembership;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 
-use super::*;
-
-fn eval_inset_targets<T: Copy + Eq + Hash>(
-    len: usize,
-    active_bm: Option<&Bitmap>,
-    nulls_bm: Option<&Bitmap>,
-    targets: Vec<T>,
-    mut get: impl FnMut(usize) -> T,
-) -> SelectivityVector {
-    if targets.is_empty() {
-        return SelectivityVector::empty(len);
-    }
-    let bm = if targets.len() <= 8 {
-        eval_words_mask(len, active_bm, nulls_bm, |i| targets.contains(&get(i)))
-    } else {
-        let set: TableSet<T> = targets.into_iter().collect();
-        eval_words_mask(len, active_bm, nulls_bm, |i| set.contains(&get(i)))
-    };
-    SelectivityVector::from_bitmap(bm)
-}
-
-pub(super) fn eval_inset_fast(
-    vals: &[ScalarValue],
-    vec: &Vector,
-    active: Option<&SelectivityVector>,
-) -> exn::Result<Option<SelectivityVector>, IoError> {
-    let len = vec.len();
-    if vals.is_empty() {
-        return Ok(Some(SelectivityVector::empty(len)));
-    }
-    let Vector::Flat(flat) = vec else {
-        return Ok(None);
-    };
-    let active_bm = active.and_then(|s| s.bitmap());
-
-    match flat {
-        FlatVector::Utf8 {
-            views,
-            buffers,
-            nulls,
-        } => {
-            let mut targets: Vec<&str> = Vec::with_capacity(vals.len());
-            for sv in vals {
-                match sv {
-                    ScalarValue::Utf8(s) => targets.push(s.as_str()),
-                    ScalarValue::Null(_) => {}
-                    _ => return Ok(None),
-                }
-            }
-            let vs = views.as_slice();
-            Ok(Some(eval_inset_targets(
-                len,
-                active_bm,
-                nulls.as_ref(),
-                targets,
-                |i| vs[i].as_str(buffers),
-            )))
-        }
-        FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-            let Some(targets) = collect_int_set::<i32>(vals) else {
-                return Ok(None);
-            };
-            let slice = values.as_slice();
-            Ok(Some(eval_inset_targets(
-                len,
-                active_bm,
-                nulls.as_ref(),
-                targets,
-                |i| slice[i],
-            )))
-        }
-        FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-            let Some(targets) = collect_int_set::<i64>(vals) else {
-                return Ok(None);
-            };
-            let slice = values.as_slice();
-            Ok(Some(eval_inset_targets(
-                len,
-                active_bm,
-                nulls.as_ref(),
-                targets,
-                |i| slice[i],
-            )))
-        }
-        _ => Ok(None),
-    }
-}
-
-#[inline]
-pub(super) fn eval_words_mask(
-    len: usize,
-    active_bm: Option<&Bitmap>,
-    nulls_bm: Option<&Bitmap>,
-    mut pred: impl FnMut(usize) -> bool,
-) -> Bitmap {
-    let nw = len.div_ceil(64);
-    let mut words = MutableBuffer::<u64>::with_capacity(nw);
-    let full_chunks = len / 64;
-    for w_idx in 0..full_chunks {
-        let base_mask = match (active_bm, nulls_bm) {
-            (Some(a), Some(n)) => a.get_word(w_idx) & n.get_word(w_idx),
-            (Some(a), None) => a.get_word(w_idx),
-            (None, Some(n)) => n.get_word(w_idx),
-            (None, None) => u64::MAX,
-        };
-        if base_mask == 0 {
-            words.push(0);
-            continue;
-        }
-        let base = w_idx * 64;
-        let mut word = 0u64;
-        if active_bm.is_none() && nulls_bm.is_none() {
-            for bit in 0..64 {
-                word |= u64::from(pred(base + bit)) << bit;
-            }
-        } else {
-            let mut rem = base_mask;
-            while rem != 0 {
-                let bit = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                word |= u64::from(pred(base + bit)) << bit;
-            }
-        }
-        words.push(word);
-    }
-    let tail = len % 64;
-    if tail != 0 {
-        let w_idx = full_chunks;
-        let base_mask = match (active_bm, nulls_bm) {
-            (Some(a), Some(n)) => a.get_word(w_idx) & n.get_word(w_idx),
-            (Some(a), None) => a.get_word(w_idx),
-            (None, Some(n)) => n.get_word(w_idx),
-            (None, None) => (1u64 << tail) - 1,
-        };
-        if base_mask == 0 {
-            words.push(0);
-        } else {
-            let base = full_chunks * 64;
-            let mut word = 0u64;
-            let mut rem = base_mask;
-            while rem != 0 {
-                let bit = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                word |= u64::from(pred(base + bit)) << bit;
-            }
-            words.push(word);
-        }
-    }
-    Bitmap::from_raw_words(words.freeze(), len)
-}
+use super::EarlyPredicate;
+use super::sink::FixedLe;
 
 #[inline(always)]
 pub(super) fn cmp_ord<T: PartialOrd>(v: T, op: BinaryOp, lit: T) -> bool {
@@ -754,60 +611,107 @@ fn eval_raw_dict_with<T: FixedLe>(
     count
 }
 
+/// Shared monomorphized dispatch for [`CompiledInt`], unifying the Bloom block probe loop
+/// across raw dictionary evaluation and PLAIN/lazy-dictionary filtering.
+macro_rules! dispatch_int_compiled {
+    ($c:expr, $on_false:expr, $run:ident) => {
+        match $c {
+            $crate::decoder::compiled_pred::CompiledInt::AlwaysFalse => $on_false,
+            $crate::decoder::compiled_pred::CompiledInt::AlwaysTrue => $run!(|_| true),
+            $crate::decoder::compiled_pred::CompiledInt::SingleRfBitset { min, span, bitset } => {
+                let (min, span, bitset) = (*min, *span, *bitset);
+                $run!(move |v| {
+                    $crate::decoder::compiled_pred::CompiledIntKey::rf_bitset(v, min, span, bitset)
+                })
+            }
+            $crate::decoder::compiled_pred::CompiledInt::SingleRfBloom { min, max, bloom } => {
+                let (min, max, bloom) = (*min, *max, *bloom);
+                let blocks = bloom.blocks_slice();
+                if let Some(rb) = bloom.range_block() {
+                    $run!(move |v| {
+                        if v < min || v > max {
+                            return false;
+                        }
+                        let v64 = $crate::decoder::compiled_pred::CompiledIntKey::as_i64(v);
+                        rb.block_index(v64).is_some_and(|idx| {
+                            let m = goose_vector::runtime_filter::probe_mask_for_hash(
+                                goose_ir::hash::hash_u64(v64 as u64),
+                            );
+                            (blocks[idx] & m) == m
+                        })
+                    })
+                } else {
+                    let mask = blocks.len() - 1;
+                    $run!(move |v| {
+                        if v < min || v > max {
+                            return false;
+                        }
+                        let h = goose_ir::hash::hash_u64(
+                            $crate::decoder::compiled_pred::CompiledIntKey::as_i64(v) as u64,
+                        );
+                        let m = goose_vector::runtime_filter::probe_mask_for_hash(h);
+                        (blocks[(h as usize) & mask] & m) == m
+                    })
+                }
+            }
+            $crate::decoder::compiled_pred::CompiledInt::SingleBetween { lo, hi } => {
+                let (lo, hi) = (*lo, *hi);
+                $run!(move |v| v >= lo && v <= hi)
+            }
+            $crate::decoder::compiled_pred::CompiledInt::SingleCmp { op, lit } => {
+                let (op, lit) = (*op, *lit);
+                $run!(move |v| $crate::decoder::compiled_pred::cmp_ord(v, op, lit))
+            }
+            $crate::decoder::compiled_pred::CompiledInt::Multi(atoms) => {
+                $run!(|v| atoms.iter().all(|a| a.matches(v)))
+            }
+        }
+    };
+}
+
+/// Shared monomorphized dispatch for [`CompiledFloat`].
+macro_rules! dispatch_float_compiled {
+    ($c:expr, $key:expr, $on_false:expr, $run:ident) => {
+        match $c {
+            $crate::decoder::compiled_pred::CompiledFloat::AlwaysFalse => $on_false,
+            $crate::decoder::compiled_pred::CompiledFloat::AlwaysTrue => $run!(|_| true),
+            $crate::decoder::compiled_pred::CompiledFloat::SingleBetween { lo, hi } => {
+                let (lo, hi) = (*lo, *hi);
+                let key = $key;
+                $run!(move |v| (lo..=hi).contains(&key(v)))
+            }
+            $crate::decoder::compiled_pred::CompiledFloat::SingleCmp { op, lit } => {
+                let (op, lit) = (*op, *lit);
+                let key = $key;
+                $run!(move |v| $crate::decoder::compiled_pred::cmp_ord(key(v), op, lit))
+            }
+            $crate::decoder::compiled_pred::CompiledFloat::Multi(atoms) => {
+                let key = $key;
+                $run!(|v| atoms.iter().all(|a| a.matches(key(v))))
+            }
+        }
+    };
+}
+
+pub(super) use dispatch_float_compiled;
+pub(super) use dispatch_int_compiled;
+
 fn eval_int_on_raw_dict<T: CompiledIntKey>(
     compiled: &CompiledInt<'_, T>,
     raw_buf: &[u8],
     num_values: usize,
     words: &mut Vec<u64>,
 ) -> usize {
-    match compiled {
-        CompiledInt::AlwaysFalse => fill_raw_dict_words_const(words, num_values, false),
-        CompiledInt::AlwaysTrue => fill_raw_dict_words_const(words, num_values, true),
-        CompiledInt::SingleRfBitset { min, span, bitset } => {
-            let (min, span, bitset) = (*min, *span, *bitset);
-            eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| {
-                v.rf_bitset(min, span, bitset)
-            })
-        }
-        CompiledInt::SingleRfBloom { min, max, bloom } => {
-            let (min, max, bloom) = (*min, *max, *bloom);
-            let blocks = bloom.blocks_slice();
-            if let Some(rb) = bloom.range_block() {
-                eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| {
-                    if v < min || v > max {
-                        return false;
-                    }
-                    let v64 = v.as_i64();
-                    rb.block_index(v64).is_some_and(|idx| {
-                        let m =
-                            goose_vector::runtime_filter::probe_mask_for_hash(hash_u64(v64 as u64));
-                        (blocks[idx] & m) == m
-                    })
-                })
-            } else {
-                let mask = blocks.len() - 1;
-                eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| {
-                    if v < min || v > max {
-                        return false;
-                    }
-                    let h = hash_u64(v.as_i64() as u64);
-                    let m = goose_vector::runtime_filter::probe_mask_for_hash(h);
-                    (blocks[(h as usize) & mask] & m) == m
-                })
-            }
-        }
-        CompiledInt::SingleBetween { lo, hi } => {
-            let (lo, hi) = (*lo, *hi);
-            eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| v >= lo && v <= hi)
-        }
-        CompiledInt::SingleCmp { op, lit } => {
-            let (op, lit) = (*op, *lit);
-            eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| cmp_ord(v, op, lit))
-        }
-        CompiledInt::Multi(atoms) => eval_raw_dict_with::<T>(raw_buf, num_values, words, |v| {
-            atoms.iter().all(|a| a.matches(v))
-        }),
+    macro_rules! eval_raw {
+        ($pred:expr) => {
+            eval_raw_dict_with::<T>(raw_buf, num_values, words, $pred)
+        };
     }
+    dispatch_int_compiled!(
+        compiled,
+        fill_raw_dict_words_const(words, num_values, false),
+        eval_raw
+    )
 }
 
 fn eval_float_on_raw_dict<T: FixedLe, K: Copy + Ord>(
@@ -817,25 +721,17 @@ fn eval_float_on_raw_dict<T: FixedLe, K: Copy + Ord>(
     words: &mut Vec<u64>,
     key: impl Fn(T) -> K + Copy,
 ) -> usize {
-    match compiled {
-        CompiledFloat::AlwaysFalse => fill_raw_dict_words_const(words, num_values, false),
-        CompiledFloat::AlwaysTrue => fill_raw_dict_words_const(words, num_values, true),
-        CompiledFloat::SingleBetween { lo, hi } => {
-            let (lo, hi) = (*lo, *hi);
-            eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| {
-                (lo..=hi).contains(&key(v))
-            })
-        }
-        CompiledFloat::SingleCmp { op, lit } => {
-            let (op, lit) = (*op, *lit);
-            eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| {
-                cmp_ord(key(v), op, lit)
-            })
-        }
-        CompiledFloat::Multi(atoms) => eval_raw_dict_with::<T>(raw_buf, num_values, words, |v| {
-            atoms.iter().all(|a| a.matches(key(v)))
-        }),
+    macro_rules! eval_raw {
+        ($pred:expr) => {
+            eval_raw_dict_with::<T>(raw_buf, num_values, words, $pred)
+        };
     }
+    dispatch_float_compiled!(
+        compiled,
+        key,
+        fill_raw_dict_words_const(words, num_values, false),
+        eval_raw
+    )
 }
 
 /// Evaluates a compiled predicate directly over raw fixed-width little-endian dictionary bytes,

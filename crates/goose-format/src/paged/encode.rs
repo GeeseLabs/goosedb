@@ -19,6 +19,7 @@ use std::io::Seek;
 use std::io::Write;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use exn::Result;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -29,7 +30,6 @@ use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::GooseFrame;
-use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -43,20 +43,23 @@ use super::bitpack::bit_width_u64;
 use super::bitpack::compress_page;
 use super::bitpack::encode_null_header;
 use super::bitpack::pack_u64_lanes;
-use super::bitpack::write_varint_u32;
-use super::bitpack::zigzag_encode;
 use super::encode_bytes::encode_dict_codes_body;
 use super::encode_bytes::write_bytes_column;
 use super::fastlanes::FL_BLOCK;
 use super::index::PageEntry;
 use super::index::PageIndex;
+use super::index::PageLayout;
 use super::index::PageMinMax;
+use super::int_like::IntLikeKind;
+use super::int_like::encode_i64_delta_body;
+use super::int_like::encode_i64_for_body;
+use super::int_like::encode_i64_rle_body;
 use super::pfor::encode_pfor_body;
 use crate::IoError;
 use crate::catalog::EncoderProfile;
-use crate::codec::CodecChoice;
-use crate::codec::ColumnCodec;
-use crate::codec::DEFAULT_ZSTD_LEVEL;
+use crate::encoding::CodecChoice;
+use crate::encoding::ColumnCodec;
+use crate::encoding::DEFAULT_ZSTD_LEVEL;
 use crate::encoding::EncodingChoice;
 use crate::encoding::fixed_bytes;
 use crate::encoding::lane_payload;
@@ -64,7 +67,6 @@ use crate::io_error;
 use crate::schema::PhysicalType;
 use crate::schema::TableHll;
 use crate::schema::micros_to_nanos;
-use crate::schema::nanos_to_micros;
 use crate::schema::physical_type_for_ir;
 use crate::skip_index::build_flat_bloom;
 use crate::skip_index::build_page_dict_masks;
@@ -72,303 +74,13 @@ use crate::skip_index::build_stripe_bloom;
 use crate::stripe::BlockSpan;
 use crate::stripe::DistinctCount;
 
-pub(super) fn encode_i64_for_body(
-    vals: &[i64],
-    nulls: Option<&Bitmap>,
-    start: usize,
-    out: &mut Vec<u8>,
-) {
-    if vals.is_empty() {
-        out.extend_from_slice(&0i64.to_le_bytes());
-        out.push(0);
-        return;
-    }
-    let mut min_v = i64::MAX;
-    let mut max_v = i64::MIN;
-    let mut any = false;
-    for (i, &v) in vals.iter().enumerate() {
-        if nulls.is_none_or(|b| b.is_set(start + i)) {
-            min_v = min_v.min(v);
-            max_v = max_v.max(v);
-            any = true;
-        }
-    }
-    if !any {
-        min_v = 0;
-        max_v = 0;
-    }
-    let range = (max_v as u64).wrapping_sub(min_v as u64);
-    let bw = bit_width_u64(range);
-    out.extend_from_slice(&min_v.to_le_bytes());
-    out.push(bw);
-    let deltas: Vec<u64> = vals
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            if nulls.is_none_or(|b| b.is_set(start + i)) {
-                (v as u64).wrapping_sub(min_v as u64)
-            } else {
-                0
-            }
-        })
-        .collect();
-    pack_u64_lanes(&deltas, bw, out);
-}
-
-fn encode_i64_delta_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
-    if vals.is_empty() {
-        out.extend_from_slice(&0i64.to_le_bytes());
-        out.push(0);
-        return;
-    }
-    let first = vals
-        .iter()
-        .enumerate()
-        .find(|&(i, _)| nulls.is_none_or(|b| b.is_set(start + i)))
-        .map_or(0, |(_, &v)| v);
-    let mut zdeltas = Vec::with_capacity(vals.len().saturating_sub(1));
-    let mut max_z = 0u64;
-    let mut prev = first;
-    for (i, &v) in vals.iter().enumerate().skip(1) {
-        let cur = if nulls.is_none_or(|b| b.is_set(start + i)) {
-            v
-        } else {
-            prev
-        };
-        let z = zigzag_encode(cur.wrapping_sub(prev));
-        max_z |= z;
-        zdeltas.push(z);
-        prev = cur;
-    }
-    let bw = bit_width_u64(max_z);
-    out.extend_from_slice(&first.to_le_bytes());
-    out.push(bw);
-    pack_u64_lanes(&zdeltas, bw, out);
-}
-
-fn encode_i64_rle_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
-    if vals.is_empty() {
-        out.extend_from_slice(&0u32.to_le_bytes());
-        return;
-    }
-    let first = vals
-        .iter()
-        .enumerate()
-        .find(|&(i, _)| nulls.is_none_or(|b| b.is_set(start + i)))
-        .map_or(0, |(_, &v)| v);
-    let mut run_vals: Vec<i64> = Vec::new();
-    let mut run_lens: Vec<u32> = Vec::new();
-    let mut prev = first;
-    for (i, &v) in vals.iter().enumerate() {
-        let cur = if nulls.is_none_or(|b| b.is_set(start + i)) {
-            v
-        } else {
-            prev
-        };
-        prev = cur;
-        if let Some(&last_v) = run_vals.last()
-            && last_v == cur
-        {
-            *run_lens.last_mut().unwrap() += 1;
-            continue;
-        }
-        run_vals.push(cur);
-        run_lens.push(1);
-    }
-    let mut val_buf = Vec::new();
-    encode_i64_for_body(&run_vals, None, 0, &mut val_buf);
-    out.extend_from_slice(&(run_vals.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(val_buf.len() as u32).to_le_bytes());
-    out.extend_from_slice(&val_buf);
-    for cnt in run_lens {
-        write_varint_u32(cnt - 1, out);
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum IntLikeKind {
-    Int8,
-    Int16,
-    Int32,
-    Int64,
-    UInt8,
-    UInt16,
-    UInt32,
-    Date32,
-    TimestampMicros,
-    NarrowDecimal(u8, i8),
-}
-
-impl IntLikeKind {
-    pub fn from_data_type(dt: &DataType) -> Option<Self> {
-        match *dt {
-            DataType::Int8 => Some(Self::Int8),
-            DataType::Int16 => Some(Self::Int16),
-            DataType::Int32 => Some(Self::Int32),
-            DataType::Int64 => Some(Self::Int64),
-            DataType::UInt8 => Some(Self::UInt8),
-            DataType::UInt16 => Some(Self::UInt16),
-            DataType::UInt32 => Some(Self::UInt32),
-            DataType::Date32 => Some(Self::Date32),
-            DataType::TimestampMicros => Some(Self::TimestampMicros),
-            _ => None,
-        }
-    }
-
-    fn physical_type(&self) -> PhysicalType {
-        PhysicalType::Int64
-    }
-
-    pub fn to_scalar(self, v: i64) -> ScalarValue {
-        match self {
-            Self::Int8 => ScalarValue::Int8(v as i8),
-            Self::Int16 => ScalarValue::Int16(v as i16),
-            Self::Int32 => ScalarValue::Int32(v as i32),
-            Self::Int64 => ScalarValue::Int64(v),
-            Self::UInt8 => ScalarValue::UInt8(v as u8),
-            Self::UInt16 => ScalarValue::UInt16(v as u16),
-            Self::UInt32 => ScalarValue::UInt32(v as u32),
-            Self::Date32 => ScalarValue::Date32(v as i32),
-            Self::TimestampMicros => ScalarValue::TimestampMicros(nanos_to_micros(v)),
-            Self::NarrowDecimal(p, s) => ScalarValue::Decimal128(i128::from(v), p, s),
-        }
-    }
-
-    pub fn vector_from_i64(&self, vals: &[i64], nulls: Option<Bitmap>) -> Vector {
-        #[inline(always)]
-        fn map_buf<T: Copy + Default + Send + Sync + 'static>(
-            vals: &[i64],
-            f: impl Fn(i64) -> T,
-        ) -> AlignedBuffer<T> {
-            let mut b = MutableBuffer::<T>::with_capacity(vals.len());
-            b.resize(vals.len(), T::default());
-            for (d, &v) in b.iter_mut().zip(vals.iter()) {
-                *d = f(v);
-            }
-            b.freeze()
-        }
-        Vector::Flat(match *self {
-            Self::Int8 => FlatVector::Int8 {
-                values: map_buf(vals, |v| v as i8),
-                nulls,
-            },
-            Self::Int16 => FlatVector::Int16 {
-                values: map_buf(vals, |v| v as i16),
-                nulls,
-            },
-            Self::Int32 => FlatVector::Int32 {
-                values: map_buf(vals, |v| v as i32),
-                nulls,
-            },
-            Self::Date32 => FlatVector::Date32 {
-                values: map_buf(vals, |v| v as i32),
-                nulls,
-            },
-            Self::Int64 => FlatVector::Int64 {
-                values: AlignedBuffer::from_slice(vals),
-                nulls,
-            },
-            Self::TimestampMicros => FlatVector::TimestampMicros {
-                values: map_buf(vals, nanos_to_micros),
-                nulls,
-            },
-            Self::UInt8 => FlatVector::UInt8 {
-                values: map_buf(vals, |v| v as u8),
-                nulls,
-            },
-            Self::UInt16 => FlatVector::UInt16 {
-                values: map_buf(vals, |v| v as u16),
-                nulls,
-            },
-            Self::UInt32 => FlatVector::UInt32 {
-                values: map_buf(vals, |v| v as u32),
-                nulls,
-            },
-            Self::NarrowDecimal(precision, scale) => FlatVector::Decimal128 {
-                values: map_buf(vals, i128::from),
-                precision,
-                scale,
-                nulls,
-            },
-        })
-    }
-}
-
-/// A page's integer values, written by the decoder straight into a typed output buffer.
-pub trait IntLikeFill {
-    /// Writes `conv(value)` into every slot of `out`, in order.
-    fn fill<T: Copy>(&self, out: &mut [T], conv: impl Fn(i64) -> T + Copy) -> Result<(), IoError>;
-}
-
-impl IntLikeKind {
-    /// Builds a `len`-row flat vector whose values `src` writes directly into the output
-    /// buffer of this kind, without an intermediate `i64` buffer.
-    pub fn vector_from_fill(
-        self,
-        len: usize,
-        nulls: Option<Bitmap>,
-        src: &impl IntLikeFill,
-    ) -> Result<Vector, IoError> {
-        fn values<T: Copy + Default + Send + Sync + 'static>(
-            len: usize,
-            src: &impl IntLikeFill,
-            conv: impl Fn(i64) -> T + Copy,
-        ) -> Result<AlignedBuffer<T>, IoError> {
-            let mut buf = MutableBuffer::<T>::zeroed(len);
-            src.fill(buf.as_mut_slice(), conv)?;
-            Ok(buf.freeze())
-        }
-        Ok(Vector::Flat(match self {
-            Self::Int8 => FlatVector::Int8 {
-                values: values(len, src, |v| v as i8)?,
-                nulls,
-            },
-            Self::Int16 => FlatVector::Int16 {
-                values: values(len, src, |v| v as i16)?,
-                nulls,
-            },
-            Self::Int32 => FlatVector::Int32 {
-                values: values(len, src, |v| v as i32)?,
-                nulls,
-            },
-            Self::Date32 => FlatVector::Date32 {
-                values: values(len, src, |v| v as i32)?,
-                nulls,
-            },
-            Self::Int64 => FlatVector::Int64 {
-                values: values(len, src, |v| v)?,
-                nulls,
-            },
-            Self::TimestampMicros => FlatVector::TimestampMicros {
-                values: values(len, src, nanos_to_micros)?,
-                nulls,
-            },
-            Self::UInt8 => FlatVector::UInt8 {
-                values: values(len, src, |v| v as u8)?,
-                nulls,
-            },
-            Self::UInt16 => FlatVector::UInt16 {
-                values: values(len, src, |v| v as u16)?,
-                nulls,
-            },
-            Self::UInt32 => FlatVector::UInt32 {
-                values: values(len, src, |v| v as u32)?,
-                nulls,
-            },
-            Self::NarrowDecimal(precision, scale) => FlatVector::Decimal128 {
-                values: values(len, src, i128::from)?,
-                precision,
-                scale,
-                nulls,
-            },
-        }))
-    }
-}
-
-pub fn write_block_span(out: &mut (impl Seek + Write), bytes: &[u8]) -> Result<BlockSpan, IoError> {
+pub(crate) fn write_block_span(
+    out: &mut (impl Seek + Write),
+    bytes: &[u8],
+) -> Result<BlockSpan, IoError> {
     let offset = out.stream_position().map_err(io_error)?;
     let len = u32::try_from(bytes.len())
-        .map_err(|_| IoError::overflow("Goose v2 metadata block exceeds 4 GiB"))?;
+        .map_err(|_| IoError::overflow("Goose metadata block exceeds 4 GiB"))?;
     let crc32 = crc32fast::hash(bytes);
     out.write_all(bytes).map_err(io_error)?;
     Ok(BlockSpan {
@@ -377,6 +89,16 @@ pub fn write_block_span(out: &mut (impl Seek + Write), bytes: &[u8]) -> Result<B
         uncompressed_len: len,
         crc32,
     })
+}
+
+/// Uncompressed page payload plus per-page metadata handed to [`PageSink::push`] and
+/// [`super::zstd_dict::ZstdDictPageCompressor::push_page`].
+pub(super) struct PagePayload<'a> {
+    pub(super) raw: &'a [u8],
+    pub(super) encoding: PageEncoding,
+    pub(super) num_rows: usize,
+    pub(super) null_count: u32,
+    pub(super) min_max: PageMinMax,
 }
 
 /// Appends the compressed, checksummed pages of one column chunk and builds its `PGI1` index.
@@ -448,24 +170,22 @@ impl PageSink {
         })
     }
 
-    /// Compresses `raw` with `codec`, keeping it uncompressed when compression does not shrink
-    /// it, and appends it as one page.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "One argument per fixed PGI1 page entry field"
-    )]
-    pub fn push(
+    /// Compresses `payload.raw` with `codec`, keeping it uncompressed when compression does not
+    /// shrink it, and appends it as one page.
+    pub(super) fn push(
         &mut self,
         out: &mut impl Write,
-        raw: &[u8],
-        encoding: PageEncoding,
+        payload: PagePayload<'_>,
         codec: PageCodec,
-        num_rows: usize,
-        null_count: u32,
-        min_max: PageMinMax,
     ) -> Result<(), IoError> {
-        let page = self.compress(raw, encoding, codec)?;
-        self.push_stored(out, page, num_rows, null_count, min_max)
+        let page = self.compress(payload.raw, payload.encoding, codec)?;
+        self.push_stored(
+            out,
+            page,
+            payload.num_rows,
+            payload.null_count,
+            payload.min_max,
+        )
     }
 
     fn push_stored(
@@ -491,10 +211,8 @@ impl PageSink {
             crc32: crc32fast::hash(bytes),
             num_rows: num_rows as u32,
             null_count,
-            encoding,
-            codec,
+            layout: PageLayout::Single { encoding, codec },
             min_max,
-            sub_blocks: Vec::new(),
         })
     }
 
@@ -503,7 +221,7 @@ impl PageSink {
         self.rel_offset = self
             .rel_offset
             .checked_add(entry.compressed_len)
-            .ok_or_else(|| IoError::overflow("Goose v2 stripe column exceeds 4 GiB"))?;
+            .ok_or_else(|| IoError::overflow("Goose stripe column exceeds 4 GiB"))?;
         self.total_uncompressed += u64::from(entry.uncompressed_len);
         self.total_nulls += u64::from(entry.null_count);
         self.pages.push(entry);
@@ -525,7 +243,7 @@ impl PageSink {
 }
 
 pub fn page_len(len: usize) -> Result<u32, IoError> {
-    u32::try_from(len).map_err(|_| IoError::overflow("Goose v2 page exceeds 4 GiB").into())
+    u32::try_from(len).map_err(|_| IoError::overflow("Goose page exceeds 4 GiB").into())
 }
 
 impl PageSinkSummary {
@@ -539,8 +257,6 @@ impl PageSinkSummary {
             zstd_dict: None,
             page_count: self.page_count,
             physical_type,
-            page_dict_masks: None,
-            bloom_filter: None,
         }
     }
 }
@@ -591,6 +307,10 @@ pub struct PagedColumnWriteResult {
     pub min: Option<ScalarValue>,
     pub max: Option<ScalarValue>,
     pub hll: Option<TableHll>,
+    /// Optional page-level dictionary inverted bitmap, written immediately after `page_index`.
+    pub page_dict_masks: Option<Bytes>,
+    /// Optional stripe Bloom filter, written in the stripe's trailing filter region.
+    pub bloom_filter: Option<Bytes>,
 }
 
 #[derive(Clone, Copy)]
@@ -739,47 +459,19 @@ pub fn write_paged_column(
                 write_wide_decimal_column(out, slice, *precision, *scale, nulls.as_ref(), opts)
             }
         }
-        FlatVector::UInt64 { values, .. } => write_u64_column(
-            out,
-            values.as_slice(),
-            nulls.as_ref(),
-            logical_bytes,
-            codec_choice,
-            page_rows,
-            encoding_choice,
-        ),
+        FlatVector::UInt64 { values, .. } => {
+            write_u64_column(out, values.as_slice(), nulls.as_ref(), opts)
+        }
         FlatVector::Float32 { values, .. } => {
             let widened: Vec<f64> = values.as_slice().iter().map(|&v| f64::from(v)).collect();
-            write_f64_column(
-                out,
-                &widened,
-                Some(values.as_slice()),
-                nulls.as_ref(),
-                logical_bytes,
-                codec_choice,
-                page_rows,
-                encoding_choice,
-            )
+            write_f64_column(out, &widened, Some(values.as_slice()), nulls.as_ref(), opts)
         }
-        FlatVector::Float64 { values, .. } => write_f64_column(
-            out,
-            values.as_slice(),
-            None,
-            nulls.as_ref(),
-            logical_bytes,
-            codec_choice,
-            page_rows,
-            encoding_choice,
-        ),
-        FlatVector::Boolean { values, .. } => write_bool_column(
-            out,
-            values,
-            values.len(),
-            nulls.as_ref(),
-            logical_bytes,
-            codec_choice,
-            page_rows,
-        ),
+        FlatVector::Float64 { values, .. } => {
+            write_f64_column(out, values.as_slice(), None, nulls.as_ref(), opts)
+        }
+        FlatVector::Boolean { values, .. } => {
+            write_bool_column(out, values, values.len(), nulls.as_ref(), opts)
+        }
         FlatVector::Utf8 { views, buffers, .. } => write_bytes_column(
             out,
             views.len(),
@@ -799,7 +491,7 @@ pub fn write_paged_column(
         _ => write_frame_paged_column(out, field, vector, nulls.as_ref(), opts, false),
     }?;
     if res.meta.dict.is_none() {
-        res.meta.bloom_filter = build_flat_bloom(&field.data_type, &flat, nulls.as_ref());
+        res.bloom_filter = build_flat_bloom(&field.data_type, &flat, nulls.as_ref());
     }
     Ok(res)
 }
@@ -1147,7 +839,17 @@ fn write_int_like_column(
             (chosen_enc, chosen_codec)
         };
 
-        sink.push(out, &raw, page_enc, page_codec, len, pnulls, min_max)?;
+        sink.push(
+            out,
+            PagePayload {
+                raw: &raw,
+                encoding: page_enc,
+                num_rows: len,
+                null_count: pnulls,
+                min_max,
+            },
+            page_codec,
+        )?;
     }
 
     let non_null = num_rows as u64 - sink.total_nulls;
@@ -1192,8 +894,6 @@ fn write_int_like_column(
     Ok(PagedColumnWriteResult {
         meta: PagedColumnMeta {
             dict: dict_span,
-            bloom_filter,
-            page_dict_masks,
             ..summary.meta(kind.physical_type())
         },
         uncompressed_len: summary.uncompressed_len,
@@ -1203,6 +903,8 @@ fn write_int_like_column(
         min: stripe_min.map(|v| kind.to_scalar(v)),
         max: stripe_max.map(|v| kind.to_scalar(v)),
         hll,
+        page_dict_masks,
+        bloom_filter,
     })
 }
 
@@ -1252,7 +954,17 @@ fn write_wide_decimal_column(
             }
             (PageEncoding::Plain, page_codec)
         };
-        sink.push(out, &raw, enc, codec, len, pnulls, min_max)?;
+        sink.push(
+            out,
+            PagePayload {
+                raw: &raw,
+                encoding: enc,
+                num_rows: len,
+                null_count: pnulls,
+                min_max,
+            },
+            codec,
+        )?;
     }
     let summary = sink.finish(out)?;
     let non_null = vals.len() as u64 - summary.null_count;
@@ -1269,6 +981,8 @@ fn write_wide_decimal_column(
         min: stripe_min.map(|v| ScalarValue::Decimal128(v, precision, scale)),
         max: stripe_max.map(|v| ScalarValue::Decimal128(v, precision, scale)),
         hll,
+        page_dict_masks: None,
+        bloom_filter: None,
     })
 }
 
@@ -1280,11 +994,15 @@ pub fn write_u64_column(
     out: &mut (impl Seek + Write),
     vals: &[u64],
     nulls: Option<&Bitmap>,
-    logical_bytes: u64,
-    codec_choice: CodecChoice,
-    page_rows: usize,
-    encoding_choice: EncodingChoice,
+    opts: WriteColOpts,
 ) -> Result<PagedColumnWriteResult, IoError> {
+    let WriteColOpts {
+        logical_bytes,
+        encoding_choice,
+        codec_choice,
+        page_rows,
+        ..
+    } = opts;
     let num_rows = vals.len();
     let plain = encoding_choice == EncodingChoice::Plain;
     let split = encoding_choice == EncodingChoice::ByteStreamSplit;
@@ -1343,7 +1061,17 @@ pub fn write_u64_column(
             pack_u64_lanes(&deltas, bw, &mut raw);
             (PageEncoding::ForBitPack, page_codec)
         };
-        sink.push(out, &raw, enc, codec, len, pnulls, min_max)?;
+        sink.push(
+            out,
+            PagePayload {
+                raw: &raw,
+                encoding: enc,
+                num_rows: len,
+                null_count: pnulls,
+                min_max,
+            },
+            codec,
+        )?;
     }
     let summary = sink.finish(out)?;
     let non_null = vals.len() as u64 - summary.null_count;
@@ -1358,23 +1086,25 @@ pub fn write_u64_column(
         min: stripe_min.map(ScalarValue::UInt64),
         max: stripe_max.map(ScalarValue::UInt64),
         hll,
+        page_dict_masks: None,
+        bloom_filter: None,
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Float writer takes the shared column write options plus the optional f32 slice"
-)]
 fn write_f64_column(
     out: &mut (impl Seek + Write),
     vals: &[f64],
     f32_vals: Option<&[f32]>,
     nulls: Option<&Bitmap>,
-    logical_bytes: u64,
-    codec_choice: CodecChoice,
-    page_rows: usize,
-    encoding_choice: EncodingChoice,
+    opts: WriteColOpts,
 ) -> Result<PagedColumnWriteResult, IoError> {
+    let WriteColOpts {
+        logical_bytes,
+        encoding_choice,
+        codec_choice,
+        page_rows,
+        ..
+    } = opts;
     let is_f32 = f32_vals.is_some();
     let split = encoding_choice == EncodingChoice::ByteStreamSplit;
     let try_alp = encoding_choice == EncodingChoice::Auto;
@@ -1455,7 +1185,17 @@ fn write_f64_column(
             }
             (PageEncoding::Plain, page_codec)
         };
-        sink.push(out, &raw, enc, codec, len, pnulls, min_max)?;
+        sink.push(
+            out,
+            PagePayload {
+                raw: &raw,
+                encoding: enc,
+                num_rows: len,
+                null_count: pnulls,
+                min_max,
+            },
+            codec,
+        )?;
     }
     let summary = sink.finish(out)?;
     let to_scalar = |v: f64| {
@@ -1480,6 +1220,8 @@ fn write_f64_column(
             .flatten()
             .map(to_scalar),
         hll: None,
+        page_dict_masks: None,
+        bloom_filter: None,
     })
 }
 
@@ -1488,10 +1230,14 @@ fn write_bool_column(
     values: &Bitmap,
     num_rows: usize,
     nulls: Option<&Bitmap>,
-    logical_bytes: u64,
-    codec_choice: CodecChoice,
-    page_rows: usize,
+    opts: WriteColOpts,
 ) -> Result<PagedColumnWriteResult, IoError> {
+    let WriteColOpts {
+        logical_bytes,
+        codec_choice,
+        page_rows,
+        ..
+    } = opts;
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::None);
     let mut sink = PageSink::new(out, num_rows, page_rows, zstd_level(codec_choice))?;
     let mut stripe_min: Option<bool> = None;
@@ -1537,7 +1283,17 @@ fn write_bool_column(
             }
             (PageEncoding::Plain, page_codec)
         };
-        sink.push(out, &raw, enc, codec, len, pnulls, min_max)?;
+        sink.push(
+            out,
+            PagePayload {
+                raw: &raw,
+                encoding: enc,
+                num_rows: len,
+                null_count: pnulls,
+                min_max,
+            },
+            codec,
+        )?;
     }
     let summary = sink.finish(out)?;
     Ok(PagedColumnWriteResult {
@@ -1552,6 +1308,8 @@ fn write_bool_column(
         min: stripe_min.map(ScalarValue::Boolean),
         max: stripe_max.map(ScalarValue::Boolean),
         hll: None,
+        page_dict_masks: None,
+        bloom_filter: None,
     })
 }
 
@@ -1620,6 +1378,8 @@ fn write_frame_paged_column(
         min,
         max,
         hll: None,
+        page_dict_masks: None,
+        bloom_filter: None,
     })
 }
 

@@ -14,9 +14,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+
+use crate::pruning::ADAPTIVE_BAILOUT_PROBES;
+use crate::pruning::AtomicProbeBailout;
 
 #[derive(Debug, Default)]
 struct FilterSample {
@@ -30,8 +32,7 @@ pub struct ColumnFilterFeedback {
     sample: parking_lot::Mutex<FilterSample>,
     throttled: AtomicBool,
     calls: AtomicU64,
-    dict_probes: AtomicU32,
-    dict_pruned: AtomicU32,
+    dict_bailout: AtomicProbeBailout,
 }
 
 /// Scan-scoped adaptive filter feedback shared across all morsels of one Parquet/Iceberg scan.
@@ -53,7 +54,7 @@ impl AdaptiveFilterFeedback {
     /// Dictionary-first probes of a filter column on object storage that rejected no morsel
     /// before later morsels stop issuing a separate dictionary read for it. Each probe is a
     /// synchronous GET ahead of the column chunk read.
-    pub const DICT_BAILOUT_PROBES: u32 = 16;
+    pub const DICT_BAILOUT_PROBES: u32 = ADAPTIVE_BAILOUT_PROBES as u32;
 
     pub fn new(num_columns: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -75,10 +76,7 @@ impl AdaptiveFilterFeedback {
     #[inline]
     pub fn record_dict_probe(&self, col_idx: usize, pruned: bool) {
         if let Some(c) = self.cols.get(col_idx) {
-            c.dict_probes.fetch_add(1, Ordering::Relaxed);
-            if pruned {
-                c.dict_pruned.fetch_add(1, Ordering::Relaxed);
-            }
+            c.dict_bailout.record(pruned);
         }
     }
 
@@ -87,8 +85,8 @@ impl AdaptiveFilterFeedback {
     #[inline]
     pub fn should_skip_dict_first(&self, col_idx: usize) -> bool {
         self.cols.get(col_idx).is_some_and(|c| {
-            c.dict_probes.load(Ordering::Relaxed) >= Self::DICT_BAILOUT_PROBES
-                && c.dict_pruned.load(Ordering::Relaxed) == 0
+            c.dict_bailout
+                .is_disabled(Self::DICT_BAILOUT_PROBES as usize)
         })
     }
 

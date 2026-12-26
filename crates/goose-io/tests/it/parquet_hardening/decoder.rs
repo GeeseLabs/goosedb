@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use goose_io::parquet_decoder::MorselWindow;
 use goose_io::*;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -206,7 +207,7 @@ fn test_native_decoder_plain_dict_or_inset_and_streaming_writer() {
 
 #[test]
 fn test_rle_hybrid_decoder_all_bit_widths_and_mixed_runs() {
-    use goose_io::parquet_decoder::decode_rle_hybrid_u32;
+    use goose_io::parquet_decoder::test_utils::decode_rle_hybrid_u32;
 
     // bit_width = 0
     let mut out = Vec::new();
@@ -371,14 +372,16 @@ fn test_plain_in_place_filtering_and_sparse_gather_all_types() {
         ]),
     ];
     // i * 3 - 50 in {10, 100, 190, 250} => i in {20, 50, 80, 100}
-    let (act1, cached1) = goose_io::parquet_decoder::filter_column_morsel(
+    let (act1, cached1) = goose_io::parquet_decoder::test_utils::filter_column_morsel(
         &pread,
         rg_meta,
         0,
         &DataType::Int32,
-        0,
-        total,
-        None,
+        MorselWindow {
+            start: 0,
+            rows: total,
+            active: None,
+        },
         &preds_i32,
         true,
     )
@@ -388,14 +391,16 @@ fn test_plain_in_place_filtering_and_sparse_gather_all_types() {
 
     // 2. Sparse PLAIN filter on i64 with wide-span Bloom RuntimeFilter (span > 4_194_304)
     let rf_bloom = RuntimeFilter::from_i64_keys("c_i64", &[2_000_000, 10_000_000, 34_000_000]);
-    let (act2, cached2) = goose_io::parquet_decoder::filter_column_morsel(
+    let (act2, cached2) = goose_io::parquet_decoder::test_utils::filter_column_morsel(
         &pread,
         rg_meta,
         1,
         &DataType::Int64,
-        0,
-        total,
-        Some(&act1),
+        MorselWindow {
+            start: 0,
+            rows: total,
+            active: Some(&act1),
+        },
         &[EarlyPredicate::Runtime(rf_bloom)],
         true,
     )
@@ -415,14 +420,16 @@ fn test_plain_in_place_filtering_and_sparse_gather_all_types() {
     }
 
     // 4. Sparse PLAIN filter on f32 with Cmp (keep_values=false verifies discard path)
-    let (act3, cached3) = goose_io::parquet_decoder::filter_column_morsel(
+    let (act3, cached3) = goose_io::parquet_decoder::test_utils::filter_column_morsel(
         &pread,
         rg_meta,
         2,
         &DataType::Float32,
-        0,
-        total,
-        Some(&[0, 4, 10, 200, 349]),
+        MorselWindow {
+            start: 0,
+            rows: total,
+            active: Some(&[0, 4, 10, 200, 349]),
+        },
         &[EarlyPredicate::Cmp {
             op: BinaryOp::GtEq,
             lit: ScalarValue::Float32(50.0),
@@ -436,14 +443,16 @@ fn test_plain_in_place_filtering_and_sparse_gather_all_types() {
 
     // 5. Sparse & dense PLAIN gather on f32 and nullable f64 (spanning multiple pages with skips)
     let sparse_rows = vec![1u32, 5, 250, 349];
-    let g_f32 = goose_io::parquet_decoder::gather_payload_column(
+    let g_f32 = goose_io::parquet_decoder::test_utils::gather_payload_column(
         &pread,
         rg_meta,
         2,
         &DataType::Float32,
-        0,
-        total,
-        Some(&sparse_rows),
+        MorselWindow {
+            start: 0,
+            rows: total,
+            active: Some(&sparse_rows),
+        },
     )
     .unwrap()
     .unwrap();
@@ -451,14 +460,16 @@ fn test_plain_in_place_filtering_and_sparse_gather_all_types() {
     assert_eq!(g_f32.get_scalar(2), ScalarValue::Float32(62.5));
     assert_eq!(g_f32.get_scalar(3), ScalarValue::Float32(349.0 * 0.25));
 
-    let g_f64 = goose_io::parquet_decoder::gather_payload_column(
+    let g_f64 = goose_io::parquet_decoder::test_utils::gather_payload_column(
         &pread,
         rg_meta,
         3,
         &DataType::Float64,
-        0,
-        total,
-        Some(&sparse_rows),
+        MorselWindow {
+            start: 0,
+            rows: total,
+            active: Some(&sparse_rows),
+        },
     )
     .unwrap()
     .unwrap();
@@ -468,14 +479,16 @@ fn test_plain_in_place_filtering_and_sparse_gather_all_types() {
     assert_eq!(g_f64.get_scalar(3), ScalarValue::Float64(349.0 * 1.5));
 
     // Dense sub-morsel PLAIN gather
-    let dense_i64 = goose_io::parquet_decoder::gather_payload_column(
+    let dense_i64 = goose_io::parquet_decoder::test_utils::gather_payload_column(
         &pread,
         rg_meta,
         1,
         &DataType::Int64,
-        55,
-        120,
-        None,
+        MorselWindow {
+            start: 55,
+            rows: 120,
+            active: None,
+        },
     )
     .unwrap()
     .unwrap();
@@ -550,14 +563,16 @@ fn test_giant_dict_lazy_sparse_and_mixed_dict_plain_fallback() {
             .filter(|x| x % 25 == 0)
             .collect::<Vec<_>>(),
     );
-    let (act1, cached1) = goose_io::parquet_decoder::filter_column_morsel(
+    let (act1, cached1) = goose_io::parquet_decoder::test_utils::filter_column_morsel(
         &pread,
         rg_meta,
         0,
         &DataType::Int64,
-        0,
-        n_rows,
-        None,
+        MorselWindow {
+            start: 0,
+            rows: n_rows,
+            active: None,
+        },
         &[EarlyPredicate::Runtime(rf1)],
         true,
     )
@@ -572,14 +587,16 @@ fn test_giant_dict_lazy_sparse_and_mixed_dict_plain_fallback() {
         .map(|&idx| (act1[idx] as i64 * 7) % 1500 + 10)
         .collect();
     let rf2 = RuntimeFilter::from_i64_keys("k2", &target_k2s);
-    let (act2, cached2) = goose_io::parquet_decoder::filter_column_morsel(
+    let (act2, cached2) = goose_io::parquet_decoder::test_utils::filter_column_morsel(
         &pread,
         rg_meta,
         1,
         &DataType::Int64,
-        0,
-        n_rows,
-        Some(&act1),
+        MorselWindow {
+            start: 0,
+            rows: n_rows,
+            active: Some(&act1),
+        },
         &[EarlyPredicate::Runtime(rf2)],
         true,
     )
@@ -599,14 +616,16 @@ fn test_giant_dict_lazy_sparse_and_mixed_dict_plain_fallback() {
 
     let v1 = cached1.unwrap().narrow_to(&act2, &DataType::Int64).unwrap();
     let v2 = cached2.unwrap().narrow_to(&act2, &DataType::Int64).unwrap();
-    let v3 = goose_io::parquet_decoder::gather_payload_column(
+    let v3 = goose_io::parquet_decoder::test_utils::gather_payload_column(
         &pread,
         rg_meta,
         2,
         &DataType::Int64,
-        0,
-        n_rows,
-        Some(&act2),
+        MorselWindow {
+            start: 0,
+            rows: n_rows,
+            active: Some(&act2),
+        },
     )
     .unwrap()
     .unwrap();
@@ -683,14 +702,16 @@ fn test_giant_dict_lazy_sparse_and_mixed_dict_plain_fallback() {
     }
 
     // Filter spanning both dictionary pages (low rows) and PLAIN fallback pages (high rows)
-    let (m_act, m_cached) = goose_io::parquet_decoder::filter_column_morsel(
+    let (m_act, m_cached) = goose_io::parquet_decoder::test_utils::filter_column_morsel(
         &m_pread,
         m_rg,
         0,
         &DataType::Int64,
-        0,
-        m_rows,
-        None,
+        MorselWindow {
+            start: 0,
+            rows: m_rows,
+            active: None,
+        },
         &[EarlyPredicate::InSet(vec![
             ScalarValue::Int64(5),
             ScalarValue::Int64(10),
@@ -711,25 +732,29 @@ fn test_giant_dict_lazy_sparse_and_mixed_dict_plain_fallback() {
     }
 
     // Gather payload spanning both dictionary and PLAIN fallback pages (both i64 and Utf8!)
-    let g_num = goose_io::parquet_decoder::gather_payload_column(
+    let g_num = goose_io::parquet_decoder::test_utils::gather_payload_column(
         &m_pread,
         m_rg,
         0,
         &DataType::Int64,
-        0,
-        m_rows,
-        Some(&m_act),
+        MorselWindow {
+            start: 0,
+            rows: m_rows,
+            active: Some(&m_act),
+        },
     )
     .unwrap()
     .unwrap();
-    let g_tag = goose_io::parquet_decoder::gather_payload_column(
+    let g_tag = goose_io::parquet_decoder::test_utils::gather_payload_column(
         &m_pread,
         m_rg,
         1,
         &DataType::Utf8,
-        0,
-        m_rows,
-        Some(&m_act),
+        MorselWindow {
+            start: 0,
+            rows: m_rows,
+            active: Some(&m_act),
+        },
     )
     .unwrap()
     .unwrap();
@@ -742,14 +767,16 @@ fn test_giant_dict_lazy_sparse_and_mixed_dict_plain_fallback() {
     }
 
     // Dense gather across mixed dict + PLAIN fallback
-    let g_num_all = goose_io::parquet_decoder::gather_payload_column(
+    let g_num_all = goose_io::parquet_decoder::test_utils::gather_payload_column(
         &m_pread,
         m_rg,
         0,
         &DataType::Int64,
-        0,
-        m_rows,
-        None,
+        MorselWindow {
+            start: 0,
+            rows: m_rows,
+            active: None,
+        },
     )
     .unwrap()
     .unwrap();
@@ -1185,7 +1212,7 @@ fn parquet_unsupported_types_are_rejected_only_when_referenced() {
 
 #[test]
 fn sparse_byte_dictionary_gathers_utf8_binary_and_nulls_and_checks_unused_entries() {
-    use goose_io::parquet_decoder::gather_payload_column;
+    use goose_io::parquet_decoder::test_utils::gather_payload_column;
     use parquet::basic::Compression;
     use parquet::column::writer::ColumnWriter;
     use parquet::data_type::ByteArray;
@@ -1250,8 +1277,19 @@ fn sparse_byte_dictionary_gathers_utf8_binary_and_nulls_and_checks_unused_entrie
         let file = SerializedFileReader::new(source.clone()).unwrap();
         let rg = file.metadata().row_group(0);
         let selected = [0, 1, 8, 9, 19, 27, 63, 64, 72, 575, 1022];
-        let gather =
-            |i, dt: &DataType| gather_payload_column(&source, rg, i, dt, 0, 1024, Some(&selected));
+        let gather = |i, dt: &DataType| {
+            gather_payload_column(
+                &source,
+                rg,
+                i,
+                dt,
+                MorselWindow {
+                    start: 0,
+                    rows: 1024,
+                    active: Some(&selected),
+                },
+            )
+        };
         for (col, dt) in [(0, DataType::Utf8), (1, DataType::Binary)] {
             let vector = gather(col, &dt).unwrap().unwrap();
             for (idx, &r) in selected.iter().enumerate() {

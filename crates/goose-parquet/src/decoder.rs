@@ -14,21 +14,69 @@
 
 #[macro_use]
 mod rle_bitpack;
+mod column_filter;
 mod compiled_pred;
 mod decimal;
 mod dictionary_bytes;
 pub mod fallback;
-mod filter;
+mod filter_dict;
+mod filter_plain;
 mod gather;
+mod gather_kernels;
 mod packed;
 mod page_cursor;
+mod plain;
 mod sink;
 pub(crate) mod thrift_scan;
+
+mod internal_types {
+    #[derive(Clone, Copy)]
+    pub struct PageSlice<'a> {
+        pub morsel_start: usize,
+        pub page_row_base: usize,
+        pub local_start: usize,
+        pub local_end: usize,
+        pub ov_start: usize,
+        pub ov_end: usize,
+        pub active: Option<&'a [u32]>,
+    }
+
+    impl PageSlice<'_> {
+        #[inline(always)]
+        pub(in crate::decoder) fn base_morsel_row(self) -> u32 {
+            (self.ov_start - self.morsel_start) as u32
+        }
+
+        #[inline(always)]
+        pub(in crate::decoder) fn end_morsel_row(self) -> u32 {
+            (self.ov_end - self.morsel_start) as u32
+        }
+
+        #[inline(always)]
+        pub(in crate::decoder) fn physical_row(self, morsel_row: u32) -> usize {
+            (self.morsel_start + morsel_row as usize) - self.page_row_base
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct RleStream<'a> {
+        pub data: &'a [u8],
+        pub bit_width: u8,
+        pub non_null_count: usize,
+        pub dict_len: usize,
+    }
+}
 
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod test_utils {
     pub const MAX_NATIVE_PAGE_BYTES: usize = super::MAX_NATIVE_PAGE_BYTES;
+    pub use super::MorselWindow;
+    pub use super::column_filter::filter_column_morsel;
+    pub use super::gather::gather_payload_column;
+    pub use super::internal_types::PageSlice;
+    pub use super::internal_types::RleStream;
+    pub use super::rle_bitpack::decode_rle_hybrid_u32;
 
     pub mod compiled_pred {
         pub use super::super::compiled_pred::CompiledFloat;
@@ -59,18 +107,19 @@ pub mod test_utils {
     }
 
     pub mod filter {
-        pub use super::super::filter::filter_plain_page_in_place;
-        pub use super::super::filter::filter_rle_active_with;
-        pub use super::super::filter::filter_rle_all_pass;
-        pub use super::super::filter::filter_rle_dict_dense;
-        pub use super::super::filter::filter_rle_nullable_with;
-        pub use super::super::filter::restore_packed_positions;
+        pub use super::super::filter_dict::filter_rle_active_with;
+        pub use super::super::filter_dict::filter_rle_all_pass;
+        pub use super::super::filter_dict::filter_rle_dict_dense;
+        pub use super::super::filter_dict::filter_rle_nullable_with;
+        pub use super::super::filter_dict::restore_packed_positions;
+        pub use super::super::filter_plain::filter_plain_page_in_place;
     }
 
     pub mod gather {
-        pub use super::super::gather::DecimalSink;
-        pub use super::super::gather::gather_rle_raw_decimal_page;
-        pub use super::super::gather::gather_rle_raw_dict_dense;
+        pub use super::super::gather_kernels::RawDecimalDict;
+        pub use super::super::gather_kernels::gather_rle_raw_decimal_page;
+        pub use super::super::gather_kernels::gather_rle_raw_dict_dense;
+        pub use super::super::sink::DecimalSink;
     }
 
     pub mod page_cursor {
@@ -85,19 +134,19 @@ pub mod test_utils {
     }
 
     pub mod rle_bitpack {
+        pub use super::super::plain::ParsedDataPage;
+        pub use super::super::plain::attach_nulls_if_any;
+        pub use super::super::plain::decode_plain_values;
+        pub use super::super::plain::dense_text_page;
+        pub use super::super::plain::expand_plain_with_nulls;
+        pub use super::super::plain::gather_plain_utf8;
         pub use super::super::rle_bitpack::IdBlock;
-        pub use super::super::rle_bitpack::ParsedDataPage;
         pub use super::super::rle_bitpack::append_dense_dict_ids;
-        pub use super::super::rle_bitpack::attach_nulls_if_any;
         pub use super::super::rle_bitpack::check_dict_id;
         pub use super::super::rle_bitpack::decode_def_levels_1;
         pub use super::super::rle_bitpack::decode_dict_ids;
-        pub use super::super::rle_bitpack::decode_plain_values;
         pub use super::super::rle_bitpack::decode_rle_bool_values;
         pub use super::super::rle_bitpack::decode_rle_hybrid_u32;
-        pub use super::super::rle_bitpack::dense_text_page;
-        pub use super::super::rle_bitpack::expand_plain_with_nulls;
-        pub use super::super::rle_bitpack::gather_plain_utf8;
         pub use super::super::rle_bitpack::unpack8_const;
         pub use super::super::rle_bitpack::unpack32_full;
         pub use super::super::rle_bitpack::visit_dict_range;
@@ -106,6 +155,7 @@ pub mod test_utils {
 
     pub mod sink {
         pub use super::super::sink::BufferedSink;
+        pub use super::super::sink::DecimalSink;
         pub use super::super::sink::FixedLe;
         pub use super::super::sink::TypedSink;
     }
@@ -131,98 +181,44 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use bytes::Bytes;
-use compiled_pred::CompiledFloat;
-use compiled_pred::CompiledI32;
-use compiled_pred::CompiledI64;
-use compiled_pred::CompiledPreds;
-use compiled_pred::cmp_ord;
-use compiled_pred::dict_word_is_set;
-use compiled_pred::dict_word_is_set_checked;
-use compiled_pred::eval_compiled_on_raw_dict;
-use compiled_pred::eval_inset_fast;
-use compiled_pred::rf_bitset_i32;
-use compiled_pred::rf_bitset_i64;
-pub use filter::dictionary_may_match;
-pub use filter::filter_column_morsel;
-pub use filter::filter_column_morsel_with_loader;
+pub use column_filter::dictionary_may_match;
+pub use column_filter::filter_column_morsel_with_loader;
 pub use gather::DictionaryCache;
-pub use gather::gather_payload_column;
 pub use gather::gather_payload_column_cached;
-pub use gather::gather_payload_column_with_loader;
-use goose_ir::BinaryOp;
+pub(crate) use gather::gather_payload_column_with_loader;
+pub use goose_function::predicate::EarlyPredicate;
+pub use goose_function::predicate::eval_early_predicates;
 use goose_ir::DataType;
-use goose_ir::ScalarValue;
-use goose_ir::hash::TableSet;
-use goose_ir::hash::hash_u64;
 use goose_vector::AlignedBuffer;
-use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::IoError;
-use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
-use goose_vector::SelectivityVector;
-use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
-use goose_vector::runtime_filter::BloomFilter;
-use goose_vector::runtime_filter::RuntimeFilter;
-use goose_vector::runtime_filter::RuntimeFilterKind;
-use page_cursor::ChunkPageCursor;
-use page_cursor::DictBytes;
-use page_cursor::DictMode;
-use page_cursor::DictionaryValues;
-use page_cursor::FilterDictState;
-use page_cursor::GatherDictState;
-use page_cursor::PageStep;
+use internal_types::PageSlice;
+use internal_types::RleStream;
 pub use page_cursor::PendingDict;
-use page_cursor::check_plain_fixed_len;
-use page_cursor::concat_pieces;
-use page_cursor::decode_plain_or_rle_page;
-use page_cursor::flush_typed_sink;
-use page_cursor::load_column_chunk_slice;
-use page_cursor::validate_raw_fixed_dict;
 use parquet::basic::Compression;
 use parquet::basic::Encoding;
 use parquet::basic::Type as PhysicalType;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::properties::ReaderProperties;
-use rle_bitpack::IdBlock;
-use rle_bitpack::ParsedDataPage;
-use rle_bitpack::attach_nulls_if_any;
+use plain::attach_nulls_if_any;
 use rle_bitpack::check_dict_id;
-use rle_bitpack::decode_def_levels_1;
-use rle_bitpack::decode_dict_ids;
-use rle_bitpack::decode_plain_values;
-use rle_bitpack::decode_rle_bool_values;
-pub use rle_bitpack::decode_rle_hybrid_u32;
-use rle_bitpack::expand_plain_with_nulls;
-use rle_bitpack::visit_dict_range;
-use rle_bitpack::visit_rle_sparse;
 use sink::BufferedSink;
 use sink::FixedLe;
-use sink::TypedSink;
-use thrift_scan::FastPageError;
 use thrift_scan::FastPageScanner;
 use thrift_scan::RawPageKind;
-use thrift_scan::decompress_raw_page;
-use thrift_scan::parse_raw_data_page;
-
-use crate::ChunkRangeReader;
-use crate::ColumnChunkSlice;
 
 const MAX_NATIVE_PAGE_BYTES: usize = 256 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
-pub enum EarlyPredicate {
-    IsNull,
-    IsNotNull,
-    Runtime(RuntimeFilter),
-    Cmp { op: BinaryOp, lit: ScalarValue },
-    Between { low: ScalarValue, high: ScalarValue },
-    InSet(Vec<ScalarValue>),
-    Like(String),
-    NotLike(String),
+/// Row window and optional active-row selection passed to native Parquet column decoders.
+#[derive(Clone, Copy)]
+pub struct MorselWindow<'a> {
+    pub start: usize,
+    pub rows: usize,
+    pub active: Option<&'a [u32]>,
 }
 
 pub enum CachedFilterCol {
@@ -495,7 +491,6 @@ const MAX_SCRATCH_BYTE_CAP: usize = 16 * 1024 * 1024;
 #[derive(Default)]
 struct DecoderScratch {
     rle_buf: Vec<u32>,
-    def_scratch: Vec<u32>,
     val_idx_scratch: Vec<u32>,
     dict_pass_words: Vec<u64>,
     /// Reusable high-water-mark initialized data-page decompression buffer
@@ -531,9 +526,6 @@ impl Drop for ScratchGuard {
         if s.rle_buf.capacity() > MAX_SCRATCH_U32_CAP {
             s.rle_buf = Vec::new();
         }
-        if s.def_scratch.capacity() > MAX_SCRATCH_U32_CAP {
-            s.def_scratch = Vec::new();
-        }
         if s.val_idx_scratch.capacity() > MAX_SCRATCH_U32_CAP {
             s.val_idx_scratch = Vec::new();
         }
@@ -551,10 +543,7 @@ impl Drop for ScratchGuard {
         }
         let _ = DECODER_SCRATCH.try_with(|cell| {
             if let Ok(mut b) = cell.try_borrow_mut() {
-                let bytes = (s.rle_buf.capacity()
-                    + s.def_scratch.capacity()
-                    + s.val_idx_scratch.capacity())
-                    * 4
+                let bytes = (s.rle_buf.capacity() + s.val_idx_scratch.capacity()) * 4
                     + s.dict_pass_words.capacity() * 8
                     + s.page_buf.capacity()
                     + s.plain_buf.capacity()
@@ -570,115 +559,7 @@ impl Drop for ScratchGuard {
 }
 
 // ============================================================================
-// Zero-allocation Thrift Compact PageHeader scanner & zero-bzero Snappy decoder
-// ============================================================================
-
-fn from_function_error(error: exn::Exn<goose_function::FunctionError>) -> exn::Exn<IoError> {
-    let cause = IoError::new(error.code, error.message.clone());
-    error.raise(cause)
-}
-
-pub fn eval_early_predicates(
-    preds: &[EarlyPredicate],
-    vec: &Vector,
-    initial_active: Option<&SelectivityVector>,
-) -> exn::Result<SelectivityVector, IoError> {
-    let len = vec.len();
-    if len == 0 {
-        return Ok(SelectivityVector::all(0));
-    }
-    let mut sel: Option<SelectivityVector> = initial_active.cloned();
-    if let Some(s) = &sel
-        && s.active_count() == 0
-    {
-        return Ok(SelectivityVector::empty(len));
-    }
-
-    for pred in preds {
-        let next = match pred {
-            EarlyPredicate::IsNull | EarlyPredicate::IsNotNull => {
-                let want_null = matches!(pred, EarlyPredicate::IsNull);
-                let mut bits = MutableBitmap::new();
-                for i in 0..len {
-                    bits.push(
-                        sel.as_ref().is_none_or(|s| s.is_selected(i))
-                            && vec.is_null(i) == want_null,
-                    );
-                }
-                SelectivityVector::from_bitmap(bits.freeze())
-            }
-            EarlyPredicate::Runtime(rf) => rf.eval_on_vector(vec, sel.as_ref()),
-            EarlyPredicate::Like(pattern) | EarlyPredicate::NotLike(pattern) => {
-                let input = vec
-                    .view::<goose_vector::Utf8Type>()
-                    .ok_or_else(|| IoError::type_mismatch("LIKE requires a UTF8 column"))?;
-                let result =
-                    goose_function::string::match_literal_like(input, pattern, false, sel.as_ref())
-                        .map_err(from_function_error)?;
-                let Vector::Flat(FlatVector::Boolean { values, nulls, .. }) = result else {
-                    return Err(exn::Exn::new(IoError::internal(
-                        "LIKE kernel returned a non-boolean mask",
-                    )));
-                };
-                let hits = SelectivityVector::from_bitmap(values);
-                if matches!(pred, EarlyPredicate::NotLike(_)) {
-                    // The kernel marks NULL and inactive positions invalid.
-                    let valid = nulls.map_or_else(
-                        || SelectivityVector::all(len),
-                        SelectivityVector::from_bitmap,
-                    );
-                    valid.difference(&hits)
-                } else {
-                    hits
-                }
-            }
-            EarlyPredicate::Cmp { op, lit } => {
-                let rhs = Vector::new_constant(lit.clone(), len);
-                goose_function::eval_cmp_selection_with_active(vec, *op, &rhs, sel.as_ref())
-                    .map_err(IoError::from_vector)?
-            }
-            EarlyPredicate::Between { low, high } => {
-                goose_function::eval_between_selection(vec, low, high, sel.as_ref())
-                    .map_err(IoError::from_vector)?
-            }
-            EarlyPredicate::InSet(vals) => {
-                if let Some(fast) = eval_inset_fast(vals, vec, sel.as_ref())? {
-                    fast
-                } else if vals.is_empty() {
-                    SelectivityVector::empty(len)
-                } else {
-                    let mut union_sel: Option<SelectivityVector> = None;
-                    for sv in vals {
-                        let rhs = Vector::new_constant(sv.clone(), len);
-                        let part = goose_function::eval_cmp_selection_with_active(
-                            vec,
-                            BinaryOp::Eq,
-                            &rhs,
-                            sel.as_ref(),
-                        )
-                        .map_err(IoError::from_vector)?;
-                        if part.active_count() > 0 {
-                            union_sel = Some(match union_sel {
-                                Some(u) => u.union(&part),
-                                None => part,
-                            });
-                        }
-                    }
-                    union_sel.unwrap_or_else(|| SelectivityVector::empty(len))
-                }
-            }
-        };
-        if next.active_count() == 0 {
-            return Ok(SelectivityVector::empty(len));
-        }
-        sel = Some(next);
-    }
-
-    Ok(sel.unwrap_or_else(|| SelectivityVector::all(len)))
-}
-
-// ============================================================================
-// Compiled zero-allocation typed predicates for fixed-width columns
+// Column capabilities & bounded native decode helpers
 // ============================================================================
 
 #[inline]
@@ -894,7 +775,3 @@ pub fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
     }
     seen_data
 }
-
-// ============================================================================
-// High-speed RLE / Bit-Packing Hybrid decoder, fused filter & sparse extractor
-// ============================================================================

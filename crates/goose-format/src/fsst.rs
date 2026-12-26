@@ -29,6 +29,7 @@ use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::Vector;
 
+use super::paged::PageDecodeScratch;
 use super::paged::bit_width_u64;
 use super::paged::pack_u64_lanes;
 use super::paged::unpack_u64_lanes;
@@ -499,7 +500,7 @@ impl FsstTable {
 }
 
 /// Encodes a slice of string payloads (empty slice for nulls) into an FSST page body.
-pub fn encode_utf8_fsst_rows<'a>(
+pub(crate) fn encode_utf8_fsst_rows<'a>(
     num_rows: usize,
     get_row: impl Fn(usize) -> Option<&'a [u8]>,
     fsst: &FsstTable,
@@ -565,10 +566,91 @@ fn parse_fsst_page_header(body: &[u8], num_rows: usize) -> Result<FsstPageHeader
     Ok((min_l, bw, &body[5..data_start], &body[data_start..]))
 }
 
+/// Visits `(row_idx, encoded_slice)` for every row of an FSST page in order. Returning `Ok(false)`
+/// from `on_row` stops iteration early.
+#[inline]
+fn for_each_fsst_row<'a>(
+    min_l: usize,
+    bw: u8,
+    packed_lens: &[u8],
+    comp_data: &'a [u8],
+    num_rows: usize,
+    tmp_u64: &mut Vec<u64>,
+    mut on_row: impl FnMut(usize, &'a [u8]) -> Result<bool, IoError>,
+) -> Result<(), IoError> {
+    let mut pos = 0usize;
+    if bw == 0 {
+        for i in 0..num_rows {
+            let end = pos
+                .checked_add(min_l)
+                .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
+            if end > comp_data.len() {
+                exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
+            }
+            if !on_row(i, &comp_data[pos..end])? {
+                break;
+            }
+            pos = end;
+        }
+    } else {
+        unpack_u64_lanes(packed_lens, num_rows, bw, tmp_u64);
+        for (i, &d) in tmp_u64.iter().enumerate() {
+            let comp_len = usize::try_from(d)
+                .ok()
+                .and_then(|v| v.checked_add(min_l))
+                .ok_or_else(|| IoError::data_corruption("FSST row length overflow"))?;
+            let end = pos
+                .checked_add(comp_len)
+                .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
+            if end > comp_data.len() {
+                exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
+            }
+            if !on_row(i, &comp_data[pos..end])? {
+                break;
+            }
+            pos = end;
+        }
+    }
+    Ok(())
+}
+
+/// Decodes one non-null FSST row into `slab` at `*out_pos`, validates UTF-8 when high bits are
+/// set, and pushes the inline or out-of-line `StringView` into `views`.
+#[inline]
+fn decode_fsst_view_into(
+    fsst: &FsstTable,
+    encoded: &[u8],
+    slab: &mut Vec<u8>,
+    out_pos: &mut usize,
+    views: &mut MutableBuffer<StringView>,
+) -> Result<(), IoError> {
+    let row_start = *out_pos;
+    let (row_end, non_ascii) = fsst.decode_into_padded(encoded, slab, row_start)?;
+    if (non_ascii & 0x8080_8080_8080_8080) != 0
+        && std::str::from_utf8(&slab[row_start..row_end]).is_err()
+    {
+        exn::bail!(IoError::data_corruption(
+            "Decoded FSST string is not valid UTF-8"
+        ));
+    }
+    let row_len = row_end - row_start;
+    if row_len <= StringView::INLINE_MAX {
+        views.push(StringView::new_inline(&slab[row_start..row_end]));
+    } else {
+        let offset = u32::try_from(row_start)
+            .map_err(|_| IoError::overflow("FSST string buffer offset exceeds u32"))?;
+        let sv = StringView::try_new_out_of_line(&slab[row_start..row_end], 0, offset)
+            .map_err(IoError::from_vector)?;
+        views.push(sv);
+        *out_pos = row_end;
+    }
+    Ok(())
+}
+
 /// Decodes an FSST page directly into a single contiguous slab + `FlatVector::Utf8`
 /// without per-row scratch buffers or double copies.
 #[inline(never)]
-pub fn decode_utf8_fsst_to_vector(
+pub(crate) fn decode_utf8_fsst_to_vector(
     body: &[u8],
     num_rows: usize,
     nulls: Option<Bitmap>,
@@ -580,60 +662,24 @@ pub fn decode_utf8_fsst_to_vector(
     let init_cap = comp_data.len().saturating_mul(2).saturating_add(64);
     let mut slab = vec![0u8; init_cap];
     let mut out_pos = 0usize;
-    let mut pos = 0usize;
 
-    macro_rules! decode_row {
-        ($i:expr, $comp_len:expr) => {{
-            let end = pos
-                .checked_add($comp_len)
-                .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
-            if end > comp_data.len() {
-                exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
-            }
-            if nulls.as_ref().is_some_and(|n| !n.is_set($i)) {
+    for_each_fsst_row(
+        min_l,
+        bw,
+        packed_lens,
+        comp_data,
+        num_rows,
+        tmp_u64,
+        |i, encoded| {
+            if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
                 views.push(StringView::default());
             } else {
-                let row_start = out_pos;
-                let (row_end, non_ascii) =
-                    fsst.decode_into_padded(&comp_data[pos..end], &mut slab, row_start)?;
-                if (non_ascii & 0x8080_8080_8080_8080) != 0
-                    && std::str::from_utf8(&slab[row_start..row_end]).is_err()
-                {
-                    exn::bail!(IoError::data_corruption(
-                        "Decoded FSST string is not valid UTF-8"
-                    ));
-                }
-                let row_len = row_end - row_start;
-                if row_len <= StringView::INLINE_MAX {
-                    views.push(StringView::new_inline(&slab[row_start..row_end]));
-                    out_pos = row_start;
-                } else {
-                    let offset = u32::try_from(row_start)
-                        .map_err(|_| IoError::overflow("FSST string buffer offset exceeds u32"))?;
-                    let sv = StringView::try_new_out_of_line(&slab[row_start..row_end], 0, offset)
-                        .map_err(IoError::from_vector)?;
-                    views.push(sv);
-                    out_pos = row_end;
-                }
+                decode_fsst_view_into(fsst, encoded, &mut slab, &mut out_pos, &mut views)?;
             }
-            pos = end;
-        }};
-    }
+            Ok(true)
+        },
+    )?;
 
-    if bw == 0 {
-        for i in 0..num_rows {
-            decode_row!(i, min_l);
-        }
-    } else {
-        unpack_u64_lanes(packed_lens, num_rows, bw, tmp_u64);
-        for (i, &d) in tmp_u64.iter().enumerate() {
-            let comp_len = usize::try_from(d)
-                .ok()
-                .and_then(|v| v.checked_add(min_l))
-                .ok_or_else(|| IoError::data_corruption("FSST row length overflow"))?;
-            decode_row!(i, comp_len);
-        }
-    }
     slab.truncate(out_pos);
     let buffers = if out_pos > 0 {
         Arc::new(vec![StringBuffer::Owned(Arc::new(slab))])
@@ -650,7 +696,7 @@ pub fn decode_utf8_fsst_to_vector(
 /// Decodes ONLY the rows named in sorted `active_rows` from an FSST page directly into a
 /// dense `active_rows.len()`-row `FlatVector::Utf8`.
 #[inline(never)]
-pub fn decode_utf8_fsst_selected_to_vector(
+pub(crate) fn decode_utf8_fsst_selected_to_vector(
     body: &[u8],
     num_rows: usize,
     selected_nulls: Option<Bitmap>,
@@ -672,87 +718,45 @@ pub fn decode_utf8_fsst_selected_to_vector(
             exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
         }
         for (slot, &r) in active_rows.iter().enumerate() {
-            let idx = r as usize;
-            let pos = idx * min_l;
+            let pos = (r as usize) * min_l;
             let end = pos + min_l;
             if selected_nulls.as_ref().is_some_and(|n| !n.is_set(slot)) {
                 views.push(StringView::default());
                 continue;
             }
-            let row_start = out_pos;
-            let (row_end, non_ascii) =
-                fsst.decode_into_padded(&comp_data[pos..end], &mut slab, row_start)?;
-            if (non_ascii & 0x8080_8080_8080_8080) != 0
-                && std::str::from_utf8(&slab[row_start..row_end]).is_err()
-            {
-                exn::bail!(IoError::data_corruption(
-                    "Decoded FSST string is not valid UTF-8"
-                ));
-            }
-            let row_len = row_end - row_start;
-            if row_len <= StringView::INLINE_MAX {
-                views.push(StringView::new_inline(&slab[row_start..row_end]));
-                out_pos = row_start;
-            } else {
-                let offset = u32::try_from(row_start)
-                    .map_err(|_| IoError::overflow("FSST string buffer offset exceeds u32"))?;
-                let sv = StringView::try_new_out_of_line(&slab[row_start..row_end], 0, offset)
-                    .map_err(IoError::from_vector)?;
-                views.push(sv);
-                out_pos = row_end;
-            }
+            decode_fsst_view_into(
+                fsst,
+                &comp_data[pos..end],
+                &mut slab,
+                &mut out_pos,
+                &mut views,
+            )?;
         }
     } else {
-        unpack_u64_lanes(packed_lens, num_rows, bw, tmp_u64);
-        let mut pos = 0usize;
         let mut next_slot = 0usize;
-        for (idx, &d) in tmp_u64.iter().enumerate() {
-            if next_slot >= out_rows {
-                break;
-            }
-            let comp_len = usize::try_from(d)
-                .ok()
-                .and_then(|v| v.checked_add(min_l))
-                .ok_or_else(|| IoError::data_corruption("FSST row length overflow"))?;
-            let end = pos
-                .checked_add(comp_len)
-                .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
-            if end > comp_data.len() {
-                exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
-            }
-            if active_rows[next_slot] as usize == idx {
-                let slot = next_slot;
-                next_slot += 1;
-                if selected_nulls.as_ref().is_some_and(|n| !n.is_set(slot)) {
-                    views.push(StringView::default());
-                    pos = end;
-                    continue;
+        for_each_fsst_row(
+            min_l,
+            bw,
+            packed_lens,
+            comp_data,
+            num_rows,
+            tmp_u64,
+            |idx, encoded| {
+                if next_slot >= out_rows {
+                    return Ok(false);
                 }
-                let row_start = out_pos;
-                let (row_end, non_ascii) =
-                    fsst.decode_into_padded(&comp_data[pos..end], &mut slab, row_start)?;
-                if (non_ascii & 0x8080_8080_8080_8080) != 0
-                    && std::str::from_utf8(&slab[row_start..row_end]).is_err()
-                {
-                    exn::bail!(IoError::data_corruption(
-                        "Decoded FSST string is not valid UTF-8"
-                    ));
+                if active_rows[next_slot] as usize == idx {
+                    let slot = next_slot;
+                    next_slot += 1;
+                    if selected_nulls.as_ref().is_some_and(|n| !n.is_set(slot)) {
+                        views.push(StringView::default());
+                    } else {
+                        decode_fsst_view_into(fsst, encoded, &mut slab, &mut out_pos, &mut views)?;
+                    }
                 }
-                let row_len = row_end - row_start;
-                if row_len <= StringView::INLINE_MAX {
-                    views.push(StringView::new_inline(&slab[row_start..row_end]));
-                    out_pos = row_start;
-                } else {
-                    let offset = u32::try_from(row_start)
-                        .map_err(|_| IoError::overflow("FSST string buffer offset exceeds u32"))?;
-                    let sv = StringView::try_new_out_of_line(&slab[row_start..row_end], 0, offset)
-                        .map_err(IoError::from_vector)?;
-                    views.push(sv);
-                    out_pos = row_end;
-                }
-            }
-            pos = end;
-        }
+                Ok(true)
+            },
+        )?;
     }
 
     slab.truncate(out_pos);
@@ -768,84 +772,69 @@ pub fn decode_utf8_fsst_selected_to_vector(
     }))
 }
 
+/// Borrowed inputs shared by encoded-domain FSST predicate evaluators.
+#[derive(Clone, Copy)]
+pub(crate) struct FsstPageRef<'a> {
+    pub(crate) body: &'a [u8],
+    pub(crate) num_rows: usize,
+    pub(crate) nulls: Option<&'a Bitmap>,
+    pub(crate) initial_active: Option<&'a SelectivityVector>,
+    pub(crate) fsst: &'a FsstTable,
+}
+
 /// Evaluates `col LIKE pat` or `col NOT LIKE pat` directly on an FSST page by decoding active
 /// rows into a reusable contiguous slab and running `LiteralLikeMatcher::slab_matcher` (SIMD
 /// substring pre-filter across the whole page slab) without constructing any `StringView` vector.
 #[inline(never)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Direct FSST LIKE evaluator receives explicit page metadata and reusable scratch buffers"
-)]
-pub fn eval_fsst_like_page(
-    body: &[u8],
-    num_rows: usize,
-    nulls: Option<&Bitmap>,
-    initial_active: Option<&SelectivityVector>,
-    fsst: &FsstTable,
+pub(crate) fn eval_fsst_like_page(
+    page: FsstPageRef<'_>,
     pattern: &str,
     negated: bool,
-    tmp_u64: &mut Vec<u64>,
-    slab: &mut Vec<u8>,
-    spans: &mut Vec<(usize, usize, usize)>,
+    scratch: &mut PageDecodeScratch,
 ) -> Result<SelectivityVector, IoError> {
-    let (min_l, bw, packed_lens, comp_data) = parse_fsst_page_header(body, num_rows)?;
+    let (min_l, bw, packed_lens, comp_data) = parse_fsst_page_header(page.body, page.num_rows)?;
     let init_cap = comp_data.len().saturating_mul(3).saturating_add(64);
-    if slab.len() < init_cap {
-        slab.resize(init_cap, 0);
+    if scratch.fsst_slab.len() < init_cap {
+        scratch.fsst_slab.resize(init_cap, 0);
     }
-    spans.clear();
+    scratch.fsst_spans.clear();
     let mut out_pos = 0usize;
-    let mut pos = 0usize;
 
-    macro_rules! decode_active {
-        ($i:expr, $comp_len:expr) => {{
-            let end = pos
-                .checked_add($comp_len)
-                .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
-            if end > comp_data.len() {
-                exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
-            }
-            if initial_active.is_none_or(|s| s.is_selected($i))
-                && nulls.is_none_or(|n| n.is_set($i))
+    for_each_fsst_row(
+        min_l,
+        bw,
+        packed_lens,
+        comp_data,
+        page.num_rows,
+        &mut scratch.tmp_u64,
+        |i, encoded| {
+            if page.initial_active.is_none_or(|s| s.is_selected(i))
+                && page.nulls.is_none_or(|n| n.is_set(i))
             {
                 let row_start = out_pos;
-                let (row_end, non_ascii) =
-                    fsst.decode_into_padded(&comp_data[pos..end], slab, row_start)?;
-                if (non_ascii & 0x8080_8080_8080_8080) != 0
-                    && std::str::from_utf8(&slab[row_start..row_end]).is_err()
-                {
-                    exn::bail!(IoError::data_corruption(
-                        "Decoded FSST string is not valid UTF-8"
-                    ));
-                }
-                spans.push(($i, row_start, row_end));
+                let (row_end, _) =
+                    page.fsst
+                        .decode_into_padded(encoded, &mut scratch.fsst_slab, row_start)?;
+                scratch.fsst_spans.push((i, row_start, row_end));
                 out_pos = row_end;
             }
-            pos = end;
-        }};
-    }
+            Ok(true)
+        },
+    )?;
 
-    if bw == 0 {
-        for i in 0..num_rows {
-            decode_active!(i, min_l);
-        }
-    } else {
-        unpack_u64_lanes(packed_lens, num_rows, bw, tmp_u64);
-        for (i, &d) in tmp_u64.iter().enumerate() {
-            let comp_len = usize::try_from(d)
-                .ok()
-                .and_then(|v| v.checked_add(min_l))
-                .ok_or_else(|| IoError::data_corruption("FSST row length overflow"))?;
-            decode_active!(i, comp_len);
-        }
-    }
-
-    let mut bits = MutableBitmap::new_all_unset(num_rows);
-    let mut matcher = LiteralLikeMatcher::new(pattern, spans.len());
-    let slab_str = std::str::from_utf8(&slab[..out_pos])
+    let mut bits = MutableBitmap::new_all_unset(page.num_rows);
+    let mut matcher = LiteralLikeMatcher::new(pattern, scratch.fsst_spans.len());
+    // Single whole-slab UTF-8 check plus O(1) boundary check per row: a cut inside valid UTF-8
+    // preserves row-level UTF-8 validity iff every slice endpoint is a char boundary.
+    let slab_str = std::str::from_utf8(&scratch.fsst_slab[..out_pos])
         .map_err(|_| IoError::data_corruption("Decoded FSST string is not valid UTF-8"))?;
     let mut slab_match = matcher.slab_matcher(slab_str.as_bytes());
-    for &(row_idx, start, end) in spans.iter() {
+    for &(row_idx, start, end) in &scratch.fsst_spans {
+        if !slab_str.is_char_boundary(start) || !slab_str.is_char_boundary(end) {
+            exn::bail!(IoError::data_corruption(
+                "Decoded FSST string is not valid UTF-8"
+            ));
+        }
         let text = &slab_str[start..end];
         let matched = slab_match(start, text)
             .map_err(|e| IoError::internal(format!("FSST LIKE evaluation failed: {e}")))?;
@@ -858,125 +847,74 @@ pub fn eval_fsst_like_page(
 
 /// Evaluates `col = target` directly in the FSST-encoded domain without decoding any string.
 #[inline(never)]
-pub fn eval_fsst_eq_page(
-    body: &[u8],
-    num_rows: usize,
-    nulls: Option<&Bitmap>,
-    initial_active: Option<&SelectivityVector>,
-    fsst: &FsstTable,
+pub(crate) fn eval_fsst_eq_page(
+    page: FsstPageRef<'_>,
     target: &[u8],
     tmp_u64: &mut Vec<u64>,
 ) -> Result<SelectivityVector, IoError> {
-    let (min_l, bw, packed_lens, comp) = parse_fsst_page_header(body, num_rows)?;
+    let (min_l, bw, packed_lens, comp) = parse_fsst_page_header(page.body, page.num_rows)?;
     let mut encoded_target = Vec::with_capacity(target.len());
-    fsst.encode_one(target, &mut encoded_target);
+    page.fsst.encode_one(target, &mut encoded_target);
     let tlen = encoded_target.len();
-    let mut bits = MutableBitmap::new_all_unset(num_rows);
-    let mut pos = 0usize;
-    if bw == 0 {
-        if min_l != tlen {
-            let needed = num_rows
-                .checked_mul(min_l)
-                .ok_or_else(|| IoError::data_corruption("FSST fixed-length overflow"))?;
-            if needed > comp.len() {
-                exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
-            }
-            return Ok(SelectivityVector::empty(num_rows));
+    if bw == 0 && min_l != tlen {
+        let needed = page
+            .num_rows
+            .checked_mul(min_l)
+            .ok_or_else(|| IoError::data_corruption("FSST fixed-length overflow"))?;
+        if needed > comp.len() {
+            exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
         }
-        for i in 0..num_rows {
-            let end = pos
-                .checked_add(min_l)
-                .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
-            if end > comp.len() {
-                exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
-            }
-            if initial_active.is_none_or(|s| s.is_selected(i))
-                && nulls.is_none_or(|n| n.is_set(i))
-                && &comp[pos..end] == encoded_target.as_slice()
-            {
-                bits.set(i);
-            }
-            pos = end;
-        }
-    } else {
-        unpack_u64_lanes(packed_lens, num_rows, bw, tmp_u64);
-        for (i, &d) in tmp_u64.iter().enumerate() {
-            let comp_len = usize::try_from(d)
-                .ok()
-                .and_then(|v| v.checked_add(min_l))
-                .ok_or_else(|| IoError::data_corruption("FSST row length overflow"))?;
-            let end = pos
-                .checked_add(comp_len)
-                .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
-            if end > comp.len() {
-                exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
-            }
-            if comp_len == tlen
-                && initial_active.is_none_or(|s| s.is_selected(i))
-                && nulls.is_none_or(|n| n.is_set(i))
-                && &comp[pos..end] == encoded_target.as_slice()
-            {
-                bits.set(i);
-            }
-            pos = end;
-        }
+        return Ok(SelectivityVector::empty(page.num_rows));
     }
+    let mut bits = MutableBitmap::new_all_unset(page.num_rows);
+    for_each_fsst_row(
+        min_l,
+        bw,
+        packed_lens,
+        comp,
+        page.num_rows,
+        tmp_u64,
+        |i, encoded| {
+            if encoded.len() == tlen
+                && page.initial_active.is_none_or(|s| s.is_selected(i))
+                && page.nulls.is_none_or(|n| n.is_set(i))
+                && encoded == encoded_target.as_slice()
+            {
+                bits.set(i);
+            }
+            Ok(true)
+        },
+    )?;
     Ok(SelectivityVector::from_bitmap(bits.freeze()))
 }
 
 /// Evaluates `col LIKE 'prefix%'` (literal prefix with no inner wildcards) directly on FSST
 /// streams, stopping as soon as `prefix.len()` bytes have been verified or on the first mismatch.
 #[inline(never)]
-pub fn eval_fsst_prefix_page(
-    body: &[u8],
-    num_rows: usize,
-    nulls: Option<&Bitmap>,
-    initial_active: Option<&SelectivityVector>,
-    fsst: &FsstTable,
+pub(crate) fn eval_fsst_prefix_page(
+    page: FsstPageRef<'_>,
     prefix: &[u8],
     tmp_u64: &mut Vec<u64>,
 ) -> Result<SelectivityVector, IoError> {
-    let (min_l, bw, packed_lens, comp) = parse_fsst_page_header(body, num_rows)?;
-    let mut bits = MutableBitmap::new_all_unset(num_rows);
-    let mut pos = 0usize;
-    if bw == 0 {
-        for i in 0..num_rows {
-            let end = pos
-                .checked_add(min_l)
-                .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
-            if end > comp.len() {
-                exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
-            }
-            if initial_active.is_none_or(|s| s.is_selected(i))
-                && nulls.is_none_or(|n| n.is_set(i))
-                && fsst.decoded_starts_with(&comp[pos..end], prefix)?
+    let (min_l, bw, packed_lens, comp) = parse_fsst_page_header(page.body, page.num_rows)?;
+    let mut bits = MutableBitmap::new_all_unset(page.num_rows);
+    for_each_fsst_row(
+        min_l,
+        bw,
+        packed_lens,
+        comp,
+        page.num_rows,
+        tmp_u64,
+        |i, encoded| {
+            if page.initial_active.is_none_or(|s| s.is_selected(i))
+                && page.nulls.is_none_or(|n| n.is_set(i))
+                && page.fsst.decoded_starts_with(encoded, prefix)?
             {
                 bits.set(i);
             }
-            pos = end;
-        }
-    } else {
-        unpack_u64_lanes(packed_lens, num_rows, bw, tmp_u64);
-        for (i, &d) in tmp_u64.iter().enumerate() {
-            let comp_len = usize::try_from(d)
-                .ok()
-                .and_then(|v| v.checked_add(min_l))
-                .ok_or_else(|| IoError::data_corruption("FSST row length overflow"))?;
-            let end = pos
-                .checked_add(comp_len)
-                .ok_or_else(|| IoError::data_corruption("FSST row offset overflow"))?;
-            if end > comp.len() {
-                exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
-            }
-            if initial_active.is_none_or(|s| s.is_selected(i))
-                && nulls.is_none_or(|n| n.is_set(i))
-                && fsst.decoded_starts_with(&comp[pos..end], prefix)?
-            {
-                bits.set(i);
-            }
-            pos = end;
-        }
-    }
+            Ok(true)
+        },
+    )?;
     Ok(SelectivityVector::from_bitmap(bits.freeze()))
 }
 

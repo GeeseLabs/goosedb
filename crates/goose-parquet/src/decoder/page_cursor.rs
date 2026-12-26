@@ -12,7 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use goose_ir::DataType;
+use goose_vector::BinaryViewBuilder;
+use goose_vector::IoError;
+use goose_vector::SelectivityVector;
+use goose_vector::StringViewBuilder;
+use goose_vector::Vector;
+use parquet::basic::Compression;
+use parquet::basic::Encoding;
+use parquet::file::metadata::ColumnChunkMetaData;
+use parquet::file::metadata::RowGroupMetaData;
+
+use super::PageSlice;
+use super::fixed_elem_size;
+use super::plain::ParsedDataPage;
+use super::plain::decode_plain_values;
+use super::plain::expand_plain_with_nulls;
+use super::plain::gather_plain_utf8;
+use super::rle_bitpack::decode_rle_bool_values;
+use super::sink::TypedSink;
+use super::thrift_scan::FastPageError;
+use super::thrift_scan::FastPageScanner;
+use super::thrift_scan::RawPage;
+use super::thrift_scan::RawPageKind;
+use super::thrift_scan::parse_raw_data_page;
+use crate::ColumnChunkSlice;
 
 pub enum DictBytes<'a> {
     Chunk(&'a [u8]),
@@ -89,8 +113,7 @@ impl DictionaryValues<'_> {
                 ));
             }
             // Copy the small dictionary once. Repeated IDs copy only their views.
-            let values =
-                super::rle_bitpack::gather_plain_utf8(data, offsets.len(), None, 0..offsets.len())?;
+            let values = gather_plain_utf8(data, offsets.len(), None, 0..offsets.len())?;
             return Ok(values.take_shared(ids));
         }
         let bytes = |id: u32| -> exn::Result<&[u8], IoError> {
@@ -158,7 +181,7 @@ pub(super) fn slice_page_active(
 }
 
 pub struct DataPageWindow<'a> {
-    pub raw: thrift_scan::RawPage<'a>,
+    pub raw: RawPage<'a>,
     pub page_rows: usize,
     pub page_row_base: usize,
     pub ov_start: usize,
@@ -182,14 +205,29 @@ impl<'a> DataPageWindow<'a> {
             .filter(|rows| rows.len() != (hi - lo) as usize || !rows.iter().copied().eq(lo..hi))
     }
 
+    #[inline]
+    pub(super) fn page_slice(
+        &self,
+        morsel_start: usize,
+        active: Option<&'a [u32]>,
+    ) -> PageSlice<'a> {
+        PageSlice {
+            morsel_start,
+            page_row_base: self.page_row_base,
+            local_start: self.local_start,
+            local_end: self.local_end,
+            ov_start: self.ov_start,
+            ov_end: self.ov_end,
+            active,
+        }
+    }
+
     pub(super) fn parse<'b>(
         &self,
         page_bytes: &'b [u8],
         max_def: i16,
-        scratch: &mut Vec<u32>,
     ) -> exn::Result<Option<ParsedDataPage<'b>>, IoError> {
-        let Some(parsed) = parse_raw_data_page(&self.raw.kind, page_bytes, max_def, scratch)?
-        else {
+        let Some(parsed) = parse_raw_data_page(&self.raw.kind, page_bytes, max_def)? else {
             return Ok(None);
         };
         if parsed.page_rows != self.page_rows {
@@ -437,10 +475,9 @@ pub fn decode_plain_or_rle_page(
     parsed: &ParsedDataPage<'_>,
     dt: &DataType,
     col_meta: &ColumnChunkMetaData,
-    rle_buf: &mut Vec<u32>,
 ) -> exn::Result<Vector, IoError> {
     let dense = if parsed.encoding == Encoding::RLE {
-        decode_rle_bool_values(parsed.values_buf, parsed.non_null_count, rle_buf)?
+        decode_rle_bool_values(parsed.values_buf, parsed.non_null_count)?
     } else {
         decode_plain_values(parsed.values_buf, parsed.non_null_count, dt, col_meta)?
     };

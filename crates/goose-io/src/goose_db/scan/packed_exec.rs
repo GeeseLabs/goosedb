@@ -14,8 +14,8 @@
 
 //! Stripe-level and page-level zone-map tautology certificates for `.goose` scans.
 
-use goose_format::ColumnStats;
-use goose_format::predicate::EarlyPredicate;
+use goose_function::predicate::EarlyPredicate;
+use goose_function::stats::ColumnStats;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
