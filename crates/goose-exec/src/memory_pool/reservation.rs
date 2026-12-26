@@ -111,7 +111,10 @@ impl MemoryReservation {
             return 0;
         };
         let max_q = pool.reservation_max_quantum();
-        if max_q == 0 || goose_ir::runtime::simulation_installed() {
+        if max_q == 0
+            || (goose_ir::runtime::simulation_installed()
+                && goose_ir::GlobalContext::current().simulation().is_some())
+        {
             0
         } else {
             (logical_bytes / 4).min(max_q)

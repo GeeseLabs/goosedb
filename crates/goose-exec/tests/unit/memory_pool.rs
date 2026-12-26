@@ -21,6 +21,8 @@ use goose_exec::test_utils::ext::MemoryReservationTestExt;
 use goose_exec::test_utils::memory_pool::*;
 use goose_exec::test_utils::operators::ie_join::build_r2_index;
 use goose_exec::test_utils::spill_arbiter::SpillArbiter;
+use goose_ir::runtime::SimConfig;
+use goose_ir::runtime::SimRuntime;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
 use goose_vector::VariantVectorBuilder;
@@ -433,9 +435,7 @@ fn an_unwinding_charge_gives_back_the_shared_slabs_it_acquired() {
 
     use goose_ir::runtime::FailureKind;
     use goose_ir::runtime::FaultPoint;
-    use goose_ir::runtime::SimConfig;
     use goose_ir::runtime::SimFailure;
-    use goose_ir::runtime::SimRuntime;
 
     // The fast path holds only existing slabs; the slow path also adds a new one.
     for extra in [None, Some(((2, 30), 30))] {
@@ -551,11 +551,27 @@ fn adaptive_quantum_amortizes_small_grows_preserves_ceiling_and_zeros_on_drop() 
     drop(tiny);
     assert_eq!(exact_pool.reserved_bytes(), 0);
 
-    let mut res = MemoryReservation::new(Some(Arc::clone(&pool)), "stream");
-    for _ in 0..64 {
-        res.try_grow(16 << 10).unwrap();
+    // A live simulation should disable slack only while its own context is active.
+    let simulation = goose_ir::GlobalContext::isolated()
+        .simulation(SimRuntime::new(SimConfig::new(1)))
+        .build();
+    let grow_stream = || {
+        let mut res = MemoryReservation::new(Some(Arc::clone(&pool)), "stream");
+        for _ in 0..64 {
+            res.try_grow(16 << 10).unwrap();
+        }
+        assert_eq!(res.bytes(), 1 << 20);
+        res
+    };
+    {
+        let _entered = simulation.enter();
+        let simulated = grow_stream();
+        assert_eq!(simulated.slack_bytes(), 0);
+        assert_eq!(pool.reserved_bytes(), simulated.bytes());
     }
-    assert_eq!(res.bytes(), 1 << 20);
+    assert_eq!(pool.reserved_bytes(), 0);
+    let mut res = grow_stream();
+    drop(simulation);
     assert!(res.slack_bytes() > 0 && res.slack_bytes() <= max_q);
     assert_eq!(pool.reserved_bytes(), res.bytes() + res.slack_bytes());
 
