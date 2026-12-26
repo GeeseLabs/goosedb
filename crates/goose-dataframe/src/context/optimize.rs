@@ -560,9 +560,17 @@ pub fn execute_optimize_target_with_cancel(
         .check_maintain_path(location)
         .map_err(io)?;
     // Defense-in-depth: whenever the caller holds only MAINTAIN (not full WRITE) on the target
-    // path, enforce logical rowset equivalence verification unconditionally.
+    // path or its CAS catalog pointer root, enforce logical rowset equivalence verification.
+    let catalog_write_ok = match &target.catalog {
+        Some(CatalogTableTarget::S3Cas(cas)) => creds
+            .location_policy()
+            .check_write_path(&goose_io::child_uri(&cas.warehouse, "_catalog"))
+            .is_ok(),
+        _ => true,
+    };
     let enforced_options;
-    let options = if creds.location_policy().check_write_path(location).is_err()
+    let options = if (creds.location_policy().check_write_path(location).is_err()
+        || !catalog_write_ok)
         && !options.data_config.verify_rowset_equivalence
     {
         enforced_options = {

@@ -2618,6 +2618,9 @@ impl JobManager {
             }
             checks.push(read_only);
         }
+        if control.catalog.read_session().is_read_only() && checks.contains(&false) {
+            exn::bail!(ControlError::access_denied("Workspace is read-only"));
+        }
         if let Some(spec) = &req.workspace {
             control.authorize_workspace(spec)?;
             if spec.defaults.read_only == Some(true) && checks.contains(&false) {

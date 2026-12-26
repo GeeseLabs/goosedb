@@ -87,9 +87,19 @@ impl ControlPlane {
         name: &str,
         options: &goose_dataframe::context::OptimizeOptions,
     ) -> exn::Result<goose_dataframe::context::MaintenanceCounts, ControlError> {
+        if self.jobs.options.read_only {
+            exn::bail!(ControlError::access_denied(
+                "Server is running in read-only mode; maintenance operations are disabled"
+            ));
+        }
         let _tenant = self.enter_tenant();
         let _context = self.global.enter();
         let snapshot = self.catalog_context();
+        if snapshot.catalog.read_session().is_read_only() {
+            exn::bail!(ControlError::access_denied(
+                "Session is read-only; maintenance operations are disabled"
+            ));
+        }
         let _update = snapshot.catalog_update.write();
         let _active = snapshot.cluster.begin_query();
         let table = snapshot.resolve_catalog_table(name)?;
@@ -143,7 +153,17 @@ impl ControlPlane {
         options: &goose_dataframe::context::OptimizeOptions,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> exn::Result<goose_dataframe::context::MaintenanceCounts, ControlError> {
+        if self.jobs.options.read_only {
+            exn::bail!(ControlError::access_denied(
+                "Server is running in read-only mode; maintenance operations are disabled"
+            ));
+        }
         let session = self.catalog.read_session();
+        if session.is_read_only() {
+            exn::bail!(ControlError::access_denied(
+                "Session is read-only; maintenance operations are disabled"
+            ));
+        }
         self.check_maintain_output(&session, table_name, &target.location)?;
         self.check_location(&session, &target.location, TableAccess::Maintain)?;
         self.validate_durable_output(&target.location)?;
@@ -170,8 +190,17 @@ impl ControlPlane {
         } else {
             true
         };
+        let catalog_write_ok = match &target.catalog {
+            Some(goose_io::iceberg::CatalogTableTarget::S3Cas(cas)) => target
+                .credentials
+                .location_policy()
+                .check_write_path(&goose_io::child_uri(&cas.warehouse, "_catalog"))
+                .is_ok(),
+            _ => true,
+        };
         let has_full_write = self.principal.scopes.contains("query:write")
             && default_db_write_ok
+            && catalog_write_ok
             && self
                 .check_output(&session, table_name, &target.location)
                 .is_ok()

@@ -497,7 +497,8 @@ async fn maintain_rejected_on_read_only_mount_and_read_only_server() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
 
-    // 2. Read-only server rejects OPTIMIZE even when mount is writable.
+    // 2. Read-only server rejects OPTIMIZE (both SQL job and direct optimize_table) even when mount
+    //    is writable.
     let ro_server = ControlPlane::new(ControlPlaneConfig {
         mode: "serve".into(),
         allowed_local_roots: vec![dir.clone()],
@@ -516,6 +517,95 @@ async fn maintain_rejected_on_read_only_mount_and_read_only_server() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
+    let err = ro_server
+        .optimize_table("ro_lake.t", &Default::default())
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
+
+    // 3. Workspace with `[defaults] read_only = true` rejects OPTIMIZE even on a writable mount and
+    //    writable server (both SQL job and direct execute_sql/optimize_table).
+    let ro_ws_server = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        allowed_local_roots: vec![dir.clone()],
+        ..ControlPlaneConfig::default()
+    })
+    .with_job_store(Arc::new(MemoryJobStore::new(20)), JobOptions::default())
+    .unwrap();
+    let ro_defaults_spec = WorkspaceSpec::parse(&format!(
+        "version = 1\n[defaults]\nread_only = true\n[catalogs.ro_lake]\ntype = \"directory\"\nuri = \"{}\"\nread_only = false\n",
+        wh.display()
+    ))
+    .unwrap();
+    ro_ws_server
+        .reload_workspace(None, Some(&ro_defaults_spec))
+        .unwrap();
+    let err = submit_and_wait(&ro_ws_server, "OPTIMIZE TABLE ro_lake.t")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
+    let err = ro_ws_server
+        .optimize_table("ro_lake.t", &Default::default())
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AccessDenied, "{err}");
+
+    // 4. Local-CAS / S3-CAS catalog under `m:<warehouse>` + `rw:<warehouse>/ns/tbl`: table path has
+    //    `rw:` while `_catalog` only has `m:`, so direct writes fail while OPTIMIZE succeeds
+    //    (forcing `verify_rowset_equivalence = true` via `_catalog` write check).
+    let cas_wh = dir.join("cas_wh");
+    std::fs::create_dir_all(&cas_wh).unwrap();
+    let mut seed_cas = SessionContext::new().with_location_policy(LocationPolicy::default());
+    let cas_spec = WorkspaceSpec::parse(&format!(
+        "version = 1\n[catalogs.cas]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
+        cas_wh.display()
+    ))
+    .unwrap();
+    seed_cas
+        .apply_workspace(&cas_spec, goose_io::workspace::TrustPosture::TrustedHost)
+        .unwrap();
+    seed_cas
+        .execute_etl_sql("CREATE SCHEMA IF NOT EXISTS cas.ns")
+        .unwrap();
+    seed_cas
+        .execute_etl_sql("CREATE TABLE cas.ns.items (id INT) USING ICEBERG")
+        .unwrap();
+    seed_cas
+        .execute_etl_sql("INSERT INTO cas.ns.items VALUES (1)")
+        .unwrap();
+    seed_cas
+        .execute_etl_sql("INSERT INTO cas.ns.items VALUES (2)")
+        .unwrap();
+
+    let ns_subpath = cas_wh.join("ns");
+    let table_subpath = ns_subpath.join("items");
+    let split_policy = LocationPolicy::confined(Vec::new()).with_grants(vec![
+        LocationGrant::parse(&format!("m:{}", cas_wh.display())).unwrap(),
+        LocationGrant::parse(&format!("rw:{}", ns_subpath.display())).unwrap(),
+    ]);
+    assert!(
+        split_policy
+            .check_write_path(&table_subpath.to_string_lossy())
+            .is_ok()
+    );
+    assert!(
+        split_policy
+            .check_write_path(&goose_io::child_uri(&cas_wh.to_string_lossy(), "_catalog"))
+            .is_err()
+    );
+    let mut maint_cas = SessionContext::new().with_location_policy(split_policy);
+    maint_cas
+        .apply_workspace(&cas_spec, goose_io::workspace::TrustPosture::TrustedHost)
+        .unwrap();
+    maint_cas
+        .execute_etl_sql("OPTIMIZE TABLE cas.ns.items")
+        .unwrap();
+    let insert_err = maint_cas
+        .execute_etl_sql("INSERT INTO cas.ns.items VALUES (3)")
+        .unwrap_err();
+    assert!(
+        insert_err.code == ErrorCode::AccessDenied
+            || insert_err.message.contains("outside the configured roots"),
+        "expected access denial on _catalog write, got: {insert_err}"
+    );
 
     std::fs::remove_dir_all(dir).unwrap();
 }

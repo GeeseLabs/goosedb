@@ -477,6 +477,16 @@ impl QueryPreview {
                         target,
                         options,
                     } => {
+                        if control.jobs.options.read_only {
+                            exn::bail!(ControlError::access_denied(
+                                "Server is running in read-only mode; maintenance operations are disabled"
+                            ));
+                        }
+                        if session.is_read_only() {
+                            exn::bail!(ControlError::access_denied(
+                                "Session is read-only; maintenance operations are disabled"
+                            ));
+                        }
                         let table_name = match target {
                             Some(goose_sql::ContextTarget::Name(parts)) => Some(parts.join(".")),
                             _ => None,
