@@ -512,7 +512,11 @@ impl S3CasCatalogAdapter {
                 .map(|p| p.to_string_lossy().into_owned());
             let already_has_path = detail.contains(&meta_loc)
                 || detail.contains(&label)
-                || local_path.as_deref().is_some_and(|p| detail.contains(p));
+                || local_path.as_deref().is_some_and(|p| {
+                    // File URIs use forward slashes, but the local store reports
+                    // the canonical Windows path with native separators.
+                    detail.contains(p) || (cfg!(windows) && detail.contains(&p.replace('/', "\\")))
+                });
             let prefix = if has_json_err {
                 "Failed to parse Iceberg TableMetadata"
             } else if io_not_found {
