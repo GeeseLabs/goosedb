@@ -69,6 +69,9 @@ pub(super) fn table_alias(i: Grammar<'_>) -> Parsed<'_, TableAlias> {
         .parse(i)
 }
 fn implicit(i: Grammar<'_>) -> Parsed<'_, ()> {
+    if i.at("SAMPLE") && super::query::is_scope_sample_ahead(i) {
+        return Err(nom::Err::Error(i.error("Expected alias")));
+    }
     nom::combinator::peek(name_token(NameRole::ImplicitAlias))
         .map(drop)
         .parse(i)
@@ -199,7 +202,7 @@ fn primary_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
     }
     named_relation(i)
 }
-fn table_sample(i: Grammar<'_>) -> Parsed<'_, TableSample> {
+pub(super) fn table_sample(i: Grammar<'_>) -> Parsed<'_, TableSample> {
     let method = rule! {"BERNOULLI"|"ROW"|"SYSTEM"|"BLOCK"}.map(|t| {
         if t.word("ROW") || t.word("BERNOULLI") {
             TableSampleMethod::Bernoulli
@@ -306,7 +309,7 @@ fn relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
     Ok((rest, ops.into_iter().fold(table, |table, op| op(table))))
 }
 
-fn asof(i: Grammar<'_>) -> Parsed<'_, Join> {
+pub(super) fn asof(i: Grammar<'_>) -> Parsed<'_, Join> {
     let left = || rule! {"LEFT" ~ "OUTER"?}.map(|_| true);
     let inner = rule! {"INNER"}.map(|_| false);
     let pre = rule! {#left() ~ "ASOF"}.map(|_| Some(true));
@@ -334,32 +337,43 @@ fn asof(i: Grammar<'_>) -> Parsed<'_, Join> {
     ))
 }
 fn join(i: Grammar<'_>) -> Parsed<'_, Join> {
+    join_impl(i, false)
+}
+
+pub(super) fn join_with_bare_cross(i: Grammar<'_>) -> Parsed<'_, Join> {
+    join_impl(i, true)
+}
+
+fn join_impl(i: Grammar<'_>, allow_bare_cross: bool) -> Parsed<'_, Join> {
     let left = rule! {"LEFT" ~ ("SEMI"|"ANTI"|"OUTER")?}.map(|(_, mode)| {
-        Some(match mode {
-            Some(t) if t.word("SEMI") => JoinKind::LeftSemi,
-            Some(t) if t.word("ANTI") => JoinKind::LeftAnti,
-            _ => JoinKind::LeftOuter,
-        })
+        (
+            Some(match mode {
+                Some(t) if t.word("SEMI") => JoinKind::LeftSemi,
+                Some(t) if t.word("ANTI") => JoinKind::LeftAnti,
+                _ => JoinKind::LeftOuter,
+            }),
+            false,
+        )
     });
-    let right = rule! {"RIGHT" ~ "OUTER"?}.map(|_| Some(JoinKind::RightOuter));
-    let full = rule! {"FULL" ~ "OUTER"?}.map(|_| Some(JoinKind::FullOuter));
+    let right = rule! {"RIGHT" ~ "OUTER"?}.map(|_| (Some(JoinKind::RightOuter), false));
+    let full = rule! {"FULL" ~ "OUTER"?}.map(|_| (Some(JoinKind::FullOuter), false));
     let simple = rule! {"INNER"|"CROSS"|"SEMI"|"ANTI"}.map(|t| {
         if t.word("CROSS") {
-            None
+            (None, false)
         } else if t.word("INNER") {
-            Some(JoinKind::Inner)
+            (Some(JoinKind::Inner), false)
         } else if t.word("SEMI") {
-            Some(JoinKind::LeftSemi)
+            (Some(JoinKind::LeftSemi), false)
         } else {
-            Some(JoinKind::LeftAnti)
+            (Some(JoinKind::LeftAnti), false)
         }
     });
-    let plain = rule! {&"JOIN"}.map(|_| Some(JoinKind::Inner));
+    let plain = rule! {&"JOIN"}.map(|_| (Some(JoinKind::Inner), true));
     let kind = rule! {#left | #right | #full | #simple | #plain};
     let on = rule! {"ON" ~ ^#expr}.map(|(_, v)| JoinConstraint::On(v));
     let using = rule! {"USING" ~ ^"(" ~ ^#comma1(name,true) ~ ^")"}
         .map(|(_, _, v, _)| JoinConstraint::Using(v));
-    let (rest, (natural, kind, _, relation)) =
+    let (rest, (natural, (kind, is_plain), _, relation)) =
         rule! {"NATURAL"? ~ #kind ~ ^"JOIN" ~ ^#relation}.parse(i)?;
     let (rest, constraint) = if natural.is_some() {
         (rest, Some(JoinConstraint::Natural))
@@ -374,6 +388,7 @@ fn join(i: Grammar<'_>) -> Parsed<'_, Join> {
             ));
         }
         (Some(kind), Some(constraint)) => JoinOperator::Regular { kind, constraint },
+        (Some(_), None) if allow_bare_cross && is_plain => JoinOperator::Cross,
         (Some(_), None) => {
             return Err(nom::Err::Failure(rest.error("JOIN requires ON or USING")));
         }
@@ -397,6 +412,12 @@ pub(super) fn single(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
 
 pub(super) fn joined(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
     rule! {#relation ~ (#asof | #join)*}
+        .map(|(relation, joins)| TableWithJoins { relation, joins })
+        .parse(i)
+}
+
+pub(super) fn scope_joined(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
+    rule! {#relation ~ (#asof | #join_with_bare_cross)*}
         .map(|(relation, joins)| TableWithJoins { relation, joins })
         .parse(i)
 }

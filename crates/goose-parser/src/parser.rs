@@ -187,6 +187,9 @@ fn name_token<'a>(role: NameRole) -> impl Fn(Grammar<'a>) -> Parsed<'a, Token<'a
                     "REPEATABLE",
                     "WITHIN",
                     "END",
+                    "AGGREGATE",
+                    "SUMMARIZE",
+                    "INSERT",
                 ],
             };
             !shared.iter().chain(specific).any(|w| t.word(w))

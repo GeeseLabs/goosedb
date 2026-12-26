@@ -285,6 +285,8 @@ pub(super) fn clause_list<'a, T>(
                 ")",
                 ";",
                 "FROM",
+                "SELECT",
+                "DISTINCT",
                 "WHERE",
                 "GROUP",
                 "HAVING",

@@ -24,4 +24,5 @@ mod binder {
     mod join;
     mod sample;
     mod scope;
+    mod scope_pipeline;
 }

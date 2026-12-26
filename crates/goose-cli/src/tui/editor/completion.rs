@@ -36,6 +36,7 @@ use crate::repl::complete::command_requires_arg;
 use crate::repl::complete::complete_sql;
 use crate::repl::complete::completion_scope;
 use crate::repl::complete::is_path_completion_context;
+use crate::repl::complete::should_auto_trigger_scope_completion;
 use crate::tui::theme::Theme;
 use crate::tui::theme::truncate_ellipsis;
 
@@ -110,7 +111,8 @@ impl SqlEditor {
                 || trimmed == "\\"
                 || (trimmed.starts_with(['.', '\\']) && typed == ' '));
         let is_qualifier_dot = typed == '.' && self.cursor_col >= 2;
-        if starts_meta || is_qualifier_dot {
+        let is_scope_clause = typed == ' ' && should_auto_trigger_scope_completion(before);
+        if starts_meta || is_qualifier_dot || is_scope_clause {
             self.trigger_completion(catalog);
         }
     }

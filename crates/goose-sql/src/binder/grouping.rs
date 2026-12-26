@@ -55,6 +55,13 @@ pub(super) struct Grouping {
 }
 
 impl Grouping {
+    pub(super) fn simple(exprs: Vec<Expr>) -> Self {
+        Self {
+            exprs,
+            extended: None,
+        }
+    }
+
     pub(super) fn is_extended(&self) -> bool {
         self.extended.is_some()
     }

@@ -1,0 +1,30 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Filter: (a > 1)
+│ facts: not_null=[a], bounds={a: [2, 9223372036854775807]}
+└─ Project: [b, a]
+   └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Project: [b, a]
+│ facts: not_null=[a], bounds={a: [2, 9223372036854775807]}
+└─ Filter: (a > 1)
+   │ facts: not_null=[a], bounds={a: [2, 9223372036854775807]}
+   └─ TableScan: t projection=[*], filters=[(a > 1)]
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+Project: [b, a]
+│ facts: not_null=[a], bounds={a: [2, 9223372036854775807]}
+└─ Filter: (a > 1)
+   │ facts: not_null=[a], bounds={a: [2, 9223372036854775807]}
+   └─ TableScan: t projection=[a, b], filters=[(a > 1)]
+
+== Final Logical Plan == [verify: ok]
+Project: [b, a]
+│ facts: not_null=[a], bounds={a: [2, 9223372036854775807]}
+└─ Filter: (a > 1)
+   │ facts: not_null=[a], bounds={a: [2, 9223372036854775807]}
+   └─ TableScan: t projection=[a, b], filters=[(a > 1)]
