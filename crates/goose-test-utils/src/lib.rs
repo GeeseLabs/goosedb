@@ -26,27 +26,20 @@ pub mod fuzz;
 pub mod oracle;
 pub mod slt;
 pub mod sql_fixture;
-mod test_dir;
 
 pub use comparison::Comparison;
 pub use comparison::ResultPolicy;
 pub use data_gen::TpchPaths;
-pub use data_gen::customer_schema;
-pub use data_gen::generate_customer_batches;
-pub use data_gen::generate_lineitem_batches;
-pub use data_gen::generate_orders_batches;
 pub use data_gen::lineitem_schema;
-pub use data_gen::orders_schema;
 pub use data_gen::register_tpch_memory;
 pub use data_gen::write_tpch_parquet_and_iceberg;
 pub use error::TestUtilError;
 pub use fault::FailAfterNBytes;
-pub use fault::ReadFault;
 pub use fault::TruncatingReader;
 pub use fault::tight_memory_pool;
+pub use fixtures::TestDir;
 pub use oracle::eval_oracle;
 pub use oracle::eval_oracle_expr;
-pub use slt::run_slt_file;
 pub use slt::run_slt_str;
 
 #[cfg(feature = "test-utils")]

@@ -33,10 +33,10 @@ use goose_ir::Schema;
 use goose_test_utils::fixtures::SplitMixRng;
 use goose_vector::RowVector;
 use goose_vector::Vector;
-use serde::Deserialize;
-use serde::Serialize;
 
 use super::WorkloadDef;
+use super::dataset::load_matching_manifest;
+use super::dataset::save_manifest;
 use crate::BenchError;
 
 const BLINDSPOT_MANIFEST_VERSION: u32 = 1;
@@ -44,15 +44,6 @@ const BLINDSPOT_MANIFEST_VERSION: u32 = 1;
 const BASE_TS_MICROS: i64 = 1_735_689_600_000_000;
 const MICROS_PER_SEC: i64 = 1_000_000;
 const MICROS_PER_DAY: i64 = 86_400 * MICROS_PER_SEC;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct BlindspotManifest {
-    version: u32,
-    seed: u64,
-    rows: usize,
-    row_group_size: usize,
-    total_bytes: u64,
-}
 
 #[derive(Debug, Clone)]
 pub struct BlindspotDataset {
@@ -132,21 +123,23 @@ pub fn generate_or_load_blindspot_dataset(
     let trades_parquet = sub.join("trades.parquet");
     let range_windows_parquet = sub.join("range_windows.parquet");
     let manifest_path = sub.join("blindspot_manifest.json");
+    let files = [
+        skew_events_parquet.as_path(),
+        skew_dim_parquet.as_path(),
+        skew_dim_dup_parquet.as_path(),
+        quotes_parquet.as_path(),
+        trades_parquet.as_path(),
+        range_windows_parquet.as_path(),
+    ];
 
-    if manifest_path.exists()
-        && skew_events_parquet.exists()
-        && skew_dim_parquet.exists()
-        && skew_dim_dup_parquet.exists()
-        && quotes_parquet.exists()
-        && trades_parquet.exists()
-        && range_windows_parquet.exists()
-        && let Ok(raw) = std::fs::read_to_string(&manifest_path)
-        && let Ok(m) = serde_json::from_str::<BlindspotManifest>(&raw)
-        && m.version == BLINDSPOT_MANIFEST_VERSION
-        && m.seed == seed
-        && m.rows == rows
-        && m.row_group_size == row_group_size
-    {
+    if let Some(total_bytes) = load_matching_manifest(
+        &manifest_path,
+        &files,
+        BLINDSPOT_MANIFEST_VERSION,
+        seed,
+        rows,
+        row_group_size,
+    ) {
         return Ok(BlindspotDataset {
             skew_events_parquet,
             skew_dim_parquet,
@@ -154,7 +147,7 @@ pub fn generate_or_load_blindspot_dataset(
             quotes_parquet,
             trades_parquet,
             range_windows_parquet,
-            total_bytes: m.total_bytes,
+            total_bytes,
             cache_reused: true,
         });
     }
@@ -508,34 +501,14 @@ pub fn generate_or_load_blindspot_dataset(
     )
     .map_err(BenchError::from_io)?;
 
-    let mut total_bytes = 0u64;
-    for p in [
-        &skew_events_parquet,
-        &skew_dim_parquet,
-        &skew_dim_dup_parquet,
-        &quotes_parquet,
-        &trades_parquet,
-        &range_windows_parquet,
-    ] {
-        total_bytes = total_bytes.saturating_add(
-            std::fs::metadata(p)
-                .map_err(|e| BenchError::internal(format!("Metadata error {}: {e}", p.display())))?
-                .len(),
-        );
-    }
-
-    let manifest = BlindspotManifest {
-        version: BLINDSPOT_MANIFEST_VERSION,
+    let total_bytes = save_manifest(
+        &manifest_path,
+        &files,
+        BLINDSPOT_MANIFEST_VERSION,
         seed,
         rows,
         row_group_size,
-        total_bytes,
-    };
-    let manifest_json = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| BenchError::internal(format!("Manifest encode error: {e}")))?;
-    std::fs::write(&manifest_path, manifest_json).map_err(|e| {
-        BenchError::internal(format!("Failed to write {}: {e}", manifest_path.display()))
-    })?;
+    )?;
 
     Ok(BlindspotDataset {
         skew_events_parquet,

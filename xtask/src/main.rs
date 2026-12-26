@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod bench_diff;
-mod policy;
-mod workspace;
-
 use std::collections::BTreeSet;
 use std::env;
 use std::process::Command;
 use std::process::ExitCode;
+
+use x::bench_diff;
+use x::policy;
+use x::workspace;
 
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
     eprintln!("> {program} {}", args.join(" "));
@@ -71,35 +71,6 @@ fn lint(fix: bool) -> Result<(), String> {
     policy::check()
 }
 
-// Cargo calls every external harness a test target. The it suites and the
-// standalone storage, protocol and execution matrices exercise integration.
-fn external_test_layer(name: &str) -> &'static str {
-    match name {
-        "unit" => "unit",
-        "it"
-        | "asof_join"
-        | "bench_suite_tests"
-        | "distributed_parity_tests"
-        | "goose_db_corrupt_adversarial"
-        | "goose_scan_ceiling"
-        | "iceberg_dml"
-        | "iceberg_dml_optimize_retry"
-        | "iceberg_merge_dml"
-        | "iceberg_time_travel_clone"
-        | "iceberg_update_dml"
-        | "o2_pruning_matrix"
-        | "opendal_client"
-        | "optimization_toggle_differential"
-        | "optimizer_and_cte_tests"
-        | "physical_differential"
-        | "recursive_cte"
-        | "scale_longtail_invariants"
-        | "spill_oracle"
-        | "sql_differential_correctness" => "integration",
-        _ => "behavior",
-    }
-}
-
 fn test_layer(layer: &str, args: &[&str]) -> Result<(), String> {
     let mut cmd = vec!["test", "--workspace"];
     match layer {
@@ -121,7 +92,7 @@ fn test_layer(layer: &str, args: &[&str]) -> Result<(), String> {
             Some("example") if layer == "unit" => {
                 targets.insert(["--example", target.name.as_str()]);
             }
-            Some("test") if external_test_layer(&target.name) == layer => {
+            Some("test") if workspace::external_test_layer(&target.name) == layer => {
                 targets.insert(["--test", target.name.as_str()]);
             }
             _ => {}
@@ -210,22 +181,6 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn external_harnesses_belong_to_one_layer() {
-        for (target, expected) in [
-            ("unit", "unit"),
-            ("it", "integration"),
-            ("bench_suite_tests", "integration"),
-            ("behavior", "behavior"),
-            ("custom_contract", "behavior"),
-        ] {
-            assert_eq!(super::external_test_layer(target), expected, "{target}");
         }
     }
 }

@@ -109,12 +109,8 @@ fn sweep(
 ) {
     let start = results.len();
     for &regime in regimes {
-        let (name, limit) = match regime {
-            PoolRegime::Tight(n) => ("tight", n),
-            PoolRegime::Medium(n) => ("medium", n),
-            PoolRegime::Ample(n) => ("ample", n),
-            PoolRegime::Unbounded => ("unbounded", usize::MAX),
-        };
+        let name = regime.label();
+        let limit = regime.limit_bytes();
         let mut times = Vec::with_capacity(samples);
         let mut baseline = None;
         for _ in 0..samples {
@@ -138,8 +134,7 @@ fn sweep(
             format!("{name}_{}m", limit / MIB)
         };
         work.regime.push_str(shape);
-        times.sort_unstable_by(f64::total_cmp);
-        let seconds = (times[(samples - 1) / 2] + times[samples / 2]) / 2.0;
+        let seconds = crate::stats::median_f64(&times);
         results.push(PrimitiveMeasurement {
             median_ms: seconds * 1000.0,
             rows_per_sec: work.input_rows as f64 / seconds,

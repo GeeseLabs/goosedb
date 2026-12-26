@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "../../../goose-test-utils/src/test_dir.rs"]
-mod test_dir;
-
 use std::sync::Arc;
 
 use goose_ir::DataType;
@@ -22,9 +19,9 @@ use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::parse_date32;
+pub use goose_test_utils::fixtures::TestDir;
 use goose_vector::RowVector;
 use goose_vector::Vector;
-pub use test_dir::TestDir;
 
 pub fn sample_batch(
     start_id: i64,

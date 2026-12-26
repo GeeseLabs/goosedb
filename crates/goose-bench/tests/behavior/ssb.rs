@@ -15,6 +15,7 @@
 use std::process::Command;
 
 use goose_bench::ssb::shard_row_range;
+use goose_test_utils::fixtures::TestDir;
 
 #[test]
 fn shard_ranges_cover_the_rows_once() {
@@ -35,15 +36,13 @@ fn shard_ranges_cover_the_rows_once() {
 
 #[test]
 fn interrupted_generation_is_not_reused() {
-    let dir = std::env::temp_dir().join(format!("goose-ssb-marker-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join(".ssb-incomplete"), "").unwrap();
+    let dir = TestDir::new("ssb-marker");
+    std::fs::write(dir.path().join(".ssb-incomplete"), "").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_ssb"))
         .args(["--gen-only", "--sf", "1", "--data-dir"])
-        .arg(&dir)
+        .arg(dir.path())
         .output()
         .unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("is incomplete"), "{stderr}");

@@ -19,6 +19,8 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::panic::resume_unwind;
 
+use goose_ir::runtime::SplitMix64;
+
 /// Largest mutated input; keeps one smoke case cheap even after repeated insertions.
 pub const MAX_INPUT_BYTES: usize = 1 << 16;
 /// Little-endian words that commonly sit on length, offset, and sign boundaries.
@@ -37,20 +39,18 @@ const BOUNDARY_BYTES: [u8; 6] = [0, 1, 0x7F, 0x80, 0xFE, 0xFF];
 
 /// SplitMix64-driven mutator. The same seed always yields the same sequence of inputs.
 pub struct Mutator {
-    state: u64,
+    rng: SplitMix64,
 }
 
 impl Mutator {
     pub fn new(seed: u64) -> Self {
-        Self { state: seed }
+        Self {
+            rng: SplitMix64::new(seed),
+        }
     }
 
     pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        self.rng.next_u64()
     }
 
     /// Returns a value in `0..n`, or `0` when `n == 0`.

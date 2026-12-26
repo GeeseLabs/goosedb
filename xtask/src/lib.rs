@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// Half-open row range for a zero-based shard.
-pub fn shard_row_range(shard: usize, shards: usize, rows: usize) -> (usize, usize) {
-    let partition = |i| ((i as u128 * rows as u128) / shards as u128) as usize;
-    (partition(shard), partition(shard + 1))
-}
+//! Workspace verification, benchmark differential gating, and policy checks for `cargo x`.
+
+pub mod bench_diff;
+pub mod policy;
+pub mod workspace;

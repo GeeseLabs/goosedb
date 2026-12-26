@@ -58,3 +58,32 @@ pub fn metadata() -> Result<Metadata, String> {
     }
     serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())
 }
+
+// Cargo calls every external harness a test target. The it suites and the
+// standalone storage, protocol and execution matrices exercise integration.
+pub fn external_test_layer(name: &str) -> &'static str {
+    match name {
+        "unit" => "unit",
+        "it"
+        | "asof_join"
+        | "bench_suite_tests"
+        | "distributed_parity_tests"
+        | "goose_db_corrupt_adversarial"
+        | "goose_scan_ceiling"
+        | "iceberg_dml"
+        | "iceberg_dml_optimize_retry"
+        | "iceberg_merge_dml"
+        | "iceberg_time_travel_clone"
+        | "iceberg_update_dml"
+        | "o2_pruning_matrix"
+        | "opendal_client"
+        | "optimization_toggle_differential"
+        | "optimizer_and_cte_tests"
+        | "physical_differential"
+        | "recursive_cte"
+        | "scale_longtail_invariants"
+        | "spill_oracle"
+        | "sql_differential_correctness" => "integration",
+        _ => "behavior",
+    }
+}

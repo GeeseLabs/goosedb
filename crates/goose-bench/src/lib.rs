@@ -18,15 +18,12 @@
 pub mod adaptive;
 pub mod primitives_exec;
 pub mod primitives_sv;
+pub mod ssb;
+pub mod stats;
 pub mod suite;
 
-// Share the binary's partitioning function without linking the dataset generator.
-#[cfg(feature = "test-utils")]
-#[doc(hidden)]
-#[path = "bin/ssb/shard.rs"]
-pub mod ssb;
-
 use std::fmt;
+use std::path::Path;
 
 use exn::Exn;
 use goose_dataframe::DataFrameError;
@@ -34,6 +31,7 @@ use goose_io::IoError;
 use goose_ir::ErrorCode;
 use goose_test_utils::TestUtilError;
 use goose_vector::VectorError;
+use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchError {
@@ -112,4 +110,20 @@ where
     let raw = next_arg(args, i, flag)?;
     raw.parse::<T>()
         .map_err(|e| BenchError::internal(format!("Invalid {flag}: {e}")).into())
+}
+
+/// Serializes `value` as pretty JSON to `path`, creating non-empty parent directories first.
+pub fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> exn::Result<(), BenchError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            BenchError::internal(format!("Failed to create {}: {e}", parent.display()))
+        })?;
+    }
+    let body = serde_json::to_string_pretty(value)
+        .map_err(|e| BenchError::internal(format!("Failed to serialize JSON: {e}")))?;
+    std::fs::write(path, body)
+        .map_err(|e| BenchError::internal(format!("Failed to write {}: {e}", path.display())))?;
+    Ok(())
 }

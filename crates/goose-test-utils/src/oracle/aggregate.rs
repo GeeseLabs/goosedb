@@ -22,7 +22,8 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::VariantBuilderExt;
 
-use super::eval_expr;
+use super::compare_order_keys;
+use super::expr::eval_expr;
 use crate::TestUtilError;
 
 pub(super) fn eval_oracle_agg(
@@ -61,25 +62,7 @@ pub(super) fn eval_oracle_agg(
         input.push((keys, r));
     }
     if !order_by.is_empty() {
-        input.sort_by(|(a, _), (b, _)| {
-            for ((a, b), order) in a.iter().zip(b).zip(order_by) {
-                let cmp = if a.is_null() || b.is_null() {
-                    if order.nulls_first {
-                        b.is_null().cmp(&a.is_null())
-                    } else {
-                        a.is_null().cmp(&b.is_null())
-                    }
-                } else if order.asc {
-                    a.cmp(b)
-                } else {
-                    b.cmp(a)
-                };
-                if !cmp.is_eq() {
-                    return cmp;
-                }
-            }
-            std::cmp::Ordering::Equal
-        });
+        input.sort_by(|(a, _), (b, _)| compare_order_keys(a, b, order_by));
     }
     for (_, r) in input {
         selected += 1;
@@ -103,7 +86,20 @@ pub(super) fn eval_oracle_agg(
     }
     if *distinct {
         let mut seen = HashSet::new();
-        vals.retain(|v| seen.insert(v.clone()));
+        if extras.is_empty() {
+            vals.retain(|v| seen.insert((v.clone(), None)));
+        } else {
+            let mut kept_vals = Vec::with_capacity(vals.len());
+            let mut kept_extras = Vec::with_capacity(extras.len());
+            for (v, e) in vals.into_iter().zip(extras) {
+                if seen.insert((v.clone(), Some(e.clone()))) {
+                    kept_vals.push(v);
+                    kept_extras.push(e);
+                }
+            }
+            vals = kept_vals;
+            extras = kept_extras;
+        }
     }
     let out_dt = expr.data_type(schema).map_err(TestUtilError::from_ir)?;
     match func {

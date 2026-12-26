@@ -18,14 +18,13 @@ pub mod mock_rest;
 pub mod mock_s3;
 pub mod orders;
 pub mod sales;
-#[path = "../../../goose-test-utils/src/test_dir.rs"]
-pub mod test_dir;
 pub mod worker_proxy;
 
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_exec::ExecutionConfig;
 use goose_exec::distributed::WorkerNode;
+pub use goose_test_utils::fixtures as test_dir;
 
 pub use crate::parquet_fixture::make_batch as row_batch;
 use crate::worker_fixture::local_worker;

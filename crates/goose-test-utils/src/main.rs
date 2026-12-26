@@ -20,13 +20,11 @@
 //! Each passing run prints one report line. The first failure prints a structured
 //! report with the replay command and exits with status 1.
 
-mod runner;
-
 use std::process::ExitCode;
 
 use goose_ir::GlobalContext;
-use runner::options;
-use runner::run;
+use goose_test_utils::dst::runner::options;
+use goose_test_utils::dst::runner::run;
 
 fn main() -> ExitCode {
     let host = GlobalContext::current();
