@@ -28,6 +28,7 @@ use goose_io::iceberg::DmlStagingMetadata;
 use goose_io::iceberg::IcebergDmlRequest;
 use goose_io::iceberg::commit_iceberg_dml_catalog;
 use goose_io::iceberg::commit_iceberg_dml_location;
+use goose_io::iceberg::is_retryable_physical_replace_conflict;
 use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
 use goose_io::iceberg::stage_dml_batches_with_row_ids;
 use goose_io::mounts::MountKind;
@@ -54,6 +55,13 @@ use super::SqlOutput;
 use super::ddl_status_output;
 use super::optimize::OptimizeLocation;
 use crate::DataFrameError;
+
+const MAX_PHYSICAL_REPLACE_RETRIES: usize = 3;
+
+enum DmlAttempt {
+    Done(Box<DmlOutcome>),
+    RetryPhysicalReplace(exn::Exn<DataFrameError>),
+}
 
 /// Resolved writable Iceberg table target for row-level DML statements.
 #[derive(Clone, Debug)]
@@ -573,10 +581,77 @@ impl SessionContext {
     /// Executes a bound `DELETE` or `UPDATE` (or its `EXPLAIN`) honoring `self.cancel_flag`
     /// without mutating existing catalog registrations; callers commit-refresh their own catalog
     /// when `outcome.committed` is true.
+    ///
+    /// When an intervening pure-physical `replace` (`OPTIMIZE`) compacts a targeted data file
+    /// between the locator scan and commit, transparently refreshes the target snapshot and
+    /// retries up to [`MAX_PHYSICAL_REPLACE_RETRIES`] times. Intervening data mutations never
+    /// trigger a blind retry.
     pub fn execute_dml_outcome(
         &mut self,
         req: DmlExecutionRequest,
     ) -> exn::Result<DmlOutcome, DataFrameError> {
+        let DmlExecutionRequest {
+            kind,
+            table,
+            file_col,
+            pos_col,
+            row_id_col,
+            plan,
+            explain,
+        } = req;
+        let max_attempts = if explain.is_some() {
+            1
+        } else {
+            MAX_PHYSICAL_REPLACE_RETRIES + 1
+        };
+        let mut plan = Some(plan);
+        for attempt in 0..max_attempts {
+            if self
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                exn::bail!(DataFrameError::new(
+                    goose_ir::ErrorCode::Cancelled,
+                    format!("{} cancelled", kind.op_upper())
+                ));
+            }
+            if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
+                exn::bail!(DataFrameError::new(
+                    goose_ir::ErrorCode::Timeout,
+                    format!("{} timed out", kind.op_upper())
+                ));
+            }
+            let attempt_plan = if attempt + 1 < max_attempts {
+                plan.as_ref().expect("plan available for retry").clone()
+            } else {
+                plan.take().expect("plan available for final attempt")
+            };
+            let attempt_req = DmlExecutionRequest {
+                kind,
+                table: table.clone(),
+                file_col: file_col.clone(),
+                pos_col: pos_col.clone(),
+                row_id_col: row_id_col.clone(),
+                plan: attempt_plan,
+                explain,
+            };
+            match self.execute_dml_outcome_once(attempt_req)? {
+                DmlAttempt::Done(outcome) => return Ok(*outcome),
+                DmlAttempt::RetryPhysicalReplace(err) => {
+                    if attempt + 1 == max_attempts {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    }
+
+    fn execute_dml_outcome_once(
+        &mut self,
+        req: DmlExecutionRequest,
+    ) -> exn::Result<DmlAttempt, DataFrameError> {
         let DmlExecutionRequest {
             kind,
             table,
@@ -617,39 +692,24 @@ impl SessionContext {
         let resolved_meta = live_src.metadata_location().map(str::to_owned);
 
         if !is_explain && kind != DmlKind::Merge && base_snapshot_id.is_none() {
-            return Ok(DmlOutcome {
+            return Ok(DmlAttempt::Done(Box::new(DmlOutcome {
                 output: ddl_status_output(&format!("{past} 0 rows"))?,
                 target,
                 affected_rows: 0,
                 committed: false,
-            });
+            })));
         }
 
         let staging_meta = if !is_explain && matches!(kind, DmlKind::Update | DmlKind::Merge) {
-            let meta = match target.catalog.clone() {
-                Some(catalog_target) => DmlStagingMetadata::load_catalog(
-                    &target.location,
-                    catalog_target,
-                    &target.credentials,
-                    &self.write_origin,
-                )
-                .map_err(DataFrameError::from_io)?,
-                None => DmlStagingMetadata::load_location(
+            Some(
+                DmlStagingMetadata::from_table_source(
+                    &live_src,
                     &target.location,
                     &target.credentials,
                     &self.write_origin,
                 )
                 .map_err(DataFrameError::from_io)?,
-            };
-            if meta.current_snapshot_id() != base_snapshot_id {
-                exn::bail!(DataFrameError::new(
-                    goose_ir::ErrorCode::CasConflict,
-                    format!(
-                        "Target table '{table}' changed concurrently before {op}; retry statement"
-                    )
-                ));
-            }
-            Some(meta)
+            )
         } else {
             None
         };
@@ -758,12 +818,12 @@ impl SessionContext {
             }
             .explain(opts.verbose, opts.format)?;
             drop(guard);
-            return Ok(DmlOutcome {
+            return Ok(DmlAttempt::Done(Box::new(DmlOutcome {
                 output: SqlOutput::Explain(plan_text),
                 target,
                 affected_rows: 0,
                 committed: false,
-            });
+            })));
         }
 
         let (batches, _profile) = PlannedQuery {
@@ -925,22 +985,22 @@ impl SessionContext {
         }
 
         if deleted_positions.is_empty() && staged_batches.is_empty() {
-            return Ok(DmlOutcome {
+            return Ok(DmlAttempt::Done(Box::new(DmlOutcome {
                 output: ddl_status_output(&format!("{past} 0 rows"))?,
                 target,
                 affected_rows: 0,
                 committed: false,
-            });
+            })));
         }
         let Some(base_snapshot_id) = base_snapshot_id else {
             // Empty-table MERGE with pure WHEN NOT MATCHED THEN INSERT rows.
             let Some(meta) = &staging_meta else {
-                return Ok(DmlOutcome {
+                return Ok(DmlAttempt::Done(Box::new(DmlOutcome {
                     output: ddl_status_output(&format!("{past} 0 rows"))?,
                     target,
                     affected_rows: 0,
                     committed: false,
-                });
+                })));
             };
             let staged = stage_dml_batches_with_row_ids(
                 meta,
@@ -965,12 +1025,12 @@ impl SessionContext {
             )
             .map_err(DataFrameError::from_io)?;
             let affected_rows = merge_inserted;
-            return Ok(DmlOutcome {
+            return Ok(DmlAttempt::Done(Box::new(DmlOutcome {
                 output: ddl_status_output(&format!("{past} {affected_rows} rows"))?,
                 target,
                 affected_rows,
                 committed: true,
-            });
+            })));
         };
         let mut req = IcebergDmlRequest::new(base_snapshot_id);
         req.base_spec_id = staging_meta.as_ref().map(DmlStagingMetadata::spec_id);
@@ -994,16 +1054,23 @@ impl SessionContext {
             None
         };
 
-        let report = match target.catalog.clone() {
+        let commit_res = match target.catalog.clone() {
             Some(catalog_target) => commit_iceberg_dml_catalog(
                 &target.location,
                 catalog_target,
                 req,
                 &target.credentials,
-            )
-            .map_err(DataFrameError::from_io)?,
-            None => commit_iceberg_dml_location(&target.location, req, &target.credentials)
-                .map_err(DataFrameError::from_io)?,
+            ),
+            None => commit_iceberg_dml_location(&target.location, req, &target.credentials),
+        };
+        let report = match commit_res {
+            Ok(report) => report,
+            Err(err) if is_retryable_physical_replace_conflict(&err) => {
+                return Ok(DmlAttempt::RetryPhysicalReplace(DataFrameError::from_io(
+                    err,
+                )));
+            }
+            Err(err) => return Err(DataFrameError::from_io(err)),
         };
 
         let affected_rows = match kind {
@@ -1011,11 +1078,11 @@ impl SessionContext {
             DmlKind::Update => report.inserted_rows,
             DmlKind::Merge => merge_deleted + merge_updated + merge_inserted,
         };
-        Ok(DmlOutcome {
+        Ok(DmlAttempt::Done(Box::new(DmlOutcome {
             output: ddl_status_output(&format!("{past} {affected_rows} rows"))?,
             target,
             affected_rows,
             committed: report.committed,
-        })
+        })))
     }
 }

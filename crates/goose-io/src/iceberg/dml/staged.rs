@@ -108,6 +108,36 @@ impl DmlStagingMetadata {
         })
     }
 
+    /// Constructs staging metadata directly from an already-opened
+    /// [`crate::iceberg::IcebergTableSource`] without issuing a second metadata/catalog read
+    /// (eliminating TOCTOU drift between scan snapshot open and staging metadata construction),
+    /// while enforcing location write policy and table write ownership.
+    pub fn from_table_source(
+        source: &crate::iceberg::IcebergTableSource,
+        location: &str,
+        credentials: &StorageCredentials,
+        write_origin: &WriteOriginWire,
+    ) -> exn::Result<Self, IoError> {
+        check_dml_location_write_policy(location, credentials)?;
+        crate::iceberg::ownership::check_table_write(
+            location,
+            source.table_properties(),
+            write_origin,
+        )?;
+        let spec_id = source.default_spec_id();
+        let field_ids = source.ice_fields.iter().map(|f| f.id).collect();
+        let partition_spec = source.partition_specs.get(&spec_id).cloned();
+        Ok(Self {
+            schema: source.schema.clone(),
+            field_ids,
+            ice_fields: source.ice_fields.clone(),
+            format_version: source.format_version(),
+            spec_id,
+            current_snapshot_id: source.current_snapshot_id(),
+            partition_spec,
+        })
+    }
+
     /// Loads staging metadata from a local or remote Iceberg table location while enforcing
     /// [`StorageCredentials`] location policy (read and write) and table write ownership.
     pub fn load_location(

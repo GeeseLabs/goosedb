@@ -365,13 +365,14 @@ fn dml_disjoint_rebases_over_concurrent_puffin_dv_and_rejects_same_file_conflict
     .unwrap_err();
     assert_eq!(ser_err.code, ErrorCode::CasConflict, "{ser_err}");
 
-    // 2. Disjoint DML on SAME file (`us1.parquet` row 1) MUST fail closed with CasConflict.
-    let mut del_same_file = BTreeMap::new();
-    del_same_file.insert(us_file, vec![us_pos_2]);
+    // 2. Disjoint DML on SAME file (`us1.parquet`) and OVERLAPPING row (`us_pos_1`) MUST fail
+    //    closed with CasConflict.
+    let mut del_same_row = BTreeMap::new();
+    del_same_row.insert(us_file.clone(), vec![us_pos_1]);
     let same_err = commit_iceberg_dml_location(
         &table_dir.to_string_lossy(),
         IcebergDmlRequest {
-            deleted_positions: del_same_file,
+            deleted_positions: del_same_row,
             conflict_policy: DmlConflictPolicy::Disjoint,
             policy: IcebergDmlPolicy {
                 cow_rewrite_ratio: 1.0,
@@ -401,6 +402,27 @@ fn dml_disjoint_rebases_over_concurrent_puffin_dv_and_rejects_same_file_conflict
     assert!(rep_b.committed);
     assert_eq!(rep_b.dv_files_written, 1);
     assert_eq!(read_ids(&table_dir), vec![2, 3, 4, 5, 7, 8, 9, 10]);
+
+    // 4. Disjoint DML on SAME file (`us1.parquet`) and DIFFERENT row (`us_pos_2`) auto-merges into
+    //    the Puffin DV bitmap without conflict.
+    let mut del_same_file_other_row = BTreeMap::new();
+    del_same_file_other_row.insert(us_file, vec![us_pos_2]);
+    let rep_c = commit_iceberg_dml_location(
+        &table_dir.to_string_lossy(),
+        IcebergDmlRequest {
+            deleted_positions: del_same_file_other_row,
+            conflict_policy: DmlConflictPolicy::Disjoint,
+            policy: IcebergDmlPolicy {
+                cow_rewrite_ratio: 1.0,
+            },
+            ..IcebergDmlRequest::new(base_snap)
+        },
+        &creds,
+    )
+    .unwrap();
+    assert!(rep_c.committed);
+    assert_eq!(rep_c.dv_files_written, 1);
+    assert_eq!(read_ids(&table_dir), vec![3, 4, 5, 7, 8, 9, 10]);
 }
 
 #[test]

@@ -110,10 +110,11 @@ pub enum DmlConflictPolicy {
     /// disjoint `replace` snapshots that preserve schema, partition spec, and target data files
     /// without introducing new delete files.
     Snapshot,
-    /// File-disjoint OCC isolation: allows rebasing over concurrent `append`, `replace`,
+    /// Row-disjoint OCC isolation: allows rebasing over concurrent `append`, `replace`,
     /// `delete`, and `overwrite` snapshots (including Puffin Deletion Vectors) as long as
-    /// schema/spec are unchanged, every target data file remains live and unmodified, and no
-    /// intervening delete file applies to any target data file.
+    /// schema/spec are unchanged, every target data file remains live and unmodified, and any
+    /// intervening deletes on a target data file are Puffin Deletion Vectors touching strictly
+    /// disjoint row positions (`delta_dv ∩ req_pos == ∅`).
     Disjoint,
 }
 
@@ -197,7 +198,18 @@ pub fn commit_iceberg_dml_catalog(
     commit_with_backend(&backend, request, credentials)
 }
 
-fn is_puffin_dv(entry: &ManifestEntry) -> bool {
+/// Canonical diagnostic phrase attached to an Iceberg DML `CasConflict` caused solely by an
+/// intervening pure-physical `replace` (`OPTIMIZE`) rewriting a targeted data file.
+pub const RETRYABLE_PHYSICAL_REPLACE_REASON: &str = "compacted by a concurrent physical replace";
+
+/// Returns `true` when `err` is an Iceberg DML `CasConflict` caused solely by an intervening
+/// pure-physical `replace` (`OPTIMIZE`) rewriting a targeted data file.
+pub fn is_retryable_physical_replace_conflict(err: &IoError) -> bool {
+    err.code == goose_ir::ErrorCode::CasConflict
+        && err.message.contains(RETRYABLE_PHYSICAL_REPLACE_REASON)
+}
+
+pub(super) fn is_puffin_dv(entry: &ManifestEntry) -> bool {
     entry.data_file.content == 1
         && (entry.data_file.file_format.eq_ignore_ascii_case("PUFFIN")
             || entry.data_file.content_offset.is_some())
@@ -323,6 +335,14 @@ fn commit_once(
         .map(|d| backend.file_key(&base_uri, &d.entry.data_file.file_path))
         .collect();
     if requested_by_key.keys().any(|k| !live_keys.contains(k)) {
+        if rebase_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.all_intervening_pure_replace)
+        {
+            exn::bail!(IoError::cas_conflict(format!(
+                "Iceberg DML conflict: target data file was {RETRYABLE_PHYSICAL_REPLACE_REASON}"
+            )));
+        }
         exn::bail!(IoError::cas_conflict(
             "Iceberg DML target data file is not live in base snapshot"
         ));
@@ -330,6 +350,7 @@ fn commit_once(
     if let Some(ref rebase) = rebase_ctx {
         validate_dml_rebase_disjointness(
             rebase,
+            metadata,
             backend,
             &base_uri,
             &loaded,
@@ -699,7 +720,7 @@ fn commit_once(
     }
 }
 
-fn load_existing_dv(
+pub(super) fn load_existing_dv(
     backend: &CompactBackend,
     base_uri: &str,
     key: &FileRefKey,
