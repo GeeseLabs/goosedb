@@ -156,7 +156,21 @@ fn discovery_and_bounded_queries() {
         ],
     );
     assert_eq!(replies[0]["result"]["serverInfo"]["name"], "goosedb");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 6);
+    let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("read-only"), "{instructions}");
+    assert!(instructions.contains("summarize_table"), "{instructions}");
+    assert!(instructions.contains("sample_table"), "{instructions}");
+    assert!(instructions.contains("FROM-first"), "{instructions}");
+
+    let listed = replies[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(listed.len(), 8);
+    for tool in listed {
+        let ann = &tool["annotations"];
+        assert_eq!(ann["readOnlyHint"], true, "{tool}");
+        assert_eq!(ann["destructiveHint"], false, "{tool}");
+        assert_eq!(ann["idempotentHint"], true, "{tool}");
+        assert_eq!(ann["openWorldHint"], false, "{tool}");
+    }
     let catalogs = payload(&replies[2], false);
     assert!(
         catalogs["catalogs"]
@@ -270,6 +284,202 @@ fn guards_and_recovery() {
 }
 
 #[test]
+fn summarize_sample_annotations_and_injection_guardrails() {
+    let home = fixture();
+    let replies = exchange(
+        goose(&home),
+        &["-w", "Goosefile.toml", "--max-rows", "50"],
+        vec![
+            call("summarize_table", json!({"table": "lake.ids"})),
+            call(
+                "summarize_table",
+                json!({"table": "lake.ids", "max_scan_rows": 25}),
+            ),
+            call("summarize_table", json!({"table": "labels"})),
+            call("sample_table", json!({"table": "lake.ids"})),
+            call(
+                "sample_table",
+                json!({"table": "lake.ids", "rows": 7, "seed": 42}),
+            ),
+            call(
+                "sample_table",
+                json!({"table": "lake.ids", "rows": 7, "seed": 42}),
+            ),
+            call("sample_table", json!({"table": "labels", "rows": 10})),
+            call(
+                "explain_query",
+                json!({"sql": "/* lead */ FROM lake.ids WHERE id < 2"}),
+            ),
+            call(
+                "summarize_table",
+                json!({"table": "lake.ids", "max_scan_rows": 0}),
+            ),
+            call(
+                "summarize_table",
+                json!({"table": "lake.ids", "max_scan_rows": 10_000_001}),
+            ),
+            call("sample_table", json!({"table": "lake.ids", "rows": 0})),
+            call("sample_table", json!({"table": "lake.ids", "rows": 51})),
+            call("sample_table", json!({"table": "lake.ids", "seed": -1})),
+            call(
+                "summarize_table",
+                json!({"table": "lake.ids", "max_scan_rows": true}),
+            ),
+            call("sample_table", json!({"table": "lake.ids", "rows": "10"})),
+            call("explain_query", json!({"sql": "EXPLAIN SELECT 1"})),
+            call("explain_query", json!({"sql": "SHOW TABLES"})),
+            call("explain_query", json!({"sql": "SELECT 1; SELECT 2"})),
+        ],
+    );
+
+    let summary = payload(&replies[0], false);
+    assert_eq!(summary["table"], "lake.ids");
+    assert_eq!(summary["max_scan_rows"], 100_000);
+    assert_eq!(summary["column_count"], 1);
+    let col = &summary["columns"][0];
+    assert_eq!(col["column_name"], "id");
+    assert_eq!(col["column_type"], "BIGINT");
+    assert_eq!(col["min"], "0");
+    assert_eq!(col["max"], "499");
+    assert_eq!(col["count"], 500);
+    assert_eq!(col["null_percentage"], 0.0);
+    for key in ["approx_unique", "avg", "std", "q25", "q50", "q75"] {
+        assert!(col[key].is_number(), "missing {key}: {col}");
+    }
+
+    let bounded = payload(&replies[1], false);
+    assert_eq!(bounded["max_scan_rows"], 25);
+    assert_eq!(bounded["columns"][0]["count"], 25);
+
+    let labels_summary = payload(&replies[2], false);
+    assert_eq!(labels_summary["column_count"], 2);
+    assert_eq!(labels_summary["columns"][0]["column_name"], "id");
+    assert_eq!(labels_summary["columns"][1]["column_name"], "label");
+    assert_eq!(labels_summary["columns"][1]["min"], "a");
+    assert_eq!(labels_summary["columns"][1]["max"], "b");
+    assert_eq!(labels_summary["columns"][1]["null_percentage"], 0.0);
+
+    let default_sample = payload(&replies[3], false);
+    assert_eq!(default_sample["rows"].as_array().unwrap().len(), 10);
+    let seeded_a = payload(&replies[4], false);
+    let seeded_b = payload(&replies[5], false);
+    assert_eq!(seeded_a["rows"].as_array().unwrap().len(), 7);
+    assert_eq!(seeded_a["rows"], seeded_b["rows"]);
+    assert_eq!(
+        payload(&replies[6], false)["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        payload(&replies[7], false)["plan"]
+            .as_str()
+            .unwrap()
+            .contains("Physical")
+    );
+
+    for reply in &replies[8..15] {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    for reply in &replies[15..18] {
+        payload(reply, true);
+    }
+
+    // Empty table and tight output-byte truncation on summarize_table and sample_table.
+    let empty_replies = exchange(
+        goose(&home),
+        &["-w", "Goosefile.toml", "--allow-writes"],
+        vec![
+            query("CREATE TEMP TABLE empty_t (a BIGINT, b VARCHAR)"),
+            call("summarize_table", json!({"table": "empty_t"})),
+            call("sample_table", json!({"table": "empty_t", "rows": 5})),
+        ],
+    );
+    payload(&empty_replies[0], false);
+    let empty_sum = payload(&empty_replies[1], false);
+    assert_eq!(empty_sum["column_count"], 2);
+    assert_eq!(empty_sum["columns"][0]["count"], 0);
+    assert_eq!(empty_sum["columns"][0]["null_percentage"], Value::Null);
+    assert_eq!(payload(&empty_replies[2], false)["rows"], json!([]));
+
+    let clipped = exchange(
+        goose(&home),
+        &["-w", "Goosefile.toml", "--max-output-bytes", "320"],
+        vec![call("summarize_table", json!({"table": "labels"}))],
+    );
+    assert!(clipped[0].to_string().len() < 320, "{}", clipped[0]);
+
+    // Verify scan byte budget applies to summarize_table and sample_table.
+    let budget_replies = exchange(
+        goose(&home),
+        &["-w", "Goosefile.toml", "--max-scan-bytes", "1"],
+        vec![
+            call("summarize_table", json!({"table": "lake.ids"})),
+            call("sample_table", json!({"table": "lake.ids", "rows": 5})),
+        ],
+    );
+    for reply in &budget_replies {
+        assert!(
+            payload(reply, true)["error"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("scan"),
+            "{reply}"
+        );
+    }
+
+    // Verify --allow-writes flips query annotations and instructions while rejecting SQL injection
+    // in summarize_table and sample_table identifiers.
+    let write_replies = exchange(
+        goose(&home),
+        &["-w", "Goosefile.toml", "--allow-writes"],
+        vec![
+            json!({"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+            json!({"jsonrpc":"2.0","method":"tools/list"}),
+            call(
+                "summarize_table",
+                json!({"table": "labels; DROP TABLE lake.ids"}),
+            ),
+            call(
+                "summarize_table",
+                json!({"table": "labels) LIMIT 1; DROP TABLE lake.ids --"}),
+            ),
+            call(
+                "sample_table",
+                json!({"table": "labels\" ; DROP TABLE lake.ids --"}),
+            ),
+            call(
+                "sample_table",
+                json!({"table": "'labels.csv'; DROP TABLE lake.ids"}),
+            ),
+            call(
+                "summarize_table",
+                json!({"table": "labels\n; DROP TABLE lake.ids"}),
+            ),
+            query("SELECT COUNT(*) FROM lake.ids"),
+        ],
+    );
+    let rw_instructions = write_replies[0]["result"]["instructions"].as_str().unwrap();
+    assert!(
+        rw_instructions.contains("--allow-writes"),
+        "{rw_instructions}"
+    );
+    for tool in write_replies[1]["result"]["tools"].as_array().unwrap() {
+        let ann = &tool["annotations"];
+        let is_query = tool["name"] == "query";
+        assert_eq!(ann["readOnlyHint"], !is_query, "{tool}");
+        assert_eq!(ann["destructiveHint"], is_query, "{tool}");
+        assert_eq!(ann["idempotentHint"], !is_query, "{tool}");
+        assert_eq!(ann["openWorldHint"], false, "{tool}");
+    }
+    for reply in &write_replies[2..7] {
+        payload(reply, true);
+    }
+    assert_eq!(payload(&write_replies[7], false)["rows"], json!([[500]]));
+}
+
+#[test]
 fn remote_pages_and_limits() {
     let home = fixture();
     let (_server, url) = start_server(
@@ -293,6 +503,11 @@ fn remote_pages_and_limits() {
             query("DROP TABLE lake.ids"),
             call("workspace_status", json!({})),
             call("explain_query", json!({"sql":sql})),
+            call("summarize_table", json!({"table":"lake.ids"})),
+            call(
+                "sample_table",
+                json!({"table":"lake.ids","rows":2,"seed":7}),
+            ),
         ],
     );
     let result = payload(&replies[0], false);
@@ -301,6 +516,16 @@ fn remote_pages_and_limits() {
     payload(&replies[1], true);
     assert_eq!(payload(&replies[2], false)["source"], "remote");
     assert!(payload(&replies[3], false)["plan"].is_string());
+    let remote_summary = payload(&replies[4], false);
+    assert_eq!(remote_summary["columns"][0]["column_name"], "id");
+    assert_eq!(remote_summary["columns"][0]["count"], 500);
+    assert_eq!(
+        payload(&replies[5], false)["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     let mut cmd = goose(&home);
     cmd.env("GOOSE_DEFAULT_MAX_SCAN", "1B");
     fs::write(home.0.join("client.token"), "fixture-canary").unwrap();

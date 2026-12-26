@@ -48,6 +48,7 @@ from ._ffi import (
 from ._params import referenced_params as _referenced_params
 from ._params import Parameters as _Parameters, prepare as _prepare, statements as _statements, read_sources as _read_sources
 from ._frames import TableBinding as _TableBinding, ArrayReader as _ArrayReader
+from ._relation import Relation, _DEFAULT_SESSION as _DEFAULT_RELATION_SESSION
 from ._stream import QueryResult, SchemaField, capsule_pointer as _capsule_pointer
 from ._workspace import embedded_workspace as _workspace
 
@@ -75,6 +76,7 @@ __all__ = [
     "OperationalError",
     "ProgrammingError",
     "QueryResult",
+    "Relation",
     "RemoteSession",
     "SchemaField",
     "Session",
@@ -82,7 +84,14 @@ __all__ = [
     "apilevel",
     "connect",
     "paramstyle",
+    "read_csv",
+    "read_goose",
+    "read_json",
+    "read_parquet",
+    "read_tsv",
+    "relation",
     "sql",
+    "table",
     "threadsafety",
     "version",
 ]
@@ -305,6 +314,43 @@ class Session(_Handle):
             if self._active_job is not None:
                 raise GooseError("Another job is active in this session")
             return self._query(sql, params, timeout_ms=timeout_ms)
+
+    def table(self, name: str) -> Relation:
+        """Create a lazy Relation scanning a named table or view."""
+        return Relation._from_table(self, name)
+
+    def read_parquet(self, path: str | _os.PathLike[str], **options) -> Relation:
+        """Create a lazy Relation scanning a Parquet file, glob, or directory."""
+        return Relation._from_file(self, "read_parquet", path, options)
+
+    def read_csv(self, path: str | _os.PathLike[str], **options) -> Relation:
+        """Create a lazy Relation scanning a CSV file with optional reader settings."""
+        return Relation._from_file(self, "read_csv", path, options)
+
+    def read_tsv(self, path: str | _os.PathLike[str], **options) -> Relation:
+        """Create a lazy Relation scanning a TSV file with optional reader settings."""
+        return Relation._from_file(self, "read_tsv", path, options)
+
+    def read_json(self, path: str | _os.PathLike[str], **options) -> Relation:
+        """Create a lazy Relation scanning a JSON / JSONL file."""
+        return Relation._from_file(self, "read_json", path, options)
+
+    def read_goose(
+        self,
+        path: str | _os.PathLike[str],
+        table: str | None = None,
+        **options,
+    ) -> Relation:
+        """Create a lazy Relation scanning a native .goose file."""
+        if table is not None:
+            if "table" in options:
+                raise TypeError("read_goose() got multiple values for argument 'table'")
+            options = {"table": table, **options}
+        return Relation._from_file(self, "read_goose", path, options)
+
+    def relation(self, sql: str, params=None) -> Relation:
+        """Create a lazy Relation from a SQL query string and optional parameters."""
+        return Relation._from_sql(self, sql, params)
 
     def _connection(self, name, *, coordinator_id=None):
         from .compute import _connection
@@ -595,6 +641,43 @@ class Database(_Handle):
     def sql(self, sql, params=None, *, timeout=None):
         return self._default.sql(sql, params, timeout=timeout)
 
+    def table(self, name: str) -> Relation:
+        """Create a lazy Relation scanning a named table or view."""
+        return Relation._from_table(self, name)
+
+    def read_parquet(self, path: str | _os.PathLike[str], **options) -> Relation:
+        """Create a lazy Relation scanning a Parquet file, glob, or directory."""
+        return Relation._from_file(self, "read_parquet", path, options)
+
+    def read_csv(self, path: str | _os.PathLike[str], **options) -> Relation:
+        """Create a lazy Relation scanning a CSV file with optional reader settings."""
+        return Relation._from_file(self, "read_csv", path, options)
+
+    def read_tsv(self, path: str | _os.PathLike[str], **options) -> Relation:
+        """Create a lazy Relation scanning a TSV file with optional reader settings."""
+        return Relation._from_file(self, "read_tsv", path, options)
+
+    def read_json(self, path: str | _os.PathLike[str], **options) -> Relation:
+        """Create a lazy Relation scanning a JSON / JSONL file."""
+        return Relation._from_file(self, "read_json", path, options)
+
+    def read_goose(
+        self,
+        path: str | _os.PathLike[str],
+        table: str | None = None,
+        **options,
+    ) -> Relation:
+        """Create a lazy Relation scanning a native .goose file."""
+        if table is not None:
+            if "table" in options:
+                raise TypeError("read_goose() got multiple values for argument 'table'")
+            options = {"table": table, **options}
+        return Relation._from_file(self, "read_goose", path, options)
+
+    def relation(self, sql: str, params=None) -> Relation:
+        """Create a lazy Relation from a SQL query string and optional parameters."""
+        return Relation._from_sql(self, sql, params)
+
     def cursor(self):
         return Cursor(self)
 
@@ -663,6 +746,49 @@ def sql(sql, params=None, *, timeout=None) -> QueryResult:
         return db.sql(sql, params, timeout=timeout)
     finally:
         db._close(cancel=False)
+
+
+def table(name: str) -> Relation:
+    """Create a lazy Relation over the default embedded connection for a named table."""
+    return Relation._from_table(_DEFAULT_RELATION_SESSION, name)
+
+
+def read_parquet(path: str | _os.PathLike[str], **options) -> Relation:
+    """Create a lazy Relation scanning a Parquet file using the default embedded connection."""
+    return Relation._from_file(_DEFAULT_RELATION_SESSION, "read_parquet", path, options)
+
+
+def read_csv(path: str | _os.PathLike[str], **options) -> Relation:
+    """Create a lazy Relation scanning a CSV file using the default embedded connection."""
+    return Relation._from_file(_DEFAULT_RELATION_SESSION, "read_csv", path, options)
+
+
+def read_tsv(path: str | _os.PathLike[str], **options) -> Relation:
+    """Create a lazy Relation scanning a TSV file using the default embedded connection."""
+    return Relation._from_file(_DEFAULT_RELATION_SESSION, "read_tsv", path, options)
+
+
+def read_json(path: str | _os.PathLike[str], **options) -> Relation:
+    """Create a lazy Relation scanning a JSON / JSONL file using the default embedded connection."""
+    return Relation._from_file(_DEFAULT_RELATION_SESSION, "read_json", path, options)
+
+
+def read_goose(
+    path: str | _os.PathLike[str],
+    table: str | None = None,
+    **options,
+) -> Relation:
+    """Create a lazy Relation scanning a native .goose file using the default embedded connection."""
+    if table is not None:
+        if "table" in options:
+            raise TypeError("read_goose() got multiple values for argument 'table'")
+        options = {"table": table, **options}
+    return Relation._from_file(_DEFAULT_RELATION_SESSION, "read_goose", path, options)
+
+
+def relation(sql: str, params=None) -> Relation:
+    """Create a lazy Relation from SQL using the default embedded connection."""
+    return Relation._from_sql(_DEFAULT_RELATION_SESSION, sql, params)
 
 
 # Load the bundled library at import time when there is one, so a wrong glibc or
