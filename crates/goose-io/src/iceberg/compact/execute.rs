@@ -168,7 +168,7 @@ fn execute_local(
         .check_concrete_read_path(&task.table_dir.to_string_lossy())?;
     credentials
         .location_policy()
-        .check_write_path(&task.staging_dir.to_string_lossy())?;
+        .check_maintain_path(&task.staging_dir.to_string_lossy())?;
     validate_maintenance_layout(&task.table_dir)?;
     validate_sink_run_id(&task.run_id)?;
     let managed = validate_compaction_staging(&task.table_dir, &task.staging_dir)?;
@@ -290,7 +290,7 @@ pub fn execute_compaction_group_location<'a>(
             .with_location_policy(credentials.location_policy().clone())
     };
 
-    let opendal = Arc::new(OpenDalObjectStore::from_uri(
+    let opendal = Arc::new(OpenDalObjectStore::from_uri_for_maintain(
         &location,
         effective_creds.clone(),
     )?);

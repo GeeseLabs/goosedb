@@ -941,6 +941,7 @@ async fn result_cache_isolates_job_inputs_roles_policies_authorizer_and_informat
         goose_control::CatalogAccessRule {
             public: false,
             allow_roles: vec!["analyst".into()],
+            maintain_roles: Vec::new(),
             write_roles: Vec::new(),
         },
     );

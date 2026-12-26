@@ -909,11 +909,21 @@ impl Route {
     fn scopes(self, read_only: bool) -> Option<&'static [&'static str]> {
         match self {
             Self::Public | Self::Worker => None,
-            Self::Manifest | Self::Jobs => Some(&["query:read", "query:write", "cluster:admin"]),
+            Self::Manifest | Self::Jobs => Some(&[
+                "query:read",
+                "query:maintain",
+                "query:write",
+                "cluster:admin",
+            ]),
             Self::Metrics => Some(&["metrics:read", "cluster:admin"]),
-            Self::Query | Self::Submit => Some(&["query:read", "query:write"]),
+            Self::Query | Self::Submit => Some(&["query:read", "query:maintain", "query:write"]),
             Self::Validate if read_only => Some(&["query:read", "workspace:override"]),
-            Self::Validate => Some(&["query:read", "query:write", "workspace:override"]),
+            Self::Validate => Some(&[
+                "query:read",
+                "query:maintain",
+                "query:write",
+                "workspace:override",
+            ]),
             Self::Discovery => Some(&["query:read"]),
             Self::NotebookRead => Some(&["notebook:read"]),
             Self::Upload | Self::NotebookWrite | Self::EditWorkspace if read_only => Some(&[]),

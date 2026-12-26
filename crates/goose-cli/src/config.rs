@@ -263,6 +263,7 @@ pub struct AccessSection {
 pub struct CatalogAccessSpec {
     pub public: bool,
     pub allow_roles: Vec<String>,
+    pub maintain_roles: Option<Vec<String>>,
     pub write_roles: Option<Vec<String>>,
 }
 
@@ -829,8 +830,13 @@ fn insert_catalog_rules(
             )));
         }
         let allow_roles = validate_role_list(&spec.allow_roles, name, source)?;
+        let maintain_roles = match &spec.maintain_roles {
+            Some(roles) => validate_role_list(roles, name, source)?,
+            None => Vec::new(),
+        };
         let rule = goose_control::CatalogAccessRule {
             public: spec.public,
+            maintain_roles,
             // Only omission inherits the validated reader list. An explicit [] grants no writes.
             write_roles: match &spec.write_roles {
                 Some(roles) => validate_role_list(roles, name, source)?,

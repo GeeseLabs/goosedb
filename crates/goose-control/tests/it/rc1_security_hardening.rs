@@ -452,6 +452,7 @@ uri = "{}"
         goose_control::CatalogAccessRule {
             public: false,
             allow_roles: vec!["analyst".to_owned()],
+            maintain_roles: vec![],
             write_roles: vec![],
         },
     );
@@ -460,6 +461,7 @@ uri = "{}"
         goose_control::CatalogAccessRule {
             public: false,
             allow_roles: vec!["finance".to_owned()],
+            maintain_roles: vec![],
             write_roles: vec![],
         },
     );

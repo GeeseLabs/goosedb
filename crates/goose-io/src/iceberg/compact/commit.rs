@@ -90,7 +90,7 @@ pub fn cleanup_aborted_remote_compaction(
         return;
     }
     let trimmed = location.trim_end_matches('/');
-    let Ok(store) = OpenDalObjectStore::from_uri(trimmed, credentials.clone()) else {
+    let Ok(store) = OpenDalObjectStore::from_uri_for_maintain(trimmed, credentials.clone()) else {
         return;
     };
     let table_loc = {

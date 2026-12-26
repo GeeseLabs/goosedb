@@ -712,7 +712,7 @@ impl CompactBackend {
             return Ok(Self::Local(local));
         }
         let base_uri = location.trim_end_matches('/').to_owned();
-        let store = Arc::new(OpenDalObjectStore::from_uri(
+        let store = Arc::new(OpenDalObjectStore::from_uri_for_maintain(
             &base_uri,
             credentials.clone(),
         )?);
@@ -731,7 +731,7 @@ impl CompactBackend {
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         let base_uri = location.trim_end_matches('/').to_owned();
-        let store = Arc::new(OpenDalObjectStore::from_uri(
+        let store = Arc::new(OpenDalObjectStore::from_uri_for_maintain(
             &base_uri,
             credentials.clone(),
         )?);
@@ -884,7 +884,8 @@ impl CompactBackend {
         let parsed = goose_iceberg_spec::TableMetadata::parse(&bytes).map_err(|e| {
             IoError::data_corruption(format!("Invalid Iceberg metadata for S3-CAS commit: {e}"))
         })?;
-        let catalog = S3CasCatalogAdapter::open(&target.warehouse, credentials.clone())?;
+        let catalog =
+            S3CasCatalogAdapter::open_for_maintain(&target.warehouse, credentials.clone())?;
         catalog.commit_table_from_loaded_with_origin(
             &target.namespace,
             &target.name,

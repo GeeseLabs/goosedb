@@ -72,7 +72,7 @@ async fn signed_claims_validate_time_audience_issuer_and_scope() {
     assert_eq!(p.quota.max_scan_bytes, Some(100));
     assert_eq!(p.scopes, ["query:read".to_string()].into());
     let mut all = claims.clone();
-    all["scope"] = Value::from("query:write workspace:override notebook:read");
+    all["scope"] = Value::from("query:maintain query:write workspace:override notebook:read");
     all["scp"] = serde_json::json!([
         "query:read",
         "notebook:write",

@@ -27,6 +27,7 @@ use crate::ControlPlane;
 pub enum TableAccess {
     Show,
     Select,
+    Maintain,
     Write,
 }
 
@@ -50,6 +51,9 @@ pub trait TableAuthorizer: Send + Sync {
 pub struct CatalogAccessRule {
     pub public: bool,
     pub allow_roles: Vec<String>,
+    /// Effective maintainer grants (compaction, manifest rewrite, snapshot GC).
+    /// An empty list grants maintenance only to `write_roles`.
+    pub maintain_roles: Vec<String>,
     /// Effective writer grants. An empty list never grants writes.
     pub write_roles: Vec<String>,
 }
@@ -59,7 +63,13 @@ impl CatalogAccessRule {
         let intersects = |roles: &[String]| principal.roles.iter().any(|r| roles.contains(r));
         match access {
             TableAccess::Show | TableAccess::Select => {
-                self.public || intersects(&self.allow_roles) || intersects(&self.write_roles)
+                self.public
+                    || intersects(&self.allow_roles)
+                    || intersects(&self.maintain_roles)
+                    || intersects(&self.write_roles)
+            }
+            TableAccess::Maintain => {
+                intersects(&self.maintain_roles) || intersects(&self.write_roles)
             }
             TableAccess::Write => intersects(&self.write_roles),
         }
@@ -247,7 +257,7 @@ impl ControlPlane {
             self.table_policy()
                 .authorize(&self.principal, access, &resource)?;
         }
-        if access == TableAccess::Write
+        if matches!(access, TableAccess::Write | TableAccess::Maintain)
             && alias.is_some_and(|a| {
                 self.operator_runtime()
                     .mounts()
@@ -255,9 +265,12 @@ impl ControlPlane {
                     .is_some_and(|m| m.read_only)
             })
         {
-            exn::bail!(ControlError::access_denied(
+            let msg = if access == TableAccess::Maintain {
+                "Cannot optimize a read-only mount"
+            } else {
                 "Cannot write into a read-only mount"
-            ));
+            };
+            exn::bail!(ControlError::access_denied(msg));
         }
         Ok(())
     }

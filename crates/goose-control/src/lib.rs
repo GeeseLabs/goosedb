@@ -1150,43 +1150,40 @@ impl ControlPlane {
         let mut overlay = self.clone();
         overlay.overlay = true;
         overlay.operator_runtime = Some(Arc::clone(&baseline.runtime));
+        let can_maintain_scope = self.principal.scopes.contains("query:maintain")
+            || self.principal.scopes.contains("query:write");
         let mut excluded_local_roots = Vec::new();
         let permitted_local_roots: Vec<PathBuf> = if overlay.has_table_policy() {
             let policy = overlay.table_policy();
+            let mount_permitted = |resource: &TableResource<'_>| {
+                policy
+                    .authorize(&self.principal, TableAccess::Select, resource)
+                    .is_ok()
+                    || (can_maintain_scope
+                        && policy
+                            .authorize(&self.principal, TableAccess::Maintain, resource)
+                            .is_ok())
+            };
             if let Some(warehouse_dir) = self.warehouse_dir.as_deref() {
                 let resolved = goose_io::LocalPathPolicy::resolve_path(warehouse_dir)
                     .unwrap_or_else(|_| warehouse_dir.to_path_buf());
                 let wh_str = resolved.to_string_lossy();
-                if policy
-                    .authorize(
-                        &self.principal,
-                        TableAccess::Select,
-                        &TableResource {
-                            table_name: "*",
-                            mount_alias: Some("main"),
-                            location: Some(wh_str.as_ref()),
-                        },
-                    )
-                    .is_err()
-                {
+                if !mount_permitted(&TableResource {
+                    table_name: "*",
+                    mount_alias: Some("main"),
+                    location: Some(wh_str.as_ref()),
+                }) {
                     excluded_local_roots.push(resolved);
                 }
             }
             let mut permitted = Vec::new();
             for (alias, root) in &baseline.local_roots {
                 let root_str = root.to_string_lossy();
-                if policy
-                    .authorize(
-                        &self.principal,
-                        TableAccess::Select,
-                        &TableResource {
-                            table_name: "*",
-                            mount_alias: Some(alias.as_str()),
-                            location: Some(root_str.as_ref()),
-                        },
-                    )
-                    .is_ok()
-                {
+                if mount_permitted(&TableResource {
+                    table_name: "*",
+                    mount_alias: Some(alias.as_str()),
+                    location: Some(root_str.as_ref()),
+                }) {
                     permitted.push(root.clone());
                 } else {
                     excluded_local_roots.push(root.clone());
@@ -1200,8 +1197,15 @@ impl ControlPlane {
                 .map(|(_, root)| root.clone())
                 .collect()
         };
-        let can_write =
-            !self.jobs.options.read_only && self.principal.scopes.contains("query:write");
+        let max_grant_mode = if self.jobs.options.read_only {
+            Some(goose_io::policy::GrantMode::Read)
+        } else if self.principal.scopes.contains("query:write") {
+            None
+        } else if self.principal.scopes.contains("query:maintain") {
+            Some(goose_io::policy::GrantMode::Maintain)
+        } else {
+            Some(goose_io::policy::GrantMode::Read)
+        };
         let (mut denied_local, mut denied_remote) = self.internal_storage_denials();
         if !excluded_local_roots.is_empty() {
             denied_local.extend(excluded_local_roots.iter().cloned());
@@ -1217,6 +1221,10 @@ impl ControlPlane {
                 if policy
                     .authorize(&self.principal, TableAccess::Select, &resource)
                     .is_err()
+                    && (!can_maintain_scope
+                        || policy
+                            .authorize(&self.principal, TableAccess::Maintain, &resource)
+                            .is_err())
                 {
                     denied_remote.push(loc.clone());
                 }
@@ -1227,7 +1235,7 @@ impl ControlPlane {
             catalog::SessionPolicyOverlay {
                 local_roots: &permitted_local_roots,
                 excluded_local_roots: &excluded_local_roots,
-                max_grant_mode: (!can_write).then_some(goose_io::policy::GrantMode::Read),
+                max_grant_mode,
                 denied_local_roots: &denied_local,
                 denied_remote_prefixes: &denied_remote,
             },
