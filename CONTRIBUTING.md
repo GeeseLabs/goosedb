@@ -40,6 +40,34 @@ Pull requests that only change `docs/` (or `scripts/bench/export_site_json.py`) 
 
 Use `cargo x lint --fix` to apply safe Clippy fixes, format Rust and TOML, and update Apache-2.0 headers, then re-run `cargo x lint`. When editing the embedded Web Console under `console/`, run `npm --prefix console run build` to regenerate the committed offline bundle at `crates/goose-control/assets/console.html` (Rust builds and Docker images do not require Node.js).
 
+### Automatic CI issues
+
+[Report CI failures](.github/workflows/ci-issues.yml) runs after a failed push to
+`main` in CI or a failed scheduled Seeded SQL correctness run. It skips PRs,
+manual runs, cancellations, the `required` summary and recognized runner or disk
+failures. Only the reporting job can write issues. It uses the default branch
+and reads job logs as data.
+
+Reports include the commit, job links, a bounded diagnostic excerpt and a replay
+command. Rust panics can include a backtrace, seed and minimized input when the
+harness recorded them. The SQL sweep prefixes output with the direction so
+parallel tests retain the correct seed interval. A time-limited search may
+reach different queries on a different host. Check the linked job for the full output.
+
+Keep the `ci-failure` label and the hidden markers when editing a report. The
+reporter groups matching Rust test names, simulation scenarios or build diagnostics,
+adds one comment per new run attempt and reopens completed issues on recurrence.
+It adds an `area:*` label when filing an issue. Rerunning the reporter for the
+same failure is safe. A successful CI run leaves issue triage to maintainers.
+
+Preview an existing failed run with an authenticated GitHub CLI account. Replace
+the example ID with the workflow run ID. This command makes no changes.
+
+```sh
+GITHUB_REPOSITORY=GeeseLabs/goosedb python3 -I scripts/ci_failures.py --run 51925496124
+python3 -m unittest scripts/test_ci_failures.py
+```
+
 ### Object storage interoperability
 
 Run `cargo test --locked -p goose-test-s3` to check the OpenDAL client against

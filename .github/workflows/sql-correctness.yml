@@ -19,6 +19,11 @@ on:
     - cron: "40 2 * * *"
   workflow_dispatch:
 
+env:
+  # Include panic stacks without capturing a stack for every recoverable error.
+  RUST_BACKTRACE: "1"
+  RUST_LIB_BACKTRACE: "0"
+
 permissions:
   contents: read
 
@@ -118,8 +123,11 @@ jobs:
               dir="$1"
               binary=optimizer_shapes
               if [[ "$dir" == seeded_sql ]]; then binary=seeded_sql; fi
-              echo "$binary direction=$dir start=$GOOSE_SQL_TEST_SEED cases=$GOOSE_SQL_TEST_CASES"
-              GOOSE_SQL_DIRECTION="$dir" "./$binary" --nocapture
+              # Preserve the source of each line across concurrent runs.
+              {
+                echo "$binary direction=$dir start=$GOOSE_SQL_TEST_SEED cases=$GOOSE_SQL_TEST_CASES"
+                GOOSE_SQL_DIRECTION="$dir" "./$binary" --nocapture
+              } 2>&1 | sed -u "s/^/goose-sweep[$dir] /"
             ' _ {}
       - name: Run rotating 2,500-seed metamorphic optimizer soak
         if: matrix.shard == 0
