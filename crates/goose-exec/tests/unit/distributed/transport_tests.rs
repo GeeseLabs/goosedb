@@ -1877,20 +1877,22 @@ fn a_stalled_transfer_body_fails_at_its_idle_deadline() {
         .unwrap();
     });
     assert_eq!(body, [1; 64]);
-    // A peer that stops sending fails the read at the idle limit, long before the overall
-    // deadline.
-    client.write_all(&[2; 8]).unwrap();
-    let started = Instant::now();
-    let error = tc
-        .read_exact_progressing(
-            &mut peer,
-            &mut body,
-            Instant::now() + 6 * TEST_STEP,
-            Duration::from_millis(100),
-        )
-        .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(started.elapsed() < TEST_STEP);
+    // A stalled body must report the earlier deadline, even on platforms
+    // that return WouldBlock when a socket read times out.
+    let short = Duration::from_millis(100);
+    for (budget, idle, reason) in [
+        (6 * TEST_STEP, short, "TCP transfer stalled"),
+        (short, 6 * TEST_STEP, "TCP frame deadline expired"),
+    ] {
+        client.write_all(&[2; 8]).unwrap();
+        let started = Instant::now();
+        let error = tc
+            .read_exact_progressing(&mut peer, &mut body, started + budget, idle)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), reason);
+        assert!(started.elapsed() < TEST_STEP);
+    }
     drop(client);
 }
 

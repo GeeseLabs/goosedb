@@ -83,8 +83,10 @@ async fn repeated_scan_uses_memory_and_keeps_metadata_hot() {
         .unwrap();
     for i in 1..40 {
         cache.get_range(key, (block * i) as u64, 32).await.unwrap();
+        // Local scans may skip a fill when all publication slots are busy.
+        // Finish each write so the final block is in L2 before the L1 warmup.
+        cache.wait_for_scan_refills().await;
     }
-    cache.wait_for_scan_refills().await;
     let offset = (block * 39) as u64;
     cache.get_range(key, offset, 32).await.unwrap();
     let before = cache.stats().unwrap();

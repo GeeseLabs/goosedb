@@ -812,14 +812,16 @@ fn instance_cache_records_parquet_hits_and_closes_on_last_handle() {
     use std::io::Write;
     use std::net::TcpListener;
 
-    let root = std::env::temp_dir().join(goose_io::new_run_id());
-    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
     let db = Database::open(
         "",
         DatabaseOptions::new()
             .with_scratch_dir(root.join("scratch"))
             .with_cache_settings(goose_io::CacheSettings {
                 cache_dir: Some(root.join("scratch").join("cache")),
+                // Keep the one-row fixture independent of free space on the host volume.
+                cache_disk_bytes: 64 << 20,
                 ..Default::default()
             }),
     )
@@ -949,7 +951,7 @@ fn instance_cache_records_parquet_hits_and_closes_on_last_handle() {
     let _ = server.join();
     drop((session, db));
     assert!(stats().is_none());
-    std::fs::remove_dir_all(root).unwrap();
+    dir.close().unwrap();
 }
 
 #[test]
