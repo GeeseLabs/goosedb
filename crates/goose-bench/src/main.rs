@@ -19,7 +19,9 @@ use goose_bench::BenchError;
 use goose_bench::next_arg;
 use goose_bench::parse_next_arg;
 use goose_bench::suite::BenchConfig;
+use goose_bench::suite::BenchReport;
 use goose_bench::suite::BenchSuiteKind;
+use goose_bench::suite::ComparisonVerdict;
 use goose_bench::suite::DEFAULT_BENCH_ROWS;
 use goose_bench::suite::DEFAULT_BENCH_SEED;
 use goose_bench::suite::DEFAULT_ITERATIONS;
@@ -57,6 +59,7 @@ OPTIONS:
     --query-suite <PATH.json>      Run SQL from a manifest on existing Parquet, Goose, or Iceberg tables
     --data-dir <DIR>              Cache generated dataset in DIR (default: ephemeral temp dir)
     --save-baseline <PATH.json>   Export structured JSON baseline report
+    --check-results               Read a JSON pair of saved reports on stdin and print mismatched names
     --compare-baseline <PATH>     Compare against baseline JSON and fail on regression
     --allow-cross-config          Allow differing configurations and new workloads
     --max-regression-pct <PCT>    Regression threshold % (default: {DEFAULT_MAX_REGRESSION_PCT})
@@ -190,6 +193,35 @@ fn parse_args() -> exn::Result<Option<(BenchConfig, Option<FastPathSet>)>, Bench
 }
 
 fn run() -> exn::Result<ExitCode, BenchError> {
+    if std::env::args().skip(1).eq(["--check-results"]) {
+        // The reporting job already owns the measurements. Only compare their answers.
+        let [base, current]: [BenchReport; 2] = serde_json::from_reader(std::io::stdin().lock())
+            .map_err(|e| BenchError::internal(format!("Invalid report pair: {e}")))?;
+        let cmp = compare_reports_with_options(&base, &current, f64::MAX, false);
+        if !cmp.config_mismatches.is_empty() || !cmp.workload_errors.is_empty() {
+            exn::bail!(BenchError::internal(format!(
+                "Incompatible reports: {}",
+                [cmp.config_mismatches, cmp.workload_errors]
+                    .concat()
+                    .join(", ")
+            )));
+        }
+        let changed: Vec<_> = cmp
+            .rows
+            .iter()
+            .filter(|row| row.verdict == ComparisonVerdict::ChecksumMismatch)
+            .map(|row| &row.workload)
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string(&changed).expect("workload names are strings")
+        );
+        return Ok(if changed.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     let Some((cfg, matrix)) = parse_args()? else {
         return Ok(ExitCode::SUCCESS);
     };
@@ -217,7 +249,10 @@ fn run() -> exn::Result<ExitCode, BenchError> {
     }
 
     if let Some(ref base_path) = cfg.compare_baseline {
-        let baseline = load_baseline(base_path)?;
+        let mut baseline = load_baseline(base_path)?;
+        if let Some(filter) = &cfg.filter {
+            baseline.retain_matching(filter);
+        }
         let cmp = compare_reports_with_options(
             &baseline,
             &report,

@@ -32,7 +32,7 @@ All single-node and distributed worker tiers use uniform AWS `m8gd` instances (G
 ## 4. Zero-Tuning Fair Contract & 7 Standard Metrics
 
 - **Out-of-the-box defaults**: GooseDB automatically sets its default memory budget to `min(cgroup_memory_max, host_MemTotal) * 80%` and uses `available_parallelism()` threads. Benchmark runners pass only the data catalog path and local NVMe scratch directory (`GOOSE_SCRATCH_DIR`) — no per-query overrides, join hints, or manual memory tuning.
-- **Byte-identical inputs & oracle verification**: All engines read the exact same SHA-256-verified Parquet files. Every passing query is verified against reference outputs (row count, `1e-4` float tolerance, tie-aware ordering). Failed, mismatched, OOM, or timed-out (`> 1800s`) queries are recorded as `FAIL` and excluded from totals/geomean.
+- **Byte-identical inputs & oracle verification**: All engines read the exact same SHA-256-verified Parquet files. Published totals include only queries verified against reference outputs. Decimal, integer and string cells compare exactly. Float pairs have a relative tolerance of `1e-4` and an absolute tolerance of `1e-6`. Ordering respects suite-specific ties. Row counts alone do not verify an answer. Use `require_verified=False` only for exploratory timings. Failed, mismatched, OOM, or timed-out (`> 1800s`) queries are recorded as `FAIL` and excluded from totals/geomean.
 - **7 Reported Metrics**:
   1. `Completed` (`N / Total`)
   2. `Geomean` (s)

@@ -22,6 +22,7 @@ mod input;
 #[doc(hidden)]
 pub mod test_utils;
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
@@ -211,6 +212,26 @@ pub struct BenchReport {
     pub workloads: Vec<WorkloadResult>,
 }
 
+fn matches_filter(name: &str, filter: &str) -> bool {
+    filter
+        .split(',')
+        .map(str::trim)
+        .any(|part| !part.is_empty() && name.contains(part))
+}
+
+impl BenchReport {
+    /// Compare a requested subset against the same subset of a full baseline.
+    pub fn retain_matching(&mut self, filter: &str) {
+        self.workloads.retain(|w| matches_filter(&w.name, filter));
+    }
+
+    fn results_agree(&self, base: &WorkloadResult, current: &WorkloadResult) -> bool {
+        let comparison =
+            tolerance_for(&report_tolerances(self), &current.name).map(|t| t.comparison);
+        reports_agree(base, current, comparison)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComparisonVerdict {
     Ok,
@@ -248,6 +269,7 @@ pub struct ComparisonRow {
 #[derive(Debug, Clone)]
 pub struct ComparisonSummary {
     pub config_mismatches: Vec<String>,
+    pub workload_errors: Vec<String>,
     pub rows: Vec<ComparisonRow>,
     pub passed: bool,
     pub max_regression_pct: f64,
@@ -257,7 +279,8 @@ pub struct ComparisonSummary {
 impl ComparisonSummary {
     /// Identity and result failures are final. Only timing regressions get a second run.
     pub fn has_hard_failure(&self, allow_cross_config: bool) -> bool {
-        (!allow_cross_config && !self.config_mismatches.is_empty())
+        !self.workload_errors.is_empty()
+            || (!allow_cross_config && !self.config_mismatches.is_empty())
             || self.rows.iter().any(|r| {
                 r.verdict == ComparisonVerdict::ChecksumMismatch
                     || (!allow_cross_config && r.verdict == ComparisonVerdict::MissingInBaseline)
@@ -1397,7 +1420,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
 
     for wl in workloads {
         if let Some(ref f) = cfg.filter
-            && !f.split(',').any(|part| wl.name.contains(part))
+            && !matches_filter(wl.name, f)
         {
             continue;
         }
@@ -1510,7 +1533,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
         });
     }
 
-    if external.is_some() && results.is_empty() {
+    if results.is_empty() {
         exn::bail!(BenchError::internal(
             "No queries matched the requested filter"
         ));
@@ -1636,7 +1659,25 @@ pub fn compare_reports_with_options(
     let checksum_enforced =
         same_suite && baseline.seed == current.seed && baseline.rows == current.rows;
     let mut rows = Vec::with_capacity(current.workloads.len());
-    let mut passed = allow_cross_config || config_mismatches.is_empty();
+    let mut workload_errors = Vec::new();
+    for (label, report) in [("baseline", baseline), ("current", current)] {
+        let mut names = BTreeSet::new();
+        if report.workloads.is_empty() {
+            workload_errors.push(format!("{label} has no workloads"));
+        }
+        for w in &report.workloads {
+            if !names.insert(&w.name) {
+                workload_errors.push(format!("{label} repeats workload {}", w.name));
+            }
+        }
+    }
+    for base in &baseline.workloads {
+        if !current.workloads.iter().any(|w| w.name == base.name) {
+            workload_errors.push(format!("Missing workload in current run: {}", base.name));
+        }
+    }
+    let mut passed =
+        workload_errors.is_empty() && (allow_cross_config || config_mismatches.is_empty());
 
     for curr in &current.workloads {
         let base_opt = baseline.workloads.iter().find(|b| b.name == curr.name);
@@ -1658,9 +1699,7 @@ pub fn compare_reports_with_options(
                 } else {
                     0.0
                 };
-                let comparison =
-                    tolerance_for(&report_tolerances(current), &curr.name).map(|t| t.comparison);
-                let verdict = if checksum_enforced && !reports_agree(base, curr, comparison) {
+                let verdict = if checksum_enforced && !current.results_agree(base, curr) {
                     passed = false;
                     ComparisonVerdict::ChecksumMismatch
                 } else if delta_pct > max_regression_pct {
@@ -1692,6 +1731,7 @@ pub fn compare_reports_with_options(
 
     ComparisonSummary {
         config_mismatches,
+        workload_errors,
         rows,
         passed,
         max_regression_pct,
@@ -1747,7 +1787,11 @@ pub fn print_report_table(report: &BenchReport, cache_reused: bool) {
 }
 
 pub fn print_comparison_table(summary: &ComparisonSummary) {
-    for mismatch in &summary.config_mismatches {
+    for mismatch in summary
+        .config_mismatches
+        .iter()
+        .chain(&summary.workload_errors)
+    {
         println!("{mismatch}");
     }
     println!(

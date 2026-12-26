@@ -113,7 +113,7 @@ Use `--query-suite suite.json` to run SQL against an immutable local dataset. Pa
 }
 ```
 
-For an Iceberg table, supply `{"format":"iceberg","root":"events","snapshot_id":123}` as the table entry. A suite must specify its snapshot. A Parquet table can supply a `file_sizes` object mapping its declared paths to expected byte lengths; mismatches fail before timing. Every query result must reproduce exactly across warmup runs, measured iterations and baseline comparisons. A float column whose value depends on the order in which parallel drivers combine partial results can declare a bound under `float_tolerances`, keyed by query name: `{"columns": [1], "relative": 1e-9, "justification": "..."}` (or `"ulp"`). Built-in workloads declare theirs in [suite.rs](crates/goose-bench/src/suite.rs). The throughput columns use the declared size of the whole input. The baseline records the manifest, query checksums and timings. Compare runs with the same manifest and execution settings.
+For an Iceberg table, supply `{"format":"iceberg","root":"events","snapshot_id":123}` as the table entry. A suite must specify its snapshot. A Parquet table can supply a `file_sizes` object mapping its declared paths to expected byte lengths; mismatches fail before timing. Every query result must reproduce exactly across warmup runs, measured iterations and baseline comparisons. A float column whose value depends on the order in which parallel drivers combine partial results can declare a bound under `float_tolerances`, keyed by query name: `{"columns": [1], "relative": 1e-9, "justification": "..."}` (or `"ulp"`). Built-in workloads declare theirs in [suite.rs](crates/goose-bench/src/suite.rs). The throughput columns use the declared size of the whole input. The baseline records the manifest, query checksums and timings. A filter must match a workload. The same filter selects baseline rows, and missing workloads fail comparison. The microbenchmark report uses `goose-bench --check-results` to compare two saved reports on stdin as a JSON array, including declared float tolerances. Older bundles without bounded values require matching full checksums. Compare runs with the same manifest and execution settings.
 
 ```sh
 cargo x bench --query-suite suite.json --save-baseline before.json
@@ -122,7 +122,7 @@ cargo x bench --query-suite suite.json --compare-baseline before.json
 
 ### Measure a specialized execution path
 
-[docs/fast-paths.md](docs/fast-paths.md) lists each specialized aggregation and join path, the generic path that replaces it, and its id. `--disable-fast-path <id>[,<id>]` runs a suite with those paths replaced. `--fast-path-matrix <all|id[,id]>` first runs a baseline. It then reruns the queries that selected each path with only that path disabled. It prints a Markdown table of medians and fails when any result changes. The script generates TPC-H data at the given scale factor and runs the matrix:
+[docs/fast-paths.md](docs/fast-paths.md) lists each specialized aggregation and join path, the generic path that replaces it, and its id. `--disable-fast-path <id>[,<id>]` runs a suite with those paths replaced. `--fast-path-matrix <all|id[,id]>` first runs a baseline. It then reruns the queries that selected each path with only that path disabled. It prints a Markdown table of medians and compares answers under the same column rules as a baseline. The script generates TPC-H data at the given scale factor and runs the matrix:
 
 ```sh
 scripts/bench-fast-paths.sh 1 Q03,Q18 5 agg-radix,join-direct-lookup 8

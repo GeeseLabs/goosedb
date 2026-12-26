@@ -58,16 +58,14 @@ def compute_suite_scorecard(
     tier_name: str,
     total_expected_queries: int | None = None,
     hourly_rate_usd: float | None = None,
-    require_verified: bool = False,
+    require_verified: bool = True,
 ) -> dict[str, Any]:
     """Compute the 7 standard public metrics from per-query result records.
 
     Failed, mismatched (`status="mismatch"`), OOM, or timed-out queries are excluded
     from wall-time totals and geometric mean denominators, and reported explicitly in
-    `failed_queries`. Passing unverified queries (e.g., single-engine runs without an
-    external oracle, or paired runs where the peer engine OOMed) remain counted in
-    `completed` unless `require_verified=True`, and are tracked separately in
-    `verified_queries` / `unverified_queries`.
+    `failed_queries`. By default only verified answers contribute to published
+    totals. Pass require_verified=False for an exploratory timing run.
     """
     hw = load_hardware_config()
     if hourly_rate_usd is None:
@@ -77,17 +75,22 @@ def compute_suite_scorecard(
     ok_items: list[tuple[str, dict[str, Any]]] = []
     failed_qids: list[str] = []
 
+    unverified_count = 0
+    row_count_only = 0
     for qid, rec in sorted(query_records.items()):
         is_ok = rec.get("status") == "ok" and rec.get("wall_s") is not None
-        if require_verified:
-            is_ok = is_ok and rec.get("verified") is True
+        verified = rec.get("verified") is True and rec.get("verify_mode") != "oracle_row_count"
+        if is_ok and not verified:
+            unverified_count += 1
+            if rec.get("verify_mode") == "oracle_row_count":
+                row_count_only += 1
+            is_ok = not require_verified
         if is_ok:
             ok_items.append((qid, rec))
         else:
             failed_qids.append(qid)
 
-    verified_count = sum(1 for _, r in ok_items if r.get("verified") is True)
-    unverified_count = len(ok_items) - verified_count
+    verified_count = len(ok_items) if require_verified else len(ok_items) - unverified_count
 
     walls = [float(r["wall_s"]) for _, r in ok_items]
     total_wall_s = sum(walls)
@@ -113,6 +116,7 @@ def compute_suite_scorecard(
         "completed_label": f"{len(ok_items)}/{total_n}",
         "verified_queries": verified_count,
         "unverified_queries": unverified_count,
+        "row_count_only_queries": row_count_only,
         "failed_queries": failed_qids,
         "geomean_s": round(geomean_s, 4),
         "total_wall_s": round(total_wall_s, 2),
@@ -142,4 +146,10 @@ def render_scorecard_markdown(title: str, rows: list[tuple[str, dict[str, Any]]]
             f"`{sc['peak_rss_gib']:.1f} / {sc['total_spill_gib']:.1f}` | "
             f"`{sc['total_read_gib']:.1f}` | `${sc['on_demand_cost_usd_per_suite']:.4f}` |"
         )
+    for label, sc in rows:
+        if sc.get("unverified_queries"):
+            lines.append(
+                f"\n{label} had {sc['unverified_queries']} unverified queries, "
+                f"including {sc.get('row_count_only_queries', 0)} checked by row count alone."
+            )
     return "\n".join(lines) + "\n"

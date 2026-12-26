@@ -633,7 +633,7 @@ def main() -> None:
                             rec["verify_error"] = str(exc)
                     elif isinstance(exp, dict) and "rows" in exp:
                         ok = rec["rows"] == int(exp["rows"])
-                        rec["verified"] = ok
+                        rec["verified"] = False
                         rec["verify_mode"] = "oracle_row_count" if ok else "row_count_mismatch"
                         if not ok:
                             rec["status"] = "mismatch"

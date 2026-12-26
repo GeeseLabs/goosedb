@@ -19,7 +19,7 @@ Checks:
 1. Rust tests (`crates/**/tests/**`, `crates/**/examples/**`, `#[cfg(test)]` blocks):
    flags ad-hoc `.abs() < eps` / `.abs() <= eps` epsilon assertions outside
    `crates/goose-test-utils/src/comparison.rs` and the explicit allowlist.
-2. Python test/bench scripts (`scripts/**/*.py`):
+2. Python test/bench scripts (`scripts/**/*.py`, `benchmarks/verify/**/*.py`):
    flags `math.isclose` / `pytest.approx` / `assertAlmostEqual`, `abs(a - b) <= tol`
    comparisons, and blanket `*_TOL` constants outside the allowlist.
 3. sqllogictest files (`tests/sqllogictest/**/*.slt`):
@@ -367,6 +367,7 @@ def discover(root: Path) -> list[str]:
     for base, suffix in (
         (root / "crates", ".rs"),
         (root / "scripts", ".py"),
+        (root / "benchmarks" / "verify", ".py"),
         (root / "tests" / "sqllogictest", ".slt"),
     ):
         if not base.exists():

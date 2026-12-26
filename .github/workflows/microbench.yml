@@ -153,6 +153,7 @@ jobs:
             BASE_FLAG=(--baseline "$RUNNER_TEMP/baseline/bundle.json")
           fi
           python3 scripts/bench/microbench_report.py \
+            --goose-bench ./target/release/goose-bench --fail-on-checksum \
             --git-sha "${GITHUB_SHA::8}" \
             --arch "${{ matrix.arch }}" \
             --suite-json "core=$OUT/core.json" \
