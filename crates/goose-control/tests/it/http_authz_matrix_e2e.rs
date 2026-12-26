@@ -36,13 +36,14 @@ use crate::common::TestHttpServer;
 #[tokio::test]
 async fn route_scope_allowlist() {
     const READ: &str = "query:read";
+    const MAINTAIN: &str = "query:maintain";
     const WRITE: &str = "query:write";
     const ADMIN: &str = "cluster:admin";
     const OVERRIDE: &str = "workspace:override";
     const ORIGIN: &str = "https://console.example";
     let public: &[&str] = &["public"];
     let worker = &["worker"];
-    let jobs = &[READ, WRITE, ADMIN];
+    let jobs = &[READ, MAINTAIN, WRITE, ADMIN];
     let select = r#"{"sql":"SELECT 1","wait_ms":5000}"#;
     let drop_table = r#"{"sql":"DROP TABLE IF EXISTS absent_fixture","wait_ms":5000}"#;
     let note = r#"{"content":"SELECT 1"}"#;
@@ -52,6 +53,7 @@ async fn route_scope_allowlist() {
         let edit = mutation(ADMIN);
         let save = mutation("notebook:write");
         let mut validate = vec![READ, OVERRIDE];
+        validate.extend(mutation(MAINTAIN));
         validate.extend(&write);
         // Allowed requests have an exact handler status. Missing workers, an absent
         // workspace ETag and incomplete worker messages exercise post-auth errors.
