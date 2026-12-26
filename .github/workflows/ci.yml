@@ -32,6 +32,7 @@ env:
   CARGO_PROFILE_TEST_STRIP: symbols
   UV_VERSION: "0.13.13"
   RUST_TOOLCHAIN: "1.100.1"
+  CI_FORGE_VERSION: "v0.2.4"
 
 permissions:
   contents: read
@@ -151,6 +152,17 @@ jobs:
       - name: Build the documentation site
         if: ${{ needs.changes.outputs.docs == 'true' }}
         run: python3 scripts/check-doc-snippets.py && npm --prefix docs ci && npm --prefix docs run build
+
+  release-smoke:
+    needs: changes
+    if: ${{ needs.changes.outputs.python == 'true' || (needs.changes.outputs.code == 'true' && github.event_name != 'pull_request') }}
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - if: ${{ needs.changes.outputs.python == 'true' }}
         run: cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-release.sh target/debug
       - if: ${{ needs.changes.outputs.python == 'true' }}
@@ -227,26 +239,121 @@ jobs:
   test:
     needs: changes
     if: ${{ needs.changes.outputs.code == 'true' }}
-    name: test (ubuntu-24.04, stable)
+    name: test (ubuntu-24.04, stable, shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
-      RUSTUP_TOOLCHAIN: stable
       RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free disk for Rust test binaries
         run: sudo sh -c 'rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc >/dev/null 2>&1' &
-      - run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Configure Forge paths (PR fast path)
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          echo "FORGE_HOME=${RUNNER_TEMP}/forge-home" >> "$GITHUB_ENV"
+          echo "FORGE_STORE=${RUNNER_TEMP}/forge-store" >> "$GITHUB_ENV"
+          echo "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}" >> "$GITHUB_ENV"
+      - name: Install Rust toolchain (PR Forge backend)
+        if: ${{ github.event_name == 'pull_request' }}
+        run: rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal
+      - name: Install verified Forge backend (PR fast path)
+        if: ${{ github.event_name == 'pull_request' }}
+        run: ./scripts/install-forge.sh
+      - name: Restore Forge store cache (read-only on PRs)
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/forge-store
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: forge-store-${{ env.CI_FORGE_VERSION }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-
+          restore-keys: |
+            forge-store-${{ env.CI_FORGE_VERSION }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Install Rust toolchain (LLVM golden baseline)
+        if: ${{ github.event_name != 'pull_request' }}
+        run: rustup toolchain install stable --profile minimal
+      - if: ${{ github.event_name != 'pull_request' }}
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf # v2.87.2
         with:
           tool: cargo-nextest
-      - name: Workspace tests (unit, behavior, integration, DST smoke, fuzz_smoke, metamorphic)
-        id: nextest
-        run: cargo nextest run --workspace --tests --examples --locked --no-fail-fast
-      - name: Documentation tests
-        if: ${{ !cancelled() && steps.nextest.outcome != 'skipped' }}
+      - name: Workspace tests via Forge (unit, behavior, integration, DST smoke, fuzz_smoke, metamorphic)
+        id: nextest-forge
+        if: ${{ github.event_name == 'pull_request' }}
+        run: forge +${{ env.RUST_TOOLCHAIN }} nextest run --workspace --tests --examples --locked --no-fail-fast --partition hash:${{ matrix.shard }}/2
+      - name: Documentation tests via Forge
+        if: ${{ github.event_name == 'pull_request' && !cancelled() && steps.nextest-forge.outcome != 'skipped' && matrix.shard == 1 }}
+        run: forge +${{ env.RUST_TOOLCHAIN }} test --workspace --locked --doc
+      - name: Workspace tests via LLVM (unit, behavior, integration, DST smoke, fuzz_smoke, metamorphic)
+        id: nextest-llvm
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: cargo nextest run --workspace --tests --examples --locked --no-fail-fast --partition hash:${{ matrix.shard }}/2
+      - name: Documentation tests via LLVM
+        if: ${{ github.event_name != 'pull_request' && !cancelled() && steps.nextest-llvm.outcome != 'skipped' && matrix.shard == 1 }}
+        env:
+          RUSTUP_TOOLCHAIN: stable
         run: cargo test --workspace --locked --doc
+
+  # Warm and compact the shared Forge build store on main so PR test shards get
+  # high store hit rates while staying well within GitHub's 10 GiB cache cap.
+  # Main itself continues to gate on LLVM in the `test` job above.
+  forge-cache-warm:
+    needs: changes
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' }}
+    name: Warm Forge store cache (main)
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk for Rust test binaries
+        run: sudo sh -c 'rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc >/dev/null 2>&1' &
+      - name: Configure Forge paths
+        run: |
+          echo "FORGE_HOME=${RUNNER_TEMP}/forge-home" >> "$GITHUB_ENV"
+          echo "FORGE_STORE=${RUNNER_TEMP}/forge-store" >> "$GITHUB_ENV"
+      - run: rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal
+      - name: Install verified Forge backend
+        run: ./scripts/install-forge.sh
+      - uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf # v2.87.2
+        with:
+          tool: cargo-nextest
+      - name: Restore previous Forge store cache
+        id: forge-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/forge-store
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: forge-store-${{ env.CI_FORGE_VERSION }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            forge-store-${{ env.CI_FORGE_VERSION }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-
+            forge-store-${{ env.CI_FORGE_VERSION }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Compile workspace test artifacts into Forge store
+        run: forge +${{ env.RUST_TOOLCHAIN }} nextest run --no-run --workspace --tests --examples --locked
+      - name: Compact Forge store below cache budget
+        run: forge store gc --max-size 4G
+      - name: Save compacted Forge store cache
+        if: ${{ steps.forge-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/forge-store
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: forge-store-${{ env.CI_FORGE_VERSION }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
 
   # MSRV, macOS, Windows, arm64 allocator, and Alpine musl static packaging run on
   # pushes to main and manual dispatches so PRs get fast feedback without queue buildup.
@@ -531,7 +638,7 @@ jobs:
 
   required:
     if: ${{ always() }}
-    needs: [changes, check, test, python-install-gate, clients, docker, test-msrv, test-macos, allocator-arm64, windows-x64, musl-static-cli]
+    needs: [changes, check, release-smoke, test, python-install-gate, clients, docker, test-msrv, test-macos, allocator-arm64, windows-x64, musl-static-cli]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every gate to pass
