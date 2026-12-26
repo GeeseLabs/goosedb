@@ -259,8 +259,10 @@ pub struct QuerySpillAccount {
     query_id: String,
     generation: u64,
     quota_bytes: Option<u64>,
+    quota_lock: Mutex<()>,
     state: AtomicU8,
     cancelled: Arc<AtomicBool>,
+    scans: goose_vector::ScanByteBudget,
     terminal_error: Mutex<Option<IoError>>,
     local_live_bytes: AtomicU64,
     remote_live_bytes: AtomicU64,
@@ -284,8 +286,10 @@ impl QuerySpillAccount {
             query_id: query_id.into(),
             generation,
             quota_bytes,
+            quota_lock: Mutex::new(()),
             state: AtomicU8::new(QUERY_STATE_RUNNING),
             cancelled,
+            scans: goose_vector::ScanByteBudget::current(),
             terminal_error: Mutex::new(None),
             local_live_bytes: AtomicU64::new(0),
             remote_live_bytes: AtomicU64::new(0),
@@ -293,6 +297,20 @@ impl QuerySpillAccount {
             cleanup_pending_bytes: AtomicU64::new(0),
             bytes_spilled: AtomicU64::new(0),
         })
+    }
+
+    pub(crate) fn upload_budget(
+        &self,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> goose_vector::ScanByteBudget {
+        let current = goose_vector::ScanByteBudget::current();
+        if current.read_cancellation().is_some() {
+            current
+        } else if self.scans.read_cancellation().is_some() {
+            self.scans.clone()
+        } else {
+            current.with_cancellation(cancel.unwrap_or_else(|| self.cancelled.clone()))
+        }
     }
 
     pub fn anonymous() -> Arc<Self> {
@@ -342,7 +360,13 @@ impl QuerySpillAccount {
         if let Some(err) = self.terminal_error() {
             return Err(exn::Exn::new(err));
         }
-        if self.state() != QuerySpillState::Running || self.cancelled.load(Ordering::Acquire) {
+        if self.state() != QuerySpillState::Running
+            || self.cancelled.load(Ordering::Acquire)
+            || self
+                .scans
+                .read_cancellation()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             exn::bail!(IoError::new(
                 ErrorCode::Cancelled,
                 format!("Query '{}' is no longer active for spill", self.query_id),
@@ -366,6 +390,9 @@ impl QuerySpillAccount {
         }
         *self.terminal_error.lock() = Some(error);
         self.cancelled.store(true, Ordering::Release);
+        if let Some(cancel) = self.scans.read_cancellation() {
+            cancel.store(true, Ordering::Release);
+        }
         true
     }
 
@@ -408,53 +435,24 @@ impl QuerySpillAccount {
     }
 
     pub(super) fn try_reserve_quota(&self, bytes: u64) -> exn::Result<(), IoError> {
-        if self.state() == QuerySpillState::Shedding {
-            let err = self.terminal_error().unwrap_or_else(|| {
-                IoError::new(
-                    ErrorCode::QuotaExceeded,
-                    format!(
-                        "Query '{}' was shed due to spill capacity exhaustion",
-                        self.query_id
-                    ),
-                )
-            });
-            return Err(exn::Exn::new(err));
-        }
-        let Some(quota) = self.quota_bytes else {
-            self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
-            return Ok(());
-        };
-        loop {
-            let pending = self.pending_bytes.load(Ordering::Acquire);
-            let live = self
-                .local_live_bytes
-                .load(Ordering::Acquire)
-                .saturating_add(self.remote_live_bytes.load(Ordering::Acquire))
-                .saturating_add(self.cleanup_pending_bytes.load(Ordering::Acquire));
-            let total = live.saturating_add(pending).saturating_add(bytes);
-            if total > quota {
+        self.check_active(self.generation)?;
+        // A reservation moving from pending to live must never appear as
+        // spare capacity to a concurrent writer on either tier.
+        let _guard = self.quota_bytes.map(|_| self.quota_lock.lock());
+        if let Some(quota) = self.quota_bytes {
+            let used = self.total_accounted_bytes();
+            if bytes > quota.saturating_sub(used) {
                 exn::bail!(IoError::new(
                     ErrorCode::QuotaExceeded,
                     format!(
-                        "Spill quota exceeded for query '{}': requested {bytes} bytes, accounted {} / {quota} bytes",
+                        "Spill quota exceeded for query '{}': requested {bytes} bytes, accounted {used} / {quota} bytes",
                         self.query_id,
-                        live.saturating_add(pending)
                     ),
                 ));
             }
-            if self
-                .pending_bytes
-                .compare_exchange_weak(
-                    pending,
-                    pending.saturating_add(bytes),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                return Ok(());
-            }
         }
+        self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
     }
 
     pub(super) fn release_pending(&self, bytes: u64) {
@@ -471,6 +469,7 @@ impl QuerySpillAccount {
     }
 
     fn commit_tier(&self, tier: SpillTier, reserved: u64, written: u64) {
+        let _guard = self.quota_bytes.map(|_| self.quota_lock.lock());
         if reserved != 0 {
             sub_saturating(&self.pending_bytes, reserved);
         }
@@ -485,6 +484,7 @@ impl QuerySpillAccount {
         if bytes == 0 {
             return;
         }
+        let _guard = self.quota_bytes.map(|_| self.quota_lock.lock());
         sub_saturating(self.tier_live_counter(tier), bytes);
         if defer_to_cleanup {
             self.cleanup_pending_bytes
@@ -521,8 +521,15 @@ impl QuerySpillAccount {
         self.commit_tier(SpillTier::Remote, reserved, written);
     }
 
-    pub(crate) fn release_remote_live(&self, bytes: u64, defer_to_cleanup: bool) {
-        self.release_tier_live(SpillTier::Remote, bytes, defer_to_cleanup);
+    pub(crate) fn defer_remote_cleanup(&self, bytes: u64) {
+        self.cleanup_pending_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn release_remote_live(&self, bytes: u64) {
+        let _guard = self.quota_bytes.map(|_| self.quota_lock.lock());
+        self.defer_remote_cleanup(bytes);
+        sub_saturating(&self.remote_live_bytes, bytes);
     }
 
     pub(crate) fn clear_remote_cleanup_pending(&self, bytes: u64) {

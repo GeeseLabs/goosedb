@@ -53,6 +53,10 @@ use crate::catalog::encode_stripes;
 use crate::catalog::invalid_archive;
 use crate::catalog::validate_stripe_batch;
 use crate::io_error;
+#[cfg(feature = "test-utils")]
+use crate::paged::PageIndex;
+#[cfg(feature = "test-utils")]
+use crate::paged::PageLayout;
 use crate::schema::GooseSchema;
 use crate::stripe::StripeMeta;
 use crate::stripe::StripeWriter;
@@ -263,8 +267,8 @@ impl FileTrailer {
     }
 }
 
-/// Recomputes footer and trailer CRC32 checksums on a mutated `.goose` byte image so fuzz
-/// harnesses can exercise downstream `rkyv` and page decoders past checksum validation.
+/// Recomputes checksums on a mutated image. Keep the outer repair even when the footer
+/// cannot describe the pages, so malformed archives still reach the reader.
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub fn reseal_trailer_checksums(image: &[u8]) -> Option<Vec<u8>> {
@@ -282,7 +286,66 @@ pub fn reseal_trailer_checksums(image: &[u8]) -> Option<Vec<u8>> {
     }
     let tcrc = crc32fast::hash(&out[t_start..t_start + 44]);
     out[t_start + 44..t_start + 48].copy_from_slice(&tcrc.to_le_bytes());
+    if let Ok(view) = GooseFileView::open_bytes(&out) {
+        reseal_pages(&mut out, &view).ok()?;
+    }
     Some(out)
+}
+
+#[cfg(feature = "test-utils")]
+fn reseal_pages(out: &mut Vec<u8>, view: &GooseFileView) -> Result<(), IoError> {
+    if view.validate_all_stripes().is_err() {
+        return Ok(());
+    }
+    let mut footer =
+        rkyv::deserialize::<GooseFileFooter, Error>(view.archived()).map_err(invalid_archive)?;
+    let stripes = &mut footer.stripes;
+    let mut changed = false;
+    for (i, span) in stripes.paged_page_index.iter_mut().enumerate() {
+        let start = span.offset as usize;
+        let range = start..start + span.compressed_len as usize;
+        let len = stripes.paged_data_len[i];
+        if let Ok(mut index) =
+            PageIndex::decode(&out[range.clone()], stripes.paged_page_count[i], len)
+        {
+            // Stripe validation bounds the chunk. PGI1 validation bounds each page within
+            // the chunk and each sub-block relative to its own page.
+            for page in &mut index.pages {
+                let start = stripes.paged_data_offset[i] as usize + page.rel_offset as usize;
+                let bytes = &out[start..start + page.compressed_len as usize];
+                page.crc32 = crc32fast::hash(bytes);
+                if let PageLayout::SubBlocks(blocks) = &mut page.layout {
+                    for block in blocks {
+                        let start = block.rel_offset as usize;
+                        block.crc32 =
+                            crc32fast::hash(&bytes[start..start + block.compressed_len as usize]);
+                    }
+                }
+            }
+            // Unknown extension records can make the re-encoded index shorter.
+            let encoded = index.encode()?;
+            if encoded.len() == range.len() {
+                out[range.clone()].copy_from_slice(&encoded);
+            }
+        }
+        let crc = crc32fast::hash(&out[range]);
+        changed |= span.crc32 != crc;
+        span.crc32 = crc;
+    }
+    if changed {
+        let (payload, footer_codec, footer_uncomp_len, footer_crc32) = footer.encode_payload()?;
+        let trailer = FileTrailer {
+            footer_comp_len: payload.len() as u32,
+            footer_uncomp_len,
+            footer_codec,
+            footer_crc32,
+            ..view.trailer
+        };
+        out.truncate(trailer.footer_offset as usize);
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&trailer.encode());
+    }
+    Ok(())
 }
 
 pub(crate) mod footer_record {

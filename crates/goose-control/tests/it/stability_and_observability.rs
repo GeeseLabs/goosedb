@@ -213,6 +213,7 @@ async fn ws_tunnel_heartbeat_ack_timeout_and_coordinator_half_open_eviction() {
     let cfg = WorkerChannelConfig {
         coordinator_url: format!("http://{mock_addr}"),
         worker_id: "silent-worker".into(),
+        memory_budget_bytes: None,
         direct_tcp_addr: None,
         http_addr: None,
         auth_token: None,
@@ -296,6 +297,7 @@ async fn ws_tunnel_heartbeat_ack_timeout_and_coordinator_half_open_eviction() {
         instance_id: 99,
         cpu_cores: 2,
         slot_capacity: 2,
+        memory_budget_bytes: None,
         direct_tcp_addr: None,
         http_addr: None,
         protocol_version: Some(goose_control::WORKER_PROTOCOL_VERSION),
@@ -319,6 +321,65 @@ async fn ws_tunnel_heartbeat_ack_timeout_and_coordinator_half_open_eviction() {
         .unwrap();
     assert_eq!(control.cluster.healthy_workers().len(), 0);
     drop(raw_ws);
+}
+
+#[tokio::test]
+async fn tunnel_hello_and_heartbeat_supply_pool_memory_budget() {
+    let control = ControlPlane::new(ControlPlaneConfig::default());
+    let cluster = &control.cluster;
+    let guard = cluster.start_pool(Default::default()).unwrap();
+    let pool = guard.pool_for_test();
+    let server = crate::common::TestHttpServer::start(control.clone()).await;
+    let mut worker = WorkerNode::start_tunnel_only(
+        ExecutionConfig::default().with_num_drivers(1),
+        goose_io::io_storage_provider_with_spill_dir(None),
+        None,
+        None,
+    )
+    .unwrap();
+    let budget = 256 << 20;
+    let cfg = WorkerChannelConfig {
+        coordinator_url: format!("http://{}", server.addr),
+        worker_id: "budget".into(),
+        memory_budget_bytes: Some(budget),
+        direct_tcp_addr: None,
+        http_addr: None,
+        auth_token: None,
+    };
+    let channel = WorkerChannelClient::connect(&worker, &cfg).await.unwrap();
+    assert_eq!(
+        cluster.healthy_workers()[0].memory_budget_bytes,
+        Some(budget)
+    );
+    assert!(cluster.set_worker_memory_budget("budget", None));
+    channel
+        .heartbeat(0, 1, None, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        cluster.healthy_workers()[0].memory_budget_bytes,
+        Some(budget)
+    );
+    let lease = pool
+        .acquire_with_demand(
+            cluster,
+            "first",
+            goose_control::pool::PoolAcquireRequest {
+                need: 1,
+                bytes: 1,
+                affinity_keys: &[],
+                estimated_memory_bytes: budget,
+            },
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert!(pool.select_workers_preview(cluster, 1, &[], 1).is_empty());
+    drop(lease);
+    assert_eq!(pool.select_workers_preview(cluster, 1, &[], 1), ["budget"]);
+    channel.close().await;
+    worker.stop();
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -383,6 +444,7 @@ async fn ws_tunnel_heartbeat_waiters_stay_aligned_across_send_heartbeat_and_canc
     let cfg = WorkerChannelConfig {
         coordinator_url: format!("http://{mock_addr}"),
         worker_id: "hb-align-worker".into(),
+        memory_budget_bytes: None,
         direct_tcp_addr: None,
         http_addr: None,
         auth_token: None,

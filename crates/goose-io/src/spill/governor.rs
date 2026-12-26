@@ -21,6 +21,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
@@ -42,6 +45,7 @@ pub use super::account::SpillPressureState;
 pub use super::account::SpillSpaceReclaimer;
 pub use super::account::SpillTier;
 use crate::IoError;
+use crate::spill::object::RemoteCleanupQueue;
 use crate::spill::volume::OsVolumeProbe;
 use crate::spill::volume::SpillVolumeProbe;
 use crate::spill::volume::SpillVolumeSnapshot;
@@ -143,6 +147,9 @@ pub struct SpillGovernor {
     policy: SpillCapacityPolicy,
     probe: Arc<dyn SpillVolumeProbe>,
     state: Mutex<GovernorState>,
+    query_quota: Option<u64>,
+    next_generation: AtomicU64,
+    pub(crate) remote: RemoteCleanupQueue,
     #[cfg(feature = "test-utils")]
     fault_hook: Mutex<Option<Arc<dyn SpillFaultHook>>>,
 }
@@ -158,6 +165,9 @@ impl SpillGovernor {
         Self {
             policy,
             probe,
+            query_quota: None,
+            next_generation: AtomicU64::new(1),
+            remote: RemoteCleanupQueue::default(),
             state: Mutex::new(GovernorState {
                 devices: HashMap::new(),
                 warned_root_devices: HashSet::new(),
@@ -175,6 +185,28 @@ impl SpillGovernor {
 
     pub fn with_probe(policy: SpillCapacityPolicy, probe: Arc<dyn SpillVolumeProbe>) -> Self {
         Self::new(policy, probe)
+    }
+
+    /// Limit each query across both tiers, independently of the device capacity.
+    pub fn with_query_quota(mut self, bytes: u64) -> Self {
+        self.query_quota = Some(bytes);
+        self
+    }
+
+    /// The coordinator shares its provider across requests. Bind the current
+    /// execution's budget here, never when constructing the provider.
+    pub fn open_query(&self, cancel: Option<Arc<AtomicBool>>) -> Arc<QuerySpillAccount> {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let scans = goose_vector::ScanByteBudget::current();
+        let id = scans.distributed_execution_id().unwrap_or(generation);
+        let account = QuerySpillAccount::new_scoped(
+            format!("{}/{id}", goose_ir::TenantTag::current().id()),
+            generation,
+            self.query_quota,
+            cancel.unwrap_or_default(),
+        );
+        self.register_query(&account);
+        account
     }
 
     pub fn policy(&self) -> SpillCapacityPolicy {
@@ -246,6 +278,10 @@ impl SpillGovernor {
             .filter(|account| account.state() == QuerySpillState::Running)
             .filter_map(|account| {
                 let tier_bytes = account.tier_live_bytes(tier);
+                // Pending writes alone hold no published remote segments.
+                if tier == SpillTier::Remote && tier_bytes == 0 {
+                    return None;
+                }
                 let pending = account.pending_bytes();
                 let reclaimable = tier_bytes.saturating_add(pending);
                 (reclaimable > 0).then_some((tier_bytes, pending, account))
@@ -738,9 +774,34 @@ impl SpillGovernor {
         }
     }
 
-    /// Retries deferred spill file removals whose initial `unlink` failed, releasing their
-    /// `cleanup_pending_bytes` once removal succeeds. Returns the number of files reconciled.
+    pub(crate) fn reserve_remote_segment(&self) -> bool {
+        if self.remote.reserve() {
+            return true;
+        }
+        self.remote.reconcile(None);
+        if self.remote.reserve() {
+            return true;
+        }
+        if let ShedOutcome::Shed(victim) =
+            self.shed_heaviest_victim(SpillTier::Remote, "remote segment capacity exhausted")
+        {
+            log::warn!("{}", victim.error);
+        }
+        false
+    }
+
+    /// Retry both tiers on shutdown, with one deadline for all remote passes.
+    pub fn drain_cleanup(&self) {
+        self.reconcile_local();
+        self.remote.drain();
+    }
+
+    /// Retry local unlinks and a bounded batch of deferred remote deletions.
     pub fn reconcile_cleanup(&self) -> usize {
+        self.reconcile_local() + self.remote.reconcile(None)
+    }
+
+    fn reconcile_local(&self) -> usize {
         let pending_by_device: Vec<(u64, Vec<PendingCleanup>)> = {
             let mut state = self.state.lock();
             state

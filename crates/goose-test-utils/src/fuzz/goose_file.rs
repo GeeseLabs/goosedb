@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Native `.goose` file decoding: superblock slots, catalog, stripes, page indexes, pages, and
+//! Native `.goose` file decoding: header, footer, stripes, page indexes, pages, and
 //! statistics, through both the local-file and the object-store readers.
 //!
 //! Nearly every byte of a `.goose` file is covered by a CRC32, so plain byte mutations stop at the
@@ -30,17 +30,23 @@ use goose_io::IoError;
 use goose_io::SimulatedObjectStore;
 use goose_io::SimulatedObjectStoreConfig;
 use goose_io::credentials::StorageCredentials;
+use goose_io::goose_format::file::DEFAULT_TAIL_READ_BYTES;
+use goose_io::goose_format::file::FileHeader;
 use goose_io::goose_format::file::reseal_trailer_checksums;
 use goose_io::sink::SinkWriteMode;
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
+use goose_vector::ScanPlanRequest;
 use goose_vector::TableSource;
 use goose_vector::Vector;
 
+use crate::ResultPolicy;
+use crate::comparison::compare_rows;
 use crate::fixtures::TestDir;
 
 /// Rows per seed table: page data dominates the file, so most edits land in pages and their
@@ -59,7 +65,7 @@ const MAX_EDITS: usize = 64;
 pub enum Depth {
     /// No root, catalog, or table decoded.
     Rejected,
-    /// The catalog decoded but no morsel was planned.
+    /// The footer decoded but no pages were read successfully.
     Opened,
     /// At least one morsel was read, decoding page indexes and pages.
     Scanned,
@@ -100,15 +106,11 @@ fn apply_edits(seed: &[u8], edits: &[u8]) -> Vec<u8> {
     image
 }
 
-/// Reads the image through the local-file reader and through the object-store reader, which
-/// locates the committed root from the file tail instead of the header slots.
+/// Compare both readers at open and at each scan, including failures.
 fn read_image(path: &Path, bytes: &[u8]) -> Depth {
     std::fs::write(path, bytes).expect("write fuzz input");
     let location = path.to_string_lossy();
-    let local = read_all(GooseFile::open_location(
-        &location,
-        StorageCredentials::default(),
-    ));
+    let local = GooseFile::open_location(&location, StorageCredentials::default());
     let store = Arc::new(SimulatedObjectStore::new(SimulatedObjectStoreConfig {
         ttfb_ms: 0.0,
         ttfb_jitter_ms: 0.0,
@@ -116,58 +118,110 @@ fn read_image(path: &Path, bytes: &[u8]) -> Depth {
         total_bandwidth_mb_s: 0.0,
         ..SimulatedObjectStoreConfig::default()
     }));
-    let remote = read_all(GooseFile::open_with_store(&location, store));
-    local.max(remote)
-}
-
-fn read_all(file: exn::Result<GooseFile, IoError>) -> Depth {
-    let Ok(file) = file else {
+    let remote = GooseFile::open_with_store(&location, store);
+    // A suffix GET omits the front header of large objects.
+    if bytes.len() as u64 > DEFAULT_TAIL_READ_BYTES && FileHeader::decode(bytes).is_err() {
+        assert_eq!(local.err().unwrap().code, ErrorCode::DataCorruption);
+        if let Err(error) = remote {
+            assert_ne!(error.code, ErrorCode::Internal, "{error}");
+        }
+        return Depth::Rejected;
+    }
+    let Some((local, remote)) = paired(local, remote) else {
         return Depth::Rejected;
     };
-    let schema = file.schema().clone();
+    assert_eq!(local.schema(), remote.schema());
+    let schema = local.schema();
+    let mut depth = Depth::Opened;
+    let Some((local, remote)) = paired(prepare(&local), prepare(&remote)) else {
+        return depth;
+    };
+    let mut scan = |request: ScanPlanRequest<'_>| {
+        let (left, right) = paired(
+            read_rows(&local, request, &mut depth),
+            read_rows(&remote, request, &mut depth),
+        )?;
+        compare_rows(&left, &right, &ResultPolicy::ordered().bitwise())
+            .unwrap_or_else(|err| panic!("{err}"));
+        Some(left)
+    };
+    let full = scan(ScanPlanRequest::new(None, &[], BATCH_ROWS));
+    if let Some(field) = schema.fields.first()
+        && field.data_type == DataType::Int64
+    {
+        let cutoff = SEED_ROWS as i64 / 2;
+        let filter = goose_ir::col(&field.name).gt(Expr::Literal(ScalarValue::Int64(cutoff)));
+        let projected = scan(ScanPlanRequest::new(Some(&[0]), &[filter], BATCH_ROWS));
+        if let (Some(rows), Some(actual)) = (full, projected) {
+            let expected: Vec<_> = rows
+                .into_iter()
+                .filter(|row| matches!(row[0], ScalarValue::Int64(id) if id > cutoff))
+                .map(|row| vec![row[0].clone()])
+                .collect();
+            compare_rows(&expected, &actual, &ResultPolicy::unordered())
+                .unwrap_or_else(|err| panic!("{err}"));
+        }
+    }
+    depth
+}
+
+fn paired<T>(local: exn::Result<T, IoError>, remote: exn::Result<T, IoError>) -> Option<(T, T)> {
+    match (local, remote) {
+        (Ok(left), Ok(right)) => Some((left, right)),
+        (Err(left), Err(right)) => {
+            // Short reads of corrupt spans can surface at either I/O layer.
+            let class = |error: &IoError| match error.code {
+                ErrorCode::Transport => ErrorCode::DataCorruption,
+                ErrorCode::Internal => panic!("{error}"),
+                code => code,
+            };
+            assert_eq!(class(&left), class(&right), "{left} vs {right}");
+            None
+        }
+        (Err(error), Ok(_)) => panic!("only local failed: {error}"),
+        (Ok(_), Err(error)) => panic!("only remote failed: {error}"),
+    }
+}
+
+fn prepare(file: &GooseFile) -> exn::Result<goose_io::GooseTableSource, IoError> {
     let _ = file.sort_keys();
     let _ = file.page_index_bytes();
-    let mut depth = Depth::Opened;
     let source = file.open_table("seed");
-    assert_eq!(source.schema(), &schema);
-    let _ = source.prepare_statistics();
+    assert_eq!(source.schema(), file.schema());
+    source.prepare_statistics()?;
     let _ = source.estimated_row_count();
-    for field in &schema.fields {
+    for field in &file.schema().fields {
         let _ = source.column_stats(&field.name);
         let _ = source.integer_bounds(&field.name);
         let _ = source.distinct_estimate(&field.name);
     }
-    if let Ok((morsels, _)) =
-        source.plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], BATCH_ROWS))
-    {
-        for morsel in morsels.iter().take(MAX_MORSELS) {
-            depth = Depth::Scanned;
-            if let Ok(batches) = source.read_morsel(morsel, BATCH_ROWS) {
-                for batch in batches {
-                    assert_eq!(batch.columns.len(), schema.len());
-                    for row in batch.active_indices().take(4) {
-                        let _ = batch.get_row(row);
-                    }
-                }
+    Ok(source)
+}
+
+fn read_rows(
+    source: &dyn TableSource,
+    request: ScanPlanRequest<'_>,
+    depth: &mut Depth,
+) -> exn::Result<Vec<Vec<ScalarValue>>, IoError> {
+    let (morsels, _) = source.plan_morsels(request)?;
+    let width = request
+        .projection
+        .map_or(source.schema().len(), <[usize]>::len);
+    let mut rows = Vec::new();
+    for morsel in morsels.iter().take(MAX_MORSELS) {
+        for batch in source.read_morsel(morsel, BATCH_ROWS)? {
+            assert_eq!(batch.columns.len(), width);
+            if width > 0 && batch.active_rows() > 0 {
+                *depth = Depth::Scanned;
             }
+            rows.extend(batch.active_indices().map(|row| batch.get_row(row)));
         }
     }
-    // A projected scan with a pushed-down filter takes the page-pruning and selective
-    // decoding paths.
-    if !schema.fields.is_empty() && schema.fields[0].data_type == DataType::Int64 {
-        let filter = goose_ir::col(&schema.fields[0].name)
-            .gt(Expr::Literal(ScalarValue::Int64(SEED_ROWS as i64 / 2)));
-        if let Ok((morsels, _)) = source.plan_morsels(goose_vector::ScanPlanRequest::new(
-            Some(&[0]),
-            std::slice::from_ref(&filter),
-            BATCH_ROWS,
-        )) {
-            for morsel in morsels.iter().take(MAX_MORSELS) {
-                let _ = source.read_morsel(morsel, BATCH_ROWS);
-            }
-        }
+    // Pruning can change which stripes fall in a bounded prefix.
+    if morsels.len() > MAX_MORSELS {
+        exn::bail!(IoError::overflow("fuzz scan exceeds morsel budget"));
     }
-    depth
+    Ok(rows)
 }
 
 fn seed_file() -> &'static [u8] {

@@ -186,11 +186,40 @@ pub mod goose_db {
 }
 
 pub mod parquet_reader {
+    use std::sync::Arc;
+
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::ParquetMetaData;
+    use parquet::file::properties::EnabledStatistics;
+    use parquet::file::properties::WriterProperties;
+
     pub use crate::parquet_reader::ColumnEstimates;
     pub use crate::parquet_reader::LazyParquetFile;
     pub use crate::parquet_reader::metadata::extract_rg_stats;
     pub use crate::parquet_reader::metadata::load_parquet_metadata_from_store_with_len;
     pub use crate::parquet_reader::metadata::parquet_schema_from_metadata;
+
+    /// Writes small pages and returns their index locations for targeted mutations.
+    pub fn indexed_parquet(
+        batch: &goose_vector::RowVector,
+        page_rows: usize,
+    ) -> (Vec<u8>, ParquetMetaData) {
+        let schema = Arc::new(
+            crate::parquet_writer::to_arrow_schema_with_field_ids(&batch.schema, None).unwrap(),
+        );
+        let batch = crate::arrow_batch::to_record_batch(&schema, batch).unwrap();
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_data_page_row_count_limit(page_rows)
+            .set_write_batch_size(page_rows)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+        (bytes, metadata)
+    }
 
     pub fn with_delete_positions(
         morsel: &goose_vector::IoMorsel,

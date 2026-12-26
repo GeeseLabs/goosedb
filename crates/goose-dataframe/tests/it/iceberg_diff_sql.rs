@@ -78,50 +78,42 @@ fn sql_iceberg_diff_end_to_end_and_pure_replace() {
     .unwrap();
     let s3 = current_snapshot_id(&tbl_dir);
 
-    // 1. Initial load via positional NULL -> S1.
-    assert_eq!(
-        query_single_i64(
-            &mut ctx,
-            &format!("SELECT SUM(val * _weight) FROM iceberg_diff('{loc}', NULL, {s1})")
-        ),
-        30
+    let assert_diff = |ctx: &SessionContext, args: &str, filter: &str, expected: &[[i64; 3]]| {
+        let sql = format!(
+            "SELECT id, val, _weight FROM iceberg_diff('{loc}', {args}) {filter} ORDER BY _weight, id"
+        );
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|row| row.map(ScalarValue::Int64))
+            .collect();
+        assert_eq!(crate::query_rows(ctx, &sql), expected, "{sql}");
+    };
+    assert_diff(&ctx, &format!("NULL, {s1}"), "", &[[1, 10, 1], [2, 20, 1]]);
+    assert_diff(
+        &ctx,
+        &format!("from_snapshot_id => {s1}, to_snapshot_id => {s2}"),
+        "",
+        &[[3, 30, 1], [4, 40, 1]],
     );
-
-    // 2. Named args S1 -> S2 (delta = +70).
-    assert_eq!(
-        query_single_i64(
-            &mut ctx,
-            &format!(
-                "SELECT SUM(val * _weight) FROM iceberg_diff('{loc}', from_snapshot_id => {s1}, to_snapshot_id => {s2})"
-            )
-        ),
-        70
+    // Omitting the end snapshot selects S3. The overwrite removes and re-adds id 2.
+    assert_diff(
+        &ctx,
+        &s1.to_string(),
+        "",
+        &[[1, 10, -1], [2, 20, -1], [2, 20, 1], [5, 100, 1]],
     );
-
-    // 3. Omitted to_snapshot_id defaults to current snapshot (S3): delta from S1 = 120 - 30 = +90.
-    assert_eq!(
-        query_single_i64(
-            &mut ctx,
-            &format!("SELECT SUM(val * _weight) FROM iceberg_diff('{loc}', {s1})")
-        ),
-        90
+    let overwrite = format!("{s2}, {s3}");
+    assert_diff(
+        &ctx,
+        &overwrite,
+        "WHERE _weight = 1",
+        &[[2, 20, 1], [5, 100, 1]],
     );
-
-    // 4. Filter pushdown on `_weight` (added rows only between S2 and S3 -> 20 + 100 = 120).
-    assert_eq!(
-        query_single_i64(
-            &mut ctx,
-            &format!("SELECT SUM(val) FROM iceberg_diff('{loc}', {s2}, {s3}) WHERE _weight = 1")
-        ),
-        120
-    );
-    // Deleted rows only between S2 and S3 -> 10 + 20 + 30 + 40 = 100.
-    assert_eq!(
-        query_single_i64(
-            &mut ctx,
-            &format!("SELECT SUM(val) FROM iceberg_diff('{loc}', {s2}, {s3}) WHERE _weight = -1")
-        ),
-        100
+    assert_diff(
+        &ctx,
+        &overwrite,
+        "WHERE _weight = -1",
+        &[[1, 10, -1], [2, 20, -1], [3, 30, -1], [4, 40, -1]],
     );
 
     // 5. Append one more file then run OPTIMIZE TABLE (creates a pure replace snapshot S5).
@@ -141,13 +133,18 @@ fn sql_iceberg_diff_end_to_end_and_pure_replace() {
         ),
         0
     );
-    // Mixed S3 -> S5 (append + replace) preserves exact delta (+50).
-    assert_eq!(
-        query_single_i64(
-            &mut ctx,
-            &format!("SELECT SUM(val * _weight) FROM iceberg_diff('{loc}', {s3}, {s5})")
-        ),
-        50
+    // A mixed append/replace reports both sides of the file rewrite.
+    assert_diff(
+        &ctx,
+        &format!("{s3}, {s5}"),
+        "",
+        &[
+            [2, 20, -1],
+            [5, 100, -1],
+            [2, 20, 1],
+            [5, 100, 1],
+            [6, 50, 1],
+        ],
     );
 
     // 6. Compound synthetic + data column predicates (`_weight`, `_file LIKE`, `_pos`) + LIMIT.

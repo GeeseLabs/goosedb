@@ -37,7 +37,7 @@ async fn delegated_catalog_forwards_identity_without_a_tenant() {
         ..Default::default()
     })
     .with_global_context(global.clone());
-    let jwt = serde_json::from_str::<serde_json::Value>(include_str!("../auth_vectors.json"))
+    let jwt = serde_json::from_str::<serde_json::Value>(include_str!("../it/auth_vectors.json"))
         .unwrap()["tokens"]["HS256"]
         .as_str()
         .unwrap()

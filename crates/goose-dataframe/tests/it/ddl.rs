@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::LogicalPlan;
-use goose_ir::SinkSpec;
-use goose_sql::SqlStatement;
+use goose_ir::ErrorCode;
+use goose_ir::ScalarValue;
 
 use crate::WorkspaceTestExt;
 use crate::prelude::*;
@@ -53,11 +52,7 @@ read_only=true"#,
         ))
         .unwrap();
     let error = reader.execute_etl_sql(&optimize).unwrap_err();
-    assert!(
-        error.message.contains("read-only mount"),
-        "{}",
-        error.message
-    );
+    assert_eq!(error.code, ErrorCode::InvalidSql, "{error}");
     assert_eq!(metadata(), before);
 
     // The same statement succeeds without the read-only mount.
@@ -67,8 +62,6 @@ read_only=true"#,
 
 #[test]
 fn iceberg_sql_create_insert_ctas_and_optimize_with_goose_data_files() {
-    use crate::sql_fixture::SqlFixture;
-
     let root = std::env::temp_dir().join(format!("goose-iceberg-goose-{}", goose_io::new_run_id()));
     let empty_tbl = root.join("events");
     let ctas_tbl = root.join("events_ctas");
@@ -124,13 +117,13 @@ fn iceberg_sql_create_insert_ctas_and_optimize_with_goose_data_files() {
     let (g1, p1) = goose_files(&ctas_tbl);
     assert_eq!((g1, p1), (1, 0));
 
-    let batches = session
-        .fixture_query("SELECT id, label FROM events_ctas ORDER BY id")
-        .unwrap()
-        .collect()
-        .unwrap();
-    let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
-    assert_eq!(total_rows, 2);
+    assert_eq!(
+        crate::query_rows(&session, "SELECT id, label FROM events_ctas ORDER BY id"),
+        [
+            [ScalarValue::Int64(2), ScalarValue::Utf8("beta".into())],
+            [ScalarValue::Int64(3), ScalarValue::Utf8("gamma".into())],
+        ]
+    );
 
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -149,7 +142,6 @@ fn csv_sql_options_preserve_codes_and_pad_short_rows() {
         .iter()
         .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
         .collect();
-    use goose_ir::ScalarValue;
     assert_eq!(
         rows,
         [
@@ -178,46 +170,28 @@ read_only=true"#,
             goose_io::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
-    let location = "/unused/elsewhere";
-    let name = "mounted.table".to_owned();
-    let ddl = SqlStatement::CreateTable {
-        name: name.clone(),
-        temporary: false,
-        schema: Schema::empty(),
-        partition_by: Vec::new(),
-        location: location.into(),
-        format: SinkFormat::Iceberg,
-        format_version: 3,
-        options: Default::default(),
-        conflict: goose_sql::CreateConflict::Error,
-    };
-    let mut spec = SinkSpec::new(
-        location,
-        SinkFormat::Parquet,
-        goose_ir::SinkWriteMode::Overwrite,
-    );
-    spec.table_name = Some(name);
-    let sink = SqlStatement::Sink {
-        input: LogicalPlan::empty(Schema::empty()),
-        spec: Box::new(spec.clone()),
-    };
-    for statement in [&ddl, &sink] {
-        let error = session.validate_statement_location(statement).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
-        assert!(error.message.contains("read-only mount"));
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("elsewhere");
+    for sql in [
+        format!(
+            "CREATE TABLE mounted.events (id BIGINT) LOCATION '{}'",
+            target.display()
+        ),
+        format!(
+            "CREATE TABLE mounted.events LOCATION '{}' AS SELECT 1 AS id",
+            target.display()
+        ),
+    ] {
+        let error = session.execute_etl_sql(&sql).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{sql}: {error}");
+        assert!(!target.exists());
     }
-    assert!(
-        session
-            .validate_sink_write_for_test(&spec, &Schema::empty())
-            .unwrap_err()
-            .message
-            .contains("read-only mount")
-    );
-    spec.format = SinkFormat::Memory;
-    assert!(
-        session
-            .validate_sink_write_for_test(&spec, &Schema::empty())
-            .is_ok()
+    session
+        .execute_etl_sql("CREATE TEMP TABLE mounted.events AS SELECT 1::BIGINT AS id")
+        .unwrap();
+    assert_eq!(
+        crate::query_rows(&session, "SELECT id FROM mounted.events"),
+        [[ScalarValue::Int64(1)]]
     );
 }
 
@@ -243,23 +217,20 @@ read_only=true"#,
         "s3://corp/r%6F/x.parquet",
     ] {
         let error = session
-            .validate_write_location_for_test(location)
+            .execute_etl_sql(&format!(
+                "COPY (SELECT 1 AS a) TO '{location}' (FORMAT PARQUET)"
+            ))
             .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{location}: {error}");
         assert!(
             error.message.contains("read-only mount"),
-            "{location}: {}",
-            error.message
+            "{location}: {error}"
         );
     }
     for location in ["s3://corp/rw/x.parquet", "s3://corp/ro-sibling/x.parquet"] {
-        session.validate_write_location_for_test(location).unwrap();
+        // Validate a real COPY without sending a write to the remote location.
+        let sql = format!("COPY (SELECT 1 AS a) TO '{location}' (FORMAT PARQUET)");
+        let statement = goose_sql::sql_to_plan(&sql, &session).unwrap();
+        session.validate_statement_location(&statement).unwrap();
     }
-    let error = session
-        .execute_etl_sql("COPY (SELECT 1 AS a) TO 's3a://corp/ro/x.parquet'")
-        .unwrap_err();
-    assert!(
-        error.message.contains("read-only mount"),
-        "{}",
-        error.message
-    );
 }

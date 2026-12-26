@@ -81,17 +81,63 @@ impl ControlPlane {
         Ok((target, options))
     }
 
+    /// One automatic maintenance pass. Drain interrupts catalog reads as well
+    /// as any compaction already dispatched to workers.
+    pub async fn auto_compact_if_idle(&self) -> exn::Result<(), ControlError> {
+        if self.is_draining() {
+            exn::bail!(ControlError::cancelled("Coordinator draining"));
+        }
+        let control = self.clone();
+        spawn_blocking(move || {
+            let busy = || control.is_draining() || control.cluster.active_queries() > 0;
+            if busy() {
+                return;
+            }
+            let _budget = goose_vector::ScanByteBudget::current()
+                .with_cancellation(control.draining.clone())
+                .enter();
+            for table in control.catalog_view().tables {
+                if busy() {
+                    break;
+                }
+                if table.kind == TableKind::Iceberg
+                    && table.pinned_snapshot_id().is_none()
+                    && let Ok(report) = control.catalog_maintenance(&table.name)
+                    && report.compaction_recommended
+                    && !busy()
+                    && let Err(error) =
+                        control.optimize_table(&table.name, &OptimizeOptions::default())
+                    && !control.is_draining()
+                {
+                    log::warn!("Auto-compact skipped for '{}': {error}", table.name);
+                }
+            }
+        })
+        .await
+        .map_err(|error| ControlError::internal(format!("Auto-compaction failed: {error}")))?;
+        if self.is_draining() {
+            exn::bail!(ControlError::cancelled("Coordinator draining"));
+        }
+        Ok(())
+    }
+
     /// Maintains a visible writable table using the same executor as SQL OPTIMIZE.
     pub fn optimize_table(
         &self,
         name: &str,
         options: &goose_dataframe::context::OptimizeOptions,
     ) -> exn::Result<goose_dataframe::context::MaintenanceCounts, ControlError> {
+        if self.is_draining() {
+            exn::bail!(ControlError::cancelled("Coordinator draining"));
+        }
         if self.jobs.options.read_only {
             exn::bail!(ControlError::access_denied(
                 "Server is running in read-only mode; maintenance operations are disabled"
             ));
         }
+        let _budget = goose_vector::ScanByteBudget::current()
+            .with_cancellation(self.draining.clone())
+            .enter();
         let _tenant = self.enter_tenant();
         let _context = self.global.enter();
         let snapshot = self.catalog_context();
@@ -100,7 +146,18 @@ impl ControlPlane {
                 "Session is read-only; maintenance operations are disabled"
             ));
         }
-        let _update = snapshot.catalog_update.write();
+        let gate = &snapshot.catalog_update;
+        let _update = loop {
+            if self.is_draining() {
+                exn::bail!(ControlError::cancelled("Coordinator draining"));
+            }
+            let poll = std::time::Duration::from_millis(10);
+            if let Some(writer) = gate.writer.try_lock_for(poll)
+                && let Some(snapshot) = gate.snapshot.try_write_for(poll)
+            {
+                break (writer, snapshot);
+            }
+        };
         let _active = snapshot.cluster.begin_query();
         let table = snapshot.resolve_catalog_table(name)?;
         snapshot.check_maintain_output(
@@ -127,7 +184,7 @@ impl ControlPlane {
                         Some(&goose_sql::ContextTarget::Name(vec![name.to_owned()])),
                     )
                     .map_err(ControlError::from_dataframe)?;
-                return snapshot.run_optimize(Some(name), &target, options, None);
+                return snapshot.run_optimize(Some(name), &target, options, Some(&self.draining));
             }
             TableKind::Iceberg => SinkFormat::Iceberg,
             _ => exn::bail!(ControlError::invalid_sql(
@@ -143,7 +200,7 @@ impl ControlPlane {
             location: table.record.location,
             catalog: None,
         };
-        snapshot.run_optimize(Some(name), &target, options, None)
+        snapshot.run_optimize(Some(name), &target, options, Some(&self.draining))
     }
 
     fn run_optimize(
@@ -244,7 +301,10 @@ impl ControlPlane {
         let mut committed = false;
         let result = execute(&workers, &mut committed);
         drop(lease);
+        let cancelled =
+            || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
         let result = if !committed
+            && !cancelled()
             && result
                 .as_ref()
                 .is_err_and(|error| error.code == ErrorCode::Transport)
@@ -255,7 +315,7 @@ impl ControlPlane {
         } else {
             result
         };
-        if !options.dry_run {
+        if !options.dry_run && (committed || !cancelled()) {
             self.publish_storage_changes(committed.then(|| target.location.clone()));
             let refreshed = self.catalog.refresh_optimized_target(target);
             match (&result, refreshed) {

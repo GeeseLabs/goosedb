@@ -23,6 +23,7 @@ use goose_control::BearerToken;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::JobOptions;
+use goose_control::JobStoreTier;
 use goose_control::MemoryJobStore;
 use goose_control::PgWireServer;
 use goose_control::jobs::Authenticator;
@@ -218,7 +219,11 @@ fn parse(name: &str, sql: &str, types: &[u32]) -> Vec<u8> {
 
 /// Binds the unnamed portal. `binary` applies to every parameter and result column.
 fn bind(statement: &str, values: &[Option<&[u8]>], binary: bool) -> Vec<u8> {
-    let mut body = [cstr(""), cstr(statement)].concat();
+    bind_portal("", statement, values, binary)
+}
+
+fn bind_portal(portal: &str, statement: &str, values: &[Option<&[u8]>], binary: bool) -> Vec<u8> {
+    let mut body = [cstr(portal), cstr(statement)].concat();
     let format = [0, 1, 0, u8::from(binary)];
     body.extend(format);
     body.extend((values.len() as u16).to_be_bytes());
@@ -235,7 +240,11 @@ fn describe(target: char, name: &str) -> Vec<u8> {
 }
 
 fn execute(limit: i32) -> Vec<u8> {
-    frame('E', &[&cstr("")[..], &limit.to_be_bytes()].concat())
+    fetch("", limit)
+}
+
+fn fetch(portal: &str, limit: i32) -> Vec<u8> {
+    frame('E', &[&cstr(portal)[..], &limit.to_be_bytes()].concat())
 }
 
 fn sync() -> Vec<u8> {
@@ -1039,6 +1048,186 @@ async fn extended_errors_skip_to_sync_and_portals_page_rows() {
         .await;
     assert_eq!(client.reply().await.unwrap().kind, '1');
     client.batch(&[sync()]).await;
+}
+
+#[tokio::test]
+async fn suspended_portals_follow_independent_cursors_after_lru_eviction() {
+    let server = Server::start(plane(
+        Default::default(),
+        JobOptions {
+            max_cached_result_bytes: 64 << 10,
+            ..Default::default()
+        },
+    ))
+    .await;
+    let mut client = server.client().await;
+    let mut other = server.client().await;
+    let jobs = &server.control.jobs;
+    let cache = jobs.results_for_test();
+    client.query("BEGIN").await;
+    let mut cursors = Vec::new();
+    for (name, start) in [("a", 1), ("b", 101), ("c", 201)] {
+        let end = start + 30;
+        let sql = format!("SELECT i FROM generate_series({start}, {end}) t(i) ORDER BY i");
+        let replies = client
+            .batch(&[
+                parse("", &sql, &[]),
+                bind_portal(name, "", &[], false),
+                fetch(name, 1),
+                sync(),
+            ])
+            .await;
+        assert_eq!(rows(&replies), [[start.to_string()]]);
+        let id = jobs.store.list(None, 1).pop().unwrap().job_id;
+        let weak = Arc::downgrade(&cache.cached(&id).unwrap());
+        cursors.push((name, start + 1, end, id, weak));
+    }
+    // A second session writes more than a cache's worth of integer vectors.
+    for _ in 0..10 {
+        let replies = other
+            .batch(&[
+                parse("", "SELECT i FROM generate_series(1, 2048) t(i)", &[]),
+                bind("", &[], false),
+                execute(1),
+                sync(),
+            ])
+            .await;
+        assert_eq!(kinds(&replies), ['1', '2', 'D', 's', 'Z']);
+    }
+    for (_, _, _, id, weak) in &cursors {
+        assert!(cache.cached(id).is_none());
+        assert!(weak.upgrade().is_some());
+    }
+
+    let mut seed = 43u32;
+    while !cursors.is_empty() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let index = seed as usize % cursors.len();
+        let (name, next, end, _, weak) = &mut cursors[index];
+        let limit = 1 + (seed >> 16) as i32 % 7;
+        let stop = (*next + limit).min(*end + 1);
+        let replies = client.batch(&[fetch(name, limit), sync()]).await;
+        let expected: Vec<_> = (*next..stop).map(|i| [i.to_string()]).collect();
+        assert_eq!(rows(&replies), expected);
+        *next = stop;
+        if stop > *end || seed.is_multiple_of(11) {
+            if stop <= *end {
+                let close = frame('C', &[b"P", &cstr(name)[..]].concat());
+                assert_eq!(kinds(&client.batch(&[close, sync()]).await), ['3', 'Z']);
+            }
+            assert!(weak.upgrade().is_none());
+            cursors.swap_remove(index);
+        }
+    }
+}
+
+#[tokio::test]
+async fn spilled_portal_lifetime_after_job_eviction() {
+    let dir = TestDir::new("portal-spill");
+    let control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        ..Default::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(1)),
+        JobOptions {
+            job_store_tier: JobStoreTier::Scratch,
+            scratch_dir: Some(dir.path().to_owned()),
+            max_inline_result_bytes: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let server = Server::start(control).await;
+    let mut other = server.client().await;
+    let jobs = &server.control.jobs;
+    for action in [
+        "close",
+        "exact",
+        "all",
+        "COMMIT",
+        "ROLLBACK",
+        "disconnect",
+        "error",
+        "sync",
+        "DISCARD ALL",
+    ] {
+        let mut client = server.client().await;
+        if !matches!(action, "sync" | "DISCARD ALL") {
+            assert_eq!(status(&client.query("BEGIN").await), 'T');
+        }
+        let start = [
+            parse(
+                "",
+                "SELECT i FROM generate_series(1, 3) t(i) ORDER BY i",
+                &[],
+            ),
+            bind_portal("p", "", &[], false),
+            fetch("p", 1),
+            frame('H', &[]),
+        ];
+        client.send(&start.concat()).await;
+        for kind in ['1', '2', 'D', 's'] {
+            assert_eq!(client.reply().await.unwrap().kind, kind);
+        }
+        let job = jobs.store.list(None, 1).pop().unwrap();
+        let path = std::path::Path::new(job.result_uri.as_ref().unwrap());
+        assert_eq!(rows(&other.query("SELECT 9").await), [["9"]]);
+        assert!(!jobs.store.contains(&job.job_id));
+        jobs.results_for_test().prune_expired_files(&*jobs.store);
+        assert!(path.exists(), "{action}");
+        match action {
+            "close" => assert_eq!(
+                kinds(&client.batch(&[frame('C', b"Pp\0"), sync()]).await),
+                ['3', 'Z']
+            ),
+            "exact" | "all" => {
+                let limit = if action == "exact" { 2 } else { 0 };
+                assert_eq!(
+                    rows(&client.batch(&[fetch("p", limit), sync()]).await),
+                    [["2"], ["3"]]
+                );
+            }
+            "disconnect" => {
+                client.stream.shutdown().await.unwrap();
+                assert!(client.reply().await.is_none());
+            }
+            "error" => assert_eq!(
+                sqlstate(&client.batch(&[execute(0), sync()]).await),
+                "34000"
+            ),
+            "sync" => assert_eq!(status(&client.batch(&[sync()]).await), 'I'),
+            sql => assert_eq!(status(&client.query(sql).await), 'I'),
+        }
+        assert!(!path.exists(), "{action}");
+    }
+}
+
+#[tokio::test]
+async fn portal_budget_rejects_before_sending_a_partial_page() {
+    let server = Server::start(open_plane()).await;
+    let mut client = server.client().await;
+    client.query("BEGIN").await;
+    let sql = "SELECT i FROM generate_series(1, 750000) t(i)";
+    client.batch(&[parse("series", sql, &[]), sync()]).await;
+    for i in 0..8 {
+        let name = i.to_string();
+        let replies = client
+            .batch(&[
+                bind_portal(&name, "series", &[], false),
+                fetch(&name, 1),
+                sync(),
+            ])
+            .await;
+        if status(&replies) == 'E' {
+            assert!(i > 0, "{replies:?}");
+            assert_eq!(sqlstate(&replies), "53400");
+            assert!(rows(&replies).is_empty());
+            return;
+        }
+        assert_eq!(kinds(&replies), ['2', 'D', 's', 'Z']);
+    }
+    panic!("suspended results exceeded the session budget");
 }
 
 #[tokio::test]

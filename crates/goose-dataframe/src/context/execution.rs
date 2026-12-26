@@ -877,6 +877,13 @@ impl SessionContext {
             .with_spill_dir(self.spill_dir.clone())
             .with_remote_spill_uri(self.remote_spill_uri.clone())
             .with_format_registry(Arc::clone(&self.format_registry));
+        if self.spill_dir.is_some() || self.remote_spill_uri.is_some() {
+            runtime = runtime.with_spill_account(self.spill_account.clone().unwrap_or_else(|| {
+                goose_io::IoGlobalContext::current()
+                    .spill_governor()
+                    .open_query(self.cancel_flag.clone())
+            }));
+        }
         if let goose_exec::PhysicalPlan::Sink { spec, .. } = plan {
             runtime = self.configure_sink_runtime(runtime, spec);
         }

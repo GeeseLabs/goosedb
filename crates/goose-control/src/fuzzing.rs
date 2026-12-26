@@ -70,17 +70,26 @@ pub fn fuzz_once(data: &[u8]) {
                         .keys()
                         .all(|key| !key.is_empty() && key.bytes().all(is_header_name_byte))
                 );
+                if let Some(host) = request.headers.get("host") {
+                    let authority = Authority::parse(host).expect("validated Host header");
+                    let _ = authority.matches_socket(([127, 0, 0, 1], 8080).into());
+                    let _ = authority.matches_origin(&format!("http://{host}"));
+                }
+                if request.method == "POST" && request.path == "/api/v1/uploads" {
+                    if let Some(encoding) = request.headers.get("transfer-encoding") {
+                        assert!(request.http_11 && encoding.eq_ignore_ascii_case("chunked"));
+                        assert!(!request.headers.contains_key("content-length"));
+                    }
+                    assert!(request.body.is_empty() && !request.keep_alive);
+                    // The stream and leftover buffer still contain the deferred body.
+                    return;
+                }
                 assert!(!request.headers.contains_key("transfer-encoding"));
                 let declared = request
                     .headers
                     .get("content-length")
                     .map_or(0, |len| len.parse::<usize>().expect("validated length"));
                 assert_eq!(request.body.len(), declared);
-                if let Some(host) = request.headers.get("host") {
-                    let authority = Authority::parse(host).expect("validated Host header");
-                    let _ = authority.matches_socket(([127, 0, 0, 1], 8080).into());
-                    let _ = authority.matches_origin(&format!("http://{host}"));
-                }
             }
             Ok(None) => {
                 assert!(
@@ -149,6 +158,8 @@ pub fn corpus() -> Vec<Vec<u8>> {
     [
         "GET /api/v1/jobs?limit=5&q=%41+b&flag HTTP/1.1\r\nHost: localhost:8080\r\nConnection: close\r\n\r\n",
         "POST /api/v1/jobs HTTP/1.1\r\nHost: [::1]:9000\r\nAuthorization: Bearer t\r\nContent-Length: 11\r\n\r\n{\"sql\":\"1\"}",
+        "POST /api/v1/uploads HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc",
+        "POST /api/v1/uploads HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
         "PUT /a%2Fb%zz HTTP/1.0\r\nOrigin: http://example.com\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
         "DELETE /metrics HTTP/1.1\r\nHost: goose.internal.\r\nExpect: 100-continue\r\nX-Goose-Tenant: t\r\nContent-Length: 2\r\n\r\nok",
         "GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: b\r\nContent-Length: 1\r\n\r\nx",

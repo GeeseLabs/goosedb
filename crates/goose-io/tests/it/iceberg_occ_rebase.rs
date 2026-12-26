@@ -497,3 +497,334 @@ fn optimize_rebases_disjoint_group_and_skips_group_hit_by_concurrent_puffin_dv()
     assert_eq!(report.conflicted_groups.len(), 1);
     assert_eq!(read_ids(&table_dir), vec![1, 2, 3, 4, 6, 7, 8]);
 }
+
+#[test]
+fn optimize_rejects_clone_replacement_that_removes_a_dv() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    let creds = StorageCredentials::default();
+    IcebergTableWriter::write_table_v3(
+        &src,
+        &schema(),
+        &[make_batch(&[(1, "us", 10), (2, "us", 20)])],
+        None,
+        1024,
+        &[],
+    )
+    .unwrap();
+    let (before, file, pos) = locate_row(&src, 1);
+    let mut delete = IcebergDmlRequest::new(before);
+    delete.policy.cow_rewrite_ratio = 1.0;
+    delete.deleted_positions.insert(file, vec![pos]);
+    let deleted = commit_iceberg_dml_location(&src.to_string_lossy(), delete, &creds).unwrap();
+    assert_eq!(deleted.dv_files_written, 1);
+
+    let clone = |request| {
+        goose_io::clone_iceberg_table(
+            &src.to_string_lossy(),
+            None,
+            &creds,
+            &dst.to_string_lossy(),
+            &creds,
+            request,
+        )
+        .unwrap()
+    };
+    clone(goose_io::IcebergCloneRequest::default());
+    assert_eq!(read_ids(&dst), [2]);
+    let cfg = DataCompactionConfig {
+        force_rewrite_all: true,
+        ..Default::default()
+    };
+    let plan = plan_data_compaction(&dst, &cfg).unwrap();
+    assert_eq!(plan.groups.len(), 1);
+    let (_run, outputs) = execute_all_groups(&plan, &cfg);
+
+    clone(goose_io::IcebergCloneRequest {
+        selector: goose_io::IcebergSnapshotSelector::SnapshotId(before),
+        replace: true,
+        ..Default::default()
+    });
+    assert_eq!(read_ids(&dst), [1, 2]);
+    let err = commit_data_compaction(&plan, outputs).unwrap_err();
+    assert_eq!(err.code, ErrorCode::CasConflict);
+    assert_eq!(read_ids(&dst), [1, 2]);
+}
+
+#[test]
+fn optimize_rebase_matches_reference_oracle_across_interleaved_dml_and_clone_replace() {
+    use std::collections::BTreeSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    let creds = StorageCredentials::default();
+    IcebergTableWriter::write_table_v3(
+        &src,
+        &schema(),
+        &[make_batch(&[(1, "us", 10), (2, "us", 20), (3, "eu", 30)])],
+        None,
+        1024,
+        &[],
+    )
+    .unwrap();
+    // Create an initial source snapshot with row 1 deleted via Puffin DV.
+    let (s0, f1, p1) = locate_row(&src, 1);
+    let mut del1 = IcebergDmlRequest::new(s0);
+    del1.policy.cow_rewrite_ratio = 1.0;
+    del1.deleted_positions.insert(f1, vec![p1]);
+    let snap_del1 = commit_iceberg_dml_location(&src.to_string_lossy(), del1, &creds)
+        .unwrap()
+        .new_snapshot_id
+        .unwrap();
+
+    let clone_dst = |sid, replace| {
+        goose_io::clone_iceberg_table(
+            &src.to_string_lossy(),
+            None,
+            &creds,
+            &dst.to_string_lossy(),
+            &creds,
+            goose_io::IcebergCloneRequest {
+                selector: goose_io::IcebergSnapshotSelector::SnapshotId(sid),
+                replace,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    };
+    clone_dst(snap_del1, false);
+    let mut oracle: BTreeSet<i64> = [2, 3].into_iter().collect();
+    let mut next_id = 10i64;
+    let cfg = DataCompactionConfig {
+        force_rewrite_all: true,
+        ..Default::default()
+    };
+
+    for step in 0..16 {
+        let plan = plan_data_compaction(&dst, &cfg).unwrap();
+        let (_run, outputs) = execute_all_groups(&plan, &cfg);
+        match step % 4 {
+            0 => {
+                // Disjoint append before commit: OPTIMIZE must rebase cleanly without losing rows.
+                let id = next_id;
+                next_id += 1;
+                let s = schema();
+                let name = format!("append-{step}.parquet");
+                let staged_path = dir.path().join(&name);
+                let batch = make_batch(&[(id, "ap", id * 10)]);
+                write_parquet_file_with_field_ids(&staged_path, &s, &[1, 2, 3], &[batch], 64)
+                    .unwrap();
+                let bytes_written = std::fs::metadata(&staged_path).unwrap().len();
+                let staged = IcebergStagedFile {
+                    staged_path,
+                    relative_name: name,
+                    partition_values: HashMap::new(),
+                    rows_written: 1,
+                    bytes_written,
+                    remote_uri: None,
+                    precomputed_stats: None,
+                };
+                IcebergTableWriter::commit_parquet_files(
+                    &dst,
+                    &s,
+                    &[],
+                    &[staged],
+                    IcebergCommitMode::Append,
+                    3,
+                )
+                .unwrap();
+                oracle.insert(id);
+                let report = commit_data_compaction(&plan, outputs).unwrap();
+                assert!(
+                    report.committed,
+                    "append rebase should commit at step {step}"
+                );
+            }
+            1 => {
+                // Intervening DV delete on a live compacted row: OPTIMIZE must not resurrect/drop
+                // it.
+                if let Some(&victim) = oracle.iter().next() {
+                    let (snap, file, pos) = locate_row(&dst, victim);
+                    let mut req = IcebergDmlRequest::new(snap);
+                    req.policy.cow_rewrite_ratio = 1.0;
+                    req.deleted_positions.insert(file, vec![pos]);
+                    commit_iceberg_dml_location(&dst.to_string_lossy(), req, &creds).unwrap();
+                    oracle.remove(&victim);
+                }
+                let _ = commit_data_compaction(&plan, outputs);
+            }
+            2 => {
+                // Restore a fresh pre-DV source snapshot via CREATE OR REPLACE CLONE:
+                // stale OPTIMIZE built over the DV-deleted state must fail closed.
+                let fresh_id = next_id;
+                next_id += 1;
+                let s = schema();
+                let name = format!("src-fresh-{step}.parquet");
+                let staged_path = dir.path().join(&name);
+                let batch = make_batch(&[(fresh_id, "us", 10), (fresh_id + 1, "us", 20)]);
+                next_id += 1;
+                write_parquet_file_with_field_ids(&staged_path, &s, &[1, 2, 3], &[batch], 64)
+                    .unwrap();
+                let bytes_written = std::fs::metadata(&staged_path).unwrap().len();
+                let staged = IcebergStagedFile {
+                    staged_path,
+                    relative_name: name,
+                    partition_values: HashMap::new(),
+                    rows_written: 2,
+                    bytes_written,
+                    remote_uri: None,
+                    precomputed_stats: None,
+                };
+                let snap_before_dv = IcebergTableWriter::commit_parquet_files(
+                    &src,
+                    &s,
+                    &[],
+                    &[staged],
+                    IcebergCommitMode::Overwrite,
+                    3,
+                )
+                .unwrap()
+                .snapshot_id;
+                let (s_src, f_src, p_src) = locate_row(&src, fresh_id);
+                let mut del_src = IcebergDmlRequest::new(s_src);
+                del_src.policy.cow_rewrite_ratio = 1.0;
+                del_src.deleted_positions.insert(f_src, vec![p_src]);
+                let snap_after_dv =
+                    commit_iceberg_dml_location(&src.to_string_lossy(), del_src, &creds)
+                        .unwrap()
+                        .new_snapshot_id
+                        .unwrap();
+
+                clone_dst(snap_after_dv, true);
+                let plan2 = plan_data_compaction(&dst, &cfg).unwrap();
+                let (_run2, outputs2) = execute_all_groups(&plan2, &cfg);
+                clone_dst(snap_before_dv, true);
+                oracle = [fresh_id, fresh_id + 1].into_iter().collect();
+                let err = commit_data_compaction(&plan2, outputs2).unwrap_err();
+                assert_eq!(err.code, ErrorCode::CasConflict, "step {step}");
+            }
+            _ => {
+                // Uncontested OPTIMIZE must preserve exact oracle set.
+                let _ = commit_data_compaction(&plan, outputs).unwrap();
+            }
+        }
+        let actual: BTreeSet<i64> = read_ids(&dst).into_iter().collect();
+        assert_eq!(actual, oracle, "oracle mismatch at step {step}");
+    }
+}
+
+#[test]
+fn pinned_groups_and_cow_workers_need_no_manifest_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("tbl");
+    for i in 0..8 {
+        append_file(
+            &table,
+            dir.path(),
+            &format!("{i}.parquet"),
+            "us",
+            &[(2 * i, "us", 0), (2 * i + 1, "us", 1)],
+        );
+    }
+    let cfg = DataCompactionConfig {
+        force_rewrite_all: true,
+        target_file_size_bytes: 1,
+        ..Default::default()
+    };
+    let plan = plan_data_compaction(&table, &cfg).unwrap();
+    assert_eq!(plan.groups.len(), 8);
+    let meta = table.join("metadata");
+    let avro: Vec<_> = std::fs::read_dir(&meta)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "avro"))
+        .collect();
+    assert!(!avro.is_empty());
+    let hide = || {
+        for p in &avro {
+            std::fs::rename(p, p.with_extension("hidden")).unwrap();
+        }
+    };
+    let restore = || {
+        for p in &avro {
+            std::fs::rename(p.with_extension("hidden"), p).unwrap();
+        }
+    };
+    hide();
+    let (_run, outcomes) = execute_all_groups(&plan, &cfg);
+    restore();
+    assert_eq!(outcomes.iter().map(|o| o.rows_written).sum::<u64>(), 16);
+
+    let memory = goose_vector::SinkMemoryReservations {
+        target_work_bytes: 1 << 20,
+        create: Arc::new(|| Box::new(|_| Ok(()))),
+    };
+    let locator = IcebergTableSource::open("tbl", &table, None).unwrap();
+    let prepare = || {
+        let mut positions = IcebergDmlRequest::positions(&memory);
+        positions.pin(&locator).unwrap();
+        for group in &plan.groups {
+            assert!(positions.insert(&group.input_file_paths[0], 0).unwrap());
+        }
+        positions
+    };
+    let paths = || {
+        std::fs::read_dir(table.join("data"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = paths();
+    {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _budget = goose_vector::ScanByteBudget::default()
+            .with_cancellation(cancelled.clone())
+            .enter();
+        let cancel = |_: usize, run: &(dyn Fn(usize) + Sync)| {
+            run(0);
+            assert!(paths().len() > before.len());
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+        };
+        let error = prepare()
+            .commit(
+                IcebergDmlRequest::new(plan.base_snapshot_id),
+                table.to_str().unwrap(),
+                None,
+                &StorageCredentials::default(),
+                &memory,
+                (2, &cancel),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+    }
+    assert_eq!(paths(), before);
+    let positions = prepare();
+    // Deny Avro reads for the entire commit after the locator decode.
+    hide();
+    let scope = |count: usize, run: &(dyn Fn(usize) + Sync)| {
+        assert_eq!(count, 2);
+        std::thread::scope(|s| {
+            for i in 0..count {
+                s.spawn(move || run(i));
+            }
+        });
+    };
+    let report = positions
+        .commit(
+            IcebergDmlRequest::new(plan.base_snapshot_id),
+            table.to_str().unwrap(),
+            None,
+            &StorageCredentials::default(),
+            &memory,
+            (2, &scope),
+        )
+        .unwrap();
+    restore();
+    assert_eq!(report.cow_files_rewritten, 8);
+    assert_eq!(
+        read_ids(&table),
+        (0..8).map(|i| 2 * i + 1).collect::<Vec<_>>()
+    );
+}

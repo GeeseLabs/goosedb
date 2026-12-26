@@ -99,8 +99,8 @@ pub(crate) fn profile(flag: Option<&str>) -> Option<String> {
 /// Keep the startup snapshot paired with the source used for editing and polling.
 #[derive(Default)]
 pub(crate) struct ServerWorkspace {
-    source: Option<Arc<dyn WorkspaceSource>>,
-    remote: Option<WorkspaceSourceDocument>,
+    pub source: Option<Arc<dyn WorkspaceSource>>,
+    pub document: Option<WorkspaceSourceDocument>,
 }
 
 impl ServerWorkspace {
@@ -110,9 +110,11 @@ impl ServerWorkspace {
         };
         if !goose_io::is_remote_uri(uri) {
             let path = goose_io::local_path_from_location(uri).map_err(CliError::from_io)?;
+            let source = Arc::new(LocalWorkspaceSource::new(path));
+            let doc = source.load().map_err(CliError::from_control)?;
             return Ok(Self {
-                source: Some(Arc::new(LocalWorkspaceSource::new(path))),
-                remote: None,
+                source: Some(source),
+                document: Some(doc),
             });
         }
         let credentials = remote_script_credentials(uri, WorkspacePosture::TrustedHost)?;
@@ -129,20 +131,25 @@ impl ServerWorkspace {
         };
         Ok(Self {
             source: Some(source),
-            remote: Some(doc),
+            document: Some(doc),
         })
     }
 
+    pub fn snapshot(&self) -> Option<(&Arc<dyn WorkspaceSource>, &str)> {
+        Some((self.source.as_ref()?, &self.document.as_ref()?.content))
+    }
+
     pub fn text(&self) -> Option<&str> {
-        self.remote.as_ref().map(|doc| doc.content.as_str())
+        let (source, text) = self.snapshot()?;
+        source.local_path().is_none().then_some(text)
     }
 
     pub fn attach(self, control: ControlPlane, selected: Option<&str>) -> ControlPlane {
         let Some(source) = self.source else {
             return control;
         };
-        if let Some(doc) = self.remote {
-            control.set_workspace_etag(doc.etag);
+        if let Some(doc) = self.document {
+            control.set_workspace_document(doc);
         }
         control.with_workspace_source(source, profile(selected))
     }
@@ -212,7 +219,7 @@ pub async fn load_with_profile(
     }
 }
 
-fn parse_local_file(
+pub(crate) fn parse_local_file(
     path: &Path,
     profile: Option<&str>,
     posture: WorkspacePosture,

@@ -14,22 +14,19 @@
 
 //! Row-level SQL DML execution (`DELETE FROM`, `UPDATE`, `MERGE INTO`) over Apache Iceberg tables.
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use goose_exec::MemoryPool;
+use goose_exec::MemoryReservation;
+use goose_exec::pool::MorselThreadPool;
 use goose_io::IcebergTableSource;
 use goose_io::IcebergTableWriter;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::CatalogTableTarget;
 use goose_io::iceberg::DmlStagingMetadata;
 use goose_io::iceberg::IcebergDmlRequest;
-use goose_io::iceberg::commit_iceberg_dml_catalog;
-use goose_io::iceberg::commit_iceberg_dml_location;
 use goose_io::iceberg::is_retryable_physical_replace_conflict;
-use goose_io::iceberg::stage_dml_batches_with_row_ids;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
@@ -44,6 +41,7 @@ use goose_vector::DecodedRow;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
+use goose_vector::SinkMemoryReservations;
 use goose_vector::Vector;
 
 use super::SessionContext;
@@ -154,11 +152,13 @@ pub struct DmlOutcome {
 struct TempCatalogGuard<'a> {
     ctx: &'a mut SessionContext,
     aliases: Vec<String>,
+    previous_pool: Option<Arc<MemoryPool>>,
 }
 
 impl<'a> TempCatalogGuard<'a> {
     fn new(ctx: &'a mut SessionContext) -> Self {
         Self {
+            previous_pool: ctx.query_pool.clone(),
             ctx,
             aliases: Vec::new(),
         }
@@ -175,6 +175,7 @@ impl Drop for TempCatalogGuard<'_> {
         for alias in self.aliases.drain(..) {
             self.ctx.catalog.remove(&alias);
         }
+        self.ctx.query_pool = self.previous_pool.take();
         self.ctx.flush_pending_tables();
     }
 }
@@ -604,6 +605,12 @@ impl SessionContext {
         } else {
             None
         };
+        let _deadline = self.config.query_deadline.enter();
+        let mut budget = goose_vector::ScanByteBudget::current();
+        if let Some(cancel) = &self.cancel_flag {
+            budget = budget.with_cancellation(cancel.clone());
+        }
+        let _budget = budget.enter();
         let locator_src = match row_id_col.as_deref() {
             Some(rid) => live_src
                 .with_row_locator_and_lineage_columns(&file_col, &pos_col, rid)
@@ -614,7 +621,8 @@ impl SessionContext {
         };
 
         let mut guard = TempCatalogGuard::new(self);
-        guard.insert(target_alias, Arc::new(locator_src));
+        let locator_src = Arc::new(locator_src);
+        guard.insert(target_alias, locator_src.clone());
         if let Some(plain_src) = self_ref_src {
             guard.insert(subquery_alias, Arc::new(plain_src));
         }
@@ -635,30 +643,47 @@ impl SessionContext {
             })));
         }
 
-        let (batches, _profile) = PlannedQuery {
+        let config = guard.ctx.config();
+        let drivers = config.num_drivers.max(1).min(
+            goose_ir::GlobalContext::current()
+                .available_parallelism()
+                .max(1),
+        );
+        let pool = guard.ctx.query_pool.clone().unwrap_or_else(|| {
+            config
+                .memory_limit_bytes
+                .map_or_else(MemoryPool::unbounded, MemoryPool::new)
+        });
+        guard.ctx.query_pool = Some(pool.clone());
+        let memory = SinkMemoryReservations {
+            target_work_bytes: (pool.limit_bytes() / drivers / 8).clamp(64 << 10, 8 << 20),
+            create: Arc::new(move || {
+                let mut reservation = MemoryReservation::new(Some(pool.clone()), "Iceberg DML");
+                Box::new(move |bytes| {
+                    reservation.try_resize(bytes).map_err(|err| {
+                        let error = goose_io::IoError::new(err.code, err.message.clone());
+                        err.raise(error)
+                    })
+                })
+            }),
+        };
+        let mut positions = IcebergDmlRequest::positions(&memory);
+        positions
+            .pin(&locator_src)
+            .map_err(DataFrameError::from_io)?;
+        drop(locator_src);
+        let batches = PlannedQuery {
             ctx: guard.ctx,
             plan: rewritten_plan,
             sink: None,
         }
-        .collect_with_profile(None)?;
+        .execute_stream()?;
         drop(guard);
-
-        if self
-            .cancel_flag
+        let mut writer = staging_meta
             .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
-        {
-            exn::bail!(DataFrameError::new(
-                goose_ir::ErrorCode::Cancelled,
-                format!("{op} cancelled")
-            ));
-        }
-        if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
-            exn::bail!(DataFrameError::new(
-                goose_ir::ErrorCode::Timeout,
-                format!("{op} timed out before commit")
-            ));
-        }
+            .map(|meta| meta.writer(&target.location, &target.credentials, &memory))
+            .transpose()
+            .map_err(DataFrameError::from_io)?;
 
         let update_schema_arc = staging_meta.as_ref().map(|m| {
             let mut fields = m.schema().fields.clone();
@@ -676,13 +701,18 @@ impl SessionContext {
             DmlKind::Merge => 4,
         };
         let expected_cols = data_offset + staging_meta.as_ref().map_or(0, |m| m.schema().len());
-        let mut deleted_positions: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        let mut seen_matched_positions: HashMap<String, HashSet<u64>> = HashMap::new();
-        let mut staged_batches: Vec<RowVector> = Vec::new();
         let mut merge_deleted = 0u64;
         let mut merge_updated = 0u64;
         let mut merge_inserted = 0u64;
         for raw_batch in batches {
+            let raw_batch = raw_batch?;
+            let mut batch_memory = (memory.create)();
+            batch_memory(
+                raw_batch
+                    .decoded_bytes()
+                    .saturating_add(raw_batch.num_rows * 4),
+            )
+            .map_err(DataFrameError::from_io)?;
             let batch = if raw_batch.selection.is_some() {
                 raw_batch.compact()
             } else {
@@ -727,25 +757,14 @@ impl SessionContext {
                             "{op} locator returned negative row position"
                         ))
                     })?;
-                    if matches!(kind, DmlKind::Update | DmlKind::Merge) {
-                        let is_new = if let Some(set) = seen_matched_positions.get_mut(path) {
-                            set.insert(pos)
-                        } else {
-                            let mut set = HashSet::new();
-                            set.insert(pos);
-                            seen_matched_positions.insert(path.to_owned(), set);
-                            true
-                        };
-                        if !is_new {
-                            exn::bail!(DataFrameError::invalid_sql(format!(
-                                "{op} matched multiple source rows for the same target row"
-                            )));
-                        }
-                    }
-                    if let Some(vec) = deleted_positions.get_mut(path) {
-                        vec.push(pos);
-                    } else {
-                        deleted_positions.insert(path.to_owned(), vec![pos]);
+                    if !positions
+                        .insert(path, pos)
+                        .map_err(DataFrameError::from_io)?
+                        && kind != DmlKind::Delete
+                    {
+                        exn::bail!(DataFrameError::invalid_sql(format!(
+                            "{op} matched multiple source rows for the same target row"
+                        )));
                     }
                 }
                 match action {
@@ -787,11 +806,42 @@ impl SessionContext {
                         ))
                         .compact()
                 };
-                staged_batches.push(dense_staged);
+                writer
+                    .as_mut()
+                    .expect("staging metadata")
+                    .push_batch(&dense_staged)
+                    .map_err(DataFrameError::from_io)?;
             }
         }
 
-        if deleted_positions.is_empty() && staged_batches.is_empty() {
+        let (files, _guard) = match writer {
+            Some(writer) => {
+                let (files, guard) = writer
+                    .finish()
+                    .map_err(DataFrameError::from_io)?
+                    .into_files_with_guard();
+                (files, Some(guard))
+            }
+            None => (Vec::new(), None),
+        };
+        if self
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            exn::bail!(DataFrameError::new(
+                goose_ir::ErrorCode::Cancelled,
+                format!("{op} cancelled")
+            ));
+        }
+        if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
+            exn::bail!(DataFrameError::new(
+                goose_ir::ErrorCode::Timeout,
+                format!("{op} timed out before commit")
+            ));
+        }
+
+        if positions.is_empty() && files.is_empty() {
             return Ok(DmlAttempt::Done(Box::new(DmlOutcome {
                 output: ddl_status_output(&format!("{past} 0 rows"))?,
                 target,
@@ -809,14 +859,6 @@ impl SessionContext {
                     committed: false,
                 })));
             };
-            let staged = stage_dml_batches_with_row_ids(
-                meta,
-                &staged_batches,
-                &target.location,
-                &target.credentials,
-            )
-            .map_err(DataFrameError::from_io)?;
-            let (files, _stage_guard) = staged.into_files_with_guard();
             let (mut opts, partition_by) = empty_table_write_config.unwrap_or_default();
             opts.write_origin = self.write_origin.clone();
             opts.iceberg_expected_snapshot = goose_ir::IcebergSnapshotPrecondition::RequireEmpty;
@@ -841,35 +883,18 @@ impl SessionContext {
         };
         let mut req = IcebergDmlRequest::new(base_snapshot_id);
         req.base_spec_id = staging_meta.as_ref().map(DmlStagingMetadata::spec_id);
-        req.deleted_positions = deleted_positions;
+        req.added_files = files;
         req.write_origin = self.write_origin.clone();
-
-        let _stage_guard = if let Some(meta) = &staging_meta
-            && !staged_batches.is_empty()
-        {
-            let staged = stage_dml_batches_with_row_ids(
-                meta,
-                &staged_batches,
-                &target.location,
-                &target.credentials,
-            )
-            .map_err(DataFrameError::from_io)?;
-            let (files, guard) = staged.into_files_with_guard();
-            req.added_files = files;
-            Some(guard)
-        } else {
-            None
-        };
-
-        let commit_res = match target.catalog.clone() {
-            Some(catalog_target) => commit_iceberg_dml_catalog(
-                &target.location,
-                catalog_target,
-                req,
-                &target.credentials,
-            ),
-            None => commit_iceberg_dml_location(&target.location, req, &target.credentials),
-        };
+        let workers = MorselThreadPool::current_or_global();
+        let scope = |n, f: &(dyn Fn(usize) + Sync)| workers.scope(n, &|i| f(i));
+        let commit_res = positions.commit(
+            req,
+            &target.location,
+            target.catalog.clone(),
+            &target.credentials,
+            &memory,
+            (drivers.min(workers.num_workers()), &scope),
+        );
         let report = match commit_res {
             Ok(report) => report,
             Err(err) if is_retryable_physical_replace_conflict(&err) => {

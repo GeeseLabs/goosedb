@@ -34,9 +34,12 @@ mod format_spi;
 mod generate_series_sum;
 mod iceberg_cas_sql;
 mod iceberg_diff_sql;
+mod iceberg_evolution_clone_expiry;
 mod iceberg_lineage_fastpath;
 mod iceberg_metadata_tables;
+mod iceberg_sql_occ;
 mod iceberg_time_travel;
+mod iceberg_v3_lifecycle_oracle;
 mod internals;
 mod layer7_regressions;
 pub(crate) mod prelude {
@@ -44,7 +47,6 @@ pub(crate) mod prelude {
     pub use goose_dataframe::*;
     pub use goose_exec::ExecutionConfig;
     pub use goose_io::credentials::StorageCredentials;
-    pub use goose_ir::SinkFormat;
 }
 pub use goose_dataframe::sql_fixture;
 pub use goose_test_kit::fixtures as test_dir;
@@ -57,6 +59,7 @@ mod runtime;
 mod sample_load;
 mod session_metadata;
 mod single_scan_window;
+mod storage_pruning_dv_differential;
 mod ungrouped_count_distinct;
 mod window_prefix_scan;
 
@@ -86,6 +89,12 @@ fn fixture_output(
     sql: &str,
 ) -> exn::Result<goose_dataframe::internal::SqlOutput, goose_dataframe::DataFrameError> {
     sql_fixture::SqlFixture::fixture_output(ctx, sql)
+}
+
+fn query_rows(ctx: &goose_dataframe::SessionContext, sql: &str) -> Vec<Vec<goose_ir::ScalarValue>> {
+    let (batches, _) = parquet_fixture::run_sql_with_profile(ctx, sql)
+        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    parquet_fixture::collect_rows(&batches)
 }
 
 mod worker_fixture;

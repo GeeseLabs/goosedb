@@ -394,6 +394,9 @@ pub struct JobRecord {
     /// A previous coordinator stopped before it could record the execution outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recovered_interrupted: bool,
+    /// A local failure whose terminal write could not be verified.
+    #[serde(skip)]
+    pub(super) publication_uncertain: bool,
     pub routing_mode: Option<RoutingMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_execution_mode: Option<String>,
@@ -453,8 +456,17 @@ fn default_owner() -> String {
 }
 
 impl JobRecord {
+    pub(super) fn same_result(&self, other: &Self) -> bool {
+        self.state == JobState::Succeeded
+            && other.state == JobState::Succeeded
+            && self.job_id == other.job_id
+            && self.result_uri == other.result_uri
+    }
+
     pub(super) fn can_rebind(&self) -> bool {
-        !self.recovered_interrupted && matches!(self.state, JobState::Failed | JobState::Cancelled)
+        !self.recovered_interrupted
+            && !self.publication_uncertain
+            && matches!(self.state, JobState::Failed | JobState::Cancelled)
     }
 
     pub(super) fn observe_scan(&mut self, budget: &goose_vector::ScanByteBudget) {
@@ -540,6 +552,7 @@ impl JobRecord {
             idempotency_key: q.idempotency_key.clone(),
             state: JobState::Queued,
             recovered_interrupted: false,
+            publication_uncertain: false,
             routing_mode: None,
             needed_workers: 0,
             submitted_at_ms: now_epoch_ms(),
@@ -783,6 +796,14 @@ impl JobOptions {
     pub fn effective_max_queued_jobs(&self) -> usize {
         self.max_queued_jobs
             .unwrap_or_else(|| default_max_queued_jobs(self.effective_max_concurrent_jobs()))
+    }
+
+    /// Keep two full waves of admitted jobs, with the previous history size as a floor.
+    pub fn memory_job_store(&self) -> super::MemoryJobStore {
+        let active = self
+            .effective_max_concurrent_jobs()
+            .saturating_add(self.effective_max_queued_jobs());
+        super::MemoryJobStore::new(active.saturating_mul(2).max(200))
     }
 
     pub(crate) fn take_auth(&mut self) -> AuthState {

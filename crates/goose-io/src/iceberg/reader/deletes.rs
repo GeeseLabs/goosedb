@@ -192,7 +192,7 @@ impl CanonicalPartitionValue {
     }
 }
 
-pub(super) type PartitionBucketKey = (i32, Vec<(String, CanonicalPartitionValue)>);
+pub(crate) type PartitionBucketKey = (i32, Vec<(String, CanonicalPartitionValue)>);
 
 pub fn partition_bucket_key(
     spec_id: i32,

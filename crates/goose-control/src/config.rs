@@ -238,6 +238,14 @@ pub type WorkspaceReloader =
     dyn Fn(Option<&str>) -> exn::Result<ReloadSummary, ControlError> + Send + Sync;
 pub type Reloader = dyn Fn() -> exn::Result<ReloadSummary, ControlError> + Send + Sync;
 
+/// A configuration reload resolves a new source. Polls and edits supply the
+/// exact snapshot of the current source, even after a rejected config change.
+pub type ServerReloader = dyn Fn(
+        Option<(&std::sync::Arc<dyn crate::WorkspaceSource>, &str)>,
+    ) -> exn::Result<(ReloadSummary, Option<crate::WorkspaceSourceDocument>), ControlError>
+    + Send
+    + Sync;
+
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 impl QueryExecutionResponse {

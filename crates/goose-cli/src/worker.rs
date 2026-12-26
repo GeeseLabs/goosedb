@@ -238,8 +238,7 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
             } else {
                 bound.to_string()
             };
-            let (pool_limit, _, _) = worker.memory_limits();
-            let worker_pool_budget = (pool_limit != usize::MAX).then_some(pool_limit as u64);
+            let worker_pool_budget = worker_pool_limit(&worker).map(|bytes| bytes as u64);
             let reg_payload = json!({
                 "instance_id": worker.instance_id(),
                 "worker_id": wid,
@@ -292,11 +291,9 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
     } = ctx;
 
     let cpu_cores = worker.cpu_cores();
-    let (pool_limit, _, _) = worker.memory_limits();
-    let worker_pool_budget = (pool_limit != usize::MAX).then_some(pool_limit as u64);
-    let banner_memory = resolved
-        .memory_limit_bytes
-        .or_else(|| (pool_limit != usize::MAX).then_some(pool_limit));
+    let pool_limit = worker_pool_limit(&worker);
+    let worker_pool_budget = pool_limit.map(|bytes| bytes as u64);
+    let banner_memory = resolved.memory_limit_bytes.or(pool_limit);
     let safe_coord_url = goose_io::redact_uri(&coord_url);
     let rpc_addr = transport.rpc_addr().to_owned();
     let transport_name = transport.kind_name();
@@ -610,6 +607,11 @@ async fn run_worker_loop(ctx: WorkerRunContext) -> exn::Result<(), CliError> {
     Ok(())
 }
 
+fn worker_pool_limit(worker: &WorkerNode) -> Option<usize> {
+    let (limit, _, _) = worker.memory_limits();
+    (limit != usize::MAX).then_some(limit)
+}
+
 pub async fn connect_tunnel_seeds(
     worker: &WorkerNode,
     wid: &str,
@@ -626,6 +628,7 @@ pub async fn connect_tunnel_seeds(
     for candidate in candidates {
         let cfg = goose_control::worker_channel::WorkerChannelConfig {
             coordinator_url: candidate.to_owned(),
+            memory_budget_bytes: worker_pool_limit(worker).map(|bytes| bytes as u64),
             worker_id: wid.to_owned(),
             direct_tcp_addr: None,
             http_addr: None,

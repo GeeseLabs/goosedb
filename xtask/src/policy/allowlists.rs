@@ -411,7 +411,6 @@ pub const TEST_WALL_CLOCK_SLEEP_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-control/tests/it/jobs_http.rs", 6),
     ("crates/goose-control/tests/it/pgwire_e2e.rs", 1),
     ("crates/goose-control/tests/it/pool_routing_e2e.rs", 1),
-    ("crates/goose-control/tests/it/unit/pool.rs", 1),
     (
         "crates/goose-control/tests/it/worker_and_provisioners_e2e.rs",
         1,
@@ -420,6 +419,7 @@ pub const TEST_WALL_CLOCK_SLEEP_ALLOWLIST: &[(&str, usize)] = &[
         "crates/goose-control/tests/result_cache_and_affinity_admission.rs",
         4,
     ),
+    ("crates/goose-control/tests/unit/pool.rs", 1),
     ("crates/goose-dataframe/tests/audit_fix_c.rs", 1),
     ("crates/goose-dataframe/tests/goose_scan_ceiling.rs", 1),
     ("crates/goose-dataframe/tests/it/cooperative_scan.rs", 1),

@@ -383,7 +383,7 @@ pub fn parse_shuffle_compression_env(raw: &str) -> exn::Result<ShuffleCompressio
 pub(super) struct StartupServeSnapshot {
     http_addr: String,
     pg_port: Option<u16>,
-    read_only: bool,
+    pub(super) read_only: bool,
     allow_local_paths: bool,
     grants: Vec<goose_io::policy::LocationGrant>,
     cors_allow_origins: Vec<String>,

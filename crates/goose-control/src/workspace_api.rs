@@ -141,9 +141,19 @@ fn diff_to_dtos(diff: &goose_io::workspace::WorkspaceDiff) -> Vec<WorkspaceChang
         .collect()
 }
 
+impl ControlPlane {
+    fn editor_etag(&self, source: &dyn WorkspaceSource, tag: &str) -> String {
+        match self.reloader {
+            Some(crate::ReloadHandler::Server(_)) => source.editor_etag(tag),
+            _ => tag.to_owned(),
+        }
+    }
+}
+
 pub(crate) fn get_workspace(
     control: &ControlPlane,
 ) -> exn::Result<WorkspaceDocumentResponse, ControlError> {
+    let active = control.reload_lock.lock();
     let read_only = control.jobs.options.read_only;
     let Some(source) = control.workspace_source() else {
         return Ok(WorkspaceDocumentResponse {
@@ -156,14 +166,21 @@ pub(crate) fn get_workspace(
             has_redacted_secrets: false,
         });
     };
-    let loaded = source.load()?;
+    let disk;
+    let loaded = match (&control.reloader, &*active) {
+        (Some(crate::ReloadHandler::Server(_)), Some(doc)) => doc,
+        _ => {
+            disk = source.load()?;
+            &disk
+        }
+    };
     let (content, has_auth_section, has_redacted_secrets) =
         redact_workspace_content(&loaded.content, source.local_path());
     Ok(WorkspaceDocumentResponse {
         editable: !read_only && source.is_writable(),
         path_basename: Some(source.basename()),
         content,
-        etag: loaded.etag,
+        etag: control.editor_etag(&*source, &loaded.etag),
         has_auth_section,
         read_only,
         has_redacted_secrets,
@@ -180,6 +197,7 @@ pub(crate) fn put_workspace(
             "Server is running in read-only mode; online workspace edits are disabled"
         ));
     }
+    let mut active = control.reload_lock.lock();
     let Some(source) = control.workspace_source() else {
         exn::bail!(ControlError::access_denied(
             "Server workspace is not configured for online editing"
@@ -194,8 +212,6 @@ pub(crate) fn put_workspace(
         exn::bail!(ControlError::invalid_request("Workspace exceeds 8 MiB"));
     }
 
-    let mut active_etag = control.reload_lock.lock();
-
     // 1. Read current document and verify optimistic concurrency token (`expected_etag`).
     let current_doc = source.load()?;
     let expected = if source.local_path().is_none() {
@@ -203,7 +219,8 @@ pub(crate) fn put_workspace(
     } else {
         req.expected_etag.trim()
     };
-    if expected.is_empty() || current_doc.etag != expected {
+    let etag = control.editor_etag(&*source, &current_doc.etag);
+    if expected.is_empty() || etag != expected {
         exn::bail!(ControlError::conflict(
             "Workspace changed, reload the latest version before saving"
         ));
@@ -340,8 +357,11 @@ pub(crate) fn put_workspace(
 
     // 5. Full in-memory baseline preparation (validates mounts, tables, views, auth refs).
     let loader = control.workspace_loader(hook_check.memory_limit);
-    let staged_baseline =
-        loader.prepare_baseline(control.warehouse_location.as_deref(), Some(&candidate_spec))?;
+    let staged_baseline = loader.prepare_baseline(
+        control.warehouse_location.as_deref(),
+        Some(&candidate_spec),
+        local_path.is_none(),
+    )?;
     let mounts = staged_baseline.runtime.mounts().iter().count();
 
     // 6. Compute structured diff and collect warnings (startup-only fields + shadowed relations).
@@ -367,7 +387,7 @@ pub(crate) fn put_workspace(
             valid: true,
             saved: false,
             dry_run: true,
-            etag: current_doc.etag,
+            etag,
             changes,
             diff,
             reload: ReloadSummary {
@@ -384,7 +404,7 @@ pub(crate) fn put_workspace(
     // 7. Atomically save via WorkspaceSource::save_if_match, then trigger live reload.
     let new_etag = source.save_if_match(&req.content, &current_doc.etag)?;
     let reload_result = if control.has_reloader() {
-        control.reload_unlocked(local_path.is_none().then_some(req.content.as_str()))
+        control.reload_unlocked(Some((&source, &req.content)))
     } else {
         loader
             .reload_workspace_with_summary(
@@ -410,7 +430,11 @@ pub(crate) fn put_workspace(
             return Err(err);
         }
     };
-    *active_etag = Some(new_etag.clone());
+    let etag = control.editor_etag(&*source, &new_etag);
+    *active = Some(WorkspaceSourceDocument {
+        content: req.content,
+        etag: new_etag,
+    });
     for field in restart_required_fields {
         if !summary.restart_required_fields.contains(&field) {
             summary.restart_required_fields.push(field);
@@ -426,7 +450,7 @@ pub(crate) fn put_workspace(
         valid: true,
         saved: true,
         dry_run: false,
-        etag: new_etag,
+        etag,
         changes,
         diff,
         reload: summary,

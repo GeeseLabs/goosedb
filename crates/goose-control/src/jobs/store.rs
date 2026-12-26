@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::ops::Bound::Excluded;
 use std::ops::Bound::Unbounded;
 use std::sync::Arc;
@@ -112,48 +113,58 @@ fn check(index: &Index, job: &JobRecord, create: bool) -> exn::Result<(), Contro
     Ok(())
 }
 
+#[derive(Default)]
+struct MemoryJobs {
+    rows: Index,
+    completed: VecDeque<String>,
+}
+
 pub struct MemoryJobStore {
-    rows: Mutex<Index>,
-    capacity: usize,
+    jobs: Mutex<MemoryJobs>,
+    max_terminal_history: usize,
 }
 impl MemoryJobStore {
-    pub fn new(capacity: usize) -> Self {
+    /// JobManager limits active jobs. Retain completed jobs in publication order.
+    pub fn new(max_terminal_history: usize) -> Self {
         Self {
-            rows: Mutex::default(),
-            capacity: capacity.max(1),
+            jobs: Mutex::default(),
+            max_terminal_history: max_terminal_history.max(1),
         }
+    }
+
+    fn put(&self, job: &JobRecord, create: bool) -> exn::Result<(), ControlError> {
+        let mut jobs = self.jobs.lock();
+        check(&jobs.rows, job, create)?;
+        let prior = jobs.rows.insert(job.job_id.clone(), job.clone());
+        let was_evictable = prior.is_some_and(|r| r.state.terminal() && !r.publication_uncertain);
+        let is_evictable = job.state.terminal() && !job.publication_uncertain;
+        if is_evictable && !was_evictable {
+            jobs.completed.push_back(job.job_id.clone());
+            if jobs.completed.len() > self.max_terminal_history {
+                let oldest = jobs.completed.pop_front().expect("history exceeded limit");
+                jobs.rows.remove(&oldest);
+            }
+        } else if was_evictable && !is_evictable {
+            jobs.completed.retain(|id| id != &job.job_id);
+        }
+        Ok(())
     }
 }
 impl JobStore for MemoryJobStore {
     fn create(&self, j: &JobRecord) -> exn::Result<(), ControlError> {
-        let mut rows = self.rows.lock();
-        check(&rows, j, true)?;
-        if rows.len() >= self.capacity {
-            let oldest = rows
-                .values()
-                .find(|r| r.state.terminal())
-                .ok_or_else(|| ControlError::internal("Job capacity reached"))?
-                .job_id
-                .clone();
-            rows.remove(&oldest);
-        }
-        rows.insert(j.job_id.clone(), j.clone());
-        Ok(())
+        self.put(j, true)
     }
     fn update(&self, j: &JobRecord) -> exn::Result<(), ControlError> {
-        let mut rows = self.rows.lock();
-        check(&rows, j, false)?;
-        rows.insert(j.job_id.clone(), j.clone());
-        Ok(())
+        self.put(j, false)
     }
     fn get(&self, id: &str) -> Option<JobRecord> {
-        self.rows.lock().get(id).cloned()
+        self.jobs.lock().rows.get(id).cloned()
     }
     fn contains(&self, id: &str) -> bool {
-        self.rows.lock().contains_key(id)
+        self.jobs.lock().rows.contains_key(id)
     }
     fn list(&self, s: Option<JobState>, n: usize) -> Vec<JobRecord> {
-        list(&self.rows.lock(), s, n)
+        list(&self.jobs.lock().rows, s, n)
     }
     fn list_before(
         &self,
@@ -163,7 +174,7 @@ impl JobStore for MemoryJobStore {
         subject: Option<&str>,
         cursor: Option<&str>,
     ) -> (Vec<JobRecord>, usize) {
-        let index = self.rows.lock();
+        let index = &self.jobs.lock().rows;
         let matches = |job: &&JobRecord| {
             tenant.is_none_or(|id| id == job.tenant_id)
                 && subject.is_none_or(|id| id == job.owner_subject)
@@ -185,10 +196,10 @@ impl JobStore for MemoryJobStore {
         (rows, total)
     }
     fn find_for_owner(&self, tenant: &str, subject: &str, key: &str) -> Option<JobRecord> {
-        keyed(&self.rows.lock(), tenant, Some(subject), key)
+        keyed(&self.jobs.lock().rows, tenant, Some(subject), key)
     }
     fn find_for_tenant(&self, tenant: &str, key: &str) -> Option<JobRecord> {
-        keyed(&self.rows.lock(), tenant, None, key)
+        keyed(&self.jobs.lock().rows, tenant, None, key)
     }
 }
 
@@ -197,6 +208,7 @@ pub(super) struct ObjectStoreJobStore {
     pub hot: Arc<dyn JobStore>,
     pub remote: Arc<OpenDalObjectStore>,
     pub lease: Arc<super::lease::StateLease>,
+    pub results: Arc<super::results::Results>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -350,6 +362,9 @@ impl ObjectStoreJobStore {
         let expected = if let Some((etag, data)) = current {
             let saved: JobRecord =
                 serde_json::from_slice(&data).map_err(|e| ControlError::internal(e.to_string()))?;
+            if saved.job_id != job.job_id {
+                exn::bail!(ControlError::internal("Mismatched job ID"));
+            }
             if saved.state.terminal() {
                 return Ok(Some(saved));
             }
@@ -363,7 +378,7 @@ impl ObjectStoreJobStore {
         }
         let winner = self
             .read_job(&job.job_id)?
-            .filter(|r| r.state.terminal())
+            .filter(|r| r.job_id == job.job_id && r.state.terminal())
             .ok_or_else(|| ControlError::cas_conflict("Concurrent job update"))?;
         Ok(Some(winner))
     }
@@ -408,9 +423,36 @@ impl ObjectStoreJobStore {
         }
     }
 
+    fn reconcile_uncertain(&self, mut job: JobRecord) -> JobRecord {
+        let mut clean = job.clone();
+        clean.publication_uncertain = false;
+        clean.result_uri = None;
+        let _cleanup = goose_vector::QueryDeadline::default().replace();
+        match self.publish(&clean) {
+            Ok(Some(winner)) => {
+                let _ = self.hot.update(&winner);
+                winner
+            }
+            Ok(None) => {
+                self.results.discard(&clean.job_id);
+                let _ = self.hot.update(&clean);
+                clean
+            }
+            Err(e) => {
+                log::warn!("Cannot reconcile uncertain job publication: {e}");
+                job.publication_uncertain = true;
+                job
+            }
+        }
+    }
+
     fn load(&self, id: &str, missing: impl FnOnce() -> Option<JobRecord>) -> Option<JobRecord> {
         if let Some(job) = self.hot.get(id) {
-            return Some(job);
+            return Some(if job.publication_uncertain {
+                self.reconcile_uncertain(job)
+            } else {
+                job
+            });
         }
         if !super::is_valid_job_id(id) {
             return None;
@@ -482,29 +524,35 @@ impl JobStore for ObjectStoreJobStore {
             Err(e) => {
                 let mut failed = job.clone();
                 failed.result_uri = None;
-                if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
-                    // The server may have committed before the response timed out.
-                    // Fence a delayed PUT with the failure against the same version.
-                    let _cleanup = goose_vector::QueryDeadline::default().replace();
+                let error = if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
                     let timeout = super::StopReason::Timeout.error();
                     failed.finish_with_error(&timeout, None);
-                    match self.publish(&failed) {
-                        Ok(Some(winner)) => failed = winner,
-                        Ok(None) => {}
-                        Err(e) => log::warn!("Cannot persist job timeout: {e}"),
-                    }
-                    (failed, timeout.into())
+                    timeout.into()
                 } else {
-                    failed.finish_with_error(
-                        &ControlError::new(e.code, "Cannot persist job state"),
-                        None,
-                    );
-                    (failed, e)
+                    if job.state == JobState::Succeeded {
+                        failed.finish_with_error(
+                            &ControlError::new(e.code, "Cannot persist job state"),
+                            None,
+                        );
+                    }
+                    e
+                };
+                // Read the durable winner outside the query deadline. If unfinished,
+                // fence a delayed PUT with a conditional terminal write before cleanup.
+                let _cleanup = goose_vector::QueryDeadline::default().replace();
+                match self.publish(&failed) {
+                    Ok(Some(winner)) => failed = winner,
+                    Ok(None) => {}
+                    Err(e) => {
+                        failed.publication_uncertain = true;
+                        log::warn!("Cannot reconcile job publication: {e}");
+                    }
                 }
+                (failed, error)
             }
         };
         self.hot.update(&winner)?;
-        if winner.state == JobState::Succeeded && job.state == JobState::Succeeded {
+        if winner.same_result(job) {
             return Ok(());
         }
         Err(error)
@@ -521,6 +569,13 @@ impl JobStore for ObjectStoreJobStore {
     fn find_for_owner(&self, tenant: &str, subject: &str, key: &str) -> Option<JobRecord> {
         self.hot
             .find_for_owner(tenant, subject, key)
+            .map(|j| {
+                if j.publication_uncertain {
+                    self.reconcile_uncertain(j)
+                } else {
+                    j
+                }
+            })
             .filter(|j| !j.can_rebind())
             .or_else(|| {
                 let entry: Binding = self

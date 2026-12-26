@@ -144,6 +144,7 @@ pub async fn accept_worker_channel_with_timeouts(
         instance_id,
         cpu_cores,
         slot_capacity,
+        memory_budget_bytes,
         direct_tcp_addr,
         http_addr,
         protocol_version,
@@ -199,6 +200,7 @@ pub async fn accept_worker_channel_with_timeouts(
         http_addr,
         cpu_cores,
         slot_capacity: slots,
+        memory_budget_bytes,
         instance_id,
         build: crate::cluster::WorkerBuildInfo::from_registration(
             protocol_version,
@@ -313,6 +315,7 @@ pub async fn accept_worker_channel_with_timeouts(
                                 generation: hb_gen,
                                 active_tasks,
                                 cpu_cores,
+                                memory_budget_bytes,
                                 cache,
                             } => match control.cluster.record_heartbeat(WorkerHeartbeat {
                                 worker_id: &worker_id,
@@ -320,7 +323,7 @@ pub async fn accept_worker_channel_with_timeouts(
                                 active_tasks,
                                 cpu_cores,
                                 cache,
-                                memory_budget_bytes: None,
+                                memory_budget_bytes,
                                 shuffle_reservoir: None,
                             }) {
                                 Ok(_) => WorkerChannelServerMsg::HeartbeatAck,

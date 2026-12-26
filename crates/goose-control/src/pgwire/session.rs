@@ -20,9 +20,12 @@ use std::io::ErrorKind;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use asyncband::shutdown::ShutdownWatch;
+use goose_exec::MemoryPool;
+use goose_exec::MemoryReservation;
 use serde_json::Value;
 use tokio::net::TcpStream;
 
@@ -53,6 +56,7 @@ use super::types;
 use super::types::Column;
 use crate::ControlError;
 use crate::ControlPlane;
+use crate::JobManager;
 use crate::JobRecord;
 use crate::JobRequest;
 use crate::JobState;
@@ -61,10 +65,15 @@ use crate::http_server::http_timeout;
 use crate::http_server::jobs::failed_job_error;
 use crate::http_server::jobs::spawn_chunk_producer;
 use crate::jobs::PageError;
+use crate::jobs::ResultData;
 use crate::jobs::live::ResultChunk;
 
 /// Statements or portals one session may keep.
 pub(super) const MAX_PREPARED: usize = 1024;
+// Allow two default inline results per session and eight such sessions process-wide.
+const MAX_PINNED_BYTES: usize = 32 << 20;
+static PORTAL_POOL: LazyLock<Arc<MemoryPool>> =
+    LazyLock::new(|| MemoryPool::new(8 * MAX_PINNED_BYTES));
 const ROW_CHUNK_BYTES: usize = 64 << 10;
 const JOB_POLL: Duration = Duration::from_secs(30);
 
@@ -148,11 +157,23 @@ pub(super) struct Portal {
 
 /// A finished job whose rows are sent by one or more Execute messages.
 pub(super) struct Results {
-    job: JobRecord,
+    total_rows: usize,
+    source: Option<RowSource>,
     /// Absent for a statement that changes data.
     columns: Option<Vec<Column>>,
     tag: String,
     sent: usize,
+}
+
+enum RowSource {
+    Fresh(Box<JobRecord>),
+    Suspended(Arc<PinnedResult>),
+}
+
+/// Keep the charge with the reader even if the client disconnects during encoding.
+struct PinnedResult {
+    data: ResultData,
+    reservation: MemoryReservation,
 }
 
 pub(super) struct Session<'a> {
@@ -224,6 +245,7 @@ impl<'a> Session<'a> {
                     return Err(fault);
                 };
                 self.wire.error(&err, false);
+                self.portals.clear();
                 if let TransactionState::InBlock { failed, .. } = &mut self.transaction {
                     *failed = true;
                 }
@@ -783,10 +805,40 @@ impl<'a> Session<'a> {
         };
         Ok(Results {
             tag: write_tag(sql, &job),
-            job,
+            total_rows: job.total_rows,
+            source: (job.total_rows > 0 && columns.is_some())
+                .then(|| RowSource::Fresh(Box::new(job))),
             columns,
             sent: 0,
         })
+    }
+
+    async fn pin_result(
+        &self,
+        jobs: Arc<JobManager>,
+        job: JobRecord,
+    ) -> Result<Arc<PinnedResult>, Fault> {
+        let (data, bytes) = spawn_checked("Opening portal result failed", move || {
+            let data = jobs.data(&job).map_err(ControlError::from)?;
+            let bytes = data.retained_bytes();
+            Ok((data, bytes))
+        })
+        .await?;
+        let used: usize = self
+            .portals
+            .values()
+            .filter_map(|portal| match portal.results.as_ref()?.source.as_ref()? {
+                RowSource::Suspended(pin) => Some(pin.reservation.bytes()),
+                RowSource::Fresh(_) => None,
+            })
+            .sum();
+        let limit = || PgError::new("53400", "Portal result retention limit exceeded");
+        let bytes = bytes
+            .filter(|&n| n > 0 && n <= MAX_PINNED_BYTES - used)
+            .ok_or_else(limit)?;
+        let mut reservation = MemoryReservation::new(Some(PORTAL_POOL.clone()), "PgWire portal");
+        reservation.try_grow(bytes).map_err(|_| limit())?;
+        Ok(Arc::new(PinnedResult { data, reservation }))
     }
 
     /// Sends up to `limit` rows, or all of them when `limit` is 0.
@@ -801,16 +853,28 @@ impl<'a> Session<'a> {
             self.wire.complete(&results.tag);
             return Ok(());
         };
-        let left = results.job.total_rows - results.sent;
+        let left = results.total_rows - results.sent;
         let count = if limit == 0 { left } else { left.min(limit) };
-        if count > 0 {
+        if let Some(mut source) = results.source.take() {
             let jobs = self.plane().await?.jobs.clone();
-            let (job, offset) = (results.job.clone(), results.sent);
+            if count < left {
+                let pin = match source {
+                    RowSource::Fresh(job) => self.pin_result(jobs.clone(), *job).await?,
+                    RowSource::Suspended(pin) => pin,
+                };
+                results.source = Some(RowSource::Suspended(pin.clone()));
+                source = RowSource::Suspended(pin);
+            }
+            let offset = results.sent;
             let binary: Vec<bool> = (0..columns.len()).map(|i| formats.binary(i)).collect();
             let mut chunks = spawn_chunk_producer(move |mut out| {
                 let mut rows = Vec::with_capacity(ROW_CHUNK_BYTES);
                 let failed = |e: std::io::Error| PageError::Io(e.to_string());
-                jobs.data(&job)?.visit(offset, count, |batch| {
+                let data = match &source {
+                    RowSource::Fresh(job) => &jobs.data(job)?,
+                    RowSource::Suspended(pin) => &pin.data,
+                };
+                data.visit(offset, count, |batch| {
                     for row in 0..batch.num_rows {
                         put_message(&mut rows, b'D', |out| {
                             out.extend_from_slice(&(binary.len() as u16).to_be_bytes());

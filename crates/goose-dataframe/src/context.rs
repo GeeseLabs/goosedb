@@ -202,6 +202,7 @@ pub struct SessionContext {
     pub(crate) config: ExecutionConfig,
     base_stage_mode: goose_ir::StageExecutionMode,
     pub(crate) query_pool: Option<Arc<goose_exec::MemoryPool>>,
+    pub(crate) spill_account: Option<Arc<goose_io::QuerySpillAccount>>,
     pub(crate) cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     catalog: HashMap<String, Arc<dyn TableSource>>,
     inherited_tables: HashMap<String, Arc<dyn TableSource>>,
@@ -269,6 +270,7 @@ impl SessionContext {
             base_stage_mode: config.stage_execution_mode,
             config,
             query_pool: None,
+            spill_account: None,
             cancel_flag: None,
             catalog: HashMap::new(),
             inherited_tables: HashMap::new(),
@@ -421,6 +423,7 @@ impl SessionContext {
             config: self.config.clone(),
             base_stage_mode: self.base_stage_mode,
             query_pool: None,
+            spill_account: None,
             cancel_flag: None,
             catalog: self.catalog.clone(),
             inherited_tables: Default::default(),
@@ -471,6 +474,7 @@ impl SessionContext {
     pub fn fork_for_discovery(&self, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) -> Self {
         let mut session = self.fork();
         session.query_pool = self.query_pool.clone();
+        session.spill_account = self.spill_account.clone();
         let _deadline = self.config.query_deadline.enter();
         session.config.query_deadline = goose_vector::QueryDeadline::current();
         if let Some(budget) = goose_vector::ScanByteBudget::current_entered() {

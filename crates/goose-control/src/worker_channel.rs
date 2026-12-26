@@ -75,6 +75,7 @@ impl Default for WorkerChannelTimeouts {
 /// control channel.
 pub struct WorkerChannelConfig {
     pub coordinator_url: String,
+    pub memory_budget_bytes: Option<u64>,
     pub worker_id: String,
     pub direct_tcp_addr: Option<String>,
     pub http_addr: Option<String>,
@@ -90,6 +91,8 @@ pub enum WorkerChannelClientMsg {
         cpu_cores: usize,
         #[serde(default)]
         slot_capacity: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_budget_bytes: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direct_tcp_addr: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +110,8 @@ pub enum WorkerChannelClientMsg {
         active_tasks: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpu_cores: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_budget_bytes: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache: Option<goose_io::caching::CacheStats>,
     },

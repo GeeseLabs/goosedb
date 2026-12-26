@@ -533,6 +533,7 @@ async fn tunnel_only_workers_run_distributed_auto_object_store_shuffle_and_scan_
         &goose_control::worker_channel::WorkerChannelConfig {
             coordinator_url: http_url.clone(),
             worker_id: "w-tunnel-1".into(),
+            memory_budget_bytes: None,
             direct_tcp_addr: None,
             http_addr: None,
             auth_token: Some(token_str.into()),
@@ -545,6 +546,7 @@ async fn tunnel_only_workers_run_distributed_auto_object_store_shuffle_and_scan_
         &goose_control::worker_channel::WorkerChannelConfig {
             coordinator_url: http_url.clone(),
             worker_id: "w-tunnel-2".into(),
+            memory_budget_bytes: None,
             direct_tcp_addr: None,
             http_addr: None,
             auth_token: Some(token_str.into()),

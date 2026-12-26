@@ -359,6 +359,16 @@ impl IcebergTableSource {
         &self.properties
     }
 
+    pub(crate) fn with_table_metadata(
+        mut self,
+        properties: HashMap<String, String>,
+        table_uuid: Option<String>,
+    ) -> Self {
+        self.properties = properties;
+        self.table_uuid = table_uuid.map(String::into_boxed_str);
+        self
+    }
+
     pub fn current_snapshot_id(&self) -> Option<i64> {
         self.current_snapshot_id
     }

@@ -98,6 +98,7 @@ pub use cluster::BUILD_VERSION;
 pub use cluster::ClusterMetrics;
 pub use cluster::ClusterSnapshot;
 pub use cluster::ClusterState;
+pub use cluster::DEFAULT_MAX_RETIRED_WORKERS;
 pub use cluster::DEFAULT_SCALE_OUT_THRESHOLD_BYTES;
 pub use cluster::ENGINE_VERSION;
 pub use cluster::GIT_SHA;
@@ -111,6 +112,7 @@ pub use config::ExplainResponse;
 pub use config::QueryExecutionResponse;
 pub use config::ReloadSummary;
 pub use config::Reloader;
+pub use config::ServerReloader;
 pub use config::WorkspaceReloader;
 pub use error::ControlError;
 pub use error::ErrorEnvelope;
@@ -202,6 +204,12 @@ pub use workspace_api::WorkspaceSourceDocument;
 pub use workspace_api::WorkspaceValidator;
 pub use workspace_api::workspace_sha256_hex;
 
+#[derive(Clone)]
+pub(crate) enum ReloadHandler {
+    Workspace(Arc<WorkspaceReloader>),
+    Server(Arc<ServerReloader>),
+}
+
 /// Unified Control Plane facade coordinating live catalog, RBO/physical planner,
 /// adaptive scale-up/scale-out routing, query history, and white-box telemetry.
 #[derive(Clone)]
@@ -214,11 +222,10 @@ pub struct ControlPlane {
     pub jobs: Arc<JobManager>,
     pub catalog: ControlCatalog,
     pub(crate) request_generation: Option<ServerGeneration>,
-    pub(crate) reloader: Option<Arc<WorkspaceReloader>>,
-    pub(crate) workspace_source: Option<Arc<dyn WorkspaceSource>>,
+    pub(crate) reloader: Option<ReloadHandler>,
     pub(crate) workspace_profile: Option<String>,
     pub(crate) workspace_validator: Option<Arc<WorkspaceValidator>>,
-    pub(crate) reload_lock: Arc<parking_lot::Mutex<Option<String>>>,
+    pub(crate) reload_lock: Arc<parking_lot::Mutex<Option<WorkspaceSourceDocument>>>,
     pub(crate) operator_runtime: Option<Arc<goose_dataframe::internal::RuntimeContext>>,
     pub(crate) table_authorizer: Option<Arc<dyn TableAuthorizer>>,
     pub(crate) overlay: bool,
@@ -252,7 +259,7 @@ pub(crate) struct CatalogGate {
     // Shared by every overlay. Publish destination revisions under the snapshot gate.
     pub(crate) storage: parking_lot::RwLock<goose_dataframe::context::StorageRevisions>,
     // Serialize binding and execution of mutations while staged output is private.
-    writer: parking_lot::Mutex<()>,
+    pub(crate) writer: parking_lot::Mutex<()>,
     // Readers hold a consistent view across storage publication and catalog refresh.
     pub(crate) snapshot: parking_lot::RwLock<()>,
 }
@@ -278,6 +285,46 @@ pub(crate) fn parse_tenant(id: Option<&str>) -> Result<goose_ir::TenantTag, Cont
         goose_ir::tenant::DEFAULT_TENANT_WEIGHT,
     )
     .map_err(|e| ControlError::invalid_sql(e.to_string()))
+}
+
+/// Acquire the lease before submission. A rejected or discarded task releases
+/// it even if the executor never invokes the closure.
+pub fn background_reconcile_task(
+    inflight: &Arc<std::sync::atomic::AtomicBool>,
+    spill_due: bool,
+) -> Option<impl FnOnce() + Send + 'static + use<>> {
+    use std::sync::atomic::Ordering;
+    if !spill_due
+        && goose_exec::ExecGlobalContext::current().pending_shuffle_cleanups() == 0
+        && goose_io::IoGlobalContext::current().pending_segment_aborts() == 0
+    {
+        return None;
+    }
+    struct ResetGuard(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    inflight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    let guard = ResetGuard(inflight.clone());
+    Some(move || {
+        let _reset = guard;
+        let io = goose_io::IoGlobalContext::current();
+        if spill_due {
+            let count = io.spill_governor().reconcile_cleanup();
+            if count > 0 {
+                log::info!("Reconciled {count} deferred spill files");
+            }
+        }
+        let count = goose_exec::ExecGlobalContext::current().reconcile_shuffle_cleanup_due();
+        if count > 0 {
+            log::info!("Reconciled {count} deferred remote shuffle jobs");
+        }
+        io.reconcile_aborted_uploads_due();
+    })
 }
 
 pub(crate) fn spawn_blocking<F, T>(run: F) -> tokio::task::JoinHandle<T>

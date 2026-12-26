@@ -535,10 +535,11 @@ async fn zero_catalog_distributed_uri_and_table_functions_e2e() {
             "{sql}"
         );
         assert!(!distributed.rows.is_empty(), "{sql}");
-        // Rows compare as typed multisets: schemas, row counts and every value exactly, apart
-        // from the one order-dependent float statistic.
+        // Only the standard deviation depends on floating-point reduction order.
         let policy = if sql.starts_with("SUMMARIZE") {
             ResultPolicy::unordered().with_column(SUMMARIZE_STD_COLUMN, SUMMARIZE_STD)
+        } else if sql.contains("ORDER BY") {
+            ResultPolicy::ordered()
         } else {
             ResultPolicy::unordered()
         };

@@ -157,6 +157,7 @@ pub struct IoStorageProvider {
     credentials: StorageCredentials,
     spill_dir: Option<PathBuf>,
     remote_spill_uri: Option<String>,
+    spill_account: Option<Arc<crate::QuerySpillAccount>>,
     format_registry: Option<Arc<FormatRegistry>>,
     committer: Option<Arc<dyn SinkCommitter>>,
     goose_aliases: Option<Arc<[String]>>,
@@ -221,6 +222,11 @@ impl IoStorageProvider {
         config
     }
 
+    pub fn with_spill_account(mut self, account: Arc<crate::QuerySpillAccount>) -> Self {
+        self.spill_account = Some(account);
+        self
+    }
+
     pub fn with_spill_dir(mut self, spill_dir: Option<PathBuf>) -> Self {
         ensure_wire_chunk_compression();
         self.spill_dir = spill_dir;
@@ -274,7 +280,14 @@ impl SinkRuntime for IoStorageProvider {
     }
 
     fn open_spill_runtime(&self) -> exn::Result<Option<Arc<dyn SpillRuntime>>, IoError> {
-        let account = crate::spill::governor::QuerySpillAccount::anonymous();
+        if self.spill_dir.is_none() && self.remote_spill_uri.is_none() {
+            return Ok(None);
+        }
+        let account = self.spill_account.clone().unwrap_or_else(|| {
+            crate::IoGlobalContext::current()
+                .spill_governor()
+                .open_query(None)
+        });
         // Operator-configured spill roots are internal runtime storage, not SQL user targets:
         // keep cloud credentials and HTTP SSRF policy while stripping query-level grants/denials.
         let spill_creds = self.credentials.clone().with_location_policy(
@@ -284,8 +297,8 @@ impl SinkRuntime for IoStorageProvider {
             self.spill_dir.clone(),
             self.remote_spill_uri.as_deref(),
             spill_creds,
-            account,
-            None,
+            account.clone(),
+            Some(account.cancelled_flag().clone()),
         )?;
         Ok(runtime.map(|rt| Arc::new(rt) as Arc<dyn SpillRuntime>))
     }

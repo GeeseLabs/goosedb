@@ -451,8 +451,7 @@ class DatabaseTest(unittest.TestCase):
                 60_000,
             )
             rows = db.sql("CALL sample_query('tpch', 6)").fetchall()
-            self.assertEqual(len(rows), 1)
-            self.assertGreater(rows[0][0], 0)
+            self.assertEqual(rows, [(Decimal("1036403.0572"),)])
         with goose.connect(read_only=True) as db:
             with self.assertRaisesRegex(goose.GooseError, "(?i)read.only"):
                 db.sql("CALL load_sample('tpch', sf = 0.01)")

@@ -33,6 +33,7 @@ use crate::IoError;
 use crate::LocationPolicy;
 use crate::credentials::StorageCredentials;
 use crate::iceberg::catalog::CatalogCommit;
+use crate::iceberg::compact::Attempt;
 use crate::iceberg::compact::CatalogTableTarget;
 use crate::iceberg::compact::CompactBackend;
 use crate::iceberg::compact::ManifestFileNaming;
@@ -42,6 +43,7 @@ use crate::iceberg::compact::SnapshotVersionIds;
 use crate::iceberg::compact::TrackedManifestEntry;
 use crate::iceberg::compact::assign_compaction_manifest_row_ids;
 use crate::iceberg::compact::partition_specs_map;
+use crate::iceberg::compact::retry_overtaken;
 use crate::iceberg::compact::validate_maintenance_layout;
 use crate::iceberg::compact::write_snapshot_manifests;
 use crate::iceberg::manifest::ManifestEntry;
@@ -1116,8 +1118,86 @@ fn publish_via_catalog_guarded(
     }
 }
 
+/// Publish the pin before exposing destination metadata. Replacement preserves destination
+/// history, so the previous pin must also survive a failed or ambiguous destination commit.
+fn pin_clone_source(
+    backend: &CompactBackend,
+    source: &IcebergTableMetadata,
+    snapshot: &IcebergSnapshot,
+    destination_uuid: &str,
+    origin: &WriteOriginWire,
+) -> exn::Result<(), IoError> {
+    let name = format!("goose-clone-{destination_uuid}");
+    let id = snapshot.snapshot_id;
+    let tag = serde_json::json!({"type": "tag", "snapshot-id": id, "max-ref-age-ms": i64::MAX});
+    retry_overtaken(|| {
+        let mut head = backend.load_for_write("No source Iceberg table found", origin)?;
+        let meta = &mut head.metadata;
+        if meta.table_uuid != source.table_uuid
+            || !crate::same_storage_location(&meta.location, &source.location)
+            || !meta
+                .snapshots
+                .iter()
+                .any(|s| s.snapshot_id == id && s.manifest_list == snapshot.manifest_list)
+        {
+            exn::bail!(IoError::cas_conflict(
+                "Iceberg clone source changed or snapshot expired"
+            ));
+        }
+        let refs = meta
+            .extra
+            .entry("refs".into())
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(|| IoError::data_corruption("Invalid Iceberg snapshot refs"))?;
+        if let Some(old) = refs.get(&name) {
+            if old == &tag {
+                return Ok(Attempt::Done(()));
+            }
+            let old_id = old["snapshot-id"]
+                .as_i64()
+                .filter(|_| old["type"] == "tag")
+                .ok_or_else(|| IoError::cas_conflict("Iceberg clone pin name already in use"))?;
+            if old_id != id {
+                let history = format!("{name}-{old_id}");
+                if refs.contains_key(&history) {
+                    exn::bail!(IoError::cas_conflict(
+                        "Iceberg clone history tag already in use"
+                    ));
+                }
+                refs.insert(history, old.clone());
+            }
+        }
+        let history = format!("{name}-{id}");
+        if refs.get(&history) == Some(&tag) {
+            refs.remove(&history);
+        }
+        refs.insert(name.clone(), tag.clone());
+        meta.last_updated_ms = current_timestamp_ms().max(head.prev_meta_ts);
+        let next = head
+            .prev_ver
+            .checked_add(1)
+            .ok_or_else(|| IoError::overflow("Iceberg metadata version overflow"))?;
+        let guard = match backend {
+            CompactBackend::Local(dir) => ManifestWriteGuard::local(dir),
+            CompactBackend::Remote { store, .. } => ManifestWriteGuard::remote(
+                store.clone(),
+                RemoteCommitArtifacts::new(store.clone()),
+                head.catalog_base,
+            ),
+        };
+        guard.commit_metadata(
+            meta,
+            next,
+            Some((head.prev_meta_ts, head.prev_meta_uri)),
+            origin,
+        )
+    })
+}
+
 /// Performs a zero-copy Apache Iceberg table clone from `src_location` (at `request.selector`)
-/// to `dst_location`.
+/// to `dst_location`. Sharing files requires permission to write the source retention tag.
+/// A read-only source fails before destination publication.
 pub fn clone_iceberg_table(
     src_location: &str,
     src_catalog: Option<CatalogTableTarget>,
@@ -1162,6 +1242,13 @@ pub fn clone_iceberg_table(
             let canonical = crate::canonicalize_remote_uri(src_location)?;
             let backend = CompactBackend::from_location(&canonical, src_credentials)?;
             let loaded = backend.load_metadata("No source Iceberg table found")?;
+            // A registered source may select an older metadata file. CAS against the table root.
+            let backend =
+                if canonical.ends_with(".json") && is_remote_uri(&loaded.metadata.location) {
+                    CompactBackend::from_location(&loaded.metadata.location, src_credentials)?
+                } else {
+                    backend
+                };
             (backend, loaded.metadata, None)
         }
         None => {
@@ -1272,13 +1359,44 @@ pub fn clone_iceberg_table(
     let now_ms = current_timestamp_ms();
     let dst_label = redact_uri(dst_location);
 
+    let shared = src_snap
+        .as_ref()
+        .filter(|_| cloned_data_files != 0 || cloned_delete_files != 0);
+    let mut lock_paths = Vec::new();
+    if shared.is_some() {
+        let policy = src_credentials.location_policy();
+        policy.check_write_path(&src_meta.location)?;
+        if let CompactBackend::Local(dir) = &src_backend {
+            policy.check_write_path(&dir.to_string_lossy())?;
+            policy.check_write_path(&dir.join("metadata").to_string_lossy())?;
+            lock_paths.push(crate::LocalPathPolicy::resolve_path(dir)?);
+        }
+    }
+    if !dst_remote {
+        lock_paths.push(crate::LocalPathPolicy::resolve_path(
+            &local_path_from_location(dst_location)?,
+        )?);
+    }
+    // Opposite-direction local clones must acquire the two table locks in the same order.
+    lock_paths.sort();
+    let _locks = lock_paths
+        .iter()
+        .map(|path| lock_sink_target(path))
+        .collect::<exn::Result<Vec<_>, IoError>>()?;
+    let pin_source = |dst: &IcebergTableMetadata| {
+        if let Some(snapshot) = shared {
+            pin_clone_source(
+                &src_backend,
+                &src_meta,
+                snapshot,
+                &dst.table_uuid,
+                &request.write_origin,
+            )?;
+        }
+        Ok::<_, exn::Exn<IoError>>(())
+    };
+
     if let Some(target) = &request.target_catalog {
-        let local_lock = if !dst_remote {
-            let dst_dir = local_path_from_location(dst_location)?;
-            Some((lock_sink_target(&dst_dir)?, dst_dir))
-        } else {
-            None
-        };
         let catalog = CatalogCommit::open(target, dst_location, dst_credentials)?
             .with_write_origin(&request.write_origin);
         let DestinationVersion {
@@ -1311,6 +1429,11 @@ pub fn clone_iceberg_table(
             now_ms,
             write_origin: &request.write_origin,
         })?;
+        if let CatalogCommit::Rest(rest) = &catalog
+            && let Some(uuid) = rest.staged_uuid()
+        {
+            dst_meta.table_uuid = uuid.to_owned();
+        }
         let (target_snapshot_id, cloned_rows, meta_loc) = if dst_remote {
             let store = Arc::new(OpenDalObjectStore::from_uri(
                 &dst_meta.location,
@@ -1348,10 +1471,11 @@ pub fn clone_iceberg_table(
                 (None, 0)
             };
             let bytes = serialize_iceberg_metadata_json(&dst_meta, prior_log)?;
+            pin_source(&dst_meta)?;
             let published = publish_via_catalog_guarded(&catalog, bytes, &mut guard)?;
             (snap_id, rows, published)
         } else {
-            let (_lock, dst_dir) = local_lock.expect("local catalog clone acquired lock");
+            let dst_dir = local_path_from_location(dst_location)?;
             ensure_directories(&dst_dir, Path::new("data"))?;
             ensure_directories(&dst_dir, Path::new("metadata"))?;
             if next_ver > 1 {
@@ -1394,6 +1518,7 @@ pub fn clone_iceberg_table(
                 artifacts.sync(table_dir)?;
             }
             let bytes = serialize_iceberg_metadata_json(&dst_meta, prior_log)?;
+            pin_source(&dst_meta)?;
             let published = publish_via_catalog_guarded(&catalog, bytes, &mut guard)?;
             (snap_id, rows, published)
         };
@@ -1409,7 +1534,6 @@ pub fn clone_iceberg_table(
 
     if !dst_remote {
         let dst_dir = local_path_from_location(dst_location)?;
-        let _lock = lock_sink_target(&dst_dir)?;
         let existing = if dst_dir.exists() {
             load_local_metadata_checked(&dst_dir, dst_credentials.location_policy(), false)?
                 .map(|(ver, path, meta)| {
@@ -1484,6 +1608,7 @@ pub fn clone_iceberg_table(
         {
             artifacts.sync(table_dir)?;
         }
+        pin_source(&dst_meta)?;
         write_metadata_and_hint(&dst_dir.join("metadata"), next_ver, &dst_meta, prior_log)?;
         if let ManifestWriteGuard::Local {
             ref mut artifacts, ..
@@ -1567,6 +1692,7 @@ pub fn clone_iceberg_table(
     else {
         unreachable!("remote clone uses remote manifest guard");
     };
+    pin_source(&dst_meta)?;
     let published = write_remote_metadata_and_hint(
         &store,
         &dst_meta.location,

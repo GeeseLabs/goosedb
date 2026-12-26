@@ -27,12 +27,13 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use goose_iceberg_spec::puffin;
 use goose_ir::ScalarValue;
 use goose_ir::WriteOriginWire;
 use roaring::RoaringTreemap;
 
 use self::cow::CowRewriteCtx;
-use self::cow::rewrite_file_cow;
+use self::occ_rebase::missing_targets_replaced_solely_by_pure_replace;
 use self::occ_rebase::validate_dml_rebase_chain;
 use self::occ_rebase::validate_dml_rebase_disjointness;
 pub use self::staged::DmlStagingMetadata;
@@ -49,8 +50,10 @@ use crate::iceberg::compact::Attempt;
 use crate::iceberg::compact::CatalogTableTarget;
 use crate::iceberg::compact::CompactBackend;
 use crate::iceberg::compact::FileRefKey;
+use crate::iceberg::compact::LoadedSnapshotEntries;
 use crate::iceberg::compact::ManifestFileNaming;
 use crate::iceberg::compact::ManifestWriteGuard;
+use crate::iceberg::compact::SnapshotFileIndex;
 use crate::iceberg::compact::SnapshotManifestWriteCtx;
 use crate::iceberg::compact::SnapshotVersionIds;
 use crate::iceberg::compact::TrackedManifestEntry;
@@ -59,15 +62,18 @@ use crate::iceberg::compact::partition_specs_map;
 use crate::iceberg::compact::retry_overtaken;
 use crate::iceberg::compact::validate_maintenance_layout;
 use crate::iceberg::compact::write_snapshot_manifests;
-use crate::iceberg::deletion_vector::encode_puffin_deletion_vectors_to_bytes;
 use crate::iceberg::deletion_vector::read_puffin_deletion_vector;
 use crate::iceberg::deletion_vector::read_puffin_deletion_vector_from_store;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
+use crate::iceberg::manifest::check_manifest_entry_count;
+use crate::iceberg::manifest::map_manifest_files_with_schemas;
+use crate::iceberg::manifest::resolve_file_row_ids;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::reader::IcebergTableSource;
 use crate::iceberg::reader::eq_delete_applies;
 use crate::iceberg::reader::pos_delete_applies;
 use crate::iceberg::writer::IcebergStagedFile;
@@ -149,6 +155,166 @@ impl IcebergDmlRequest {
     }
 }
 
+type Scope<'a> = dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Sync + 'a;
+
+#[derive(Default)]
+struct Execution<'a> {
+    memory: Option<&'a goose_vector::SinkMemoryReservations>,
+    parallel: Option<(usize, &'a Scope<'a>)>,
+}
+
+/// A locator consumer owns each bitmap through all publication attempts.
+#[derive(Default)]
+pub struct DmlPositions {
+    raw: HashMap<String, (RoaringTreemap, u64)>,
+    keyed: HashMap<FileRefKey, RoaringTreemap>,
+    bytes: usize,
+    reservation: Option<goose_vector::SinkMemoryReservation>,
+    pinned: Option<(String, i64, LoadedSnapshotEntries)>,
+}
+
+impl IcebergDmlRequest {
+    pub fn positions(memory: &goose_vector::SinkMemoryReservations) -> DmlPositions {
+        DmlPositions {
+            reservation: Some((memory.create)()),
+            ..Default::default()
+        }
+    }
+}
+
+impl DmlPositions {
+    /// Populate the locator reader and keep the original commit fields (which
+    /// the reader discards) from the same manifest decode. Only the unchanged
+    /// metadata version can reuse them at publication.
+    pub fn pin(&mut self, source: &IcebergTableSource) -> exn::Result<(), IoError> {
+        let (Some(location), Some(snapshot)) =
+            (source.metadata_location(), source.active_snapshot_id())
+        else {
+            return Ok(());
+        };
+        let manifests = &source.manifest_list;
+        let keys = manifests
+            .iter()
+            .map(|m| source.resolve_checked_location(&m.manifest_path))
+            .collect::<exn::Result<_, IoError>>()?;
+        let decoded =
+            map_manifest_files_with_schemas(source.object_store(), keys, &source.all_schemas, Ok)?;
+        let mut data = Vec::new();
+        let mut deletes = Vec::new();
+        for (i, (m, mut entries)) in manifests.iter().zip(decoded).enumerate() {
+            checkpoint()?;
+            check_manifest_entry_count(&m.manifest_path, m, &entries)?;
+            resolve_file_row_ids(&mut entries, m.content, m.first_row_id)?;
+            source.build_parsed_manifest(i, entries.clone())?;
+            for mut entry in entries.into_iter().filter(|e| e.status != 2) {
+                let seq = if entry.status == 1 {
+                    entry.snapshot_id.get_or_insert(m.added_snapshot_id);
+                    entry.file_sequence_number.get_or_insert(m.sequence_number);
+                    m.sequence_number
+                } else {
+                    0
+                };
+                let effective_seq = *entry.sequence_number.get_or_insert(seq);
+                let target = if entry.data_file.content == 0 {
+                    &mut data
+                } else {
+                    &mut deletes
+                };
+                target.push(TrackedManifestEntry {
+                    entry,
+                    effective_seq,
+                    spec_id: m.partition_spec_id,
+                    legacy_mixed_manifest: m.content == 0,
+                    source_manifest: Some(i),
+                });
+            }
+        }
+        self.pinned = Some((
+            location.to_owned(),
+            snapshot,
+            LoadedSnapshotEntries {
+                data,
+                deletes,
+                manifests: manifests.clone(),
+                manifest_count: manifests.len(),
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    pub fn insert(&mut self, path: &str, pos: u64) -> exn::Result<bool, IoError> {
+        let reserve = self
+            .reservation
+            .as_mut()
+            .ok_or_else(|| IoError::internal("Missing streaming DML reservation"))?;
+        let (bitmap, last) = if let Some(entry) = self.raw.get_mut(path) {
+            entry
+        } else {
+            self.bytes = self.bytes.saturating_add(512 + path.len());
+            reserve(self.bytes)?;
+            self.raw
+                .entry(path.to_owned())
+                .or_insert_with(|| (RoaringTreemap::new(), u64::MAX))
+        };
+        // Reserve a dense 2^16-bit container before its first insertion.
+        // Sequential positions need no range lookup within a container.
+        let start = pos & !0xffff;
+        if *last != start {
+            if bitmap.range_cardinality(start..=(start | 0xffff)) == 0 {
+                self.bytes = self.bytes.saturating_add(8192 + 128);
+                reserve(self.bytes)?;
+            }
+            *last = start;
+        }
+        Ok(bitmap.insert(pos))
+    }
+
+    pub fn commit(
+        self,
+        request: IcebergDmlRequest,
+        location: &str,
+        catalog: Option<CatalogTableTarget>,
+        credentials: &StorageCredentials,
+        memory: &goose_vector::SinkMemoryReservations,
+        parallel: (usize, &Scope<'_>),
+    ) -> exn::Result<IcebergDmlReport, IoError> {
+        commit(
+            location,
+            catalog,
+            request,
+            credentials,
+            self,
+            Execution {
+                memory: Some(memory),
+                parallel: Some(parallel),
+            },
+        )
+    }
+}
+
+fn checkpoint() -> exn::Result<(), IoError> {
+    if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
+        exn::bail!(IoError::new(
+            goose_ir::ErrorCode::Timeout,
+            "Iceberg DML timed out"
+        ));
+    }
+    if goose_vector::ScanByteBudget::current()
+        .read_cancellation()
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    {
+        exn::bail!(IoError::new(
+            goose_ir::ErrorCode::Cancelled,
+            "Iceberg DML cancelled"
+        ));
+    }
+    Ok(())
+}
+
 /// Summary of an atomic row-level Iceberg DML commit.
 #[derive(Debug, Clone)]
 pub struct IcebergDmlReport {
@@ -169,6 +335,28 @@ pub fn commit_iceberg_dml_location(
     request: IcebergDmlRequest,
     credentials: &StorageCredentials,
 ) -> exn::Result<IcebergDmlReport, IoError> {
+    commit(
+        location,
+        None,
+        request,
+        credentials,
+        DmlPositions::default(),
+        Execution::default(),
+    )
+}
+
+fn commit(
+    location: &str,
+    catalog: Option<CatalogTableTarget>,
+    request: IcebergDmlRequest,
+    credentials: &StorageCredentials,
+    positions: DmlPositions,
+    execution: Execution<'_>,
+) -> exn::Result<IcebergDmlReport, IoError> {
+    if let Some(target) = catalog {
+        let backend = CompactBackend::from_catalog(location, target, credentials)?;
+        return commit_with_backend(&backend, request, credentials, positions, execution);
+    }
     if !is_remote_uri(location) {
         let local = local_path_from_location(location)?;
         credentials
@@ -179,11 +367,17 @@ pub fn commit_iceberg_dml_location(
             .check_write_path(&local.to_string_lossy())?;
         let _lock = lock_sink_target(&local)?;
         validate_maintenance_layout(&local)?;
-        return commit_with_backend(&CompactBackend::Local(local), request, credentials);
+        return commit_with_backend(
+            &CompactBackend::Local(local),
+            request,
+            credentials,
+            positions,
+            execution,
+        );
     }
     let canonical = crate::canonicalize_remote_uri(location)?;
     let backend = CompactBackend::from_location(&canonical, credentials)?;
-    commit_with_backend(&backend, request, credentials)
+    commit_with_backend(&backend, request, credentials, positions, execution)
 }
 
 /// Atomically commits row-level deletes and optional staged data files to a catalog-managed
@@ -194,19 +388,35 @@ pub fn commit_iceberg_dml_catalog(
     request: IcebergDmlRequest,
     credentials: &StorageCredentials,
 ) -> exn::Result<IcebergDmlReport, IoError> {
-    let backend = CompactBackend::from_catalog(location, target.into(), credentials)?;
-    commit_with_backend(&backend, request, credentials)
+    commit(
+        location,
+        Some(target.into()),
+        request,
+        credentials,
+        DmlPositions::default(),
+        Execution::default(),
+    )
 }
 
-/// Canonical diagnostic phrase attached to an Iceberg DML `CasConflict` caused solely by an
-/// intervening pure-physical `replace` (`OPTIMIZE`) rewriting a targeted data file.
-pub const RETRYABLE_PHYSICAL_REPLACE_REASON: &str = "compacted by a concurrent physical replace";
+#[derive(Debug)]
+struct PhysicalReplaceConflict;
 
-/// Returns `true` when `err` is an Iceberg DML `CasConflict` caused solely by an intervening
-/// pure-physical `replace` (`OPTIMIZE`) rewriting a targeted data file.
-pub fn is_retryable_physical_replace_conflict(err: &IoError) -> bool {
+impl std::fmt::Display for PhysicalReplaceConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("A concurrent physical replace compacted the target data file")
+    }
+}
+
+impl std::error::Error for PhysicalReplaceConflict {}
+
+/// Only a missing target after an unbroken chain of physical rewrites permits a full DML retry.
+pub fn is_retryable_physical_replace_conflict(err: &exn::Exn<IoError>) -> bool {
     err.code == goose_ir::ErrorCode::CasConflict
-        && err.message.contains(RETRYABLE_PHYSICAL_REPLACE_REASON)
+        && err
+            .frame()
+            .children()
+            .iter()
+            .any(|cause| cause.error().is::<PhysicalReplaceConflict>())
 }
 
 pub(super) fn is_puffin_dv(entry: &ManifestEntry) -> bool {
@@ -231,6 +441,8 @@ fn commit_with_backend(
     backend: &CompactBackend,
     request: IcebergDmlRequest,
     credentials: &StorageCredentials,
+    mut positions: DmlPositions,
+    execution: Execution<'_>,
 ) -> exn::Result<IcebergDmlReport, IoError> {
     if !request.policy.cow_rewrite_ratio.is_finite()
         || !(0.0..=1.0).contains(&request.policy.cow_rewrite_ratio)
@@ -249,21 +461,25 @@ fn commit_with_backend(
             .retain_uncertain_uploads(worker_remote_uris.iter().map(String::as_str));
     };
 
-    retry_overtaken(|| commit_once(backend, &request, credentials)).inspect_err(|err| {
-        if matches!(
-            err.code,
-            goose_ir::ErrorCode::CasConflict | goose_ir::ErrorCode::CommitUnknown
-        ) {
-            retain_worker_uploads();
-        }
-    })
+    retry_overtaken(|| commit_once(backend, &request, credentials, &mut positions, &execution))
+        .inspect_err(|err| {
+            if matches!(
+                err.code,
+                goose_ir::ErrorCode::CasConflict | goose_ir::ErrorCode::CommitUnknown
+            ) {
+                retain_worker_uploads();
+            }
+        })
 }
 
 fn commit_once(
     backend: &CompactBackend,
     request: &IcebergDmlRequest,
     credentials: &StorageCredentials,
+    positions: &mut DmlPositions,
+    execution: &Execution<'_>,
 ) -> exn::Result<Attempt<IcebergDmlReport>, IoError> {
+    checkpoint()?;
     let mut loaded_table =
         backend.load_for_write("No Iceberg table found", &request.write_origin)?;
     if let Some(expected_spec_id) = request.base_spec_id
@@ -300,7 +516,16 @@ fn commit_once(
     let active_schema = metadata.current_schema()?.clone();
     let (ir_schema, _) = iceberg_schema_to_ir(&active_schema)?;
     let partition_specs = partition_specs_map(metadata);
-    let loaded = backend.load_snapshot_entries(metadata, &prev_snap)?;
+    let loaded = match positions.pinned.take() {
+        Some((uri, snapshot, mut entries))
+            if snapshot == prev_snap.snapshot_id
+                && crate::same_storage_location(&uri, &loaded_table.prev_meta_uri) =>
+        {
+            entries.normalize_partitions(metadata, &partition_specs)?;
+            entries
+        }
+        _ => backend.load_snapshot_entries(metadata, &prev_snap)?,
+    };
     let ids = SnapshotVersionIds::allocate(metadata, loaded_table.prev_ver)?;
     backend.normalize_local_location(metadata)?;
     let base_uri = metadata.location.clone();
@@ -320,7 +545,15 @@ fn commit_once(
         ),
     };
 
-    let mut requested_by_key: HashMap<FileRefKey, RoaringTreemap> = HashMap::new();
+    let index = SnapshotFileIndex::new(backend, metadata, loaded)?;
+    let loaded = &index.entries;
+    let requested_by_key = &mut positions.keyed;
+    for (raw, (bitmap, _)) in positions.raw.drain() {
+        requested_by_key
+            .entry(backend.file_key(&base_uri, &raw))
+            .and_modify(|current| *current |= &bitmap)
+            .or_insert(bitmap);
+    }
     for (raw, positions) in &request.deleted_positions {
         if !positions.is_empty() {
             requested_by_key
@@ -329,19 +562,28 @@ fn commit_once(
                 .extend(positions.iter().copied());
         }
     }
-    let live_keys: HashSet<FileRefKey> = loaded
-        .data
-        .iter()
-        .map(|d| backend.file_key(&base_uri, &d.entry.data_file.file_path))
+    let missing_keys: Vec<FileRefKey> = requested_by_key
+        .keys()
+        .filter(|k| !index.files.contains_key(*k))
+        .cloned()
         .collect();
-    if requested_by_key.keys().any(|k| !live_keys.contains(k)) {
-        if rebase_ctx
-            .as_ref()
-            .is_some_and(|ctx| ctx.all_intervening_pure_replace)
+    if !missing_keys.is_empty() {
+        if let Some(ref rebase) = rebase_ctx
+            && missing_targets_replaced_solely_by_pure_replace(
+                rebase,
+                metadata,
+                backend,
+                &base_uri,
+                loaded,
+                requested_by_key,
+                &missing_keys,
+                &partition_specs,
+            )?
         {
-            exn::bail!(IoError::cas_conflict(format!(
-                "Iceberg DML conflict: target data file was {RETRYABLE_PHYSICAL_REPLACE_REASON}"
-            )));
+            let conflict = IoError::cas_conflict(
+                "Iceberg DML conflict: target data file was compacted by a concurrent physical replace",
+            );
+            return Err(exn::Exn::new(PhysicalReplaceConflict).raise(conflict));
         }
         exn::bail!(IoError::cas_conflict(
             "Iceberg DML target data file is not live in base snapshot"
@@ -353,8 +595,8 @@ fn commit_once(
             metadata,
             backend,
             &base_uri,
-            &loaded,
-            &requested_by_key,
+            loaded,
+            requested_by_key,
             &partition_specs,
         )?;
     }
@@ -373,20 +615,20 @@ fn commit_once(
         }
     }
 
-    let mut all_data = Vec::with_capacity(loaded.data.len());
+    let mut jobs = Vec::new();
     let mut added_data = Vec::new();
     let mut dropped_data_keys = HashSet::new();
     let mut replaced_dv_keys = HashSet::new();
     let mut pending_dvs = Vec::new();
+    let mut dv_memory = execution.memory.map(|m| (m.create)());
+    let mut dv_bytes = 0usize;
     let (mut deleted_rows, mut deleted_data_files, mut cow_files_rewritten, mut files_removed) =
         (0u64, 0usize, 0usize, 0usize);
-    let mut cow_seq = 0usize;
 
-    for mut item in loaded.data {
+    for item in &loaded.data {
+        checkpoint()?;
         let key = backend.file_key(&base_uri, &item.entry.data_file.file_path);
-        let Some(req_pos) = requested_by_key.remove(&key) else {
-            item.entry.status = 0;
-            all_data.push(item);
+        let Some(req_pos) = requested_by_key.get(&key) else {
             continue;
         };
         let record_count = u64::try_from(item.entry.data_file.record_count)
@@ -397,28 +639,23 @@ fn commit_once(
             ));
         }
 
-        let (existing_dv, has_non_dv) = load_existing_dv(
+        let (existing_dv, has_non_dv) = existing_dv_from(
             backend,
             &base_uri,
-            &key,
-            &item,
             record_count,
-            &loaded.deletes,
-            &partition_specs,
+            index.applicable(&key).map(|i| &loaded.deletes[i]),
         )?;
-        let merged = &existing_dv | &req_pos;
-        let newly_deleted = merged.len() - existing_dv.len();
+        let merged_len = existing_dv.union_len(req_pos);
+        let newly_deleted = merged_len - existing_dv.len();
         if !has_non_dv && newly_deleted == 0 {
-            item.entry.status = 0;
-            all_data.push(item);
             continue;
         }
         let ratio = if record_count == 0 {
             1.0
         } else {
-            merged.len() as f64 / record_count as f64
+            merged_len as f64 / record_count as f64
         };
-        if !has_non_dv && merged.len() == record_count {
+        if !has_non_dv && merged_len == record_count {
             if let Some(idx) = item.source_manifest {
                 dirty_manifests.insert(idx);
             }
@@ -429,49 +666,22 @@ fn commit_once(
                 .checked_add(newly_deleted)
                 .ok_or_else(|| IoError::overflow("Iceberg deleted row count overflow"))?;
         } else if !ids.is_v3 || has_non_dv || ratio >= request.policy.cow_rewrite_ratio {
-            let (rewritten, live_deleted) = rewrite_file_cow(
-                &CowRewriteCtx {
-                    backend,
-                    metadata,
-                    active_schema: &active_schema,
-                    ir_schema: &ir_schema,
-                    base_snapshot_id: prev_snap.snapshot_id,
-                    base_uri: &base_uri,
-                    next_snap: ids.next_snap,
-                    next_seq: ids.next_seq,
-                    commit_id: &commit_id,
-                    credentials,
-                },
-                &item,
-                &req_pos,
-                has_non_dv,
-                cow_seq,
-                &mut guard,
-            )?;
-            cow_seq += 1;
-            if live_deleted == 0 {
-                item.entry.status = 0;
-                all_data.push(item);
-                continue;
-            }
-            if let Some(idx) = item.source_manifest {
-                dirty_manifests.insert(idx);
-            }
-            dropped_data_keys.insert(key);
-            deleted_data_files += 1;
-            deleted_rows = deleted_rows
-                .checked_add(live_deleted)
-                .ok_or_else(|| IoError::overflow("Iceberg deleted row count overflow"))?;
-            if let Some(new_entry) = rewritten {
-                cow_files_rewritten += 1;
-                added_data.push(new_entry);
-            } else {
-                files_removed += 1;
-            }
+            jobs.push((key, req_pos));
         } else {
+            // Reserve the merged bitmap and serialized Puffin payload. Keep
+            // the request unchanged in case publication must be retried.
+            if let Some(reserve) = &mut dv_memory {
+                let size = req_pos
+                    .serialized_size()
+                    .saturating_add(existing_dv.serialized_size());
+                dv_bytes = dv_bytes
+                    .saturating_add(size.saturating_mul(4))
+                    .saturating_add(1024);
+                reserve(dv_bytes)?;
+            }
             pending_dvs.push((
                 item.entry.data_file.file_path.clone(),
-                merged.iter().collect::<Vec<_>>(),
+                existing_dv | req_pos,
                 item.spec_id,
                 item.entry.data_file.partition.clone(),
             ));
@@ -479,11 +689,50 @@ fn commit_once(
             deleted_rows = deleted_rows
                 .checked_add(newly_deleted)
                 .ok_or_else(|| IoError::overflow("Iceberg deleted row count overflow"))?;
-            item.entry.status = 0;
-            all_data.push(item);
         }
     }
 
+    let ctx = CowRewriteCtx {
+        backend,
+        metadata,
+        active_schema: &active_schema,
+        ir_schema: &ir_schema,
+        base_snapshot_id: prev_snap.snapshot_id,
+        base_uri: &base_uri,
+        next_snap: ids.next_snap,
+        next_seq: ids.next_seq,
+        commit_id: &commit_id,
+        credentials,
+        index: &index,
+        execution,
+    };
+    let results = cow::rewrite_files(&ctx, &jobs, &mut guard)?;
+    for ((key, _), (rewritten, live_deleted)) in jobs.into_iter().zip(results) {
+        if live_deleted == 0 {
+            continue;
+        }
+        let item = &loaded.data[index.files[&key]];
+        if let Some(idx) = item.source_manifest {
+            dirty_manifests.insert(idx);
+        }
+        dropped_data_keys.insert(key);
+        deleted_data_files += 1;
+        deleted_rows = deleted_rows
+            .checked_add(live_deleted)
+            .ok_or_else(|| IoError::overflow("Iceberg deleted row count overflow"))?;
+        if let Some(new_entry) = rewritten {
+            cow_files_rewritten += 1;
+            added_data.push(new_entry);
+        } else {
+            files_removed += 1;
+        }
+    }
+    let mut loaded = index.entries;
+    loaded.data.retain_mut(|item| {
+        item.entry.status = 0;
+        !dropped_data_keys.contains(&backend.file_key(&base_uri, &item.entry.data_file.file_path))
+    });
+    let mut all_data = loaded.data;
     let ingest_ctx = StagedIngestCtx {
         backend,
         base_uri: &base_uri,
@@ -494,11 +743,12 @@ fn commit_once(
         next_snap: ids.next_snap,
         next_seq: ids.next_seq,
         commit_id: &commit_id,
-        live_keys: &live_keys,
+        live_keys: &index.files,
     };
     let mut seen_remote_uris = HashSet::new();
     let mut inserted_rows = 0u64;
     for (idx, staged) in request.added_files.iter().enumerate() {
+        checkpoint()?;
         if let Some(entry) =
             ingest_staged_file(&ingest_ctx, idx, staged, &mut seen_remote_uris, &mut guard)?
         {
@@ -702,6 +952,7 @@ fn commit_once(
         added_rows: allocated_rows,
     });
 
+    checkpoint()?;
     match guard.commit_metadata(
         metadata,
         ids.next_ver,
@@ -731,39 +982,47 @@ pub(super) fn load_existing_dv(
     deletes: &[TrackedManifestEntry],
     partition_specs: &HashMap<i32, PartitionSpec>,
 ) -> exn::Result<(RoaringTreemap, bool), IoError> {
-    let data_tf = item.as_tracked_file();
+    let data = item.as_tracked_file();
+    existing_dv_from(
+        backend,
+        base_uri,
+        record_count,
+        deletes.iter().filter(|del| {
+            let tracked = del.as_tracked_file();
+            match tracked.file.content {
+                1 => {
+                    pos_delete_applies(&tracked, &data)
+                        && tracked
+                            .file
+                            .referenced_data_file
+                            .as_deref()
+                            .is_none_or(|path| backend.file_key(base_uri, path) == *key)
+                }
+                2 => eq_delete_applies(&tracked, &data, partition_specs),
+                _ => false,
+            }
+        }),
+    )
+}
+
+fn existing_dv_from<'a>(
+    backend: &CompactBackend,
+    base_uri: &str,
+    record_count: u64,
+    deletes: impl Iterator<Item = &'a TrackedManifestEntry>,
+) -> exn::Result<(RoaringTreemap, bool), IoError> {
     let mut existing_dvs = Vec::new();
     let mut has_non_dv = false;
     for del in deletes {
-        let del_tf = del.as_tracked_file();
-        match del.entry.data_file.content {
-            1 if pos_delete_applies(&del_tf, &data_tf) => {
-                if is_puffin_dv(&del.entry) {
-                    let rf = del
-                        .entry
-                        .data_file
-                        .referenced_data_file
-                        .as_deref()
-                        .ok_or_else(|| {
-                            IoError::data_corruption("Deletion vector lacks a referenced data file")
-                        })?;
-                    if backend.file_key(base_uri, rf) == *key {
-                        existing_dvs.push(del);
-                    }
-                } else {
-                    let applies = del
-                        .entry
-                        .data_file
-                        .referenced_data_file
-                        .as_deref()
-                        .is_none_or(|rf| backend.file_key(base_uri, rf) == *key);
-                    if applies {
-                        has_non_dv = true;
-                    }
-                }
+        if is_puffin_dv(&del.entry) {
+            if del.entry.data_file.referenced_data_file.is_none() {
+                exn::bail!(IoError::data_corruption(
+                    "Deletion vector lacks a referenced data file"
+                ));
             }
-            2 if eq_delete_applies(&del_tf, &data_tf, partition_specs) => has_non_dv = true,
-            _ => {}
+            existing_dvs.push(del);
+        } else {
+            has_non_dv = true;
         }
     }
     if existing_dvs.len() > 1 {
@@ -861,7 +1120,12 @@ pub(crate) fn retain_live_deletes(
         .collect()
 }
 
-type PendingDv = (String, Vec<u64>, i32, HashMap<String, Option<ScalarValue>>);
+type PendingDv = (
+    String,
+    RoaringTreemap,
+    i32,
+    HashMap<String, Option<ScalarValue>>,
+);
 
 fn write_pending_dvs(
     backend: &CompactBackend,
@@ -875,11 +1139,24 @@ fn write_pending_dvs(
     if pending.is_empty() {
         return Ok((0, 0));
     }
-    let pairs: Vec<(String, Vec<u64>)> = pending
-        .iter()
-        .map(|(fp, pos, _, _)| (fp.clone(), pos.clone()))
-        .collect();
-    let (bytes, written) = encode_puffin_deletion_vectors_to_bytes(&pairs)?;
+    let mut vectors = puffin::Vectors::new();
+    let mut files = Vec::with_capacity(pending.len());
+    for (path, bitmap, spec, partition) in pending {
+        files.push((path.clone(), bitmap.len(), spec, partition));
+        vectors.insert(path, bitmap);
+    }
+    let bytes = puffin::write_puffin(&vectors)
+        .map_err(|e| IoError::data_corruption(format!("Failed to encode Puffin DV file: {e}")))?;
+    let mut written = HashMap::new();
+    for mut blob in puffin::puffin_blobs(&bytes)
+        .map_err(|e| IoError::data_corruption(format!("Failed to index Puffin DV file: {e}")))?
+    {
+        let path = blob
+            .properties
+            .remove("referenced-data-file")
+            .ok_or_else(|| IoError::data_corruption("Missing Puffin DV reference"))?;
+        written.insert(path, (blob.offset, blob.length));
+    }
     let puffin_len = i64::try_from(bytes.len())
         .map_err(|_| IoError::overflow("Puffin DV file size overflow"))?;
     let rel = format!("data/dv-{}-{commit_id}.puffin", ids.next_snap);
@@ -903,7 +1180,10 @@ fn write_pending_dvs(
         }
     }
     let count = written.len();
-    for ((_, _, spec_id, partition), dv) in pending.into_iter().zip(written) {
+    for (path, cardinality, spec_id, partition) in files {
+        let (offset, length) = written
+            .remove(&path)
+            .ok_or_else(|| IoError::data_corruption("Missing Puffin DV blob"))?;
         surviving_deletes.push(TrackedManifestEntry {
             spec_id,
             effective_seq: ids.next_seq,
@@ -920,7 +1200,7 @@ fn write_pending_dvs(
                     file_path: uri.clone(),
                     file_format: "PUFFIN".to_owned(),
                     partition,
-                    record_count: i64::try_from(dv.cardinality)
+                    record_count: i64::try_from(cardinality)
                         .map_err(|_| IoError::overflow("DV cardinality overflow"))?,
                     file_size_in_bytes: puffin_len,
                     column_sizes: HashMap::new(),
@@ -931,9 +1211,9 @@ fn write_pending_dvs(
                     upper_bounds: HashMap::new(),
                     split_offsets: Vec::new(),
                     equality_ids: Vec::new(),
-                    referenced_data_file: Some(dv.referenced_data_file),
-                    content_offset: Some(dv.content_offset),
-                    content_size_in_bytes: Some(dv.content_size_in_bytes),
+                    referenced_data_file: Some(path),
+                    content_offset: Some(offset as i64),
+                    content_size_in_bytes: Some(length as i64),
                 },
             },
         });
