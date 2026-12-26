@@ -27,7 +27,16 @@ use goose_vector::runtime_filter::ExactBitset;
 use goose_vector::runtime_filter::RangeBlock;
 use goose_vector::runtime_filter::probe_mask_for_hash;
 
-use super::*;
+use super::lookup::Lookup;
+use crate::MemoryPool;
+use crate::MemoryReservation;
+use crate::operators::hash_join::Arc;
+use crate::operators::hash_join::Bitmap;
+use crate::operators::hash_join::DataType;
+use crate::operators::hash_join::FlatVector;
+use crate::operators::hash_join::HashJoinTable;
+use crate::operators::hash_join::JoinType;
+use crate::operators::hash_join::lookup;
 use crate::pool::MorselThreadPool;
 
 pub enum IntKeySource<'a> {
@@ -794,26 +803,6 @@ pub struct CompositeBloomFilter {
 }
 
 impl CompositeBloomFilter {
-    /// Builds a composite Bloom filter directly from an array of 64-bit composite key hashes.
-    #[cfg(feature = "test-utils")]
-    pub fn from_hashes(hashes: &[u64]) -> Self {
-        let num_blocks =
-            Self::block_count_for(hashes.len().max(1), COMPOSITE_BLOOM_MAX_BYTES).unwrap_or(64);
-        let mask = num_blocks - 1;
-        let mut words = vec![0u64; num_blocks];
-        for &h in hashes {
-            let mh = crate::primitives::hash::hash_mix64(h, COMPOSITE_BLOOM_SEED);
-            let idx = (mh as usize) & mask;
-            words[idx] |= probe_mask_for_hash(mh.rotate_right(32));
-        }
-        Self {
-            words,
-            mask,
-            probes_packed: AtomicU64::new(0),
-            bypassed: AtomicBool::new(false),
-        }
-    }
-
     fn block_count_for(entries: usize, budget_bytes: usize) -> Option<usize> {
         let max_bytes = budget_bytes.min(COMPOSITE_BLOOM_MAX_BYTES);
         if max_bytes < 64 * size_of::<u64>() {

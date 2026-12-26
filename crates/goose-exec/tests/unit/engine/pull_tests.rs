@@ -22,14 +22,16 @@ fn cancel_handle_wakes_producer_waiting_for_the_consumer() {
     let slot = Arc::new(PullSlot::new());
     let cancelled = Arc::new(AtomicBool::new(false));
     let sink = PhysicalPullSink {
-        target: PullTarget::Channel(sender),
+        target: PullTarget::Channel {
+            sender,
+            handoff: None,
+        },
         pool: MemoryPool::new(1 << 20),
         cancelled: Arc::clone(&cancelled),
         abort: Arc::default(),
         schema_override: None,
         send_gate: Arc::default(),
         slot: Arc::clone(&slot),
-        handoff: None,
     };
     // The consumer has not taken the previous batch yet.
     let (ready, waiting) = mpsc::channel();

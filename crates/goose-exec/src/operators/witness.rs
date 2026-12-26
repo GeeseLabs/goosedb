@@ -508,30 +508,28 @@ pub struct CandidateJoin {
     name: String,
 }
 
+pub(crate) struct WitnessJoinSpec {
+    pub(crate) index: CandidateIndex,
+    pub(crate) semi: bool,
+    pub(crate) stacked: Option<StackedFilterSpec>,
+    pub(crate) output: Arc<Schema>,
+    pub(crate) projection: Option<Vec<usize>>,
+    pub(crate) metrics: Arc<OperatorMetrics>,
+    pub(crate) witness: ExecutionProfileNode,
+    pub(crate) name: String,
+}
+
 impl CandidateJoin {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Direct operator construction from witness index and output metadata"
-    )]
-    pub fn new(
-        index: CandidateIndex,
-        semi: bool,
-        stacked: Option<StackedFilterSpec>,
-        output: Arc<Schema>,
-        projection: Option<Vec<usize>>,
-        metrics: Arc<OperatorMetrics>,
-        witness: ExecutionProfileNode,
-        name: String,
-    ) -> Self {
+    pub(crate) fn new(spec: WitnessJoinSpec) -> Self {
         Self {
-            index,
-            semi,
-            stacked,
-            output,
-            projection,
-            metrics,
-            witness,
-            name,
+            index: spec.index,
+            semi: spec.semi,
+            stacked: spec.stacked,
+            output: spec.output,
+            projection: spec.projection,
+            metrics: spec.metrics,
+            witness: spec.witness,
+            name: spec.name,
         }
     }
 

@@ -88,7 +88,7 @@ fn try_collect_broadcast_subtree(
                 let Some(ce) = completed.get(exchange_id) else {
                     return false;
                 };
-                if !ce.is_broadcast {
+                if !ce.is_broadcast() {
                     return false;
                 }
                 push_unique(out, *exchange_id);
@@ -133,10 +133,10 @@ fn collect_replicated_build_subtree(
             let Some(ce) = completed.get(exchange_id) else {
                 return false;
             };
-            if ce.is_broadcast {
+            if ce.is_broadcast() {
                 push_unique(bcast_eids, *exchange_id);
                 true
-            } else if ce.is_hash {
+            } else if ce.is_hash() {
                 push_unique(build_eids, *exchange_id);
                 true
             } else {
@@ -286,7 +286,7 @@ pub fn find_skew_split_candidate(
             }
             PhysicalPlan::ExchangeSource { exchange_id, .. } if saw_join => {
                 let ce = completed.get(exchange_id)?;
-                ce.is_hash.then_some(*exchange_id)
+                ce.is_hash().then_some(*exchange_id)
             }
             _ => None,
         }
@@ -361,8 +361,8 @@ pub fn build_swap_wanted(
     let (Some(probe), Some(build)) = (completed.get(&probe_eid), completed.get(&build_eid)) else {
         return false;
     };
-    probe.is_hash
-        && build.is_hash
+    probe.is_hash()
+        && build.is_hash()
         && probe.num_buckets == build.num_buckets
         && build.total_bytes >= config.aqe_swap_build_min_bytes
         && build.total_bytes
@@ -408,10 +408,11 @@ fn left_broadcast_inner_align_wanted(
     let Some(l_eid) = unfiltered_only_source(left) else {
         return false;
     };
-    if !completed.get(&l_eid).is_some_and(|ce| ce.is_broadcast) {
+    if !completed.get(&l_eid).is_some_and(|ce| ce.is_broadcast()) {
         return false;
     }
-    !only_source(right).is_some_and(|r_eid| completed.get(&r_eid).is_some_and(|ce| ce.is_broadcast))
+    !only_source(right)
+        .is_some_and(|r_eid| completed.get(&r_eid).is_some_and(|ce| ce.is_broadcast()))
 }
 
 #[stacksafe::stacksafe]
@@ -510,9 +511,9 @@ pub fn build_default_stage_inputs(
             continue;
         };
         for (w, worker_specs) in per_worker_specs.iter_mut().enumerate() {
-            let (total, buckets) = if ce.is_broadcast {
+            let (total, buckets) = if ce.is_broadcast() {
                 (1, ce.broadcast_buckets.clone())
-            } else if ce.is_single {
+            } else if ce.is_single() {
                 (1, if w == 0 { vec![0] } else { Vec::new() })
             } else {
                 (
@@ -525,7 +526,7 @@ pub fn build_default_stage_inputs(
             worker_specs.push(IncomingExchangeSpec::assigned(
                 eid,
                 total,
-                ce.is_broadcast,
+                ce.is_broadcast(),
                 buckets,
             ));
         }
@@ -558,7 +559,7 @@ pub fn try_plan_skew_split(
         }
     }
     let ce_probe = completed.get(&probe_eid)?;
-    if !ce_probe.is_hash || !ce_probe.replayable {
+    if !ce_probe.is_hash() || !ce_probe.replayable {
         return None;
     }
     let m = usize::from(ce_probe.num_buckets);
@@ -569,7 +570,7 @@ pub fn try_plan_skew_split(
     let mut build_exchanges = Vec::with_capacity(candidate.build_eids.len());
     for &eid in &candidate.build_eids {
         let ce = completed.get(&eid)?;
-        if !ce.is_hash
+        if !ce.is_hash()
             || !ce.replayable
             || ce.num_buckets != ce_probe.num_buckets
             || ce.per_bucket_bytes.len() != m
@@ -581,7 +582,7 @@ pub fn try_plan_skew_split(
     let mut bcast_exchanges = Vec::with_capacity(candidate.bcast_eids.len());
     for &eid in &candidate.bcast_eids {
         let ce = completed.get(&eid)?;
-        if !ce.is_broadcast {
+        if !ce.is_broadcast() {
             return None;
         }
         bcast_exchanges.push((eid, ce));
@@ -614,72 +615,28 @@ pub fn try_plan_skew_split(
     hot_buckets.sort_by_key(|&b| Reverse(ce_probe.per_bucket_bytes[usize::from(b)]));
 
     let target = replica_budget.max(1);
-    let mut is_hot = vec![false; m];
-    let mut worker_load = vec![0u64; n];
-    let mut probe_assigned = vec![Vec::<u16>::new(); n];
-    let mut probe_slices = vec![Vec::<SkewChunkSlice>::new(); n];
-    let mut build_assigned = vec![vec![Vec::<u16>::new(); n]; build_exchanges.len()];
-    let mut replicated = 0u64;
-
-    for b in hot_buckets {
-        let bytes = ce_probe.per_bucket_bytes[usize::from(b)];
-        let build_bytes: u64 = build_exchanges.iter().fold(0u64, |acc, (_, ce)| {
-            acc.saturating_add(ce.per_bucket_bytes[usize::from(b)])
-        });
-        let k = bytes.div_ceil(target).clamp(2, n as u64) as usize;
-        // Both transports read the entire build bucket on every additional worker.
-        let extra = build_bytes.saturating_mul(k.saturating_sub(1) as u64);
-        if k < 2 || extra > replica_budget.saturating_sub(replicated) || extra >= bytes {
-            continue;
-        }
-        replicated += extra;
-        is_hot[usize::from(b)] = true;
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by_key(|&w| (worker_load[w], w));
-        let share = bytes.div_ceil(k as u64);
-        for (j, &w) in order.iter().take(k).enumerate() {
-            probe_slices[w].push(SkewChunkSlice {
-                bucket_id: b,
-                chunk_offset: j as u16,
-                chunk_stride: k as u16,
-            });
-            for assigned in &mut build_assigned {
-                assigned[w].push(b);
-            }
-            worker_load[w] = worker_load[w]
-                .saturating_add(share)
-                .saturating_add(build_bytes);
-        }
-    }
-    let hot = is_hot.iter().filter(|hot| **hot).count() as u64;
-    if hot == 0 {
-        return None;
-    }
+    let extra_bytes = |b: usize| -> u64 {
+        build_exchanges.iter().fold(0u64, |acc, (_, ce)| {
+            acc.saturating_add(ce.per_bucket_bytes[b])
+        })
+    };
+    let packed = pack_skew_buckets(
+        &ce_probe.per_bucket_bytes,
+        &hot_buckets,
+        n,
+        target,
+        Some((replica_budget, &extra_bytes)),
+    )?;
     let mut counters = env.stages.aqe.lock();
     counters.skew_splits += 1;
-    counters.skew_hot_buckets += hot;
+    counters.skew_hot_buckets += packed.hot_count;
     drop(counters);
 
-    let bucket_load = |b: usize| -> u64 {
-        build_exchanges
-            .iter()
-            .fold(ce_probe.per_bucket_bytes[b], |acc, (_, ce)| {
-                acc.saturating_add(ce.per_bucket_bytes[b])
-            })
-    };
-    let mut non_hot: Vec<usize> = (0..m).filter(|&b| !is_hot[b]).collect();
-    non_hot.sort_by_key(|&b| (Reverse(bucket_load(b)), b));
-    for b in non_hot {
-        let w = (0..n)
-            .min_by_key(|&idx| (worker_load[idx], idx))
-            .unwrap_or(0);
-        let load = bucket_load(b);
-        worker_load[w] = worker_load[w].saturating_add(load);
-        probe_assigned[w].push(b as u16);
-        for assigned in &mut build_assigned {
-            assigned[w].push(b as u16);
-        }
-    }
+    let mut probe_assigned = packed.assigned;
+    let mut probe_slices = packed.slices;
+    let mut build_assigned: Vec<Vec<Vec<u16>>> = (0..build_exchanges.len())
+        .map(|_| packed.replicated_for_all_peers.clone())
+        .collect();
 
     let bcast_specs: Vec<IncomingExchangeSpec> = bcast_exchanges
         .iter()
@@ -732,9 +689,9 @@ pub fn try_plan_bucket_coalescing(
             let Some(ce) = guard.get(&eid) else {
                 return Ok(None);
             };
-            if ce.is_broadcast {
+            if ce.is_broadcast() {
                 bcast_eids.push(eid);
-            } else if ce.is_hash {
+            } else if ce.is_hash() {
                 match num_buckets {
                     None => num_buckets = Some(ce.num_buckets),
                     Some(prev) if prev != ce.num_buckets => return Ok(None),
@@ -952,7 +909,7 @@ pub fn should_collapse_small_leaf_stage(
         let Some(ce) = completed.get(&eid) else {
             return false;
         };
-        if !ce.is_broadcast && !ce.is_single {
+        if !ce.is_broadcast() && !ce.is_single() {
             return false;
         }
         total_bytes = total_bytes.saturating_add(ce.total_bytes);
@@ -1068,8 +1025,7 @@ pub(super) fn promote_exchange_to_broadcast(
 ) -> Result<(), DistributedError> {
     let mut guard = env.stages.completed_exchanges.lock();
     if let Some(ce) = guard.get_mut(&eid) {
-        ce.is_broadcast = true;
-        ce.is_hash = false;
+        ce.kind = super::exchange_stream::ExchangeKind::Broadcast;
         ce.broadcast_buckets = (0..ce.num_buckets)
             .filter(|&b| {
                 let idx = usize::from(b);
@@ -1386,7 +1342,7 @@ pub fn try_plan_agg_skew_split(
     let (num_buckets, per_bucket_bytes, total_bytes) = {
         let guard = env.stages.completed_exchanges.lock();
         let ce = guard.get(&eid)?;
-        if !ce.is_hash
+        if !ce.is_hash()
             || !ce.replayable
             || ce.num_buckets < 2
             || ce.per_bucket_bytes.len() != usize::from(ce.num_buckets)
@@ -1431,50 +1387,19 @@ pub fn try_plan_agg_skew_split(
     let rewrite = try_rewrite_agg_or_distinct(&mut stage2_plan, eid, n)?;
 
     let target = (total_bytes / n as u64).max(minimum / 2).max(1);
-    let mut is_hot = vec![false; m];
-    let mut worker_load = vec![0u64; n];
-    let mut assigned = vec![Vec::<u16>::new(); n];
-    let mut slices = vec![Vec::<SkewChunkSlice>::new(); n];
-    for b in hot_buckets {
-        let bytes = per_bucket_bytes[usize::from(b)];
-        let k = bytes.div_ceil(target).clamp(2, n as u64) as usize;
-        is_hot[usize::from(b)] = true;
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by_key(|&w| (worker_load[w], w));
-        let share = bytes.div_ceil(k as u64);
-        for (j, &w) in order.iter().take(k).enumerate() {
-            slices[w].push(SkewChunkSlice {
-                bucket_id: b,
-                chunk_offset: j as u16,
-                chunk_stride: k as u16,
-            });
-            worker_load[w] = worker_load[w].saturating_add(share);
-        }
-    }
-    let hot = is_hot.iter().filter(|h| **h).count() as u64;
-    if hot == 0 {
-        return None;
-    }
-    let mut non_hot: Vec<usize> = (0..m).filter(|&b| !is_hot[b]).collect();
-    non_hot.sort_by_key(|&b| (Reverse(per_bucket_bytes[b]), b));
-    for b in non_hot {
-        let w = (0..n)
-            .min_by_key(|&idx| (worker_load[idx], idx))
-            .unwrap_or(0);
-        worker_load[w] = worker_load[w].saturating_add(per_bucket_bytes[b]);
-        assigned[w].push(b as u16);
-    }
+    let mut packed = pack_skew_buckets(&per_bucket_bytes, &hot_buckets, n, target, None)?;
+    let hot = packed.hot_count;
 
     let mut per_worker_specs = Vec::with_capacity(n);
     for w in 0..n {
-        assigned[w].sort_unstable();
+        packed.assigned[w].sort_unstable();
         let mut spec = IncomingExchangeSpec::assigned(
             eid,
             num_buckets,
             false,
-            std::mem::take(&mut assigned[w]),
+            std::mem::take(&mut packed.assigned[w]),
         );
-        spec.skew_slices = std::mem::take(&mut slices[w]);
+        spec.skew_slices = std::mem::take(&mut packed.slices[w]);
         per_worker_specs.push(vec![spec]);
     }
     attach_committed_runs(
@@ -1494,5 +1419,97 @@ pub fn try_plan_agg_skew_split(
         mid_partitioning: rewrite.mid_partitioning,
         stage2_plan,
         hot_buckets: hot,
+    })
+}
+
+struct SkewBucketPacking {
+    assigned: Vec<Vec<u16>>,
+    slices: Vec<Vec<SkewChunkSlice>>,
+    /// Every bucket assigned to each worker (both replicated hot buckets and owned non-hot
+    /// buckets), used by join skew splits for replicated build-side exchanges.
+    replicated_for_all_peers: Vec<Vec<u16>>,
+    hot_count: u64,
+}
+
+/// Slices candidate hot buckets across the `k` least-loaded workers and LPT-packs all remaining
+/// non-hot buckets across `num_workers`. When `replication` is `Some((budget, extra_bytes))`,
+/// hot-bucket slicing also accounts for replicating build-side buckets across the `k` replicas.
+fn pack_skew_buckets(
+    primary_bytes: &[u64],
+    hot_buckets: &[u16],
+    num_workers: usize,
+    target_bytes: u64,
+    replication: Option<(u64, &dyn Fn(usize) -> u64)>,
+) -> Option<SkewBucketPacking> {
+    let m = primary_bytes.len();
+    let mut is_hot = vec![false; m];
+    let mut worker_load = vec![0u64; num_workers];
+    let mut assigned = vec![Vec::<u16>::new(); num_workers];
+    let mut slices = vec![Vec::<SkewChunkSlice>::new(); num_workers];
+    let mut replicated_for_all_peers = vec![Vec::<u16>::new(); num_workers];
+    let mut replicated = 0u64;
+
+    for &b in hot_buckets {
+        let idx = usize::from(b);
+        let bytes = primary_bytes[idx];
+        let k = bytes.div_ceil(target_bytes).clamp(2, num_workers as u64) as usize;
+        let build_bytes = if let Some((budget, extra_fn)) = replication {
+            let build_bytes = extra_fn(idx);
+            // Both transports read the entire build bucket on every additional worker.
+            let extra = build_bytes.saturating_mul(k.saturating_sub(1) as u64);
+            if k < 2 || extra > budget.saturating_sub(replicated) || extra >= bytes {
+                continue;
+            }
+            replicated += extra;
+            build_bytes
+        } else {
+            0
+        };
+        is_hot[idx] = true;
+        let mut order: Vec<usize> = (0..num_workers).collect();
+        order.sort_by_key(|&w| (worker_load[w], w));
+        let share = bytes.div_ceil(k as u64);
+        for (j, &w) in order.iter().take(k).enumerate() {
+            slices[w].push(SkewChunkSlice {
+                bucket_id: b,
+                chunk_offset: j as u16,
+                chunk_stride: k as u16,
+            });
+            if replication.is_some() {
+                replicated_for_all_peers[w].push(b);
+            }
+            worker_load[w] = worker_load[w]
+                .saturating_add(share)
+                .saturating_add(build_bytes);
+        }
+    }
+
+    let hot_count = is_hot.iter().filter(|hot| **hot).count() as u64;
+    if hot_count == 0 {
+        return None;
+    }
+
+    let bucket_load = |b: usize| -> u64 {
+        let extra = replication.map_or(0, |(_, extra_fn)| extra_fn(b));
+        primary_bytes[b].saturating_add(extra)
+    };
+    let mut non_hot: Vec<usize> = (0..m).filter(|&b| !is_hot[b]).collect();
+    non_hot.sort_by_key(|&b| (Reverse(bucket_load(b)), b));
+    for b in non_hot {
+        let w = (0..num_workers)
+            .min_by_key(|&idx| (worker_load[idx], idx))
+            .unwrap_or(0);
+        worker_load[w] = worker_load[w].saturating_add(bucket_load(b));
+        assigned[w].push(b as u16);
+        if replication.is_some() {
+            replicated_for_all_peers[w].push(b as u16);
+        }
+    }
+
+    Some(SkewBucketPacking {
+        assigned,
+        slices,
+        replicated_for_all_peers,
+        hot_count,
     })
 }

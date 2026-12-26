@@ -15,8 +15,21 @@
 //! A moving extremum in a spilled window uses two stacks. Each block can be
 //! written to disk, and each entry is pushed and popped at most once per stack.
 
-use super::*;
-
+use crate::ExecError;
+use crate::MemoryReservation;
+use crate::operators::window::Arc;
+use crate::operators::window::Ordering;
+use crate::operators::window::RowVector;
+use crate::operators::window::ScalarValue;
+use crate::operators::window::Schema;
+use crate::operators::window::Vector;
+use crate::operators::window::WindowStage;
+use crate::operators::window::spill::DataType;
+use crate::operators::window::spill::ErrorCode;
+use crate::operators::window::spill::Field;
+use crate::operators::window::spill::SpillFileReader;
+use crate::operators::window::spill::ordered::scalar_bytes;
+use crate::operators::window::spill::runs::RunWriter;
 pub struct Entry {
     position: usize,
     value: ScalarValue,

@@ -98,7 +98,7 @@ fn independent_window_keys_use_driver_pool_and_report_errors_in_key_order() {
             &expr,
             Some((&pool, 4)),
             |index| {
-                assert!(goose_exec::pool::current_pipeline_driver().is_some());
+                assert!(goose_exec::test_utils::pool::current_pipeline_driver().is_some());
                 calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 keys.eval_one(&expr, index, &batch)
             },
@@ -1174,12 +1174,14 @@ fn bounded_window_checks_cancellation_before_retrying_values_and_filters() {
         let cancelled = AtomicBool::new(false);
         let err = execute_batches_with_cancel(
             std::slice::from_ref(&batch),
-            &input,
-            &exprs,
-            None,
-            &schema,
-            &ExecutionConfig::default(),
-            Some(pool.clone()),
+            WindowBatchSpec {
+                input: &input,
+                exprs: &exprs,
+                limit: None,
+                schema: &schema,
+                config: &ExecutionConfig::default(),
+                memory_pool: Some(pool.clone()),
+            },
             &|| {
                 if pool.peak_bytes() > 4 << 20 {
                     cancelled.store(true, Relaxed);

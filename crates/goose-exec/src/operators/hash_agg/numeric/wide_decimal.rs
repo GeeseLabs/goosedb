@@ -29,6 +29,11 @@ pub struct WideDecimal {
 impl WideDecimal {
     pub(crate) const RADIX: u128 = 10_000_000_000_000_000_000;
 
+    #[inline(always)]
+    pub(crate) const fn from_raw(low: u128, high: i64) -> Self {
+        Self { low, high }
+    }
+
     #[inline]
     pub fn add(&mut self, value: i128) {
         self.merge(Self {

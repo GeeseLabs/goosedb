@@ -542,7 +542,7 @@ impl TimeoutCache {
             }
             self.discard_frame_body(stream, header)
                 .map_err(|e| link_error("TCP read payload error", e))?;
-            return Err(DistributedError::from_exec(error));
+            return Err(error);
         }
         self.read_admitted_body(stream, header, charge)
     }
@@ -822,12 +822,7 @@ pub(in super::super) fn with_scheduled_write<T>(
 }
 
 pub(super) fn is_bulk_tag(tag: u8) -> bool {
-    matches!(
-        tag,
-        WireMessage::FETCH_SHUFFLE_CHUNK_REPLY_TAG
-            | WireMessage::FETCH_SHUFFLE_BATCH_REPLY_TAG
-            | WireMessage::RESULT_BATCH_TAG
-    )
+    WireMessage::is_data_bulk_tag(tag)
 }
 
 /// Shuffle data frames, whose bodies may be produced from or admitted behind spill files.
@@ -907,6 +902,7 @@ pub(super) fn with_scheduled_transfer<T>(
     transfer()
 }
 
+#[cfg(feature = "test-utils")]
 pub fn read_frame(stream: &mut TcpStream) -> exn::Result<WireMessage, DistributedError> {
     read_frame_bounded(stream, MAX_FRAME_BYTES, FRAME_TIMEOUT)
 }

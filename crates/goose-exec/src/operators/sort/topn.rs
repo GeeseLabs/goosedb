@@ -16,7 +16,7 @@
 //!
 //! Instead of boxing every entering row into two heap-allocated `Vec<ScalarValue>` buffers,
 //! surviving candidates are kept in compact columnar [`RowVector`] chunks alongside their flat
-//! sort-key columns. Incoming batches are filtered in place against both the shared [`TopNCutoff`]
+//! sort-key columns. Incoming batches are filtered in place against both the shared `TopNCutoff`
 //! and the local `fetch`-th boundary (using a lossless `u64` normalized key when available, or
 //! direct flat-column comparison otherwise). Dead chunks are compacted down to at most `fetch`
 //! sorted rows whenever buffered rows reach `2 * fetch`, keeping memory bounded while eliminating
@@ -43,6 +43,21 @@ use super::merge;
 use super::note_key_oom;
 use super::radix;
 use crate::error::ExecError;
+
+pub(super) struct TopNIngestSpec<'a> {
+    pub(super) fetch: usize,
+    pub(super) compiled: &'a SortPrograms,
+    pub(super) preserve_dictionaries: bool,
+    pub(super) referenced: &'a [bool],
+    pub(super) global: Option<&'a cutoff::PublishedCutoff>,
+    pub(super) cutoff_out: Option<&'a Arc<cutoff::TopNCutoff>>,
+}
+
+pub(super) struct TopNIngestStats<'a> {
+    pub(super) counters: &'a mut TopNCounters,
+    pub(super) evaluated_keys: &'a mut usize,
+    pub(super) key_oom: &'a mut bool,
+}
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::TopNCounters;
@@ -131,14 +146,18 @@ impl ColumnarTopN {
         let tie_cmp = |a: u32, b: u32| compare_multi_keys(&keys_vec, &offsets, a, b, exprs);
 
         let selected = match radix::try_radix_sort_multi_batch(
-            &keys_vec,
-            &selections,
-            &offsets,
-            total,
+            &radix::MultiBatchRadixKeys {
+                batch_keys: &keys_vec,
+                batch_selections: &selections,
+                batch_offsets: &offsets,
+                total_rows: total,
+            },
             exprs,
-            0,
-            keep,
-            1,
+            radix::RadixSortRange {
+                start: 0,
+                end: keep,
+                drivers: 1,
+            },
             reservation,
             &tie_cmp,
         ) {
@@ -208,24 +227,24 @@ impl ColumnarTopN {
 
     /// Ingests one slice of `source`, filtering out dominated rows in place and retaining only
     /// surviving rows in columnar form.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Columnar TopN ingestion mirrors LocalTopNState::ingest_heap memory and cutoff contracts"
-    )]
     pub(super) fn ingest_slice(
         &mut self,
         input: (&RowVector, usize, usize),
-        fetch: usize,
-        compiled: &SortPrograms,
-        preserve_dictionaries: bool,
-        referenced: &[bool],
+        spec: &TopNIngestSpec<'_>,
         reservation: &mut MemoryReservation,
-        global: Option<&cutoff::PublishedCutoff>,
-        cutoff_out: Option<&Arc<cutoff::TopNCutoff>>,
-        counters: &mut TopNCounters,
-        evaluated_keys: &mut usize,
-        key_oom: &mut bool,
+        stats: &mut TopNIngestStats<'_>,
     ) -> exn::Result<(), ExecError> {
+        let TopNIngestSpec {
+            fetch,
+            compiled,
+            preserve_dictionaries,
+            referenced,
+            global,
+            cutoff_out,
+        } = *spec;
+        let counters = &mut *stats.counters;
+        let evaluated_keys = &mut *stats.evaluated_keys;
+        let key_oom = &mut *stats.key_oom;
         let mut scratch = MemoryReservation::new(reservation.pool().cloned(), "TopN keys");
         let (source, start, len) = input;
         let slice;
@@ -666,14 +685,18 @@ pub(super) fn merge_columnar_chunks(
     }
     let tie_cmp = |a: u32, b: u32| compare_multi_keys(&keys_vec, &offsets, a, b, params.sort_exprs);
     let selected = match radix::try_radix_sort_multi_batch(
-        &keys_vec,
-        &selections,
-        &offsets,
-        total_rows,
+        &radix::MultiBatchRadixKeys {
+            batch_keys: &keys_vec,
+            batch_selections: &selections,
+            batch_offsets: &offsets,
+            total_rows,
+        },
         params.sort_exprs,
-        skip,
-        keep_end,
-        params.drivers.max(1),
+        radix::RadixSortRange {
+            start: skip,
+            end: keep_end,
+            drivers: params.drivers.max(1),
+        },
         &mut charge,
         &tie_cmp,
     ) {

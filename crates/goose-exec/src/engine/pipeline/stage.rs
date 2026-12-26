@@ -33,6 +33,8 @@ use super::scheduling::run_sink_driver_tasks_quanta;
 use super::sink::build_driver_sink;
 use super::sink::collect_global_sink_result;
 use super::sink::needs_ordered_numbering;
+use super::table_scan::TableScanRunOptions;
+use super::table_scan::TableSourceSpec;
 use super::table_scan::run_table_source;
 use crate::config::FastPath;
 use crate::config::FastPathSwitches;
@@ -464,7 +466,7 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                 batch_size: ctx.config.batch_size,
                 num_drivers: ctx.config.num_drivers,
                 memory_pool: ctx.memory_pool.clone(),
-                cancelled: ctx.cancelled.or(ctx.shared_cancelled.as_deref()),
+                cancelled: ctx.effective_cancelled(),
                 parent_cancelled: ctx.parent_cancelled,
                 fast_paths: &ctx.config.fast_paths,
             };
@@ -662,22 +664,26 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
             )?
         }
         DriverSourcePlan::Table {
-            source: tbl_src,
+            source,
             scan_pass,
             morsels,
             scan_schema_override,
             topn,
         } => run_table_source(
-            tbl_src,
-            morsels,
-            scan_schema_override,
-            scan_pass,
-            topn,
+            TableSourceSpec {
+                source,
+                morsels,
+                scan_schema_override,
+                scan_pass,
+                topn,
+            },
+            TableScanRunOptions {
+                ordered,
+                has_limit,
+                num_drivers,
+            },
             &source_metrics,
             &steps,
-            ordered,
-            has_limit,
-            num_drivers,
             &sink_kind,
             ctx,
         )?,

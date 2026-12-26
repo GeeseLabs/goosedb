@@ -17,9 +17,8 @@
 //! - `spec` resolves an aggregate expression into an `AggSpec`; `partial_state` defines the
 //!   partial-state columns it exchanges between phases.
 //! - `scalar` holds row-at-a-time `AggSlot` state.
-//! - `typed` stores one `TypedAccCol` per aggregate. `update` folds input batches into it and
-//!   `emit` produces its output columns. `string_minmax` covers MIN and MAX over variable-width
-//!   values.
+//! - `typed` stores one `TypedAccCol` per aggregate (including variable-width `ViewExtremaCol`).
+//!   `update` folds input batches into it and `emit` produces its output columns.
 //! - `columnar` groups the typed columns of one operator into `ColumnarAccs`.
 
 pub mod columnar;
@@ -27,7 +26,6 @@ pub mod emit;
 pub(crate) mod partial_state;
 pub mod scalar;
 pub mod spec;
-pub(crate) mod string_minmax;
 pub mod typed;
 pub mod update;
 
@@ -39,7 +37,6 @@ use goose_vector::MutableBitmap;
 pub use scalar::AggSlot;
 pub use scalar::DecimalAverage;
 pub use spec::AggSpec;
-use string_minmax::ViewExtrema;
 pub use typed::TypedAccCol;
 
 use crate::error::ExecError;

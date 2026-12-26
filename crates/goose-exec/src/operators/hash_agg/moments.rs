@@ -28,8 +28,8 @@ struct Origin {
 
 impl Origin {
     fn decode(reader: &mut BufReader<'_>) -> exn::Result<Self, ExecError> {
-        let scale = reader.u8().map_err(ExecError::from_distributed)? as i8;
-        let bytes = reader.take(16).map_err(ExecError::from_distributed)?;
+        let scale = reader.u8()? as i8;
+        let bytes = reader.take(16)?;
         Ok(Self {
             units: i128::from_le_bytes(bytes.try_into().expect("16-byte origin")),
             scale,
@@ -279,8 +279,8 @@ impl Moments {
             ));
         }
         let mut reader = BufReader::new(bytes);
-        let count = reader.u64().map_err(ExecError::from_distributed)?;
-        let mut read = || reader.f64().map_err(ExecError::from_distributed);
+        let count = reader.u64()?;
+        let mut read = || reader.f64();
         let mut state = Self {
             count,
             x: read()?,
@@ -302,8 +302,8 @@ impl Moments {
             exn::bail!(ExecError::invalid_sql("Invalid moments state length"));
         }
         let mut reader = BufReader::new(bytes);
-        let count = reader.u64().map_err(ExecError::from_distributed)?;
-        let mut read = || reader.f64().map_err(ExecError::from_distributed);
+        let count = reader.u64()?;
+        let mut read = || reader.f64();
         let mut state = Self {
             count,
             x: read()?,
@@ -314,11 +314,11 @@ impl Moments {
             ..Self::default()
         };
         if reader.remaining() > 0 {
-            if reader.u8().map_err(ExecError::from_distributed)? != 1 {
+            if reader.u8()? != 1 {
                 exn::bail!(ExecError::invalid_sql("Unknown moments state version"));
             }
             for origin in [&mut state.origin_x, &mut state.origin_y] {
-                if reader.bool().map_err(ExecError::from_distributed)? {
+                if reader.bool()? {
                     *origin = Some(Origin::decode(&mut reader)?);
                 }
             }

@@ -185,8 +185,7 @@ impl SortKeySampler {
         }
         let mut cols = Vec::with_capacity(exprs.len());
         for se in exprs {
-            let col =
-                eval_expr(&se.expr, batch).map_err(|e| DistributedError::from_exec_value(&e))?;
+            let col = eval_expr(&se.expr, batch).map_err(|e| (*e).clone())?;
             cols.push(col);
         }
         for row in batch.active_indices() {
@@ -262,7 +261,7 @@ pub fn scatter_range_batch(
     check()?;
     let mut key_cols = Vec::with_capacity(spec.exprs.len());
     for se in &spec.exprs {
-        let col = eval_expr(&se.expr, &batch).map_err(|e| DistributedError::from_exec_value(&e))?;
+        let col = eval_expr(&se.expr, &batch).map_err(|e| (*e).clone())?;
         key_cols.push(col);
     }
     let mut targets = Vec::with_capacity(active);

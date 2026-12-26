@@ -25,7 +25,9 @@ use std::time::Duration;
 
 use fastant::Instant;
 use goose_ir::ErrorCode;
+use goose_ir::Expr;
 use goose_ir::GlobalContext;
+use goose_ir::Partitioning;
 use goose_vector::QueryDeadline;
 use parking_lot::Mutex;
 
@@ -43,9 +45,10 @@ use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::InterruptScope;
 use crate::distributed::transport::probe_worker;
-use crate::distributed::transport::send_rpc_typed;
+use crate::distributed::transport::send_rpc;
 use crate::distributed::transport::spawn_rpc;
 use crate::metrics::SpeculationCounters;
+use crate::planner::PhysicalPlan;
 
 // Allow two replacements. Only recovery, never the initial scan, spends this budget.
 const MAX_FRAGMENT_ATTEMPTS: usize = 3;
@@ -70,14 +73,29 @@ impl Members {
     }
 }
 
+/// Execution mode of a fragment launch attempt (eliminates impossible `replay && !repeat`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchKind {
+    Initial,
+    Retry,
+    Replay,
+}
+
+impl LaunchKind {
+    fn is_replay(self) -> bool {
+        self == Self::Replay
+    }
+
+    fn is_repeat(self) -> bool {
+        self != Self::Initial
+    }
+}
+
 /// How one or more attempts of a fragment are sent.
 #[derive(Clone, Copy)]
 struct Launch<'a> {
     stage: u64,
-    /// Restores output whose filter summaries the consumer already has.
-    replay: bool,
-    /// An earlier attempt of this fragment was sent.
-    repeat: bool,
+    kind: LaunchKind,
     pinned: Option<u64>,
     entrant: Option<&'a Entrant>,
 }
@@ -86,8 +104,7 @@ impl Launch<'_> {
     fn first(stage: u64) -> Self {
         Self {
             stage,
-            replay: false,
-            repeat: false,
+            kind: LaunchKind::Initial,
             pinned: None,
             entrant: None,
         }
@@ -103,7 +120,7 @@ fn superseded() -> DistributedError {
 /// that this message did not reach.
 fn cancel_attempt(env: &TcpExecEnv<'_>, addr: &str, attempt: u64) {
     let _deadline = QueryDeadline::after_ms(Some(CANCEL_ATTEMPT_WAIT.as_millis() as u64)).enter();
-    let _ = send_rpc_typed(
+    let _ = send_rpc(
         addr,
         &WireMessage::CancelAttempt {
             job_id: env.job_id,
@@ -160,11 +177,6 @@ impl Fragment {
     /// Whole-bucket row digests cannot validate a replacement for a striped
     /// read, or guarantee that an order-sensitive producer chose the same rows.
     fn permits_local_replay(&self) -> bool {
-        use goose_ir::Expr;
-        use goose_ir::Partitioning;
-
-        use crate::planner::PhysicalPlan;
-
         let WireMessage::RunStage {
             plan,
             outgoing: Some(out),
@@ -441,8 +453,7 @@ impl<'a> StageRoster<'a> {
             if replacement || !m.opened.contains(&addr) {
                 let previous = m.instances.get(&addr).copied();
                 let open = super::scan_credit::CreditJob::open_message(job, credit_job, &addr)?;
-                let reply =
-                    parking_lot::MutexGuard::unlocked(&mut m, || send_rpc_typed(&addr, &open));
+                let reply = parking_lot::MutexGuard::unlocked(&mut m, || send_rpc(&addr, &open));
                 match reply {
                     Ok(WireMessage::Ack) => {
                         // Another fragment may have replaced the owner during OpenJob.
@@ -623,8 +634,7 @@ impl<'a> StageRoster<'a> {
                         &source.holder,
                         &source.request,
                         Launch {
-                            replay: true,
-                            repeat: true,
+                            kind: LaunchKind::Replay,
                             ..Launch::first(source.stage)
                         },
                     )?;
@@ -766,11 +776,12 @@ impl<'a> StageRoster<'a> {
     ) -> (u64, Result<WireMessage, DistributedError>) {
         let Launch {
             stage,
-            replay,
-            repeat,
+            kind,
             pinned,
             entrant,
         } = launch;
+        let replay = kind.is_replay();
+        let repeat = kind.is_repeat();
         let WireMessage::RunStage {
             outgoing,
             worker_id,
@@ -915,7 +926,8 @@ impl<'a> StageRoster<'a> {
         template: &WireMessage,
         launch: Launch<'_>,
     ) -> Result<Completion, DistributedError> {
-        let Launch { replay, pinned, .. } = launch;
+        let Launch { kind, pinned, .. } = launch;
+        let replay = kind.is_replay();
         let dynamic_lease = matches!(
             template,
             WireMessage::RunStage {
@@ -1024,7 +1036,13 @@ impl<'a> StageRoster<'a> {
                 &addr,
                 &mut message,
                 Launch {
-                    repeat: replay || recovery.is_some(),
+                    kind: if replay {
+                        LaunchKind::Replay
+                    } else if recovery.is_some() {
+                        LaunchKind::Retry
+                    } else {
+                        LaunchKind::Initial
+                    },
                     ..launch
                 },
             );
@@ -1208,7 +1226,7 @@ impl<'a> StageRoster<'a> {
                     addr,
                     &mut message,
                     Launch {
-                        repeat: true,
+                        kind: LaunchKind::Retry,
                         entrant: Some(&task.entrant),
                         ..Launch::first(stage)
                     },

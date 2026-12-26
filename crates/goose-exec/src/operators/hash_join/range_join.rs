@@ -29,7 +29,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::ie_join::IeJoinPlan;
 use crate::operators::ie_join::InequalityOp;
-use crate::operators::ie_join::cmp_flat_nonnull;
+use crate::operators::ordering::cmp_flat_nonnull;
 use crate::planner::BuildSide;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::CheckCancelled;

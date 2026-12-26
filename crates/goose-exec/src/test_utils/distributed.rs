@@ -65,8 +65,8 @@ pub mod cluster {
         pub use crate::distributed::cluster::worker::*;
     }
 }
-pub mod inbox {
-    pub use crate::distributed::inbox::*;
+pub mod job_registry {
+    pub use crate::distributed::job_registry::*;
 }
 pub mod packed {
     pub use crate::distributed::packed::*;

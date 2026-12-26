@@ -361,14 +361,16 @@ fn simulate(scenario: &Scenario) -> Report {
                     capacity: NODES,
                     discover: &discover,
                 };
-                let result = coordinator.execute_plan_with_output(
+                let result = coordinator.execute_plan_with_options(
                     &plan,
                     ctx.config(),
                     ctx.catalog(),
-                    flag,
-                    None,
-                    Some(membership),
-                    output,
+                    goose_exec::distributed::cluster::ExecuteOptions {
+                        cancel: flag,
+                        membership: Some(membership),
+                        output,
+                        ..Default::default()
+                    },
                 );
                 let result = result.map(|(batches, _)| batches).map_err(|e| (*e).clone());
                 let _ = done.send((result, budget.fragment_attempts()));

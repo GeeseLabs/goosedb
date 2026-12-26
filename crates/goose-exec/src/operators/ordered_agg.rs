@@ -36,7 +36,7 @@ use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::filtered::Argument;
 use crate::operators::hash_agg::slot::TypedAccCol;
-use crate::operators::ie_join::cmp_flat_nonnull;
+use crate::operators::ordering::cmp_flat_nonnull;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 

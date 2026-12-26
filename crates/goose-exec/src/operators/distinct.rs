@@ -64,15 +64,11 @@ pub struct SetOperation<'a> {
 
 impl SetOperation<'_> {
     fn check_cancelled(&self) -> exn::Result<(), ExecError> {
-        if goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
-            || [self.cancelled, self.parent_cancelled]
-                .into_iter()
-                .flatten()
-                .any(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-        {
-            exn::bail!(ExecError::cancelled("Set operation cancelled"));
-        }
-        Ok(())
+        crate::operators::check_cancelled(
+            self.cancelled,
+            self.parent_cancelled,
+            "Set operation cancelled",
+        )
     }
 
     pub fn visit(

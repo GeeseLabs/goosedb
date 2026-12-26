@@ -18,7 +18,27 @@ use goose_ir::ScalarValue;
 use goose_vector::DecodedRow;
 use goose_vector::FlatVector;
 
-use super::*;
+use crate::DistributedError;
+use crate::ExecError;
+use crate::MemoryReservation;
+use crate::distributed::shuffle::Arc;
+use crate::distributed::shuffle::AtomicBool;
+use crate::distributed::shuffle::AtomicU64;
+use crate::distributed::shuffle::COMMITTED_CHUNK_TARGET_BYTES;
+use crate::distributed::shuffle::DriverShuffleWriter;
+use crate::distributed::shuffle::EXACT_REPLAY_KEYS;
+use crate::distributed::shuffle::KeyRange;
+use crate::distributed::shuffle::M;
+use crate::distributed::shuffle::Ordering;
+use crate::distributed::shuffle::Partitioning;
+use crate::distributed::shuffle::RowVector;
+use crate::distributed::shuffle::RowVectorChunkEncoder;
+use crate::distributed::shuffle::RwLock;
+use crate::distributed::shuffle::RwLockWriteGuard;
+use crate::distributed::shuffle::ScatterColSharing;
+use crate::distributed::shuffle::record_shuffle_error;
+use crate::memory_pool::SharedSlabs;
+use crate::metrics::shuffle;
 
 // Hash, permutation and optional selection index per staged row.
 const SCATTER_ROW_BYTES: usize = size_of::<u64>() + 2 * size_of::<u32>();
@@ -68,7 +88,7 @@ impl DriverShuffleWriter<'_> {
     }
 
     fn map_shuffle_err(&self, err: DistributedError) -> exn::Exn<ExecError> {
-        let exec_err = ExecError::from(err.clone());
+        let exec_err = err.clone();
         // A retired driver stops only because a sibling already failed or the scope is
         // unwinding. That cause reaches the shared slot through the scope's result, so
         // the administrative stop must not occupy the slot first.
@@ -506,13 +526,10 @@ impl DriverShuffleWriter<'_> {
                     s.num_buckets,
                     &s.round_robin,
                     prepaid,
-                    &|| check_shuffle(s.cancelled, s.failed).map_err(|e| ExecError::from(e).into()),
-                    |bucket, rows| {
-                        self.push_bucket(bucket, rows)
-                            .map_err(|e| ExecError::from(e).into())
-                    },
+                    &|| check_shuffle(s.cancelled, s.failed).map_err(Into::into),
+                    |bucket, rows| self.push_bucket(bucket, rows).map_err(Into::into),
                 )
-                .map_err(|e| DistributedError::from_exec_value(&e))?;
+                .map_err(|e| (*e).clone())?;
         }
         Ok(())
     }
@@ -604,7 +621,7 @@ impl DriverShuffleWriter<'_> {
                 // operators on this worker may hold reclaimable memory, so admit the
                 // reservation through the spill arbiter before failing.
                 let Some(lock) = &s.codec_workspace else {
-                    return Err(DistributedError::from_exec_value(&error));
+                    return Err((*error).clone());
                 };
                 let exclusive = s
                     .pool
@@ -615,12 +632,9 @@ impl DriverShuffleWriter<'_> {
                             self.charge.try_grow(workspace)?;
                             Ok(exclusive)
                         },
-                        || {
-                            check_shuffle(s.cancelled, s.failed)
-                                .map_err(|e| ExecError::from(e).into())
-                        },
+                        || check_shuffle(s.cancelled, s.failed).map_err(Into::into),
                     )
-                    .map_err(|err| DistributedError::from_exec_value(&err))?;
+                    .map_err(|e| (*e).clone())?;
                 encoding = Some(RwLockWriteGuard::downgrade(exclusive));
             }
             let chunk = &mut self.chunks[bucket];
@@ -646,7 +660,7 @@ impl DriverShuffleWriter<'_> {
             }
             self.charge
                 .try_resize(held - previous + chunk.encoder.capacity_bytes())
-                .map_err(|e| DistributedError::from_exec_value(&e))?;
+                .map_err(|e| (*e).clone())?;
             drop(encoding);
             if accepted {
                 chunk.rows += take;
@@ -676,7 +690,7 @@ impl DriverShuffleWriter<'_> {
         let mut charge = MemoryReservation::new(Some(s.pool.clone()), "Shuffle frame");
         charge
             .take_charge(&mut self.charge, capacity)
-            .map_err(|e| DistributedError::from_exec_value(&e))?;
+            .map_err(|e| (*e).clone())?;
         let encoding = s.codec_workspace.as_ref().map(RwLock::read);
         let compress = s.should_compress_bucket(bucket)
             && charge
@@ -706,7 +720,7 @@ impl DriverShuffleWriter<'_> {
         }
         charge
             .try_resize(bytes.capacity())
-            .map_err(|e| DistributedError::from_exec_value(&e))?;
+            .map_err(|e| (*e).clone())?;
         drop(encoding);
         drop(charge);
         check_shuffle(s.cancelled, s.failed)?;
@@ -802,35 +816,7 @@ fn summarize_typed_scalar_column(
             };
             if let Some(s) = text {
                 key_range.insert_hash_only(h);
-                if !key_range.typed_bounds_dropped {
-                    if s.len() > max_bound {
-                        key_range.typed_bounds = None;
-                        key_range.typed_bounds_dropped = true;
-                    } else {
-                        match &mut key_range.typed_bounds {
-                            None => {
-                                key_range.typed_bounds = Some((
-                                    goose_ir::ScalarValue::Utf8(s.to_owned()),
-                                    goose_ir::ScalarValue::Utf8(s.to_owned()),
-                                ));
-                            }
-                            Some((
-                                goose_ir::ScalarValue::Utf8(lo),
-                                goose_ir::ScalarValue::Utf8(hi),
-                            )) => {
-                                if s < lo.as_str() {
-                                    lo.clear();
-                                    lo.push_str(s);
-                                }
-                                if s > hi.as_str() {
-                                    hi.clear();
-                                    hi.push_str(s);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                key_range.typed_bounds.observe_utf8(s, max_bound);
                 return;
             }
             if let goose_vector::Vector::Flat(goose_vector::FlatVector::Binary {
@@ -841,35 +827,7 @@ fn summarize_typed_scalar_column(
             {
                 let bytes = views[row].0.as_bytes(buffers);
                 key_range.insert_hash_only(h);
-                if !key_range.typed_bounds_dropped {
-                    if bytes.len() > max_bound {
-                        key_range.typed_bounds = None;
-                        key_range.typed_bounds_dropped = true;
-                    } else {
-                        match &mut key_range.typed_bounds {
-                            None => {
-                                key_range.typed_bounds = Some((
-                                    goose_ir::ScalarValue::Binary(bytes.to_vec()),
-                                    goose_ir::ScalarValue::Binary(bytes.to_vec()),
-                                ));
-                            }
-                            Some((
-                                goose_ir::ScalarValue::Binary(lo),
-                                goose_ir::ScalarValue::Binary(hi),
-                            )) => {
-                                if bytes < lo.as_slice() {
-                                    lo.clear();
-                                    lo.extend_from_slice(bytes);
-                                }
-                                if bytes > hi.as_slice() {
-                                    hi.clear();
-                                    hi.extend_from_slice(bytes);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                key_range.typed_bounds.observe_binary(bytes, max_bound);
                 return;
             }
             let sv = column.get_scalar(row);

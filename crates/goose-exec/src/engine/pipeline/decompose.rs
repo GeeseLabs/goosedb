@@ -35,12 +35,12 @@ use super::source::build_pipeline_source;
 use super::stage::seal_pipeline_output;
 use crate::config::FastPath;
 use crate::engine::ExecutionContext;
-use crate::engine::semi;
 use crate::engine::steps::PipelineSource;
 use crate::engine::steps::StreamStep;
 use crate::engine::steps::try_push_simple_step;
 use crate::error::ExecError;
 use crate::operators::hash_join::RF_MAX_SELECTIVITY;
+use crate::planner::LeftBuild;
 use crate::planner::PhysicalPlan;
 use crate::planner::cardinality::plan_base_rows;
 use crate::planner::filter_lineage;
@@ -112,7 +112,6 @@ pub(super) fn decompose_for_sink<'plan>(
                 ..
             } = plan
         {
-            use crate::planner::LeftBuild;
             let path = match build {
                 LeftBuild::Witness(_) => FastPath::JoinWitness,
                 LeftBuild::Membership { .. } => FastPath::JoinReversedMembership,
@@ -149,7 +148,7 @@ pub(super) fn decompose_for_sink<'plan>(
             break;
         }
         if ctx.config.fast_paths.enabled(FastPath::JoinNotInFused)
-            && let Some(spec) = crate::engine::not_in::Spec::new(plan)
+            && let Some(spec) = crate::engine::subquery_join::NotInSpec::new(plan)
             && spec.admitted(ctx)
         {
             // Collect the membership subtree before an enclosing LIMIT can stop
@@ -550,7 +549,7 @@ pub(super) fn decompose_for_sink<'plan>(
                 crate::engine::witness::build(plan, *spec, ctx)?
             }
             crate::planner::LeftBuild::Membership { keys, base, .. } => {
-                semi::build(plan, keys, *base, ctx)?
+                super::join_filters::build_semi_probe_filter(plan, keys, *base, ctx)?
             }
         };
         if let Some(step) = step {

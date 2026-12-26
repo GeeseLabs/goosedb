@@ -50,24 +50,19 @@ fn integer_membership_covers_both_widths_with_bounded_shared_storage() {
         let column = Vector::from_scalars(&dt, &keys).unwrap();
         let batch = RowVector::new(schema, vec![column.clone()]).unwrap();
         let stream = BatchStream::from_references(vec![batch]);
-        let rf = integer_filter(
-            &stream,
-            0,
-            "k",
-            &dt,
-            remaining,
-            &mut charge,
-            1,
-            None,
-            &ok_cancelled,
-        )
-        .unwrap()
-        .unwrap();
+        let ctx = RfBuildContext {
+            num_drivers: 1,
+            memory_pool: None,
+            check_cancelled: &ok_cancelled,
+        };
+        let rf = integer_filter(&stream, 0, "k", &dt, remaining, &mut charge, &ctx)
+            .unwrap()
+            .unwrap();
         assert_eq!(rf.is_exact(), exact);
         assert_eq!(rf.eval_on_vector(&column, None).active_count(), keys.len());
         remaining -= rf.allocated_bytes();
         assert!(
-            integer_filter(&stream, 0, "k", &dt, 0, &mut charge, 1, None, &ok_cancelled)
+            integer_filter(&stream, 0, "k", &dt, 0, &mut charge, &ctx)
                 .unwrap()
                 .is_none()
         );
@@ -124,32 +119,22 @@ fn parallel_integer_membership_matches_serial_with_nulls_and_selection() {
         let stream = BatchStream::from_references(batches);
         let mut charge_s = MemoryReservation::new(None, "serial");
         let mut charge_p = MemoryReservation::new(None, "parallel");
-        let rf_s = integer_filter(
-            &stream,
-            0,
-            "k",
-            &dt,
-            1 << 20,
-            &mut charge_s,
-            1,
-            None,
-            &ok_cancelled,
-        )
-        .unwrap()
-        .unwrap();
-        let rf_p = integer_filter(
-            &stream,
-            0,
-            "k",
-            &dt,
-            1 << 20,
-            &mut charge_p,
-            4,
-            None,
-            &ok_cancelled,
-        )
-        .unwrap()
-        .unwrap();
+        let ctx_s = RfBuildContext {
+            num_drivers: 1,
+            memory_pool: None,
+            check_cancelled: &ok_cancelled,
+        };
+        let ctx_p = RfBuildContext {
+            num_drivers: 4,
+            memory_pool: None,
+            check_cancelled: &ok_cancelled,
+        };
+        let rf_s = integer_filter(&stream, 0, "k", &dt, 1 << 20, &mut charge_s, &ctx_s)
+            .unwrap()
+            .unwrap();
+        let rf_p = integer_filter(&stream, 0, "k", &dt, 1 << 20, &mut charge_p, &ctx_p)
+            .unwrap()
+            .unwrap();
         assert!(rf_s.is_exact());
         assert!(rf_p.is_exact());
         assert_eq!(charge_s.bytes(), charge_p.bytes());
@@ -201,6 +186,16 @@ fn parallel_bloom_integer_filter_matches_serial_and_uses_range_block() {
     let budget = 256 * 1024;
     let mut charge_s = MemoryReservation::new(None, "serial_bloom");
     let mut charge_p = MemoryReservation::new(None, "parallel_bloom");
+    let ctx_s = RfBuildContext {
+        num_drivers: 1,
+        memory_pool: None,
+        check_cancelled: &ok_cancelled,
+    };
+    let ctx_p = RfBuildContext {
+        num_drivers: 4,
+        memory_pool: None,
+        check_cancelled: &ok_cancelled,
+    };
     let rf_s = integer_filter(
         &stream,
         0,
@@ -208,9 +203,7 @@ fn parallel_bloom_integer_filter_matches_serial_and_uses_range_block() {
         &DataType::Int64,
         budget,
         &mut charge_s,
-        1,
-        None,
-        &ok_cancelled,
+        &ctx_s,
     )
     .unwrap()
     .unwrap();
@@ -221,9 +214,7 @@ fn parallel_bloom_integer_filter_matches_serial_and_uses_range_block() {
         &DataType::Int64,
         budget,
         &mut charge_p,
-        4,
-        None,
-        &ok_cancelled,
+        &ctx_p,
     )
     .unwrap()
     .unwrap();

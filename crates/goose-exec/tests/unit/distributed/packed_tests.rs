@@ -248,7 +248,7 @@ fn consumer_bucket_slice_stays_resident_when_whole_index_exceeds_budget() {
 
     // The 75 KiB index exceeds both the 64 KiB prefix and an eighth of the pool.
     let pool = MemoryPool::new(256 << 10);
-    let id = segment_id(58, run(1, 0, FRAMES));
+    let id = id(58, run(1, 0, FRAMES));
     let prefetch = || {
         inner
             .segment_index_prefix(id, index_prefix_budget(&pool))

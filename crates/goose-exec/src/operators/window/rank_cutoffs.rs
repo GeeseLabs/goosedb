@@ -293,219 +293,15 @@ use goose_ir::WindowFunc;
 use goose_ir::hash::TableHashState;
 use goose_ir::hash::TableMap;
 
+use crate::operators::ordering::compare_scalars_with_sort;
+use crate::operators::ordering::compare_vector_row_to_scalar;
 use crate::operators::ordering::encode_f32_ord;
 use crate::operators::ordering::encode_f64_ord;
-use crate::operators::sort::compare_scalars_with_sort;
-use crate::operators::sort::compare_vector_row_to_scalar;
+use crate::operators::sort::radix::KeyLayout;
 
 const UNTRACKED_GROUP: u32 = u32::MAX;
 const DROPPED_ROW: u32 = u32::MAX - 1;
 const SMALL_DENSE_VEC_LIMIT: usize = 32;
-
-/// Schema-stable fixed-width big-endian encoder for `ORDER BY` keys (always reserves 1 null tag
-/// byte per column so encoding stays identical across batches regardless of per-batch nullability).
-#[derive(Clone)]
-struct FixedOrderPlan {
-    cols: Vec<FixedOrderCol>,
-}
-
-#[derive(Clone, Copy)]
-struct FixedOrderCol {
-    col_index: usize,
-    offset: usize,
-    asc: bool,
-    nulls_first: bool,
-    kind: FixedOrderKind,
-}
-
-#[derive(Clone, Copy)]
-enum FixedOrderKind {
-    Boolean,
-    Int8,
-    UInt8,
-    Int16,
-    UInt16,
-    Int32,
-    UInt32,
-    Int64,
-    UInt64,
-    Float32,
-    Float64,
-    Decimal128,
-}
-
-impl FixedOrderKind {
-    fn from_flat(v: &FlatVector) -> Option<Self> {
-        Some(match v {
-            FlatVector::Boolean { .. } => Self::Boolean,
-            FlatVector::Int8 { .. } => Self::Int8,
-            FlatVector::UInt8 { .. } => Self::UInt8,
-            FlatVector::Int16 { .. } => Self::Int16,
-            FlatVector::UInt16 { .. } => Self::UInt16,
-            FlatVector::Int32 { .. } | FlatVector::Date32 { .. } => Self::Int32,
-            FlatVector::UInt32 { .. } => Self::UInt32,
-            FlatVector::Int64 { .. } | FlatVector::TimestampMicros { .. } => Self::Int64,
-            FlatVector::UInt64 { .. } => Self::UInt64,
-            FlatVector::Float32 { .. } => Self::Float32,
-            FlatVector::Float64 { .. } => Self::Float64,
-            FlatVector::Decimal128 { .. } => Self::Decimal128,
-            _ => return None,
-        })
-    }
-
-    #[inline]
-    fn value_bytes(self) -> usize {
-        match self {
-            Self::Boolean | Self::Int8 | Self::UInt8 => 1,
-            Self::Int16 | Self::UInt16 => 2,
-            Self::Int32 | Self::UInt32 | Self::Float32 => 4,
-            Self::Int64 | Self::UInt64 | Self::Float64 => 8,
-            Self::Decimal128 => 16,
-        }
-    }
-}
-
-impl FixedOrderPlan {
-    fn try_new(order_cols: &[FlatVector], specs: &[SortExpr], max_bytes: usize) -> Option<Self> {
-        let mut cols = Vec::with_capacity(specs.len());
-        let mut offset = 0usize;
-        for (idx, (vec, spec)) in order_cols.iter().zip(specs).enumerate() {
-            let kind = FixedOrderKind::from_flat(vec)?;
-            let width = 1 + kind.value_bytes();
-            if offset + width > max_bytes {
-                return None;
-            }
-            cols.push(FixedOrderCol {
-                col_index: idx,
-                offset,
-                asc: spec.asc,
-                nulls_first: spec.nulls_first,
-                kind,
-            });
-            offset += width;
-        }
-        Some(Self { cols })
-    }
-
-    #[inline]
-    fn encode_bytes(&self, order_cols: &[FlatVector], row: usize, dst: &mut [u8]) {
-        for col in &self.cols {
-            let vec = &order_cols[col.col_index];
-            let mut pos = col.offset;
-            let is_null = vec.nulls().is_some_and(|m| !m.is_set(row));
-            dst[pos] = if is_null {
-                if col.nulls_first { 0x00 } else { 0xFF }
-            } else {
-                0x80
-            };
-            pos += 1;
-            let val_len = col.kind.value_bytes();
-            let slice = &mut dst[pos..pos + val_len];
-            if is_null {
-                slice.fill(0);
-                continue;
-            }
-            match col.kind {
-                FixedOrderKind::Boolean => {
-                    let FlatVector::Boolean { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice[0] = u8::from(values.is_set(row));
-                }
-                FixedOrderKind::Int8 => {
-                    let FlatVector::Int8 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice[0] = (values[row] as u8) ^ 0x80;
-                }
-                FixedOrderKind::UInt8 => {
-                    let FlatVector::UInt8 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice[0] = values[row];
-                }
-                FixedOrderKind::Int16 => {
-                    let FlatVector::Int16 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&((values[row] as u16) ^ 0x8000).to_be_bytes());
-                }
-                FixedOrderKind::UInt16 => {
-                    let FlatVector::UInt16 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&values[row].to_be_bytes());
-                }
-                FixedOrderKind::Int32 => {
-                    let v = match vec {
-                        FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                            values[row]
-                        }
-                        _ => unreachable!(),
-                    };
-                    slice.copy_from_slice(&((v as u32) ^ 0x8000_0000).to_be_bytes());
-                }
-                FixedOrderKind::UInt32 => {
-                    let FlatVector::UInt32 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&values[row].to_be_bytes());
-                }
-                FixedOrderKind::Int64 => {
-                    let v = match vec {
-                        FlatVector::Int64 { values, .. }
-                        | FlatVector::TimestampMicros { values, .. } => values[row],
-                        _ => unreachable!(),
-                    };
-                    slice.copy_from_slice(&((v as u64) ^ (1u64 << 63)).to_be_bytes());
-                }
-                FixedOrderKind::UInt64 => {
-                    let FlatVector::UInt64 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&values[row].to_be_bytes());
-                }
-                FixedOrderKind::Float32 => {
-                    let FlatVector::Float32 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&encode_f32_ord(values[row]).to_be_bytes());
-                }
-                FixedOrderKind::Float64 => {
-                    let FlatVector::Float64 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&encode_f64_ord(values[row]).to_be_bytes());
-                }
-                FixedOrderKind::Decimal128 => {
-                    let FlatVector::Decimal128 { values, .. } = vec else {
-                        unreachable!()
-                    };
-                    slice.copy_from_slice(&((values[row] as u128) ^ (1u128 << 127)).to_be_bytes());
-                }
-            }
-            if !col.asc {
-                for b in slice.iter_mut() {
-                    *b = !*b;
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn encode_u128(&self, order_cols: &[FlatVector], row: usize) -> u128 {
-        let mut buf = [0u8; 16];
-        self.encode_bytes(order_cols, row, &mut buf);
-        u128::from_be_bytes(buf)
-    }
-
-    #[inline]
-    fn encode_fixed24(&self, order_cols: &[FlatVector], row: usize) -> [u8; 24] {
-        let mut buf = [0u8; 24];
-        self.encode_bytes(order_cols, row, &mut buf);
-        buf
-    }
-}
 
 /// Per-partition top-K boundary for fixed `Copy + Ord` normalized keys (`u128` or `[u8; 24]`).
 enum FixedGroupState<K: Copy + Ord> {
@@ -950,11 +746,11 @@ fn encode_single_u64_order(vec: &FlatVector, row: usize, asc: bool) -> u64 {
 enum GroupStore {
     FlatU64(FlatU64Slab),
     U128 {
-        plan: Option<FixedOrderPlan>,
+        plan: Option<KeyLayout>,
         groups: Vec<FixedGroupState<u128>>,
     },
     Fixed24 {
-        plan: FixedOrderPlan,
+        plan: KeyLayout,
         groups: Vec<FixedGroupState<[u8; 24]>>,
     },
     Scalar {
@@ -1221,12 +1017,12 @@ impl GeneralPartitionCutoffs {
             && is_single_u64_order(&order_cols[0])
         {
             GroupStore::FlatU64(FlatU64Slab::new(k, func, order_specs[0].asc))
-        } else if let Some(plan) = FixedOrderPlan::try_new(order_cols, order_specs, 16) {
+        } else if let Some(plan) = KeyLayout::plan_fixed_nullable(order_cols, order_specs, 16) {
             GroupStore::U128 {
                 plan: Some(plan),
                 groups: Vec::new(),
             }
-        } else if let Some(plan) = FixedOrderPlan::try_new(order_cols, order_specs, 24) {
+        } else if let Some(plan) = KeyLayout::plan_fixed_nullable(order_cols, order_specs, 24) {
             GroupStore::Fixed24 {
                 plan,
                 groups: Vec::new(),
@@ -1381,7 +1177,7 @@ pub fn filter_general(
             for (idx, row) in batch.active_indices().enumerate() {
                 let ord_key = plan
                     .as_ref()
-                    .map_or(0u128, |p| p.encode_u128(order_cols, row));
+                    .map_or(0u128, |p| p.encode_row_u128(order_cols, row));
                 order_keys.push(ord_key);
                 let gid = st.index.lookup_or_insert(
                     part_cols,
@@ -1414,7 +1210,7 @@ pub fn filter_general(
             let mut order_keys: Vec<[u8; 24]> = Vec::with_capacity(active_len);
             let group_bytes = FixedGroupState::<[u8; 24]>::estimated_bytes(st.func, st.k);
             for (idx, row) in batch.active_indices().enumerate() {
-                let ord_key = plan.encode_fixed24(order_cols, row);
+                let ord_key = plan.encode_row_fixed::<24>(order_cols, row);
                 order_keys.push(ord_key);
                 let gid = st.index.lookup_or_insert(
                     part_cols,

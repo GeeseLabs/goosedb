@@ -15,8 +15,20 @@
 //! Unbounded ranking over a spill partition uses one permutation and keeps the
 //! payload in its original batches. Window stages promise no output ordering.
 
-use super::*;
-
+use crate::ExecError;
+use crate::MemoryPool;
+use crate::MemoryReservation;
+use crate::operators::ordering::comparator;
+use crate::operators::window::Expr;
+use crate::operators::window::FlatVector;
+use crate::operators::window::PreparedValue;
+use crate::operators::window::RowVector;
+use crate::operators::window::Vector;
+use crate::operators::window::WindowFunc;
+use crate::operators::window::WindowStage;
+use crate::operators::window::spill::DataType;
+use crate::operators::window::spill::MutableBuffer;
+use crate::operators::window::spill::SortExpr;
 impl WindowStage<'_> {
     pub fn compact_ranking(&self) -> bool {
         self.limit.is_none()

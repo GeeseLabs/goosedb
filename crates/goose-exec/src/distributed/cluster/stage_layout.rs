@@ -94,12 +94,7 @@ impl Layouts {
                 let live = if follows { pipeline.take() } else { None };
                 Coordinator::run_and_record_exchange(
                     input,
-                    id,
-                    partition,
-                    &[],
-                    &[],
-                    &[],
-                    track_null_key,
+                    super::coordinator::ExchangeRunSpec::plain(id, partition, track_null_key),
                     live,
                     &[],
                     env,
@@ -351,22 +346,13 @@ impl Layouts {
                             && *r != Distribution::Broadcast
                             && broadcast_left);
                     if !(broadcast || l == &Distribution::Single && r == &Distribution::Single) {
-                        // Integer widths hash equal values to the same word. Decimal hashes
-                        // normalize their scale before mixing. Other unequal types gather.
+                        let jt = if exact_key_types {
+                            JoinType::LeftMarkIn
+                        } else {
+                            JoinType::Inner
+                        };
                         let compatible_types = |a: &goose_ir::DataType, b: &goose_ir::DataType| {
-                            if exact_key_types {
-                                a == b
-                            } else {
-                                a == b
-                                    || a.is_integer() && b.is_integer()
-                                    || matches!(
-                                        (a, b),
-                                        (
-                                            goose_ir::DataType::Decimal(..),
-                                            goose_ir::DataType::Decimal(..)
-                                        )
-                                    )
-                            }
+                            crate::planner::join_keys::join_key_types_hash_compatible(a, b, jt)
                         };
                         let compatible = join_keys.iter().all(|(a, b)| {
                             a.data_type(&left.schema_ref())
@@ -421,6 +407,7 @@ impl Layouts {
 /// Compile `plan` into its stage DAG and verify that every stage fragment and
 /// the root fragment satisfy their distributed layout preconditions for
 /// `workers` without requiring any runtime layout repair.
+#[cfg(feature = "test-utils")]
 pub fn verify_plan_layouts(
     plan: &P,
     workers: usize,

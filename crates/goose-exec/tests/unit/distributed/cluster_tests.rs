@@ -1171,14 +1171,14 @@ fn published_direct_exchange_never_replays_the_root_output() {
         Err(goose_exec::ExecError::transport("Root connection closed after delivery").into())
     });
     let error = Coordinator::default()
-        .execute_plan_with_output(
+        .execute_plan_with_options(
             &plan,
             &cfg,
             &HashMap::new(),
-            None,
-            None,
-            None,
-            Some(&output),
+            goose_exec::distributed::cluster::ExecuteOptions {
+                output: Some(&output),
+                ..Default::default()
+            },
         )
         .unwrap_err();
     assert_eq!(error.code, goose_ir::ErrorCode::Transport);
@@ -1596,14 +1596,15 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
         received.fetch_add(batch.num_rows, Ordering::Release);
         Ok(())
     });
-    let result = Coordinator::default().execute_plan_with_output(
+    let result = Coordinator::default().execute_plan_with_options(
         &plan,
         &cfg,
         &HashMap::new(),
-        None,
-        Some(storage),
-        None,
-        (case == ProducerLoss::Published).then_some(&output),
+        goose_exec::distributed::cluster::ExecuteOptions {
+            sink_runtime: Some(storage),
+            output: (case == ProducerLoss::Published).then_some(&output),
+            ..Default::default()
+        },
     );
     for (listener, stop) in listeners {
         stop.store(true, Ordering::Release);
@@ -1924,7 +1925,7 @@ fn asymmetric_coordinator_limit_does_not_leak_into_worker_heuristics() {
     // Control plane observed 64 GiB workers (51.2 GiB 80% budget) behind an 8 GiB coordinator.
     let mut cfg = ExecutionConfig::default().with_memory_limit_bytes(Some(6 << 30));
     cfg.aqe_target_stage_bytes_per_worker = 16 << 30;
-    cfg.distributed_worker_memory_limit_bytes = Some(Some(51 << 30));
+    cfg.distributed_worker_memory_limit_bytes = goose_exec::WorkerMemoryCeiling::Bytes(51 << 30);
     assert_limits(&cfg, Some(51 << 30), (51 << 30) / 4);
 
     // Explicit per-job remote_stage_memory_limit_bytes still clamps tighter than worker budget.
@@ -1933,6 +1934,6 @@ fn asymmetric_coordinator_limit_does_not_leak_into_worker_heuristics() {
 
     // Control plane with workers that do not advertise memory_budget_bytes does not leak 6 GiB.
     cfg.remote_stage_memory_limit_bytes = None;
-    cfg.distributed_worker_memory_limit_bytes = Some(None);
+    cfg.distributed_worker_memory_limit_bytes = goose_exec::WorkerMemoryCeiling::Unbounded;
     assert_limits(&cfg, None, 16 << 30);
 }

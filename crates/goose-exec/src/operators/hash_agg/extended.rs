@@ -312,7 +312,7 @@ impl ExtendedAgg {
                         if samples.len() >= MAX_VALUE_BYTES / std::mem::size_of::<u64>() {
                             self.overflow = true;
                         } else {
-                            samples.push(float_key(x));
+                            samples.push(crate::operators::ordering::encode_f64_ord(x));
                         }
                     }
                     None => self.add(&value.scalar_at(row), None),
@@ -1068,16 +1068,11 @@ impl ExtendedAgg {
 // Flip the sign bit for temporal values to keep every microsecond exact.
 const SIGN: u64 = 1 << 63;
 
-fn float_key(value: f64) -> u64 {
-    let bits = goose_ir::types::canonical_f64_bits(value);
-    if bits & SIGN == 0 { bits ^ SIGN } else { !bits }
-}
-
 pub(super) fn quantile_sample(value: &ScalarValue) -> Option<u64> {
     match value {
         ScalarValue::Date32(days) => Some((i64::from(*days) as u64) ^ SIGN),
         ScalarValue::TimestampMicros(us) => Some((*us as u64) ^ SIGN),
-        _ => scalar_as_f64(value).map(float_key),
+        _ => scalar_as_f64(value).map(crate::operators::ordering::encode_f64_ord),
     }
 }
 

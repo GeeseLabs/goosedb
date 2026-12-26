@@ -26,7 +26,6 @@ use goose_vector::FlatVector;
 
 use super::AggSlot;
 use super::AggSpec;
-use super::ViewExtrema;
 use super::f64_gt_sql;
 use super::f64_lt_sql;
 use super::scalar_as_f64;
@@ -35,6 +34,28 @@ use crate::operators::hash_agg::count_distinct::DistinctCounts;
 use crate::operators::hash_agg::count_distinct::DistinctSums;
 use crate::operators::hash_agg::extended;
 use crate::operators::hash_agg::numeric::NumericAcc;
+
+/// MIN and MAX over string, binary and variant values.
+pub struct ViewExtrema {
+    pub values: Vec<ScalarValue>,
+    is_min: bool,
+}
+
+impl ViewExtrema {
+    pub fn add_scalar(&mut self, group: usize, value: &ScalarValue) {
+        let prev = &mut self.values[group];
+        if !value.is_null()
+            && (prev.is_null()
+                || if self.is_min {
+                    value < prev
+                } else {
+                    value > prev
+                })
+        {
+            prev.clone_from(value);
+        }
+    }
+}
 
 /// String, binary and variant extrema with the heap bytes their values own,
 /// adjusted on each update so accounting never walks the groups.
@@ -54,12 +75,41 @@ impl ViewExtremaCol {
         }
     }
 
-    /// Applies one row at a time so each replaced value adjusts the total.
+    /// Updates string, binary, or variant extrema across `rows`, hoisting `FlatVector`
+    /// dispatch outside the row loop while maintaining incremental heap accounting.
     pub fn update(&mut self, flat: &FlatVector, rows: impl Iterator<Item = (usize, usize)>) {
-        for (group, row) in rows {
-            let before = scalar_heap_bytes(&self.col.values[group]);
-            self.col.update(flat, std::iter::once((group, row)));
-            self.replaced(before, group);
+        let is_min = self.col.is_min;
+        macro_rules! update_views {
+            ($kind:ident, $get:expr) => {{
+                for (group, row) in rows {
+                    if flat.is_null(row) {
+                        continue;
+                    }
+                    let value = $get(row);
+                    let slot = &mut self.col.values[group];
+                    if let ScalarValue::$kind(prev) = slot {
+                        let order = value.cmp(&goose_vector::ConcreteDatum::as_ref(prev));
+                        if !(if is_min { order.is_lt() } else { order.is_gt() }) {
+                            continue;
+                        }
+                    }
+                    let before = scalar_heap_bytes(slot);
+                    *slot = ScalarValue::$kind(value.to_owned());
+                    self.heap = self.heap - before + scalar_heap_bytes(slot);
+                }
+            }};
+        }
+        match flat {
+            FlatVector::Utf8 { views, buffers, .. } => {
+                update_views!(Utf8, |i: usize| views[i].as_str(buffers));
+            }
+            FlatVector::Binary { views, buffers, .. } => {
+                update_views!(Binary, |i: usize| views[i].0.as_bytes(buffers));
+            }
+            FlatVector::Variant { slices, arena, .. } => {
+                update_views!(Variant, |i: usize| slices[i].as_variant(arena.as_slice()));
+            }
+            _ => unreachable!(),
         }
     }
 

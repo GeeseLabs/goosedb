@@ -80,20 +80,20 @@ fn exists_bitmap_tracks_only_present_non_null_keys_and_releases_memory() {
         false,
     )])));
     let pool = MemoryPool::new(600 * 1024);
-    let join = SubqueryJoin::build(
-        &left.schema,
-        &right,
-        JoinType::LeftMark,
-        &keys,
-        &[],
-        None,
-        output,
-        2,
-        64,
-        Some(pool.clone()),
-        &goose_exec::FastPathSwitches::default(),
-        None,
-    )
+    let join = SubqueryJoin::build(SubqueryJoinSpec {
+        left: &left.schema,
+        right: &right,
+        kind: JoinType::LeftMark,
+        on: &keys,
+        null_equals_null: &[],
+        residual: None,
+        schema: output,
+        drivers: 2,
+        batch_size: 64,
+        memory: Some(pool.clone()),
+        fast_paths: &goose_exec::FastPathSwitches::default(),
+        global_facts: None,
+    })
     .unwrap();
     let (min, _, bits, _) = join.domain.int_bitset_info().unwrap();
     assert_eq!((min, bits), (-65, [1, 2].as_slice()));
@@ -132,20 +132,20 @@ fn exists_preserves_row_ids_for_residuals_and_falls_back_for_sparse_keys() {
             col_ref(&left.schema.fields[0]),
             col_ref(&build.schema.fields[0]),
         )];
-        let join = SubqueryJoin::build(
-            &left.schema,
-            build,
-            JoinType::LeftMark,
-            &keys,
-            &[],
-            filter,
-            output.clone(),
-            1,
-            64,
-            None,
-            &goose_exec::FastPathSwitches::default(),
-            None,
-        )
+        let join = SubqueryJoin::build(SubqueryJoinSpec {
+            left: &left.schema,
+            right: build,
+            kind: JoinType::LeftMark,
+            on: &keys,
+            null_equals_null: &[],
+            residual: filter,
+            schema: output.clone(),
+            drivers: 1,
+            batch_size: 64,
+            memory: None,
+            fast_paths: &goose_exec::FastPathSwitches::default(),
+            global_facts: None,
+        })
         .unwrap();
         assert!(join.domain.int_bitset_info().is_none());
         let out = join.probe(std::slice::from_ref(&left)).unwrap();
@@ -176,20 +176,20 @@ fn correlated_membership_holds_all_indexes_with_deduplicated_key_buffers() {
         .map(|i| (col_ref(&left.fields[i]), col_ref(&right.schema.fields[i])))
         .collect::<Vec<_>>();
     let make_join = |pool: Arc<MemoryPool>| {
-        SubqueryJoin::build(
-            &left,
-            &right,
-            JoinType::LeftMarkIn,
-            &keys,
-            &[],
-            None,
-            Arc::new(left.clone()),
-            2,
-            64,
-            Some(pool),
-            &goose_exec::FastPathSwitches::default(),
-            None,
-        )
+        SubqueryJoin::build(SubqueryJoinSpec {
+            left: &left,
+            right: &right,
+            kind: JoinType::LeftMarkIn,
+            on: &keys,
+            null_equals_null: &[],
+            residual: None,
+            schema: Arc::new(left.clone()),
+            drivers: 2,
+            batch_size: 64,
+            memory: Some(pool),
+            fast_paths: &goose_exec::FastPathSwitches::default(),
+            global_facts: None,
+        })
     };
     let pool = MemoryPool::unbounded();
     let join = make_join(pool.clone()).unwrap();
@@ -238,28 +238,43 @@ fn exists_short_circuits_a_wide_domain_but_in_keeps_fallible_nonmatches() {
     )])));
     let exists = execute(
         vec![left.clone()],
-        &right,
-        JoinType::LeftMark,
-        &[],
-        Some(&filter),
-        output.clone(),
-        1,
-        1,
+        SubqueryJoinSpec {
+            left: &left.schema,
+            right: &right,
+            kind: JoinType::LeftMark,
+            on: &[],
+            null_equals_null: &[],
+            residual: Some(&filter),
+            schema: output.clone(),
+            drivers: 1,
+            batch_size: 1,
+            memory: None,
+            fast_paths: &goose_exec::FastPathSwitches::default(),
+            global_facts: None,
+        },
     )
     .unwrap();
     assert_eq!(exists[0].column(1).get_scalar(0), Boolean(true));
+    let keys = [(
+        col_ref(&left.schema.fields[0]),
+        col_ref(&right.schema.fields[0]),
+    )];
     let failure = execute(
         vec![left.clone()],
-        &right,
-        JoinType::LeftMarkIn,
-        &[(
-            col_ref(&left.schema.fields[0]),
-            col_ref(&right.schema.fields[0]),
-        )],
-        Some(&filter),
-        output,
-        1,
-        1,
+        SubqueryJoinSpec {
+            left: &left.schema,
+            right: &right,
+            kind: JoinType::LeftMarkIn,
+            on: &keys,
+            null_equals_null: &[],
+            residual: Some(&filter),
+            schema: output,
+            drivers: 1,
+            batch_size: 1,
+            memory: None,
+            fast_paths: &goose_exec::FastPathSwitches::default(),
+            global_facts: None,
+        },
     )
     .unwrap_err();
     assert_eq!(failure.code, ErrorCode::DivisionByZero);
@@ -270,15 +285,23 @@ fn scalar_reports_a_second_match_across_chunks() {
     let left = batch(vec![int_field("left")], vec![vec![Int64(0)]]);
     let right = batch(vec![int_field("right")], vec![vec![Int64(7), Int64(8)]]);
     let schema = Arc::new(left.schema.merge(&right.schema));
+    let pred = lit(true);
     let result = execute(
-        vec![left],
-        &right,
-        JoinType::Single,
-        &[],
-        Some(&lit(true)),
-        schema,
-        1,
-        1,
+        vec![left.clone()],
+        SubqueryJoinSpec {
+            left: &left.schema,
+            right: &right,
+            kind: JoinType::Single,
+            on: &[],
+            null_equals_null: &[],
+            residual: Some(&pred),
+            schema,
+            drivers: 1,
+            batch_size: 1,
+            memory: None,
+            fast_paths: &goose_exec::FastPathSwitches::default(),
+            global_facts: None,
+        },
     )
     .unwrap_err();
     assert_eq!(result.code, ErrorCode::InvalidSql);
@@ -298,19 +321,32 @@ fn uncorrelated_single_preserves_selection_and_sql_errors() {
     let sel = goose_vector::SelectivityVector::from_bitmap(bits.freeze());
     left = left.with_selection(sel);
 
+    let run_single = |left_batch: RowVector,
+                      right_batch: &RowVector,
+                      out_schema: Arc<Schema>,
+                      drivers: usize| {
+        let left_schema = left_batch.schema.clone();
+        execute(
+            vec![left_batch],
+            SubqueryJoinSpec {
+                left: &left_schema,
+                right: right_batch,
+                kind: JoinType::Single,
+                on: &[],
+                null_equals_null: &[],
+                residual: None,
+                schema: out_schema,
+                drivers,
+                batch_size: 1024,
+                memory: None,
+                fast_paths: &goose_exec::FastPathSwitches::default(),
+                global_facts: None,
+            },
+        )
+    };
     let right_one = batch(vec![int_field("right")], vec![vec![Int64(99)]]);
     let schema = Arc::new(left.schema.merge(&right_one.schema));
-    let out = execute(
-        vec![left.clone()],
-        &right_one,
-        JoinType::Single,
-        &[],
-        None,
-        schema.clone(),
-        4,
-        1024,
-    )
-    .unwrap();
+    let out = run_single(left.clone(), &right_one, schema.clone(), 4).unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].active_rows(), 2);
     let active_rows: Vec<_> = out[0]
@@ -329,17 +365,7 @@ fn uncorrelated_single_preserves_selection_and_sql_errors() {
 
     // Empty right yields NULL of the target data type.
     let right_empty = batch(vec![int_field("right")], vec![vec![]]);
-    let out_null = execute(
-        vec![left.clone()],
-        &right_empty,
-        JoinType::Single,
-        &[],
-        None,
-        schema.clone(),
-        4,
-        1024,
-    )
-    .unwrap();
+    let out_null = run_single(left.clone(), &right_empty, schema.clone(), 4).unwrap();
     let null_rows: Vec<_> = out_null[0]
         .active_indices()
         .map(|i| {
@@ -359,17 +385,7 @@ fn uncorrelated_single_preserves_selection_and_sql_errors() {
 
     // >1 right rows with active left rows errors.
     let right_two = batch(vec![int_field("right")], vec![vec![Int64(1), Int64(2)]]);
-    let err = execute(
-        vec![left.clone()],
-        &right_two,
-        JoinType::Single,
-        &[],
-        None,
-        schema.clone(),
-        4,
-        1024,
-    )
-    .unwrap_err();
+    let err = run_single(left.clone(), &right_two, schema.clone(), 4).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidSql);
     assert_eq!(err.message, "Scalar subquery returned more than one row");
 
@@ -377,17 +393,7 @@ fn uncorrelated_single_preserves_selection_and_sql_errors() {
     let left_inactive = left
         .clone()
         .with_selection(goose_vector::SelectivityVector::empty(3));
-    let ok = execute(
-        vec![left_inactive],
-        &right_two,
-        JoinType::Single,
-        &[],
-        None,
-        schema,
-        4,
-        1024,
-    )
-    .unwrap();
+    let ok = run_single(left_inactive, &right_two, schema, 4).unwrap();
     assert_eq!(ok[0].active_rows(), 0);
 
     // Variable-width scalar (e.g. wide Utf8) stays on the regular flat path so each batch
@@ -397,17 +403,7 @@ fn uncorrelated_single_preserves_selection_and_sql_errors() {
         vec![vec![Utf8("wide".repeat(64))]],
     );
     let str_schema = Arc::new(left.schema.merge(&right_str.schema));
-    let out_str = execute(
-        vec![left],
-        &right_str,
-        JoinType::Single,
-        &[],
-        None,
-        str_schema,
-        2,
-        1024,
-    )
-    .unwrap();
+    let out_str = run_single(left, &right_str, str_schema, 2).unwrap();
     assert_eq!(out_str.len(), 1);
     assert!(matches!(out_str[0].column(1), Vector::Flat(_)));
     assert_eq!(out_str[0].column(1).get_scalar(0), Utf8("wide".repeat(64)));

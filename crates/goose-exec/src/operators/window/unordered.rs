@@ -25,9 +25,19 @@ use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use parking_lot::Mutex;
 
-use super::*;
+use crate::ExecError;
+use crate::MemoryReservation;
 use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::WideDecimal;
+use crate::operators::window::Arc;
+use crate::operators::window::FlatVector;
+use crate::operators::window::RowVector;
+use crate::operators::window::ScalarValue;
+use crate::operators::window::Schema;
+use crate::operators::window::Vector;
+use crate::operators::window::WindowExpr;
+use crate::operators::window::WindowFunc;
+use crate::pool::MorselThreadPool;
 
 const PARALLEL_MIN_ROWS: usize = 32_768;
 const FLAG_K0_NULL: u8 = 1 << 0;
@@ -152,17 +162,9 @@ fn group_table_bytes(cap: usize) -> usize {
 }
 
 #[inline(always)]
-fn mix_u64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-#[inline(always)]
 fn partition_index(k0: i64, k1: i64, key_nulls: u8, mask: usize) -> usize {
-    let h = mix_u64(
-        mix_u64(k0 as u64)
+    let h = goose_ir::hash::hash_u64(
+        goose_ir::hash::hash_u64(k0 as u64)
             ^ (k1 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ (u64::from(key_nulls) << 61),
     );
@@ -337,32 +339,23 @@ pub fn decimal_window(
         return Ok(None);
     }
 
+    let spec = DecimalWindowSpec {
+        value_slot,
+        func: expr.func,
+        ty: &ty,
+        scale,
+        schema,
+    };
     let total_rows: usize = batches.iter().map(|b| b.num_rows).sum();
     if workers > 1 && batches.len() >= 2 && total_rows >= PARALLEL_MIN_ROWS {
         let parallel_res = if keys.is_empty() {
-            parallel_ungrouped(
-                batches,
-                value_slot,
-                expr.func,
-                &ty,
-                scale,
-                schema,
-                workers,
-                total_rows,
-                reservation,
-                check,
-            )
+            parallel_ungrouped(batches, &spec, (workers, total_rows), reservation, check)
         } else {
             parallel_partitioned(
                 batches,
                 &keys,
-                value_slot,
-                expr.func,
-                &ty,
-                scale,
-                schema,
-                workers,
-                total_rows,
+                &spec,
+                (workers, total_rows),
                 reservation,
                 check,
             )
@@ -374,36 +367,32 @@ pub fn decimal_window(
         }
     }
 
-    sequential_decimal_window(
-        batches,
-        &keys,
-        value_slot,
-        expr.func,
-        &ty,
-        scale,
-        schema,
-        reservation,
-        check,
-    )
-    .map(Some)
+    sequential_decimal_window(batches, &keys, &spec, reservation, check).map(Some)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper threads window metadata, workers, reservation, and cancellation"
-)]
-fn parallel_ungrouped(
-    batches: &[RowVector],
+#[derive(Clone, Copy)]
+struct DecimalWindowSpec<'a> {
     value_slot: usize,
     func: WindowFunc,
-    ty: &DataType,
+    ty: &'a DataType,
     scale: i8,
-    schema: &Schema,
-    workers: usize,
-    total_rows: usize,
+    schema: &'a Schema,
+}
+
+fn parallel_ungrouped(
+    batches: &[RowVector],
+    spec: &DecimalWindowSpec<'_>,
+    (workers, total_rows): (usize, usize),
     reservation: &mut MemoryReservation,
     check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
 ) -> exn::Result<Option<Vec<RowVector>>, ExecError> {
+    let DecimalWindowSpec {
+        value_slot,
+        func,
+        ty,
+        scale,
+        schema,
+    } = *spec;
     let eff = MorselThreadPool::effective_workers(total_rows, 16, workers).min(batches.len());
     let largest = batches.iter().map(|b| b.num_rows).max().unwrap_or_default();
     let mut temporary =
@@ -478,23 +467,21 @@ fn parallel_ungrouped(
     Ok(Some(result))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper threads window metadata, keys, workers, reservation, and cancellation"
-)]
 fn parallel_partitioned(
     batches: &[RowVector],
     keys: &[usize],
-    value_slot: usize,
-    func: WindowFunc,
-    ty: &DataType,
-    scale: i8,
-    schema: &Schema,
-    workers: usize,
-    total_rows: usize,
+    spec: &DecimalWindowSpec<'_>,
+    (workers, total_rows): (usize, usize),
     reservation: &mut MemoryReservation,
     check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
 ) -> exn::Result<Option<Vec<RowVector>>, ExecError> {
+    let DecimalWindowSpec {
+        value_slot,
+        func,
+        ty,
+        scale,
+        schema,
+    } = *spec;
     let eff = MorselThreadPool::effective_workers(total_rows, 16, workers).min(batches.len());
     let num_parts = (eff * 2).next_power_of_two().clamp(16, 128);
     let part_mask = num_parts - 1;
@@ -753,21 +740,20 @@ fn parallel_partitioned(
     Ok(Some(result))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper threads window metadata, keys, reservation, and cancellation"
-)]
 fn sequential_decimal_window(
     batches: &[RowVector],
     keys: &[usize],
-    value_slot: usize,
-    func: WindowFunc,
-    ty: &DataType,
-    scale: i8,
-    schema: &Schema,
+    spec: &DecimalWindowSpec<'_>,
     reservation: &mut MemoryReservation,
     check: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
 ) -> exn::Result<Vec<RowVector>, ExecError> {
+    let DecimalWindowSpec {
+        value_slot,
+        func,
+        ty,
+        scale,
+        schema,
+    } = *spec;
     let mut temporary =
         MemoryReservation::new(reservation.pool().cloned(), "WindowExec group state");
     let largest = batches.iter().map(|b| b.num_rows).max().unwrap_or_default();

@@ -282,30 +282,10 @@ pub mod memory_pool {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Test helper mirrors table_scan::compute_scan_headroom_and_rows"
-    )]
-    pub fn compute_scan_headroom_and_rows(
-        target_bytes: usize,
-        max_bytes: usize,
-        decoder_slot: usize,
-        pool_available_bytes: Option<usize>,
-        charge_bytes: usize,
-        effective_drivers: usize,
-        scan_width: usize,
-        batch_size: usize,
-    ) -> (usize, usize) {
-        crate::engine::pipeline::compute_scan_headroom_and_rows(
-            target_bytes,
-            max_bytes,
-            decoder_slot,
-            pool_available_bytes,
-            charge_bytes,
-            effective_drivers,
-            scan_width,
-            batch_size,
-        )
+    pub use crate::engine::pipeline::ScanHeadroomInput;
+
+    pub fn compute_scan_headroom_and_rows(input: ScanHeadroomInput) -> (usize, usize) {
+        crate::engine::pipeline::compute_scan_headroom_and_rows(input)
     }
 
     pub trait MemoryPoolTestExt {
@@ -668,6 +648,8 @@ pub mod operators {
         pub use crate::operators::semi_filter::*;
     }
     pub mod sort {
+        pub use crate::operators::ordering::compare_scalars_with_sort;
+        pub use crate::operators::ordering::compare_vector_row_to_scalar;
         pub use crate::operators::sort::*;
 
         pub mod cutoff {
@@ -724,6 +706,10 @@ pub mod pool {
     use super::*;
     pub use crate::pool::*;
 
+    pub fn current_pipeline_driver() -> Option<(usize, usize)> {
+        crate::pool::current_pipeline_driver()
+    }
+
     pub mod credit {
         pub use crate::pool::credit::*;
     }
@@ -771,13 +757,9 @@ pub mod pool {
         }
     }
 
-    pub struct NodePoolGuard(
-        #[expect(
-            dead_code,
-            reason = "RAII guard restores thread-local node pool on drop"
-        )]
-        crate::pool::NodePoolScope,
-    );
+    pub struct NodePoolGuard {
+        _scope: crate::pool::NodePoolScope,
+    }
 
     pub trait DriverBlockTestExt {
         fn wait_local(&self);
@@ -839,7 +821,9 @@ pub mod pool {
         }
 
         fn enter_worker(pool: Option<Arc<Self>>) -> NodePoolGuard {
-            NodePoolGuard(MorselThreadPool::enter_worker(pool))
+            NodePoolGuard {
+                _scope: MorselThreadPool::enter_worker(pool),
+            }
         }
 
         fn effective_workers(rows: usize, work_units_per_row: usize, max_drivers: usize) -> usize {

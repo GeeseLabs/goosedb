@@ -589,12 +589,10 @@ pub struct ScanDomain {
 }
 
 impl From<KeyRange> for ScanDomain {
-    fn from(key: KeyRange) -> Self {
-        let has_typed = key.typed_bounds.is_some() || key.typed_bounds_dropped;
-        if has_typed {
+    fn from(mut key: KeyRange) -> Self {
+        if key.typed_bounds.is_tracked() {
             let mask = key.mask;
-            let mut key = key;
-            let typed_bounds = key.typed_bounds.take();
+            let typed_bounds = key.typed_bounds.take_pair();
             let bloom_words = key.into_bloom_words();
             Self {
                 min: 0,

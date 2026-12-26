@@ -19,83 +19,43 @@
 //! paired with a unified 64 KiB paged variable-length arena that also supports zero-copy input
 //! slab adoption.
 
-use super::*;
+use crate::operators::hash_agg::Arc;
+use crate::operators::hash_agg::Bitmap;
+use crate::operators::hash_agg::DataType;
+use crate::operators::hash_agg::FlatVector;
+use crate::operators::hash_agg::MutableBitmap;
+use crate::operators::hash_agg::MutableBuffer;
+use crate::operators::hash_agg::ScalarValue;
+use crate::operators::hash_agg::Vector;
+use crate::operators::hash_agg::canonical_f32_bits;
+use crate::operators::hash_agg::canonical_f64_bits;
+use crate::operators::hash_agg::table::BinaryView;
+use crate::operators::hash_agg::table::KeyColReader;
+use crate::operators::hash_agg::table::SharedSlabs;
+use crate::operators::hash_agg::table::StoredKeyCol;
+use crate::operators::hash_agg::table::StringArena;
+use crate::operators::hash_agg::table::StringBuffer;
+use crate::operators::hash_agg::table::StringView;
+use crate::operators::hash_agg::table::VariantVectorBuilder;
+use crate::operators::hash_agg::table::eq_bytes_fast;
+use crate::operators::hash_agg::table::eq_stored_str_view;
+use crate::operators::hash_agg::table::push_null_flag;
+use crate::operators::hash_agg::table::rebase;
+use crate::operators::hash_agg::table::store_str_bytes_paged;
+use crate::operators::hash_agg::table::store_str_view_with_base_paged;
+use crate::operators::hash_agg::table::stored_variant;
+use crate::operators::hash_agg::table::stored_view_bytes;
+use crate::operators::row_layout::PagedRowGeometry;
+pub(super) use crate::operators::row_layout::RowColKind as RowKeyKind;
+use crate::operators::row_layout::read_bit as is_null_bit;
+use crate::operators::row_layout::read_fixed_word;
+use crate::operators::row_layout::read_string_view_at as read_view;
+use crate::operators::row_layout::set_bit as set_null_bit;
+use crate::operators::row_layout::write_fixed_word;
+use crate::operators::row_layout::write_string_view_at as write_view;
 
-/// Target row-slot page size (64 KiB) so active pages stay L1/L2 friendly without full-table
-/// reallocation copies.
-pub(super) const ROW_PAGE_BYTES: usize = 64 * 1024;
 /// Target companion variable-length arena page size (64 KiB).
 pub(super) const VAR_PAGE_BYTES: usize = 64 * 1024;
-
-const _: () = assert!(size_of::<StringView>() == 16);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RowKeyKind {
-    Null,
-    Boolean,
-    Int8,
-    Int16,
-    Int32,
-    Int64,
-    UInt8,
-    UInt16,
-    UInt32,
-    UInt64,
-    Float32,
-    Float64,
-    Date32,
-    TimestampMicros,
-    Decimal128 { precision: u8, scale: i8 },
-    Utf8,
-    Binary,
-    Variant,
-}
-
-impl RowKeyKind {
-    fn from_data_type(dt: &DataType) -> Self {
-        match dt {
-            DataType::Null => Self::Null,
-            DataType::Boolean => Self::Boolean,
-            DataType::Int8 => Self::Int8,
-            DataType::Int16 => Self::Int16,
-            DataType::Int32 => Self::Int32,
-            DataType::Int64 => Self::Int64,
-            DataType::UInt8 => Self::UInt8,
-            DataType::UInt16 => Self::UInt16,
-            DataType::UInt32 => Self::UInt32,
-            DataType::UInt64 => Self::UInt64,
-            DataType::Float32 => Self::Float32,
-            DataType::Float64 => Self::Float64,
-            DataType::Date32 => Self::Date32,
-            DataType::TimestampMicros => Self::TimestampMicros,
-            DataType::Decimal(precision, scale) => Self::Decimal128 {
-                precision: *precision,
-                scale: *scale,
-            },
-            DataType::Utf8 => Self::Utf8,
-            DataType::Binary => Self::Binary,
-            DataType::Variant => Self::Variant,
-            _ => unreachable!("unsupported DataType: {dt:?}"),
-        }
-    }
-
-    #[inline]
-    fn is_var(self) -> bool {
-        matches!(self, Self::Utf8 | Self::Binary | Self::Variant)
-    }
-
-    #[inline]
-    fn slot_width(self) -> usize {
-        match self {
-            Self::Null => 0,
-            Self::Boolean | Self::Int8 | Self::UInt8 => 1,
-            Self::Int16 | Self::UInt16 => 2,
-            Self::Int32 | Self::UInt32 | Self::Float32 | Self::Date32 => 4,
-            Self::Int64 | Self::UInt64 | Self::Float64 | Self::TimestampMicros => 8,
-            Self::Decimal128 { .. } | Self::Utf8 | Self::Binary | Self::Variant => 16,
-        }
-    }
-}
 
 #[derive(Clone, Debug)]
 pub(super) struct RowTupleLayout {
@@ -132,22 +92,14 @@ impl RowTupleLayout {
         let mut offset = null_bytes;
         for &i in &fixed_cols {
             col_offsets[i] = offset;
-            offset += kinds[i].slot_width();
+            offset += kinds[i].slot_width(16);
         }
         let var_start = offset;
         for &i in &var_cols {
             col_offsets[i] = offset;
-            offset += kinds[i].slot_width();
+            offset += kinds[i].slot_width(16);
         }
-        let row_width = offset.max(1);
-        let raw_rows = (ROW_PAGE_BYTES / row_width).clamp(64, 4096);
-        let rows_per_page = if raw_rows.is_power_of_two() {
-            raw_rows
-        } else {
-            (raw_rows.next_power_of_two() >> 1).max(64)
-        };
-        let page_shift = rows_per_page.trailing_zeros();
-        let page_mask = rows_per_page - 1;
+        let geom = PagedRowGeometry::compute(offset, true);
         let has_var_cols = !var_cols.is_empty();
         Self {
             kinds,
@@ -155,89 +107,11 @@ impl RowTupleLayout {
             fixed_cols,
             var_cols,
             var_start,
-            row_width,
-            rows_per_page,
-            page_shift,
-            page_mask,
+            row_width: geom.row_width,
+            rows_per_page: geom.rows_per_page,
+            page_shift: geom.page_shift,
+            page_mask: geom.page_mask,
             has_var_cols,
-        }
-    }
-}
-
-#[inline(always)]
-fn read_view(slot: &[u8], off: usize) -> StringView {
-    debug_assert!(off + 16 <= slot.len());
-    // SAFETY: `StringView` is `#[repr(C)]`, 16 bytes, `Copy`, and bounds are asserted above.
-    unsafe { std::ptr::read_unaligned(slot.as_ptr().add(off).cast::<StringView>()) }
-}
-
-#[inline(always)]
-fn write_view(slot: &mut [u8], off: usize, view: StringView) {
-    debug_assert!(off + 16 <= slot.len());
-    // SAFETY: `StringView` is `#[repr(C)]`, 16 bytes, `Copy`, and bounds are asserted above.
-    unsafe { std::ptr::write_unaligned(slot.as_mut_ptr().add(off).cast::<StringView>(), view) };
-}
-
-#[inline(always)]
-fn is_null_bit(slot: &[u8], col: usize) -> bool {
-    (slot[col >> 3] & (1u8 << (col & 7))) != 0
-}
-
-#[inline(always)]
-fn set_null_bit(slot: &mut [u8], col: usize) {
-    slot[col >> 3] |= 1u8 << (col & 7);
-}
-
-#[inline(always)]
-fn read_fixed_word(slot: &[u8], off: usize, kind: RowKeyKind) -> u128 {
-    match kind {
-        RowKeyKind::Null => 0,
-        RowKeyKind::Boolean | RowKeyKind::Int8 | RowKeyKind::UInt8 => u128::from(slot[off]),
-        RowKeyKind::Int16 | RowKeyKind::UInt16 => {
-            u128::from(u16::from_le_bytes(slot[off..off + 2].try_into().unwrap()))
-        }
-        RowKeyKind::Int32 | RowKeyKind::UInt32 | RowKeyKind::Float32 | RowKeyKind::Date32 => {
-            u128::from(u32::from_le_bytes(slot[off..off + 4].try_into().unwrap()))
-        }
-        RowKeyKind::Int64
-        | RowKeyKind::UInt64
-        | RowKeyKind::Float64
-        | RowKeyKind::TimestampMicros => {
-            u128::from(u64::from_le_bytes(slot[off..off + 8].try_into().unwrap()))
-        }
-        RowKeyKind::Decimal128 { .. } => {
-            u128::from_le_bytes(slot[off..off + 16].try_into().unwrap())
-        }
-        RowKeyKind::Utf8 | RowKeyKind::Binary | RowKeyKind::Variant => {
-            unreachable!("variable-length key has no fixed word")
-        }
-    }
-}
-
-#[inline(always)]
-fn write_fixed_word(slot: &mut [u8], off: usize, kind: RowKeyKind, value: u128) {
-    match kind {
-        RowKeyKind::Null => {}
-        RowKeyKind::Boolean | RowKeyKind::Int8 | RowKeyKind::UInt8 => {
-            slot[off] = value as u8;
-        }
-        RowKeyKind::Int16 | RowKeyKind::UInt16 => {
-            slot[off..off + 2].copy_from_slice(&(value as u16).to_le_bytes());
-        }
-        RowKeyKind::Int32 | RowKeyKind::UInt32 | RowKeyKind::Float32 | RowKeyKind::Date32 => {
-            slot[off..off + 4].copy_from_slice(&(value as u32).to_le_bytes());
-        }
-        RowKeyKind::Int64
-        | RowKeyKind::UInt64
-        | RowKeyKind::Float64
-        | RowKeyKind::TimestampMicros => {
-            slot[off..off + 8].copy_from_slice(&(value as u64).to_le_bytes());
-        }
-        RowKeyKind::Decimal128 { .. } => {
-            slot[off..off + 16].copy_from_slice(&value.to_le_bytes());
-        }
-        RowKeyKind::Utf8 | RowKeyKind::Binary | RowKeyKind::Variant => {
-            unreachable!("variable-length key has no fixed word")
         }
     }
 }

@@ -655,7 +655,7 @@ mod merge_budget_tests {
                 .unwrap();
         }
         assert_eq!(runtime.files_created(), 1);
-        assert!(state.deferred.is_some());
+        assert!(state.defer.is_active());
         assert_eq!(pool.reserved_bytes(), producer.bytes());
         drop(producer);
         let rows = finish_sort_states(

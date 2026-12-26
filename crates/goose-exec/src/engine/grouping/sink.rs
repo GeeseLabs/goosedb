@@ -24,6 +24,8 @@ use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
+use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::Ingest;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
 use crate::spill_arbiter::SpillConsumer;
 use crate::spill_arbiter::SpillRegistration;
@@ -56,8 +58,6 @@ impl AggregateDriver {
         batch: &RowVector,
         record_input: bool,
     ) -> exn::Result<(), ExecError> {
-        use crate::operators::hash_agg::HashAggMode;
-        use crate::operators::hash_agg::Ingest;
         let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
         if let Ingest::Denied(error) = self.exec.try_ingest_batch(
             state,

@@ -131,101 +131,20 @@ pub fn cmp_value(l: &ScalarValue, r: &ScalarValue) -> Option<Ordering> {
 /// Assumes callers have already verified both cells are non-null.
 #[inline]
 fn cmp_vector_cell(a: &Vector, ra: usize, b: &Vector, rb: usize) -> Option<Ordering> {
-    if let (Vector::Flat(fa), Vector::Flat(fb)) = (a, b) {
-        match (fa, fb) {
-            (FlatVector::Boolean { values: va, .. }, FlatVector::Boolean { values: vb, .. }) => {
-                return Some(va.is_set(ra).cmp(&vb.is_set(rb)));
-            }
-            (FlatVector::Int8 { values: va, .. }, FlatVector::Int8 { values: vb, .. }) => {
-                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
-            }
-            (FlatVector::Int16 { values: va, .. }, FlatVector::Int16 { values: vb, .. }) => {
-                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
-            }
-            (FlatVector::Int32 { values: va, .. }, FlatVector::Int32 { values: vb, .. })
-            | (FlatVector::Date32 { values: va, .. }, FlatVector::Date32 { values: vb, .. }) => {
-                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
-            }
-            (FlatVector::Int64 { values: va, .. }, FlatVector::Int64 { values: vb, .. })
-            | (
-                FlatVector::TimestampMicros { values: va, .. },
-                FlatVector::TimestampMicros { values: vb, .. },
-            ) => {
-                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
-            }
-            (FlatVector::UInt8 { values: va, .. }, FlatVector::UInt8 { values: vb, .. }) => {
-                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
-            }
-            (FlatVector::UInt16 { values: va, .. }, FlatVector::UInt16 { values: vb, .. }) => {
-                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
-            }
-            (FlatVector::UInt32 { values: va, .. }, FlatVector::UInt32 { values: vb, .. }) => {
-                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
-            }
-            (FlatVector::UInt64 { values: va, .. }, FlatVector::UInt64 { values: vb, .. }) => {
-                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
-            }
+    if let (Vector::Flat(fa), Vector::Flat(fb)) = (a, b)
+        && std::mem::discriminant(fa) == std::mem::discriminant(fb)
+    {
+        return match (fa, fb) {
             (FlatVector::Float32 { values: va, .. }, FlatVector::Float32 { values: vb, .. }) => {
-                return ScalarValue::Float32(va.as_slice()[ra])
-                    .sql_partial_cmp(&ScalarValue::Float32(vb.as_slice()[rb]));
+                ScalarValue::Float32(va.as_slice()[ra])
+                    .sql_partial_cmp(&ScalarValue::Float32(vb.as_slice()[rb]))
             }
             (FlatVector::Float64 { values: va, .. }, FlatVector::Float64 { values: vb, .. }) => {
-                return ScalarValue::Float64(va.as_slice()[ra])
-                    .sql_partial_cmp(&ScalarValue::Float64(vb.as_slice()[rb]));
+                ScalarValue::Float64(va.as_slice()[ra])
+                    .sql_partial_cmp(&ScalarValue::Float64(vb.as_slice()[rb]))
             }
-            (
-                FlatVector::Decimal128 {
-                    values: va,
-                    scale: sa,
-                    ..
-                },
-                FlatVector::Decimal128 {
-                    values: vb,
-                    scale: sb,
-                    ..
-                },
-            ) if sa == sb => {
-                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
-            }
-            (
-                FlatVector::Utf8 {
-                    views: va,
-                    buffers: bufs_a,
-                    ..
-                },
-                FlatVector::Utf8 {
-                    views: vb,
-                    buffers: bufs_b,
-                    ..
-                },
-            ) => {
-                return Some(
-                    va.as_slice()[ra]
-                        .as_str(bufs_a)
-                        .cmp(vb.as_slice()[rb].as_str(bufs_b)),
-                );
-            }
-            (
-                FlatVector::Binary {
-                    views: va,
-                    buffers: bufs_a,
-                    ..
-                },
-                FlatVector::Binary {
-                    views: vb,
-                    buffers: bufs_b,
-                    ..
-                },
-            ) => {
-                return Some(
-                    va.as_slice()[ra]
-                        .0
-                        .as_bytes(bufs_a)
-                        .cmp(vb.as_slice()[rb].0.as_bytes(bufs_b)),
-                );
-            }
-            _ => {}
-        }
+            _ => Some(crate::operators::ordering::cmp_flat_nonnull(fa, ra, fb, rb)),
+        };
     }
     cmp_value(&a.get_scalar(ra), &b.get_scalar(rb))
 }

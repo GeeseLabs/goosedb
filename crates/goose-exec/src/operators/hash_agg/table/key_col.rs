@@ -14,8 +14,6 @@
 
 //! Columnar key readers and zero-copy stored key columns for multi-column hash aggregation.
 
-use super::*;
-
 // ============================================================================
 // Multi-Column Zero-Copy Columnar Key Columns
 // ============================================================================
@@ -66,6 +64,35 @@ macro_rules! narrow_keys {
     }};
 }
 pub(crate) use narrow_keys;
+
+use crate::operators::hash_agg::Arc;
+use crate::operators::hash_agg::Bitmap;
+use crate::operators::hash_agg::ColumnarAccs;
+use crate::operators::hash_agg::DataType;
+use crate::operators::hash_agg::FlatVector;
+use crate::operators::hash_agg::MutableBuffer;
+use crate::operators::hash_agg::ScalarValue;
+use crate::operators::hash_agg::Vector;
+use crate::operators::hash_agg::canonical_f32_bits;
+use crate::operators::hash_agg::canonical_f64_bits;
+use crate::operators::hash_agg::probe;
+use crate::operators::hash_agg::table::AggHashTable;
+use crate::operators::hash_agg::table::AlignedBuffer;
+use crate::operators::hash_agg::table::BinaryView;
+use crate::operators::hash_agg::table::SharedSlabs;
+use crate::operators::hash_agg::table::StringArena;
+use crate::operators::hash_agg::table::StringBuffer;
+use crate::operators::hash_agg::table::StringView;
+use crate::operators::hash_agg::table::VariantRef;
+use crate::operators::hash_agg::table::VariantSlice;
+use crate::operators::hash_agg::table::VariantVectorBuilder;
+use crate::operators::hash_agg::table::build_nulls_from_u8;
+use crate::operators::hash_agg::table::push_null_flag;
+use crate::operators::hash_agg::table::rebase;
+use crate::operators::hash_agg::table::store_str_bytes;
+use crate::operators::hash_agg::table::store_str_view_with_base;
+use crate::operators::hash_agg::table::stored_variant;
+use crate::operators::hash_agg::table::stored_view_bytes;
 
 pub(in super::super) fn integer_bits(flat: &FlatVector, row: usize) -> u64 {
     narrow_keys!(flat, |bits, _valid| bits(row))
@@ -608,7 +635,7 @@ pub trait GroupKeyStore: Send + Sync + Sized {
     // reconstruct it from the stored value when merging or resizing the table.
     const CACHE_HASH: bool = true;
     const TAG_SLOTS: bool = false;
-    /// Derive the probe start and slot tag from [`slot_hash`], so keys sharing
+    /// Derive the probe start and slot tag from `slot_hash`, so keys sharing
     /// exchange-bucket low bits or radix-partition high bits still spread out.
     const MIX_SLOTS: bool = true;
     /// Verify a hash match while counting new groups before a slot replacement.

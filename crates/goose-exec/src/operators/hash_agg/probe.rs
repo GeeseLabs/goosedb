@@ -16,8 +16,16 @@
 //! once per column per block, then recheck misses against the current table so
 //! duplicates first inserted within this block see their group.
 
-use super::*;
-
+use super::table;
+use crate::operators::hash_agg::Arc;
+use crate::operators::hash_agg::GenericAggTable;
+use crate::operators::hash_agg::Vector;
+use crate::operators::hash_agg::canonical_f32_bits;
+use crate::operators::hash_agg::canonical_f64_bits;
+use crate::operators::hash_agg::table::KeyColReader;
+use crate::operators::hash_agg::table::ResolvedKeyVec;
+use crate::operators::hash_agg::table::StoredKeyCol;
+use crate::operators::hash_agg::table::eq_stored_str_view;
 pub fn batch(
     table: &mut GenericAggTable,
     readers: &[KeyColReader<'_>],

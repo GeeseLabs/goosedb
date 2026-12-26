@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::sync::Barrier;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -21,27 +20,22 @@ use std::time::Duration;
 
 use goose_exec::ExecutionConfig;
 use goose_exec::MemoryPool;
-use goose_exec::distributed::DistributedError;
 use goose_exec::distributed::WorkerNode;
-use goose_exec::distributed::event_dag::DEFAULT_EVENT_DAG_CONCURRENCY;
-use goose_exec::distributed::event_dag::EventDagExecutor;
-use goose_exec::distributed::event_dag::EventDagNode;
 use goose_exec::distributed::partition_store::ExchangeDirectory;
 use goose_exec::distributed::protocol::RpcLane;
 use goose_exec::distributed::protocol::WireMessage;
 use goose_exec::distributed::pull_stream::PullShuffleConfig;
+use goose_exec::distributed::result_stream::ResultPartitionPager;
 use goose_exec::distributed::transport::DataLaneShuffleFetcher;
 use goose_exec::distributed::work_lease::ControlLaneWorkLeaseFetcher;
 use goose_exec::distributed::work_lease::DynamicWorkLeaseClient;
 use goose_exec::distributed::work_lease::LeaseConfig;
 use goose_exec::distributed::work_lease::LeaseGrant;
-use goose_exec::distributed::work_lease::ResultPartitionPager;
 use goose_exec::distributed::work_lease::STATIC_LEASE_THRESHOLD;
 use goose_exec::distributed::work_lease::WorkLeaseFetcher;
 use goose_exec::distributed::work_lease::WorkLeaseQueue;
 use goose_exec::distributed::work_lease::WorkLeaseServer;
 use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -353,130 +347,4 @@ fn result_partition_pager_streams_large_select_without_full_buffering() {
 
     w0.stop();
     w1.stop();
-}
-
-#[test]
-fn event_dag_lineage_free_parallelism_dependencies_and_fail_fast() {
-    let executor = EventDagExecutor::new(DEFAULT_EVENT_DAG_CONCURRENCY);
-
-    // 1. Six lineage-free heavy branches feeding one final join stage (node 6) must run
-    //    concurrently without artificial low-core max_heavy throttling.
-    let barrier = Arc::new(Barrier::new(6));
-    let completed = Arc::new(Mutex::new(Vec::<usize>::new()));
-    let mut nodes: Vec<EventDagNode<&'static str>> = (0..6)
-        .map(|_| EventDagNode {
-            deps: Vec::new(),
-            is_lightweight: false,
-            est_bytes: 100 << 20,
-            payload: "heavy_branch",
-        })
-        .collect();
-    nodes.push(EventDagNode {
-        deps: vec![0, 1, 2, 3, 4, 5],
-        is_lightweight: false,
-        est_bytes: 10 << 20,
-        payload: "root_join",
-    });
-
-    let barrier_ref = Arc::clone(&barrier);
-    let completed_ref = Arc::clone(&completed);
-    let (outputs, stats) = executor
-        .run(
-            nodes,
-            Arc::new(move |idx, label| {
-                if idx < 6 {
-                    // Only succeeds if all 6 heavy stages are truly executing simultaneously!
-                    barrier_ref.wait();
-                } else {
-                    // Dependencies must all have completed before node 6 launches.
-                    let done = completed_ref.lock();
-                    for parent in 0..6 {
-                        assert!(done.contains(&parent));
-                    }
-                }
-                completed_ref.lock().push(idx);
-                Ok(format!("{idx}:{label}"))
-            }),
-            Arc::new(|| {}),
-        )
-        .unwrap();
-    assert_eq!(outputs.len(), 7);
-    assert_eq!(outputs[6], "6:root_join");
-    assert_eq!(stats.stages_executed, 7);
-    assert!(
-        stats.peak_concurrent_stages >= 6,
-        "expected >= 6 lineage-free stages in parallel, got {}",
-        stats.peak_concurrent_stages
-    );
-    assert!(!stats.aborted_early);
-
-    // 2. Fail-fast cancellation triggers `on_first_failure` once and unblocks siblings.
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let abort_calls = Arc::new(AtomicUsize::new(0));
-    let cancel_ref = Arc::clone(&cancel_flag);
-    let abort_calls_ref = Arc::clone(&abort_calls);
-    let fail_nodes = vec![
-        EventDagNode {
-            deps: Vec::new(),
-            is_lightweight: true,
-            est_bytes: 1,
-            payload: true,
-        },
-        EventDagNode {
-            deps: Vec::new(),
-            is_lightweight: false,
-            est_bytes: 100,
-            payload: false,
-        },
-        EventDagNode {
-            deps: vec![0, 1],
-            is_lightweight: false,
-            est_bytes: 100,
-            payload: false,
-        },
-    ];
-    let err = executor
-        .run(
-            fail_nodes,
-            Arc::new(move |idx, should_fail| {
-                if should_fail {
-                    return Err::<(), DistributedError>(DistributedError::internal(format!(
-                        "stage {idx} failed"
-                    )));
-                }
-                while !cancel_ref.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(DistributedError::cancelled("sibling cancelled"))
-            }),
-            Arc::new(move || {
-                abort_calls_ref.fetch_add(1, Ordering::AcqRel);
-                cancel_flag.store(true, Ordering::Release);
-            }),
-        )
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::Internal);
-    assert!(err.message.contains("stage 0 failed"));
-    assert_eq!(abort_calls.load(Ordering::Acquire), 1);
-
-    // 3. Cycle rejection before any execution.
-    let cyclic = vec![
-        EventDagNode {
-            deps: vec![1],
-            is_lightweight: false,
-            est_bytes: 0,
-            payload: (),
-        },
-        EventDagNode {
-            deps: vec![0],
-            is_lightweight: false,
-            est_bytes: 0,
-            payload: (),
-        },
-    ];
-    let cyc_err = executor
-        .run(cyclic, Arc::new(|_, _| Ok(())), Arc::new(|| {}))
-        .unwrap_err();
-    assert_eq!(cyc_err.code, ErrorCode::Internal);
-    assert!(cyc_err.message.contains("Cycle"));
 }

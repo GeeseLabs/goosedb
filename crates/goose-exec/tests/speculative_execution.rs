@@ -596,14 +596,14 @@ fn backup_replaces_stalled_root_fragment_for_collected_and_streamed_rows() {
         Ok(())
     });
     let (rows, profile) = Coordinator::default()
-        .execute_plan_with_output(
+        .execute_plan_with_options(
             &scan(),
             &config,
             &catalog(),
-            None,
-            None,
-            None,
-            Some(&output),
+            goose_exec::distributed::cluster::ExecuteOptions {
+                output: Some(&output),
+                ..Default::default()
+            },
         )
         .unwrap();
     assert!(rows.is_empty());

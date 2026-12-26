@@ -20,6 +20,9 @@ use std::hash::DefaultHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 
@@ -426,4 +429,90 @@ pub(crate) fn observe_store(
     store
         .with_request_observer(observer)
         .unwrap_or_else(|| store.clone())
+}
+
+/// Process-wide atomic telemetry for the three-tier shuffle reservoir and deferred cleanup queue,
+/// exposed on `/metrics`.
+#[derive(Debug, Default)]
+pub struct ShuffleReservoirMetrics {
+    pub mem_bytes: AtomicUsize,
+    pub inflight_local_slots: AtomicUsize,
+    pub inflight_s3_slots: AtomicUsize,
+    pub local_spill_bytes_total: AtomicU64,
+    pub s3_overflow_bytes_total: AtomicU64,
+    pub s3_overflow_blocks_total: AtomicU64,
+    pub gate_opens_total: AtomicU64,
+    pub backpressure_waits_total: AtomicU64,
+    pub pending_cleanup_jobs: AtomicUsize,
+    pub reconciled_cleanups_total: AtomicU64,
+    pub coalesce_retries_total: AtomicU64,
+}
+
+/// Point-in-time snapshot of [`ShuffleReservoirMetrics`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShuffleReservoirMetricsSnapshot {
+    pub mem_bytes: usize,
+    pub inflight_local_slots: usize,
+    pub inflight_s3_slots: usize,
+    pub local_spill_bytes_total: u64,
+    pub s3_overflow_bytes_total: u64,
+    pub s3_overflow_blocks_total: u64,
+    pub gate_opens_total: u64,
+    pub backpressure_waits_total: u64,
+    pub pending_cleanup_jobs: usize,
+    pub reconciled_cleanups_total: u64,
+    pub coalesce_retries_total: u64,
+}
+
+impl ShuffleReservoirMetricsSnapshot {
+    /// Accumulates another host/worker snapshot into this cluster aggregate.
+    pub fn merge_add(&mut self, other: &Self) {
+        self.mem_bytes = self.mem_bytes.saturating_add(other.mem_bytes);
+        self.inflight_local_slots = self
+            .inflight_local_slots
+            .saturating_add(other.inflight_local_slots);
+        self.inflight_s3_slots = self
+            .inflight_s3_slots
+            .saturating_add(other.inflight_s3_slots);
+        self.local_spill_bytes_total = self
+            .local_spill_bytes_total
+            .saturating_add(other.local_spill_bytes_total);
+        self.s3_overflow_bytes_total = self
+            .s3_overflow_bytes_total
+            .saturating_add(other.s3_overflow_bytes_total);
+        self.s3_overflow_blocks_total = self
+            .s3_overflow_blocks_total
+            .saturating_add(other.s3_overflow_blocks_total);
+        self.gate_opens_total = self.gate_opens_total.saturating_add(other.gate_opens_total);
+        self.backpressure_waits_total = self
+            .backpressure_waits_total
+            .saturating_add(other.backpressure_waits_total);
+        self.pending_cleanup_jobs = self
+            .pending_cleanup_jobs
+            .saturating_add(other.pending_cleanup_jobs);
+        self.reconciled_cleanups_total = self
+            .reconciled_cleanups_total
+            .saturating_add(other.reconciled_cleanups_total);
+        self.coalesce_retries_total = self
+            .coalesce_retries_total
+            .saturating_add(other.coalesce_retries_total);
+    }
+}
+
+impl ShuffleReservoirMetrics {
+    pub fn snapshot(&self) -> ShuffleReservoirMetricsSnapshot {
+        ShuffleReservoirMetricsSnapshot {
+            mem_bytes: self.mem_bytes.load(Ordering::Relaxed),
+            inflight_local_slots: self.inflight_local_slots.load(Ordering::Relaxed),
+            inflight_s3_slots: self.inflight_s3_slots.load(Ordering::Relaxed),
+            local_spill_bytes_total: self.local_spill_bytes_total.load(Ordering::Relaxed),
+            s3_overflow_bytes_total: self.s3_overflow_bytes_total.load(Ordering::Relaxed),
+            s3_overflow_blocks_total: self.s3_overflow_blocks_total.load(Ordering::Relaxed),
+            gate_opens_total: self.gate_opens_total.load(Ordering::Relaxed),
+            backpressure_waits_total: self.backpressure_waits_total.load(Ordering::Relaxed),
+            pending_cleanup_jobs: self.pending_cleanup_jobs.load(Ordering::Relaxed),
+            reconciled_cleanups_total: self.reconciled_cleanups_total.load(Ordering::Relaxed),
+            coalesce_retries_total: self.coalesce_retries_total.load(Ordering::Relaxed),
+        }
+    }
 }

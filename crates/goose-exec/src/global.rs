@@ -21,11 +21,11 @@ use std::sync::atomic::Ordering;
 use goose_ir::GlobalContext;
 use parking_lot::Mutex;
 
-use crate::distributed::shuffle_reservoir::ShuffleReservoirMetrics;
-use crate::distributed::shuffle_reservoir::ShuffleReservoirMetricsSnapshot;
 use crate::distributed::stage_sessions::StageSessions;
 use crate::distributed::transport::ConnectionPool;
 use crate::metrics::SpeculationCounters;
+use crate::metrics::shuffle::ShuffleReservoirMetrics;
+use crate::metrics::shuffle::ShuffleReservoirMetricsSnapshot;
 use crate::pool::MorselThreadPool;
 
 pub(crate) type PullPrefetchTask = Box<dyn FnOnce(bool) + Send>;

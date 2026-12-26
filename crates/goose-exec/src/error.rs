@@ -24,8 +24,6 @@ use goose_vector::IoError;
 use goose_vector::VectorError;
 use goose_vector::report_from_exn_frame;
 
-use crate::distributed::DistributedError;
-
 /// Structured query execution and physical-planning error carrying a typed `ErrorCode`
 /// and optional structured `ErrorReport` (origin context + bounded cause chain).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +91,10 @@ impl ExecError {
         Self::new(ErrorCode::MemoryLimitExceeded, message)
     }
 
+    pub fn memory_limit(message: impl Into<String>) -> Self {
+        Self::memory_limit_exceeded(message)
+    }
+
     pub fn transport(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Transport, message)
     }
@@ -126,29 +128,36 @@ impl ExecError {
         err.raise(Self::new(code, message).with_report(report))
     }
 
-    pub fn from_distributed(err: Exn<DistributedError>) -> Exn<Self> {
-        let code = err.code;
-        let message = err.message.clone();
-        let report = err
-            .report
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| report_from_exn_frame(code, message.clone(), err.frame()));
-        err.raise(Self::new(code, message).with_report(report))
+    pub fn from_exec_exn(err: &Exn<Self>) -> Self {
+        let report =
+            err.report.as_deref().cloned().unwrap_or_else(|| {
+                report_from_exn_frame(err.code, err.message.clone(), err.frame())
+            });
+        Self::new(err.code, err.message.clone()).with_report(report)
+    }
+
+    pub fn from_io_value(err: &IoError) -> Self {
+        Self::new(err.code, err.message.clone())
+    }
+
+    pub fn from_io_exn(err: &Exn<IoError>) -> Self {
+        let report = report_from_exn_frame(err.code, err.message.clone(), err.frame());
+        Self::new(err.code, err.message.clone()).with_report(report)
+    }
+
+    pub fn from_vector_value(err: &VectorError) -> Self {
+        Self::new(err.code, err.message.clone())
+    }
+
+    pub fn from_vector_exn(err: &Exn<VectorError>) -> Self {
+        let report = report_from_exn_frame(err.code, err.message.clone(), err.frame());
+        Self::new(err.code, err.message.clone()).with_report(report)
     }
 }
 
 impl From<IrError> for ExecError {
     fn from(err: IrError) -> Self {
         Self::new(err.code(), err.to_string())
-    }
-}
-
-impl From<DistributedError> for ExecError {
-    fn from(err: DistributedError) -> Self {
-        let mut out = Self::new(err.code, err.message);
-        out.report = err.report;
-        out
     }
 }
 

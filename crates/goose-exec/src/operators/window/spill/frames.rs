@@ -17,13 +17,25 @@
 use std::collections::VecDeque;
 
 use super::extrema::ExtremaQueue;
-use super::*;
+use crate::ExecError;
+use crate::MemoryReservation;
 use crate::operators::hash_agg::moments::Moments;
+use crate::operators::window::Ordering;
+use crate::operators::window::RowVector;
+use crate::operators::window::ScalarValue;
+use crate::operators::window::WindowExpr;
+use crate::operators::window::WindowFunc;
+use crate::operators::window::WindowStage;
 use crate::operators::window::frames::FrameBounds;
 use crate::operators::window::frames::OffsetTarget;
 use crate::operators::window::frames::SlidingNumericAcc;
 use crate::operators::window::frames::ntile_bucket;
 use crate::operators::window::frames::resolve_offset_target;
+use crate::operators::window::spill::DataType;
+use crate::operators::window::spill::ordered::ValueCursor;
+use crate::operators::window::spill::ordered::scalar_bytes;
+use crate::operators::window::spill::runs::IndexedRun;
+use crate::operators::window::spill::runs::WindowPrograms;
 
 /// Amortized `O(1)` dual-stack associative queue over centered [`Moments`] for spilled sliding
 /// window frames (`STDDEV`/`VARIANCE`/`SKEWNESS`/`KURTOSIS`). Falls back to linear rescan only

@@ -81,18 +81,21 @@ fn pooled(
     let schema = batches[0].schema.clone();
     let metrics = OperatorMetrics::new_arc();
     let pool = pool.cloned();
-    HashJoinTable::build_with_input_charge(
+    let fast_paths = goose_exec::FastPathSwitches::default();
+    HashJoinTable::build_with_spec(
         batches,
-        schema,
-        keys,
-        join_type,
-        columns,
-        metrics,
-        drivers,
-        pool,
+        HashJoinBuildSpec {
+            build_schema: schema,
+            build_key_exprs: keys,
+            join_type,
+            right_output_indices: columns,
+            metrics,
+            drivers,
+            memory_pool: pool,
+            null_equals_null: null_safe,
+            fast_paths: &fast_paths,
+        },
         None,
-        null_safe,
-        &goose_exec::FastPathSwitches::default(),
     )
 }
 
@@ -111,18 +114,21 @@ fn charged(
         retained,
     });
     let (metrics, pool) = (OperatorMetrics::new_arc(), Some(pool.clone()));
-    HashJoinTable::build_with_input_charge(
+    let fast_paths = goose_exec::FastPathSwitches::default();
+    HashJoinTable::build_with_spec(
         batches,
-        schema,
-        keys,
-        join_type,
-        columns,
-        metrics,
-        drivers,
-        pool,
+        HashJoinBuildSpec {
+            build_schema: schema,
+            build_key_exprs: keys,
+            join_type,
+            right_output_indices: columns,
+            metrics,
+            drivers,
+            memory_pool: pool,
+            null_equals_null: &[],
+            fast_paths: &fast_paths,
+        },
         charge,
-        &[],
-        &goose_exec::FastPathSwitches::default(),
     )
 }
 
@@ -412,9 +418,11 @@ fn computed_probe_uses_query_headroom_and_optional_filter_can_decline() {
         &batches,
         &key,
         JoinType::LeftSemi,
-        "p",
-        &DataType::Int64,
-        0.1,
+        ExactRfTarget {
+            probe_col_name: "p",
+            probe_col_type: &DataType::Int64,
+            estimated_selectivity: 0.1,
+        },
         &OperatorMetrics::new_arc(),
         &mut charge,
     )
@@ -1075,9 +1083,11 @@ fn exact_join_elision_respects_the_query_filter_budget() {
             std::slice::from_ref(&batch),
             &col("k"),
             JoinType::LeftSemi,
-            "pk",
-            &DataType::Int32,
-            0.5,
+            ExactRfTarget {
+                probe_col_name: "pk",
+                probe_col_type: &DataType::Int32,
+                estimated_selectivity: 0.5,
+            },
             &OperatorMetrics::new_arc(),
             &mut charge,
         )
@@ -1248,7 +1258,16 @@ fn exact_rf_visits_constant_and_dictionary_batches_with_sparse_selection_in_smal
         let int64 = &DataType::Int64;
         let key = col("k");
         HashJoinTable::try_build_reserved_exact_rf(
-            batches, &key, join_type, "k", int64, 0.1, &metrics, charge,
+            batches,
+            &key,
+            join_type,
+            ExactRfTarget {
+                probe_col_name: "k",
+                probe_col_type: int64,
+                estimated_selectivity: 0.1,
+            },
+            &metrics,
+            charge,
         )
         .unwrap()
     };
@@ -1365,9 +1384,11 @@ fn typed_exact_rf_respects_pool_memory_budget() {
             batch,
             &col("k"),
             semi,
-            "k",
-            ty,
-            0.1,
+            ExactRfTarget {
+                probe_col_name: "k",
+                probe_col_type: ty,
+                estimated_selectivity: 0.1,
+            },
             &metrics,
             charge,
         )

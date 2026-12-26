@@ -347,16 +347,21 @@ fn salted_bloom_and_two_level_grace_agree() {
             Arc::new(left.merge(&right))
         };
         let pool = MemoryPool::new(16 << 20);
-        let table = HashJoinTable::build_with_drivers_and_pool(
+        let fast_paths = goose_exec::FastPathSwitches::default();
+        let table = HashJoinTable::build_with_spec(
             vec![build.clone()],
-            right.clone(),
-            &keys(&right),
-            kind,
+            goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+                build_schema: right.clone(),
+                build_key_exprs: &keys(&right),
+                join_type: kind,
+                right_output_indices: None,
+                metrics: OperatorMetrics::new_arc(),
+                drivers: 2,
+                memory_pool: Some(pool.clone()),
+                null_equals_null: &[false, false],
+                fast_paths: &fast_paths,
+            },
             None,
-            OperatorMetrics::new_arc(),
-            2,
-            Some(pool.clone()),
-            &[false, false],
         )
         .unwrap();
         assert!(!table.index.as_ref().unwrap().salted_directory().is_empty());

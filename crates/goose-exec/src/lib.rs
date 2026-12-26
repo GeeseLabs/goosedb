@@ -47,23 +47,23 @@ pub use config::ShuffleMode;
 pub use config::ShuffleWireCompression;
 pub use config::SpeculationConfig;
 pub use config::StageExecutionMode;
+pub use config::WorkerMemoryCeiling;
 pub use distributed::Coordinator;
 pub use distributed::DispatchEvent;
 pub use distributed::DispatchObserver;
 pub use distributed::DistributedError;
 pub use distributed::WorkerNode;
 pub use distributed::WorkerTunnelDispatcher;
-pub use engine::ExchangeBatchStream;
-pub use engine::ExchangeStreamOverride;
 pub use engine::ExecutionContext;
 pub use engine::LocalStreamContext;
 pub use engine::PhysicalPlanStream;
 pub use engine::StreamCancelHandle;
 pub use engine::execute_physical_plan;
 pub use engine::execute_physical_plan_stream;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
 pub use engine::execute_sink_plan;
 pub use engine::sink_summary_to_batch;
-pub use engine::split_batches_for_output;
 pub use error::ExecError;
 pub use global::ExecGlobalContext;
 pub use memory_pool::MemoryPool;

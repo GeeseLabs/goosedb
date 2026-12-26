@@ -39,24 +39,43 @@ use crate::operators::hash_join::membership_budget;
 use crate::pool::MorselThreadPool;
 use crate::spill_buffer::BatchStream;
 
+/// Execution resources shared across probe-side runtime filter construction.
+pub struct RfBuildContext<'a> {
+    pub num_drivers: usize,
+    pub memory_pool: Option<&'a Arc<MemoryPool>>,
+    pub check_cancelled: &'a (dyn Fn() -> exn::Result<(), ExecError> + Sync),
+}
+
+/// Specification for building advisory probe-side membership runtime filters.
+pub(crate) struct ProbeFilterSpec<'a> {
+    pub(crate) keys: &'a [(usize, String)],
+    pub(crate) on: &'a [(Expr, Expr)],
+    pub(crate) left_schema: &'a Schema,
+    pub(crate) right_schema: &'a Schema,
+    pub(crate) base: u64,
+    pub(crate) is_inner: bool,
+}
+
 /// Build advisory membership runtime filters from a materialized left probe stream
 /// to prune the opposite scan before executing the join.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Direct operator helper decoupled from ExecutionContext"
-)]
 pub(crate) fn build_probe_filters(
     probe: &BatchStream,
-    keys: &[(usize, String)],
-    on: &[(Expr, Expr)],
-    left_schema: &Schema,
-    right_schema: &Schema,
-    base: u64,
-    is_inner: bool,
-    num_drivers: usize,
-    memory_pool: Option<&Arc<MemoryPool>>,
-    check_cancelled: &(dyn Fn() -> exn::Result<(), ExecError> + Sync),
+    spec: &ProbeFilterSpec<'_>,
+    ctx: &RfBuildContext<'_>,
 ) -> exn::Result<Vec<RuntimeFilter>, ExecError> {
+    let ProbeFilterSpec {
+        keys,
+        on,
+        left_schema,
+        right_schema,
+        base,
+        is_inner,
+    } = *spec;
+    let RfBuildContext {
+        memory_pool,
+        check_cancelled,
+        ..
+    } = *ctx;
     let n = probe.num_rows();
     let mut filters = Vec::new();
     let mut filter_charge = MemoryReservation::new(memory_pool.cloned(), "RuntimeFilter");
@@ -80,17 +99,9 @@ pub(crate) fn build_probe_filters(
                     && BloomFilter::metadata_key_bytes(n, n) == 0
                     && !probe.has_disk_segments()
             }) {
-                if let Some(rf) = integer_filter(
-                    probe,
-                    slot,
-                    name,
-                    &dt,
-                    budget,
-                    &mut filter_charge,
-                    num_drivers,
-                    memory_pool,
-                    check_cancelled,
-                )? {
+                if let Some(rf) =
+                    integer_filter(probe, slot, name, &dt, budget, &mut filter_charge, ctx)?
+                {
                     filters.push(rf.with_selectivity(selectivity).advisory());
                 }
                 continue;
@@ -114,24 +125,8 @@ pub(crate) fn build_probe_filters(
                     {
                         // Extract only the distinct non-null dictionary entries referenced by
                         // active rows instead of flattening duplicate rows.
-                        let dict_len = dict.values.len();
-                        let mut seen = vec![0u64; dict_len.div_ceil(64)];
-                        let mut used = Vec::new();
-                        let indices = dict.indices.as_slice();
-                        for row in batch.active_indices() {
-                            if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
-                                continue;
-                            }
-                            let code = indices[row] as usize;
-                            if code < dict_len {
-                                let bit = 1u64 << (code & 63);
-                                if (seen[code >> 6] & bit) == 0 {
-                                    seen[code >> 6] |= bit;
-                                    used.push(code as u32);
-                                }
-                            }
-                        }
-                        dict.values.take(&used)
+                        dict.values
+                            .take(&crate::operators::active_dict_codes(dict, &batch))
                     } else {
                         match batch.selection.as_ref() {
                             Some(active) if !active.is_all_selected() => {
@@ -229,10 +224,6 @@ fn visit_batch_integers(batch: &RowVector, slot: usize, mut observe: impl FnMut(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Direct operator helper decoupled from ExecutionContext"
-)]
 pub fn integer_filter(
     probe: &BatchStream,
     slot: usize,
@@ -240,10 +231,13 @@ pub fn integer_filter(
     dt: &DataType,
     budget: usize,
     charge: &mut MemoryReservation,
-    num_drivers: usize,
-    memory_pool: Option<&Arc<MemoryPool>>,
-    check_cancelled: &(dyn Fn() -> exn::Result<(), ExecError> + Sync),
+    ctx: &RfBuildContext<'_>,
 ) -> exn::Result<Option<RuntimeFilter>, ExecError> {
+    let RfBuildContext {
+        num_drivers,
+        memory_pool,
+        check_cancelled,
+    } = *ctx;
     if budget < BloomFilter::estimated_bytes(0) {
         return Ok(None);
     }

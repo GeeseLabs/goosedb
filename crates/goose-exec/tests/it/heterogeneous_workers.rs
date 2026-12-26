@@ -177,7 +177,15 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
     for budget in [None, Some(16 << 20)] {
         let config = config.clone().with_memory_limit_bytes(budget);
         let (tail, profile) = coordinator
-            .execute_plan_with_output(&plan, &config, &catalog, None, None, None, Some(&output))
+            .execute_plan_with_options(
+                &plan,
+                &config,
+                &catalog,
+                goose_exec::distributed::cluster::ExecuteOptions {
+                    output: Some(&output),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert!(tail.is_empty());
         assert!(profile.root.is_some());
@@ -194,7 +202,15 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
             fetch: Some(fetch),
         };
         let (tail, profile) = coordinator
-            .execute_plan_with_output(&limited, &config, &catalog, None, None, None, Some(&output))
+            .execute_plan_with_options(
+                &limited,
+                &config,
+                &catalog,
+                goose_exec::distributed::cluster::ExecuteOptions {
+                    output: Some(&output),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert!(tail.is_empty());
         assert!(profile.root.is_some());

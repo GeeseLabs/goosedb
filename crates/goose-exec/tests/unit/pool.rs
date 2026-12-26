@@ -71,7 +71,7 @@ fn parked_driver_and_running_peer_have_separate_intervals() {
         if driver == 0 && !resumed {
             return QuantumStep::Blocked(
                 true,
-                DriverBlock::ExchangeInput(Some(DriverTicket::new(&signal, signal.generation()))),
+                DriverBlock::exchange_input(Some(DriverTicket::new(&signal, signal.generation()))),
             );
         }
         if driver == 1 {
@@ -259,7 +259,7 @@ fn blocked_driver_releases_its_only_cpu_and_observes_early_or_late_notification(
                     observed.send(()).unwrap();
                     QuantumStep::Blocked(
                         Some(stamp),
-                        DriverBlock::ExchangeInput(Some(DriverTicket::new(&signal, stamp))),
+                        DriverBlock::exchange_input(Some(DriverTicket::new(&signal, stamp))),
                     )
                 });
             });

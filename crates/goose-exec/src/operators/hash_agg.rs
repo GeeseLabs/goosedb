@@ -13,7 +13,8 @@
 // limitations under the License.
 
 pub mod adaptive;
-#[cfg(feature = "bench-internals")]
+mod arg_extrema;
+#[cfg(any(feature = "bench-internals", feature = "test-utils"))]
 pub mod bench_support;
 pub mod count_distinct;
 pub mod exec;
@@ -30,7 +31,6 @@ pub mod probe;
 pub mod rollup;
 mod run_collapse;
 pub mod shared;
-pub(crate) mod shifted_sum;
 pub mod slot;
 pub mod spill;
 pub mod table;
@@ -61,12 +61,12 @@ pub use slot::ColumnarAccs;
 pub use slot::DecimalAverage;
 pub use slot::HashAggMode;
 pub use slot::RollupPruneSpec;
-use slot::*;
+use slot::TypedAccCol;
+use slot::scalar_as_f64;
+use slot::signed_sum_from_parts;
 pub use table::GenericAggTable;
-use table::*;
 
 use crate::expr_eval::eval_expr;
-use crate::metrics::OperatorMetrics;
 
 /// Processes a fully merged batch on its partition's finalization thread. Returning
 /// a batch retains it in partition order; returning None consumes it completely.

@@ -169,6 +169,25 @@ pub(crate) fn is_unfiltered_membership(filter: Option<&Expr>) -> bool {
     )
 }
 
+/// Returns whether two join key column types hash equal values to the same bucket.
+///
+/// `LeftMarkIn` requires exact type equality; other joins treat all integer widths as
+/// mutually hash-compatible and all decimal scales as normalized-hash-compatible.
+#[inline]
+pub(crate) fn join_key_types_hash_compatible(
+    a: &DataType,
+    b: &DataType,
+    join_type: JoinType,
+) -> bool {
+    if join_type == JoinType::LeftMarkIn {
+        a == b
+    } else {
+        a == b
+            || (a.is_integer() && b.is_integer())
+            || matches!((a, b), (DataType::Decimal(..), DataType::Decimal(..)))
+    }
+}
+
 pub(crate) fn can_partition_uncorrelated_mark_in(
     join_type: JoinType,
     on: &[(Expr, Expr)],

@@ -14,8 +14,22 @@
 
 //! Worker RPC dispatch, wire compression resolution, and parallel worker task runners.
 
-use super::*;
-
+use crate::DistributedError;
+use crate::PhysicalPlan;
+use crate::distributed::cluster::Arc;
+use crate::distributed::cluster::HashMap;
+use crate::distributed::cluster::Ordering;
+use crate::distributed::cluster::Partitioning;
+use crate::distributed::cluster::TableSource;
+use crate::distributed::cluster::TcpExecEnv;
+use crate::distributed::cluster::broadcast_job_control;
+use crate::distributed::cluster::coordinator::Mutex;
+use crate::distributed::protocol::ChunkPayload;
+use crate::distributed::protocol::KeyRange;
+use crate::distributed::protocol::OutgoingExchange;
+use crate::distributed::protocol::WireMessage;
+use crate::distributed::transport::send_rpc_typed_in_pool;
+use crate::distributed::transport::spawn_rpc;
 pub(in super::super) fn send_tracked_stage(
     env: &TcpExecEnv<'_>,
     addr: &str,
@@ -50,9 +64,9 @@ pub(in super::super) fn send_tracked_stage(
     let Some(tails) = &env.stages.task_tails else {
         return send_stage_rpc(env, addr, msg);
     };
-    let start_ns = env.stages.task_origin.elapsed().as_nanos() as u64;
+    let start_ns = env.stages.task_origin.elapsed_ns();
     let response = send_stage_rpc(env, addr, msg);
-    let end_ns = env.stages.task_origin.elapsed().as_nanos() as u64;
+    let end_ns = env.stages.task_origin.elapsed_ns();
     let (stage, shard, exchange) = match msg {
         WireMessage::RunStage {
             stage_id,
