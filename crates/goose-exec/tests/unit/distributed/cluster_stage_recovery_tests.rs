@@ -247,17 +247,18 @@ fn auto_root_pair_does_not_restart_after_output() {
     for plan in [root_pair(), interior_pair()] {
         let before = calls.load(Ordering::Relaxed);
         let err = goose_exec::Coordinator::default()
-            .execute_plan_with_output(
+            .execute_plan_with_options(
                 &plan,
                 &config,
                 &Default::default(),
-                None,
-                None,
-                Some(StageMembership {
-                    capacity: 2,
-                    discover: &candidates,
-                }),
-                Some(&output),
+                goose_exec::distributed::cluster::ExecuteOptions {
+                    membership: Some(StageMembership {
+                        capacity: 2,
+                        discover: &candidates,
+                    }),
+                    output: Some(&output),
+                    ..Default::default()
+                },
             )
             .unwrap_err();
         assert_eq!(err.code, goose_ir::ErrorCode::Transport);

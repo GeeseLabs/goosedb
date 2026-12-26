@@ -32,10 +32,10 @@ use std::sync::Arc;
 
 use goose_ir::ScalarValue;
 
-use super::DistributedError;
-use super::protocol::BufReader;
-use super::protocol::BufWriter;
-use super::protocol::KeyRange;
+use super::buf::BufReader;
+use super::buf::BufWriter;
+use super::key_range::KeyRange;
+use crate::distributed::DistributedError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 
@@ -205,8 +205,7 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
             mask: 0,
             is_bloom: false,
             words: Vec::new(),
-            typed_bounds: None,
-            typed_bounds_dropped: false,
+            typed_bounds: crate::distributed::protocol::wire::TypedBounds::Absent,
         };
     }
     let raw_bytes = range.words.len().saturating_mul(8);
@@ -223,7 +222,6 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
             is_bloom: false,
             words: Vec::new(),
             typed_bounds: range.typed_bounds.clone(),
-            typed_bounds_dropped: range.typed_bounds_dropped,
         };
     }
     // `max_words >= 1`, so `prev_power_of_two` is `1 << max_words.ilog2()`.
@@ -240,7 +238,6 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
                 is_bloom: false,
                 words: Vec::new(),
                 typed_bounds: range.typed_bounds.clone(),
-                typed_bounds_dropped: range.typed_bounds_dropped,
             };
         }
         let target_mask = target_words - 1;
@@ -258,7 +255,6 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
                 is_bloom: false,
                 words: Vec::new(),
                 typed_bounds: range.typed_bounds.clone(),
-                typed_bounds_dropped: range.typed_bounds_dropped,
             };
         }
         let cap_mask = cap - 1;
@@ -284,7 +280,6 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
             is_bloom: false,
             words: Vec::new(),
             typed_bounds: range.typed_bounds.clone(),
-            typed_bounds_dropped: range.typed_bounds_dropped,
         };
     }
 
@@ -295,7 +290,6 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
         is_bloom: true,
         words: folded,
         typed_bounds: range.typed_bounds.clone(),
-        typed_bounds_dropped: range.typed_bounds_dropped,
     }
 }
 
@@ -312,12 +306,12 @@ pub fn encode_bounded_key_range(range: &KeyRange, max_bytes: usize, w: &mut BufW
     // Reserve the fixed header (two endpoints, mask, flags, capacity) and
     // length prefix before sizing a typed Bloom. Bounds are optional as a pair.
     let mut bounds = BufWriter { buf: Vec::new() };
-    let typed = range.typed_bounds.is_some() || range.typed_bounds_dropped;
+    let typed = range.typed_bounds.is_tracked();
     let mut budget = max_bytes.min(MAX_RF_WIRE_BYTES);
     if typed {
         const HEADER_BYTES: usize = 3 * 8 + 1 + 4;
         budget = budget.saturating_sub(HEADER_BYTES);
-        if let Some((lo, hi)) = &range.typed_bounds
+        if let Some((lo, hi)) = range.typed_bounds.as_pair()
             && (!write_scalar_bound(lo, &mut bounds)
                 || !write_scalar_bound(hi, &mut bounds)
                 || bounds.buf.len() > budget)
@@ -449,7 +443,7 @@ pub fn decode_bounded_key_range(
             let word_bytes = capacity.saturating_mul(8);
             reservation
                 .try_grow(expected_raw_len.saturating_add(word_bytes))
-                .map_err(|e| DistributedError::from_exec_value(&e))?;
+                .map_err(|e| (*e).clone())?;
             let mut decoded = vec![0u8; expected_raw_len];
             codec
                 .decompress_into(payload, &mut decoded)
@@ -465,7 +459,7 @@ pub fn decode_bounded_key_range(
             }
             reservation
                 .try_grow(capacity.saturating_mul(8))
-                .map_err(|e| DistributedError::from_exec_value(&e))?;
+                .map_err(|e| (*e).clone())?;
             Cow::Borrowed(payload)
         };
 
@@ -493,9 +487,11 @@ pub fn decode_bounded_key_range(
             )
             .into());
         }
-        Some((lo, hi))
+        crate::distributed::protocol::wire::TypedBounds::Active((lo, hi))
+    } else if typed_bounds_dropped {
+        crate::distributed::protocol::wire::TypedBounds::Dropped
     } else {
-        None
+        crate::distributed::protocol::wire::TypedBounds::Absent
     };
 
     Ok((
@@ -506,7 +502,6 @@ pub fn decode_bounded_key_range(
             is_bloom,
             words,
             typed_bounds,
-            typed_bounds_dropped,
         },
         reservation,
     ))

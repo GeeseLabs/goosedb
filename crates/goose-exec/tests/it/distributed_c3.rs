@@ -905,7 +905,15 @@ fn c3_sampled_range_global_sort_mixed_inline_paged_order_tcp() {
         Ok(())
     });
     let (ret_batches, _) = coord
-        .execute_plan_with_output(&plan, &tcp_cfg, &catalog, None, None, None, Some(&output))
+        .execute_plan_with_options(
+            &plan,
+            &tcp_cfg,
+            &catalog,
+            goose_exec::distributed::cluster::ExecuteOptions {
+                output: Some(&output),
+                ..Default::default()
+            },
+        )
         .unwrap();
     assert!(ret_batches.is_empty());
     let streamed_guard = streamed.lock();

@@ -48,18 +48,7 @@ use crate::operators::hash_join::spill::GracePartitionWriters;
 use crate::operators::hash_join::spill::GraceSource;
 use crate::planner::PhysicalPlan;
 use crate::planner::filter_lineage;
-
-fn bare_column_index(expr: &Expr, schema: &Schema) -> Option<usize> {
-    match expr {
-        Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } => schema.resolve_column(*id, qualifier.as_deref(), name),
-        _ => None,
-    }
-}
+use crate::planner::filter_lineage::column_index as bare_column_index;
 
 struct UnwrappedAggSide<'plan> {
     agg_plan: &'plan PhysicalPlan,

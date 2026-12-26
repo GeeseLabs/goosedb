@@ -14,8 +14,14 @@
 
 //! Zero-copy input slab adoption and adaptive tail-page string/variant arena for hash aggregation.
 
-use super::*;
-
+use crate::operators::hash_agg::Arc;
+use crate::operators::hash_agg::table::MAX_ADOPTED_INPUT_GROUPS;
+use crate::operators::hash_agg::table::MAX_ADOPTED_INPUT_SLAB_BYTES;
+use crate::operators::hash_agg::table::SharedSlabs;
+use crate::operators::hash_agg::table::StringBuffer;
+use crate::operators::hash_agg::table::StringView;
+use crate::operators::hash_agg::table::VariantRef;
+use crate::operators::hash_agg::table::Weak;
 pub const MIN_UTF8_PAGE_BYTES: usize = 64 * 1024;
 pub const MAX_UTF8_PAGE_BYTES: usize = 1024 * 1024;
 

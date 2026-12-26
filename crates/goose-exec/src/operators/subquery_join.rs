@@ -14,7 +14,6 @@
 
 //! The final equality of an IN mark is tested inside its correlated domain.
 //! An empty domain, a missing member, and a NULL member have distinct results.
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use goose_ir::Expr;
@@ -55,18 +54,24 @@ pub struct ResidualProjection<'a> {
 impl<'a> ResidualProjection<'a> {
     pub fn new(predicate: &'a Expr, left: &Schema, right: &Schema) -> exn::Result<Self, ExecError> {
         let combined = left.merge(right);
-        let mut keys = HashSet::new();
-        predicate.referenced_ids_in(&combined, &mut keys);
-        let columns = |schema: &Schema| {
-            schema
-                .fields
-                .iter()
-                .enumerate()
-                .filter_map(|(index, field)| keys.contains(&field.column_id()).then_some(index))
-                .collect::<Vec<_>>()
-        };
-        let left_filter_cols = columns(left);
-        let right_filter_cols = columns(right);
+        let mut referenced = vec![false; combined.len()];
+        predicate.any_expr(&mut |node| {
+            if let Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } = node
+                && let Some(idx) = combined.resolve_column(*id, qualifier.as_deref(), name)
+            {
+                referenced[idx] = true;
+            }
+            false
+        });
+        let left_filter_cols: Vec<usize> = (0..left.len()).filter(|&i| referenced[i]).collect();
+        let right_filter_cols: Vec<usize> = (0..right.len())
+            .filter(|&i| referenced[left.len() + i])
+            .collect();
         let positions = left_filter_cols
             .iter()
             .copied()
@@ -83,6 +88,35 @@ impl<'a> ResidualProjection<'a> {
             right_filter_cols,
             fallible,
         })
+    }
+
+    pub(crate) fn eval_pairs(
+        &self,
+        left: &RowVector,
+        right: &RowVector,
+        l_indices: &[u32],
+        r_indices: &[u32],
+    ) -> exn::Result<goose_vector::SelectivityVector, ExecError> {
+        let columns = self
+            .left_filter_cols
+            .iter()
+            .map(|&column| left.column(column).take(l_indices))
+            .chain(
+                self.right_filter_cols
+                    .iter()
+                    .map(|&column| right.column(column).take(r_indices)),
+            )
+            .collect();
+        let pairs = RowVector::new_with_rows(Arc::clone(&self.schema), columns, l_indices.len())
+            .map_err(ExecError::from_vector)?;
+        match self
+            .compiled
+            .as_ref()
+            .and_then(|program| program.try_eval_filter_trusted(&pairs, None))
+        {
+            Some(result) => result,
+            None => eval_filter(self.predicate, &pairs),
+        }
     }
 }
 
@@ -139,27 +173,7 @@ impl Candidates<'_> {
     ) -> exn::Result<bool, ExecError> {
         self.repeated.resize(self.rows.len(), left_row as u32);
         self.repeated.fill(left_row as u32);
-        let columns = projection
-            .left_filter_cols
-            .iter()
-            .map(|&column| self.left.column(column).take(&self.repeated))
-            .chain(
-                projection
-                    .right_filter_cols
-                    .iter()
-                    .map(|&column| self.right.column(column).take(&self.rows)),
-            )
-            .collect();
-        let pairs = RowVector::new_with_rows(projection.schema.clone(), columns, self.rows.len())
-            .map_err(ExecError::from_vector)?;
-        let selected = match projection
-            .compiled
-            .as_ref()
-            .and_then(|program| program.try_eval_filter_trusted(&pairs, None))
-        {
-            Some(result) => result?,
-            None => eval_filter(projection.predicate, &pairs)?,
-        };
+        let selected = projection.eval_pairs(self.left, self.right, &self.repeated, &self.rows)?;
         Ok(self
             .rows
             .iter()
@@ -187,13 +201,37 @@ impl Candidates<'_> {
     }
 }
 
-/// Globally reduced facts for an uncorrelated hash-partitioned `LeftMarkIn` build.
+/// Unified build-side domain facts for uncorrelated hash-partitioned `LeftMarkIn` joins
+/// (in-memory `SubqueryJoin`, fused `NOT IN`, and Grace-spilled partitions), making the
+/// `(is_empty = true, has_null = true)` state unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub struct MembershipFacts {
-    /// True only if every build partition across all workers was empty.
-    pub right_is_empty: bool,
-    /// True if any build partition across any worker observed a NULL membership key.
-    pub right_has_null: bool,
+pub enum BuildDomainFacts {
+    Empty,
+    NonEmptyNoNull,
+    NonEmptyWithNull,
+}
+
+impl BuildDomainFacts {
+    #[inline]
+    pub const fn from_counts(is_empty: bool, has_null: bool) -> Self {
+        if is_empty {
+            Self::Empty
+        } else if has_null {
+            Self::NonEmptyWithNull
+        } else {
+            Self::NonEmptyNoNull
+        }
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    pub const fn has_null(self) -> bool {
+        matches!(self, Self::NonEmptyWithNull)
+    }
 }
 
 pub struct SubqueryJoin<'a> {
@@ -208,7 +246,7 @@ pub struct SubqueryJoin<'a> {
     any_null_eq: bool,
     pub domain: Lookup,
     pub membership: Option<Membership>,
-    global_facts: Option<MembershipFacts>,
+    global_facts: Option<BuildDomainFacts>,
     residual: Option<ResidualProjection<'a>>,
     _charges: Vec<MemoryReservation>,
 }
@@ -271,25 +309,37 @@ fn lookup_for(
     Ok((index, charge))
 }
 
+pub struct SubqueryJoinSpec<'a, 'b> {
+    pub left: &'b Schema,
+    pub right: &'a RowVector,
+    pub kind: JoinType,
+    pub on: &'b [(Expr, Expr)],
+    pub null_equals_null: &'b [bool],
+    pub residual: Option<&'a Expr>,
+    pub schema: Arc<Schema>,
+    pub drivers: usize,
+    pub batch_size: usize,
+    pub memory: Option<Arc<MemoryPool>>,
+    pub fast_paths: &'b FastPathSwitches,
+    pub global_facts: Option<BuildDomainFacts>,
+}
+
 impl<'a> SubqueryJoin<'a> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The join binds the input schemas, keys, predicates and execution resources"
-    )]
-    pub fn build(
-        left: &Schema,
-        right: &'a RowVector,
-        kind: JoinType,
-        on: &'a [(Expr, Expr)],
-        null_equals_null: &[bool],
-        residual: Option<&'a Expr>,
-        schema: Arc<Schema>,
-        drivers: usize,
-        batch_size: usize,
-        memory: Option<Arc<MemoryPool>>,
-        fast_paths: &FastPathSwitches,
-        global_facts: Option<MembershipFacts>,
-    ) -> exn::Result<Self, ExecError> {
+    pub fn build(spec: SubqueryJoinSpec<'a, '_>) -> exn::Result<Self, ExecError> {
+        let SubqueryJoinSpec {
+            left,
+            right,
+            kind,
+            on,
+            null_equals_null,
+            residual,
+            schema,
+            drivers,
+            batch_size,
+            memory,
+            fast_paths,
+            global_facts,
+        } = spec;
         let pool = MorselThreadPool::global();
         let drivers = drivers.max(1);
         let domain_len = match kind {
@@ -319,23 +369,9 @@ impl<'a> SubqueryJoin<'a> {
                     {
                         // Existence checks only depend on unique referenced dictionary entries;
                         // avoid flattening duplicate build rows.
-                        let dict_len = dict.values.len();
-                        let mut seen = vec![0u64; dict_len.div_ceil(64)];
-                        let mut used = Vec::new();
-                        for (row, &code) in dict.indices.as_slice().iter().enumerate() {
-                            if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
-                                continue;
-                            }
-                            let c = code as usize;
-                            if c < dict_len {
-                                let bit = 1u64 << (c & 63);
-                                if (seen[c >> 6] & bit) == 0 {
-                                    seen[c >> 6] |= bit;
-                                    used.push(code);
-                                }
-                            }
-                        }
-                        return dict.values.take(&used);
+                        return dict
+                            .values
+                            .take(&crate::operators::active_dict_codes(dict, right));
                     }
                     v.to_flat()
                 })
@@ -395,7 +431,7 @@ impl<'a> SubqueryJoin<'a> {
         // An infallible residual can only affect matching or NULL members. Fallible
         // residuals must also see nonmatching members in the correlated domain.
         let membership = if kind == JoinType::LeftMarkIn
-            && !global_facts.is_some_and(|f| f.right_is_empty)
+            && !global_facts.is_some_and(BuildDomainFacts::is_empty)
             && residual
                 .as_ref()
                 .is_none_or(|projection| !projection.fallible)
@@ -458,7 +494,8 @@ impl<'a> SubqueryJoin<'a> {
     }
 
     pub fn probe(&self, left: &[RowVector]) -> exn::Result<Vec<RowVector>, ExecError> {
-        if self.kind == JoinType::LeftMarkIn && self.global_facts.is_some_and(|f| f.right_is_empty)
+        if self.kind == JoinType::LeftMarkIn
+            && self.global_facts.is_some_and(BuildDomainFacts::is_empty)
         {
             let mut out = Vec::with_capacity(left.len());
             for b in left {
@@ -581,7 +618,7 @@ impl<'a> SubqueryJoin<'a> {
                     JoinType::LeftMarkIn => {
                         let probe = &keys[domain_len];
                         if let Some(facts) = self.global_facts {
-                            if facts.right_is_empty {
+                            if facts.is_empty() {
                                 (false, true)
                             } else if probe.is_null(row) {
                                 (false, false)
@@ -589,7 +626,7 @@ impl<'a> SubqueryJoin<'a> {
                                 if candidates.any(set, row, None)? {
                                     (true, true)
                                 } else {
-                                    (false, !facts.right_has_null)
+                                    (false, !facts.has_null())
                                 }
                             } else {
                                 let member = &self.build[domain_len];
@@ -598,7 +635,7 @@ impl<'a> SubqueryJoin<'a> {
                                     matched = equal_value(probe, row, member, r as usize);
                                     !matched
                                 })?;
-                                (matched, matched || !facts.right_has_null)
+                                (matched, matched || !facts.has_null())
                             }
                         } else if probe.is_null(row) {
                             (false, !candidates.any(&domain, row, None)?)
@@ -666,36 +703,12 @@ impl<'a> SubqueryJoin<'a> {
 }
 
 #[cfg(feature = "test-utils")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Tests exercise all join parameters"
-)]
 pub fn execute(
     left: Vec<RowVector>,
-    right: &RowVector,
-    kind: JoinType,
-    on: &[(Expr, Expr)],
-    residual: Option<&Expr>,
-    schema: Arc<Schema>,
-    drivers: usize,
-    batch_size: usize,
+    spec: SubqueryJoinSpec<'_, '_>,
 ) -> exn::Result<Vec<RowVector>, ExecError> {
-    let Some(first) = left.first() else {
+    if left.is_empty() {
         return Ok(Vec::new());
-    };
-    SubqueryJoin::build(
-        &first.schema,
-        right,
-        kind,
-        on,
-        &[],
-        residual,
-        schema,
-        drivers,
-        batch_size,
-        None,
-        &FastPathSwitches::default(),
-        None,
-    )?
-    .probe(&left)
+    }
+    SubqueryJoin::build(spec)?.probe(&left)
 }

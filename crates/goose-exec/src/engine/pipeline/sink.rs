@@ -52,10 +52,10 @@ pub(in crate::engine) fn topn_state(
             Some(Arc::clone(runtime)),
             Arc::clone(metrics),
         )
-        .with_cancellation(ctx.shared_cancelled.clone())
+        .with_cancellation(ctx.shared_cancelled())
     });
     LocalTopNState::new_with_pool(fetch, Arc::clone(programs), ctx.memory_pool.clone())
-        .with_cancellation(ctx.shared_cancelled.clone())
+        .with_cancellation(ctx.shared_cancelled())
         .with_fallback(fallback)
 }
 
@@ -130,7 +130,7 @@ pub fn build_driver_sink<'a>(
                 ctx.spill_runtime.clone(),
                 Arc::clone(sort_metrics),
             )
-            .with_cancellation(ctx.shared_cancelled.clone());
+            .with_cancellation(ctx.shared_cancelled());
             // An upstream source (shuffle pull or spill replay) may need to
             // reserve wire or decode space before the next batch reaches
             // ingest. Register buffered runs so arbitration can flush them.
@@ -148,10 +148,6 @@ pub fn build_driver_sink<'a>(
                 Ok(DriverSink::Sort(state))
             }
         }
-        PipelineSinkKind::SetInput(c, op) => Ok(DriverSink::SetInput(
-            c.collector(effective_drivers),
-            op.clone(),
-        )),
         PipelineSinkKind::GraceBuild(collector) => {
             Ok(DriverSink::GraceBuild(Arc::clone(collector)))
         }
@@ -284,16 +280,6 @@ pub fn collect_global_sink_result(
                 }
             }
             Ok(GlobalSinkResult::SortStates(states))
-        }
-        PipelineSinkKind::SetInput(..) => {
-            let mut inputs = Vec::with_capacity(sinks.len());
-            for sink in sinks {
-                let DriverSink::SetInput(collector, _) = sink else {
-                    unreachable!()
-                };
-                inputs.push(collector.finish()?);
-            }
-            Ok(GlobalSinkResult::SetInput(BatchStream::concat(inputs)))
         }
         PipelineSinkKind::GraceBuild(_) | PipelineSinkKind::GracePartition(_) => {
             Ok(GlobalSinkResult::Batches(BatchStream::default()))

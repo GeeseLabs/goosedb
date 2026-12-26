@@ -132,16 +132,21 @@ fn hash_join_preserves_dict_utf8_and_skips_narrow_fixed_tuple_store() {
         );
     }
 
-    let table = HashJoinTable::build_with_drivers_and_pool(
+    let fast_paths = goose_exec::FastPathSwitches::default();
+    let table = HashJoinTable::build_with_spec(
         batches,
-        Arc::clone(&part_schema),
-        &[col("p_partkey")],
-        JoinType::Inner,
-        Some(&[1, 2, 3]),
-        OperatorMetrics::new_arc(),
-        4,
-        Some(MemoryPool::new(64 * 1024 * 1024)),
-        &[false],
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: Arc::clone(&part_schema),
+            build_key_exprs: &[col("p_partkey")],
+            join_type: JoinType::Inner,
+            right_output_indices: Some(&[1, 2, 3]),
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 4,
+            memory_pool: Some(MemoryPool::new(64 * 1024 * 1024)),
+            null_equals_null: &[false],
+            fast_paths: &fast_paths,
+        },
+        None,
     )
     .unwrap();
     assert!(
@@ -183,16 +188,20 @@ fn hash_join_preserves_dict_utf8_and_skips_narrow_fixed_tuple_store() {
             .unwrap(),
         );
     }
-    let orders_table = HashJoinTable::build_with_drivers_and_pool(
+    let orders_table = HashJoinTable::build_with_spec(
         order_batches,
-        Arc::clone(&orders_schema),
-        &[col("o_orderkey")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: Arc::clone(&orders_schema),
+            build_key_exprs: &[col("o_orderkey")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 4,
+            memory_pool: Some(MemoryPool::new(64 * 1024 * 1024)),
+            null_equals_null: &[false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        4,
-        Some(MemoryPool::new(64 * 1024 * 1024)),
-        &[false],
     )
     .unwrap();
     assert!(
@@ -228,16 +237,20 @@ fn hash_join_preserves_dict_utf8_and_skips_narrow_fixed_tuple_store() {
             .unwrap(),
         );
     }
-    let plain_table = HashJoinTable::build_with_drivers_and_pool(
+    let plain_table = HashJoinTable::build_with_spec(
         plain_batches,
-        Arc::clone(&plain_schema),
-        &[col("k")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: Arc::clone(&plain_schema),
+            build_key_exprs: &[col("k")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 4,
+            memory_pool: Some(MemoryPool::new(64 * 1024 * 1024)),
+            null_equals_null: &[false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        4,
-        Some(MemoryPool::new(64 * 1024 * 1024)),
-        &[false],
     )
     .unwrap();
     assert!(
@@ -280,16 +293,20 @@ fn hash_join_preserves_dict_utf8_and_skips_narrow_fixed_tuple_store() {
             .unwrap(),
         );
     }
-    let wide_plain_table = HashJoinTable::build_with_drivers_and_pool(
+    let wide_plain_table = HashJoinTable::build_with_spec(
         wide_plain_batches,
-        Arc::clone(&wide_plain_schema),
-        &[col("k")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: Arc::clone(&wide_plain_schema),
+            build_key_exprs: &[col("k")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 4,
+            memory_pool: Some(MemoryPool::new(64 * 1024 * 1024)),
+            null_equals_null: &[false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        4,
-        Some(MemoryPool::new(64 * 1024 * 1024)),
-        &[false],
     )
     .unwrap();
     assert!(

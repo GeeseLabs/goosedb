@@ -2241,21 +2241,12 @@ fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
     use goose_ir::Partitioning;
     use goose_ir::Schema;
 
-    use crate::operators::subquery_join::MembershipFacts;
+    use crate::operators::subquery_join::BuildDomainFacts;
 
     for facts in [
-        MembershipFacts {
-            right_is_empty: true,
-            right_has_null: false,
-        },
-        MembershipFacts {
-            right_is_empty: false,
-            right_has_null: true,
-        },
-        MembershipFacts {
-            right_is_empty: false,
-            right_has_null: false,
-        },
+        BuildDomainFacts::Empty,
+        BuildDomainFacts::NonEmptyWithNull,
+        BuildDomainFacts::NonEmptyNoNull,
     ] {
         let mut out = OutgoingExchange::for_targets(
             7,
@@ -2311,49 +2302,6 @@ fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
         assert!(outgoing.unwrap().track_null_key);
         assert_eq!(incoming_exchanges[0].membership_facts, Some(facts));
     }
-
-    // Empty build cannot also report a NULL key.
-    let bad_run = WireMessage::RunStage {
-        stream_results: false,
-        attempt: None,
-        job_id: 1,
-        stage_id: 2,
-        worker_id: 0,
-        num_workers: 4,
-        plan: Arc::new(PhysicalPlan::EmptyRelation {
-            produce_one_row: false,
-            schema: Schema::empty(),
-        }),
-        stage_scans: vec![],
-        outgoing: None,
-        incoming_shuffle: None,
-        incoming_object_store_exchanges: vec![],
-        incoming_exchanges: vec![IncomingExchangeSpec {
-            exchange_id: 9,
-            total_buckets: 4,
-            is_broadcast: false,
-            assigned_buckets: vec![0],
-            skew_slices: vec![],
-            committed: vec![],
-            producer_addrs: vec![],
-            pull_directory: None,
-            pipelined: false,
-            membership_facts: Some(MembershipFacts {
-                right_is_empty: true,
-                right_has_null: true,
-            }),
-        }],
-        split_policy: None,
-        memory_limit_bytes: None,
-        deadline: goose_vector::QueryDeadline::after_ms(None),
-        query_deadline: goose_vector::QueryDeadline::after_ms(None),
-        tenant: goose_ir::TenantTag::current(),
-        max_scan_bytes: None,
-    };
-    assert_eq!(
-        WireMessage::decode(&bad_run.encode()).unwrap_err().code,
-        goose_ir::ErrorCode::DataCorruption
-    );
 
     // Empty bucket cannot report has_null_key = true.
     let bad_result = WireMessage::StageResult {
@@ -2746,9 +2694,12 @@ fn wire_messages_and_credentials_redact_secrets_in_debug() {
         max_scan_bytes: None,
         tenant: Default::default(),
     };
-    let run_compaction = WireMessage::RunCompactionTask {
+    let run_compaction = WireMessage::RunCompactionTaskV2 {
         job_id: 9,
+        group_id: 0,
         task_json: format!(r#"{{"storage_credentials":[["s3://lake",[["s3.secret-access-key","{compact_secret}"]],null]]}}"#).into_bytes(),
+        deadline: Default::default(),
+        tenant: Default::default(),
     };
     let coalesce = WireMessage::CoalesceShuffleSegments {
         job_id: 10,

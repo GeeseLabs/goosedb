@@ -41,7 +41,7 @@ pub fn nonnegative_variance(value: f64) -> f64 {
 }
 
 /// Apply the merge weight before forming a product that can overflow or underflow.
-pub(in super::super) fn weighted_product(a: f64, b: f64, weight: f64) -> f64 {
+pub(crate) fn weighted_product(a: f64, b: f64, weight: f64) -> f64 {
     if (a.abs() > b.abs()) == (weight < 1.0) {
         (a * weight) * b
     } else {
@@ -113,35 +113,36 @@ pub(super) fn add_centered_narrow(
     *m2 += delta * (x - *mean);
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Columnar centered variance fields are passed by mutable slice element"
-)]
+#[derive(Clone, Copy)]
+pub(super) struct CenteredVariance {
+    pub(super) n: u64,
+    pub(super) origin: i64,
+    pub(super) mean: f64,
+    pub(super) m2: f64,
+}
+
 pub(super) fn merge_centered_i64(
     n: &mut u64,
     origin: &mut i64,
     mean: &mut f64,
     m2: &mut f64,
-    b_n: u64,
-    b_origin: i64,
-    b_mean: f64,
-    b_m2: f64,
+    other: CenteredVariance,
 ) {
-    if b_n == 0 {
+    if other.n == 0 {
         return;
     }
     if *n == 0 {
-        *n = b_n;
-        *origin = b_origin;
-        *mean = b_mean;
-        *m2 = b_m2;
+        *n = other.n;
+        *origin = other.origin;
+        *mean = other.mean;
+        *m2 = other.m2;
         return;
     }
-    let total = *n + b_n;
-    let right = b_n as f64 / total as f64;
+    let total = *n + other.n;
+    let right = other.n as f64 / total as f64;
     let weight = *n as f64 * right;
-    let dx = (i128::from(b_origin) - i128::from(*origin)) as f64 + (b_mean - *mean);
-    *m2 += b_m2 + weighted_product(dx, dx, weight);
+    let dx = (i128::from(other.origin) - i128::from(*origin)) as f64 + (other.mean - *mean);
+    *m2 += other.m2 + weighted_product(dx, dx, weight);
     *mean += dx * right;
     *n = total;
 }

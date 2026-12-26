@@ -33,6 +33,7 @@ impl BufWriter {
         self.u8(u8::from(v));
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn i16(&mut self, v: i16) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
@@ -41,6 +42,7 @@ impl BufWriter {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn i32(&mut self, v: i32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
@@ -57,6 +59,7 @@ impl BufWriter {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn f32(&mut self, v: f32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
@@ -75,6 +78,7 @@ impl BufWriter {
         self.buf.extend_from_slice(b);
     }
 
+    #[cfg(feature = "test-utils")]
     pub(super) fn write_opt<T>(&mut self, value: Option<T>, write: impl FnOnce(&mut Self, T)) {
         match value {
             Some(v) => {
@@ -96,14 +100,17 @@ impl BufWriter {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn opt_str(&mut self, s: Option<&str>) {
         self.write_opt(s, Self::str);
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn opt_u32(&mut self, v: Option<u32>) {
         self.write_opt(v, Self::u32);
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn opt_u64(&mut self, v: Option<u64>) {
         self.write_opt(v, Self::u64);
     }
@@ -156,6 +163,7 @@ impl<'a> BufReader<'a> {
         Ok(u16::from_le_bytes(b.try_into().unwrap()))
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn i32(&mut self) -> exn::Result<i32, DistributedError> {
         let b = self.take(4)?;
         Ok(i32::from_le_bytes(b.try_into().unwrap()))
@@ -176,6 +184,7 @@ impl<'a> BufReader<'a> {
         Ok(u64::from_le_bytes(b.try_into().unwrap()))
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn f32(&mut self) -> exn::Result<f32, DistributedError> {
         let b = self.take(4)?;
         Ok(f32::from_le_bytes(b.try_into().unwrap()))
@@ -221,6 +230,7 @@ impl<'a> BufReader<'a> {
         len.min(self.remaining().min(MAX_PREALLOCATED_BYTES) / size_of::<T>().max(1))
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) fn read_opt<T>(
         &mut self,
         decode: impl FnOnce(&mut Self) -> exn::Result<T, DistributedError>,
@@ -259,14 +269,17 @@ impl<'a> BufReader<'a> {
         Ok(self.take(len)?.to_vec())
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn opt_str(&mut self) -> exn::Result<Option<String>, DistributedError> {
         self.read_opt(Self::str)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn opt_u32(&mut self) -> exn::Result<Option<u32>, DistributedError> {
         self.read_opt(Self::u32)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn opt_u64(&mut self) -> exn::Result<Option<u64>, DistributedError> {
         self.read_opt(Self::u64)
     }

@@ -38,7 +38,7 @@ test-utils = []
 [dependencies]
 exn = { workspace = true }
 goose-dataframe = { workspace = true }
-goose-exec = { workspace = true }
+goose-exec = { workspace = true, features = ["test-utils"] }
 goose-function = { workspace = true }
 # `fuzz::goose_file` re-seals checksums through a `test-utils` hook.
 goose-io = { workspace = true, features = ["test-utils"] }

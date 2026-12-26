@@ -216,7 +216,7 @@ pub(super) fn run_exchange_stream_source<'a>(
 
             let mut rb = match next {
                 std::task::Poll::Pending => {
-                    state.blocked = Some(DriverBlock::ExchangeInput(
+                    state.blocked = Some(DriverBlock::exchange_input(
                         signal.zip(observed).map(|(s, n)| DriverTicket::new(s, n)),
                     ));
                     return Ok(true);

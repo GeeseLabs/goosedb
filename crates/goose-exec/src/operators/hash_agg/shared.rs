@@ -28,49 +28,38 @@
 pub mod finalize;
 pub mod stage;
 
-use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use goose_ir::DataType;
-use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::hash::TableMap;
 use goose_ir::hash::TableSet;
 use goose_vector::BinaryView;
 use goose_vector::ColumnBuilder;
-use goose_vector::FlatVector;
-use goose_vector::MutableBuffer;
-use goose_vector::RowVector;
 use goose_vector::StringBuffer;
 use goose_vector::StringView;
-use goose_vector::Vector;
 
-pub(in crate::operators) use self::finalize::*;
-pub use self::stage::*;
+pub(super) use self::finalize::RadixFinalizeParams;
+pub(in crate::operators) use self::finalize::RadixFinalizeStats;
+pub(in crate::operators) use self::finalize::RadixPartitionSpec;
+pub(super) use self::finalize::finalize_radix;
+pub(in crate::operators) use self::finalize::merge_radix_partition;
+pub(in crate::operators) use self::finalize::split_locals_parallel;
+pub use self::stage::DriverRadixStage;
+pub use self::stage::PartitionPiece;
+pub(in crate::operators) use self::stage::StageCol;
+pub use self::stage::StagePart;
+pub(in crate::operators) use self::stage::fill_row_hashes;
+pub(in crate::operators) use self::stage::pre_adopt_partition_utf8_slabs;
+pub(super) use self::stage::radix_stage_needs_hashes;
 use super::adaptive::AdaptiveState;
-use super::adaptive::DriverAggState;
-use super::adaptive::run_partition_merge_tasks;
 use super::adaptive::scatter_partition_rows;
-use super::packed;
 use super::slot::AggSpec;
-use super::slot::ColumnarAccs;
-use super::slot::HashAggMode;
-use super::table::AggHashTable;
 use super::table::GenericAggTable;
-use super::table::GroupKeyStore;
 use super::table::I64AggTable;
-use super::table::KeyColReader;
-use super::table::ResolvedKeyVec;
-use super::table::StoredKeyCol;
-use super::table::StringArena;
 use super::table::Utf8AggTable;
-use super::table::build_nulls_from_u8;
-use super::table::push_null_flag;
-use crate::error::ExecError;
-use crate::memory_pool::MemoryPool;
-use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::SharedSlabs;
 
 /// Computes the power-of-two radix partition count dynamically from `num_drivers`,

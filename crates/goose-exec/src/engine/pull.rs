@@ -155,14 +155,14 @@ impl PullSlotPermit<'_> {
             state.batch = Some(batch);
         }
         self.committed = true;
-        let PullTarget::Channel(sender) = &self.sink.target else {
+        let PullTarget::Channel { sender, handoff } = &self.sink.target else {
             unreachable!()
         };
         if sender.send(Ok(())).is_err() {
             self.sink.slot.close();
             return Err(ExecError::cancelled("Result stream was released").into());
         }
-        if let Some(handoff) = &self.sink.handoff {
+        if let Some(handoff) = handoff {
             // Suspend until the consumer asks for the next batch, so the producer and
             // the consumer never run at the same time.
             handoff.wait()?;
@@ -504,7 +504,11 @@ pub fn deliver_root_chunks(
 
 #[derive(Clone)]
 pub enum PullTarget {
-    Channel(mpsc::SyncSender<PullItem>),
+    Channel {
+        sender: mpsc::SyncSender<PullItem>,
+        /// Set for a simulated stream: each delivered batch suspends the producer.
+        handoff: Option<Arc<PullHandoff>>,
+    },
     Output(RootOutput),
 }
 
@@ -520,8 +524,6 @@ pub struct PhysicalPullSink {
     pub schema_override: Option<Arc<Schema>>,
     pub send_gate: Arc<Mutex<()>>,
     pub slot: Arc<PullSlot>,
-    /// Set for a simulated stream: each delivered batch suspends the producer.
-    pub handoff: Option<Arc<PullHandoff>>,
 }
 
 impl PhysicalPullSink {
@@ -538,7 +540,6 @@ impl PhysicalPullSink {
             schema_override: None,
             send_gate: Arc::default(),
             slot: Arc::new(PullSlot::new()),
-            handoff: None,
         }
     }
 
@@ -651,7 +652,6 @@ impl PhysicalPullSink {
             schema_override: self.schema_override.clone().or(Some(schema)),
             send_gate: Arc::clone(&self.send_gate),
             slot: Arc::clone(&self.slot),
-            handoff: self.handoff.clone(),
         }
     }
 }
@@ -720,12 +720,12 @@ pub fn execute_to_output(
     let cache = CteResults::default();
     let mut flow = super::LocalFlowScope::start(plan, ctx, &pool, false);
     // The output sink and every check derived from this context share one flag.
-    let cancelled = ctx.shared_cancelled.clone().unwrap_or_default();
+    let cancelled = ctx.shared_cancelled().unwrap_or_default();
     let ctx = ExecutionContext {
         cte_results: Some(&cache),
         memory_pool: Some(pool.clone()),
         flow_registry: flow.registry(),
-        shared_cancelled: Some(Arc::clone(&cancelled)),
+        cancel: Some(super::CancelFlag::Shared(Arc::clone(&cancelled))),
         ..ctx.clone()
     };
     let sink = PhysicalPullSink::for_output(output.clone(), pool.clone(), cancelled);
@@ -802,9 +802,8 @@ impl LocalStreamContext {
         let _cpu = self.config.scan_byte_budget.enter_query_cpu();
         let ctx = ExecutionContext {
             cte_results: Some(&self.ctes),
-            cancelled: Some(&self.cancelled),
+            cancel: Some(super::CancelFlag::Shared(Arc::clone(&self.cancelled))),
             parent_cancelled: self.parent_cancelled.as_deref(),
-            shared_cancelled: Some(Arc::clone(&self.cancelled)),
             sink_runtime: self.sink.clone(),
             spill_runtime: self.spill.clone(),
             memory_pool: Some(Arc::clone(&self.pool)),
@@ -894,7 +893,7 @@ impl LocalStreamContext {
             sink: context.sink_runtime.clone(),
             spill: context.spill_runtime.clone(),
             pool,
-            parent_cancelled: context.shared_cancelled.clone(),
+            parent_cancelled: context.shared_cancelled(),
             cancelled: Arc::new(AtomicBool::new(false)),
             global: GlobalContext::current(),
             tenant: TenantTag::current(),
@@ -1000,21 +999,27 @@ impl LocalStreamContext {
                 (None, None, None)
             };
             let sink = PhysicalPullSink {
-                target: PullTarget::Channel(sender.clone()),
+                target: PullTarget::Channel {
+                    sender: sender.clone(),
+                    handoff,
+                },
                 pool,
                 cancelled: Arc::clone(&cancelled),
                 abort: Arc::default(),
                 schema_override: None,
                 send_gate: Arc::new(Mutex::new(())),
                 slot: Arc::clone(&slot),
-                handoff,
             };
             let workers = self
                 .global
                 .extension_or_init(|ctx| ResultWorkers::new(ctx.available_parallelism()));
             let produce = move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    if let Some(handoff) = &sink.handoff {
+                    if let PullTarget::Channel {
+                        handoff: Some(handoff),
+                        ..
+                    } = &sink.target
+                    {
                         handoff.wait()?;
                     }
                     let result = self.produce(&catalog, &plan, &sink, flow_enabled);

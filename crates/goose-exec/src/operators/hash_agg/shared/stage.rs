@@ -14,8 +14,34 @@
 
 //! Per-driver lock-free radix partition staging buffers and columnar scatter kernels.
 
-use super::*;
-
+use crate::ExecError;
+use crate::HashAggMode;
+use crate::MemoryReservation;
+use crate::operators::hash_agg::AggSpec;
+use crate::operators::hash_agg::Arc;
+use crate::operators::hash_agg::ColumnarAccs;
+use crate::operators::hash_agg::DataType;
+use crate::operators::hash_agg::FlatVector;
+use crate::operators::hash_agg::MutableBuffer;
+use crate::operators::hash_agg::RowVector;
+use crate::operators::hash_agg::ScalarValue;
+use crate::operators::hash_agg::Schema;
+use crate::operators::hash_agg::Vector;
+use crate::operators::hash_agg::packed;
+use crate::operators::hash_agg::shared::BinaryView;
+use crate::operators::hash_agg::shared::ColumnBuilder;
+use crate::operators::hash_agg::shared::SavedLocal;
+use crate::operators::hash_agg::shared::SharedSlabs;
+use crate::operators::hash_agg::shared::StringBuffer;
+use crate::operators::hash_agg::shared::StringView;
+use crate::operators::hash_agg::shared::TableMap;
+use crate::operators::hash_agg::shared::TableSet;
+use crate::operators::hash_agg::shared::Weak;
+use crate::operators::hash_agg::shared::on_saved;
+use crate::operators::hash_agg::shared::scatter_partition_rows;
+use crate::operators::hash_agg::table::StringArena;
+use crate::operators::hash_agg::table::build_nulls_from_u8;
+use crate::operators::hash_agg::table::push_null_flag;
 /// Per-driver, per-Utf8-column O(1) deduplicated `StringBuffer` table.
 ///
 /// Uses a single-entry weak cache (`Weak`) to avoid retaining extra outer `Arc`s or scanning

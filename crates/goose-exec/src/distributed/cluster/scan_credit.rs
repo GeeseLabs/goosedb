@@ -14,9 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::net::TcpListener;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use goose_ir::ErrorCode;
@@ -28,10 +26,11 @@ use super::NEXT_DISTRIBUTED_ID;
 use crate::distributed::DistributedError;
 use crate::distributed::protocol::ScanCreditEndpoint;
 use crate::distributed::protocol::WireMessage;
-use crate::distributed::transport::ListenerThread;
+use crate::distributed::transport::CallbackServer;
 use crate::distributed::transport::TUNNEL_COORDINATOR_ADDR;
+use crate::distributed::transport::is_loopback_worker_addr;
 use crate::distributed::transport::is_tunnel_addr;
-use crate::distributed::transport::start_listener_with_auth;
+use crate::distributed::transport::resolve_callback_bind;
 use crate::distributed::transport::tunnel_coordinator_addr;
 pub struct ScanLedger {
     budget: goose_vector::ScanByteBudget,
@@ -45,7 +44,7 @@ type CreditJobs = Arc<RwLock<HashMap<u64, Arc<ScanLedger>>>>;
 pub struct CreditServer {
     pub endpoint: ScanCreditEndpoint,
     pub jobs: CreditJobs,
-    listener: Option<ListenerThread>,
+    _server: Option<CallbackServer>,
 }
 
 pub struct CreditJob {
@@ -148,10 +147,6 @@ pub fn charge(msg: WireMessage, jobs: &CreditJobs) -> WireMessage {
         Err(e) => WireMessage::error(e.code, e.message),
     }
 }
-fn is_loopback_worker_addr(addr: &str) -> bool {
-    addr.starts_with("127.0.0.1:") || addr.starts_with("localhost:") || addr.starts_with("[::1]:")
-}
-
 impl Drop for CreditJob {
     fn drop(&mut self) {
         self.server.jobs.write().remove(&self.id);
@@ -219,27 +214,10 @@ impl Coordinator {
         if worker_addrs.iter().all(|a| is_tunnel_addr(a)) {
             return self.insert_credit_job(None, job_id, worker_addrs).map(Some);
         }
-        let needs_advertise = worker_addrs
-            .iter()
-            .any(|a| !is_loopback_worker_addr(a) && !is_tunnel_addr(a));
-        let host = if !needs_advertise {
-            "127.0.0.1"
-        } else {
-            let Some(host) = self.advertise_host.as_deref() else {
-                return Ok(None);
-            };
-            host
-        };
-        let bind = if !needs_advertise {
-            "127.0.0.1:0"
-        } else if host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok()
-        {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
+        let Some((bind, host)) =
+            resolve_callback_bind(worker_addrs, self.advertise_host.as_deref())
+        else {
+            return Ok(None);
         };
         self.insert_credit_job(Some((bind, host)), job_id, worker_addrs)
             .map(Some)
@@ -253,7 +231,7 @@ impl CreditServer {
                 instance: NEXT_DISTRIBUTED_ID.fetch_add(1, Ordering::Relaxed),
             },
             jobs: CreditJobs::default(),
-            listener: None,
+            _server: None,
         }
     }
 
@@ -262,48 +240,20 @@ impl CreditServer {
         host: &str,
         auth: Option<crate::distributed::transport::RpcAuthToken>,
     ) -> exn::Result<Self, DistributedError> {
-        let listener = TcpListener::bind(bind_addr).map_err(|e| {
-            DistributedError::transport(format!(
-                "Failed to bind scan credit listener on {bind_addr}: {e}"
-            ))
-        })?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| {
-                DistributedError::transport(format!(
-                    "Failed to inspect scan credit listener address: {e}"
-                ))
-            })?
-            .port();
-        let endpoint = ScanCreditEndpoint {
-            addr: match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
-                Ok(ip) => std::net::SocketAddr::new(ip, port).to_string(),
-                Err(_) => format!("{host}:{port}"),
-            },
-            instance: NEXT_DISTRIBUTED_ID.fetch_add(1, Ordering::Relaxed),
-        };
-        let shutdown = Arc::new(AtomicBool::new(false));
         let jobs = CreditJobs::default();
         let registered = Arc::clone(&jobs);
-        let respond = move |msg| charge(msg, &registered);
-        let listener =
-            start_listener_with_auth(listener, shutdown, true, auth, respond).map_err(|e| {
-                DistributedError::transport(format!(
-                    "Failed to start scan credit listener thread: {e}"
-                ))
+        let server =
+            CallbackServer::start("scan credit", bind_addr, Some(host), auth, move |msg| {
+                charge(msg, &registered)
             })?;
+        let endpoint = ScanCreditEndpoint {
+            addr: server.addr().to_owned(),
+            instance: NEXT_DISTRIBUTED_ID.fetch_add(1, Ordering::Relaxed),
+        };
         Ok(Self {
             endpoint,
             jobs,
-            listener: Some(listener),
+            _server: Some(server),
         })
-    }
-}
-
-impl Drop for CreditServer {
-    fn drop(&mut self) {
-        if let Some(listener) = self.listener.take() {
-            listener.stop();
-        }
     }
 }

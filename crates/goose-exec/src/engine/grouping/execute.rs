@@ -17,8 +17,16 @@
 use std::sync::Arc;
 
 use fastant::Instant;
+use goose_ir::AggFunc;
+use goose_ir::BinaryOp;
+use goose_ir::DataType;
+use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
+use goose_vector::ScanAggAdjOp;
+use goose_vector::ScanAggOp;
+use goose_vector::ScanAggSpec;
+use goose_vector::ScanAggStateKind;
 
 use super::GroupingOutput;
 use super::GroupingRequest;
@@ -143,6 +151,16 @@ fn into_owned_pipeline_source<'plan>(source: PipelineSource<'_>) -> Option<Pipel
     }
 }
 
+#[derive(Default)]
+pub(super) struct GroupingOptions<'a> {
+    pub(super) filters: Vec<goose_vector::RuntimeFilter>,
+    pub(super) output_steps: &'a [StreamStep],
+    pub(super) rank: Option<(usize, &'a [SortExpr])>,
+    pub(super) semi_filter: Option<UnionSemiFilterSpec>,
+    pub(super) keep_dictionaries: Option<&'a mut Vec<super::dictionary::GroupDictionary>>,
+    pub(super) shuffle_stream: Option<&'a crate::distributed::shuffle::StreamingShuffle<'a>>,
+}
+
 pub(in crate::engine) fn execute_grouping_filtered<'plan>(
     req: GroupingRequest<'plan, '_>,
     ctx: &ExecutionContext<'_>,
@@ -154,29 +172,29 @@ pub(in crate::engine) fn execute_grouping_filtered<'plan>(
     execute_grouping_filtered_inner(
         req,
         ctx,
+        GroupingOptions {
+            filters,
+            output_steps,
+            rank,
+            semi_filter,
+            ..GroupingOptions::default()
+        },
+    )
+}
+
+pub(super) fn execute_grouping_filtered_inner<'plan>(
+    req: GroupingRequest<'plan, '_>,
+    ctx: &ExecutionContext<'_>,
+    opts: GroupingOptions<'_>,
+) -> exn::Result<GroupingOutput<'plan>, ExecError> {
+    let GroupingOptions {
         filters,
         output_steps,
         rank,
         semi_filter,
-        None,
-        None,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Coordinates optional dictionary retention and streaming partial bypass on the single decomposed grouping pipeline"
-)]
-pub(super) fn execute_grouping_filtered_inner<'plan>(
-    req: GroupingRequest<'plan, '_>,
-    ctx: &ExecutionContext<'_>,
-    filters: Vec<goose_vector::RuntimeFilter>,
-    output_steps: &[StreamStep],
-    rank: Option<(usize, &[SortExpr])>,
-    semi_filter: Option<UnionSemiFilterSpec>,
-    keep_dictionaries: Option<&mut Vec<super::dictionary::GroupDictionary>>,
-    shuffle_stream: Option<&crate::distributed::shuffle::StreamingShuffle<'_>>,
-) -> exn::Result<GroupingOutput<'plan>, ExecError> {
+        keep_dictionaries,
+        shuffle_stream,
+    } = opts;
     let agg_kind = Kind::HashAgg(match req.mode {
         HashAggMode::Partial
         | HashAggMode::RollupPartial(_)
@@ -732,10 +750,7 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     if let Some(note) = unique_bypass_fallback {
         operator_label.push_str(&format!(" [{note}]"));
     }
-    if agg_exec
-        .used_perfect_hash
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if agg_exec.used_perfect_hash() {
         operator_label.push_str(" [perfect_hash]");
     }
     if let Some(note) = agg_exec.radix_finalize_note() {
@@ -910,15 +925,6 @@ fn compile_pushed_scan_aggregates(
     agg_exec: &HashAggExec,
     input_schema: &Schema,
 ) -> Option<(Vec<goose_vector::ScanAggSpec>, Arc<Schema>)> {
-    use goose_ir::AggFunc;
-    use goose_ir::BinaryOp;
-    use goose_ir::DataType;
-    use goose_ir::Expr;
-    use goose_vector::ScanAggAdjOp;
-    use goose_vector::ScanAggOp;
-    use goose_vector::ScanAggSpec;
-    use goose_vector::ScanAggStateKind;
-
     if !agg_exec.group_exprs.is_empty()
         || agg_exec.agg_specs.is_empty()
         || !matches!(agg_exec.mode, HashAggMode::Single | HashAggMode::Partial)

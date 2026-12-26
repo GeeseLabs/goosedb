@@ -39,7 +39,7 @@ use super::framing::PollHeader;
 use super::framing::TimeoutCache;
 use super::framing::host_cpus;
 use crate::distributed::DistributedError;
-use crate::distributed::inbox::WorkerInbox;
+use crate::distributed::job_registry::WorkerJobRegistry;
 use crate::distributed::partition_store::FetchChunkRequest;
 use crate::distributed::partition_store::FetchChunkResponse;
 use crate::distributed::partition_store::FetchStatus;
@@ -76,7 +76,7 @@ impl DataFetchServer {
     /// Creates a new isolated data-plane server serving `store`.
     pub(in crate::distributed) fn new(
         store: Arc<ShufflePartitionStore>,
-        inbox: Arc<WorkerInbox>,
+        inbox: Arc<WorkerJobRegistry>,
     ) -> Arc<Self> {
         let cpus = host_cpus();
         let warm = cpus.clamp(1, 64);
@@ -132,7 +132,7 @@ impl DataFetchServer {
 
 fn serve_data_connection(
     store: &ShufflePartitionStore,
-    inbox: &WorkerInbox,
+    inbox: &WorkerJobRegistry,
     mut socket: TcpStream,
     shutdown: &AtomicBool,
 ) {
@@ -196,7 +196,7 @@ fn serve_data_connection(
 }
 
 fn record_sent_shuffle_chunks(
-    inbox: &WorkerInbox,
+    inbox: &WorkerJobRegistry,
     req: &FetchChunkRequest,
     resp: &FetchChunkResponse,
 ) {
@@ -232,7 +232,7 @@ fn record_sent_shuffle_chunks(
 
 pub(in crate::distributed) fn handle_fetch_chunk(
     store: &ShufflePartitionStore,
-    inbox: &WorkerInbox,
+    inbox: &WorkerJobRegistry,
     req: FetchChunkRequest,
 ) -> WireMessage {
     match store.fetch_chunks(req) {
@@ -246,7 +246,7 @@ pub(in crate::distributed) fn handle_fetch_chunk(
 
 pub(in crate::distributed) fn handle_fetch_batch(
     store: &ShufflePartitionStore,
-    inbox: &WorkerInbox,
+    inbox: &WorkerJobRegistry,
     max_total_bytes: u32,
     stop_on_incomplete: bool,
     reqs: Vec<FetchChunkRequest>,
@@ -263,7 +263,7 @@ pub(in crate::distributed) fn handle_fetch_batch(
 
 pub fn handle_fetch_batch_with_frame_limit(
     store: &ShufflePartitionStore,
-    inbox: &WorkerInbox,
+    inbox: &WorkerJobRegistry,
     max_total_bytes: u32,
     stop_on_incomplete: bool,
     reqs: Vec<FetchChunkRequest>,

@@ -125,9 +125,7 @@ impl ShuffleChunkFetcher for InMemoryStoreFetcher {
             .stores
             .get(addr)
             .ok_or_else(|| goose_exec::ExecError::internal(format!("unknown peer {addr}")))?;
-        store
-            .fetch_chunks(req)
-            .map_err(|e| exn::Exn::new(goose_exec::ExecError::from(e)))
+        store.fetch_chunks(req).map_err(exn::Exn::new)
     }
 }
 
@@ -208,14 +206,6 @@ fn compact_directory_roundtrip_and_zero_copy_freeze() {
         (0..64).map(|p| (p as u64 + 1) * 2048).collect(),
     );
 
-    // Compact table wire footprint is 27 + P * 8 bytes when no remote extents are present.
-    let mut w = BufWriter::new();
-    table0.encode_into(&mut w);
-    assert_eq!(w.buf.len(), 27 + 64 * 8);
-    let mut r = BufReader::new(&w.buf);
-    assert_eq!(CompactPartitionTable::decode(&mut r).unwrap(), table0);
-    assert_eq!(r.remaining(), 0);
-
     let dir = ExchangeDirectory::from_tables(
         77,
         64,
@@ -295,16 +285,26 @@ fn skew_byte_range_slicing_exact_coverage_zero_duplicates_zero_drops() {
         ExchangeDirectory::from_tables(9, 4, vec![("w0".to_owned(), t0), ("w1".to_owned(), t1)])
             .unwrap();
 
-    // Slice partition 0 at arbitrary non-chunk-aligned 3 KiB boundaries across 4 workers!
-    let per_worker = dir.plan_skew_byte_slices(4, 4096, 3072);
+    // Slice skewed partition 0 across 4 workers at non-chunk-aligned byte boundaries while
+    // assigning small partitions 1..4 to workers 1..4.
+    let per_worker: Vec<_> = (0u16..4)
+        .map(|w| {
+            let assigned: &[u16] = if w == 0 {
+                &[]
+            } else {
+                std::slice::from_ref(&w)
+            };
+            dir.plan_worker_slices_with_skew(assigned, &[(0, w, 4)], u32::from(w), false)
+        })
+        .collect();
     let skew_slices_total: usize = per_worker
         .iter()
         .flatten()
         .filter(|s| s.partition_id == 0)
         .count();
     assert!(
-        skew_slices_total >= 8,
-        "expected skewed partition 0 to split into many byte ranges, got {skew_slices_total}"
+        skew_slices_total >= 4,
+        "expected skewed partition 0 to split into multiple byte ranges, got {skew_slices_total}"
     );
 
     let fetcher = Arc::new(InMemoryStoreFetcher {

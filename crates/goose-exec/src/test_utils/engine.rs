@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use crate::engine::profile_time::ProfileStart;
 pub use crate::engine::*;
 pub mod affinity {
     pub use crate::engine::affinity::*;
@@ -59,7 +58,8 @@ pub mod pipeline {
         pub use crate::engine::pipeline::output::*;
     }
     pub mod scan_timer {
-        pub use crate::engine::pipeline::scan_timer::*;
+        pub use crate::engine::pipeline::table_scan::INTERVAL_STRIDE;
+        pub use crate::engine::pipeline::table_scan::ScanReadTimer;
     }
     pub mod scheduling {
         pub use crate::engine::pipeline::scheduling::*;
@@ -117,7 +117,6 @@ pub mod steps {
     pub use crate::engine::steps::*;
 }
 pub mod witness {
-    pub use crate::engine::witness::stacked::*;
     pub use crate::engine::witness::*;
 }
 

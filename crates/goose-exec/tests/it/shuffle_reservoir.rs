@@ -49,7 +49,7 @@ use goose_exec::distributed::shuffle_reservoir::DrainRoute;
 use goose_exec::distributed::shuffle_reservoir::ShuffleReservoirConfig;
 use goose_exec::distributed::shuffle_reservoir::ShuffleReservoirCore;
 use goose_exec::distributed::shuffle_reservoir::export_shuffle_trace_jsonl;
-use goose_exec::distributed::transport::send_rpc_typed;
+use goose_exec::distributed::transport::send_rpc;
 use goose_exec::engine::ExchangeBatchStream;
 use goose_exec::error::ExecError;
 use goose_ir::DataType;
@@ -406,9 +406,7 @@ impl ShuffleChunkFetcher for LocalMapFetcher {
             .stores
             .get(addr)
             .ok_or_else(|| ExecError::transport(format!("Unknown producer {addr}")))?;
-        store
-            .fetch_chunks(req)
-            .map_err(|e| exn::Exn::new(ExecError::from(e)))
+        store.fetch_chunks(req).map_err(exn::Exn::new)
     }
 }
 
@@ -479,15 +477,16 @@ fn hybrid_partition_store_enospc_s3_overflow_and_skew_slice_exact_parity() {
     let job_id = 9001;
 
     let writer = store
-        .begin_attempt_with_overflow(
+        .begin_attempt_with(goose_exec::distributed::partition_store::AttemptSpec {
             job_id,
-            77,
-            0,
-            4,
-            Some(local_spill.clone()),
-            Some(s3_store.clone()),
-            cancelled.clone(),
-        )
+            attempt_id: 77,
+            producer_id: 0,
+            num_partitions: 4,
+            consume_once: false,
+            spill: Some(local_spill.clone()),
+            overflow_store: Some(s3_store.clone()),
+            cancelled: cancelled.clone(),
+        })
         .unwrap();
 
     let mut expected_rows = Vec::new();
@@ -534,13 +533,15 @@ fn hybrid_partition_store_enospc_s3_overflow_and_skew_slice_exact_parity() {
         slices.iter().any(|s| s.remote_block.is_some()),
         "hybrid directory must emit remote_block slices"
     );
-    let stream = PullShuffleStream::new_with_overflow_store(
+    let stream = PullShuffleStream::with_sources(
         job_id,
         slices,
         read_pool.clone(),
-        fetcher.clone(),
-        None,
-        Some(s3_store.clone()),
+        goose_exec::distributed::pull_stream::PullShuffleSources {
+            fetcher: fetcher.clone(),
+            local: None,
+            overflow_store: Some(s3_store.clone()),
+        },
         cancelled.clone(),
         PullShuffleConfig::for_pool(&read_pool, 2, false),
     );
@@ -562,13 +563,15 @@ fn hybrid_partition_store_enospc_s3_overflow_and_skew_slice_exact_parity() {
         ];
         let worker_slices =
             decoded.plan_worker_slices_with_skew(&[], &skew_splits, u32::from(slice_idx), false);
-        let s = PullShuffleStream::new_with_overflow_store(
+        let s = PullShuffleStream::with_sources(
             job_id,
             worker_slices,
             read_pool.clone(),
-            fetcher.clone(),
-            None,
-            Some(s3_store.clone()),
+            goose_exec::distributed::pull_stream::PullShuffleSources {
+                fetcher: fetcher.clone(),
+                local: None,
+                overflow_store: Some(s3_store.clone()),
+            },
             cancelled.clone(),
             PullShuffleConfig::for_pool(&read_pool, 2, false),
         );
@@ -599,15 +602,16 @@ fn disk_80pct_threshold_routes_directly_to_s3_without_enospc() {
     let cancelled = Arc::new(AtomicBool::new(false));
 
     let writer = store
-        .begin_attempt_with_overflow(
-            9002,
-            88,
-            0,
-            2,
-            Some(local_spill.clone()),
-            Some(s3_store.clone()),
+        .begin_attempt_with(goose_exec::distributed::partition_store::AttemptSpec {
+            job_id: 9002,
+            attempt_id: 88,
+            producer_id: 0,
+            num_partitions: 2,
+            consume_once: false,
+            spill: Some(local_spill.clone()),
+            overflow_store: Some(s3_store.clone()),
             cancelled,
-        )
+        })
         .unwrap();
 
     for i in 0..32i64 {
@@ -682,7 +686,16 @@ fn r2_raii_slot_guard_cancel_safety_and_anti_livelock() {
     let local_spill = FaultyLocalSpillRuntime::new(None);
     let cancelled = Arc::new(AtomicBool::new(true));
     let cancelled_writer = store
-        .begin_attempt_with_overflow(9101, 101, 0, 2, Some(local_spill.clone()), None, cancelled)
+        .begin_attempt_with(goose_exec::distributed::partition_store::AttemptSpec {
+            job_id: 9101,
+            attempt_id: 101,
+            producer_id: 0,
+            num_partitions: 2,
+            consume_once: false,
+            spill: Some(local_spill.clone()),
+            overflow_store: None,
+            cancelled,
+        })
         .unwrap();
     let err = cancelled_writer
         .append_wire_outcome(0, Arc::new(vec![0x11u8; 8 * 1024]))
@@ -694,15 +707,16 @@ fn r2_raii_slot_guard_cancel_safety_and_anti_livelock() {
     // local disk health, even when local disk reports >= 80% utilization (P0-2 Trigger B).
     local_spill.set_disk_usage(Some((90, 100)));
     let ok_writer = store
-        .begin_attempt_with_overflow(
-            9102,
-            102,
-            0,
-            2,
-            Some(local_spill.clone()),
-            None,
-            Arc::new(AtomicBool::new(false)),
-        )
+        .begin_attempt_with(goose_exec::distributed::partition_store::AttemptSpec {
+            job_id: 9102,
+            attempt_id: 102,
+            producer_id: 0,
+            num_partitions: 2,
+            consume_once: false,
+            spill: Some(local_spill.clone()),
+            overflow_store: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
         .unwrap();
     ok_writer
         .append_wire_outcome(0, Arc::new(vec![0x22u8; 8 * 1024]))
@@ -720,15 +734,16 @@ fn r2_raii_slot_guard_cancel_safety_and_anti_livelock() {
     let tight_store = ShufflePartitionStore::with_reservoir_config(tight_pool, false, tight_cfg);
     let tight_spill = FaultyLocalSpillRuntime::new(None);
     let w = tight_store
-        .begin_attempt_with_overflow(
-            9103,
-            103,
-            0,
-            2,
-            Some(tight_spill),
-            None,
-            Arc::new(AtomicBool::new(false)),
-        )
+        .begin_attempt_with(goose_exec::distributed::partition_store::AttemptSpec {
+            job_id: 9103,
+            attempt_id: 103,
+            producer_id: 0,
+            num_partitions: 2,
+            consume_once: false,
+            spill: Some(tight_spill),
+            overflow_store: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
         .unwrap();
     w.append_wire_outcome(0, Arc::new(vec![0x33u8; 50 * 1024]))
         .unwrap();
@@ -748,7 +763,7 @@ fn g3_prepare_pipeline_stage_rejects_overlap_above_45pct_low_watermark() {
     let mut worker = WorkerNode::start("127.0.0.1:0", cfg).unwrap();
     let addr = worker.addr();
     let job_id = 77_001;
-    let ack = send_rpc_typed(
+    let ack = send_rpc(
         &addr,
         &WireMessage::OpenJob {
             profile_shuffle: false,
@@ -761,7 +776,7 @@ fn g3_prepare_pipeline_stage_rejects_overlap_above_45pct_low_watermark() {
     assert!(matches!(ack, WireMessage::Ack));
 
     // Below 45% low watermark: PreparePipelineStage succeeds with Pong.
-    let ok_reply = send_rpc_typed(
+    let ok_reply = send_rpc(
         &addr,
         &WireMessage::PreparePipelineStage {
             job_id,
@@ -773,7 +788,7 @@ fn g3_prepare_pipeline_stage_rejects_overlap_above_45pct_low_watermark() {
     )
     .unwrap();
     assert!(matches!(ok_reply, WireMessage::Pong { .. }));
-    let _ = send_rpc_typed(
+    let _ = send_rpc(
         &addr,
         &WireMessage::PreparePipelineStage {
             job_id,
@@ -796,7 +811,7 @@ fn g3_prepare_pipeline_stage_rejects_overlap_above_45pct_low_watermark() {
         .unwrap();
     let payload = Arc::new(vec![0xABu8; target]);
     writer.append_wire(0, payload).unwrap();
-    let busy_reply = send_rpc_typed(
+    let busy_reply = send_rpc(
         &addr,
         &WireMessage::PreparePipelineStage {
             job_id,
@@ -813,7 +828,7 @@ fn g3_prepare_pipeline_stage_rejects_overlap_above_45pct_low_watermark() {
     );
 
     drop(writer);
-    let _ = send_rpc_typed(&addr, &WireMessage::ClearJob { job_id });
+    let _ = send_rpc(&addr, &WireMessage::ClearJob { job_id });
     worker.stop();
 }
 
@@ -1347,7 +1362,16 @@ fn hot_local_admits_up_to_65pct_high_watermark_and_respects_45pct_drain_hysteres
     let job_id = 9099;
 
     let writer = store
-        .begin_attempt_with_overflow(job_id, 101, 0, 2, Some(local_spill), None, cancelled)
+        .begin_attempt_with(goose_exec::distributed::partition_store::AttemptSpec {
+            job_id,
+            attempt_id: 101,
+            producer_id: 0,
+            num_partitions: 2,
+            consume_once: false,
+            spill: Some(local_spill),
+            overflow_store: None,
+            cancelled,
+        })
         .unwrap();
 
     // Pin 40% of the pool (strictly above the old 25% cap, safely below the 65% high watermark).

@@ -167,7 +167,7 @@ fn reg_un_refs<T>(
 /// - All `ColumnSpan` pointers referenced by `program` and `MutColumnSpan` pointers in `outs` must
 ///   be valid for the row indices in `base_idx..base_idx+tile_len`.
 /// - Every instruction in `program` must satisfy SSA register disjointness (`dst != lhs`, `dst !=
-///   rhs`, `dst != src`), as enforced by [`LaneLowerer`].
+///   rhs`, `dst != src`), as enforced by `LaneLowerer`.
 #[inline]
 pub unsafe fn eval_tile(
     program: &LaneProgram,

@@ -54,25 +54,31 @@ fn estimate_build_selectivity(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal RF elision probe checks table source capability, build batches, and memory pool charge"
-)]
+pub(super) struct ElisionTarget<'a> {
+    pub(super) scan_table_source: Option<&'a Arc<dyn TableSource>>,
+    pub(super) scan_proj_schema: Option<&'a Schema>,
+    pub(super) keys: &'a [(usize, String)],
+}
+
+pub(super) struct ElisionCandidate<'a> {
+    pub(super) right: &'a PhysicalPlan,
+    pub(super) right_key: &'a Expr,
+    pub(super) join_type: JoinType,
+    pub(super) build_batches: &'a [RowVector],
+    pub(super) join_metrics: &'a Arc<OperatorMetrics>,
+    pub(super) right_profile: &'a ExecutionProfileNode,
+}
+
 pub(super) fn try_build_elided_exact_rf(
-    scan_table_source: Option<&Arc<dyn TableSource>>,
-    scan_proj_schema: Option<&Schema>,
-    keys: &[(usize, String)],
-    right: &PhysicalPlan,
-    right_key: &Expr,
-    join_type: JoinType,
-    build_batches: &[RowVector],
-    join_metrics: &Arc<OperatorMetrics>,
-    right_profile: &ExecutionProfileNode,
+    target: ElisionTarget<'_>,
+    candidate: ElisionCandidate<'_>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<Option<BuiltJoin>, ExecError> {
-    let (Some(ts), Some(scan_s), Some((_, p_col))) =
-        (scan_table_source, scan_proj_schema, keys.first())
-    else {
+    let (Some(ts), Some(scan_s), Some((_, p_col))) = (
+        target.scan_table_source,
+        target.scan_proj_schema,
+        target.keys.first(),
+    ) else {
         return Ok(None);
     };
     if !ts.supports_unprojected_filters() {
@@ -81,17 +87,23 @@ pub(super) fn try_build_elided_exact_rf(
     let Some(f) = scan_s.field_by_name(p_col) else {
         return Ok(None);
     };
-    let build_rows: usize = build_batches.iter().map(RowVector::active_rows).sum();
-    let est_sel = estimate_build_selectivity(build_rows, right, ctx);
+    let build_rows: usize = candidate
+        .build_batches
+        .iter()
+        .map(RowVector::active_rows)
+        .sum();
+    let est_sel = estimate_build_selectivity(build_rows, candidate.right, ctx);
     let mut charge = MemoryReservation::new(ctx.memory_pool.clone(), "RuntimeFilter");
     let Some(rf) = HashJoinTable::try_build_reserved_exact_rf(
-        build_batches,
-        right_key,
-        join_type,
-        p_col,
-        &f.data_type,
-        est_sel,
-        join_metrics,
+        candidate.build_batches,
+        candidate.right_key,
+        candidate.join_type,
+        crate::operators::hash_join::ExactRfTarget {
+            probe_col_name: p_col,
+            probe_col_type: &f.data_type,
+            estimated_selectivity: est_sel,
+        },
+        candidate.join_metrics,
         &mut charge,
     )?
     else {
@@ -102,9 +114,9 @@ pub(super) fn try_build_elided_exact_rf(
     }
     Ok(Some(BuiltJoin::ElidedExactRf {
         charge,
-        rf: rf.with_producer_join_id(join_metrics.join_id),
-        metrics: Arc::clone(join_metrics),
-        right_profile: right_profile.clone(),
+        rf: rf.with_producer_join_id(candidate.join_metrics.join_id),
+        metrics: Arc::clone(candidate.join_metrics),
+        right_profile: candidate.right_profile.clone(),
     }))
 }
 
@@ -472,4 +484,52 @@ pub(super) fn detect_disjunctive_left_semi_filter(
         }
     }
     None
+}
+
+/// Materializes the small preserved side once and derives a probe-side membership filter
+/// for the opposite scan (sound for both `LeftSemi` and `LeftAnti`).
+pub(super) fn build_semi_probe_filter(
+    plan: &PhysicalPlan,
+    keys: &[(usize, String)],
+    base: u64,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<
+    (
+        crate::engine::steps::PipelineSource<'static>,
+        Option<crate::engine::steps::StreamStep>,
+    ),
+    ExecError,
+> {
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        on,
+        join_type,
+        ..
+    } = plan
+    else {
+        unreachable!()
+    };
+    let (probe, lp) = crate::engine::execute_node_stream(left, ctx, &mut None)?;
+    let left_schema = left.schema();
+    let right_schema = right.schema();
+    let check_cancelled = || ctx.check_cancelled();
+    let filters = crate::operators::semi_filter::build_probe_filters(
+        &probe,
+        &crate::operators::semi_filter::ProbeFilterSpec {
+            keys,
+            on,
+            left_schema: &left_schema,
+            right_schema: &right_schema,
+            base,
+            is_inner: *join_type == JoinType::Inner,
+        },
+        &crate::operators::semi_filter::RfBuildContext {
+            num_drivers: ctx.config.num_drivers,
+            memory_pool: ctx.memory_pool.as_ref(),
+            check_cancelled: &check_cancelled,
+        },
+    )?;
+    let source = crate::engine::steps::PipelineSource::replay(probe, left_schema, lp);
+    super::join_materialized_probe(plan, source, Some(filters), ctx)
 }

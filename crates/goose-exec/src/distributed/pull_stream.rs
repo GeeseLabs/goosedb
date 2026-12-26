@@ -528,11 +528,11 @@ impl PullInner {
                     store
                         .fetch_local(req)
                         .map(|resp| Some((resp, None)))
-                        .map_err(|e| exn::Exn::new(ExecError::from(e)))
+                        .map_err(exn::Exn::new)
                 } else {
                     store
                         .try_fetch_local_non_blocking(req)
-                        .map_err(|e| exn::Exn::new(ExecError::from(e)))
+                        .map_err(exn::Exn::new)
                 };
                 match fetched {
                     Ok(Some((resp, pending_reclaim))) => {
@@ -633,7 +633,7 @@ impl PullInner {
                                 batch[0].cursor,
                                 batch[0].slice.end_offset,
                             )
-                            .map_err(|e| exn::Exn::new(ExecError::from(e)));
+                            .map_err(exn::Exn::new);
                             match chunks {
                                 Ok(chunks) => self.reserve_wire_chunks(chunks).map(|items| {
                                     (vec![(FetchStatus::Eof, batch[0].slice.end_offset)], items)
@@ -920,6 +920,13 @@ impl PullInner {
     }
 }
 
+/// Data sources backing a [`PullShuffleStream`].
+pub struct PullShuffleSources {
+    pub fetcher: Arc<dyn ShuffleChunkFetcher>,
+    pub local: Option<(String, Arc<ShufflePartitionStore>)>,
+    pub overflow_store: Option<Arc<dyn goose_vector::ShuffleStore>>,
+}
+
 /// Demand-driven pull shuffle consumer implementing [`ExchangeBatchStream`].
 pub struct PullShuffleStream {
     inner: Arc<PullInner>,
@@ -937,27 +944,35 @@ impl PullShuffleStream {
         cancelled: Arc<AtomicBool>,
         config: PullShuffleConfig,
     ) -> Self {
-        Self::new_with_overflow_store(
-            job_id, slices, pool, fetcher, local, None, cancelled, config,
+        Self::with_sources(
+            job_id,
+            slices,
+            pool,
+            PullShuffleSources {
+                fetcher,
+                local,
+                overflow_store: None,
+            },
+            cancelled,
+            config,
         )
     }
 
     /// Creates a new hybrid pull stream able to read both local/TCP partition slices and
     /// remote object-store overflow blocks (`PartitionByteSlice::remote_block`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Pull stream constructor accepts explicit job, slices, pool, fetcher, local store, overflow store, cancel flag, and config"
-    )]
-    pub fn new_with_overflow_store(
+    pub fn with_sources(
         job_id: u64,
         slices: Vec<PartitionByteSlice>,
         pool: Arc<MemoryPool>,
-        fetcher: Arc<dyn ShuffleChunkFetcher>,
-        local: Option<(String, Arc<ShufflePartitionStore>)>,
-        overflow_store: Option<Arc<dyn goose_vector::ShuffleStore>>,
+        sources: PullShuffleSources,
         cancelled: Arc<AtomicBool>,
         config: PullShuffleConfig,
     ) -> Self {
+        let PullShuffleSources {
+            fetcher,
+            local,
+            overflow_store,
+        } = sources;
         let active_slices: VecDeque<ActiveSlice> = slices
             .into_iter()
             .filter(|s| s.start_offset < s.end_offset)

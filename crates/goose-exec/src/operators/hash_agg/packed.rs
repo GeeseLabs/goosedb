@@ -14,8 +14,20 @@
 
 //! A layout describes one collision-free concatenation of typed values and NULL tags.
 //! Both drivers and exchanged partitions retain ordinary columns for output and merge.
-use super::*;
 
+use crate::operators::hash_agg::Bitmap;
+use crate::operators::hash_agg::DataType;
+use crate::operators::hash_agg::FlatVector;
+use crate::operators::hash_agg::GenericAggTable;
+use crate::operators::hash_agg::ScalarValue;
+use crate::operators::hash_agg::Vector;
+use crate::operators::hash_agg::canonical_f32_bits;
+use crate::operators::hash_agg::canonical_f64_bits;
+use crate::operators::hash_agg::probe;
+use crate::operators::hash_agg::table::KeyColReader;
+use crate::operators::hash_agg::table::ResolvedKeyVec;
+use crate::operators::hash_agg::table::StoredKeyCol;
+use crate::operators::hash_agg::table::scalar_integer_bits;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IntEnc {
     /// `Int64`/`TimestampMicros` known in `[0, 2^8 - 1]` — occupies 8 value bits.

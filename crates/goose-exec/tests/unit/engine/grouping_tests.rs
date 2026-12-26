@@ -55,18 +55,21 @@ fn build_sparse_int64_join(
         keys.len(),
     )
     .unwrap();
-    let table = HashJoinTable::build_with_input_charge(
+    let fast_paths = goose_exec::FastPathSwitches::default();
+    let table = HashJoinTable::build_with_spec(
         vec![batch],
-        Arc::new(build_schema),
-        &[col("o_orderkey")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: Arc::new(build_schema),
+            build_key_exprs: &[col("o_orderkey")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_join(),
+            drivers: 1,
+            memory_pool: None,
+            null_equals_null: &[false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_join(),
-        1,
-        None,
-        None,
-        &[false],
-        &goose_exec::FastPathSwitches::default(),
     )
     .unwrap();
     // Sparse Int64 keys force Storage::DomainU64 { layout: NarrowDomain::SingleInt }.

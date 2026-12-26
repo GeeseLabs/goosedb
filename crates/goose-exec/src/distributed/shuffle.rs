@@ -39,7 +39,7 @@ use crate::memory_pool::SharedSlabs;
 use crate::metrics::shuffle::ShuffleMetric as M;
 use crate::metrics::shuffle::{self};
 
-#[path = "shuffle_writer.rs"]
+mod summary;
 mod writer;
 
 pub const COMMITTED_CHUNK_TARGET_BYTES: usize = 512 * 1024;
@@ -216,79 +216,7 @@ pub fn with_streaming_shuffle_with_transport<T>(
     let bucket_rows: Vec<AtomicU64> = (0..num_buckets).map(|_| AtomicU64::new(0)).collect();
     let bucket_bytes: Vec<AtomicU64> = (0..num_buckets).map(|_| AtomicU64::new(0)).collect();
 
-    // Charged once per key: the merged ring, or the Bloom all drivers share. A
-    // declined key still reports its range and residue mask without words.
-    let mut summary_charge =
-        MemoryReservation::new(Some(transport.pool.clone()), "Shuffle key summary");
-    let granted: Vec<usize> = exchange
-        .filter_keys
-        .iter()
-        .map(|&(_, words)| {
-            let w = words as usize;
-            if w > 0 && summary_charge.try_grow(w * 8).is_ok() {
-                w
-            } else {
-                0
-            }
-        })
-        .collect();
-    let mut shared_words: Vec<Vec<u64>> = granted
-        .iter()
-        .map(|&w| {
-            if w > DIRECT_BLOOM_MIN_WORDS {
-                vec![0; w]
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-    let membership_words: Vec<usize> = granted
-        .iter()
-        .map(|&w| if w > DIRECT_BLOOM_MIN_WORDS { 0 } else { w })
-        .collect();
-    let observed_keys: Vec<Option<Vec<i64>>> = shared_words
-        .iter()
-        .map(|words| {
-            (!words.is_empty() && summary_charge.try_grow(EXACT_REPLAY_KEYS * 8).is_ok())
-                .then(Vec::new)
-        })
-        .collect();
-    let initial_ranges: Vec<(u32, KeyRange)> = exchange
-        .filter_keys
-        .iter()
-        .map(|&(slot, _)| (slot, KeyRange::default()))
-        .collect();
-    let composite_granted: Vec<usize> = exchange
-        .composite_filter_keys
-        .iter()
-        .map(|&(_, words)| {
-            let w = words as usize;
-            if w > 0 && summary_charge.try_grow(w * 8).is_ok() {
-                w
-            } else {
-                0
-            }
-        })
-        .collect();
-    let mut composite_shared_words: Vec<Vec<u64>> = composite_granted
-        .iter()
-        .map(|&w| {
-            if w > DIRECT_BLOOM_MIN_WORDS {
-                vec![0; w]
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
-    let composite_membership_words: Vec<usize> = composite_granted
-        .iter()
-        .map(|&w| if w > DIRECT_BLOOM_MIN_WORDS { 0 } else { w })
-        .collect();
-    let initial_composites: Vec<(Vec<u32>, KeyRange)> = exchange
-        .composite_filter_keys
-        .iter()
-        .map(|(slots, _)| (slots.clone(), KeyRange::default()))
-        .collect();
+    let mut filter_summary = summary::ShuffleFilterSummary::allocate(exchange, transport.pool);
 
     let emit_segment = |bucket: u16, seq: u64, bytes: Arc<Vec<u8>>| {
         segment
@@ -336,16 +264,22 @@ pub fn with_streaming_shuffle_with_transport<T>(
             retain_local: transport.retain_local,
             retain,
             chunk_seq: &chunk_seq,
-            key_ranges: Mutex::new(initial_ranges),
-            membership_words,
-            shared_blooms: shared_words
+            key_ranges: Mutex::new(std::mem::take(&mut filter_summary.initial_ranges)),
+            membership_words: std::mem::take(&mut filter_summary.membership_words),
+            shared_blooms: filter_summary
+                .shared_words
                 .iter_mut()
                 .map(|words| AtomicU64::from_mut_slice(words) as &[AtomicU64])
                 .collect(),
-            observed_keys: Mutex::new(observed_keys),
-            composite_key_blooms: Mutex::new(initial_composites),
-            composite_membership_words,
-            composite_shared_blooms: composite_shared_words
+            observed_keys: Mutex::new(std::mem::take(&mut filter_summary.observed_keys)),
+            composite_key_blooms: Mutex::new(std::mem::take(
+                &mut filter_summary.initial_composites,
+            )),
+            composite_membership_words: std::mem::take(
+                &mut filter_summary.composite_membership_words,
+            ),
+            composite_shared_blooms: filter_summary
+                .composite_shared_words
                 .iter_mut()
                 .map(|words| AtomicU64::from_mut_slice(words) as &[AtomicU64])
                 .collect(),
@@ -377,7 +311,7 @@ pub fn with_streaming_shuffle_with_transport<T>(
         let r = produce(&shuffle);
         let finish_wait = goose_ir::task_path::wait(goose_ir::task_path::Wait::ExchangeFinish);
         if let Err(e) = &r {
-            record_shuffle_error(&error, &failed, DistributedError::from_exec_value(e));
+            record_shuffle_error(&error, &failed, (**e).clone());
         }
         let mut stats: Vec<BucketStat> = (0..num_buckets)
             .filter_map(|b| {
@@ -431,39 +365,8 @@ pub fn with_streaming_shuffle_with_transport<T>(
     if cancelled.load(Ordering::Acquire) {
         return Err(DistributedError::cancelled("Worker job cancelled"));
     }
-    let (value, mut stats, observed) = result.map_err(|e| DistributedError::from_exec_value(&e))?;
-    if let Some(stat) = stats.iter_mut().find(|stat| !stat.key_ranges.is_empty()) {
-        for (((_, range), words), keys) in
-            stat.key_ranges.iter_mut().zip(shared_words).zip(observed)
-        {
-            if !words.is_empty() && range.mask != 0 {
-                if range.typed_bounds.is_some() || range.typed_bounds_dropped {
-                    *range = KeyRange::from_shared_typed(
-                        range.mask,
-                        words,
-                        range.typed_bounds.take(),
-                        range.typed_bounds_dropped,
-                    );
-                } else {
-                    *range = KeyRange::from_shared(range.min, range.max, range.mask, words, keys);
-                }
-            }
-        }
-    }
-    if let Some(stat) = stats
-        .iter_mut()
-        .find(|stat| !stat.composite_key_blooms.is_empty())
-    {
-        for ((_, range), words) in stat
-            .composite_key_blooms
-            .iter_mut()
-            .zip(composite_shared_words)
-        {
-            if !words.is_empty() && range.mask != 0 {
-                *range = KeyRange::from_shared_typed(range.mask, words, None, false);
-            }
-        }
-    }
+    let (value, mut stats, observed) = result.map_err(|e| (*e).clone())?;
+    filter_summary.finalize_into_stats(&mut stats, observed);
     let sealed = segment
         .map(|segment| segment.into_inner().finish())
         .transpose()?;

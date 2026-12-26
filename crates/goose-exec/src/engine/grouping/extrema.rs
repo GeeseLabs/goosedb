@@ -93,10 +93,8 @@ pub fn witness_source(
     let _deadline = ctx.config.query_deadline.enter();
     let scan_budget = if ctx.config.scan_byte_budget.read_cancellation().is_some() {
         ctx.config.scan_byte_budget.clone()
-    } else if let Some(flag) = &ctx.shared_cancelled {
-        ctx.config
-            .scan_byte_budget
-            .tracked_child(None, Some(Arc::clone(flag)))
+    } else if let Some(flag) = ctx.shared_cancelled() {
+        ctx.config.scan_byte_budget.tracked_child(None, Some(flag))
     } else {
         ctx.config.scan_byte_budget.clone()
     };

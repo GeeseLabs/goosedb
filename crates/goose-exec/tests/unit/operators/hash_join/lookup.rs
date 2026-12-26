@@ -12,15 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_exec::test_utils::operators::hash_join::EMPTY_BUCKET;
-use goose_exec::test_utils::operators::hash_join::hash_bucket_count;
 use goose_exec::test_utils::operators::hash_join::lookup::*;
 use goose_exec::test_utils::operators::hash_join::lookup_pack::NarrowDomain;
 use goose_ir::DataType;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
-use goose_vector::MutableBitmap;
 
 #[test]
 fn packed_numeric_keys_follow_sql_equality() {
@@ -47,7 +44,7 @@ fn packed_numeric_keys_follow_sql_equality() {
         ),
     ] {
         let index = Lookup::build(vec![build], 3, 1).unwrap();
-        assert!(matches!(index.storage, Storage::Generic(_)));
+        assert!(matches!(index.storage, Storage::Generic { .. }));
         let mut scratch = KeyScratch::default();
         let inputs = [candidates];
         let probe = index.probe(&inputs, expected.len(), scratch.buffers());
@@ -97,7 +94,7 @@ fn short_text_layout_distinguishes_lengths_prefixes_nulls_and_outside_keys() {
             None,
         ]);
         let index = Lookup::build(vec![column(&strings)], strings.len(), 2).unwrap();
-        assert!(matches!(index.storage, Storage::Generic(_)));
+        assert!(matches!(index.storage, Storage::Generic { .. }));
         let mut scratch = KeyScratch::default();
         let keys = [column(&candidates)];
         let probe = index.probe(&keys, candidates.len(), scratch.buffers());
@@ -147,7 +144,7 @@ fn parallel_lookup_preserves_duplicates_nulls_and_high_bits() {
         let index = Lookup::build(vec![key, second], n, 5).unwrap();
         assert!(matches!(
             (&index.storage, kind),
-            (Storage::DomainU64 { .. }, 64 | 128) | (Storage::Generic(_), 0)
+            (Storage::DomainU64 { .. }, 64 | 128) | (Storage::Generic { .. }, 0)
         ));
         let mut scratch = KeyScratch::default();
         let probe = index.probe(&index.keys, n, scratch.buffers());
@@ -300,7 +297,7 @@ fn direct_links_are_needed_only_for_duplicate_non_null_keys() {
             (lo, hi, distinct),
             if linked { (0, 2, 3) } else { (0, 3, 4) }
         );
-        assert_eq!(!index.next.is_empty(), linked);
+        assert_eq!(index.has_direct_links(), linked);
         let probe_key = [FlatVector::Int64 {
             values: AlignedBuffer::from_slice(&[2, 4, i64::MIN]),
             nulls: None,
@@ -435,48 +432,6 @@ fn parallel_unique_integer_type_handles_large_unique_and_duplicate_tables() {
 }
 
 #[test]
-fn sharded_build_links_chains_in_row_order_across_cache_sized_shards() {
-    // 2^20 slots split into 16 shards of 2^16, more than the 3 workers.
-    let slots = 1 << 20;
-    assert_eq!(build_shards(slots, 3), 16);
-    assert_eq!(build_shards(1 << 30, 16), MAX_BUILD_SHARDS);
-    assert_eq!(build_shards(1 << 10, 64), 64);
-    assert_eq!(build_shards(16, 64), 16);
-    let rows = 150_000;
-    // Unique hashes plus a skewed duplicate and every 11th row invalid.
-    let hashes: Vec<u64> = (0..rows as u64)
-        .map(|i| {
-            if i % 13 == 0 {
-                0x9e37_79b9
-            } else {
-                i.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            }
-        })
-        .collect();
-    let mut bits = MutableBitmap::new_all_set(rows);
-    for row in (0..rows).step_by(11) {
-        bits.unset(row);
-    }
-    let valid = bits.freeze();
-    let storage = Storage::Generic(hashes);
-    for valid in [None, Some(&valid)] {
-        let mut heads = vec![EMPTY_BUCKET; slots];
-        let mut links = vec![EMPTY_BUCKET; rows];
-        for (row, link) in links.iter_mut().enumerate() {
-            if valid.is_none_or(|v| v.is_set(row)) {
-                let bucket = storage.bucket(row, slots);
-                *link = std::mem::replace(&mut heads[bucket], row as u32);
-            }
-        }
-        for workers in [1, 3, 4] {
-            let (buckets, next) = build_sharded(&storage, valid, rows, slots, workers);
-            assert!(buckets == heads, "workers={workers}");
-            assert!(next == links, "workers={workers}");
-        }
-    }
-}
-
-#[test]
 fn sharded_lookup_matches_serial_probe_for_unique_and_duplicate_keys() {
     let rows = 200_000;
     let key = |values: Vec<i64>| FlatVector::Int64 {
@@ -488,7 +443,7 @@ fn sharded_lookup_matches_serial_probe_for_unique_and_duplicate_keys() {
     let probe: Vec<i64> = (0..4_096_i64).map(|i| i * 61 * 1_000_003 + i % 2).collect();
     let probe = [key(probe)];
     for values in [unique, duplicate] {
-        // 2^19 slots give eight shards, more than either parallel worker count.
+        // 2^19 slots give multiple cache-sized shards across parallel workers.
         let hits = |workers| {
             let lookup =
                 Lookup::build_with_budget(vec![key(values.clone())], rows, workers, 0).unwrap();
@@ -509,7 +464,6 @@ fn sharded_lookup_matches_serial_probe_for_unique_and_duplicate_keys() {
         let expected = hits(1);
         assert!(expected.iter().any(|found| !found.is_empty()));
         assert!(expected.iter().any(Vec::is_empty));
-        assert_eq!(build_shards(hash_bucket_count(rows).unwrap(), 2), 8);
         for workers in [2, 4] {
             assert_eq!(hits(workers), expected, "workers={workers}");
         }

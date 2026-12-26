@@ -207,10 +207,8 @@ pub struct WorkerShuffleReservoirStats {
 }
 
 impl WorkerShuffleReservoirStats {
-    pub fn into_snapshot(
-        self,
-    ) -> goose_exec::distributed::shuffle_reservoir::ShuffleReservoirMetricsSnapshot {
-        goose_exec::distributed::shuffle_reservoir::ShuffleReservoirMetricsSnapshot {
+    pub fn into_snapshot(self) -> goose_exec::metrics::shuffle::ShuffleReservoirMetricsSnapshot {
+        goose_exec::metrics::shuffle::ShuffleReservoirMetricsSnapshot {
             mem_bytes: self.mem_bytes,
             inflight_local_slots: self.inflight_local_slots,
             inflight_s3_slots: self.inflight_s3_slots,
@@ -964,9 +962,8 @@ impl ClusterState {
     /// Aggregates three-tier shuffle reservoir metrics across all registered non-offline workers.
     pub fn aggregate_worker_shuffle_reservoir(
         &self,
-    ) -> goose_exec::distributed::shuffle_reservoir::ShuffleReservoirMetricsSnapshot {
-        let mut total =
-            goose_exec::distributed::shuffle_reservoir::ShuffleReservoirMetricsSnapshot::default();
+    ) -> goose_exec::metrics::shuffle::ShuffleReservoirMetricsSnapshot {
+        let mut total = goose_exec::metrics::shuffle::ShuffleReservoirMetricsSnapshot::default();
         for w in self.workers.read().values() {
             if w.state != WorkerLifecycleState::Offline
                 && let Some(snap) = w.shuffle_reservoir

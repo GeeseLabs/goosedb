@@ -196,10 +196,8 @@ pub fn committed_chunks_for_store(
     Box::new(items.into_iter())
 }
 
-pub enum ChunkSource {
-    Store {
-        segments: HashMap<(u64, u32), crate::distributed::packed::Segment>,
-    },
+pub struct ChunkSource {
+    pub segments: HashMap<(u64, u32), crate::distributed::packed::Segment>,
 }
 
 pub enum ReadRequest {
@@ -224,7 +222,7 @@ impl ChunkSource {
         cursor: &mut CommittedCursor,
         pool: &Arc<MemoryPool>,
     ) -> exn::Result<Option<ReadRequest>, ExecError> {
-        let Self::Store { segments } = self;
+        let segments = &self.segments;
         let Some(&(run, seq)) = cursor.chunks.peek() else {
             return Ok(None);
         };
@@ -237,21 +235,23 @@ impl ChunkSource {
             return Ok(None);
         }
         let first = segment.extent(run, seq)?;
-        let start = first.start;
-        let mut end = first.end;
-        let mut fetched = end - start;
+        let budget = crate::distributed::packed::WINDOW.min(pool.available_bytes() / 8) as u64;
+        let mut window = packed::ExtentWindow::new(
+            &first,
+            segment.coalesce_gap_bytes(),
+            segment.coalesce_max_amplification_pct(),
+            budget,
+        );
+        let first_len = (first.end - first.start) as usize;
         let mut ranges = vec![first];
         let mut charge = MemoryReservation::new(Some(pool.clone()), "Shuffle segment read");
-        if let Err(error) = charge.try_grow(packed::read_workspace(fetched as usize)) {
+        if let Err(error) = charge.try_grow(packed::read_workspace(first_len)) {
             if has_buffered_or_in_flight {
                 return Ok(None);
             }
             return Err(error);
         }
         cursor.chunks.next();
-        let budget = crate::distributed::packed::WINDOW.min(pool.available_bytes() / 8) as u64;
-        let max_gap = segment.coalesce_gap_bytes();
-        let amp_pct = segment.coalesce_max_amplification_pct();
         while let Some(&(next, seq)) = cursor.chunks.peek() {
             if (next.attempt, next.fragment) != (run.attempt, run.fragment)
                 || ranges.len() >= 1024
@@ -260,19 +260,16 @@ impl ChunkSource {
                 break;
             }
             let range = segment.extent(next, seq)?;
-            let useful = fetched + (range.end - range.start);
-            let max_span = useful.saturating_mul(amp_pct) / 100;
-            if range.start < end
-                || range.start - end > max_gap
-                || range.end - start > budget.min(max_span)
-                || charge
-                    .try_resize(packed::read_workspace((range.end - start) as usize))
-                    .is_err()
+            let Some(span) = window.candidate_span(&range) else {
+                break;
+            };
+            if charge
+                .try_resize(packed::read_workspace(span as usize))
+                .is_err()
             {
                 break;
             }
-            fetched = useful;
-            end = range.end;
+            window.accept(&range);
             ranges.push(range);
             cursor.chunks.next();
         }
@@ -443,15 +440,12 @@ pub fn run_prefetch_worker(inner: Arc<CommittedInner>) {
             count,
             bytes,
         };
-        let ChunkSource::Store { segments } = &inner.source;
+        let segments = &inner.source.segments;
         let peer = inner.peers.get(&run.fragment);
-        let start = peer.map(|_| fastant::Instant::now());
+        let start = peer.map(|_| crate::engine::ProfileStart::now());
         let res = segments[&(run.attempt, run.fragment)].read_charged(&ranges, charge);
         if let (Some(peer), Some(start)) = (peer, start) {
-            shuffle::record(
-                peer,
-                &[(M::ObjectReadWaitNs, start.elapsed().as_nanos() as u64)],
-            );
+            shuffle::record(peer, &[(M::ObjectReadWaitNs, start.elapsed_ns())]);
         }
         match res {
             Ok(chunks) => {
@@ -488,7 +482,7 @@ impl CommittedStream {
         cur: &mut CommittedCursor,
         async_store: &AsyncStorePrefetch,
     ) {
-        let ChunkSource::Store { segments } = &inner.source;
+        let segments = &inner.source.segments;
         while let Some(res) = async_store.prefetcher.try_recv() {
             let Some(pending) = async_store.pending.lock().1.remove(&res.tag) else {
                 continue;
@@ -645,7 +639,7 @@ impl CommittedStream {
         {
             return;
         }
-        let ChunkSource::Store { segments } = &self.inner.source;
+        let segments = &self.inner.source.segments;
         if let Some(first_seg) = segments.values().next() {
             let weak_cursor = Arc::downgrade(&self.inner.cursor);
             let weak_cv = Arc::downgrade(&self.inner.cv);
@@ -782,7 +776,7 @@ fn execute_claimed_request(
     let chunk = match request {
         ReadRequest::Buffered(_, chunk) => chunk,
         ReadRequest::Packed(run, ranges, charge) => {
-            let ChunkSource::Store { segments } = &inner.source;
+            let segments = &inner.source.segments;
             let start = peer.map(|_| crate::engine::ProfileStart::now());
             let chunks = {
                 let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);

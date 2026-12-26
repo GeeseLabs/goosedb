@@ -871,16 +871,16 @@ fn scan_batch_floor_prevents_high_driver_fragmentation_and_contracts_under_tight
         false,
     );
     assert!(scan_slot * 32 <= (16 << 20) / 2);
-    let (headroom, read_rows) = compute_scan_headroom_and_rows(
+    let (headroom, read_rows) = compute_scan_headroom_and_rows(ScanHeadroomInput {
         target_bytes,
         max_bytes,
-        scan_slot,
-        Some(16 << 20),
-        0,
-        32,
+        decoder_slot: scan_slot,
+        pool_available_bytes: Some(16 << 20),
+        charge_bytes: 0,
+        effective_drivers: 32,
         scan_width,
         batch_size,
-    );
+    });
     assert!(
         read_rows >= 512,
         "expected >= 512 rows, got {read_rows} (headroom={headroom})"
@@ -889,16 +889,16 @@ fn scan_batch_floor_prevents_high_driver_fragmentation_and_contracts_under_tight
 
     // 2. Non-spillable high-driver scan (64 drivers, 32 MiB pool, 16 MiB available): limit / 64 / 4
     //    = 128 KiB, available / 64 / 2 = 128 KiB -> preserves >= 512 rows.
-    let (_, read_rows_non_spill) = compute_scan_headroom_and_rows(
+    let (_, read_rows_non_spill) = compute_scan_headroom_and_rows(ScanHeadroomInput {
         target_bytes,
-        (32 << 20) / 64 / 4,
-        0,
-        Some(16 << 20),
-        0,
-        64,
+        max_bytes: (32 << 20) / 64 / 4,
+        decoder_slot: 0,
+        pool_available_bytes: Some(16 << 20),
+        charge_bytes: 0,
+        effective_drivers: 64,
         scan_width,
         batch_size,
-    );
+    });
     assert!(read_rows_non_spill >= 512, "got {read_rows_non_spill}");
 
     // 3. Genuine tight memory smoothly contracts below 512 and down to 1 row at zero headroom.
@@ -912,27 +912,27 @@ fn scan_batch_floor_prevents_high_driver_fragmentation_and_contracts_under_tight
         false,
     );
     assert!(tight_slot * 4 <= 8 << 10);
-    let (_, tight_rows) = compute_scan_headroom_and_rows(
+    let (_, tight_rows) = compute_scan_headroom_and_rows(ScanHeadroomInput {
         target_bytes,
-        tight_max,
-        tight_slot,
-        Some(16 << 10),
-        0,
-        4,
+        max_bytes: tight_max,
+        decoder_slot: tight_slot,
+        pool_available_bytes: Some(16 << 10),
+        charge_bytes: 0,
+        effective_drivers: 4,
         scan_width,
         batch_size,
-    );
+    });
     assert!((1..512).contains(&tight_rows), "got {tight_rows}");
 
-    let (_, zero_rows) = compute_scan_headroom_and_rows(
+    let (_, zero_rows) = compute_scan_headroom_and_rows(ScanHeadroomInput {
         target_bytes,
-        tight_max,
-        0,
-        Some(0),
-        0,
-        4,
+        max_bytes: tight_max,
+        decoder_slot: 0,
+        pool_available_bytes: Some(0),
+        charge_bytes: 0,
+        effective_drivers: 4,
         scan_width,
         batch_size,
-    );
+    });
     assert_eq!(zero_rows, 1);
 }

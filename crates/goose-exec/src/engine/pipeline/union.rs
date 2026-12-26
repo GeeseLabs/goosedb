@@ -31,7 +31,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use goose_ir::DataType;
 use goose_ir::JoinType;
 use goose_ir::Schema;
 use parking_lot::Mutex;
@@ -355,21 +354,7 @@ pub fn run_parallel_union_branches(
 }
 
 fn estimated_row_bytes(schema: &Schema) -> u64 {
-    schema
-        .fields
-        .iter()
-        .map(|f| match f.data_type {
-            DataType::Null => 1,
-            DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
-            DataType::Int16 | DataType::UInt16 => 2,
-            DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => 4,
-            DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::TimestampMicros => 8,
-            DataType::Decimal(..) => 16,
-            DataType::Utf8 | DataType::Binary | DataType::Variant => 32,
-            _ => f.data_type.nominal_byte_width() as u64,
-        })
-        .sum::<u64>()
-        .max(8)
+    schema.nominal_row_bytes().max(8) as u64
 }
 
 fn sat_rows_to_u64(rows: f64) -> u64 {

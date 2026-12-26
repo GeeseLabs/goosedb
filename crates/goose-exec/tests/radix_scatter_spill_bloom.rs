@@ -30,15 +30,16 @@ use goose_exec::test_utils::operators::hash_join::JoinProbeScratch;
 use goose_exec::test_utils::operators::hash_join::ProbeSpec;
 use goose_exec::test_utils::operators::hash_join::filter::COMPOSITE_BLOOM_WARMUP_ROWS;
 use goose_exec::test_utils::operators::hash_join::spill::GraceJoinParams;
+use goose_exec::test_utils::operators::hash_join::spill::GracePartitionContext;
 use goose_exec::test_utils::operators::hash_join::spill::GracePartitionWriters;
 use goose_exec::test_utils::operators::hash_join::spill::GraceSource;
-use goose_exec::test_utils::operators::hash_join::spill::SubqueryGraceFacts;
 use goose_exec::test_utils::operators::hash_join::spill::can_grace_spill;
 use goose_exec::test_utils::operators::hash_join::spill::chunked_subquery_join;
 use goose_exec::test_utils::operators::hash_join::spill::execute_single_partition;
 use goose_exec::test_utils::operators::hash_join::spill::grace_partition_keys;
 use goose_exec::test_utils::operators::hash_join::spill::level2_in_memory_join_count;
 use goose_exec::test_utils::operators::hash_join::spill::reset_level2_in_memory_join_count;
+use goose_exec::test_utils::operators::subquery_join::BuildDomainFacts;
 use goose_exec::test_utils::primitives::hash::DEFAULT_HASH_SEED;
 use goose_exec::test_utils::primitives::hash::hash_mix64;
 use goose_exec::test_utils::primitives::radix_scatter::LEVEL1_FANOUT;
@@ -397,13 +398,17 @@ fn grace_two_level_radix_skew_all_standard_joins_and_cancellation_cleanup() {
         spill_runtime: spill_rt,
     };
     subq_cancel.store(true, Ordering::Release);
+    let fast_paths = FastPathSwitches::default();
     let err = subq_src
         .execute_all_with_facts(
-            64,
-            1,
-            Some(Arc::clone(&subq_pool)),
-            Some(&subq_cancel),
-            &FastPathSwitches::default(),
+            &GracePartitionContext {
+                batch_size: 64,
+                num_drivers: 1,
+                memory_pool: Some(Arc::clone(&subq_pool)),
+                cancelled: Some(&subq_cancel),
+                parent_cancelled: None,
+                fast_paths: &fast_paths,
+            },
             None,
             &mut |_| Ok(()),
         )
@@ -484,13 +489,17 @@ fn run_subquery_grace_spill(
     };
 
     let mut out = Vec::new();
+    let fast_paths = FastPathSwitches::default();
     // Pass `None` as override so the test verifies `GraceSource.subquery_facts` persistence.
     let res = source.execute_all_with_facts(
-        64,
-        2,
-        Some(Arc::clone(&pool)),
-        None,
-        &FastPathSwitches::default(),
+        &GracePartitionContext {
+            batch_size: 64,
+            num_drivers: 2,
+            memory_pool: Some(Arc::clone(&pool)),
+            cancelled: None,
+            parent_cancelled: None,
+            fast_paths: &fast_paths,
+        },
         None,
         &mut |b| {
             out.push(b);
@@ -1144,10 +1153,7 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
         null_equals_null: vec![false],
         residual_filter: None,
         output_projection: None,
-        subquery_facts: Some(SubqueryGraceFacts {
-            build_is_empty: false,
-            build_has_null: false,
-        }),
+        subquery_facts: Some(BuildDomainFacts::NonEmptyNoNull),
         metrics: OperatorMetrics::new_arc(),
         spill_runtime: spill_rt,
     };
@@ -1164,10 +1170,7 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
         &*b_reader,
         &*p_reader,
         &params,
-        Some(SubqueryGraceFacts {
-            build_is_empty: false,
-            build_has_null: false,
-        }),
+        Some(BuildDomainFacts::NonEmptyNoNull),
         &mut |_| Ok(()),
     )
     .expect_err("cross-chunk Single duplicate must error");
@@ -1379,16 +1382,21 @@ fn composite_key_local_bloom_filters_high_joint_selectivity_and_bypasses_high_ma
     .unwrap();
 
     let pool = MemoryPool::new(128 * 1024 * 1024);
-    let table = HashJoinTable::build_with_drivers_and_pool(
+    let fast_paths = goose_exec::FastPathSwitches::default();
+    let table = HashJoinTable::build_with_spec(
         vec![build_batch.clone()],
-        Arc::clone(&build_schema),
-        &[col("bk1"), col("bk2")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: Arc::clone(&build_schema),
+            build_key_exprs: &[col("bk1"), col("bk2")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 4,
+            memory_pool: Some(Arc::clone(&pool)),
+            null_equals_null: &[false, false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        4,
-        Some(Arc::clone(&pool)),
-        &[false, false],
     )
     .unwrap();
     let bloom = table
@@ -1454,16 +1462,20 @@ fn composite_key_local_bloom_filters_high_joint_selectivity_and_bypasses_high_ma
     )
     .unwrap();
 
-    let table_hi = HashJoinTable::build_with_drivers_and_pool(
+    let table_hi = HashJoinTable::build_with_spec(
         vec![build_batch],
-        Arc::clone(&build_schema),
-        &[col("bk1"), col("bk2")],
-        JoinType::LeftSemi,
-        Some(&[]),
-        OperatorMetrics::new_arc(),
-        4,
-        Some(Arc::clone(&pool)),
-        &[false, false],
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: Arc::clone(&build_schema),
+            build_key_exprs: &[col("bk1"), col("bk2")],
+            join_type: JoinType::LeftSemi,
+            right_output_indices: Some(&[]),
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 4,
+            memory_pool: Some(Arc::clone(&pool)),
+            null_equals_null: &[false, false],
+            fast_paths: &fast_paths,
+        },
+        None,
     )
     .unwrap();
     let bloom_hi = table_hi.composite_bloom().unwrap();
@@ -1620,29 +1632,38 @@ fn bench_radix_scatter_and_composite_bloom_release() {
     )
     .unwrap();
 
-    let table_bloom = HashJoinTable::build_with_drivers_and_pool(
+    let fast_paths = goose_exec::FastPathSwitches::default();
+    let table_bloom = HashJoinTable::build_with_spec(
         vec![build_batch.clone()],
-        Arc::clone(&build_schema),
-        &[col("bk1"), col("bk2")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: Arc::clone(&build_schema),
+            build_key_exprs: &[col("bk1"), col("bk2")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 4,
+            memory_pool: None,
+            null_equals_null: &[false, false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        4,
-        None,
-        &[false, false],
     )
     .unwrap();
     // Force a baseline table with identical layout but bypassed Bloom for exact A/B.
-    let table_no_bloom = HashJoinTable::build_with_drivers_and_pool(
+    let table_no_bloom = HashJoinTable::build_with_spec(
         vec![build_batch],
-        Arc::clone(&build_schema),
-        &[col("bk1"), col("bk2")],
-        JoinType::Inner,
+        goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+            build_schema: Arc::clone(&build_schema),
+            build_key_exprs: &[col("bk1"), col("bk2")],
+            join_type: JoinType::Inner,
+            right_output_indices: None,
+            metrics: OperatorMetrics::new_arc(),
+            drivers: 4,
+            memory_pool: None,
+            null_equals_null: &[false, false],
+            fast_paths: &fast_paths,
+        },
         None,
-        OperatorMetrics::new_arc(),
-        4,
-        None,
-        &[false, false],
     )
     .unwrap();
     table_no_bloom

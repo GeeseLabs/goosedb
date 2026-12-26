@@ -433,11 +433,7 @@ pub fn chao1_predicts_high_uniqueness(
     if u_sample < PARTIAL_BYPASS_MIN_SAMPLE_UNIQUENESS {
         return false;
     }
-    let d_hat = if f2 > 0 {
-        (d_obs as f64) + (f1 as f64) * (f1 as f64) / (2.0 * (f2 as f64))
-    } else {
-        (d_obs as f64) + (f1 as f64) * (f1.saturating_sub(1) as f64) / 2.0
-    };
+    let d_hat = crate::primitives::radix_scatter::chao1_distinct(d_obs, f1, f2);
     let n = est_total_rows.max(probe_rows as f64);
     let x = n / d_hat.max(1.0);
     let u_pred = if x < 1e-6 {
@@ -707,12 +703,10 @@ pub(in crate::engine) fn try_execute_partial_for_shuffle(
     match super::execute::execute_grouping_filtered_inner(
         req,
         ctx,
-        vec![],
-        &[],
-        None,
-        None,
-        None,
-        Some(stream),
+        super::execute::GroupingOptions {
+            shuffle_stream: Some(stream),
+            ..super::execute::GroupingOptions::default()
+        },
     )? {
         GroupingOutput::Pipeline(source, steps) => {
             let res = run_decomposed_pipeline(

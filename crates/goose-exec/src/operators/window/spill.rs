@@ -35,14 +35,33 @@ use goose_vector::SpillRuntime;
 use parking_lot::Mutex;
 
 use self::frames::FrameState;
-use self::ordered::*;
-use self::runs::*;
-use super::*;
+use crate::ExecError;
+use crate::ExecutionConfig;
+use crate::MemoryPool;
+use crate::MemoryReservation;
 use crate::metrics::OperatorMetrics;
+use crate::operators::ordering::concat_batches;
 use crate::operators::sort::FinishSortParams;
 use crate::operators::sort::LocalSortState;
-use crate::operators::sort::compare_vector_row_to_scalar;
 use crate::operators::sort::finish_sort_states;
+use crate::operators::window::Arc;
+use crate::operators::window::FilterOp;
+use crate::operators::window::RowVector;
+use crate::operators::window::Schema;
+use crate::operators::window::Vector;
+use crate::operators::window::WindowExpr;
+use crate::operators::window::WindowFunc;
+use crate::operators::window::WindowOutput;
+use crate::operators::window::competing_partition_keys;
+use crate::operators::window::execute_charged;
+use crate::operators::window::spill::ordered::OrderedWindow;
+use crate::operators::window::spill::runs::RunWriter;
+use crate::operators::window::spill::runs::SpillRun;
+use crate::operators::window::spill::runs::WindowPartitionWriters;
+use crate::operators::window::spill::runs::materialize_slice;
+use crate::operators::window::spill::runs::sort_spill_reader_streaming;
+use crate::operators::window::spill::runs::spill_slices;
+use crate::operators::window::streaming_bounded_rank_prefilter;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::PartitionResult;
 use crate::spill_buffer::SpillableBatchBuffer;
@@ -77,78 +96,6 @@ pub struct WindowStage<'a> {
     pub check_cancelled: &'a (dyn Fn() -> exn::Result<(), ExecError> + Sync),
 }
 
-#[cfg(feature = "test-utils")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The window stage reuses the pipeline's execution resources"
-)]
-pub fn execute_stream(
-    input: BatchStream,
-    input_schema: Arc<Schema>,
-    exprs: &[WindowExpr],
-    limit: Option<usize>,
-    schema: Arc<Schema>,
-    config: &ExecutionConfig,
-    pool: Option<Arc<MemoryPool>>,
-    spill_runtime: Option<Arc<dyn SpillRuntime>>,
-    metrics: Arc<OperatorMetrics>,
-    cancelled: Option<&AtomicBool>,
-    parent_cancelled: Option<&AtomicBool>,
-    check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
-) -> exn::Result<BatchStream, ExecError> {
-    execute_stream_filtered(
-        input,
-        input_schema,
-        exprs,
-        limit,
-        schema,
-        config,
-        pool,
-        spill_runtime,
-        metrics,
-        None,
-        cancelled,
-        parent_cancelled,
-        check_cancelled,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The window stage reuses the pipeline's execution resources"
-)]
-pub fn execute_stream_filtered(
-    input: BatchStream,
-    input_schema: Arc<Schema>,
-    exprs: &[WindowExpr],
-    limit: Option<usize>,
-    schema: Arc<Schema>,
-    config: &ExecutionConfig,
-    pool: Option<Arc<MemoryPool>>,
-    spill_runtime: Option<Arc<dyn SpillRuntime>>,
-    metrics: Arc<OperatorMetrics>,
-    post_filter: Option<&FilterOp>,
-    cancelled: Option<&AtomicBool>,
-    parent_cancelled: Option<&AtomicBool>,
-    check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
-) -> exn::Result<BatchStream, ExecError> {
-    let stage = WindowStage {
-        input_schema,
-        exprs,
-        limit,
-        schema,
-        config,
-        pool,
-        runtime: spill_runtime,
-        metrics,
-        post_filter,
-        cancelled,
-        parent_cancelled,
-        check_cancelled,
-    };
-    stage.execute(input)
-}
-
 impl WindowStage<'_> {
     fn check(&self) -> exn::Result<(), ExecError> {
         (self.check_cancelled)()
@@ -164,7 +111,7 @@ impl WindowStage<'_> {
         MemoryReservation::new(self.pool.clone(), "WindowExec")
     }
 
-    fn execute(&self, input: BatchStream) -> exn::Result<BatchStream, ExecError> {
+    pub fn execute(&self, input: BatchStream) -> exn::Result<BatchStream, ExecError> {
         self.check()?;
         if input.num_rows() == 0 || self.limit == Some(0) {
             return Ok(BatchStream::default());
@@ -507,15 +454,15 @@ impl WindowStage<'_> {
         reservation: &mut MemoryReservation,
     ) -> exn::Result<WindowOutput, ExecError> {
         execute_charged(
-            batches,
-            input_bytes,
-            drop_input_early,
-            &self.input_schema,
-            self.exprs,
-            self.limit,
-            &self.schema,
-            self.config,
-            self.pool.clone(),
+            (batches, input_bytes, drop_input_early),
+            &super::WindowBatchSpec {
+                input: &self.input_schema,
+                exprs: self.exprs,
+                limit: self.limit,
+                schema: &self.schema,
+                config: self.config,
+                memory_pool: self.pool.clone(),
+            },
             reservation,
             self.post_filter,
             &|| self.check(),
@@ -626,15 +573,15 @@ impl WindowStage<'_> {
                     let mut config = self.config.clone();
                     config.num_drivers = 1;
                     execute_charged(
-                        &mut batches,
-                        loaded_bytes,
-                        true,
-                        &self.input_schema,
-                        self.exprs,
-                        self.limit,
-                        &self.schema,
-                        &config,
-                        self.pool.clone(),
+                        (&mut batches, loaded_bytes, true),
+                        &super::WindowBatchSpec {
+                            input: &self.input_schema,
+                            exprs: self.exprs,
+                            limit: self.limit,
+                            schema: &self.schema,
+                            config: &config,
+                            memory_pool: self.pool.clone(),
+                        },
                         &mut charge,
                         self.post_filter,
                         &|| self.check(),

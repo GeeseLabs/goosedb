@@ -27,13 +27,9 @@
 //!   holding the largest remaining queue so peers preserve sequential locality.
 //! - **30% async prefetch**: [`DynamicWorkLeaseClient`] prefetches the next lease over
 //!   `RpcLane::Control` when local units drop to `<= 30%` of the previous grant, hiding RTT.
-//! - **Terminal `ShufflePartition` paging**: [`ResultPartitionPager`] streams large `SELECT`
-//!   outputs directly from worker `ShufflePartitionStore`s under a bounded memory ceiling so the
-//!   coordinator never buffers the full result set.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -42,28 +38,18 @@ use std::time::Duration;
 
 use goose_ir::ErrorCode;
 use goose_vector::QueryDeadline;
-use goose_vector::RowVector;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 
 use super::DistributedError;
-use super::partition_store::ExchangeDirectory;
-use super::partition_store::ShufflePartitionStore;
 use super::protocol::WireMessage;
-use super::pull_stream::PullShuffleConfig;
-use super::pull_stream::PullShuffleStats;
-use super::pull_stream::PullShuffleStream;
-use super::pull_stream::ShuffleChunkFetcher;
 use super::stage_sessions::StageSessions;
-use super::transport::ListenerThread;
+use super::transport::CallbackServer;
 use super::transport::RpcAuthScope;
 use super::transport::RpcAuthToken;
 use super::transport::send_control_rpc;
-use super::transport::start_listener_with_auth;
-use crate::engine::ExchangeBatchStream;
 use crate::error::ExecError;
-use crate::memory_pool::MemoryPool;
 
 /// Maximum split/slice count assigned statically in the initial stage launch (0 Lease RPCs).
 pub const STATIC_LEASE_THRESHOLD: usize = 100;
@@ -144,6 +130,7 @@ pub struct LeaseGrant<T> {
 }
 
 /// Diagnostic counters for one [`WorkLeaseQueue`].
+#[cfg(feature = "test-utils")]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WorkLeaseStats {
     pub total_units: usize,
@@ -306,6 +293,7 @@ impl<T> WorkLeaseQueue<T> {
     }
 
     /// Returns a point-in-time snapshot of lease statistics.
+    #[cfg(feature = "test-utils")]
     pub fn stats(&self) -> WorkLeaseStats {
         let inner = self.inner.lock();
         WorkLeaseStats {
@@ -386,13 +374,13 @@ impl WorkLeaseRegistry {
 
 /// Lightweight coordinator callback server serving `WireMessage::LeaseWork` on `RpcLane::Control`.
 pub struct WorkLeaseServer {
-    addr: String,
     registry: Arc<WorkLeaseRegistry>,
-    listener: Option<ListenerThread>,
+    server: CallbackServer,
 }
 
 impl WorkLeaseServer {
     /// Starts a control-lane work-lease callback listener bound to `bind_addr`.
+    #[cfg(feature = "test-utils")]
     pub fn start(
         bind_addr: &str,
         auth: Option<RpcAuthToken>,
@@ -415,53 +403,23 @@ impl WorkLeaseServer {
         advertise_host: Option<&str>,
         auth: Option<RpcAuthToken>,
     ) -> exn::Result<Self, DistributedError> {
-        let listener = TcpListener::bind(bind_addr).map_err(|e| {
-            DistributedError::transport(format!(
-                "Failed to bind work lease listener on {bind_addr}: {e}"
-            ))
-        })?;
-        let local = listener.local_addr().map_err(|e| {
-            DistributedError::transport(format!("Failed to inspect work lease address: {e}"))
-        })?;
-        let addr = match advertise_host {
-            Some(host) => match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
-                Ok(ip) => std::net::SocketAddr::new(ip, local.port()).to_string(),
-                Err(_) => format!("{host}:{}", local.port()),
-            },
-            None => local.to_string(),
-        };
         let registry = WorkLeaseRegistry::new();
         let reg_ref = Arc::clone(&registry);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let listener = start_listener_with_auth(listener, shutdown, true, auth, move |msg| {
-            reg_ref.handle_message(msg)
-        })
-        .map_err(|e| {
-            DistributedError::transport(format!("Failed to start work lease listener: {e}"))
-        })?;
-        Ok(Self {
-            addr,
-            registry,
-            listener: Some(listener),
-        })
+        let server =
+            CallbackServer::start("work lease", bind_addr, advertise_host, auth, move |msg| {
+                reg_ref.handle_message(msg)
+            })?;
+        Ok(Self { registry, server })
     }
 
     /// Address workers connect to on `RpcLane::Control` for dynamic `LeaseWork` calls.
     pub fn addr(&self) -> &str {
-        &self.addr
+        self.server.addr()
     }
 
     /// Returns the shared [`WorkLeaseRegistry`].
     pub fn registry(&self) -> &Arc<WorkLeaseRegistry> {
         &self.registry
-    }
-}
-
-impl Drop for WorkLeaseServer {
-    fn drop(&mut self) {
-        if let Some(listener) = self.listener.take() {
-            listener.stop();
-        }
     }
 }
 
@@ -504,7 +462,7 @@ impl WorkLeaseFetcher<u32> for ControlLaneWorkLeaseFetcher {
             stage_id: self.stage_id,
             worker_id,
         };
-        let reply = send_control_rpc(&self.addr, &msg).map_err(ExecError::from_distributed)?;
+        let reply = send_control_rpc(&self.addr, &msg)?;
         match reply {
             WireMessage::WorkLeaseReply {
                 unit_ids,
@@ -523,6 +481,7 @@ impl WorkLeaseFetcher<u32> for ControlLaneWorkLeaseFetcher {
 }
 
 /// Diagnostic stats recorded by [`DynamicWorkLeaseClient`].
+#[cfg(feature = "test-utils")]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DynamicLeaseClientStats {
     pub units_consumed: u64,
@@ -764,6 +723,7 @@ impl<T: Send + 'static> DynamicWorkLeaseClient<T> {
     }
 
     /// Returns a snapshot of client consumption, RPC, prefetch, and stall counters.
+    #[cfg(feature = "test-utils")]
     pub fn stats(&self) -> DynamicLeaseClientStats {
         DynamicLeaseClientStats {
             units_consumed: self.inner.units_consumed.load(Ordering::Relaxed),
@@ -781,187 +741,5 @@ impl<T: Send + 'static> Drop for DynamicWorkLeaseClient<T> {
         if let Some(pool) = &self.prefetcher {
             pool.close();
         }
-    }
-}
-
-/// Paged terminal result puller for large `SELECT` outputs stored in worker
-/// [`ShufflePartitionStore`]s.
-///
-/// Streams pages of up to `max_rows` rows on demand while strictly bounding buffered bytes via
-/// [`PullShuffleConfig::max_inflight_fetch_bytes`], ensuring the coordinator never materializes
-/// or proxies the entire query result set in memory.
-pub struct ResultPartitionPager {
-    streams: Mutex<std::collections::VecDeque<PullShuffleStream>>,
-    completed_stats: Mutex<PullShuffleStats>,
-    carry: Mutex<Option<RowVector>>,
-    cancelled: Arc<AtomicBool>,
-    deadline: QueryDeadline,
-}
-
-impl ResultPartitionPager {
-    /// Opens a paged reader across all terminal partitions listed in `directory`.
-    pub fn open(
-        job_id: u64,
-        directory: &ExchangeDirectory,
-        pool: Arc<MemoryPool>,
-        fetcher: Arc<dyn ShuffleChunkFetcher>,
-        local: Option<(String, Arc<ShufflePartitionStore>)>,
-        cancelled: Arc<AtomicBool>,
-        config: PullShuffleConfig,
-    ) -> Self {
-        let all_parts: Vec<u16> = (0..directory.num_partitions).collect();
-        let slices = directory.plan_worker_slices(&all_parts, 0, false);
-        let stream = PullShuffleStream::new(
-            job_id,
-            slices,
-            pool,
-            fetcher,
-            local,
-            cancelled.clone(),
-            config,
-        );
-        let mut streams = std::collections::VecDeque::with_capacity(1);
-        streams.push_back(stream);
-        Self {
-            streams: Mutex::new(streams),
-            completed_stats: Mutex::new(PullShuffleStats::default()),
-            carry: Mutex::new(None),
-            cancelled,
-            deadline: QueryDeadline::current(),
-        }
-    }
-
-    /// Opens a paged reader that drains `directory` one producer slice at a time in strict
-    /// producer order (`0..W`), preserving global ordering across range-sorted worker outputs.
-    pub fn open_ordered(
-        job_id: u64,
-        directory: &ExchangeDirectory,
-        pool: Arc<MemoryPool>,
-        fetcher: Arc<dyn ShuffleChunkFetcher>,
-        local: Option<(String, Arc<ShufflePartitionStore>)>,
-        cancelled: Arc<AtomicBool>,
-        config: PullShuffleConfig,
-    ) -> Self {
-        let all_parts: Vec<u16> = (0..directory.num_partitions).collect();
-        let mut slices = directory.plan_worker_slices(&all_parts, 0, false);
-        slices.sort_by_key(|s| (s.producer_id, s.partition_id));
-        let mut streams = std::collections::VecDeque::with_capacity(slices.len());
-        for slice in slices {
-            streams.push_back(PullShuffleStream::new(
-                job_id,
-                vec![slice],
-                Arc::clone(&pool),
-                Arc::clone(&fetcher),
-                local.clone(),
-                Arc::clone(&cancelled),
-                config,
-            ));
-        }
-        Self {
-            streams: Mutex::new(streams),
-            completed_stats: Mutex::new(PullShuffleStats::default()),
-            carry: Mutex::new(None),
-            cancelled,
-            deadline: QueryDeadline::current(),
-        }
-    }
-
-    fn next_stream_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
-        loop {
-            let next = {
-                let mut streams = self.streams.lock();
-                let Some(front) = streams.front() else {
-                    return Ok(None);
-                };
-                match front.next_batch()? {
-                    Some(batch) => return Ok(Some(batch)),
-                    None => {
-                        let done = streams.pop_front().expect("front exists");
-                        let st = done.stats();
-                        let mut acc = self.completed_stats.lock();
-                        acc.remote_fetches = acc.remote_fetches.saturating_add(st.remote_fetches);
-                        acc.local_fetches = acc.local_fetches.saturating_add(st.local_fetches);
-                        acc.wire_bytes_fetched =
-                            acc.wire_bytes_fetched.saturating_add(st.wire_bytes_fetched);
-                        acc.local_zero_copy_batches = acc
-                            .local_zero_copy_batches
-                            .saturating_add(st.local_zero_copy_batches);
-                        acc.pending_polls = acc.pending_polls.saturating_add(st.pending_polls);
-                        acc.peak_inflight_bytes =
-                            acc.peak_inflight_bytes.max(st.peak_inflight_bytes);
-                        None
-                    }
-                }
-            };
-            if next.is_some() {
-                return Ok(next);
-            }
-        }
-    }
-
-    /// Reads the next page containing at most `max_rows` rows (`Ok(Vec::new())` at EOF).
-    pub fn next_page(&self, max_rows: usize) -> exn::Result<Vec<RowVector>, ExecError> {
-        let _deadline = self.deadline.enter();
-        let check = || -> exn::Result<(), ExecError> {
-            if self.cancelled.load(Ordering::Acquire)
-                || QueryDeadline::current().remaining_ms() == Some(0)
-            {
-                exn::bail!(ExecError::cancelled("Result paging cancelled"));
-            }
-            Ok(())
-        };
-        check()?;
-        if max_rows == 0 {
-            return Ok(Vec::new());
-        }
-        let mut carry = self.carry.lock();
-        let mut out = Vec::new();
-        let mut remaining = max_rows;
-        while remaining > 0 {
-            check()?;
-            let batch = if let Some(pending) = carry.take() {
-                pending
-            } else {
-                let Some(next) = self.next_stream_batch()? else {
-                    break;
-                };
-                next
-            };
-            let active = batch.active_rows();
-            if active == 0 {
-                continue;
-            }
-            if active <= remaining {
-                remaining -= active;
-                out.push(batch);
-            } else {
-                let compact = batch.into_compact();
-                let head = compact.slice(0, remaining);
-                let tail = compact.slice(remaining, compact.num_rows - remaining);
-                *carry = Some(tail);
-                out.push(head);
-                break;
-            }
-        }
-        check()?;
-        Ok(out)
-    }
-
-    /// Returns underlying pull-shuffle diagnostics (including peak in-flight bytes).
-    pub fn stats(&self) -> PullShuffleStats {
-        let mut acc = *self.completed_stats.lock();
-        let streams = self.streams.lock();
-        for s in streams.iter() {
-            let st = s.stats();
-            acc.remote_fetches = acc.remote_fetches.saturating_add(st.remote_fetches);
-            acc.local_fetches = acc.local_fetches.saturating_add(st.local_fetches);
-            acc.wire_bytes_fetched = acc.wire_bytes_fetched.saturating_add(st.wire_bytes_fetched);
-            acc.local_zero_copy_batches = acc
-                .local_zero_copy_batches
-                .saturating_add(st.local_zero_copy_batches);
-            acc.pending_polls = acc.pending_polls.saturating_add(st.pending_polls);
-            acc.peak_inflight_bytes = acc.peak_inflight_bytes.max(st.peak_inflight_bytes);
-        }
-        acc
     }
 }

@@ -17,8 +17,10 @@
 //! offset/length pairs in the index; data frames retain their existing wire encoding.
 
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use goose_vector::ShuffleSegmentId;
 use goose_vector::ShuffleSegmentWriter;
@@ -109,10 +111,6 @@ pub(super) fn read_workspace(len: usize) -> usize {
     } else {
         request
     }
-}
-
-pub fn segment_id(job: u64, run: ChunkRun) -> ShuffleSegmentId {
-    id(job, run)
 }
 
 pub fn index_prefix_budget(pool: &Arc<MemoryPool>) -> usize {
@@ -207,7 +205,7 @@ impl<'a> Publisher<'a> {
         let mut reservation = MemoryReservation::new(Some(pool.clone()), "Packed shuffle writer");
         reservation
             .try_grow((buckets + 1) * 8 + HEADER)
-            .map_err(|e| DistributedError::from_exec_value(&e))?;
+            .map_err(|e| (*e).clone())?;
         let block = store.segment_block_bytes().max(1);
         let max_concurrency = store.segment_upload_concurrency().max(1);
         // Acquire the multipart window before producers can fill the same pool with queued
@@ -232,7 +230,7 @@ impl<'a> Publisher<'a> {
                             break;
                         }
                         Err(e) if cand == 1 => {
-                            return Err(DistributedError::from_exec_value(&e));
+                            return Err((*e).clone());
                         }
                         Err(_) => {}
                     }
@@ -416,7 +414,7 @@ impl<'a> Publisher<'a> {
                     if !self.flush_largest_owner()? {
                         self.reservation
                             .try_grow(RECORD_CHARGE)
-                            .map_err(|e| DistributedError::from_exec_value(&e))?;
+                            .map_err(|e| (*e).clone())?;
                         break;
                     }
                 }
@@ -443,7 +441,7 @@ impl<'a> Publisher<'a> {
                     required - self.reserved_block,
                     self.concurrency,
                 ))
-                .map_err(|e| DistributedError::from_exec_value(&e))?;
+                .map_err(|e| (*e).clone())?;
             self.reserved_block = required;
         }
         if self.writer.is_none() {
@@ -504,7 +502,7 @@ impl<'a> Publisher<'a> {
         }
         self.reservation
             .try_resize(index.capacity())
-            .map_err(|e| DistributedError::from_exec_value(&e))?;
+            .map_err(|e| (*e).clone())?;
         Ok(SealedSegment {
             store: self.store.clone(),
             id: self.id,
@@ -869,9 +867,6 @@ pub struct CoalesceRequest<'a> {
 /// directly into [`Publisher::open_with_owners`], grouping frames contiguously per consumer
 /// owner so downstream consumers open `O(sqrt(N))` coalesced segments instead of `N` raw ones.
 pub fn coalesce_segments(req: CoalesceRequest<'_>) -> Result<Vec<ChunkRun>, DistributedError> {
-    use std::collections::BTreeMap;
-    use std::sync::atomic::Ordering;
-
     let CoalesceRequest {
         store,
         job,
@@ -904,13 +899,7 @@ pub fn coalesce_segments(req: CoalesceRequest<'_>) -> Result<Vec<ChunkRun>, Dist
     let ordered_segments: Vec<((u64, u32), Vec<ChunkRun>)> = by_segment.into_iter().collect();
     let prefix_reqs: Vec<_> = ordered_segments
         .iter()
-        .map(|(_, runs)| {
-            (
-                segment_id(job, runs[0]),
-                prefix_bytes,
-                store.request_observer(),
-            )
-        })
+        .map(|(_, runs)| (id(job, runs[0]), prefix_bytes, store.request_observer()))
         .collect();
     let prefixes = store
         .segment_index_prefixes(&prefix_reqs, ordered_segments.len().clamp(1, 16))
@@ -950,13 +939,11 @@ pub fn coalesce_segments(req: CoalesceRequest<'_>) -> Result<Vec<ChunkRun>, Dist
             prefetched,
             None,
         )
-        .map_err(|e| DistributedError::from_exec_value(&e))?;
+        .map_err(|e| (*e).clone())?;
         let mut extents: Vec<(u16, Range<u64>)> = Vec::new();
         for run in &runs {
             for seq in 0..run.count {
-                let ext = seg
-                    .extent(*run, seq)
-                    .map_err(|e| DistributedError::from_exec_value(&e))?;
+                let ext = seg.extent(*run, seq).map_err(|e| (*e).clone())?;
                 extents.push((run.bucket, ext));
             }
         }
@@ -969,31 +956,21 @@ pub fn coalesce_segments(req: CoalesceRequest<'_>) -> Result<Vec<ChunkRun>, Dist
                 return Err(DistributedError::cancelled("Shuffle coalescing cancelled"));
             }
             let first = extents[idx].1.clone();
-            let start = first.start;
-            let mut end = first.end;
-            let mut fetched = end - start;
+            let mut window = ExtentWindow::new(&first, max_gap, amp_pct, read_window);
             let mut batch_buckets = vec![extents[idx].0];
             let mut batch_ranges = vec![first];
             idx += 1;
             while idx < extents.len() && batch_ranges.len() < 1024 {
                 let (bucket, ref range) = extents[idx];
-                let useful = fetched + (range.end - range.start);
-                let max_span = useful.saturating_mul(amp_pct) / 100;
-                if range.start < end
-                    || range.start - end > max_gap
-                    || range.end - start > read_window.min(max_span)
-                {
+                if window.candidate_span(range).is_none() {
                     break;
                 }
-                fetched = useful;
-                end = range.end;
+                window.accept(range);
                 batch_buckets.push(bucket);
                 batch_ranges.push(range.clone());
                 idx += 1;
             }
-            let payloads = seg
-                .read(&batch_ranges, pool)
-                .map_err(|e| DistributedError::from_exec_value(&e))?;
+            let payloads = seg.read(&batch_ranges, pool).map_err(|e| (*e).clone())?;
             for (bucket, payload) in batch_buckets.into_iter().zip(payloads) {
                 let b = usize::from(bucket);
                 if b >= buckets {
@@ -1021,4 +998,45 @@ pub fn coalesce_segments(req: CoalesceRequest<'_>) -> Result<Vec<ChunkRun>, Dist
         }
     }
     Ok(out_runs)
+}
+
+/// Bounded byte-range coalescing window shared by object-store shuffle readers
+/// and exchange coalescers.
+pub(crate) struct ExtentWindow {
+    start: u64,
+    end: u64,
+    fetched: u64,
+    max_gap: u64,
+    amp_pct: u64,
+    max_window: u64,
+}
+
+impl ExtentWindow {
+    pub(crate) fn new(first: &Range<u64>, max_gap: u64, amp_pct: u64, max_window: u64) -> Self {
+        Self {
+            start: first.start,
+            end: first.end,
+            fetched: first.end - first.start,
+            max_gap,
+            amp_pct,
+            max_window,
+        }
+    }
+
+    /// Returns the expanded total window span (`range.end - start`) when `range`
+    /// satisfies monotonicity, gap, amplification, and window limits.
+    pub(crate) fn candidate_span(&self, range: &Range<u64>) -> Option<u64> {
+        if range.start < self.end || range.start - self.end > self.max_gap {
+            return None;
+        }
+        let useful = self.fetched + (range.end - range.start);
+        let max_span = useful.saturating_mul(self.amp_pct) / 100;
+        let span = range.end - self.start;
+        (span <= self.max_window.min(max_span)).then_some(span)
+    }
+
+    pub(crate) fn accept(&mut self, range: &Range<u64>) {
+        self.fetched += range.end - range.start;
+        self.end = range.end;
+    }
 }

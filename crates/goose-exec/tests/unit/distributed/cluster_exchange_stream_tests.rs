@@ -180,7 +180,7 @@ mod replay_tests {
                 cv: Default::default(),
                 enable_prefetch: false,
                 prefetch_stopped: AtomicBool::new(false),
-                source: ChunkSource::Store {
+                source: ChunkSource {
                     segments: HashMap::from([((10, 0), segment)]),
                 },
                 cursor: Arc::new(Mutex::new(CommittedCursor {
@@ -313,7 +313,7 @@ mod replay_tests {
                 cv: Default::default(),
                 enable_prefetch: true,
                 prefetch_stopped: AtomicBool::new(false),
-                source: ChunkSource::Store { segments },
+                source: ChunkSource { segments },
                 cursor: Arc::new(Mutex::new(CommittedCursor {
                     chunks: chunks.peekable(),
                     encoded: Default::default(),
@@ -415,7 +415,7 @@ mod replay_tests {
             cv: Default::default(),
             enable_prefetch: true,
             prefetch_stopped: AtomicBool::new(false),
-            source: ChunkSource::Store { segments },
+            source: ChunkSource { segments },
             cursor: Arc::new(Mutex::new(CommittedCursor {
                 chunks: chunks.peekable(),
                 encoded: Default::default(),
@@ -602,7 +602,7 @@ mod replay_tests {
                 cv: Default::default(),
                 enable_prefetch: true,
                 prefetch_stopped: AtomicBool::new(false),
-                source: ChunkSource::Store { segments },
+                source: ChunkSource { segments },
                 cursor: Arc::new(Mutex::new(CommittedCursor::new(chunks))),
             }),
             prefetch_handles: Mutex::default(),
@@ -699,7 +699,7 @@ mod replay_tests {
                 cv: Default::default(),
                 enable_prefetch: false,
                 prefetch_stopped: AtomicBool::new(false),
-                source: ChunkSource::Store {
+                source: ChunkSource {
                     segments: HashMap::new(),
                 },
                 cursor: Arc::new(Mutex::new(CommittedCursor {
@@ -798,7 +798,7 @@ mod replay_tests {
                 cv: Default::default(),
                 enable_prefetch: true,
                 prefetch_stopped: AtomicBool::new(false),
-                source: ChunkSource::Store {
+                source: ChunkSource {
                     segments: HashMap::from([((1, 0), seg)]),
                 },
                 cursor: Arc::new(Mutex::new(CommittedCursor {

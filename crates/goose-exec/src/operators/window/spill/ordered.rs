@@ -14,8 +14,33 @@
 
 //! Ordered partition spill cursors and streaming window row emission.
 
-use super::*;
-
+use crate::ExecError;
+use crate::MemoryPool;
+use crate::MemoryReservation;
+use crate::operators::ordering::compare_vector_row_to_scalar;
+use crate::operators::sort;
+use crate::operators::window::CompiledKeys;
+use crate::operators::window::Expr;
+use crate::operators::window::FlatVector;
+use crate::operators::window::PreparedFilter;
+use crate::operators::window::PreparedValue;
+use crate::operators::window::RowVector;
+use crate::operators::window::ScalarValue;
+use crate::operators::window::SelectivityVector;
+use crate::operators::window::Vector;
+use crate::operators::window::WindowExpr;
+use crate::operators::window::WindowFunc;
+use crate::operators::window::WindowStage;
+use crate::operators::window::concat_workspace_bytes;
+use crate::operators::window::slice_selectivity;
+use crate::operators::window::spill::DataType;
+use crate::operators::window::spill::ErrorCode;
+use crate::operators::window::spill::FrameState;
+use crate::operators::window::spill::MutableBuffer;
+use crate::operators::window::spill::SortExpr;
+use crate::operators::window::spill::TableSet;
+use crate::operators::window::spill::runs::IndexedRun;
+use crate::spill_buffer::SpillableBatchBuffer;
 pub(super) struct SpillCursor<'a> {
     run: &'a IndexedRun,
     stage: &'a WindowStage<'a>,
@@ -82,7 +107,6 @@ impl WindowStage<'_> {
             usize,
         ) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        use crate::operators::sort;
         if batch.num_rows == 0 || !self.pool.as_ref().is_some_and(|pool| pool.is_bounded()) {
             self.check()?;
             let base = memory.bytes();

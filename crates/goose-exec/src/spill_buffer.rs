@@ -1018,6 +1018,36 @@ impl SpillableBatchBuffer {
         self.push_with_charge(batch, None)
     }
 
+    fn commit_or_spill_batch(
+        &mut self,
+        batch: RowVector,
+        reservation: Option<MemoryReservation>,
+        live_bytes: Option<usize>,
+    ) -> exn::Result<(), ExecError> {
+        if let Some(reservation) = reservation {
+            if let Some(live_bytes) = live_bytes {
+                self.memory_bytes = live_bytes;
+                self.slabs.extend(reservation.slab_keys());
+            }
+            self.in_memory.push_back(BufferedBatch {
+                batch,
+                reservation: Some(reservation),
+            });
+        } else {
+            let runtime = self.runtime.as_ref().expect("spill requires a runtime");
+            let mut writer = runtime
+                .create_spill_file(self.label)
+                .map_err(ExecError::from_io)?;
+            let bytes = writer
+                .write_streaming_batch(&batch)
+                .map_err(ExecError::from_io)?;
+            self.metrics.add_spill_files(1);
+            self.metrics.add_spilled_bytes(bytes);
+            self.writer = Some(writer);
+        }
+        Ok(())
+    }
+
     /// Appends a batch whose `MemoryReservation` was pre-charged off-lock via
     /// [`try_precharge_batch`], preserving identical soft-limit and spill semantics.
     pub fn push_precharged(&mut self, item: PrechargedBatch) -> exn::Result<(), ExecError> {
@@ -1045,28 +1075,13 @@ impl SpillableBatchBuffer {
         let fits_soft_limit = live_bytes
             .zip(self.soft_limit)
             .is_none_or(|(live, cap)| live <= cap);
-        if !fits_soft_limit {
-            drop(reservation);
-            let runtime = self.runtime.as_ref().expect("spill requires a runtime");
-            let mut writer = runtime
-                .create_spill_file(self.label)
-                .map_err(ExecError::from_io)?;
-            let bytes = writer
-                .write_streaming_batch(&batch)
-                .map_err(ExecError::from_io)?;
-            self.metrics.add_spill_files(1);
-            self.metrics.add_spilled_bytes(bytes);
-            self.writer = Some(writer);
+        let accepted = if fits_soft_limit {
+            Some(reservation)
         } else {
-            if let Some(live_bytes) = live_bytes {
-                self.memory_bytes = live_bytes;
-                self.slabs.extend(reservation.slab_keys());
-            }
-            self.in_memory.push_back(BufferedBatch {
-                batch,
-                reservation: Some(reservation),
-            });
-        }
+            drop(reservation);
+            None
+        };
+        self.commit_or_spill_batch(batch, accepted, live_bytes)?;
         self.batches += 1;
         self.rows += rows;
         Ok(())
@@ -1106,40 +1121,20 @@ impl SpillableBatchBuffer {
             let fits_soft_limit = live_bytes
                 .zip(self.soft_limit)
                 .is_none_or(|(live, cap)| live <= cap);
-            let spill = if fits_soft_limit {
+            let accepted = if fits_soft_limit {
                 match reservation.charge_batch_with_exclusive(private, exclusive, slabs, donor) {
-                    Ok(()) => false,
+                    Ok(()) => Some(reservation),
                     Err(err)
                         if err.code == ErrorCode::MemoryLimitExceeded && self.runtime.is_some() =>
                     {
-                        true
+                        None
                     }
                     Err(err) => return Err(err),
                 }
             } else {
-                true
+                None
             };
-            if spill {
-                let runtime = self.runtime.as_ref().expect("spill requires a runtime");
-                let mut writer = runtime
-                    .create_spill_file(self.label)
-                    .map_err(ExecError::from_io)?;
-                let bytes = writer
-                    .write_streaming_batch(&batch)
-                    .map_err(ExecError::from_io)?;
-                self.metrics.add_spill_files(1);
-                self.metrics.add_spilled_bytes(bytes);
-                self.writer = Some(writer);
-            } else {
-                if let Some(live_bytes) = live_bytes {
-                    self.memory_bytes = live_bytes;
-                    self.slabs.extend(reservation.slab_keys());
-                }
-                self.in_memory.push_back(BufferedBatch {
-                    batch,
-                    reservation: Some(reservation),
-                });
-            }
+            self.commit_or_spill_batch(batch, accepted, live_bytes)?;
         }
         self.batches += 1;
         self.rows += rows;

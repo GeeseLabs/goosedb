@@ -26,6 +26,7 @@ use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::Vector;
 
+use self::variance::CenteredVariance;
 use self::variance::add_centered_i64;
 use self::variance::add_centered_narrow;
 pub use self::variance::add_variance;
@@ -343,10 +344,12 @@ impl NumericAcc {
                     &mut origins[d],
                     &mut means[d],
                     &mut m2s[d],
-                    n[s],
-                    o[s],
-                    m[s],
-                    b[s],
+                    CenteredVariance {
+                        n: n[s],
+                        origin: o[s],
+                        mean: m[s],
+                        m2: b[s],
+                    },
                 );
             }
             (
@@ -1046,10 +1049,12 @@ impl NumericAcc {
                         &mut origins[g],
                         &mut means[g],
                         &mut m2s[g],
-                        count,
-                        orgs[r],
-                        ms[r],
-                        ss[r],
+                        CenteredVariance {
+                            n: count,
+                            origin: orgs[r],
+                            mean: ms[r],
+                            m2: ss[r],
+                        },
                     );
                 }
                 Ok(4)

@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod finalize;
+mod ingest;
+
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 
-use fastant::Instant;
-use goose_function::hash_vector;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -34,16 +35,12 @@ use goose_vector::Vector;
 use super::adaptive::AdaptiveState;
 use super::adaptive::DriverAggState;
 use super::adaptive::TARGET_LOCAL_L2_BYTES;
-use super::adaptive::scatter_partition_rows;
 use super::filtered;
-use super::packed;
 use super::shared;
 use super::slot::AggSlot;
 use super::slot::AggSpec;
 use super::slot::ColumnarAccs;
 use super::slot::HashAggMode;
-use super::table::KeyColReader;
-use super::table::ResolvedKeyVec;
 use crate::config::FastPath;
 use crate::config::FastPathSwitches;
 use crate::error::ExecError;
@@ -196,7 +193,7 @@ pub(super) const DEFAULT_RADIX_FAST_UNIQUE_RATIO: f64 = 0.95;
 
 const MAX_RADIX_DECISION_ROWS: usize = 1_048_576;
 
-fn resolve_radix_decision_thresholds() -> (usize, f64, f64) {
+pub(super) fn resolve_radix_decision_thresholds() -> (usize, f64, f64) {
     let ctx = goose_ir::GlobalContext::current();
     let min_rows = ctx
         .env_var("GOOSE_HASH_AGG_RADIX_MIN_ROWS")
@@ -296,22 +293,47 @@ impl IngestValues {
     }
 }
 
+/// Configuration for multi-driver lock-free radix staging when enabled on `HashAggExec`.
+#[derive(Clone)]
+pub(super) struct RadixConfig {
+    pub(super) keep_for_spill: bool,
+    pub(super) partitions: usize,
+    pub(super) stage_row_bytes: usize,
+    pub(super) min_decision_rows: usize,
+    pub(super) min_unique_ratio: f64,
+    pub(super) fast_unique_ratio: f64,
+    pub(super) probe_budget: usize,
+    pub(super) arg_types: Vec<Option<DataType>>,
+}
+
+/// Configuration and runtime usage flag for small-domain perfect-hash aggregation.
+#[derive(Clone)]
+pub(super) struct PerfectConfig {
+    pub(super) domain: Option<super::perfect::PerfectDomainSpec>,
+    pub(super) int_bounds: Option<Vec<Option<(i128, i128)>>>,
+    pub(super) allow_dynamic_dict: bool,
+    pub(super) used: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Default for PerfectConfig {
+    fn default() -> Self {
+        Self {
+            domain: None,
+            int_bounds: None,
+            allow_dynamic_dict: false,
+            used: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
 /// Shared coordinator for adaptive morsel-driven local & partitioned HashAggregation.
 #[derive(Clone)]
 pub struct HashAggExec {
     pub(in crate::operators) memory_pool: Option<Arc<crate::memory_pool::MemoryPool>>,
-    use_radix: bool,
-    keep_radix_for_spill: bool,
-    radix_partitions: usize,
-    radix_drivers: usize,
-    radix_stage_row_bytes: usize,
-    radix_min_decision_rows: usize,
-    radix_min_unique_ratio: f64,
-    radix_fast_unique_ratio: f64,
-    radix_probe_budget: usize,
-    radix_finalize_stats: Arc<shared::RadixFinalizeStats>,
-    radix_arg_types: Vec<Option<DataType>>,
-    local_spill_threshold: usize,
+    pub(super) radix: Option<RadixConfig>,
+    pub(super) configured_drivers: usize,
+    pub(super) radix_finalize_stats: Arc<shared::RadixFinalizeStats>,
+    pub(super) local_spill_threshold: usize,
     pub est_entry_bytes: usize,
     pub group_exprs: Vec<Expr>,
     pub compiled_groups: OnceLock<Option<CompiledProgram>>,
@@ -324,87 +346,7 @@ pub struct HashAggExec {
     pub key_types: Vec<DataType>,
     pub metrics: Arc<OperatorMetrics>,
     pub(crate) fast_paths: FastPathSwitches,
-    pub(crate) perfect_domain: Option<super::perfect::PerfectDomainSpec>,
-    pub(crate) perfect_int_bounds: Option<Vec<Option<(i128, i128)>>>,
-    pub(crate) allow_dynamic_perfect_dict: bool,
-    pub(crate) used_perfect_hash: Arc<std::sync::atomic::AtomicBool>,
-}
-
-/// Prepared aggregation shared by the component and operator benchmarks.
-pub struct Aggregation {
-    pub(super) exec: HashAggExec,
-    pub(super) pool: Option<Arc<crate::MemoryPool>>,
-}
-
-impl HashAggMode {
-    /// Replay a single grouping component without adaptive promotion or parallel scheduling.
-    #[doc(hidden)]
-    pub fn utf8_aggregation(
-        self,
-        schema: &Arc<Schema>,
-        pool: Arc<crate::MemoryPool>,
-        drivers: usize,
-        partitions: usize,
-    ) -> exn::Result<Aggregation, ExecError> {
-        if schema.fields.len() != 1 || schema.fields[0].data_type != DataType::Utf8 {
-            exn::bail!(ExecError::type_mismatch(
-                "expected one UTF-8 grouping column"
-            ));
-        }
-        let mut exec = HashAggExec::new(
-            vec![goose_ir::col(&schema.fields[0].name)],
-            &[],
-            schema,
-            self,
-            schema.clone(),
-            partitions,
-            OperatorMetrics::new_arc(),
-        )?
-        .with_memory_pool(Some(&pool));
-        exec.enable_shared_partitions(schema, drivers, None, false);
-        Ok(Aggregation {
-            exec,
-            pool: Some(pool),
-        })
-    }
-}
-
-impl Aggregation {
-    /// Count copied pages including the live tail just before emission resets each arena.
-    pub fn replay_utf8(
-        &self,
-        batches: &[RowVector],
-    ) -> exn::Result<(Vec<RowVector>, Vec<u32>), ExecError> {
-        let mut state = self.exec.new_driver_state();
-        if self.exec.num_partitions > 1 {
-            state.force_promote(self.exec.num_partitions);
-        }
-        let mut budget = MemoryReservation::new(self.pool.clone(), "benchmark");
-        for batch in batches {
-            self.exec.ingest_batch_impl(
-                &mut state,
-                batch,
-                false,
-                false,
-                false,
-                Some(&mut budget),
-            )?;
-            state.charge_to(&mut budget)?;
-        }
-        state.finish_ingest(&mut budget)?;
-        let DriverAggState::Utf8(utf8) = &state else {
-            exn::bail!(ExecError::type_mismatch("expected a UTF-8 table"));
-        };
-        let pages = super::index_budget::tables(utf8)
-            .iter()
-            .map(|table| {
-                let arena = &table.keys.arena;
-                arena.owned_pages() + u32::from(!arena.tail.is_empty())
-            })
-            .collect();
-        let output = self.exec.finalize_parallel(vec![state], 1, 4096)?;
-        Ok((output, pages))
-    }
+    pub(super) perfect: PerfectConfig,
 }
 
 /// Admission denial leaves all accumulator values intact; callers may spill and replay this batch.
@@ -419,6 +361,12 @@ impl Ingest {
             Self::Denied(error) => Err(error),
         }
     }
+}
+
+pub(super) struct AdmitFlags {
+    pub(super) final_stage: bool,
+    pub(super) perfect_prepacked: bool,
+    pub(super) precomputed_active_indices: Option<Vec<usize>>,
 }
 
 impl HashAggExec {
@@ -684,17 +632,9 @@ impl HashAggExec {
         };
         Ok(Self {
             memory_pool: None,
-            use_radix: false,
-            keep_radix_for_spill: false,
-            radix_partitions: 0,
-            radix_drivers: 1,
-            radix_stage_row_bytes: 0,
-            radix_min_decision_rows: DEFAULT_MIN_RADIX_DECISION_ROWS,
-            radix_min_unique_ratio: DEFAULT_RADIX_MIN_UNIQUE_RATIO,
-            radix_fast_unique_ratio: DEFAULT_RADIX_FAST_UNIQUE_RATIO,
-            radix_probe_budget: usize::MAX,
+            radix: None,
+            configured_drivers: 1,
             radix_finalize_stats: Arc::new(shared::RadixFinalizeStats::default()),
-            radix_arg_types: Vec::new(),
             local_spill_threshold,
             est_entry_bytes,
             positional_groups: false,
@@ -708,10 +648,7 @@ impl HashAggExec {
             key_types,
             metrics,
             fast_paths: FastPathSwitches::default(),
-            perfect_domain: None,
-            perfect_int_bounds: None,
-            allow_dynamic_perfect_dict: false,
-            used_perfect_hash: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            perfect: PerfectConfig::default(),
         })
     }
 
@@ -722,9 +659,13 @@ impl HashAggExec {
         int_bounds: Option<Vec<Option<(i128, i128)>>>,
         allow_dynamic_dict: bool,
     ) {
-        self.perfect_domain = static_domain;
-        self.perfect_int_bounds = int_bounds;
-        self.allow_dynamic_perfect_dict = allow_dynamic_dict;
+        self.perfect.domain = static_domain;
+        self.perfect.int_bounds = int_bounds;
+        self.perfect.allow_dynamic_dict = allow_dynamic_dict;
+    }
+
+    pub(crate) fn used_perfect_hash(&self) -> bool {
+        self.perfect.used.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Evaluates group keys and aggregate inputs for streaming operators like `OrderedAgg`.
@@ -923,7 +864,7 @@ impl HashAggExec {
         // Record driver concurrency before radix eligibility checks so non-radix
         // multi-driver aggregations (e.g. FILTER / DISTINCT / MEDIAN) also divide
         // bounded-pool arena and perfect-hash budgets across active drivers.
-        self.radix_drivers = num_drivers;
+        self.configured_drivers = num_drivers;
         let final_stage = self.mode == HashAggMode::Final;
         if !self.fast_paths.enabled(FastPath::AggRadix)
             || self.agg_specs.iter().any(|s| {
@@ -934,29 +875,30 @@ impl HashAggExec {
         {
             return;
         }
-        self.radix_arg_types = shared::compute_arg_types(
+        let arg_types = shared::compute_arg_types(
             &self.agg_specs,
             final_stage,
             input_schema,
             self.group_exprs.len(),
         );
-        self.radix_stage_row_bytes =
-            est_radix_stage_row_bytes(&self.key_types, &self.radix_arg_types);
-        self.radix_partitions = shared::compute_radix_partitions(
-            num_drivers,
-            self.radix_stage_row_bytes,
-            memory_limit_bytes,
-        );
-        (
-            self.radix_min_decision_rows,
-            self.radix_min_unique_ratio,
-            self.radix_fast_unique_ratio,
-        ) = resolve_radix_decision_thresholds();
-        self.radix_probe_budget = memory_limit_bytes
+        let stage_row_bytes = est_radix_stage_row_bytes(&self.key_types, &arg_types);
+        let partitions =
+            shared::compute_radix_partitions(num_drivers, stage_row_bytes, memory_limit_bytes);
+        let (min_decision_rows, min_unique_ratio, fast_unique_ratio) =
+            resolve_radix_decision_thresholds();
+        let probe_budget = memory_limit_bytes
             .filter(|&l| l < usize::MAX)
             .map_or(usize::MAX, |l| (l / (num_drivers.max(1) * 8)).max(1));
-        self.use_radix = true;
-        self.keep_radix_for_spill = spill_available && self.memory_pool.is_some();
+        self.radix = Some(RadixConfig {
+            keep_for_spill: spill_available && self.memory_pool.is_some(),
+            partitions,
+            stage_row_bytes,
+            min_decision_rows,
+            min_unique_ratio,
+            fast_unique_ratio,
+            probe_budget,
+            arg_types,
+        });
     }
 
     /// Returns true when a single integral group key has a certified upper bound on
@@ -1000,19 +942,19 @@ impl HashAggExec {
 
     #[cfg(feature = "test-utils")]
     pub fn uses_radix(&self) -> bool {
-        self.use_radix
+        self.radix.is_some()
     }
 
     /// Returns whether this `HashAggExec` is configured for multi-driver radix partitioning.
     pub(crate) fn radix_enabled(&self) -> bool {
-        self.use_radix
+        self.radix.is_some()
     }
 
     /// Returns whether this `HashAggExec` has a statically certified multi-column small-domain
     /// direct-indexed perfect hash layout (`domain_size <= 65,536`) or dynamic dictionary-key
     /// perfect-hash detection enabled.
     pub(crate) fn allows_perfect_hash(&self) -> bool {
-        self.perfect_domain.is_some() || self.allow_dynamic_perfect_dict
+        self.perfect.domain.is_some() || self.perfect.allow_dynamic_dict
     }
 
     /// Returns whether baseline `HashAggExec` has a compiled grouped fused-decimal fast path
@@ -1030,27 +972,30 @@ impl HashAggExec {
     /// A materialized rollup level knows how many active rows it will ingest before
     /// its drivers choose their first bucket. Keep small levels in local tables.
     pub fn size_rollup_partitions(&mut self, rows: usize, workers: usize) {
-        if !self.use_radix {
+        let Some(radix) = &self.radix else {
             return;
-        }
-        let partitions = self.rollup_partition_count(rows, workers);
-        self.radix_partitions = partitions;
+        };
+        let partitions = self.rollup_partition_count(radix, rows, workers);
         self.num_partitions = self.num_partitions.min(partitions);
-        self.use_radix = partitions > 1;
+        if partitions > 1 {
+            self.radix.as_mut().unwrap().partitions = partitions;
+        } else {
+            self.radix = None;
+        }
     }
 
-    fn rollup_partition_count(&self, rows: usize, workers: usize) -> usize {
+    fn rollup_partition_count(&self, radix: &RadixConfig, rows: usize, workers: usize) -> usize {
         // A full partition amortizes scattering pieces and merging driver tables.
         const TARGET_ROWS: usize = 16_384;
         // Concurrent tables also need room for rehashing and output. Retain the
         // existing fanout ceiling, which accounts for the cost of bucket metadata.
         let rows_per_partition = self.memory_pool.as_ref().map_or(TARGET_ROWS, |pool| {
             let workspace = pool.available_bytes() / workers.max(1) / 2;
-            (workspace / self.est_entry_bytes.max(self.radix_stage_row_bytes).max(1))
+            (workspace / self.est_entry_bytes.max(radix.stage_row_bytes).max(1))
                 .clamp(1, TARGET_ROWS)
         });
         rows.div_ceil(rows_per_partition)
-            .clamp(1, self.radix_partitions)
+            .clamp(1, radix.partitions)
             .next_power_of_two()
     }
 
@@ -1091,8 +1036,9 @@ impl HashAggExec {
                 _ => {}
             }
         }
-        if allow_perfect && let Some(spec) = &self.perfect_domain {
-            self.used_perfect_hash
+        if allow_perfect && let Some(spec) = &self.perfect.domain {
+            self.perfect
+                .used
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             let bound_dicts = vec![None; spec.cols.len()];
             return DriverAggState::Perfect(Box::new(super::perfect::PerfectAggState::new(
@@ -1137,7 +1083,7 @@ impl HashAggExec {
         batch: &RowVector,
         retained: &mut MemoryReservation,
     ) -> exn::Result<Ingest, ExecError> {
-        debug_assert!(!self.use_radix && self.can_streaming_partial_flush());
+        debug_assert!(self.radix.is_none() && self.can_streaming_partial_flush());
         // An over-budget input slice can be retried after discarding its table.
         self.try_ingest_batch(state, batch, false, false, false, Some(retained))
     }
@@ -1170,1501 +1116,9 @@ impl HashAggExec {
         }
         Arc::new(Schema::new(fields))
     }
-
-    #[cfg(feature = "test-utils")]
-    pub fn ingest_batch(
-        &self,
-        state: &mut DriverAggState,
-        batch: &RowVector,
-    ) -> exn::Result<(), ExecError> {
-        self.ingest_driver_batch(state, batch, None)
-    }
-
-    #[cfg(any(feature = "test-utils", feature = "bench-internals"))]
-    pub fn ingest_driver_batch(
-        &self,
-        state: &mut DriverAggState,
-        batch: &RowVector,
-        retained: Option<&mut MemoryReservation>,
-    ) -> exn::Result<(), ExecError> {
-        self.ingest_batch_impl(
-            state,
-            batch,
-            self.mode == HashAggMode::Final,
-            true,
-            true,
-            retained,
-        )
-    }
-
-    /// Ingests a spilled partial-state batch during Phase 2 without double-counting input metrics
-    /// or promoting the single-partition hash table.
-    pub fn ingest_partial_batch(
-        &self,
-        state: &mut DriverAggState,
-        batch: &RowVector,
-        retained: Option<&mut MemoryReservation>,
-    ) -> exn::Result<(), ExecError> {
-        self.ingest_batch_impl(state, batch, true, false, false, retained)
-    }
-
-    fn ingest_i64(
-        &self,
-        adaptive: &mut AdaptiveState<super::table::I64KeyStore>,
-        key_vec: &Vector,
-        active_n: usize,
-        active_indices: &[usize],
-        num_rows: usize,
-        values_in: &IngestValues,
-    ) -> exn::Result<(), ExecError> {
-        adaptive.check_group_capacity(active_n)?;
-        let flat_holder;
-        let flat = match key_vec {
-            Vector::Flat(f) => f,
-            _ => {
-                flat_holder = key_vec.to_flat();
-                &flat_holder
-            }
-        };
-        match adaptive {
-            AdaptiveState::Local {
-                table,
-                gids_buf,
-                rows_seen,
-                ..
-            } => {
-                *rows_seen += active_n;
-                table.probe_integer_batch(flat, None, active_indices, gids_buf);
-                values_in.update_accs(&mut table.accs, gids_buf, active_indices)
-            }
-            AdaptiveState::Partitioned {
-                partitions,
-                hash_buf,
-                part_rows,
-                part_gids,
-                rows_seen,
-                ..
-            } => {
-                *rows_seen += active_n;
-                hash_buf.resize(num_rows, 0);
-                hash_vector(key_vec, hash_buf, false);
-                let num_parts = partitions.len();
-                scatter_partition_rows(
-                    part_rows,
-                    hash_buf,
-                    active_indices,
-                    num_rows,
-                    flat.nulls(),
-                    false,
-                    num_parts,
-                );
-                for ((table, gids), rows) in partitions.iter_mut().zip(part_gids).zip(part_rows) {
-                    if !rows.is_empty() {
-                        table.probe_integer_batch(flat, Some(hash_buf), rows, gids);
-                        values_in.update_accs(&mut table.accs, gids, rows)?;
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn ingest_utf8(
-        &self,
-        adaptive: &mut AdaptiveState<super::table::Utf8KeyStore>,
-        key_vec: &Vector,
-        active_n: usize,
-        active_indices: &[usize],
-        num_rows: usize,
-        values_in: &IngestValues,
-    ) -> exn::Result<(), ExecError> {
-        adaptive.check_group_capacity(active_n)?;
-        let large_slab_headroom = super::table::StringArena::headroom(self.memory_pool.as_deref());
-        let flat_holder;
-        let flat = match key_vec {
-            Vector::Flat(f) => f,
-            _ => {
-                flat_holder = key_vec.to_flat();
-                &flat_holder
-            }
-        };
-        let FlatVector::Utf8 { nulls, .. } = flat else {
-            unreachable!()
-        };
-        match adaptive {
-            AdaptiveState::Local {
-                table,
-                hash_buf,
-                gids_buf,
-                rows_seen,
-            } => {
-                *rows_seen += active_n;
-                hash_buf.resize(num_rows, 0);
-                hash_vector(key_vec, hash_buf, false);
-                table.probe_utf8_batch(
-                    flat,
-                    hash_buf,
-                    (!active_indices.is_empty()).then_some(active_indices),
-                    true,
-                    large_slab_headroom,
-                    self.radix_drivers.max(1),
-                    gids_buf,
-                );
-                values_in.update_accs(&mut table.accs, gids_buf, active_indices)
-            }
-            AdaptiveState::Partitioned {
-                partitions,
-                hash_buf,
-                part_rows,
-                part_gids,
-                rows_seen,
-                ..
-            } => {
-                *rows_seen += active_n;
-                hash_buf.resize(num_rows, 0);
-                hash_vector(key_vec, hash_buf, false);
-                let num_parts = partitions.len();
-                scatter_partition_rows(
-                    part_rows,
-                    hash_buf,
-                    active_indices,
-                    num_rows,
-                    nulls.as_ref(),
-                    false,
-                    num_parts,
-                );
-                for p in 0..num_parts {
-                    let rows = &part_rows[p];
-                    if rows.is_empty() {
-                        continue;
-                    }
-                    let tbl = &mut partitions[p];
-                    let gids = &mut part_gids[p];
-                    tbl.probe_utf8_batch(
-                        flat,
-                        hash_buf,
-                        Some(rows),
-                        p == 0,
-                        large_slab_headroom,
-                        self.radix_drivers.max(1).saturating_mul(num_parts),
-                        gids,
-                    );
-                    values_in.update_accs(&mut tbl.accs, gids, rows)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn ingest_row(
-        &self,
-        adaptive: &mut AdaptiveState<super::table::RowKeyStore>,
-        key_vecs: &[Vector],
-        active_indices: &[usize],
-        num_rows: usize,
-        values_in: &IngestValues,
-        mut retained: Option<&mut MemoryReservation>,
-    ) -> exn::Result<(), ExecError> {
-        let active_n = if active_indices.is_empty() {
-            num_rows
-        } else {
-            active_indices.len()
-        };
-        adaptive.check_group_capacity(active_n)?;
-        if let AdaptiveState::Local {
-            table,
-            gids_buf,
-            rows_seen,
-            ..
-        } = adaptive
-            && self.fast_paths.enabled(FastPath::AggDictionaryPairs)
-            && table
-                .dictionary_pairs(key_vecs, active_indices, active_n, gids_buf)
-                .is_some()
-        {
-            self.fast_paths.record(FastPath::AggDictionaryPairs);
-            *rows_seen += active_n;
-            return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
-        }
-        let resolved: Vec<ResolvedKeyVec<'_>> =
-            key_vecs.iter().map(ResolvedKeyVec::from_vector).collect();
-        let readers: Vec<KeyColReader<'_>> =
-            resolved.iter().map(ResolvedKeyVec::as_reader).collect();
-        match adaptive {
-            AdaptiveState::Local {
-                table,
-                hash_buf,
-                gids_buf,
-                rows_seen,
-            } => {
-                *rows_seen += active_n;
-                let static_layout = packed::Layout::static_fixed(&self.key_types);
-                let reuse = table.keys.batch_scratch.take();
-                let packed = if let Some(layout) = static_layout {
-                    let batch = packed::Packed::batch_static(layout, &readers, num_rows, reuse);
-                    batch.fill_hashes(hash_buf);
-                    Some(batch)
-                } else {
-                    hash_buf.resize(num_rows, 0);
-                    for (ki, kv) in key_vecs.iter().enumerate() {
-                        goose_function::hash_key_column(kv, hash_buf, ki, key_vecs.len());
-                    }
-                    packed::Packed::batch(
-                        std::slice::from_ref(table),
-                        &readers,
-                        hash_buf.len(),
-                        reuse,
-                    )
-                };
-                table.keys.prepare_batch_readers(
-                    &readers,
-                    super::table::StringArena::headroom(self.memory_pool.as_deref()),
-                );
-                gids_buf.clear();
-                gids_buf.reserve(active_n);
-                if packed.is_none() {
-                    table.reserve_probe_slots(retained.as_deref_mut());
-                }
-                table.probe_batch(
-                    packed.as_ref(),
-                    &readers,
-                    hash_buf,
-                    active_indices,
-                    gids_buf,
-                );
-                table.keys.batch_scratch = packed;
-                values_in.update_accs(&mut table.accs, gids_buf, active_indices)
-            }
-            AdaptiveState::Partitioned {
-                partitions,
-                hash_buf,
-                part_rows,
-                part_gids,
-                rows_seen,
-                ..
-            } => {
-                *rows_seen += active_n;
-                let static_layout = packed::Layout::static_fixed(&self.key_types);
-                let reuse = partitions[0].keys.batch_scratch.take();
-                let packed = if let Some(layout) = static_layout {
-                    let batch = packed::Packed::batch_static(layout, &readers, num_rows, reuse);
-                    batch.fill_hashes(hash_buf);
-                    Some(batch)
-                } else {
-                    hash_buf.resize(num_rows, 0);
-                    for (ki, kv) in key_vecs.iter().enumerate() {
-                        goose_function::hash_key_column(kv, hash_buf, ki, key_vecs.len());
-                    }
-                    packed::Packed::batch(partitions, &readers, hash_buf.len(), reuse)
-                };
-                let num_parts = partitions.len();
-                scatter_partition_rows(
-                    part_rows,
-                    hash_buf,
-                    active_indices,
-                    num_rows,
-                    None,
-                    false,
-                    num_parts,
-                );
-                for p in 0..num_parts {
-                    if !part_rows[p].is_empty() {
-                        part_gids[p].clear();
-                        partitions[p].keys.prepare_batch_readers(
-                            &readers,
-                            super::table::StringArena::headroom(self.memory_pool.as_deref()),
-                        );
-                        if packed.is_none() {
-                            partitions[p].reserve_probe_slots(retained.as_deref_mut());
-                        }
-                        partitions[p].probe_batch(
-                            packed.as_ref(),
-                            &readers,
-                            hash_buf,
-                            &part_rows[p],
-                            &mut part_gids[p],
-                        );
-                        values_in.update_accs(
-                            &mut partitions[p].accs,
-                            &part_gids[p],
-                            &part_rows[p],
-                        )?;
-                    }
-                }
-                partitions[0].keys.batch_scratch = packed;
-                Ok(())
-            }
-        }
-    }
-
-    fn ingest_radix(
-        &self,
-        state: &mut DriverAggState,
-        key_vecs: &[Vector],
-        active_indices: &[usize],
-        num_rows: usize,
-        values_in: IngestValues,
-        mut retained: Option<&mut MemoryReservation>,
-    ) -> exn::Result<(), ExecError> {
-        let DriverAggState::Radix(stage) = state else {
-            unreachable!()
-        };
-        let arg_vecs: Vec<Option<Vector>> = match values_in {
-            IngestValues::Final(partials) => partials.into_iter().map(Some).collect(),
-            IngestValues::Raw { args, .. } => args
-                .into_iter()
-                .map(|a| match a {
-                    filtered::Argument::Ordinary(v) => v,
-                    filtered::Argument::Extended {
-                        selected: None,
-                        value,
-                        extra: None,
-                        order_keys,
-                    } if order_keys.is_empty() => match value {
-                        filtered::Value::Column(vector) => Some(vector),
-                        filtered::Value::Literal(v) => Some(Vector::new_constant(v, num_rows)),
-                        filtered::Value::Compact { .. } => {
-                            unreachable!("a compact argument requires a selection")
-                        }
-                    },
-                    _ => unreachable!("unsupported radix argument"),
-                })
-                .collect(),
-        };
-        if !packed::fill_static_hashes_with_scratch(
-            &self.key_types,
-            key_vecs,
-            &mut stage.hash_buf,
-            &mut stage.packed_scratch,
-        ) {
-            stage.hash_buf.resize(num_rows, 0);
-            for (ki, kv) in key_vecs.iter().enumerate() {
-                goose_function::hash_key_column(kv, &mut stage.hash_buf, ki, key_vecs.len());
-            }
-        }
-        stage.scatter_batch(key_vecs, &arg_vecs, active_indices, num_rows)?;
-        // Bounded external aggregation can flush these raw pieces directly. An
-        // eager duplicate-tail fold would build a second table before spill admission.
-        if !self.keep_radix_for_spill && stage.duplicate_tail(active_indices) {
-            let staged = std::mem::replace(state, self.new_driver_state());
-            let partial = self.partial_state_schema();
-            let params = shared::RadixFinalizeParams {
-                pool: None,
-                spill: None,
-                stats: None,
-                key_types: &self.key_types,
-                specs: &self.agg_specs,
-                radix_partitions: self.radix_partitions,
-                num_drivers: 1,
-                sink: None,
-                output_schema: &partial,
-                mode: &HashAggMode::Partial,
-                batch_size: 1024,
-            };
-            let batches = shared::finalize_radix(vec![staged], &params)?;
-            for batch in batches {
-                self.ingest_partial_batch(state, &batch, retained.as_deref_mut())?;
-            }
-            state.promote_if_needed(self.initial_partition_count(), 0);
-            state.mark_radix_decided();
-        }
-        Ok(())
-    }
-
-    #[inline]
-    pub fn initial_partition_count(&self) -> usize {
-        // DISTINCT and holistic aggregates hold per-group heap state (e.g., distinct sets):
-        // keep full fanout on promotion to avoid moving sets during repartitioning or shrinking
-        // Phase-2 merge parallelism.
-        if self
-            .agg_specs
-            .iter()
-            .any(|s| s.capabilities().needs_raw_spill)
-        {
-            return self.num_partitions;
-        }
-        self.num_partitions.min(INITIAL_PARTITIONED_FANOUT)
-    }
-
-    fn maybe_expand_partitions(&self, state: &mut DriverAggState) {
-        let stats = match state {
-            DriverAggState::I64(AdaptiveState::Partitioned { partitions, .. }) => Some((
-                partitions.len(),
-                partitions.iter().map(|t| t.num_groups).sum::<usize>(),
-            )),
-            DriverAggState::Utf8(AdaptiveState::Partitioned { partitions, .. }) => Some((
-                partitions.len(),
-                partitions.iter().map(|t| t.num_groups).sum::<usize>(),
-            )),
-            DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) => Some((
-                partitions.len(),
-                partitions.iter().map(|t| t.num_groups).sum::<usize>(),
-            )),
-            _ => None,
-        };
-        let Some((cur_parts, groups)) = stats else {
-            return;
-        };
-        if cur_parts >= self.num_partitions {
-            return;
-        }
-        if self.memory_pool.as_ref().is_some_and(|p| {
-            if !p.is_bounded() {
-                return false;
-            }
-            let available = p.available_bytes();
-            available < TARGET_LOCAL_L2_BYTES * 4
-                || (available < p.limit_bytes() / 2 && available < state.approx_memory_bytes())
-        }) {
-            return;
-        }
-        let target = if groups >= PARTITIONED_EXPAND_TO_FULL_GROUPS {
-            self.num_partitions
-        } else if cur_parts < MID_PARTITIONED_FANOUT
-            && self.num_partitions >= MID_PARTITIONED_FANOUT
-            && groups >= PARTITIONED_EXPAND_TO_MID_GROUPS
-        {
-            MID_PARTITIONED_FANOUT
-        } else {
-            return;
-        };
-        state.repartition_to(target);
-    }
-
-    #[inline]
-    fn is_fast_radix_candidate(&self, groups: usize, rows_seen: usize) -> bool {
-        rows_seen >= DEFAULT_RADIX_FAST_ROWS
-            && self.radix_min_decision_rows > 0
-            && (groups as f64) / (rows_seen as f64) >= self.radix_fast_unique_ratio
-    }
-
-    pub fn radix_finalize_note(&self) -> Option<String> {
-        self.radix_finalize_stats.note()
-    }
-
-    pub(in crate::operators) fn radix_finalize_stats(&self) -> &shared::RadixFinalizeStats {
-        &self.radix_finalize_stats
-    }
-
-    pub(crate) fn key_types(&self) -> &[DataType] {
-        &self.key_types
-    }
-
-    pub(crate) fn radix_partitions_count(&self) -> usize {
-        self.radix_partitions
-    }
-
-    pub(crate) fn supports_copartitioned_radix(&self) -> bool {
-        !self.group_exprs.is_empty()
-            && !self.needs_raw_spill()
-            && self
-                .agg_specs
-                .iter()
-                .all(|s| s.supports_radix_staging(false))
-    }
-
-    pub(crate) fn set_shared_radix_partitions(&mut self, partitions: usize) {
-        let partitions = partitions.max(2).next_power_of_two();
-        self.radix_partitions = partitions;
-        self.num_partitions = self.num_partitions.min(partitions).max(1);
-    }
-
-    fn maybe_promote_or_radix(&self, state: &mut DriverAggState, final_stage: bool) {
-        if !self.use_radix {
-            state.promote_if_needed(self.initial_partition_count(), self.local_spill_threshold);
-            self.maybe_expand_partitions(state);
-            return;
-        }
-        // Step 1: exit Local once L2 budget or group threshold is exceeded (or earlier
-        // under a tight memory limit if uniqueness already justifies Radix).
-        let local_stats = match state {
-            DriverAggState::I64(AdaptiveState::Local {
-                table, rows_seen, ..
-            }) => Some((table.num_groups, *rows_seen)),
-            DriverAggState::Utf8(AdaptiveState::Local {
-                table, rows_seen, ..
-            }) => Some((table.num_groups, *rows_seen)),
-            DriverAggState::Row(AdaptiveState::Local {
-                table, rows_seen, ..
-            }) => Some((table.num_groups, *rows_seen)),
-            _ => None,
-        };
-        if let Some((groups, rows_seen)) = local_stats {
-            let mem = state.approx_memory_bytes();
-            let exceeds_local = groups > self.local_spill_threshold || mem > TARGET_LOCAL_L2_BYTES;
-            let hit_budget = mem >= self.radix_probe_budget;
-            if !exceeds_local && !hit_budget {
-                return;
-            }
-            if rows_seen >= self.radix_min_decision_rows
-                || hit_budget
-                || self.is_fast_radix_candidate(groups, rows_seen)
-            {
-                if should_use_radix_scatter_with_threshold(
-                    groups,
-                    rows_seen,
-                    self.radix_stage_row_bytes,
-                    self.est_entry_bytes,
-                    self.radix_drivers,
-                    self.radix_min_unique_ratio,
-                ) {
-                    let placeholder = DriverAggState::Global {
-                        accs: ColumnarAccs::new(Arc::clone(&self.agg_specs)),
-                        has_rows: false,
-                    };
-                    let saved = match std::mem::replace(state, placeholder) {
-                        DriverAggState::I64(AdaptiveState::Local { table, .. }) => {
-                            shared::SavedLocal::I64(vec![table])
-                        }
-                        DriverAggState::Utf8(AdaptiveState::Local { table, .. }) => {
-                            shared::SavedLocal::Utf8(vec![table])
-                        }
-                        DriverAggState::Row(AdaptiveState::Local { table, .. }) => {
-                            shared::SavedLocal::Row(vec![table])
-                        }
-                        _ => unreachable!(),
-                    };
-                    self.fast_paths.record(FastPath::AggRadix);
-                    *state = DriverAggState::Radix(Box::new(shared::DriverRadixStage::new(
-                        saved,
-                        rows_seen,
-                        &self.key_types,
-                        &self.radix_arg_types,
-                        final_stage,
-                        self.radix_partitions,
-                    )));
-                    return;
-                }
-                if !exceeds_local {
-                    // Low-cardinality query under a tight pool: keep it compact in Local.
-                    return;
-                }
-                state.force_promote(self.initial_partition_count());
-                state.mark_radix_decided();
-                self.maybe_expand_partitions(state);
-                return;
-            }
-            state.force_promote(self.initial_partition_count());
-        }
-
-        // Step 2: one-shot radix decision gate inside Partitioned once enough rows
-        // have been observed (or memory reaches radix_probe_budget).
-        let part_stats = match state {
-            DriverAggState::I64(AdaptiveState::Partitioned {
-                partitions,
-                rows_seen,
-                radix_decided,
-                ..
-            }) if !*radix_decided => Some((
-                partitions.iter().map(|t| t.num_groups).sum::<usize>(),
-                *rows_seen,
-            )),
-            DriverAggState::Utf8(AdaptiveState::Partitioned {
-                partitions,
-                rows_seen,
-                radix_decided,
-                ..
-            }) if !*radix_decided => Some((
-                partitions.iter().map(|t| t.num_groups).sum::<usize>(),
-                *rows_seen,
-            )),
-            DriverAggState::Row(AdaptiveState::Partitioned {
-                partitions,
-                rows_seen,
-                radix_decided,
-                ..
-            }) if !*radix_decided => Some((
-                partitions.iter().map(|t| t.num_groups).sum::<usize>(),
-                *rows_seen,
-            )),
-            _ => None,
-        };
-        if let Some((groups, rows_seen)) = part_stats {
-            if rows_seen < self.radix_min_decision_rows
-                && state.approx_memory_bytes() < self.radix_probe_budget
-                && !self.is_fast_radix_candidate(groups, rows_seen)
-            {
-                return;
-            }
-            if !should_use_radix_scatter_with_threshold(
-                groups,
-                rows_seen,
-                self.radix_stage_row_bytes,
-                self.est_entry_bytes,
-                self.radix_drivers,
-                self.radix_min_unique_ratio,
-            ) {
-                state.mark_radix_decided();
-                self.maybe_expand_partitions(state);
-                return;
-            }
-            let placeholder = DriverAggState::Global {
-                accs: ColumnarAccs::new(Arc::clone(&self.agg_specs)),
-                has_rows: false,
-            };
-            let saved = match std::mem::replace(state, placeholder) {
-                DriverAggState::I64(AdaptiveState::Partitioned { partitions, .. }) => {
-                    shared::SavedLocal::I64(partitions)
-                }
-                DriverAggState::Utf8(AdaptiveState::Partitioned { partitions, .. }) => {
-                    shared::SavedLocal::Utf8(partitions)
-                }
-                DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) => {
-                    shared::SavedLocal::Row(partitions)
-                }
-                _ => unreachable!(),
-            };
-            self.fast_paths.record(FastPath::AggRadix);
-            *state = DriverAggState::Radix(Box::new(shared::DriverRadixStage::new(
-                saved,
-                rows_seen,
-                &self.key_types,
-                &self.radix_arg_types,
-                final_stage,
-                self.radix_partitions,
-            )));
-            return;
-        }
-
-        self.maybe_expand_partitions(state);
-    }
-
-    pub fn ingest_batch_impl(
-        &self,
-        state: &mut DriverAggState,
-        batch: &RowVector,
-        final_stage: bool,
-        record_input_metrics: bool,
-        allow_promote: bool,
-        retained: Option<&mut MemoryReservation>,
-    ) -> exn::Result<(), ExecError> {
-        self.try_ingest_batch(
-            state,
-            batch,
-            final_stage,
-            record_input_metrics,
-            allow_promote,
-            retained,
-        )?
-        .complete()
-    }
-
-    pub fn try_ingest_batch(
-        &self,
-        state: &mut DriverAggState,
-        batch: &RowVector,
-        final_stage: bool,
-        record_input_metrics: bool,
-        allow_promote: bool,
-        mut retained: Option<&mut MemoryReservation>,
-    ) -> exn::Result<Ingest, ExecError> {
-        let t0 = Instant::now();
-        let active_n = batch.active_rows();
-        if record_input_metrics {
-            self.metrics.add_rows_in(active_n as u64);
-            self.metrics.add_batches_in(1);
-        }
-        if active_n == 0 {
-            self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-            return Ok(Ingest::Applied);
-        }
-
-        let num_keys = self.group_exprs.len();
-        let key_vecs = if final_stage || self.positional_groups {
-            batch.columns[..num_keys].to_vec()
-        } else {
-            self.eval_group_exprs(batch)?
-        };
-        self.check_payloads(&key_vecs, batch, "group key")?;
-
-        // Dynamic first-batch activation of multi-column dictionary perfect hash (e.g. TPC-H Q01
-        // `GROUP BY returnflag, linestatus`) BEFORE `index_budget::admit` so adaptive `SlotCredit`
-        // is never borrowed for a state that transitions to `Perfect`.
-        if !final_stage
-            && self.allow_dynamic_perfect_dict
-            && self.key_types.len() >= 2
-            && matches!(
-                state,
-                DriverAggState::Row(AdaptiveState::Local { table, rows_seen: 0, .. })
-                    if table.num_groups == 0
-            )
-            && let Some((spec, bound_dicts)) =
-                super::perfect::PerfectDomainSpec::try_from_batch_dictionaries(
-                    &self.key_types,
-                    self.perfect_int_bounds.as_deref().unwrap_or(&[]),
-                    &key_vecs,
-                )
-            && self.memory_pool.as_ref().is_none_or(|p| {
-                let per_driver = spec.domain_size.saturating_mul(size_of::<u32>());
-                let total = per_driver.saturating_mul(self.radix_drivers.max(1));
-                total <= p.limit_bytes() / 4
-            })
-        {
-            let perfect = super::perfect::PerfectAggState::new(
-                spec,
-                bound_dicts,
-                Arc::clone(&self.agg_specs),
-            );
-            let initial_bytes = perfect.approx_memory_bytes();
-            let fits = match retained.as_deref_mut() {
-                Some(res) if res.pool().is_some() => res.try_resize(initial_bytes).is_ok(),
-                _ => true,
-            };
-            if fits {
-                self.used_perfect_hash
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                *state = DriverAggState::Perfect(Box::new(perfect));
-            }
-        }
-
-        // Pre-admit validation for `DriverAggState::Perfect`:
-        // - If all active rows fit the perfect-hash domain, reserve expected growth in `retained`
-        //   before mutating any group state (returning `Ingest::Denied` on memory pressure).
-        // - If any row falls outside static bounds or carries a different dictionary, upgrade
-        //   losslessly to `DriverAggState::Row` right here BEFORE `index_budget::admit`, so all
-        //   prior groups remain safely in `*state` and any subsequent memory limit error returns
-        //   `Ingest::Denied` for normal spill-and-retry without dropping accumulated groups.
-        let mut perfect_prepacked = false;
-        let mut precomputed_active_indices: Option<Vec<usize>> = None;
-        let mut index_charge = None;
-        if let DriverAggState::Perfect(perfect) = state {
-            let sparse = batch.selection.as_ref().filter(|s| !s.is_all_selected());
-            if let Some(res) = retained.as_deref_mut()
-                && res.pool().is_some()
-            {
-                if sparse.is_some() {
-                    let mut charge =
-                        MemoryReservation::new(res.pool().cloned(), "HashAggRowIndices");
-                    if let Err(error) = charge.try_grow(active_n.saturating_mul(size_of::<usize>()))
-                    {
-                        return Ok(Ingest::Denied(error));
-                    }
-                    index_charge = Some(charge);
-                }
-                if let Err(error) = perfect.reserve_probe(active_n, res) {
-                    return Ok(Ingest::Denied(error));
-                }
-            }
-            let mut active_indices = Vec::new();
-            if let Some(selected) = sparse {
-                active_indices.reserve_exact(active_n);
-                active_indices.extend(selected.iter_selected());
-            }
-            match perfect.try_pack_slots(&key_vecs, &active_indices, batch.num_rows) {
-                Ok(()) => {
-                    if let Some(res) = retained.as_deref_mut()
-                        && res.pool().is_some()
-                    {
-                        let target =
-                            perfect.estimated_bytes_after_packed_slots(self.est_entry_bytes);
-                        if let Err(error) = res.try_resize(target) {
-                            perfect.release_probe(res);
-                            return Ok(Ingest::Denied(error));
-                        }
-                    }
-                    perfect_prepacked = true;
-                    if sparse.is_some() {
-                        precomputed_active_indices = Some(active_indices);
-                    }
-                }
-                Err(_) => {
-                    // The row path admits its own selection with the slot credit.
-                    drop(active_indices);
-                    index_charge = None;
-                    let placeholder = DriverAggState::Global {
-                        accs: ColumnarAccs::new(Arc::clone(&self.agg_specs)),
-                        has_rows: false,
-                    };
-                    let DriverAggState::Perfect(prev) = std::mem::replace(state, placeholder)
-                    else {
-                        unreachable!()
-                    };
-                    let row_state = prev.into_row_state(self.memory_pool.as_deref())?;
-                    *state = DriverAggState::Row(row_state);
-                    if let Some(res) = retained.as_deref_mut()
-                        && res.pool().is_some()
-                        && let Err(error) = state.charge_to(res)
-                    {
-                        return Ok(Ingest::Denied(error));
-                    }
-                }
-            }
-        }
-
-        let _varlen_credit =
-            match self.admit_varlen_keys(state, &key_vecs, batch, retained.as_deref()) {
-                Ok(credit) => credit,
-                Err(error) => return Ok(Ingest::Denied(error)),
-            };
-        let mut credit =
-            match super::index_budget::admit(state, &key_vecs, batch, retained.as_deref_mut()) {
-                Ok(credit) => credit,
-                Err(error) => return Ok(Ingest::Denied(error)),
-            };
-        let result = self.ingest_admitted(
-            state,
-            batch,
-            &key_vecs,
-            final_stage,
-            perfect_prepacked,
-            precomputed_active_indices,
-            retained.as_deref_mut(),
-            index_charge
-                .as_mut()
-                .or_else(|| credit.as_mut().map(|c| &mut c.charge)),
-        );
-        if let Some(credit) = credit {
-            credit.settle(state, retained.expect("metered index"))?;
-        }
-        drop(_varlen_credit);
-        result?;
-        if allow_promote {
-            self.maybe_promote_or_radix(state, final_stage);
-        }
-        self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-        Ok(Ingest::Applied)
-    }
-
-    /// Pre-admits out-of-line variable-length key payload bytes before `ingest_admitted`
-    /// inserts into `StringArena` / `RowTupleStore`.
-    ///
-    /// - Fast-path skips per-row scanning and `SharedSlabs` locking whenever the pool has ample
-    ///   headroom (`available >= limit / 2`) and an O(1) column-slab upper bound fits comfortably
-    ///   inside `available / 4`.
-    /// - Shares slab accounting (`SharedSlabs`) ONLY for flat `Utf8` columns eligible for zero-copy
-    ///   `StringArena` adoption; non-adoptable columns (`Variant`, `Binary`, `Constant`,
-    ///   `Dictionary`) are always reserved as private copy bytes.
-    /// - On tight budgets, falls back to exact unseen distinct bytes so duplicate-heavy batches
-    ///   never suffer false rejections while wide unique batches spill or subdivide before
-    ///   allocating.
-    fn admit_varlen_keys(
-        &self,
-        state: &DriverAggState,
-        key_vecs: &[Vector],
-        batch: &RowVector,
-        retained: Option<&MemoryReservation>,
-    ) -> exn::Result<Option<MemoryReservation>, ExecError> {
-        let Some(pool) = retained.and_then(|r| r.pool().filter(|p| p.is_bounded()).cloned()) else {
-            return Ok(None);
-        };
-        if !matches!(state, DriverAggState::Utf8(_) | DriverAggState::Row(_))
-            || !self
-                .key_types
-                .iter()
-                .any(|dt| matches!(dt, DataType::Utf8 | DataType::Binary | DataType::Variant))
-        {
-            return Ok(None);
-        }
-        let available = pool.available_bytes();
-        if available >= pool.limit_bytes() / 2
-            && o1_varlen_key_upper_bound(key_vecs, &self.key_types, batch.active_rows())
-                <= available / 4
-        {
-            return Ok(None);
-        }
-        let (adoptable_bound, private_copy_bound) =
-            batch_varlen_key_bytes(key_vecs, &self.key_types, batch);
-        let upper_bound = adoptable_bound.saturating_add(private_copy_bound);
-        if upper_bound == 0 {
-            return Ok(None);
-        }
-        let mut credit = MemoryReservation::new(Some(pool.clone()), "HashAggVarlenKeys");
-        // Only flat Utf8 columns can be adopted zero-copy by `StringArena` / `RowTupleStore`.
-        // Variant, Binary, Constant, and Dictionary columns copy into arena storage and must
-        // always be reserved as private bytes alongside any adoptable Utf8 slabs.
-        let mut adoptable_slabs = crate::memory_pool::SharedSlabs::default();
-        if adoptable_bound > 0 {
-            for (col, dt) in key_vecs.iter().zip(&self.key_types) {
-                if matches!(dt, DataType::Utf8)
-                    && matches!(col, Vector::Flat(FlatVector::Utf8 { .. }))
-                {
-                    col.visit_allocations(&mut |id, size| {
-                        adoptable_slabs.insert((id, size), size);
-                    });
-                }
-            }
-        }
-        let slabs_total: usize = adoptable_slabs.values().copied().sum();
-        let can_adopt = !adoptable_slabs.is_empty() && slabs_total <= available / 4;
-        let fast_ok = if can_adopt {
-            credit
-                .resize_state(private_copy_bound, adoptable_slabs)
-                .is_ok()
-        } else {
-            credit.try_grow(upper_bound).is_ok()
-        };
-        if fast_ok {
-            return Ok(Some(credit));
-        }
-        let exact = exact_new_varlen_key_bytes(state, key_vecs, &self.key_types, batch);
-        if exact > 0 {
-            credit.try_grow(exact)?;
-        }
-        Ok(Some(credit))
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Admitted batch ingestion carries state, pre-evaluated keys, prepacked flag, and reservations"
-    )]
-    fn ingest_admitted(
-        &self,
-        state: &mut DriverAggState,
-        batch: &RowVector,
-        key_vecs: &[Vector],
-        final_stage: bool,
-        perfect_prepacked: bool,
-        precomputed_active_indices: Option<Vec<usize>>,
-        mut retained: Option<&mut MemoryReservation>,
-        credit: Option<&mut MemoryReservation>,
-    ) -> exn::Result<(), ExecError> {
-        let active_n = batch.active_rows();
-        if active_n == 0 {
-            return Ok(());
-        }
-        // These arrays die before the driver measures its retained table. Split
-        // after admitting the entire input so a rejected index never leaves a consumed prefix.
-        let sparse = batch.selection.as_ref().filter(|s| !s.is_all_selected());
-        let scratch_per_row = usize::from(sparse.is_some()) * size_of::<usize>()
-            + usize::from(final_stage && matches!(state, DriverAggState::Global { .. }))
-                * size_of::<u32>();
-        let row_scratch = active_n.saturating_mul(scratch_per_row);
-        let mut transient = if let Some(credit) = credit {
-            let mut reserved = MemoryReservation::new(credit.pool().cloned(), "HashAggRowIndices");
-            reserved.take_charge(credit, row_scratch)?;
-            reserved
-        } else {
-            MemoryReservation::new(self.memory_pool.clone(), "HashAggRowIndices")
-        };
-        if let Err(error) = transient.try_resize(row_scratch) {
-            if batch.num_rows <= 1 {
-                return Err(error);
-            }
-            let mid = batch.num_rows / 2;
-            for (offset, len) in [(0, mid), (mid, batch.num_rows - mid)] {
-                let keys = key_vecs
-                    .iter()
-                    .map(|v| v.slice(offset, len))
-                    .collect::<Vec<_>>();
-                self.ingest_admitted(
-                    state,
-                    &batch.slice(offset, len),
-                    &keys,
-                    final_stage,
-                    false,
-                    None,
-                    retained.as_deref_mut(),
-                    None,
-                )?;
-            }
-            return Ok(());
-        }
-        // ARG_MIN / ARG_MAX ranking scratch is optional: when the pool refuses
-        // it, they update row at a time without any scratch, and only retained
-        // state growth can ask the caller to spill.
-        let grouped = !matches!(state, DriverAggState::Global { .. });
-        let rank_args = final_stage
-            || transient
-                .try_grow(filtered::arg_scratch_bytes(
-                    &self.agg_specs,
-                    active_n,
-                    grouped,
-                ))
-                .is_ok();
-        let active_indices = if let Some(indices) = precomputed_active_indices {
-            indices
-        } else {
-            let mut indices = Vec::new();
-            if let Some(selected) = sparse {
-                indices.reserve_exact(active_n);
-                indices.extend(selected.iter_selected());
-            }
-            indices
-        };
-
-        if !final_stage
-            && self.fast_paths.enabled(FastPath::AggFusedDecimal)
-            && let Some(fused) = self
-                .prepared_args
-                .as_ref()
-                .and_then(|p| p.fused_decimal_plan(&self.agg_specs))
-        {
-            match state {
-                DriverAggState::Global { accs, has_rows } => {
-                    if super::fused_decimal::try_update(
-                        fused,
-                        accs,
-                        1,
-                        batch,
-                        None,
-                        &active_indices,
-                        active_n,
-                    ) {
-                        self.fast_paths.record(FastPath::AggFusedDecimal);
-                        *has_rows = true;
-                        return Ok(());
-                    }
-                }
-                DriverAggState::Perfect(perfect) => {
-                    let probed = if perfect_prepacked {
-                        perfect.commit_packed_slots();
-                        true
-                    } else {
-                        perfect
-                            .try_probe_batch(key_vecs, &active_indices, batch.num_rows)
-                            .is_ok()
-                    };
-                    if probed {
-                        let num_groups = perfect.num_groups();
-                        if super::fused_decimal::try_update(
-                            fused,
-                            &mut perfect.accs,
-                            num_groups,
-                            batch,
-                            Some(perfect.gids_buf.as_slice()),
-                            &active_indices,
-                            active_n,
-                        ) {
-                            self.fast_paths.record(FastPath::AggFusedDecimal);
-                            return Ok(());
-                        }
-                        let args = filtered::arguments_for_execution(
-                            &self.agg_specs,
-                            batch,
-                            self.prepared_args.as_ref(),
-                            true,
-                        )?;
-                        filtered::update_with(
-                            &mut perfect.accs,
-                            active_n,
-                            Some(&perfect.gids_buf),
-                            &active_indices,
-                            &args,
-                            rank_args,
-                        );
-                        return Ok(());
-                    }
-                }
-                DriverAggState::Row(AdaptiveState::Local {
-                    table,
-                    gids_buf,
-                    rows_seen,
-                    ..
-                }) => {
-                    if table
-                        .dictionary_pairs(key_vecs, &active_indices, active_n, gids_buf)
-                        .is_some()
-                    {
-                        let num_groups = table.num_groups;
-                        if super::fused_decimal::try_update(
-                            fused,
-                            &mut table.accs,
-                            num_groups,
-                            batch,
-                            Some(gids_buf.as_slice()),
-                            &active_indices,
-                            active_n,
-                        ) {
-                            self.fast_paths.record(FastPath::AggFusedDecimal);
-                            *rows_seen += active_n;
-                            return Ok(());
-                        }
-                        let args = filtered::arguments_for_execution(
-                            &self.agg_specs,
-                            batch,
-                            self.prepared_args.as_ref(),
-                            true,
-                        )?;
-                        *rows_seen += active_n;
-                        filtered::update_with(
-                            &mut table.accs,
-                            active_n,
-                            Some(gids_buf),
-                            &active_indices,
-                            &args,
-                            rank_args,
-                        );
-                        return Ok(());
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let num_keys = key_vecs.len();
-        let raw_radix = matches!(state, DriverAggState::Radix(_));
-        let values_in = if final_stage {
-            IngestValues::Final(
-                batch.columns[num_keys..]
-                    .iter()
-                    .map(|v| match v {
-                        Vector::Flat(_) | Vector::Constant(_) => v.clone(),
-                        _ => Vector::Flat(v.to_flat()),
-                    })
-                    .collect(),
-            )
-        } else {
-            IngestValues::Raw {
-                args: filtered::arguments_for_execution(
-                    &self.agg_specs,
-                    batch,
-                    self.prepared_args.as_ref().filter(|_| match state {
-                        DriverAggState::Global { accs, .. } => {
-                            super::shifted_sum::has_headroom(accs, active_n)
-                        }
-                        DriverAggState::Radix(_) => false,
-                        _ => true,
-                    }),
-                    !raw_radix,
-                )?,
-                rank_args,
-            }
-        };
-        let collapsed_key_slot: [Vector; 1];
-        let mut values_in = values_in;
-        let (eff_keys, eff_active_indices, eff_active_n, eff_num_rows) = if !final_stage
-            && num_keys == 1
-            && matches!(state, DriverAggState::I64(_) | DriverAggState::Radix(_))
-            && super::table::integral_group_key(&self.key_types[0])
-            && let IngestValues::Raw { args, rank_args } = &values_in
-            && let Some((ckey, cargs, n_runs)) = super::run_collapse::try_collapse_i64_runs(
-                &key_vecs[0],
-                &self.agg_specs,
-                args,
-                &active_indices,
-                active_n,
-            ) {
-            let rank_args = *rank_args;
-            values_in = IngestValues::Raw {
-                args: cargs,
-                rank_args,
-            };
-            collapsed_key_slot = [ckey];
-            (collapsed_key_slot.as_slice(), &[][..], n_runs, n_runs)
-        } else {
-            (
-                key_vecs,
-                active_indices.as_slice(),
-                active_n,
-                batch.num_rows,
-            )
-        };
-        match state {
-            DriverAggState::Global { accs, has_rows } => {
-                *has_rows = true;
-                let active_count = if active_indices.is_empty() {
-                    batch.num_rows
-                } else {
-                    active_indices.len()
-                };
-                match &values_in {
-                    IngestValues::Final(partials) => {
-                        accs.merge_partials(&vec![0; active_count], &active_indices, partials)?;
-                    }
-                    IngestValues::Raw { args, rank_args } => {
-                        filtered::update_with(
-                            accs,
-                            active_count,
-                            None,
-                            &active_indices,
-                            args,
-                            *rank_args,
-                        );
-                    }
-                }
-            }
-            DriverAggState::I64(adaptive) => {
-                self.ingest_i64(
-                    adaptive,
-                    &eff_keys[0],
-                    eff_active_n,
-                    eff_active_indices,
-                    eff_num_rows,
-                    &values_in,
-                )?;
-            }
-            DriverAggState::Utf8(adaptive) => {
-                self.ingest_utf8(
-                    adaptive,
-                    &key_vecs[0],
-                    active_n,
-                    &active_indices,
-                    batch.num_rows,
-                    &values_in,
-                )?;
-            }
-            DriverAggState::Row(adaptive) => {
-                // A metered index may grow early only against its owner's live reservation.
-                // Unmetered callers can use the batch scratch without charging a pool.
-                let slot_charge = retained
-                    .as_deref_mut()
-                    .or_else(|| self.memory_pool.is_none().then_some(&mut transient));
-                self.ingest_row(
-                    adaptive,
-                    key_vecs,
-                    &active_indices,
-                    batch.num_rows,
-                    &values_in,
-                    slot_charge,
-                )?;
-            }
-            DriverAggState::Perfect(perfect) => {
-                if perfect_prepacked {
-                    perfect.commit_packed_slots();
-                    values_in.update_accs(&mut perfect.accs, &perfect.gids_buf, &active_indices)?;
-                } else if perfect
-                    .try_probe_batch(key_vecs, &active_indices, batch.num_rows)
-                    .is_ok()
-                {
-                    values_in.update_accs(&mut perfect.accs, &perfect.gids_buf, &active_indices)?;
-                } else {
-                    // Fallback if a recursive half-split ever encounters an out-of-range row.
-                    let placeholder = DriverAggState::Global {
-                        accs: ColumnarAccs::new(Arc::clone(&self.agg_specs)),
-                        has_rows: false,
-                    };
-                    let DriverAggState::Perfect(prev) = std::mem::replace(state, placeholder)
-                    else {
-                        unreachable!()
-                    };
-                    let row_state = prev.into_row_state(self.memory_pool.as_deref())?;
-                    *state = DriverAggState::Row(row_state);
-                    let DriverAggState::Row(adaptive) = state else {
-                        unreachable!()
-                    };
-                    let slot_charge = retained
-                        .as_deref_mut()
-                        .or_else(|| self.memory_pool.is_none().then_some(&mut transient));
-                    self.ingest_row(
-                        adaptive,
-                        key_vecs,
-                        &active_indices,
-                        batch.num_rows,
-                        &values_in,
-                        slot_charge,
-                    )?;
-                }
-            }
-            DriverAggState::Radix(_) => {
-                self.ingest_radix(
-                    state,
-                    eff_keys,
-                    eff_active_indices,
-                    eff_num_rows,
-                    values_in,
-                    retained,
-                )?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Merges all driver states (directly when low-cardinality unpartitioned, or in parallel
-    /// across partition morsels when any driver spilled) and emits output `RowVector` batches.
-    pub fn finalize_parallel(
-        &self,
-        driver_states: Vec<DriverAggState>,
-        num_drivers: usize,
-        batch_size: usize,
-    ) -> exn::Result<Vec<RowVector>, ExecError> {
-        let t0 = Instant::now();
-        let batches = self.finalize_batches(driver_states, num_drivers, batch_size)?;
-        if crate::flow::is_active() {
-            self.metrics
-                .add_output_bytes(batches.iter().map(|b| b.decoded_bytes() as u64).sum());
-        }
-        self.metrics
-            .add_rows_out(batches.iter().map(|b| b.num_rows as u64).sum());
-        self.metrics.add_batches_out(batches.len() as u64);
-        self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-        Ok(batches)
-    }
-
-    pub(super) fn finalize_batches(
-        &self,
-        driver_states: Vec<DriverAggState>,
-        num_drivers: usize,
-        batch_size: usize,
-    ) -> exn::Result<Vec<RowVector>, ExecError> {
-        self.finalize_with_sink(driver_states, num_drivers, batch_size, None)
-    }
-
-    pub(super) fn finalize_radix(
-        &self,
-        driver_states: Vec<DriverAggState>,
-        num_drivers: usize,
-        batch_size: usize,
-        sink: Option<super::FinalGroupSink<'_>>,
-        pool: Option<&Arc<crate::memory_pool::MemoryPool>>,
-        spill: Option<&super::spill::AggSpillCoordinator>,
-    ) -> exn::Result<Vec<RowVector>, ExecError> {
-        let params = shared::RadixFinalizeParams {
-            pool,
-            spill,
-            stats: Some(&self.radix_finalize_stats),
-            key_types: &self.key_types,
-            specs: &self.agg_specs,
-            radix_partitions: self.radix_partitions,
-            num_drivers,
-            sink,
-            output_schema: &self.output_schema,
-            mode: &self.mode,
-            batch_size,
-        };
-        shared::finalize_radix(driver_states, &params)
-    }
-
-    pub(crate) fn finalize_with_sink(
-        &self,
-        driver_states: Vec<DriverAggState>,
-        num_drivers: usize,
-        batch_size: usize,
-        sink: Option<super::FinalGroupSink<'_>>,
-    ) -> exn::Result<Vec<RowVector>, ExecError> {
-        self.finish_groups(
-            driver_states,
-            num_drivers,
-            batch_size,
-            sink,
-            self.memory_pool.as_ref(),
-            None,
-        )
-    }
-
-    pub fn finish_groups(
-        &self,
-        driver_states: Vec<DriverAggState>,
-        num_drivers: usize,
-        batch_size: usize,
-        sink: Option<super::FinalGroupSink<'_>>,
-        pool: Option<&Arc<crate::MemoryPool>>,
-        spill: Option<&super::spill::AggSpillCoordinator>,
-    ) -> exn::Result<Vec<RowVector>, ExecError> {
-        if self.group_exprs.is_empty() {
-            let mut merged = ColumnarAccs::new(Arc::clone(&self.agg_specs));
-            merged.push_group();
-            for st in driver_states {
-                let DriverAggState::Global { accs, .. } = st else {
-                    unreachable!()
-                };
-                merged.merge_group_from(0, &accs, 0);
-            }
-            let cols = merged.emit_columns(0, 1, self.mode.clone())?;
-            let batch = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, 1)
-                .map_err(ExecError::from_vector)?;
-            if let Some(consume) = sink {
-                return Ok(consume(batch)?.into_iter().collect());
-            }
-            return Ok(vec![batch]);
-        }
-
-        if driver_states.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // Fast O(num_groups) direct-index merge when all drivers stayed in compatible Perfect
-        // hash states and no donor spilled; otherwise losslessly convert any Perfect states to
-        // Row states before merging through the standard Radix / Adaptive finalizer.
-        let mut driver_states = driver_states;
-        if driver_states
-            .iter()
-            .any(|st| matches!(st, DriverAggState::Perfect(_)))
-        {
-            let all_perfect = driver_states
-                .iter()
-                .all(|st| matches!(st, DriverAggState::Perfect(_)));
-            let no_spill = spill.is_none_or(|s| !s.has_spilled());
-            if all_perfect && no_spill {
-                let perfects: Vec<Box<super::perfect::PerfectAggState>> = driver_states
-                    .into_iter()
-                    .map(|st| match st {
-                        DriverAggState::Perfect(p) => p,
-                        _ => unreachable!(),
-                    })
-                    .collect();
-                let mut iter = perfects.iter().filter(|p| p.has_groups());
-                let compatible = match iter.next() {
-                    None => true,
-                    Some(first) => iter.all(|other| first.compatible_with(other)),
-                };
-                if compatible {
-                    let mut non_empty: Vec<Box<super::perfect::PerfectAggState>> =
-                        perfects.into_iter().filter(|p| p.has_groups()).collect();
-                    if non_empty.is_empty() {
-                        return Ok(vec![]);
-                    }
-                    let mut base = non_empty.swap_remove(0);
-                    for other in non_empty {
-                        let ok = base.merge_from(&other);
-                        debug_assert!(ok);
-                    }
-                    let batches = base.emit_batches(&self.output_schema, &self.mode, batch_size)?;
-                    if let Some(consume) = sink {
-                        let mut out = Vec::new();
-                        for b in batches {
-                            if let Some(kept) = consume(b)? {
-                                out.push(kept);
-                            }
-                        }
-                        return Ok(out);
-                    }
-                    return Ok(batches);
-                }
-                // Incompatible dictionaries across drivers: reconstruct `driver_states` and
-                // migrate losslessly to `Row`.
-                driver_states = perfects.into_iter().map(DriverAggState::Perfect).collect();
-            }
-            let mut converted = Vec::with_capacity(driver_states.len());
-            for st in driver_states {
-                match st {
-                    DriverAggState::Perfect(p) => {
-                        let row = p.into_row_state(self.memory_pool.as_deref())?;
-                        converted.push(DriverAggState::Row(row));
-                    }
-                    other => converted.push(other),
-                }
-            }
-            driver_states = converted;
-        }
-
-        let out_batches = if driver_states
-            .iter()
-            .any(|st| matches!(st, DriverAggState::Radix(_)))
-        {
-            self.finalize_radix(driver_states, num_drivers, batch_size, sink, pool, spill)?
-        } else {
-            macro_rules! finalize_variant {
-                ($variant:ident) => {
-                    AdaptiveState::finalize_all(
-                        driver_states
-                            .into_iter()
-                            .map(|st| match st {
-                                DriverAggState::$variant(s) => s,
-                                _ => unreachable!(),
-                            })
-                            .collect(),
-                        self,
-                        spill,
-                        num_drivers,
-                        batch_size,
-                        sink,
-                    )?
-                };
-            }
-            match driver_states.first() {
-                Some(DriverAggState::I64(_)) => finalize_variant!(I64),
-                Some(DriverAggState::Utf8(_)) => finalize_variant!(Utf8),
-                Some(DriverAggState::Row(_)) => finalize_variant!(Row),
-                _ => unreachable!(),
-            }
-        };
-
-        Ok(out_batches)
-    }
 }
 
-fn flat_out_of_line_row_bytes(flat: &FlatVector, row: usize) -> usize {
+pub(super) fn flat_out_of_line_row_bytes(flat: &FlatVector, row: usize) -> usize {
     match flat {
         FlatVector::Utf8 { views, nulls, .. } => {
             if nulls.as_ref().is_some_and(|bm| !bm.is_set(row)) {
@@ -2691,7 +1145,7 @@ fn flat_out_of_line_row_bytes(flat: &FlatVector, row: usize) -> usize {
     }
 }
 
-fn col_varlen_row_bytes(col: &Vector, row: usize) -> usize {
+pub(super) fn col_varlen_row_bytes(col: &Vector, row: usize) -> usize {
     match col {
         Vector::Flat(flat) => flat_out_of_line_row_bytes(flat, row),
         Vector::Dictionary(dict) => {
@@ -2714,7 +1168,7 @@ fn col_varlen_row_bytes(col: &Vector, row: usize) -> usize {
 
 /// O(1)-per-buffer conservative upper bound on variable-length key bytes in a batch,
 /// used to skip per-row scanning and `SharedSlabs` locking when pool headroom is ample.
-fn o1_varlen_key_upper_bound(
+pub(super) fn o1_varlen_key_upper_bound(
     key_vecs: &[Vector],
     key_types: &[DataType],
     active_n: usize,
@@ -2755,7 +1209,7 @@ fn o1_varlen_key_upper_bound(
 }
 
 /// Returns `(adoptable_utf8_bytes, private_copy_bytes)` across all variable-length key columns.
-fn batch_varlen_key_bytes(
+pub(super) fn batch_varlen_key_bytes(
     key_vecs: &[Vector],
     key_types: &[DataType],
     batch: &RowVector,
@@ -2816,7 +1270,7 @@ fn batch_varlen_key_bytes(
     (adoptable, private_copy)
 }
 
-fn exact_new_varlen_key_bytes(
+pub(super) fn exact_new_varlen_key_bytes(
     state: &DriverAggState,
     key_vecs: &[Vector],
     key_types: &[DataType],

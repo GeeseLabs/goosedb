@@ -402,16 +402,21 @@ fn hash_join_null_safe_existence_bitset_uses_int_bitset_and_handles_nulls() {
         ),
         (JoinType::LeftAnti, vec![ScalarValue::Int64(15)]),
     ] {
-        let table = HashJoinTable::build_with_drivers_and_pool(
+        let fast_paths = goose_exec::FastPathSwitches::default();
+        let table = HashJoinTable::build_with_spec(
             vec![build.clone()],
-            Arc::clone(&schema),
-            std::slice::from_ref(&key_expr),
-            join_type,
-            Some(&[]),
-            OperatorMetrics::new_join(),
-            2,
+            goose_exec::test_utils::operators::hash_join::HashJoinBuildSpec {
+                build_schema: Arc::clone(&schema),
+                build_key_exprs: std::slice::from_ref(&key_expr),
+                join_type,
+                right_output_indices: Some(&[]),
+                metrics: OperatorMetrics::new_join(),
+                drivers: 2,
+                memory_pool: None,
+                null_equals_null: &[true],
+                fast_paths: &fast_paths,
+            },
             None,
-            &[true],
         )
         .expect("build null-safe existence bitset");
         let index = table.index.as_ref().expect("index");

@@ -19,8 +19,11 @@ use std::sync::Arc;
 use std::thread::Builder;
 use std::thread::JoinHandle;
 
+use goose_ir::ErrorCode;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
+
+use crate::distributed::protocol::WireMessage;
 
 struct Sessions<T> {
     queued: VecDeque<T>,
@@ -62,10 +65,6 @@ impl<T> QueuePushError<T> {
         self,
         queue_label: &str,
     ) -> (T, crate::distributed::protocol::WireMessage) {
-        use goose_ir::ErrorCode;
-
-        use crate::distributed::protocol::WireMessage;
-
         match self {
             Self::Closed(item) => (
                 item,

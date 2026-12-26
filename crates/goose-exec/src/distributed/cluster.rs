@@ -41,6 +41,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 pub use coordinator::Coordinator;
+pub use coordinator::ExecuteOptions;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
 pub use coordinator::PagedQueryResult;
 pub use coordinator::StageMembership;
 use exchange_stream::StageExchanges;
@@ -51,6 +54,8 @@ use goose_vector::STAGE_SOURCE_KIND_IO;
 use goose_vector::STAGE_SOURCE_KIND_MEMORY;
 use goose_vector::TableSource;
 use goose_vector::WorkerStorageProvider;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
 pub use stage_layout::verify_plan_layouts;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
@@ -61,12 +66,10 @@ pub use worker::WorkerTunnelDispatcher;
 
 use super::DistributedError;
 use super::protocol::EncodedStageScan;
-use super::protocol::IncomingExchangeSpec;
 use super::protocol::ObjectStoreShuffleSpec;
 use super::protocol::WireMessage;
 use super::transport::send_rpc;
 use super::transport::spawn_rpc;
-use crate::config::ExecutionConfig;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::WorkerStageSample;
 use crate::planner::PhysicalPlan;
@@ -101,7 +104,14 @@ impl Drop for ActiveTaskGuard<'_> {
 }
 
 pub(crate) mod context {
-    use super::*;
+    use crate::ExecutionConfig;
+    use crate::distributed::cluster::Arc;
+    use crate::distributed::cluster::AtomicBool;
+    use crate::distributed::cluster::StageExchanges;
+    use crate::distributed::cluster::scan_credit;
+    use crate::distributed::cluster::stage_recovery;
+    use crate::distributed::protocol::IncomingExchangeSpec;
+    use crate::distributed::protocol::ObjectStoreShuffleSpec;
     #[derive(Clone, Copy)]
     pub struct TcpExecEnv<'a> {
         pub output: Option<&'a crate::engine::RootOutput>,
@@ -125,7 +135,7 @@ pub(crate) mod context {
             let worker_ceiling = self
                 .config
                 .distributed_worker_memory_limit_bytes
-                .unwrap_or(self.memory_limit_bytes);
+                .resolve(self.memory_limit_bytes);
             self.config
                 .remote_stage_memory_limit_bytes
                 .map(|n| n as u64)
@@ -397,22 +407,25 @@ fn align_single_join_inputs(
     singles: &HashSet<u64>,
     replicas: &HashSet<u64>,
 ) -> Readers {
-    use PhysicalPlan as P;
     match plan {
-        P::OrderedProducer { .. } | P::RecursiveUnion { .. } => Readers::Single,
-        P::ExchangeSource { exchange_id, .. } => Readers::source(*exchange_id, singles, replicas),
-        P::CteRef {
+        PhysicalPlan::OrderedProducer { .. } | PhysicalPlan::RecursiveUnion { .. } => {
+            Readers::Single
+        }
+        PhysicalPlan::ExchangeSource { exchange_id, .. } => {
+            Readers::source(*exchange_id, singles, replicas)
+        }
+        PhysicalPlan::CteRef {
             partitioning: Some(part),
             ..
         } => Readers::partition(part),
-        P::Exchange {
+        PhysicalPlan::Exchange {
             partitioning,
             input,
         } => {
             align_single_join_inputs(input, singles, replicas);
             Readers::partition(partitioning)
         }
-        P::HashJoin { left, right, .. } | P::AsofJoin { left, right, .. } => {
+        PhysicalPlan::HashJoin { left, right, .. } | PhysicalPlan::AsofJoin { left, right, .. } => {
             let l = align_single_join_inputs(left, singles, replicas);
             let r = align_single_join_inputs(right, singles, replicas);
             let peer = match (l, r) {
@@ -420,13 +433,13 @@ fn align_single_join_inputs(
                 (Readers::Sharded, Readers::Single) => left,
                 _ => return l.combine(r),
             };
-            **peer = P::Exchange {
+            **peer = PhysicalPlan::Exchange {
                 input: Box::new(peer.take()),
                 partitioning: Partitioning::Single,
             };
             Readers::Single
         }
-        P::WithCtes { ctes, body } => {
+        PhysicalPlan::WithCtes { ctes, body } => {
             for def in ctes {
                 align_single_join_inputs(&mut def.plan, singles, replicas);
             }

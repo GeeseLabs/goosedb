@@ -14,7 +14,36 @@
 
 //! In-process multi-worker stage executor sharing the distributed stage graph.
 
-use super::*;
+use crate::DistributedError;
+use crate::ExecError;
+use crate::ExecutionConfig;
+use crate::ExecutionContext;
+use crate::ExecutionMode;
+use crate::PhysicalPlan;
+use crate::distributed::cluster::Arc;
+use crate::distributed::cluster::AtomicBool;
+use crate::distributed::cluster::FragmentSources;
+use crate::distributed::cluster::HashMap;
+use crate::distributed::cluster::Ordering;
+use crate::distributed::cluster::Partitioning;
+use crate::distributed::cluster::SHARED_EXCHANGE;
+use crate::distributed::cluster::StageExchanges;
+use crate::distributed::cluster::coordinator::Instant;
+use crate::distributed::cluster::coordinator::QueryRows;
+use crate::distributed::cluster::coordinator::RowVector;
+use crate::distributed::cluster::coordinator::SinkRuntime;
+use crate::distributed::cluster::coordinator::StageRows;
+use crate::distributed::cluster::coordinator::StagedOutcomes;
+use crate::distributed::cluster::coordinator::WorkerProfiles;
+use crate::distributed::cluster::coordinator::constrain_custom_sink_stage;
+use crate::distributed::cluster::coordinator::rpc::map_workers;
+use crate::distributed::cluster::coordinator::run_staged_sink;
+use crate::distributed::cluster::coordinator::runtime_for_sink;
+use crate::distributed::cluster::exchange_stream::StageInboxes;
+use crate::distributed::cluster::exchange_stream::read_exchange;
+use crate::distributed::cluster::worker_stage_sample;
+use crate::engine::BoundedBatchCollector;
+use crate::execute_physical_plan;
 use crate::operators::exchange::CompiledPartitioning;
 use crate::spill_arbiter::CheckCancelled;
 
@@ -111,7 +140,7 @@ impl LocalStages<'_> {
             (*eid, part, compiled)
         });
         let exchange_membership_facts: Arc<
-            HashMap<u64, crate::operators::subquery_join::MembershipFacts>,
+            HashMap<u64, crate::operators::subquery_join::BuildDomainFacts>,
         > = {
             let guard = self.state.membership_facts.lock();
             Arc::new(
@@ -129,12 +158,13 @@ impl LocalStages<'_> {
                 cfg.scan_byte_budget
                     .with_scan_shard(self.execution, stage, wid, n);
             let mut ctx = ExecutionContext::local(&cfg, self.state.catalog);
-            ctx.cancelled = Some(&self.state.cancelled);
+            ctx.cancel = Some(crate::engine::CancelFlag::Shared(
+                self.state.cancelled.clone(),
+            ));
             ctx.parent_cancelled = self.state.parent_cancelled;
-            ctx.shared_cancelled = Some(self.state.cancelled.clone());
             ctx.worker_shard = Some((wid, n));
             ctx.stage_split_policy = Some(split_policy.clone());
-            ctx.exchange_override = Some(build_in_process_exchange_override(
+            ctx.exchange_stream_override = Some(build_in_process_exchange_override(
                 &sources.exchanges,
                 &self.inboxes,
                 wid,
@@ -142,8 +172,7 @@ impl LocalStages<'_> {
             ctx.exchange_membership_facts = Arc::clone(&exchange_membership_facts);
             if let Some((rt, id)) = sink {
                 ctx.sink_runtime = Some(rt.clone());
-                ctx.staged_sink_run_id = Some(id.to_owned());
-                ctx.staged_sink_outcomes = Some(Default::default());
+                ctx.staged_sink = Some(crate::engine::StagedSinkContext::new(id.to_owned()));
             }
             let (mut batches, profile) =
                 match self.output.filter(|_| outgoing.is_none() && sink.is_none()) {
@@ -185,17 +214,12 @@ impl LocalStages<'_> {
                 }
             }
             let outcomes = ctx
-                .staged_sink_outcomes
-                .map(|o| std::mem::take(&mut *o.lock()))
+                .staged_sink
+                .map(|s| std::mem::take(&mut *s.outcomes.lock()))
                 .unwrap_or_default();
             Ok((batches, outcomes, root, sample))
         };
-        let run = |wid| {
-            run(wid).map_err(|e| {
-                self.state
-                    .record_failure(DistributedError::from_exec_value(&e))
-            })
-        };
+        let run = |wid| run(wid).map_err(|e| self.state.record_failure((*e).clone()));
         let results = map_workers(0..n, run);
         let mut batches = BoundedBatchCollector::new(self.state.coordinator_pool.clone());
         let mut outcomes = Vec::new();
@@ -203,9 +227,7 @@ impl LocalStages<'_> {
         for result in results {
             let (rows, out, profile, sample) = result?;
             if sink.is_none() {
-                batches
-                    .extend(rows)
-                    .map_err(|e| DistributedError::from_exec_value(&e))?;
+                batches.extend(rows).map_err(|e| (*e).clone())?;
             }
             outcomes.extend(out);
             profiles.merge(profile, sample);
@@ -215,10 +237,10 @@ impl LocalStages<'_> {
         {
             self.state.membership_facts.lock().insert(
                 *eid,
-                crate::operators::subquery_join::MembershipFacts {
-                    right_is_empty: emitted_rows.load(Ordering::Acquire) == 0,
-                    right_has_null: flag.load(Ordering::Acquire),
-                },
+                crate::operators::subquery_join::BuildDomainFacts::from_counts(
+                    emitted_rows.load(Ordering::Acquire) == 0,
+                    flag.load(Ordering::Acquire),
+                ),
             );
         }
         Ok((
@@ -250,11 +272,21 @@ pub fn route_batches(
     Ok(())
 }
 
+struct VecExchangeStream {
+    batches: parking_lot::Mutex<std::collections::VecDeque<RowVector>>,
+}
+
+impl crate::engine::ExchangeBatchStream for VecExchangeStream {
+    fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
+        Ok(self.batches.lock().pop_front())
+    }
+}
+
 pub(super) fn build_in_process_exchange_override(
     needed: &[u64],
     inboxes: &StageInboxes,
     wid: usize,
-) -> ExchangeOverride {
+) -> crate::engine::ExchangeStreamOverride {
     let ex_map: HashMap<u64, Vec<RowVector>> = {
         let mut guard = inboxes.lock();
         needed
@@ -265,9 +297,13 @@ pub(super) fn build_in_process_exchange_override(
     let ex_arc = Arc::new(ex_map);
     Arc::new(move |node| {
         if let PhysicalPlan::ExchangeSource { exchange_id, .. } = node {
-            Some(ex_arc.get(exchange_id).cloned().unwrap_or_default())
+            let batches = ex_arc.get(exchange_id).cloned().unwrap_or_default();
+            let stream: Arc<dyn crate::engine::ExchangeBatchStream> = Arc::new(VecExchangeStream {
+                batches: parking_lot::Mutex::new(batches.into()),
+            });
+            Ok(Some(stream))
         } else {
-            None
+            Ok(None)
         }
     })
 }

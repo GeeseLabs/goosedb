@@ -27,7 +27,6 @@
 //!   `#[cfg(feature = "test-utils")]` (0 bytes, 0 branches in release builds).
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -131,6 +130,7 @@ impl ShuffleReservoirConfig {
 }
 
 /// Outcome of requesting hot-memory admission for an incoming shuffle chunk.
+#[cfg(feature = "test-utils")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmitOutcome {
     Admitted,
@@ -146,91 +146,9 @@ pub enum DrainRoute {
     Backpressure,
 }
 
-/// Process-wide atomic telemetry for the three-tier shuffle reservoir and deferred cleanup queue,
-/// exposed on `/metrics`.
-#[derive(Debug, Default)]
-pub struct ShuffleReservoirMetrics {
-    pub mem_bytes: AtomicUsize,
-    pub inflight_local_slots: AtomicUsize,
-    pub inflight_s3_slots: AtomicUsize,
-    pub local_spill_bytes_total: AtomicU64,
-    pub s3_overflow_bytes_total: AtomicU64,
-    pub s3_overflow_blocks_total: AtomicU64,
-    pub gate_opens_total: AtomicU64,
-    pub backpressure_waits_total: AtomicU64,
-    pub pending_cleanup_jobs: AtomicUsize,
-    pub reconciled_cleanups_total: AtomicU64,
-    pub coalesce_retries_total: AtomicU64,
-}
-
-/// Point-in-time snapshot of [`ShuffleReservoirMetrics`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ShuffleReservoirMetricsSnapshot {
-    pub mem_bytes: usize,
-    pub inflight_local_slots: usize,
-    pub inflight_s3_slots: usize,
-    pub local_spill_bytes_total: u64,
-    pub s3_overflow_bytes_total: u64,
-    pub s3_overflow_blocks_total: u64,
-    pub gate_opens_total: u64,
-    pub backpressure_waits_total: u64,
-    pub pending_cleanup_jobs: usize,
-    pub reconciled_cleanups_total: u64,
-    pub coalesce_retries_total: u64,
-}
-
-impl ShuffleReservoirMetricsSnapshot {
-    /// Accumulates another host/worker snapshot into this cluster aggregate.
-    pub fn merge_add(&mut self, other: &Self) {
-        self.mem_bytes = self.mem_bytes.saturating_add(other.mem_bytes);
-        self.inflight_local_slots = self
-            .inflight_local_slots
-            .saturating_add(other.inflight_local_slots);
-        self.inflight_s3_slots = self
-            .inflight_s3_slots
-            .saturating_add(other.inflight_s3_slots);
-        self.local_spill_bytes_total = self
-            .local_spill_bytes_total
-            .saturating_add(other.local_spill_bytes_total);
-        self.s3_overflow_bytes_total = self
-            .s3_overflow_bytes_total
-            .saturating_add(other.s3_overflow_bytes_total);
-        self.s3_overflow_blocks_total = self
-            .s3_overflow_blocks_total
-            .saturating_add(other.s3_overflow_blocks_total);
-        self.gate_opens_total = self.gate_opens_total.saturating_add(other.gate_opens_total);
-        self.backpressure_waits_total = self
-            .backpressure_waits_total
-            .saturating_add(other.backpressure_waits_total);
-        self.pending_cleanup_jobs = self
-            .pending_cleanup_jobs
-            .saturating_add(other.pending_cleanup_jobs);
-        self.reconciled_cleanups_total = self
-            .reconciled_cleanups_total
-            .saturating_add(other.reconciled_cleanups_total);
-        self.coalesce_retries_total = self
-            .coalesce_retries_total
-            .saturating_add(other.coalesce_retries_total);
-    }
-}
-
-impl ShuffleReservoirMetrics {
-    pub fn snapshot(&self) -> ShuffleReservoirMetricsSnapshot {
-        ShuffleReservoirMetricsSnapshot {
-            mem_bytes: self.mem_bytes.load(Ordering::Relaxed),
-            inflight_local_slots: self.inflight_local_slots.load(Ordering::Relaxed),
-            inflight_s3_slots: self.inflight_s3_slots.load(Ordering::Relaxed),
-            local_spill_bytes_total: self.local_spill_bytes_total.load(Ordering::Relaxed),
-            s3_overflow_bytes_total: self.s3_overflow_bytes_total.load(Ordering::Relaxed),
-            s3_overflow_blocks_total: self.s3_overflow_blocks_total.load(Ordering::Relaxed),
-            gate_opens_total: self.gate_opens_total.load(Ordering::Relaxed),
-            backpressure_waits_total: self.backpressure_waits_total.load(Ordering::Relaxed),
-            pending_cleanup_jobs: self.pending_cleanup_jobs.load(Ordering::Relaxed),
-            reconciled_cleanups_total: self.reconciled_cleanups_total.load(Ordering::Relaxed),
-            coalesce_retries_total: self.coalesce_retries_total.load(Ordering::Relaxed),
-        }
-    }
-}
+pub use crate::metrics::shuffle::ShuffleReservoirMetrics;
+#[cfg(feature = "test-utils")]
+pub use crate::metrics::shuffle::ShuffleReservoirMetricsSnapshot;
 
 /// Deterministic state machine refining `LeanMemoryProtocol/ShuffleProtocol.lean`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,7 +340,10 @@ impl ShuffleReservoirCore {
     pub fn s3_eligible(&self) -> bool {
         self.s3_enabled && self.q_s3 < self.cfg.s3_slots
     }
+}
 
+#[cfg(feature = "test-utils")]
+impl ShuffleReservoirCore {
     /// Admits `bytes` into hot shuffle memory if within `mem_limit`, opening the dual-watermark
     /// drain gate when `mem_used >= high_watermark`.
     pub fn produce(&mut self, bytes: usize) -> AdmitOutcome {
@@ -1134,6 +1055,17 @@ pub struct WorkerShuffleReservoir {
     metrics: Arc<ShuffleReservoirMetrics>,
 }
 
+/// Parameters governing admission of a single local-disk or S3 drain slot.
+#[derive(Clone, Copy, Debug)]
+pub struct DrainSlotRequest {
+    pub block_bytes: usize,
+    pub has_local_spill: bool,
+    pub disk_over_80pct: bool,
+    pub has_s3: bool,
+    pub from_hot: bool,
+    pub force_drain: bool,
+}
+
 impl WorkerShuffleReservoir {
     pub fn new(cfg: ShuffleReservoirConfig, metrics: Arc<ShuffleReservoirMetrics>) -> Self {
         Self {
@@ -1163,11 +1095,13 @@ impl WorkerShuffleReservoir {
         st.core.q_local > 0 || st.core.q_s3 > 0
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn inflight_slot_counts(&self) -> (usize, usize) {
         let st = self.state.lock();
         (st.core.q_local, st.core.q_s3)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn local_disk_healthy(&self) -> bool {
         self.state.lock().core.local_disk_healthy
     }
@@ -1197,22 +1131,21 @@ impl WorkerShuffleReservoir {
         self.cv.notify_all();
     }
 
-    /// Attempts to acquire a bounded local-disk or S3 write slot for draining `block_bytes`,
+    /// Attempts to acquire a bounded local-disk or S3 write slot for draining `req.block_bytes`,
     /// returning an RAII [`DrainSlotGuard`] on admission or `None` under backpressure.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Drain slot admission depends on independent topology, disk, pool, and forcing inputs"
-    )]
     pub fn try_acquire_drain_slot(
         self: &Arc<Self>,
         pool: &Arc<crate::MemoryPool>,
-        block_bytes: usize,
-        has_local_spill: bool,
-        disk_over_80pct: bool,
-        has_s3: bool,
-        from_hot: bool,
-        force_drain: bool,
+        req: DrainSlotRequest,
     ) -> Option<DrainSlotGuard> {
+        let DrainSlotRequest {
+            block_bytes,
+            has_local_spill,
+            disk_over_80pct,
+            has_s3,
+            from_hot,
+            force_drain,
+        } = req;
         let now = GlobalContext::current().monotonic_ns();
         let mut st = self.state.lock();
         if !st.core.local_disk_healthy
@@ -1272,6 +1205,7 @@ impl WorkerShuffleReservoir {
 
     /// Marks local disk unhealthy (e.g. after `ENOSPC`) so subsequent drains route straight to S3
     /// until the cooldown window elapses.
+    #[cfg(feature = "test-utils")]
     pub fn mark_local_disk_failed(&self) {
         let now = GlobalContext::current().monotonic_ns();
         let mut st = self.state.lock();

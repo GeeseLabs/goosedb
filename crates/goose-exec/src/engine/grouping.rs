@@ -143,12 +143,10 @@ fn execute_grouping_with_dict_sink(
     match execute_grouping_filtered_inner(
         req,
         ctx,
-        vec![],
-        &[],
-        None,
-        None,
-        keep_dictionaries,
-        None,
+        execute::GroupingOptions {
+            keep_dictionaries,
+            ..execute::GroupingOptions::default()
+        },
     )? {
         GroupingOutput::Complete(rows, profile) => Ok((rows, profile, ())),
         GroupingOutput::Pipeline(source, steps) => {

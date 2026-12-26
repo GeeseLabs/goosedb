@@ -31,7 +31,6 @@ use super::FRAME_TIMEOUT;
 use super::MAX_FRAME_BYTES;
 use super::STAGE_TIMEOUT;
 use super::TRANSFER_TIMEOUT;
-use super::framing::*;
 use crate::distributed::DistributedError;
 use crate::distributed::partition_store::FetchChunkRequest;
 use crate::distributed::partition_store::FetchChunkResponse;
@@ -40,6 +39,14 @@ use crate::distributed::protocol::ScanCreditEndpoint;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::pull_stream::ShuffleChunkFetcher;
 use crate::distributed::result_stream;
+use crate::distributed::transport::TimeoutCache;
+use crate::distributed::transport::framing::connect;
+use crate::distributed::transport::framing::connect_before;
+#[cfg(feature = "test-utils")]
+use crate::distributed::transport::framing::deadline_after;
+use crate::distributed::transport::framing::link_error;
+use crate::distributed::transport::framing::payload_length;
+use crate::distributed::transport::framing::with_scheduled_write;
 
 /// Shared bearer token used to authenticate each fresh direct worker connection.
 #[derive(Clone)]
@@ -611,23 +618,9 @@ fn exchange_payload_typed(
         let WireMessage::StageResultBatch { bytes } = reply else {
             return check_handshake(reply);
         };
-        let Some(receiver) = output.as_mut() else {
-            exn::bail!(DistributedError::data_corruption(
-                "Unrequested result stream"
-            ));
-        };
-        if let Err(err) = result_stream::deliver(receiver.sink, receiver.pool.clone(), bytes) {
-            // Stopping this stream can immediately cancel an overlapping producer.
-            // Preserve the delivery error before the producer can report cancellation.
-            (receiver.on_failure)(&err);
-            let _ = pooled
-                .timeouts
-                .write_frame(&mut pooled.stream, &WireMessage::StopResultStream);
-            return Err(err);
-        }
-        pooled
-            .timeouts
-            .write_frame(&mut pooled.stream, &WireMessage::ResultCredit)?;
+        deliver_stream_batch(&mut output, bytes, |ctrl| {
+            pooled.timeouts.write_frame(&mut pooled.stream, ctrl)
+        })?;
     })();
     // A failed worker can have a credit frame in flight. Only the successful
     // terminal stage frame proves that both ends finished this conversation.
@@ -663,7 +656,35 @@ pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
         )?;
     }
     timeouts.write_frame(&mut stream, &WireMessage::ping())?;
-    match check_handshake(timeouts.read_frame_bounded(&mut stream, 4096, CONNECT_TIMEOUT)?)? {
+    check_probe_reply(check_handshake(timeouts.read_frame_bounded(
+        &mut stream,
+        4096,
+        CONNECT_TIMEOUT,
+    )?)?)
+}
+
+pub(super) fn deliver_stream_batch(
+    output: &mut Option<ResultReceiver<'_>>,
+    bytes: crate::distributed::protocol::ChunkPayload,
+    send_ctrl: impl FnOnce(&WireMessage) -> exn::Result<(), DistributedError>,
+) -> exn::Result<(), DistributedError> {
+    let Some(receiver) = output.as_mut() else {
+        exn::bail!(DistributedError::data_corruption(
+            "Unrequested result stream"
+        ));
+    };
+    if let Err(err) = result_stream::deliver(receiver.sink, Arc::clone(&receiver.pool), bytes) {
+        // Stopping this stream can immediately cancel an overlapping producer.
+        // Preserve the delivery error before the producer can report cancellation.
+        (receiver.on_failure)(&err);
+        let _ = send_ctrl(&WireMessage::StopResultStream);
+        return Err(err);
+    }
+    send_ctrl(&WireMessage::ResultCredit)
+}
+
+pub(super) fn check_probe_reply(reply: WireMessage) -> exn::Result<(), DistributedError> {
+    match reply {
         WireMessage::Pong { .. } => Ok(()),
         WireMessage::Error {
             code,
@@ -680,10 +701,6 @@ pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
             "Unexpected health check response"
         )),
     }
-}
-
-pub fn send_rpc_typed(addr: &str, msg: &WireMessage) -> exn::Result<WireMessage, DistributedError> {
-    send_rpc_typed_with_pool(addr, msg, None)
 }
 
 pub fn send_rpc_typed_in_pool(
@@ -767,7 +784,7 @@ pub fn remaining_before(
 }
 
 pub fn send_rpc(addr: &str, msg: &WireMessage) -> exn::Result<WireMessage, DistributedError> {
-    send_rpc_typed(addr, msg)
+    send_rpc_typed_with_pool(addr, msg, None)
 }
 
 /// Sends a control-plane RPC strictly on `RpcLane::Control` (heartbeats, cancel/clear, leases).
@@ -828,8 +845,7 @@ impl ShuffleChunkFetcher for DataLaneShuffleFetcher {
     ) -> exn::Result<FetchChunkResponse, crate::error::ExecError> {
         let _auth = RpcAuthScope::enter(self.auth.as_ref());
         let msg = WireMessage::FetchShuffleChunk { req };
-        let reply = send_data_rpc(addr, &msg, self.receive_pool.as_ref())
-            .map_err(crate::error::ExecError::from_distributed)?;
+        let reply = send_data_rpc(addr, &msg, self.receive_pool.as_ref())?;
         match reply {
             WireMessage::FetchShuffleChunkReply { resp } => Ok(resp),
             other => Err(crate::error::ExecError::internal(format!(
@@ -860,8 +876,7 @@ impl ShuffleChunkFetcher for DataLaneShuffleFetcher {
             stop_on_incomplete,
             reqs,
         };
-        let reply = send_data_rpc(addr, &msg, self.receive_pool.as_ref())
-            .map_err(crate::error::ExecError::from_distributed)?;
+        let reply = send_data_rpc(addr, &msg, self.receive_pool.as_ref())?;
         match reply {
             WireMessage::FetchShuffleBatchReply { resps } => Ok(resps),
             other => Err(crate::error::ExecError::internal(format!(
