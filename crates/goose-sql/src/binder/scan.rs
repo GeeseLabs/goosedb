@@ -36,10 +36,12 @@ pub enum SampleCatalogKind {
 }
 
 /// Time-travel target for an Iceberg snapshot or table-function scan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimeTravel {
     SnapshotId(i64),
     TimestampMs(i64),
+    Branch(String),
+    Tag(String),
 }
 
 /// Built-in file format recognized by table functions and `COPY FROM`.

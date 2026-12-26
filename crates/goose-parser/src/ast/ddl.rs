@@ -22,6 +22,7 @@ use super::expr::Ident;
 use super::expr::ObjectName;
 use super::query::OrderByExpr;
 use super::query::Query;
+use super::query::TableVersion;
 use crate::SourceSpan;
 use crate::lexer::Kind;
 use crate::lexer::Token;
@@ -213,6 +214,10 @@ pub struct ParsedCopyFrom {
 pub enum CreateSource {
     Columns(Vec<ColumnDef>),
     Query(Box<Query>, Option<Vec<ColumnDef>>),
+    Clone {
+        source: ObjectName,
+        version: Option<TableVersion>,
+    },
 }
 
 #[derive(Debug)]

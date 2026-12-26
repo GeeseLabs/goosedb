@@ -155,6 +155,9 @@ impl ControlPlane {
                 location,
                 ..
             } if *format != SinkFormat::Memory => Some((Some(name.as_str()), location.as_str())),
+            SqlStatement::CloneTable { name, location, .. } => {
+                Some((Some(name.as_str()), location.as_str()))
+            }
             SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
                 options: goose_sql::ExplainOptions { analyze: true, .. },

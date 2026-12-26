@@ -68,6 +68,7 @@ impl SessionContext {
             SqlStatement::CreateView { .. }
             | SqlStatement::DropView { .. }
             | SqlStatement::CreateTable { .. }
+            | SqlStatement::CloneTable { .. }
             | SqlStatement::DropTable { .. }
             | SqlStatement::CreateSchema { .. }
             | SqlStatement::DropSchema { .. }

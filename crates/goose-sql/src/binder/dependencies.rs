@@ -374,8 +374,15 @@ impl SourceCollector<'_> {
                         } else {
                             self.table(&c.table_name);
                         }
-                        if let CreateSource::Query(q, _) = &c.source {
-                            self.query(q);
+                        match &c.source {
+                            CreateSource::Query(q, _) => self.query(q),
+                            CreateSource::Clone { source, version } => {
+                                self.table(source);
+                                if let Some(v) = version {
+                                    self.expr(v.expr());
+                                }
+                            }
+                            CreateSource::Columns(_) => {}
                         }
                     }
                     Statement::Insert { table, source, .. } => {

@@ -506,6 +506,7 @@ impl QueryPreview {
             SqlStatement::ShowTables => "ShowTables",
             SqlStatement::DescribeTable { .. } => "DescribeTable",
             SqlStatement::CreateTable { .. } => "CreateTable",
+            SqlStatement::CloneTable { .. } => "CloneTable",
             SqlStatement::DropTable { .. } => {
                 control.validate_purge(state, statement)?;
                 "DropTable"
@@ -599,7 +600,7 @@ impl ControlPlane {
         {
             return Vec::new();
         }
-        match sql_to_plan(sql, &self.schema_provider(&state, PivotDiscovery::Reject)) {
+        let raw = match sql_to_plan(sql, &self.schema_provider(&state, PivotDiscovery::Reject)) {
             Ok(
                 SqlStatement::Query(plan)
                 | SqlStatement::Sink { input: plan, .. }
@@ -607,8 +608,44 @@ impl ControlPlane {
                 | SqlStatement::Update { plan, .. }
                 | SqlStatement::Merge { plan, .. },
             ) => plan.referenced_tables(),
-            _ => Vec::new(),
+            Ok(SqlStatement::CloneTable { source, .. }) => state.session.relation_sources(&source),
+            Ok(_) => Vec::new(),
+            Err(_) => goose_sql::statement_sources(sql)
+                .map(|parsed| {
+                    parsed
+                        .sources
+                        .into_iter()
+                        .filter_map(|src| match src {
+                            goose_sql::StatementSource::Table(parts) => Some(parts.join(".")),
+                            _ => None,
+                        })
+                        .flat_map(|name| state.session.relation_sources(&name))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        let mut names = Vec::with_capacity(raw.len());
+        for name in raw {
+            if let Some((kind, query)) = name
+                .strip_prefix("goose_scan://")
+                .and_then(|s| s.split_once('?'))
+                && matches!(
+                    kind,
+                    "iceberg_snapshot" | "iceberg_metadata" | "iceberg_diff"
+                )
+            {
+                for (key, value) in query.split('&').filter_map(|p| p.split_once('=')) {
+                    if goose_io::percent::decode_lossy(key) == "uri" {
+                        let uri = goose_io::percent::decode_lossy(value);
+                        if !uri.is_empty() && !uri.starts_with("goose_scan://") {
+                            names.push(uri);
+                        }
+                    }
+                }
+            }
+            names.push(name);
         }
+        names
     }
 
     fn schema_provider<'a>(
@@ -827,11 +864,18 @@ impl ControlPlane {
             }
             return Ok(());
         }
-        if let Some(record) = state.registrations.get(name) {
-            return self.check_resource(session, name, alias, &record.location, access);
+        let canonical = session.canonical_registered_name(name).unwrap_or(name);
+        if let Some(record) = state.registrations.get(canonical) {
+            if canonical != name {
+                self.check_resource(session, name, alias, &record.location, access)?;
+            }
+            return self.check_resource(session, canonical, alias, &record.location, access);
         }
-        if let Some(path) = session.registered_table_location(name) {
-            return self.check_resource(session, name, alias, path, access);
+        if let Some(path) = session.registered_table_location(canonical) {
+            if canonical != name {
+                self.check_resource(session, name, alias, path, access)?;
+            }
+            return self.check_resource(session, canonical, alias, path, access);
         }
         if let Some(mount) = mount {
             self.check_resource(session, name, alias, &mount.source, access)?;
@@ -906,6 +950,10 @@ impl ControlPlane {
             | SqlStatement::CreateTable { name, .. }
             | SqlStatement::AlterTable { name, .. } => {
                 self.check_table_location(state, name, TableAccess::Write)?
+            }
+            SqlStatement::CloneTable { name, source, .. } => {
+                self.check_table_location(state, name, TableAccess::Write)?;
+                self.check_table_location(state, source, TableAccess::Select)?;
             }
             SqlStatement::Delete { table, plan, .. }
             | SqlStatement::Update { table, plan, .. }
@@ -996,13 +1044,16 @@ impl ControlPlane {
             _ => {}
         }
         if !self.principal.scopes.contains("query:read")
-            && let SqlStatement::Query(plan)
-            | SqlStatement::Sink { input: plan, .. }
-            | SqlStatement::Explain { plan, .. }
-            | SqlStatement::Delete { plan, .. }
-            | SqlStatement::Update { plan, .. }
-            | SqlStatement::Merge { plan, .. } = stmt
-            && !plan.referenced_tables().is_empty()
+            && match stmt {
+                SqlStatement::Query(plan)
+                | SqlStatement::Sink { input: plan, .. }
+                | SqlStatement::Explain { plan, .. }
+                | SqlStatement::Delete { plan, .. }
+                | SqlStatement::Update { plan, .. }
+                | SqlStatement::Merge { plan, .. } => !plan.referenced_tables().is_empty(),
+                SqlStatement::CloneTable { .. } => true,
+                _ => false,
+            }
         {
             return Err(
                 ControlError::access_denied("Reading a source table requires query:read").into(),
@@ -1134,6 +1185,38 @@ impl ControlPlane {
                             format,
                             options: *options,
                             partition_by,
+                        },
+                    ))
+                }
+                SqlStatement::CloneTable {
+                    name,
+                    source,
+                    location,
+                    options,
+                    conflict,
+                    ..
+                } => {
+                    if conflict == goose_sql::CreateConflict::Ignore
+                        && preview
+                            .session
+                            .catalog_table_exists(&name)
+                            .map_err(ControlError::from_sql)?
+                    {
+                        continue;
+                    }
+                    let schema = preview
+                        .session
+                        .table_schema_checked(&source)
+                        .map_err(ControlError::from_sql)?
+                        .unwrap_or_else(|| goose_ir::Schema::new(Vec::new()));
+                    Some((
+                        name,
+                        schema,
+                        SinkTableTarget {
+                            path: location,
+                            format: SinkFormat::Iceberg,
+                            options: *options,
+                            partition_by: Vec::new(),
                         },
                     ))
                 }
@@ -1299,6 +1382,7 @@ impl ControlPlane {
             | SqlStatement::ShowTables
             | SqlStatement::DescribeTable { .. }
             | SqlStatement::CreateTable { .. }
+            | SqlStatement::CloneTable { .. }
             | SqlStatement::DropTable { .. }
             | SqlStatement::CreateSchema { .. }
             | SqlStatement::DropSchema { .. }

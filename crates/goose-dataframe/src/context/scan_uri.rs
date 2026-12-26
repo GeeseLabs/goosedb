@@ -187,7 +187,10 @@ impl SessionContext {
         &self,
         name: &str,
     ) -> exn::Result<Option<Arc<dyn TableSource>>, goose_io::IoError> {
-        let always_refresh = name.starts_with("goose_scan://iceberg_metadata?");
+        let always_refresh = name.starts_with("goose_scan://iceberg_metadata?")
+            || ((name.starts_with("goose_scan://iceberg_snapshot?")
+                || name.starts_with("goose_scan://iceberg?"))
+                && (name.contains("&branch=") || name.contains("&tag=")));
         if !always_refresh {
             let cached = self.adhoc_sources.read().get(name).cloned();
             if let Some(src) = cached
@@ -395,6 +398,14 @@ pub(super) fn encode_table_function_uri(
                     write!(out, "&as_of_timestamp_ms={ts}")
                         .expect("writing to a string cannot fail");
                 }
+                goose_sql::TimeTravel::Branch(branch) => {
+                    write!(out, "&branch={}", encode_sql_scan_param(branch))
+                        .expect("writing to a string cannot fail");
+                }
+                goose_sql::TimeTravel::Tag(tag) => {
+                    write!(out, "&tag={}", encode_sql_scan_param(tag))
+                        .expect("writing to a string cannot fail");
+                }
             }
             Ok(out)
         }
@@ -439,6 +450,14 @@ pub(super) fn encode_table_function_uri(
                 }
                 Some(goose_sql::TimeTravel::TimestampMs(ts)) => {
                     write!(out, "&as_of_timestamp_ms={ts}")
+                        .expect("writing to a string cannot fail");
+                }
+                Some(goose_sql::TimeTravel::Branch(branch)) => {
+                    write!(out, "&branch={}", encode_sql_scan_param(branch))
+                        .expect("writing to a string cannot fail");
+                }
+                Some(goose_sql::TimeTravel::Tag(tag)) => {
+                    write!(out, "&tag={}", encode_sql_scan_param(tag))
                         .expect("writing to a string cannot fail");
                 }
                 None => {}
@@ -556,6 +575,8 @@ struct ScanUriOptions {
     metadata_table: Option<String>,
     snapshot_id: Option<i64>,
     as_of_timestamp_ms: Option<i64>,
+    branch: Option<String>,
+    tag: Option<String>,
     from_snapshot_id: Option<i64>,
     to_snapshot_id: Option<i64>,
     text_options: goose_io::TextScanOptions,
@@ -571,6 +592,8 @@ fn parse_scan_uri_options(
     let mut metadata_table = None;
     let mut snapshot_id: Option<i64> = None;
     let mut as_of_timestamp_ms: Option<i64> = None;
+    let mut branch: Option<String> = None;
+    let mut tag: Option<String> = None;
     let mut from_snapshot_id: Option<i64> = None;
     let mut to_snapshot_id: Option<i64> = None;
     let mut text_options = goose_io::TextScanOptions::default();
@@ -598,6 +621,24 @@ fn parse_scan_uri_options(
                         "Invalid Iceberg as_of_timestamp_ms '{v}': {e}"
                     ))
                 })?);
+            }
+            "branch" if matches!(kind, "iceberg" | "iceberg_snapshot") => {
+                let decoded = percent_decode_scan_param(v)?;
+                if decoded.trim().is_empty() {
+                    exn::bail!(goose_io::IoError::invalid_sql(
+                        "Iceberg branch selector must be non-empty"
+                    ));
+                }
+                branch = Some(decoded);
+            }
+            "tag" if matches!(kind, "iceberg" | "iceberg_snapshot") => {
+                let decoded = percent_decode_scan_param(v)?;
+                if decoded.trim().is_empty() {
+                    exn::bail!(goose_io::IoError::invalid_sql(
+                        "Iceberg tag selector must be non-empty"
+                    ));
+                }
+                tag = Some(decoded);
             }
             "from_snapshot_id" if kind == "iceberg_diff" => {
                 from_snapshot_id = Some(v.parse::<i64>().map_err(|e| {
@@ -699,9 +740,13 @@ fn parse_scan_uri_options(
         }
     }
 
-    if snapshot_id.is_some() && as_of_timestamp_ms.is_some() {
+    let selector_count = usize::from(snapshot_id.is_some())
+        + usize::from(as_of_timestamp_ms.is_some())
+        + usize::from(branch.is_some())
+        + usize::from(tag.is_some());
+    if selector_count > 1 {
         exn::bail!(goose_io::IoError::invalid_sql(
-            "Cannot combine snapshot_id and as_of_timestamp_ms"
+            "Cannot combine multiple Iceberg time-travel selectors (snapshot_id, as_of_timestamp_ms, branch, tag)"
         ));
     }
     let uri = uri.filter(|u| !u.is_empty()).ok_or_else(|| {
@@ -713,6 +758,8 @@ fn parse_scan_uri_options(
         metadata_table,
         snapshot_id,
         as_of_timestamp_ms,
+        branch,
+        tag,
         from_snapshot_id,
         to_snapshot_id,
         text_options,
@@ -756,12 +803,19 @@ impl SessionContext {
             ));
         }
         if kind == "iceberg_snapshot" {
-            let selector = match (params.snapshot_id, params.as_of_timestamp_ms) {
-                (Some(id), None) => goose_io::IcebergSnapshotSelector::SnapshotId(id),
-                (None, Some(ts)) => goose_io::IcebergSnapshotSelector::TimestampMs(ts),
+            let selector = match (
+                params.snapshot_id,
+                params.as_of_timestamp_ms,
+                params.branch,
+                params.tag,
+            ) {
+                (Some(id), None, None, None) => goose_io::IcebergSnapshotSelector::SnapshotId(id),
+                (None, Some(ts), None, None) => goose_io::IcebergSnapshotSelector::TimestampMs(ts),
+                (None, None, Some(b), None) => goose_io::IcebergSnapshotSelector::Branch(b),
+                (None, None, None, Some(t)) => goose_io::IcebergSnapshotSelector::Tag(t),
                 _ => {
                     exn::bail!(goose_io::IoError::invalid_sql(
-                        "Missing Iceberg time-travel selector (snapshot_id or as_of_timestamp_ms)"
+                        "Missing Iceberg time-travel selector (snapshot_id, as_of_timestamp_ms, branch, or tag)"
                     ));
                 }
             };
@@ -785,21 +839,23 @@ impl SessionContext {
                 .as_any()
                 .downcast_ref::<IcebergTableSource>()
                 .ok_or_else(|| {
-                    goose_io::IoError::invalid_sql(
-                        "VERSION AS OF / TIMESTAMP AS OF requires an Iceberg table",
-                    )
+                    goose_io::IoError::invalid_sql("Iceberg time travel requires an Iceberg table")
                 })?;
             return Ok(Arc::new(source.at_selector(canonical_name, selector)?));
         }
         if kind == "iceberg"
-            && let Some(ts) = params.as_of_timestamp_ms
+            && let Some(selector) = params
+                .as_of_timestamp_ms
+                .map(goose_io::IcebergSnapshotSelector::TimestampMs)
+                .or_else(|| params.branch.map(goose_io::IcebergSnapshotSelector::Branch))
+                .or_else(|| params.tag.map(goose_io::IcebergSnapshotSelector::Tag))
         {
             self.location_policy().check_read_path(&params.uri)?;
             let credentials = self.credentials_for_location(&params.uri)?;
             return Ok(Arc::new(IcebergTableSource::open_location_at(
                 canonical_name,
                 &params.uri,
-                goose_io::IcebergSnapshotSelector::TimestampMs(ts),
+                selector,
                 credentials,
             )?));
         }

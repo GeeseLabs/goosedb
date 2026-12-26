@@ -28,6 +28,7 @@ use super::input::spanned;
 use super::input::token_if;
 use super::name;
 use super::query;
+use super::relation;
 use super::word;
 use crate::SourceSpan;
 use crate::ast::ColumnDef;
@@ -357,9 +358,23 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let cols = rule! {"(" ~ ^#comma1(column,true) ~ ^")"}.map(|(_, v, _)| v);
     let body = query::query;
     let query = rule! {"AS" ~ ^#body}.map(|(_, q)| Box::new(q));
+    let version = relation::table_version;
+    let clone_tail = rule! {"CLONE" ~ ^#name ~ #version? ~ #spanned(rule! {#clause*})}
+        .map(|(_, src, ver, (more, more_span))| (src, ver, more, more_span));
     let clauses = spanned(rule! {#clause*});
-    let (rest, (table_name, declared, (clauses, span), query)) =
-        rule! {^#name ~ #cols? ~ #clauses ~ #query?}.parse(i)?;
+    let (rest, (table_name, declared, (mut clauses, mut span), query, clone)) =
+        rule! {^#name ~ #cols? ~ #clauses ~ #query? ~ #clone_tail?}.parse(i)?;
+    let clone_source = if let Some((src, ver, more, more_span)) = clone {
+        if !more.is_empty() {
+            if clauses.is_empty() {
+                span = more_span;
+            }
+            clauses.extend(more);
+        }
+        Some((src, ver))
+    } else {
+        None
+    };
     let mut column_overrides = Vec::new();
     let mut partitions = Vec::new();
     let mut partition_fields = None;
@@ -397,13 +412,24 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
             }
         }
     }
-    let source = match (query, columns) {
-        (Some(q), cols) => CreateSource::Query(q, cols),
-        (None, Some(cols)) => CreateSource::Columns(cols),
-        (None, None) => {
+    let source = match (query, columns, clone_source) {
+        (Some(_), _, Some(_)) => {
             return Err(nom::Err::Failure(
-                rest.error("CREATE TABLE expects columns or AS query"),
+                rest.error("CREATE TABLE cannot combine AS query and CLONE"),
             ));
+        }
+        (_, Some(_), Some(_)) => {
+            return Err(nom::Err::Failure(rest.error(
+                "CREATE TABLE ... CLONE does not accept column definitions",
+            )));
+        }
+        (None, None, Some((source, version))) => CreateSource::Clone { source, version },
+        (Some(q), cols, None) => CreateSource::Query(q, cols),
+        (None, Some(cols), None) => CreateSource::Columns(cols),
+        (None, None, None) => {
+            return Err(nom::Err::Failure(rest.error(
+                "CREATE TABLE expects columns or AS query (or CLONE source)",
+            )));
         }
     };
     Ok((

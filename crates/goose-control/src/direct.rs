@@ -225,6 +225,7 @@ impl ControlPlane {
         self.validate_statement_output(&session, &stmt)?;
         let referenced_tables = match &stmt {
             SqlStatement::DescribeTable { table_name } => session.relation_sources(table_name),
+            SqlStatement::CloneTable { source, .. } => session.relation_sources(source),
             SqlStatement::Delete { plan, .. }
             | SqlStatement::Update { plan, .. }
             | SqlStatement::Merge { plan, .. } => plan.referenced_tables(),
@@ -404,6 +405,7 @@ impl ControlPlane {
                 let changed = match &direct {
                     SqlStatement::DropTable { name, .. }
                     | SqlStatement::CreateTable { name, .. }
+                    | SqlStatement::CloneTable { name, .. }
                     | SqlStatement::AlterTable { name, .. }
                     | SqlStatement::RenameTable { name, .. } => Some(name.clone()),
                     SqlStatement::DropSchema { name, .. } => Some(name.join(".")),
@@ -411,6 +413,7 @@ impl ControlPlane {
                 };
                 let (label, mutates_catalog) = match &direct {
                     SqlStatement::CreateTable { .. } => ("CreateTable", true),
+                    SqlStatement::CloneTable { .. } => ("CloneTable", true),
                     SqlStatement::DropTable { .. } => ("DropTable", true),
                     SqlStatement::CreateSchema { .. } => ("CreateSchema", true),
                     SqlStatement::DropSchema { .. } => ("DropSchema", true),

@@ -224,16 +224,23 @@ pub enum JoinOperator {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TableVersion {
-    /// `[FOR] VERSION AS OF <expr>` — Iceberg snapshot ID.
+    /// `[FOR] VERSION AS OF <expr>` or `AT (VERSION => <expr>)` — Iceberg snapshot ID.
     Version(Box<Expr>),
-    /// `[FOR] TIMESTAMP AS OF <expr>` — Iceberg snapshot at or before a UTC timestamp.
+    /// `[FOR] TIMESTAMP AS OF <expr>` or `AT (TIMESTAMP => <expr>)` — Iceberg snapshot at or before
+    /// a UTC timestamp.
     Timestamp(Box<Expr>),
+    /// `[FOR] BRANCH AS OF <expr>` or `AT (BRANCH => <expr>)` — named Iceberg branch ref.
+    Branch(Box<Expr>),
+    /// `[FOR] TAG AS OF <expr>` or `AT (TAG => <expr>)` — named Iceberg tag ref.
+    Tag(Box<Expr>),
 }
 
 impl TableVersion {
     pub fn expr(&self) -> &Expr {
         match self {
-            Self::Version(expr) | Self::Timestamp(expr) => expr,
+            Self::Version(expr) | Self::Timestamp(expr) | Self::Branch(expr) | Self::Tag(expr) => {
+                expr
+            }
         }
     }
 }
