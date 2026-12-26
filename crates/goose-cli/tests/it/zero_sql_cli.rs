@@ -442,6 +442,19 @@ fn stdin_auto_sniffing_case_a_and_case_b_across_formats() {
         String::from_utf8_lossy(&binary_garbage.stderr)
     );
 
+    // Compressed SQL on bare stdin is rejected cleanly rather than silently truncated.
+    const GZIP_SQL: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x0b, 0x76, 0xf5, 0x71, 0x75,
+        0x0e, 0x51, 0x30, 0xb4, 0xe6, 0x02, 0x00, 0x7f, 0xa9, 0x0e, 0x50, 0x0a, 0x00, 0x00, 0x00,
+    ];
+    let gz_sql = pipe_bytes(root, &[], GZIP_SQL);
+    assert!(!gz_sql.status.success());
+    assert!(
+        String::from_utf8_lossy(&gz_sql.stderr).contains("Compressed stdin is only supported"),
+        "{}",
+        String::from_utf8_lossy(&gz_sql.stderr)
+    );
+
     // `-f -` always forces SQL even on CSV-looking content.
     let dash_f = pipe_bytes(root, &["-f", "-"], b"a,b\n1,2\n");
     assert!(!dash_f.status.success(), "-f - must parse stdin as SQL");
@@ -768,7 +781,8 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
             .success()
     );
 
-    // Custom --delimiter ';' and --no-header round-trip.
+    // Custom --delimiter ';' and --no-header round-trip, and semicolon CSV -> TSV always writes
+    // tabs.
     fs::write(root.join("semi.csv"), "1;alpha\n2;beta\n").unwrap();
     run_ok(
         root,
@@ -783,6 +797,39 @@ fn convert_round_trips_formats_filters_stdio_and_show_sql() {
     );
     let semi_out = fs::read_to_string(root.join("semi_out.csv")).unwrap();
     assert_eq!(semi_out, "1;alpha\n2;beta\n");
+
+    run_ok(
+        root,
+        &[
+            "convert",
+            "semi.csv",
+            "semi_to_tsv.tsv",
+            "--delimiter",
+            ";",
+            "--no-header",
+        ],
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("semi_to_tsv.tsv")).unwrap(),
+        "1\talpha\n2\tbeta\n"
+    );
+    let show_semi_tsv = run_ok(
+        root,
+        &[
+            "convert",
+            "semi.csv",
+            "semi_to_tsv.tsv",
+            "--delimiter",
+            ";",
+            "--no-header",
+            "--show-sql",
+        ],
+    );
+    let show_semi_sql = String::from_utf8(show_semi_tsv.stdout).unwrap();
+    assert!(
+        show_semi_sql.contains("delimiter = ';'") && show_semi_sql.contains("DELIMITER '\\t'"),
+        "{show_semi_sql}"
+    );
 
     // `--show-sql` prints runnable COPY SQL and exits 0.
     let show_tsv = run_ok(
@@ -898,6 +945,52 @@ fn diff_exit_codes_schema_keyed_multiset_and_show_sql() {
     assert_eq!(nk_rows.len(), 2, "{nk_doc}");
     assert_eq!(nk_rows[0][0], "MODIFIED");
     assert_eq!(nk_rows[1][0], "MODIFIED");
+
+    // 3b. `--limit 0` on differing files with equal schema & row count must still exit 1!
+    fs::write(root.join("eq_a.csv"), "id,val\n1,10\n2,20\n").unwrap();
+    fs::write(root.join("eq_b.csv"), "id,val\n1,10\n2,99\n").unwrap();
+    for extra in [&[][..], &["--key", "id"][..]] {
+        let mut args = vec![
+            "diff", "eq_a.csv", "eq_b.csv", "--limit", "0", "--format", "json",
+        ];
+        args.extend_from_slice(extra);
+        let lim0 = goose(root).args(&args).output().unwrap();
+        assert_eq!(
+            lim0.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&lim0.stderr)
+        );
+        let lim0_doc: Value = serde_json::from_slice(&lim0.stdout).unwrap();
+        assert_eq!(lim0_doc["identical"], false);
+        assert_eq!(lim0_doc["row_diff"]["truncated"], true);
+
+        let mut tbl_args = vec![
+            "diff", "eq_a.csv", "eq_b.csv", "--limit", "0", "--format", "table",
+        ];
+        tbl_args.extend_from_slice(extra);
+        let lim0_tbl = goose(root).args(&tbl_args).output().unwrap();
+        assert_eq!(lim0_tbl.status.code(), Some(1));
+        let tbl_text = String::from_utf8(lim0_tbl.stdout).unwrap();
+        assert!(!tbl_text.contains("Row diff: identical"), "{tbl_text}");
+        assert!(tbl_text.contains("truncated"), "{tbl_text}");
+    }
+
+    // Agent mode bounds oversized column summary min/max strings too.
+    let long_a = format!("id,note\n1,{}\n", "a".repeat(800));
+    let long_b = format!("id,note\n1,{}\n", "b".repeat(800));
+    fs::write(root.join("long_a.csv"), long_a).unwrap();
+    fs::write(root.join("long_b.csv"), long_b).unwrap();
+    let agent_diff = goose(root)
+        .args(["diff", "long_a.csv", "long_b.csv", "--format", "agent"])
+        .output()
+        .unwrap();
+    assert_eq!(agent_diff.status.code(), Some(1));
+    let agent_doc: Value = serde_json::from_slice(&agent_diff.stdout).unwrap();
+    let left_min = agent_doc["column_summary_diffs"][0]["left_min"]
+        .as_str()
+        .unwrap();
+    assert!(left_min.len() < 700, "len={}", left_min.len());
 
     // 4. Schema diff -> exit code 1 with added, removed, and type_changed.
     let s_diff = goose(root)

@@ -156,8 +156,15 @@ pub enum RowDiffReport {
 impl RowDiffReport {
     fn is_empty(&self) -> bool {
         match self {
-            Self::Keyed { rows, .. } => rows.is_empty(),
-            Self::Multiset { removed, added, .. } => removed.is_empty() && added.is_empty(),
+            Self::Keyed {
+                rows, truncated, ..
+            } => rows.is_empty() && !*truncated,
+            Self::Multiset {
+                removed,
+                added,
+                truncated,
+                ..
+            } => removed.is_empty() && added.is_empty() && !*truncated,
         }
     }
 }
@@ -216,6 +223,14 @@ fn resolve_source(raw: &str, allow_missing_local: bool) -> exn::Result<ResolvedS
             from_expr,
         });
     }
+    let local_file = |func: &str| {
+        let escaped = raw.replace('\'', "''");
+        ResolvedSource {
+            display: raw.to_owned(),
+            describe_expr: format!("'{escaped}'"),
+            from_expr: format!("{func}('{escaped}')"),
+        }
+    };
     let path = Path::new(raw);
     if path
         .try_exists()
@@ -229,20 +244,10 @@ fn resolve_source(raw: &str, allow_missing_local: bool) -> exn::Result<ResolvedS
         let func = crate::inspect::reader(path).ok_or_else(|| {
             CliError::invalid_arg(format!("Unsupported diff file format for '{raw}'"))
         })?;
-        let escaped = raw.replace('\'', "''");
-        return Ok(ResolvedSource {
-            display: raw.to_owned(),
-            describe_expr: format!("'{escaped}'"),
-            from_expr: format!("{func}('{escaped}')"),
-        });
+        return Ok(local_file(func));
     }
     if allow_missing_local && let Some(func) = crate::inspect::reader(path) {
-        let escaped = raw.replace('\'', "''");
-        return Ok(ResolvedSource {
-            display: raw.to_owned(),
-            describe_expr: format!("'{escaped}'"),
-            from_expr: format!("{func}('{escaped}')"),
-        });
+        return Ok(local_file(func));
     }
     let quoted = crate::repl::quote_table(raw)?;
     Ok(ResolvedSource {
@@ -668,34 +673,28 @@ fn render_table(report: &DiffReport, out: &mut impl Write) -> io::Result<()> {
             )?;
         }
     }
-    match &report.row_diff {
-        RowDiffReport::Keyed {
-            columns,
-            rows,
-            truncated,
-            ..
-        } => {
-            if rows.is_empty() {
-                writeln!(out, "Row diff: identical")?;
-            } else {
+    if report.row_diff.is_empty() {
+        writeln!(out, "Row diff: identical")?;
+    } else {
+        let truncated = match &report.row_diff {
+            RowDiffReport::Keyed {
+                columns,
+                rows,
+                truncated,
+                ..
+            } => {
                 writeln!(out, "Row diff ({}):", columns.join(", "))?;
                 for row in rows {
                     writeln!(out, "  {}", serde_json::to_string(row)?)?;
                 }
-                if *truncated {
-                    writeln!(out, "  ... (truncated; pass --limit to show more)")?;
-                }
+                *truncated
             }
-        }
-        RowDiffReport::Multiset {
-            columns,
-            removed,
-            added,
-            truncated,
-        } => {
-            if removed.is_empty() && added.is_empty() {
-                writeln!(out, "Row diff: identical")?;
-            } else {
+            RowDiffReport::Multiset {
+                columns,
+                removed,
+                added,
+                truncated,
+            } => {
                 writeln!(out, "Row diff ({}):", columns.join(", "))?;
                 for row in removed {
                     writeln!(out, "  - {}", serde_json::to_string(row)?)?;
@@ -703,10 +702,11 @@ fn render_table(report: &DiffReport, out: &mut impl Write) -> io::Result<()> {
                 for row in added {
                     writeln!(out, "  + {}", serde_json::to_string(row)?)?;
                 }
-                if *truncated {
-                    writeln!(out, "  ... (truncated; pass --limit to show more)")?;
-                }
+                *truncated
             }
+        };
+        if truncated {
+            writeln!(out, "  ... (truncated; pass --limit to show more)")?;
         }
     }
     Ok(())
@@ -789,6 +789,14 @@ pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
         delta: right_summary.row_count as i64 - left_summary.row_count as i64,
     };
 
+    let agent_bounds = matches!(args.format, DiffFormat::Agent);
+    let bound = |v: Option<Value>| {
+        if agent_bounds {
+            v.map(|val| truncate_agent_value(val).0)
+        } else {
+            v
+        }
+    };
     let mut column_summary_diffs = Vec::new();
     for col in &schema_diff.shared {
         let (l_nulls, l_min, l_max) = left_summary
@@ -806,15 +814,14 @@ pub(crate) async fn run(args: DiffArgs) -> exn::Result<DiffOutcome, CliError> {
                 column: col.name.clone(),
                 left_nulls: l_nulls,
                 right_nulls: r_nulls,
-                left_min: l_min,
-                right_min: r_min,
-                left_max: l_max,
-                right_max: r_max,
+                left_min: bound(l_min),
+                right_min: bound(r_min),
+                left_max: bound(l_max),
+                right_max: bound(r_max),
             });
         }
     }
 
-    let agent_bounds = matches!(args.format, DiffFormat::Agent);
     let fetch_limit = args.limit.saturating_add(1);
     let row_diff = if schema_diff.shared.is_empty() {
         RowDiffReport::Multiset {

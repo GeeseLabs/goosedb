@@ -243,8 +243,7 @@ fn build_copy_options(
         }
         ConvertFormat::Tsv => {
             parts.push("FORMAT CSV".to_owned());
-            let delim = delimiter.unwrap_or(b'\t');
-            parts.push(format!("DELIMITER '{}'", sql_delimiter_literal(delim)));
+            parts.push("DELIMITER '\\t'".to_owned());
             if no_header {
                 parts.push("HEADER false".to_owned());
             }
@@ -620,12 +619,12 @@ fn stream_text_stdout(
             Ok(())
         }
         ConvertFormat::Csv | ConvertFormat::Tsv => {
-            let delim = delimiter.unwrap_or(if format == ConvertFormat::Tsv {
+            let is_tsv = format == ConvertFormat::Tsv;
+            let delim = if is_tsv {
                 b'\t'
             } else {
-                b','
-            });
-            let is_tsv = format == ConvertFormat::Tsv && delimiter.is_none();
+                delimiter.unwrap_or(b',')
+            };
             if headers {
                 for (i, field) in schema.fields.iter().enumerate() {
                     if i > 0 {

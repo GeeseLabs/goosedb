@@ -790,9 +790,9 @@ pub fn sniff_bare_stdin(
         };
         let (decompressed, truncated) = decompress_text_prefix(&full)?;
         return match classify_utf8_bytes(&decompressed, truncated)? {
-            StdinKind::Sql => Ok(BareStdinOutcome::Sql {
-                prefix: decompressed,
-            }),
+            StdinKind::Sql => exn::bail!(CliError::invalid_arg(
+                "Compressed stdin is only supported for data formats (CSV/TSV/JSONL); decompress SQL scripts before piping"
+            )),
             StdinKind::Data(fmt) => {
                 let staged = write_staged_file(&full, None, fmt, limit)?;
                 Ok(BareStdinOutcome::Data(staged))
