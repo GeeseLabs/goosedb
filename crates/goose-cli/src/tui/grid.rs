@@ -43,26 +43,26 @@ use crate::output::GridCellKind;
 use crate::output::GridColumn;
 use crate::output::QueryOutput;
 use crate::output::RenderOptions;
-use crate::tui::catalog::truncate_ellipsis;
 use crate::tui::theme::Theme;
+use crate::tui::theme::truncate_ellipsis;
 
 /// Maximum rows materialized into the interactive grid (export still writes all rows).
-pub const MAX_GRID_ROWS: usize = 50_000;
+const MAX_GRID_ROWS: usize = 50_000;
 const MIN_COL_WIDTH: usize = 6;
 const MAX_COL_WIDTH: usize = 36;
 
 #[derive(Clone)]
 pub struct ResultGrid {
-    pub columns: Vec<GridColumn>,
-    pub rows: Vec<Vec<GridCell>>,
-    pub total_rows: usize,
-    pub wall_ms: f64,
-    pub bytes_scanned: u64,
-    pub pruned_row_groups: u64,
+    pub(crate) columns: Vec<GridColumn>,
+    rows: Vec<Vec<GridCell>>,
+    pub(crate) total_rows: usize,
+    wall_ms: f64,
+    bytes_scanned: u64,
+    pruned_row_groups: u64,
     pub selected_row: usize,
     pub selected_col: usize,
-    pub scroll_row: usize,
-    pub scroll_col: usize,
+    scroll_row: usize,
+    scroll_col: usize,
     col_widths: Vec<usize>,
     raw_output: Option<Arc<QueryOutput>>,
 }
@@ -74,7 +74,7 @@ impl Default for ResultGrid {
 }
 
 impl ResultGrid {
-    pub fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             columns: Vec::new(),
             rows: Vec::new(),
@@ -91,7 +91,7 @@ impl ResultGrid {
         }
     }
 
-    pub fn from_output(output: Arc<QueryOutput>, options: &RenderOptions) -> Self {
+    pub(crate) fn from_output(output: Arc<QueryOutput>, options: &RenderOptions) -> Self {
         let cap = if options.max_rows > 0 {
             options.max_rows.min(MAX_GRID_ROWS)
         } else {
@@ -115,15 +115,15 @@ impl ResultGrid {
         }
     }
 
-    pub fn has_data(&self) -> bool {
+    pub(crate) fn has_data(&self) -> bool {
         !self.columns.is_empty()
     }
 
-    pub fn can_export(&self) -> bool {
+    pub(crate) fn can_export(&self) -> bool {
         self.raw_output.is_some()
     }
 
-    pub fn export_to(
+    pub(crate) fn export_to(
         &self,
         path: &Path,
         format: OutputFormat,
@@ -159,53 +159,53 @@ impl ResultGrid {
         Ok(self.total_rows)
     }
 
-    pub fn selected_cell(&self) -> Option<(&GridColumn, &GridCell, usize, usize)> {
+    pub(crate) fn selected_cell(&self) -> Option<(&GridColumn, &GridCell, usize, usize)> {
         let col = self.columns.get(self.selected_col)?;
         let cell = self.rows.get(self.selected_row)?.get(self.selected_col)?;
         Some((col, cell, self.selected_row, self.selected_col))
     }
 
-    pub fn move_up(&mut self, n: usize) {
+    pub(crate) fn move_up(&mut self, n: usize) {
         self.selected_row = self.selected_row.saturating_sub(n);
     }
 
-    pub fn move_down(&mut self, n: usize) {
+    pub(crate) fn move_down(&mut self, n: usize) {
         if !self.rows.is_empty() {
             self.selected_row = (self.selected_row + n).min(self.rows.len() - 1);
         }
     }
 
-    pub fn move_left(&mut self) {
+    pub(crate) fn move_left(&mut self) {
         self.selected_col = self.selected_col.saturating_sub(1);
     }
 
-    pub fn move_right(&mut self) {
+    pub(crate) fn move_right(&mut self) {
         if !self.columns.is_empty() {
             self.selected_col = (self.selected_col + 1).min(self.columns.len() - 1);
         }
     }
 
-    pub fn jump_top(&mut self) {
+    pub(crate) fn jump_top(&mut self) {
         self.selected_row = 0;
     }
 
-    pub fn jump_bottom(&mut self) {
+    pub(crate) fn jump_bottom(&mut self) {
         if !self.rows.is_empty() {
             self.selected_row = self.rows.len() - 1;
         }
     }
 
-    pub fn jump_first_col(&mut self) {
+    pub(crate) fn jump_first_col(&mut self) {
         self.selected_col = 0;
     }
 
-    pub fn jump_last_col(&mut self) {
+    pub(crate) fn jump_last_col(&mut self) {
         if !self.columns.is_empty() {
             self.selected_col = self.columns.len() - 1;
         }
     }
 
-    pub fn click_at(&mut self, rel_x: usize, rel_y: usize, show_types: bool) {
+    pub(crate) fn click_at(&mut self, rel_x: usize, rel_y: usize, show_types: bool) {
         let header_lines = if show_types { 3 } else { 2 };
         if rel_y < header_lines || self.rows.is_empty() || self.columns.is_empty() {
             return;
@@ -233,7 +233,7 @@ impl ResultGrid {
         self.rows.len().max(9).to_string().len().max(2)
     }
 
-    pub fn render(
+    pub(crate) fn render(
         &mut self,
         frame: &mut Frame<'_>,
         area: Rect,
@@ -514,7 +514,7 @@ impl ResultGrid {
     }
 }
 
-pub fn render_cell_inspector(
+pub(crate) fn render_cell_inspector(
     frame: &mut Frame<'_>,
     area: Rect,
     col: &GridColumn,

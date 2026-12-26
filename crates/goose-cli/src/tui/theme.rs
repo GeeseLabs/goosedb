@@ -27,7 +27,7 @@ pub enum ThemeKind {
 }
 
 impl ThemeKind {
-    pub fn next(self, color_enabled: bool) -> Self {
+    pub(crate) fn next(self, color_enabled: bool) -> Self {
         if !color_enabled {
             return Self::Mono;
         }
@@ -38,7 +38,7 @@ impl ThemeKind {
         }
     }
 
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::StudioDark => "studio-dark",
             Self::PaperLight => "paper-light",
@@ -77,7 +77,7 @@ pub struct Theme {
 }
 
 impl Theme {
-    pub fn from_kind(kind: ThemeKind) -> Self {
+    pub(crate) fn from_kind(kind: ThemeKind) -> Self {
         match kind {
             ThemeKind::StudioDark => Self::studio_dark(),
             ThemeKind::PaperLight => Self::paper_light(),
@@ -87,7 +87,7 @@ impl Theme {
 
     /// Keeps foreground and highlight tokens while letting the terminal's native background
     /// show through for inline scrollback rendering.
-    pub fn with_transparent_bg(mut self) -> Self {
+    pub(crate) fn with_transparent_bg(mut self) -> Self {
         if !self.is_mono() {
             self.bg = Color::Reset;
             self.recess = Color::Reset;
@@ -126,7 +126,7 @@ impl Theme {
         }
     }
 
-    pub fn paper_light() -> Self {
+    pub(crate) fn paper_light() -> Self {
         Self {
             kind: ThemeKind::PaperLight,
             bg: Color::Rgb(250, 249, 246),
@@ -186,15 +186,15 @@ impl Theme {
         }
     }
 
-    pub fn is_mono(self) -> bool {
+    pub(crate) fn is_mono(self) -> bool {
         self.kind == ThemeKind::Mono
     }
 
-    pub fn base(self) -> Style {
+    pub(crate) fn base(self) -> Style {
         Style::default().fg(self.ink).bg(self.bg)
     }
 
-    pub fn border_style(self, focused: bool) -> Style {
+    pub(crate) fn border_style(self, focused: bool) -> Style {
         if self.is_mono() {
             if focused {
                 Style::default().add_modifier(Modifier::BOLD)
@@ -208,7 +208,7 @@ impl Theme {
         }
     }
 
-    pub fn title_style(self, focused: bool) -> Style {
+    pub(crate) fn title_style(self, focused: bool) -> Style {
         if self.is_mono() {
             if focused {
                 Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -222,7 +222,7 @@ impl Theme {
         }
     }
 
-    pub fn selected_style(self) -> Style {
+    pub(crate) fn selected_style(self) -> Style {
         if self.is_mono() {
             Style::default().add_modifier(Modifier::REVERSED)
         } else {
@@ -230,7 +230,7 @@ impl Theme {
         }
     }
 
-    pub fn active_cell_style(self) -> Style {
+    pub(crate) fn active_cell_style(self) -> Style {
         if self.is_mono() {
             Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
         } else {
@@ -241,7 +241,7 @@ impl Theme {
         }
     }
 
-    pub fn muted_style(self) -> Style {
+    pub(crate) fn muted_style(self) -> Style {
         if self.is_mono() {
             Style::default().add_modifier(Modifier::DIM)
         } else {
@@ -249,7 +249,7 @@ impl Theme {
         }
     }
 
-    pub fn secondary_style(self) -> Style {
+    pub(crate) fn secondary_style(self) -> Style {
         if self.is_mono() {
             Style::default()
         } else {
@@ -257,11 +257,11 @@ impl Theme {
         }
     }
 
-    pub fn footer_key_style(self) -> Style {
+    pub(crate) fn footer_key_style(self) -> Style {
         self.fg_bold(self.accent)
     }
 
-    pub fn fg(self, color: Color) -> Style {
+    pub(crate) fn fg(self, color: Color) -> Style {
         if self.is_mono() {
             Style::default()
         } else {
@@ -269,7 +269,7 @@ impl Theme {
         }
     }
 
-    pub fn fg_bold(self, color: Color) -> Style {
+    pub(crate) fn fg_bold(self, color: Color) -> Style {
         if self.is_mono() {
             Style::default().add_modifier(Modifier::BOLD)
         } else {
@@ -277,7 +277,7 @@ impl Theme {
         }
     }
 
-    pub fn rule_style(self, highlight: Option<Color>) -> Style {
+    pub(crate) fn rule_style(self, highlight: Option<Color>) -> Style {
         if self.is_mono() {
             Style::default().add_modifier(Modifier::DIM)
         } else {
@@ -286,17 +286,48 @@ impl Theme {
     }
 }
 
+/// Clips `text` to at most `max_width` display columns, appending `…` when truncated.
+pub(crate) fn truncate_ellipsis(text: &str, max_width: usize) -> String {
+    use unicode_width::UnicodeWidthChar as _;
+    use unicode_width::UnicodeWidthStr as _;
+
+    if max_width == 0 {
+        return String::new();
+    }
+    if text.width() <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let mut out = String::new();
+    let mut width = 0usize;
+    let target = max_width - 1;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if width + w > target {
+            break;
+        }
+        out.push(ch);
+        width += w;
+    }
+    out.push('…');
+    out
+}
+
 /// Results from a single bounded startup probe of the connected terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TerminalProbe {
     pub theme: ThemeKind,
     pub supports_cursor_position: bool,
+    pub cursor_position: Option<(u16, u16)>,
 }
 
 /// Probes the connected terminal (in raw mode) for both its background luminance (OSC 11,
 /// with `COLORFGBG` fallback) and DSR cursor-position reporting (`\x1b[6n`) in one round-trip.
 pub(crate) fn probe_terminal(color_enabled: bool) -> TerminalProbe {
-    let (osc_theme, supports_dsr) = query_terminal_capabilities(color_enabled);
+    let (osc_theme, supports_cursor_position, cursor_position) =
+        query_terminal_capabilities(color_enabled);
     let theme = if !color_enabled {
         ThemeKind::Mono
     } else if let Some(kind) = osc_theme {
@@ -310,13 +341,14 @@ pub(crate) fn probe_terminal(color_enabled: bool) -> TerminalProbe {
     };
     TerminalProbe {
         theme,
-        supports_cursor_position: supports_dsr,
+        supports_cursor_position,
+        cursor_position,
     }
 }
 
-/// Returns true when `raw` contains a valid CSI DSR cursor-position reply (`\x1b[<row>;<col>R`).
+/// Parses the first CSI DSR cursor-position reply (`\x1b[<row>;<col>R`) into 0-based `(col, row)`.
 #[cfg(any(unix, feature = "test-utils"))]
-pub fn has_dsr_cursor_reply(raw: &[u8]) -> bool {
+pub(crate) fn parse_dsr_cursor_reply(raw: &[u8]) -> Option<(u16, u16)> {
     let mut i = 0;
     while i + 4 < raw.len() {
         if raw[i] == 0x1b && raw[i + 1] == b'[' {
@@ -326,19 +358,29 @@ pub fn has_dsr_cursor_reply(raw: &[u8]) -> bool {
                 j += 1;
             }
             if j > row_start && j < raw.len() && raw[j] == b';' {
+                let row_slice = &raw[row_start..j];
                 j += 1;
                 let col_start = j;
                 while j < raw.len() && raw[j].is_ascii_digit() {
                     j += 1;
                 }
                 if j > col_start && j < raw.len() && raw[j] == b'R' {
-                    return true;
+                    let col_slice = &raw[col_start..j];
+                    let row = std::str::from_utf8(row_slice).ok()?.parse::<u16>().ok()?;
+                    let col = std::str::from_utf8(col_slice).ok()?.parse::<u16>().ok()?;
+                    return Some((col.saturating_sub(1), row.saturating_sub(1)));
                 }
             }
         }
         i += 1;
     }
-    false
+    None
+}
+
+/// Returns true when `raw` contains a valid CSI DSR cursor-position reply (`\x1b[<row>;<col>R`).
+#[cfg(feature = "test-utils")]
+pub fn has_dsr_cursor_reply(raw: &[u8]) -> bool {
+    parse_dsr_cursor_reply(raw).is_some()
 }
 
 /// Parses an OSC 11 background color reply (`\x1b]11;rgb:RRRR/GGGG/BBBB(\x07|\x1b\\)`).
@@ -385,12 +427,14 @@ pub fn parse_colorfgbg(value: &str) -> Option<ThemeKind> {
 }
 
 #[cfg(unix)]
-fn query_terminal_capabilities(color_enabled: bool) -> (Option<ThemeKind>, bool) {
+fn query_terminal_capabilities(
+    color_enabled: bool,
+) -> (Option<ThemeKind>, bool, Option<(u16, u16)>) {
     use std::io::IsTerminal;
     use std::io::Write;
 
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return (None, false);
+        return (None, false, None);
     }
 
     // Never swallow already-queued user input (e.g. type-ahead or scripted PTY input).
@@ -402,7 +446,7 @@ fn query_terminal_capabilities(color_enabled: bool) -> (Option<ThemeKind>, bool)
     // SAFETY: `initial` is a valid stack-allocated `pollfd` for one descriptor.
     let pending = unsafe { libc::poll(&mut initial, 1, 0) };
     if pending != 0 {
-        return (None, false);
+        return (None, false, None);
     }
 
     let mut stdout = std::io::stdout();
@@ -412,7 +456,7 @@ fn query_terminal_capabilities(color_enabled: bool) -> (Option<ThemeKind>, bool)
         b"\x1b[6n"
     };
     if stdout.write_all(probe).is_err() || stdout.flush().is_err() {
-        return (None, false);
+        return (None, false, None);
     }
 
     const TIMEOUT_NS: u64 = 60_000_000;
@@ -449,7 +493,7 @@ fn query_terminal_capabilities(color_enabled: bool) -> (Option<ThemeKind>, bool)
         }
         // DSR was sent after OSC 11, so receiving the DSR cursor reply means any OSC 11
         // response has already arrived too.
-        if has_dsr_cursor_reply(&buf) {
+        if parse_dsr_cursor_reply(&buf).is_some() {
             break;
         }
     }
@@ -459,10 +503,13 @@ fn query_terminal_capabilities(color_enabled: bool) -> (Option<ThemeKind>, bool)
     } else {
         None
     };
-    (osc_theme, has_dsr_cursor_reply(&buf))
+    let cursor = parse_dsr_cursor_reply(&buf);
+    (osc_theme, cursor.is_some(), cursor)
 }
 
 #[cfg(not(unix))]
-fn query_terminal_capabilities(_color_enabled: bool) -> (Option<ThemeKind>, bool) {
-    (None, true)
+fn query_terminal_capabilities(
+    _color_enabled: bool,
+) -> (Option<ThemeKind>, bool, Option<(u16, u16)>) {
+    (None, true, None)
 }

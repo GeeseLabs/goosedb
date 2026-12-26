@@ -567,3 +567,66 @@ fn csv_copy_from_lossless_types_ctas_nullable_and_goose_copy_append_by_name() {
         r#"{"zip":"02139","rate":"1.10","amount":"99999999999999.99"}"#
     );
 }
+
+#[test]
+fn connect_cancels_inflight_remote_http_check_immediately() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // Accept the HTTP connection and hold it open without replying so `check_connection()`
+    // would otherwise block until its 45s transport timeout.
+    let (addr, accepted_rx, hold_tx) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((_socket, _)) = listener.accept().await {
+                let _ = accepted_tx.send(());
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = hold_rx.recv();
+                })
+                .await;
+            }
+        });
+        (addr, accepted_rx, hold_tx)
+    });
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(asyncband::event::ManualResetEvent::new());
+    let cancel_bg = Arc::clone(&cancel);
+    let notify_bg = Arc::clone(&notify);
+    let handle = rt.handle().clone();
+    let target = format!("http://{addr}");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+    let join = std::thread::spawn(move || {
+        let _guard = handle.enter();
+        let res = open_connection_cancellable(&target, &cancel_bg, &notify_bg);
+        let _ = done_tx.send(res);
+    });
+
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("check_connection must establish HTTP connection");
+    cancel.store(true, Ordering::Release);
+    notify.set();
+
+    let result = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("cancelling in-flight .connect must abort promptly instead of blocking");
+    let _ = hold_tx.send(());
+    join.join().unwrap();
+
+    let err = result.expect_err("cancelled .connect must return an interrupted error");
+    assert!(
+        err.is_interrupted(),
+        "expected interrupted error, got: {err}"
+    );
+}

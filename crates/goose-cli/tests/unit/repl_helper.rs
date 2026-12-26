@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use api::repl::helper::*;
+use api::tui::Theme;
+use api::tui::highlight_sql_line;
 use goose_cli::test_utils as api;
 
 #[test]
@@ -56,9 +58,8 @@ fn validator_keeps_multiline_sql_until_all_statements_are_complete() {
     }
 }
 
-fn replacements(helper: &GooseReplHelper<'_>, text: &str) -> Vec<String> {
-    helper
-        .candidates(text)
+fn replacements(catalog: &CatalogSnapshot, text: &str) -> Vec<String> {
+    complete_sql(text, catalog)
         .1
         .into_iter()
         .map(|pair| pair.replacement)
@@ -67,65 +68,69 @@ fn replacements(helper: &GooseReplHelper<'_>, text: &str) -> Vec<String> {
 
 #[test]
 fn completion_uses_context_case_and_the_live_catalog() {
-    let has_table = std::cell::Cell::new(false);
-    let helper = GooseReplHelper::new(
-        || {
-            let mut tables = vec![("Cat.MixedTable".to_owned(), vec!["MixedColumn".to_owned()])];
-            if has_table.get() {
-                tables.push(("recent".to_owned(), vec!["NewColumn".to_owned()]));
-            }
-            CatalogSnapshot::new(vec!["Cat".to_owned()], tables)
-        },
-        false,
+    let mut catalog = CatalogSnapshot::new(
+        vec!["Cat".to_owned()],
+        vec![("Cat.MixedTable".to_owned(), vec!["MixedColumn".to_owned()])],
     );
-    assert_eq!(replacements(&helper, "sel"), ["select"]);
-    assert_eq!(replacements(&helper, "SELECT COAL"), ["COALESCE"]);
-    assert!(replacements(&helper, "CALL DBG").is_empty());
-    assert_eq!(replacements(&helper, "CALL LOAD_S"), ["LOAD_SAMPLE"]);
+    assert_eq!(replacements(&catalog, "sel"), ["select"]);
+    assert_eq!(replacements(&catalog, "SELECT COAL"), ["COALESCE"]);
+    assert!(replacements(&catalog, "CALL DBG").is_empty());
+    assert_eq!(replacements(&catalog, "CALL LOAD_S"), ["LOAD_SAMPLE"]);
     assert_eq!(
-        replacements(&helper, "CALL SAMPLE_Q"),
+        replacements(&catalog, "CALL SAMPLE_Q"),
         ["SAMPLE_QUERIES", "SAMPLE_QUERY"]
     );
-    assert!(replacements(&helper, "SELECT * FROM TPCH_Q").is_empty());
+    assert!(replacements(&catalog, "SELECT * FROM TPCH_Q").is_empty());
     assert_eq!(
-        replacements(&helper, "SELECT * FROM SAMPLE_Q"),
+        replacements(&catalog, "SELECT * FROM SAMPLE_Q"),
         ["SAMPLE_QUERIES"]
     );
-    assert_eq!(replacements(&helper, "SELECT * FROM READ_A"), ["READ_AVRO"]);
-    assert_eq!(replacements(&helper, "select coal"), ["coalesce"]);
     assert_eq!(
-        replacements(&helper, "SELECT * FROM Cat.M"),
+        replacements(&catalog, "SELECT * FROM READ_A"),
+        ["READ_AVRO"]
+    );
+    assert_eq!(replacements(&catalog, "select coal"), ["coalesce"]);
+    assert_eq!(
+        replacements(&catalog, "SELECT * FROM Cat.M"),
         ["Cat.MixedTable"]
     );
     assert_eq!(
-        replacements(&helper, "SELECT Cat.MixedTable.mi"),
+        replacements(&catalog, "SELECT Cat.MixedTable.mi"),
         ["Cat.MixedTable.MixedColumn"]
     );
     assert_eq!(
-        replacements(&helper, "SELECT mixedtable.mi"),
+        replacements(&catalog, "SELECT mixedtable.mi"),
         ["mixedtable.MixedColumn"]
     );
-    assert_eq!(replacements(&helper, "SELECT MixedC"), ["MixedColumn"]);
-    assert_eq!(replacements(&helper, "\\d Cat"), ["Cat."]);
-    assert_eq!(replacements(&helper, "\\d Cat."), ["Cat.MixedTable"]);
-    assert_eq!(replacements(&helper, "SELECT * FROM Mix"), ["MixedTable"]);
-    assert_eq!(replacements(&helper, ".mode ma"), ["markdown"]);
-    assert_eq!(replacements(&helper, ".set format ma"), ["markdown"]);
-    assert_eq!(replacements(&helper, ".use C"), ["Cat"]);
-    assert_eq!(replacements(&helper, "USE C"), ["Cat"]);
-    assert_eq!(replacements(&helper, ".timer o"), ["on", "off"]);
-    assert_eq!(replacements(&helper, ".history cl"), ["clear"]);
-    assert!(replacements(&helper, "SELECT * FROM rece").is_empty());
-    has_table.set(true);
-    assert_eq!(replacements(&helper, "SELECT * FROM rece"), ["recent"]);
+    assert_eq!(replacements(&catalog, "SELECT MixedC"), ["MixedColumn"]);
+    assert_eq!(replacements(&catalog, "\\d Cat"), ["Cat."]);
+    assert_eq!(replacements(&catalog, "\\d Cat."), ["Cat.MixedTable"]);
+    assert_eq!(replacements(&catalog, "SELECT * FROM Mix"), ["MixedTable"]);
+    assert_eq!(replacements(&catalog, ".mode ma"), ["markdown"]);
+    assert_eq!(replacements(&catalog, ".set format ma"), ["markdown"]);
+    assert_eq!(replacements(&catalog, ".use C"), ["Cat"]);
+    assert_eq!(replacements(&catalog, "USE C"), ["Cat"]);
+    assert_eq!(replacements(&catalog, "UNMOUNT C"), ["Cat"]);
+    assert_eq!(replacements(&catalog, ".timer o"), ["on", "off"]);
+    assert_eq!(replacements(&catalog, ".history cl"), ["clear"]);
+    assert!(replacements(&catalog, "SELECT * FROM rece").is_empty());
+
+    catalog = CatalogSnapshot::new(
+        vec!["Cat".to_owned()],
+        vec![
+            ("Cat.MixedTable".to_owned(), vec!["MixedColumn".to_owned()]),
+            ("recent".to_owned(), vec!["NewColumn".to_owned()]),
+        ],
+    );
+    assert_eq!(replacements(&catalog, "SELECT * FROM rece"), ["recent"]);
 }
 
 #[test]
 fn remote_completion_includes_catalog_only_tables() {
     let view = serde_json::json!({"tables": [], "catalogs": {"sample": ["sample.tpch.lineitem"]}});
-    let helper = GooseReplHelper::new(|| CatalogSnapshot::remote(&view), false);
+    let catalog = CatalogSnapshot::remote(&view);
     for prefix in ["SELECT * FROM lin", "SELECT * FROM sample.tpch.lin"] {
-        assert_eq!(replacements(&helper, prefix), ["sample.tpch.lineitem"]);
+        assert_eq!(replacements(&catalog, prefix), ["sample.tpch.lineitem"]);
     }
 }
 
@@ -137,29 +142,23 @@ fn local_completion_supplies_the_catalog_when_matching_a_table_leaf() {
         .apply_workspace_text("[defaults]\ncatalog='sample'")
         .unwrap();
     let snapshot = CatalogSnapshot::local(&session);
-    let helper = GooseReplHelper::new(|| snapshot.clone(), false);
     assert_eq!(
-        replacements(&helper, "select * from nat"),
+        replacements(&snapshot, "select * from nat"),
         ["sample.tpch.nation"]
     );
 }
 
 #[test]
 fn qualified_completion_preserves_the_short_qualifier_across_catalogs() {
-    let helper = GooseReplHelper::new(
-        || {
-            CatalogSnapshot::new(
-                vec!["cat1".into(), "cat2".into()],
-                [
-                    ("cat1.orders".into(), vec!["id".into(), "price".into()]),
-                    ("cat2.orders".into(), vec!["id".into(), "quantity".into()]),
-                ],
-            )
-        },
-        false,
+    let catalog = CatalogSnapshot::new(
+        vec!["cat1".into(), "cat2".into()],
+        [
+            ("cat1.orders".into(), vec!["id".into(), "price".into()]),
+            ("cat2.orders".into(), vec!["id".into(), "quantity".into()]),
+        ],
     );
     assert_eq!(
-        replacements(&helper, "SELECT orders."),
+        replacements(&catalog, "SELECT orders."),
         ["orders.id", "orders.price", "orders.quantity"]
     );
 }
@@ -183,35 +182,68 @@ fn completion_expands_home_for_sql_strings_and_meta_paths() {
         .home_dir(home.clone())
         .build();
     let _context = global.enter();
-    let helper = GooseReplHelper::new(CatalogSnapshot::default, false);
+    let catalog = CatalogSnapshot::default();
     let sql = "SELECT * FROM READ_CSV('~/fi";
-    let (start, candidates) = helper.candidates(sql);
+    let (start, candidates) = complete_sql(sql, &catalog);
     assert_eq!(&sql[start..], "~/fi");
     assert_eq!(candidates[0].replacement, "~/file.sql");
-    assert_eq!(replacements(&helper, "\\i ~/fol"), ["~/folder/"]);
+    assert_eq!(replacements(&catalog, "\\i ~/fol"), ["~/folder/"]);
     std::fs::create_dir(home.join("it's here")).unwrap();
     std::fs::write(home.join("it's here/test.sql"), "SELECT 2;").unwrap();
     assert_eq!(
-        replacements(&helper, ".read '~/it''s here/te"),
+        replacements(&catalog, ".read '~/it''s here/te"),
         ["~/it''s here/test.sql"]
     );
-    assert_eq!(replacements(&helper, ".output stdo"), ["stdout"]);
+    assert_eq!(replacements(&catalog, ".output stdo"), ["stdout"]);
     std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
-fn highlighting_respects_unicode_identifiers_and_disabled_color() {
+fn highlighting_respects_unicode_identifiers_and_mono_theme() {
     let sql = "SELECT (表达select + 1), '🐕' -- comment";
-    let cursor = sql.find('(').unwrap();
-    let plain = GooseReplHelper::new(CatalogSnapshot::default, false);
-    assert_eq!(plain.highlight(sql, cursor), sql);
-    let color = GooseReplHelper::new(CatalogSnapshot::default, true);
-    let painted = color.highlight(sql, cursor);
-    assert!(painted.contains("\x1b[36mSELECT\x1b[0m"));
-    assert!(painted.contains("\x1b[1;34m(\x1b[0m表达select"));
-    assert!(painted.contains("\x1b[33m1\x1b[0m"));
-    assert!(painted.contains("\x1b[32m'🐕'\x1b[0m"));
-    assert!(painted.contains("\x1b[2m-- comment\x1b[0m"));
+    let open = sql.find('(').unwrap();
+    let close = sql.find(')').unwrap();
+
+    let dark = Theme::studio_dark();
+    let spans = highlight_sql_line(sql, 0, Some((open, close)), 0, 120, dark);
+    let rendered: String = spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(rendered, sql);
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.content == "SELECT" && s.style.fg == Some(dark.syn_kw))
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.content == "(" && s.style.bg == Some(dark.selection_bg))
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.content.contains("表达select") && s.style.fg == Some(dark.ink))
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.content == "1" && s.style.fg == Some(dark.syn_num))
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.content == "'🐕'" && s.style.fg == Some(dark.syn_str))
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.content == "-- comment" && s.style.fg == Some(dark.syn_com))
+    );
+
+    let mono = Theme::mono();
+    let mono_spans = highlight_sql_line(sql, 0, Some((open, close)), 0, 120, mono);
+    let mono_rendered: String = mono_spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(mono_rendered, sql);
+    assert!(mono_spans.iter().all(|s| s.style.fg.is_none()));
 }
 
 #[test]
@@ -221,57 +253,49 @@ fn expanded_terminator_and_context_aware_completion_work() {
     assert!(ends_with_expanded_terminator("SELECT 1\\G"));
     assert!(!ends_with_expanded_terminator("SELECT '\\G'"));
 
-    let pending = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
-    let helper = GooseReplHelper::with_pending(
-        || {
-            CatalogSnapshot::new(
-                vec!["lake".to_owned()],
-                [
-                    (
-                        "lake.orders".to_owned(),
-                        vec!["order_id".to_owned(), "total_price".to_owned()],
-                    ),
-                    (
-                        "lake.customers".to_owned(),
-                        vec!["customer_id".to_owned(), "email".to_owned()],
-                    ),
-                ],
-            )
-        },
-        false,
-        pending.clone(),
+    let catalog = CatalogSnapshot::new(
+        vec!["lake".to_owned()],
+        [
+            (
+                "lake.orders".to_owned(),
+                vec!["order_id".to_owned(), "total_price".to_owned()],
+            ),
+            (
+                "lake.customers".to_owned(),
+                vec!["customer_id".to_owned(), "email".to_owned()],
+            ),
+        ],
     );
 
     assert_eq!(
-        replacements(&helper, "SELECT * FROM lake.orders o WHERE o.tot"),
+        replacements(&catalog, "SELECT * FROM lake.orders o WHERE o.tot"),
         ["o.total_price"]
     );
     assert_eq!(
-        replacements(&helper, "SELECT * FROM lake.orders AS o WHERE o.ord"),
+        replacements(&catalog, "SELECT * FROM lake.orders AS o WHERE o.ord"),
         ["o.order_id"]
     );
     assert_eq!(
-        replacements(&helper, "SELECT * FROM lake.orders WHERE price"),
+        replacements(&catalog, "SELECT * FROM lake.orders WHERE price"),
         ["total_price"]
     );
-    let from_cands = replacements(&helper, "SELECT * FROM ord");
+    let from_cands = replacements(&catalog, "SELECT * FROM ord");
     assert_eq!(from_cands, ["orders"]);
 
-    *pending.borrow_mut() = "SELECT *\nFROM lake.orders o\n".to_owned();
-    let (start, items) = helper.complete_line("WHERE o.tot");
-    assert_eq!(&"WHERE o.tot"[start..], "o.tot");
+    let multiline = "SELECT *\nFROM lake.orders o\nWHERE o.tot";
+    let (start, items) = complete_sql(multiline, &catalog);
+    assert_eq!(&multiline[start..], "o.tot");
     assert_eq!(
         items.into_iter().map(|p| p.replacement).collect::<Vec<_>>(),
         ["o.total_price"]
     );
-    pending.borrow_mut().clear();
 
-    assert_eq!(replacements(&helper, ".expanded a"), ["auto"]);
-    assert_eq!(replacements(&helper, ".format ma"), ["markdown"]);
-    assert_eq!(replacements(&helper, ".timing o"), ["on", "off"]);
-    assert_eq!(replacements(&helper, ".echo o"), ["on", "off"]);
-    assert_eq!(replacements(&helper, ".set max_col"), ["max_col_width"]);
-    assert_eq!(replacements(&helper, ".workspace sh"), ["show"]);
+    assert_eq!(replacements(&catalog, ".expanded a"), ["auto"]);
+    assert_eq!(replacements(&catalog, ".format ma"), ["markdown"]);
+    assert_eq!(replacements(&catalog, ".timing o"), ["on", "off"]);
+    assert_eq!(replacements(&catalog, ".echo o"), ["on", "off"]);
+    assert_eq!(replacements(&catalog, ".set max_col"), ["max_col_width"]);
+    assert_eq!(replacements(&catalog, ".workspace sh"), ["show"]);
 }
 
 #[test]
@@ -283,15 +307,15 @@ fn path_completion_caps_large_directories_but_still_finds_matching_prefix() {
     }
     std::fs::write(dir.join("zzz_target.sql"), "SELECT 1;").unwrap();
 
-    let helper = GooseReplHelper::new(CatalogSnapshot::default, false);
+    let catalog = CatalogSnapshot::default();
     let dir_path = format!("{}/", dir.display().to_string().replace('\\', "/"));
     let dir_prefix = format!(".read {dir_path}");
-    let (_, all_items) = helper.candidates(&dir_prefix);
+    let (_, all_items) = complete_sql(&dir_prefix, &catalog);
     assert_eq!(all_items.len(), 256);
 
     let specific_prefix = format!("{dir_prefix}zzz_");
     assert_eq!(
-        replacements(&helper, &specific_prefix),
+        replacements(&catalog, &specific_prefix),
         [format!("{dir_path}zzz_target.sql")]
     );
 
@@ -300,30 +324,25 @@ fn path_completion_caps_large_directories_but_still_finds_matching_prefix() {
 
 #[test]
 fn hierarchical_completion_expands_level_by_level_instead_of_flattening() {
-    let helper = GooseReplHelper::new(
-        || {
-            CatalogSnapshot::new(
-                vec!["sample".to_owned(), "lake".to_owned()],
-                [
-                    (
-                        "sample.tpch.lineitem".to_owned(),
-                        vec!["l_orderkey".to_owned(), "l_partkey".to_owned()],
-                    ),
-                    (
-                        "sample.tpch.nation".to_owned(),
-                        vec!["n_nationkey".to_owned(), "n_name".to_owned()],
-                    ),
-                    ("sample.nyc.trips".to_owned(), vec!["trip_id".to_owned()]),
-                    ("local_events".to_owned(), vec!["event_id".to_owned()]),
-                ],
-            )
-        },
-        false,
+    let catalog = CatalogSnapshot::new(
+        vec!["sample".to_owned(), "lake".to_owned()],
+        [
+            (
+                "sample.tpch.lineitem".to_owned(),
+                vec!["l_orderkey".to_owned(), "l_partkey".to_owned()],
+            ),
+            (
+                "sample.tpch.nation".to_owned(),
+                vec!["n_nationkey".to_owned(), "n_name".to_owned()],
+            ),
+            ("sample.nyc.trips".to_owned(), vec!["trip_id".to_owned()]),
+            ("local_events".to_owned(), vec!["event_id".to_owned()]),
+        ],
     );
 
     // Level 1: FROM shows top-level namespaces (`sample.`) and unqualified tables, not flattened
     // leaves.
-    let (_, top_items) = helper.candidates("SELECT * FROM ");
+    let (_, top_items) = complete_sql("SELECT * FROM ", &catalog);
     assert!(
         top_items.iter().any(|c| c.replacement == "sample."
             && c.kind == CompletionKind::Namespace
@@ -342,7 +361,7 @@ fn hierarchical_completion_expands_level_by_level_instead_of_flattening() {
     );
 
     // Level 2: `sample.` expands only direct child namespaces (`nyc.`, `tpch.`), not leaf tables.
-    let (_, level2) = helper.candidates("SELECT * FROM sample.");
+    let (_, level2) = complete_sql("SELECT * FROM sample.", &catalog);
     let level2_reps: Vec<&str> = level2.iter().map(|c| c.replacement.as_str()).collect();
     assert_eq!(level2_reps, ["sample.nyc.", "sample.tpch."]);
     assert!(
@@ -354,14 +373,14 @@ fn hierarchical_completion_expands_level_by_level_instead_of_flattening() {
     assert_eq!(level2[1].display, "tpch.");
 
     // Level 3: `sample.tpch.` expands direct child tables with short display labels.
-    let (_, level3) = helper.candidates("SELECT * FROM sample.tpch.");
+    let (_, level3) = complete_sql("SELECT * FROM sample.tpch.", &catalog);
     let level3_reps: Vec<&str> = level3.iter().map(|c| c.replacement.as_str()).collect();
     assert_eq!(level3_reps, ["sample.tpch.lineitem", "sample.tpch.nation"]);
     assert_eq!(level3[0].display, "lineitem");
     assert_eq!(level3[1].display, "nation");
 
     // Level 4: `sample.tpch.nation.` expands columns with short display labels.
-    let (_, level4) = helper.candidates("SELECT sample.tpch.nation.");
+    let (_, level4) = complete_sql("SELECT sample.tpch.nation.", &catalog);
     let level4_reps: Vec<&str> = level4.iter().map(|c| c.replacement.as_str()).collect();
     assert_eq!(
         level4_reps,
@@ -373,10 +392,10 @@ fn hierarchical_completion_expands_level_by_level_instead_of_flattening() {
     assert_eq!(level4[0].display, "n_name");
 
     // Direct leaf shortcut still works when typing a known leaf prefix.
-    assert_eq!(replacements(&helper, "SELECT * FROM nat"), ["nation"]);
+    assert_eq!(replacements(&catalog, "SELECT * FROM nat"), ["nation"]);
 
     // `.set` marks setting keys with option lists as expandable.
-    let (_, set_keys) = helper.candidates(".set for");
+    let (_, set_keys) = complete_sql(".set for", &catalog);
     assert_eq!(set_keys.len(), 1);
     assert_eq!(set_keys[0].replacement, "format");
     assert!(set_keys[0].expandable);

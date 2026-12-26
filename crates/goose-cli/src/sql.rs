@@ -31,6 +31,8 @@ use goose_io::workspace::WorkspaceSpec;
 
 use self::connection::Connection;
 pub(crate) use self::connection::connection_words;
+#[cfg(feature = "test-utils")]
+pub use self::connection::open_connection_cancellable;
 pub(crate) use self::copy_upload::copy;
 use self::copy_upload::describe_remote_column_types;
 use self::copy_upload::input_file;

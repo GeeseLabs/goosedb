@@ -20,11 +20,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use asyncband::event::ManualResetEvent;
 use goose_control::split_sql_statement_ranges;
 
+use super::connection::ConnectCancel;
 use super::connection::Connection;
 use super::connection::connection_catalog_names;
-use super::connection::open_connection_cancellable;
 use super::local::LocalSql;
 use super::spawn_blocking_in_context;
 use crate::client;
@@ -112,7 +113,7 @@ fn execute_workbench_sql(
     let mut catalog_dirty = false;
 
     let offset = if crate::workspace::is_declaration(sql) {
-        repl::helper::declaration_prefix(sql, true)
+        repl::lexer::declaration_prefix(sql, true)
     } else {
         0
     };
@@ -143,7 +144,7 @@ fn execute_workbench_sql(
         let ranges = split_sql_statement_ranges(tail);
         let stmts: Vec<(std::ops::Range<usize>, &str)> = if ranges.is_empty() {
             let trimmed = tail.trim();
-            let cleaned = if repl::helper::ends_with_expanded_terminator(trimmed) {
+            let cleaned = if repl::lexer::ends_with_expanded_terminator(trimmed) {
                 trimmed[..trimmed.len() - 2].trim_end()
             } else {
                 trimmed
@@ -155,7 +156,7 @@ fn execute_workbench_sql(
                 .map(|r| {
                     let abs = r.start + offset..r.end + offset;
                     let raw = sql[abs.clone()].trim();
-                    let cleaned = if repl::helper::ends_with_expanded_terminator(raw) {
+                    let cleaned = if repl::lexer::ends_with_expanded_terminator(raw) {
                         raw[..raw.len() - 2].trim_end()
                     } else {
                         raw
@@ -233,6 +234,7 @@ struct ConnectionWorkbenchDriver {
     last_snapshot: repl::CatalogSnapshot,
     active_local: Option<Arc<LocalSql>>,
     cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<ManualResetEvent>,
     done_rx: Option<std::sync::mpsc::Receiver<(Connection, crate::tui::app::BackendEvent)>>,
     progress_rx:
         Option<std::sync::mpsc::Receiver<(goose_dataframe::ExecutionProgressSnapshot, u64)>>,
@@ -251,6 +253,7 @@ impl ConnectionWorkbenchDriver {
             last_snapshot,
             active_local: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(ManualResetEvent::new()),
             done_rx: None,
             progress_rx: None,
             pending: std::collections::VecDeque::new(),
@@ -283,7 +286,9 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(ManualResetEvent::new());
         self.cancel_flag = cancel.clone();
+        self.cancel_notify = cancel_notify.clone();
         self.active_local = match &conn {
             Connection::Local { sql, .. } => Some(sql.clone()),
             Connection::Remote(_) => None,
@@ -310,7 +315,13 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                     &prog_tx,
                 ),
                 crate::tui::app::BackendRequest::Connect { args } => {
-                    match open_connection_cancellable(&args, &cancel) {
+                    match Connection::open(
+                        &args,
+                        ConnectCancel::Flag {
+                            flag: &cancel,
+                            notify: &cancel_notify,
+                        },
+                    ) {
                         Ok(next) => {
                             conn = next;
                             let label = conn.label();
@@ -350,6 +361,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
 
     fn cancel(&mut self) {
         self.cancel_flag.store(true, Ordering::Release);
+        self.cancel_notify.set();
         if let Some(local) = &self.active_local {
             local.session.cancel();
         }

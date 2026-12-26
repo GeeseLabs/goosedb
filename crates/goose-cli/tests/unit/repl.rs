@@ -58,19 +58,18 @@ fn file_output_failure_allows_later_statements_to_use_stdout() {
         path: path.clone(),
     });
     let mut bytes = Vec::new();
-    let mut output = Destination::Stream(&mut bytes);
     let mut execute = |sql: &str, _: &ReplSettings, out: &mut dyn Write| {
         writeln!(out, "{sql}").map_err(output_error)?;
         Ok(None)
     };
 
     let err = session
-        .execute("SELECT 1", None, &mut output, &mut execute)
+        .execute("SELECT 1", None, &mut bytes, &mut execute)
         .unwrap_err();
     assert!(!err.is_output_error());
     assert!(err.message.contains(&*path.to_string_lossy()));
     session
-        .execute("SELECT 2", None, &mut output, &mut execute)
+        .execute("SELECT 2", None, &mut bytes, &mut execute)
         .unwrap();
     assert_eq!(bytes, b"SELECT 2\n");
     std::fs::remove_file(path).unwrap();
@@ -315,4 +314,49 @@ fn echo_dot_command_toggles_setting_and_help() {
         let text = commands::help(topic).unwrap();
         assert!(text.contains(".echo [on|off]"), "{topic}: {text}");
     }
+}
+
+#[test]
+fn repl_read_enforces_depth_16_recursion_guard_while_allowing_sequential_reads() {
+    let dir =
+        std::env::temp_dir().join(format!("goose-repl-read-depth-{}", goose_io::new_run_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Self-recursive script must fail cleanly at depth 16 instead of overflowing the stack.
+    let self_ref = dir.join("loop.sql");
+    std::fs::write(&self_ref, format!(".read {}\n", self_ref.display())).unwrap();
+    let err = run(
+        format!(".read {}\n", self_ref.display()).as_bytes(),
+        Vec::new(),
+        ReplSettings::new(OutputFormat::Table, false, false, false),
+        |_, _, _| Ok(None),
+    )
+    .unwrap_err();
+    assert!(
+        err.message
+            .contains(".read nesting depth exceeded (max 16)"),
+        "{}",
+        err.message
+    );
+
+    // >16 sequential (non-nested) `.read` calls must still succeed.
+    let leaf = dir.join("leaf.sql");
+    std::fs::write(&leaf, "SELECT 1;\n").unwrap();
+    let seq_input: String = (0..18)
+        .map(|_| format!(".read {}\n", leaf.display()))
+        .collect();
+    let mut count = 0usize;
+    run(
+        seq_input.as_bytes(),
+        Vec::new(),
+        ReplSettings::new(OutputFormat::Table, false, false, false),
+        |_, _, _| {
+            count += 1;
+            Ok(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(count, 18);
+
+    std::fs::remove_dir_all(dir).unwrap();
 }

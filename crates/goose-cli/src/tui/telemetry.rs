@@ -34,8 +34,10 @@ use unicode_width::UnicodeWidthStr as _;
 
 use crate::output::QueryOutput;
 use crate::repl::progress::CpuWindow;
-use crate::tui::catalog::truncate_ellipsis;
+use crate::repl::progress::compact_rate;
+use crate::repl::progress::format_elapsed_clock;
 use crate::tui::theme::Theme;
+use crate::tui::theme::truncate_ellipsis;
 
 const SPARKLINE_SAMPLES: usize = 60;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -49,26 +51,26 @@ struct ThroughputSample {
 
 #[derive(Default)]
 pub struct LiveTelemetry {
-    pub active: bool,
-    pub elapsed: Duration,
-    pub snapshot: Option<ExecutionProgressSnapshot>,
-    pub requested_workers: u64,
-    pub cpu_window: CpuWindow,
+    pub(crate) active: bool,
+    pub(crate) elapsed: Duration,
+    snapshot: Option<ExecutionProgressSnapshot>,
+    requested_workers: u64,
+    cpu_window: CpuWindow,
     samples: VecDeque<ThroughputSample>,
     mb_s_history: VecDeque<u64>,
-    pub last_mb_s: f64,
-    pub last_rows_s: f64,
+    last_mb_s: f64,
+    last_rows_s: f64,
 }
 
 impl LiveTelemetry {
-    pub fn start(&mut self) {
+    pub(crate) fn start(&mut self) {
         *self = Self {
             active: true,
             ..Self::default()
         };
     }
 
-    pub fn observe(
+    pub(crate) fn observe(
         &mut self,
         elapsed: Duration,
         snap: ExecutionProgressSnapshot,
@@ -105,17 +107,12 @@ impl LiveTelemetry {
         self.snapshot = Some(snap);
     }
 
-    pub fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         self.active = false;
     }
 
-    pub fn elapsed_clock(&self) -> String {
-        let secs = self.elapsed.as_secs();
-        if secs >= 3600 {
-            format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
-        } else {
-            format!("{:02}:{:02}", secs / 60, secs % 60)
-        }
+    pub(crate) fn elapsed_clock(&self) -> String {
+        format_elapsed_clock(self.elapsed, true)
     }
 
     fn spinner(&self) -> &'static str {
@@ -143,7 +140,7 @@ impl LiveTelemetry {
     /// - Line 1: spinner, elapsed time, determinate or pulsing progress bar, percentage/ETA,
     ///   stage/splits
     /// - Line 2: CPU Braille waveform + core load %, MB/s, rows/s, spill warning, cancel hint
-    pub fn render_inline_lines(&self, width: usize, theme: Theme) -> Vec<Line<'static>> {
+    pub(crate) fn render_inline_lines(&self, width: usize, theme: Theme) -> Vec<Line<'static>> {
         let clock = self.elapsed_clock();
         let tick = (self.elapsed.as_millis() / 100) as usize;
         let bar_w = if width >= 96 {
@@ -397,12 +394,12 @@ pub struct ProfileView {
     sink_summary: Option<String>,
     root: Option<ProfileNodeDto>,
     total_ms: f64,
-    pub scroll: usize,
+    pub(crate) scroll: usize,
     last_row_count: usize,
 }
 
 impl ProfileView {
-    pub fn clear(&mut self) {
+    fn clear(&mut self) {
         self.summary.clear();
         self.sink_summary = None;
         self.root = None;
@@ -411,7 +408,7 @@ impl ProfileView {
         self.last_row_count = 0;
     }
 
-    pub fn load(&mut self, output: &QueryOutput) {
+    pub(crate) fn load(&mut self, output: &QueryOutput) {
         self.clear();
         let pruned_files = if output.file_counts_incomplete {
             "unknown".to_owned()
@@ -443,16 +440,22 @@ impl ProfileView {
         }
     }
 
-    pub fn scroll_up(&mut self, n: usize) {
+    pub(crate) fn scroll_up(&mut self, n: usize) {
         self.scroll = self.scroll.saturating_sub(n);
     }
 
-    pub fn scroll_down(&mut self, n: usize) {
+    pub(crate) fn scroll_down(&mut self, n: usize) {
         let max = self.last_row_count.saturating_sub(1);
         self.scroll = (self.scroll + n).min(max);
     }
 
-    pub fn render(&self, frame: &mut Frame<'_>, area: Rect, live: &LiveTelemetry, theme: Theme) {
+    pub(crate) fn render(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        live: &LiveTelemetry,
+        theme: Theme,
+    ) {
         if area.width == 0 || area.height == 0 {
             return;
         }
@@ -634,17 +637,5 @@ fn compact_count(n: u64) -> String {
         format!("{:.1}k", n as f64 / 1e3)
     } else {
         n.to_string()
-    }
-}
-
-fn compact_rate(n: f64) -> String {
-    if n >= 1e9 {
-        format!("{:.2}G", n / 1e9)
-    } else if n >= 1e6 {
-        format!("{:.2}M", n / 1e6)
-    } else if n >= 1e3 {
-        format!("{:.1}k", n / 1e3)
-    } else {
-        format!("{:.0}", n)
     }
 }

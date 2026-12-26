@@ -44,7 +44,6 @@ pub mod client {
 pub mod config {
     pub use crate::config::ByteSize;
     pub use crate::config::CacheSection;
-    pub use crate::config::CompletionStyle;
     pub use crate::config::ExpandedMode;
     pub use crate::config::ServerConfigFile;
     pub use crate::config::cluster_credentials;
@@ -59,8 +58,8 @@ pub mod config {
         pub use crate::config::diagnostic::parse;
     }
     pub mod export {
-        pub use crate::config::export::dispatch_repl_config;
         pub use crate::config::export::render_cli_export;
+        pub use crate::repl::settings::dispatch_repl_config;
     }
     pub mod layers {
         pub use crate::config::layers::Layer;
@@ -180,7 +179,6 @@ pub mod profile {
 }
 pub mod repl {
     pub use crate::repl::DEFAULT_HISTORY_SIZE;
-    pub use crate::repl::Destination;
     pub use crate::repl::OutputFile;
     pub use crate::repl::ReplSettings;
     pub use crate::repl::Session;
@@ -188,18 +186,16 @@ pub mod repl {
     pub use crate::repl::output_error;
     pub use crate::repl::run;
     pub mod commands {
+        pub use crate::repl::ident::table_matches;
         pub use crate::repl::registry::COMMANDS;
-        pub use crate::repl::registry::CommandId;
         pub use crate::repl::registry::SETTINGS;
         pub use crate::repl::registry::canonical;
         pub use crate::repl::registry::help;
         pub use crate::repl::registry::lookup_command;
         pub use crate::repl::registry::lookup_setting;
         pub use crate::repl::registry::suggest_command;
-        pub use crate::repl::registry::table_matches;
     }
     pub mod lexer {
-        pub use crate::repl::lexer::StatementSlice;
         pub use crate::repl::lexer::declaration_prefix;
         pub use crate::repl::lexer::ends_with_expanded_terminator;
         pub use crate::repl::lexer::is_complete;
@@ -207,14 +203,13 @@ pub mod repl {
         pub use crate::repl::lexer::strip_expanded_terminator;
     }
     pub mod helper {
-        pub use crate::repl::helper::CatalogSnapshot;
-        pub use crate::repl::helper::Completion;
-        pub use crate::repl::helper::CompletionKind;
-        pub use crate::repl::helper::GooseReplHelper;
-        pub use crate::repl::helper::declaration_prefix;
-        pub use crate::repl::helper::ends_with_expanded_terminator;
-        pub use crate::repl::helper::first_sql_word;
-        pub use crate::repl::helper::is_complete;
+        pub use crate::repl::catalog::CatalogSnapshot;
+        pub use crate::repl::complete::CompletionKind;
+        pub use crate::repl::complete::complete_sql;
+        pub use crate::repl::lexer::declaration_prefix;
+        pub use crate::repl::lexer::ends_with_expanded_terminator;
+        pub use crate::repl::lexer::is_complete;
+        pub use crate::repl::syntax::first_sql_word;
     }
     pub mod history {
         pub use crate::repl::history::ReplHistory;
@@ -237,8 +232,10 @@ pub mod serve {
 }
 pub mod sql {
     pub use crate::sql::LocalSql;
+    pub use crate::sql::open_connection_cancellable;
 }
 pub mod tui {
+    pub use crate::tui::PanicHookGuard;
     pub use crate::tui::app::BackendEvent;
     pub use crate::tui::app::BackendRequest;
     pub use crate::tui::app::FocusPane;
@@ -246,9 +243,8 @@ pub mod tui {
     pub use crate::tui::app::Modal;
     pub use crate::tui::app::StatusKind;
     pub use crate::tui::app::WorkbenchApp;
-    pub use crate::tui::catalog::CatalogExplorer;
-    pub use crate::tui::editor::SqlEditor;
-    pub use crate::tui::grid::ResultGrid;
+    pub use crate::tui::editor::highlight_sql_line;
+    pub use crate::tui::theme::Theme;
     pub use crate::tui::theme::ThemeKind;
     pub use crate::tui::theme::has_dsr_cursor_reply;
     pub use crate::tui::theme::parse_colorfgbg;

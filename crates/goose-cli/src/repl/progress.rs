@@ -18,7 +18,6 @@ use std::io::IsTerminal;
 use std::io::Write;
 use std::time::Duration;
 
-use fastant::Instant;
 use goose_dataframe::ExecutionProgressSnapshot;
 
 const FIRST: Duration = Duration::from_secs(2);
@@ -110,7 +109,7 @@ impl CpuWindow {
         Some(reading)
     }
 
-    pub fn latest_utilization(&self) -> Option<(f64, u64)> {
+    pub(crate) fn latest_utilization(&self) -> Option<(f64, u64)> {
         self.edges
             .len()
             .checked_sub(2)
@@ -179,12 +178,7 @@ impl DisplayState {
         if elapsed <= FIRST {
             return None;
         }
-        let secs = elapsed.as_secs();
-        let time = if secs >= 3600 {
-            format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-        } else {
-            format!("{:2}:{:02}", secs / 60, secs % 60)
-        };
+        let time = format_elapsed_clock(elapsed, false);
         if !finished && p.phase == "queued" {
             let label = if self.requested_workers == 0 {
                 "queued"
@@ -225,7 +219,7 @@ impl DisplayState {
             }
         };
         let rows = (!finishing && !finished).then(|| {
-            let rows = row_rate(rate(|s| s.rows));
+            let rows = compact_rate(rate(|s| s.rows));
             format!("{rows:>5} rows/s")
         });
         let cpu = if finished {
@@ -258,6 +252,17 @@ fn scan_percent(p: &ExecutionProgressSnapshot) -> Option<u64> {
     Some(((u128::from(p.completed_scan_bytes) * 100 / u128::from(total)).min(99)) as u64)
 }
 
+pub(crate) fn format_elapsed_clock(elapsed: Duration, zero_pad_minutes: bool) -> String {
+    let secs = elapsed.as_secs();
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+    } else if zero_pad_minutes {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    } else {
+        format!("{:2}:{:02}", secs / 60, secs % 60)
+    }
+}
+
 fn decimal_rate(n: f64) -> String {
     let precision = if n >= 100.0 {
         0
@@ -269,7 +274,7 @@ fn decimal_rate(n: f64) -> String {
     format!("{n:.precision$}")
 }
 
-fn row_rate(mut n: f64) -> String {
+pub(crate) fn compact_rate(mut n: f64) -> String {
     for unit in ["", "k", "M", "G", "T"] {
         if n < 1000.0 || unit == "T" {
             return format!("{}{unit}", decimal_rate(n));
@@ -350,41 +355,39 @@ impl LineFields<'_> {
 pub(crate) struct ProgressLine {
     enabled: bool,
     styled: bool,
-    started: Instant,
+    started_ns: u64,
     visible: bool,
     display: DisplayState,
 }
 
 impl ProgressLine {
-    pub fn new(color: bool) -> Self {
+    pub(crate) fn new(color: bool) -> Self {
+        let global = goose_ir::GlobalContext::current();
         Self {
             enabled: io::stderr().is_terminal(),
             styled: color
                 && super::color_enabled()
-                && goose_ir::GlobalContext::current()
-                    .env_var("TERM")
-                    .as_deref()
-                    != Some("dumb"),
-            started: Instant::now(),
+                && global.env_var("TERM").as_deref() != Some("dumb"),
+            started_ns: global.monotonic_ns(),
             visible: false,
             display: DisplayState::default(),
         }
     }
 
-    pub fn enabled(&self) -> bool {
+    pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }
 
-    pub fn update(&mut self, progress: &ExecutionProgressSnapshot) {
+    pub(crate) fn update(&mut self, progress: &ExecutionProgressSnapshot) {
         self.draw(progress, false);
     }
 
-    pub fn update_remote(&mut self, progress: &ExecutionProgressSnapshot, workers: u64) {
+    pub(crate) fn update_remote(&mut self, progress: &ExecutionProgressSnapshot, workers: u64) {
         self.display.requested_workers = workers;
         self.update(progress);
     }
 
-    pub fn finish(&mut self, progress: &ExecutionProgressSnapshot) {
+    pub(crate) fn finish(&mut self, progress: &ExecutionProgressSnapshot) {
         self.draw(progress, true);
     }
 
@@ -392,7 +395,11 @@ impl ProgressLine {
         if !self.enabled {
             return;
         }
-        let elapsed = self.started.elapsed();
+        let elapsed = Duration::from_nanos(
+            goose_ir::GlobalContext::current()
+                .monotonic_ns()
+                .saturating_sub(self.started_ns),
+        );
         let width = crate::output::tty_columns(true, true, 80).saturating_sub(1);
         let Some(line) = self
             .display

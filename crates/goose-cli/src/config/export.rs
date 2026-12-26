@@ -35,7 +35,6 @@ use super::resolve_grants;
 use crate::cli::ConfigExportArgs;
 use crate::cli::ConfigExportFormat;
 use crate::error::CliError;
-use crate::repl::ReplSettings;
 
 pub(crate) fn run(args: ConfigExportArgs) -> exn::Result<(), CliError> {
     let rendered = render_cli_export(&args)?;
@@ -71,29 +70,9 @@ pub fn render_cli_export(args: &ConfigExportArgs) -> exn::Result<String, CliErro
     render_redacted_config(&cfg, args.format)
 }
 
-/// Renders the live interactive REPL settings into a redacted [`ServerConfigFile`] document.
-fn render_repl_config(
-    settings: &ReplSettings,
-    format: ConfigExportFormat,
-) -> exn::Result<String, CliError> {
-    let mut cfg = ServerConfigFile::default();
-    cfg.repl.format = Some(settings.render.format);
-    cfg.repl.history_hints = Some(settings.editor.hints);
-    cfg.repl.edit_mode = Some(settings.editor.edit_mode);
-    cfg.repl.completion = Some(settings.editor.completion);
-    cfg.repl.history_size = Some(settings.editor.history_size);
-    cfg.repl.color = Some(settings.editor.color);
-    cfg.repl.expanded = Some(settings.render.expanded);
-    cfg.repl.show_types = Some(settings.render.show_types);
-    cfg.repl.max_col_width = settings.render.max_col_width;
-    cfg.repl.float_digits = settings.render.float_digits;
-    cfg.output.timing = Some(settings.timer);
-    render_redacted_config(&cfg, format)
-}
-
 /// Scrubs inline credentials and URI secrets from `cfg`, prunes empty sections and arrays so
 /// exported files compose safely across config layers, and serializes to TOML or JSON.
-fn render_redacted_config(
+pub(crate) fn render_redacted_config(
     cfg: &ServerConfigFile,
     format: ConfigExportFormat,
 ) -> exn::Result<String, CliError> {
@@ -146,97 +125,6 @@ fn prune_empty_json(value: &mut serde_json::Value) -> bool {
             items.is_empty()
         }
         _ => false,
-    }
-}
-
-/// Dispatches REPL `.config [show|export [--format toml|json] [path]]`.
-pub fn dispatch_repl_config(
-    settings: &ReplSettings,
-    raw_args: &str,
-) -> exn::Result<String, CliError> {
-    let trimmed = raw_args.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("show") {
-        return render_repl_config(settings, ConfigExportFormat::Toml);
-    }
-    let (subcmd, rest) = split_next_token(trimmed);
-    if !subcmd.eq_ignore_ascii_case("export") {
-        exn::bail!(CliError::invalid_arg(
-            "Usage: .config [show|export [--format toml|json] [path]]"
-        ));
-    }
-    let mut format = ConfigExportFormat::Toml;
-    let mut path_arg: Option<String> = None;
-    let mut cursor = rest.trim();
-    while !cursor.is_empty() {
-        if let Some(after) = cursor.strip_prefix("--format=") {
-            let (val, tail) = split_next_token(after);
-            format = parse_export_format(val)?;
-            cursor = tail;
-        } else if let Some(after) = cursor
-            .strip_prefix("--format")
-            .filter(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
-        {
-            let (val, tail) = split_next_token(after.trim_start());
-            if val.is_empty() {
-                exn::bail!(CliError::invalid_arg(
-                    ".config export --format expects toml or json"
-                ));
-            }
-            format = parse_export_format(val)?;
-            cursor = tail;
-        } else if cursor.starts_with("--") {
-            let (flag, _) = split_next_token(cursor);
-            exn::bail!(CliError::invalid_arg(format!(
-                "Unknown .config export option '{flag}' (expected --format toml|json)"
-            )));
-        } else if path_arg.is_none() {
-            let (token, tail) = split_next_token(cursor);
-            let unquoted = crate::repl::registry::unquote(token);
-            if !unquoted.is_empty() {
-                path_arg = Some(unquoted.to_owned());
-            }
-            cursor = tail;
-        } else {
-            exn::bail!(CliError::invalid_arg(
-                "Usage: .config [show|export [--format toml|json] [path]]"
-            ));
-        }
-    }
-    let rendered = render_repl_config(settings, format)?;
-    if let Some(raw_path) = path_arg {
-        let dest = crate::repl::registry::expand_path(&raw_path);
-        write_exported_file(&dest, &rendered)?;
-        Ok(format!("Exported configuration to {}\n", dest.display()))
-    } else {
-        Ok(rendered)
-    }
-}
-
-fn parse_export_format(raw: &str) -> exn::Result<ConfigExportFormat, CliError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "toml" => Ok(ConfigExportFormat::Toml),
-        "json" => Ok(ConfigExportFormat::Json),
-        other => exn::bail!(CliError::invalid_arg(format!(
-            "Invalid export format '{other}' (expected toml or json)"
-        ))),
-    }
-}
-
-fn split_next_token(input: &str) -> (&str, &str) {
-    let trimmed = input.trim_start();
-    let Some(first) = trimmed.chars().next() else {
-        return ("", "");
-    };
-    if first == '"' || first == '\'' {
-        if let Some(end) = trimmed[1..].find(first) {
-            let split = end + 2;
-            return (&trimmed[..split], trimmed[split..].trim_start());
-        }
-        return (trimmed, "");
-    }
-    match trimmed.find(char::is_whitespace) {
-        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_start()),
-        None => (trimmed, ""),
     }
 }
 

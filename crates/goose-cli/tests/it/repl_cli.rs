@@ -484,6 +484,86 @@ finally:
 
 #[cfg(unix)]
 #[test]
+fn tui_restores_terminal_modes_and_exits_cleanly_on_sigterm() {
+    let home = CliFixture::new();
+    let result = Command::new("python3")
+        .args([
+            "-B",
+            "-c",
+            r#"
+import errno, fcntl, os, pty, select, signal, struct, sys, termios, time
+sys.path.insert(0, sys.argv[1])
+from repl_terminal import wait_for, respond_terminal_queries
+
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
+    os.execv(sys.argv[2], [sys.argv[2], "sql", "--no-workspace"])
+try:
+    data = bytearray()
+    wait_for(fd, b"F1 Help", data, 0, plain=True)
+    # Confirm raw mode was entered before signaling.
+    before = termios.tcgetattr(fd)
+    assert (before[3] & termios.ICANON) == 0, f"expected raw mode active before SIGTERM: {before[3]:#x}"
+
+    mark = len(data)
+    os.kill(pid, signal.SIGTERM)
+
+    deadline = time.monotonic() + 10
+    status = None
+    while time.monotonic() < deadline:
+        if select.select([fd], [], [], 0.05)[0]:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError as err:
+                if err.errno != errno.EIO:
+                    raise
+                chunk = b""
+            if chunk:
+                respond_terminal_queries(fd, chunk)
+                data.extend(chunk)
+        done, st = os.waitpid(pid, os.WNOHANG)
+        if done:
+            status = st
+            pid = None
+            break
+    assert status is not None, "TUI did not exit promptly after SIGTERM"
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"expected clean exit 0, got status={status}"
+
+    after = termios.tcgetattr(fd)
+    assert (after[3] & termios.ICANON) != 0, f"raw mode leaked after SIGTERM: lflag={after[3]:#x}"
+    assert (after[3] & termios.ECHO) != 0, f"ECHO not restored after SIGTERM: lflag={after[3]:#x}"
+    tail = bytes(data[mark:])
+    assert b"\x1b[?2004l" in tail, f"missing DisableBracketedPaste after SIGTERM: {tail!r}"
+    assert b"\x1b[?25h" in tail, f"missing Show cursor after SIGTERM: {tail!r}"
+finally:
+    os.close(fd)
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        except ProcessLookupError:
+            pass
+"#,
+        ])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/it"))
+        .arg(env!("CARGO_BIN_EXE_goose"))
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("TERM", "xterm-256color")
+        .env("GOOSE_HISTORY", "off")
+        .env_remove("GOOSE_CONNECT")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn real_terminal_switches_backend_continues_blocks_and_erases_progress() {
     let home = CliFixture::new();
     let (_server, endpoint) = start_server(

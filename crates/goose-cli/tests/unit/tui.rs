@@ -1464,3 +1464,125 @@ fn typing_read_path_does_not_auto_open_directory_completion() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn panic_hook_guard_restores_previous_hook_on_drop_and_early_return() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    static PREV_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static GUARD_CALLS: AtomicUsize = AtomicUsize::new(0);
+    const SENTINEL: &str = "goose_panic_hook_guard_sentinel";
+
+    fn on_panic() {
+        GUARD_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    PREV_CALLS.store(0, Ordering::SeqCst);
+    GUARD_CALLS.store(0, Ordering::SeqCst);
+
+    // Preserve the test harness panic hook across this test even if an assertion fails.
+    type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+    struct RestoreHarnessHook(Option<PanicHook>);
+    impl Drop for RestoreHarnessHook {
+        fn drop(&mut self) {
+            if let Some(hook) = self.0.take() {
+                std::panic::set_hook(hook);
+            }
+        }
+    }
+
+    let original = Arc::new(std::panic::take_hook());
+    let forward = Arc::clone(&original);
+    let _restore = RestoreHarnessHook(Some(Box::new(move |info| forward(info))));
+
+    let harness_delegate = Arc::clone(&original);
+    std::panic::set_hook(Box::new(move |info| {
+        if info.payload().downcast_ref::<&str>() == Some(&SENTINEL) {
+            PREV_CALLS.fetch_add(1, Ordering::SeqCst);
+        } else {
+            harness_delegate(info);
+        }
+    }));
+
+    // 1. Early return without panic installs and restores cleanly.
+    {
+        let _early = PanicHookGuard::install(on_panic);
+    }
+    let _ = std::panic::catch_unwind(|| std::panic::panic_any(SENTINEL));
+    assert_eq!(GUARD_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(PREV_CALLS.load(Ordering::SeqCst), 1);
+
+    // 2. While active, both the guard cleanup and previous hook run; on drop, the previous hook is
+    //    restored rather than reset to Rust's default hook.
+    {
+        let _active = PanicHookGuard::install(on_panic);
+        let _ = std::panic::catch_unwind(|| std::panic::panic_any(SENTINEL));
+        assert_eq!(GUARD_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(PREV_CALLS.load(Ordering::SeqCst), 2);
+    }
+    let _ = std::panic::catch_unwind(|| std::panic::panic_any(SENTINEL));
+    assert_eq!(GUARD_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(PREV_CALLS.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn tui_dot_settings_queries_backend_workspace_settings_and_appends_repl_settings() {
+    let (mut app, local) = sample_app();
+    let _ = app.take_pending_scrollback(120);
+
+    // Mutate a workspace setting so backend `.settings` emits workspace values alongside defaults.
+    let mut msg_buf = Vec::new();
+    assert!(
+        local
+            .edit_workspace("set stage_execution_mode = \"batch\";", &mut msg_buf)
+            .unwrap()
+    );
+
+    // `.settings` with no args must dispatch `.settings` to the backend (matching line REPL).
+    app.editor.set_text(".settings");
+    app.handle_key(key(KeyCode::Enter), 10);
+    let reqs = app.drain_requests();
+    assert_eq!(reqs.len(), 1);
+    let BackendRequest::Execute { sql, .. } = &reqs[0] else {
+        panic!("expected Execute request for .settings, got {reqs:?}");
+    };
+    assert_eq!(sql, ".settings");
+
+    let mut ws_out = Vec::new();
+    assert!(local.edit_workspace(sql, &mut ws_out).unwrap());
+    app.handle_backend_event(
+        BackendEvent::Message {
+            text: String::from_utf8(ws_out).unwrap(),
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        20,
+    );
+
+    let output: String = app
+        .take_pending_scrollback(120)
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        output.contains("stage_execution_mode = \"batch\" (session)"),
+        "{output}"
+    );
+    assert!(output.contains("format = box"), "{output}");
+    assert!(output.contains("timing = off"), "{output}");
+
+    // `.settings format` resolves locally without hitting the backend.
+    app.editor.set_text(".settings format");
+    app.handle_key(key(KeyCode::Enter), 30);
+    assert!(app.drain_requests().is_empty());
+    let single: String = app
+        .take_pending_scrollback(120)
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(single.contains("format = box"), "{single}");
+}
