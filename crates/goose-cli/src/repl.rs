@@ -177,10 +177,27 @@ pub fn output_error(error: io::Error) -> CliError {
     CliError::from_output(error)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn run(
+    input: impl BufRead,
+    out: impl Write,
+    settings: ReplSettings,
+    execute: impl FnMut(&str, &ReplSettings, &mut dyn Write) -> exn::Result<Option<f64>, CliError>,
+) -> exn::Result<(), CliError> {
+    run_with_ai_context(
+        input,
+        out,
+        settings,
+        || ("default".to_owned(), CatalogSnapshot::default()),
+        execute,
+    )
+}
+
+pub(crate) fn run_with_ai_context(
     mut input: impl BufRead,
     mut out: impl Write,
     settings: ReplSettings,
+    mut ai_context: impl FnMut() -> (String, CatalogSnapshot),
     mut execute: impl FnMut(&str, &ReplSettings, &mut dyn Write) -> exn::Result<Option<f64>, CliError>,
 ) -> exn::Result<(), CliError> {
     let mut pending = String::new();
@@ -196,6 +213,12 @@ pub fn run(
         let result = if pending.trim().is_empty() && !eof && registry::is_meta(line.trim()) {
             pending.clear();
             session.submit(line.trim(), &mut out, &mut history, &mut execute)
+        } else if pending.trim().is_empty()
+            && !eof
+            && let Some(prompt) = crate::tui::ai::parse_ai_prompt(line.trim())
+        {
+            pending.clear();
+            handle_repl_ai_prompt(prompt, &mut ai_context, &mut out).map(|()| false)
         } else {
             pending.push_str(&line);
             let mut statements = Vec::new();
@@ -250,6 +273,25 @@ pub fn run(
         )?;
     }
     first_error.map_or(Ok(()), Err)
+}
+
+fn handle_repl_ai_prompt(
+    prompt: &str,
+    ai_context: &mut impl FnMut() -> (String, CatalogSnapshot),
+    out: &mut dyn Write,
+) -> exn::Result<(), CliError> {
+    if prompt.is_empty() {
+        return write_message(out, &format!("{}\n", crate::tui::ai::usage_or_setup_hint()));
+    }
+    if crate::tui::ai::configured_ai_cmd().is_none() {
+        return write_message(out, &format!("{}\n", crate::tui::ai::setup_hint()));
+    }
+    let (catalog, snapshot) = ai_context();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let active_child = crate::tui::ai::ActiveAiChild::default();
+    let sql =
+        crate::tui::ai::run_configured_ai_cmd(prompt, &catalog, &snapshot, &cancel, &active_child)?;
+    write_message(out, &format!("-- Suggested SQL (not executed):\n{sql}\n"))
 }
 
 fn report_repl_error(error: &CliError, agent_mode: bool) -> exn::Result<(), CliError> {

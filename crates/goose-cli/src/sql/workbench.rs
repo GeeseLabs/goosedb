@@ -27,11 +27,16 @@ use super::connection::ConnectCancel;
 use super::connection::Connection;
 use super::connection::connection_catalog_names;
 use super::local::LocalSql;
+use super::local::is_read_only_sql_verb;
 use super::spawn_blocking_in_context;
 use crate::client;
 use crate::error::CliError;
 use crate::output::QueryOutput;
 use crate::repl;
+use crate::tui::TuiStartupMode;
+use crate::tui::ai::ActiveAiChild;
+use crate::tui::ai::active_catalog_from_label;
+use crate::tui::ai::run_configured_ai_cmd;
 
 fn execute_workbench_sql(
     connection: &mut Connection,
@@ -170,11 +175,7 @@ fn execute_workbench_sql(
             if stmt.is_empty() {
                 continue;
             }
-            let maybe_ddl = repl::first_sql_word(stmt).is_some_and(|w| {
-                !["SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "SUMMARIZE"]
-                    .iter()
-                    .any(|ro| w.eq_ignore_ascii_case(ro))
-            });
+            let maybe_ddl = repl::first_sql_word(stmt).is_some_and(|w| !is_read_only_sql_verb(w));
             match run_single(connection, stmt, explain) {
                 Ok(Some((Some(out), _))) => {
                     if maybe_ddl || out.sink_summary.is_some() {
@@ -233,6 +234,7 @@ struct ConnectionWorkbenchDriver {
     last_catalogs: Vec<String>,
     last_snapshot: repl::CatalogSnapshot,
     active_local: Option<Arc<LocalSql>>,
+    active_ai_child: ActiveAiChild,
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<ManualResetEvent>,
     done_rx: Option<std::sync::mpsc::Receiver<(Connection, crate::tui::app::BackendEvent)>>,
@@ -252,6 +254,7 @@ impl ConnectionWorkbenchDriver {
             last_catalogs,
             last_snapshot,
             active_local: None,
+            active_ai_child: ActiveAiChild::default(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(ManualResetEvent::new()),
             done_rx: None,
@@ -287,6 +290,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(ManualResetEvent::new());
+        let active_ai_child = self.active_ai_child.clone();
         self.cancel_flag = cancel.clone();
         self.cancel_notify = cancel_notify.clone();
         self.active_local = match &conn {
@@ -354,6 +358,23 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
                         catalogs,
                     }
                 }
+                crate::tui::app::BackendRequest::GenerateSql {
+                    prompt,
+                    catalog,
+                    snapshot,
+                } => match run_configured_ai_cmd(
+                    &prompt,
+                    &catalog,
+                    &snapshot,
+                    &cancel,
+                    &active_ai_child,
+                ) {
+                    Ok(sql) => crate::tui::app::BackendEvent::SqlGenerated { sql },
+                    Err(err) => crate::tui::app::BackendEvent::Error {
+                        interrupted: err.is_interrupted(),
+                        message: err.to_string(),
+                    },
+                },
             };
             let _ = done_tx.send((conn, event));
         }));
@@ -362,6 +383,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
     fn cancel(&mut self) {
         self.cancel_flag.store(true, Ordering::Release);
         self.cancel_notify.set();
+        self.active_ai_child.kill();
         if let Some(local) = &self.active_local {
             local.session.cancel();
         }
@@ -420,6 +442,20 @@ pub(super) fn run_interactive_repl(
     connection_label: &str,
     settings: repl::ReplSettings,
 ) -> exn::Result<(), CliError> {
+    run_interactive_repl_with_startup(
+        connection,
+        connection_label,
+        settings,
+        TuiStartupMode::Prompt,
+    )
+}
+
+pub(super) fn run_interactive_repl_with_startup(
+    connection: Connection,
+    connection_label: &str,
+    settings: repl::ReplSettings,
+    startup: TuiStartupMode,
+) -> exn::Result<(), CliError> {
     let stdin = io::stdin();
     let tty = stdin.is_terminal() && io::stdout().is_terminal();
     let dumb_term = goose_ir::GlobalContext::current()
@@ -427,14 +463,26 @@ pub(super) fn run_interactive_repl(
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("dumb"));
     if tty && !dumb_term {
         let mut driver = ConnectionWorkbenchDriver::new(connection);
-        crate::tui::run(&mut driver, connection_label, settings)
+        match startup {
+            TuiStartupMode::Prompt => crate::tui::run(&mut driver, connection_label, settings),
+            mode => crate::tui::run_with_startup(&mut driver, connection_label, settings, mode),
+        }
     } else {
         let connection = std::cell::RefCell::new(connection);
         let mut interrupt = repl::Interrupt::new()?;
-        repl::run(stdin.lock(), io::stdout(), settings, |text, mode, out| {
-            connection
-                .borrow_mut()
-                .execute(text, mode, out, &mut interrupt)
-        })
+        repl::run_with_ai_context(
+            stdin.lock(),
+            io::stdout(),
+            settings,
+            || {
+                let conn = connection.borrow();
+                (active_catalog_from_label(&conn.label()), conn.catalog())
+            },
+            |text, mode, out| {
+                connection
+                    .borrow_mut()
+                    .execute(text, mode, out, &mut interrupt)
+            },
+        )
     }
 }

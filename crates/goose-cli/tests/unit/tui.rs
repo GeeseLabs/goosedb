@@ -294,10 +294,10 @@ fn inline_transcript_result_and_ctrl_o_inspector_cell_and_export_work() {
     let prof_screen = render_text(&mut app, 120, 34);
     assert!(prof_screen.contains("SUMMARY"), "{prof_screen}");
 
-    // Export full result to JSONL via 'e' inside Inspector.
+    // Export full result to JSONL via 'x' inside Inspector.
     let tmp =
         std::env::temp_dir().join(format!("goose-tui-export-{}.jsonl", goose_io::new_run_id()));
-    app.handle_key(key(KeyCode::Char('e')), 2_680_000_000);
+    app.handle_key(key(KeyCode::Char('x')), 2_680_000_000);
     assert!(matches!(app.modal, Some(Modal::Export { .. })));
     app.handle_key(key(KeyCode::Tab), 2_690_000_000);
     app.handle_key(key(KeyCode::Tab), 2_700_000_000);
@@ -1585,4 +1585,454 @@ fn tui_dot_settings_queries_backend_workspace_settings_and_appends_repl_settings
         .collect::<Vec<_>>()
         .join("\n");
     assert!(single.contains("format = box"), "{single}");
+}
+
+#[test]
+fn tui_startup_explore_file_auto_dispatches_and_opens_inspector_once() {
+    let (mut app, local) = sample_app();
+    let cancel = AtomicBool::new(false);
+    let preview_sql = "FROM (VALUES (1, 'us'), (2, 'eu')) AS t(id, region) LIMIT 100;";
+
+    app.apply_startup_explore_file(
+        std::path::PathBuf::from("sales.parquet"),
+        preview_sql.to_owned(),
+        10,
+    );
+    let reqs = app.drain_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(matches!(
+        &reqs[0],
+        BackendRequest::Execute { sql, plan_only: false, .. } if sql == preview_sql
+    ));
+    assert!(app.modal.is_none());
+
+    let output = Arc::new(
+        local
+            .execute(preview_sql.trim_end_matches(';'), false, &cancel)
+            .unwrap(),
+    );
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: preview_sql.to_owned(),
+            output: Arc::clone(&output),
+            table_pattern: None,
+            plan_only: false,
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        20,
+    );
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Inspector {
+            tab: InspectorTab::Results
+        })
+    ));
+    let screen = render_text(&mut app, 120, 30);
+    assert!(screen.contains("RESULT INSPECTOR"), "{screen}");
+    assert!(
+        screen.contains("f filter  = match  s sort  g group"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("sales.parquet") || screen.contains("VALUES"),
+        "{screen}"
+    );
+
+    // Close Inspector and run a follow-up query -> must NOT auto-reopen Inspector.
+    app.handle_key(key(KeyCode::Esc), 30);
+    assert!(app.modal.is_none());
+    app.editor.set_text("SELECT 9 AS n;");
+    app.handle_key(key(KeyCode::Enter), 40);
+    let _ = app.drain_requests();
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: "SELECT 9 AS n;".to_owned(),
+            output,
+            table_pattern: None,
+            plan_only: false,
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        50,
+    );
+    assert!(app.modal.is_none());
+
+    // Error or Ctrl+C during startup preview clears auto_open_inspector without opening modal.
+    let (mut err_app, _) = sample_app();
+    err_app.apply_startup_explore_file(
+        std::path::PathBuf::from("missing.parquet"),
+        "FROM 'missing.parquet' LIMIT 100;".to_owned(),
+        10,
+    );
+    let _ = err_app.drain_requests();
+    err_app.handle_backend_event(
+        BackendEvent::Error {
+            message: "file not found".to_owned(),
+            interrupted: false,
+        },
+        20,
+    );
+    assert!(err_app.modal.is_none());
+}
+
+#[test]
+fn tui_startup_explore_dir_focuses_local_files_and_ignores_empty_dirs() {
+    let dir = std::env::temp_dir().join(format!("goose-tui-dir-{}", goose_io::new_run_id()));
+    let empty_dir =
+        std::env::temp_dir().join(format!("goose-tui-empty-{}", goose_io::new_run_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    std::fs::write(dir.join("orders.csv"), "id,region\n1,US\n2,EU\n").unwrap();
+
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let local = LocalSql::new(&db).unwrap();
+    let snapshot = local.catalog_snapshot();
+    let mut settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    settings.editor.history_file = None;
+
+    // Directory with loose data files opens Catalog focused on local file -> Enter previews.
+    let mut app = WorkbenchApp::new(
+        "local:memory/default".to_owned(),
+        "local".to_owned(),
+        vec!["sample".to_owned()],
+        snapshot.clone(),
+        settings.clone(),
+        Some(&dir),
+    );
+    app.apply_startup_explore_dir(10);
+    assert!(app.catalog.visible);
+    assert_eq!(app.focus, FocusPane::Catalog);
+    let sel = app
+        .catalog
+        .selected_row()
+        .expect("local file row should be selected");
+    assert_eq!(sel.label, "orders.csv");
+    app.handle_key(key(KeyCode::Enter), 20);
+    let reqs = app.drain_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(matches!(
+        &reqs[0],
+        BackendRequest::Execute { sql, .. } if sql == "SELECT * FROM 'orders.csv' LIMIT 100;"
+    ));
+
+    // Directory with no data files keeps Catalog hidden and Prompt focused.
+    let mut empty_app = WorkbenchApp::new(
+        "local:memory/default".to_owned(),
+        "local".to_owned(),
+        vec!["sample".to_owned()],
+        snapshot,
+        settings,
+        Some(&empty_dir),
+    );
+    empty_app.apply_startup_explore_dir(10);
+    assert!(!empty_app.catalog.visible);
+    assert_eq!(empty_app.focus, FocusPane::Prompt);
+
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(empty_dir).unwrap();
+}
+
+#[test]
+fn inspector_explore_actions_mouse_header_sort_undo_and_edit_sql_work_end_to_end() {
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let (mut app, local) = sample_app();
+    let cancel = AtomicBool::new(false);
+
+    let drive_one = |app: &mut WorkbenchApp, tick: u64| -> String {
+        let reqs = app.drain_requests();
+        assert_eq!(reqs.len(), 1, "expected 1 request, got {reqs:?}");
+        let BackendRequest::Execute {
+            sql,
+            explain,
+            table_pattern,
+            plan_only,
+        } = reqs.into_iter().next().unwrap()
+        else {
+            panic!("expected Execute request");
+        };
+        let clean = sql.trim().trim_end_matches(';');
+        let output = Arc::new(local.execute(clean, explain, &cancel).unwrap());
+        app.handle_backend_event(
+            BackendEvent::QueryFinished {
+                sql: sql.clone(),
+                output,
+                table_pattern,
+                plan_only,
+                catalog: None,
+                connection_label: app.connection_label.clone(),
+                catalogs: app.catalogs.clone(),
+            },
+            tick,
+        );
+        sql
+    };
+
+    let base_sql = "SELECT * FROM (VALUES (1, 'US', 30), (2, 'EU', 10), (3, 'US', 20), (4, NULL, 40)) AS t(id, region, amount) ORDER BY id;";
+    app.editor.set_text(base_sql);
+    app.handle_key(key(KeyCode::Enter), 10);
+    drive_one(&mut app, 20);
+
+    // Open Inspector and verify compact hint bar + SQL line render cleanly.
+    app.handle_key(ctrl('o'), 30);
+    let screen = render_text(&mut app, 130, 32);
+    assert!(
+        screen.contains(
+            "f filter  = match  s sort  g group  n nulls  S summarize  u undo  e edit SQL  x export"
+        ),
+        "{screen}"
+    );
+    assert!(screen.contains("❯ SELECT * FROM (VALUES"), "{screen}");
+
+    // Navigation: G/End jumps bottom, t/Home jumps top, 0/$ jump cols.
+    app.handle_key(key(KeyCode::Char('G')), 31);
+    assert_eq!(app.grid.selected_row, 3);
+    app.handle_key(key(KeyCode::Char('t')), 32);
+    assert_eq!(app.grid.selected_row, 0);
+    app.handle_key(key(KeyCode::End), 33);
+    assert_eq!(app.grid.selected_row, 3);
+    app.handle_key(key(KeyCode::Home), 34);
+    assert_eq!(app.grid.selected_row, 0);
+    app.handle_key(key(KeyCode::Char('$')), 35);
+    assert_eq!(app.grid.selected_col, 2);
+    app.handle_key(key(KeyCode::Char('0')), 36);
+    assert_eq!(app.grid.selected_col, 0);
+
+    // 1. Mouse click on column header (`amount`, column 2) cycles ASC -> DESC -> unsorted.
+    let body = app.inspector_body_rect();
+    // Find `amount` column x-coordinate in rendered header row.
+    let header_line = screen
+        .lines()
+        .nth(usize::from(body.y))
+        .expect("header row should exist");
+    let amount_byte = header_line
+        .find("amount")
+        .expect("amount header should render");
+    let amount_x = header_line[..amount_byte].chars().count() as u16;
+    let header_click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: amount_x,
+        row: body.y,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    app.handle_mouse_event(header_click, 40);
+    let asc_sql = drive_one(&mut app, 45);
+    assert!(asc_sql.contains(r#"ORDER BY "amount" ASC"#), "{asc_sql}");
+    assert_eq!(app.grid.selected_col, 2);
+    let asc_screen = render_text(&mut app, 130, 32);
+    assert!(asc_screen.contains("▲"), "{asc_screen}");
+
+    // Click same header again -> DESC (`▼`).
+    app.handle_mouse_event(header_click, 50);
+    let desc_sql = drive_one(&mut app, 55);
+    assert!(desc_sql.contains(r#"ORDER BY "amount" DESC"#), "{desc_sql}");
+    let desc_screen = render_text(&mut app, 130, 32);
+    assert!(desc_screen.contains("▼"), "{desc_screen}");
+
+    // Keyboard `s` on still-selected `amount` column -> unsorted.
+    app.handle_key(key(KeyCode::Char('s')), 60);
+    let unsorted_sql = drive_one(&mut app, 65);
+    assert!(
+        !unsorted_sql.contains(r#"ORDER BY "amount""#),
+        "{unsorted_sql}"
+    );
+
+    // Undo brings back DESC.
+    app.handle_key(key(KeyCode::Char('u')), 70);
+    let undone_sql = drive_one(&mut app, 75);
+    assert!(
+        undone_sql.contains(r#"ORDER BY "amount" DESC"#),
+        "{undone_sql}"
+    );
+    // Undo twice more returns to 0 steps.
+    app.handle_key(key(KeyCode::Backspace), 80);
+    let _ = drive_one(&mut app, 85);
+    app.handle_key(key(KeyCode::Char('u')), 90);
+    let _ = drive_one(&mut app, 95);
+    assert_eq!(app.explore.step_count(), 0);
+
+    // 2. Quick exact-match `=` on `region` = 'US' filters to 2 rows.
+    app.grid.selected_row = 0;
+    app.grid.selected_col = 1;
+    app.handle_key(key(KeyCode::Char('=')), 100);
+    let eq_sql = drive_one(&mut app, 105);
+    assert!(eq_sql.contains(r#"WHERE "region" = 'US'"#), "{eq_sql}");
+    assert_eq!(app.grid.total_rows, 2);
+
+    // 3. `f` opens ColumnFilter pre-populated with selected cell, Tab switches to `!=`, Enter
+    //    applies.
+    app.grid.selected_row = 0;
+    app.grid.selected_col = 2; // amount = 30
+    app.handle_key(key(KeyCode::Char('f')), 110);
+    assert!(matches!(app.modal, Some(Modal::ColumnFilter { .. })));
+    let filter_screen = render_text(&mut app, 130, 32);
+    assert!(
+        filter_screen.contains("FILTER COLUMN · amount"),
+        "{filter_screen}"
+    );
+    assert!(filter_screen.contains("30"), "{filter_screen}");
+    app.handle_key(key(KeyCode::Tab), 112); // op -> `!=`
+    app.handle_key(key(KeyCode::Enter), 115);
+    let filtered_sql = drive_one(&mut app, 120);
+    assert!(
+        filtered_sql.contains(r#""region" = 'US' AND "amount" != 30"#),
+        "{filtered_sql}"
+    );
+    assert_eq!(app.grid.total_rows, 1);
+
+    // Undo both filters back to all 4 rows.
+    app.handle_key(key(KeyCode::Char('u')), 125);
+    let _ = drive_one(&mut app, 126);
+    app.handle_key(key(KeyCode::Char('u')), 127);
+    let _ = drive_one(&mut app, 128);
+    assert_eq!(app.grid.total_rows, 4);
+
+    // 4. `n` cycles IS NOT NULL -> IS NULL -> cleared on `region`.
+    app.grid.selected_col = 1;
+    app.handle_key(key(KeyCode::Char('n')), 130);
+    let not_null_sql = drive_one(&mut app, 132);
+    assert!(
+        not_null_sql.contains(r#""region" IS NOT NULL"#),
+        "{not_null_sql}"
+    );
+    assert_eq!(app.grid.total_rows, 3);
+
+    app.handle_key(key(KeyCode::Char('n')), 134);
+    let is_null_sql = drive_one(&mut app, 136);
+    assert!(is_null_sql.contains(r#""region" IS NULL"#), "{is_null_sql}");
+    assert_eq!(app.grid.total_rows, 1);
+
+    app.handle_key(key(KeyCode::Char('n')), 138);
+    let cleared_sql = drive_one(&mut app, 140);
+    assert!(
+        !cleared_sql.contains("IS NULL") && !cleared_sql.contains("IS NOT NULL"),
+        "{cleared_sql}"
+    );
+    assert_eq!(app.grid.total_rows, 4);
+
+    // 5. `g` Group By & Count / Top-K on `region`.
+    app.handle_key(key(KeyCode::Char('g')), 150);
+    let group_sql = drive_one(&mut app, 155);
+    assert!(
+        group_sql.contains(r#"SELECT "region", COUNT(*) AS count FROM ("#)
+            && group_sql.contains("GROUP BY 1 ORDER BY 2 DESC LIMIT 50"),
+        "{group_sql}"
+    );
+    assert_eq!(app.grid.total_rows, 3); // US, EU, NULL
+
+    // 6. `S` wraps with SUMMARIZE (...); filter/sort refused while summarized; `u` restores group.
+    app.handle_key(key(KeyCode::Char('S')), 160);
+    let sum_sql = drive_one(&mut app, 165);
+    assert!(sum_sql.starts_with("SUMMARIZE ("), "{sum_sql}");
+    app.handle_key(key(KeyCode::Char('s')), 166);
+    assert!(app.drain_requests().is_empty());
+    app.handle_key(key(KeyCode::Char('u')), 170);
+    let back_to_group = drive_one(&mut app, 175);
+    assert_eq!(back_to_group, group_sql);
+
+    // 7. `e` closes Inspector, loads exact generated SQL into editor, focuses Prompt.
+    app.handle_key(key(KeyCode::Char('e')), 180);
+    assert!(app.modal.is_none());
+    assert_eq!(app.focus, FocusPane::Prompt);
+    assert_eq!(app.editor.text(), group_sql);
+
+    // 8. Rollback on backend error preserves explore pipeline cleanly.
+    app.handle_key(ctrl('o'), 190);
+    let before_steps = app.explore.step_count();
+    app.handle_key(key(KeyCode::Char('f')), 191);
+    app.handle_key(ctrl('u'), 192);
+    app.handle_paste("not_a_number");
+    app.handle_key(key(KeyCode::Enter), 193);
+    assert_eq!(app.drain_requests().len(), 1);
+    app.handle_backend_event(
+        BackendEvent::Error {
+            message: "type mismatch".to_owned(),
+            interrupted: false,
+        },
+        195,
+    );
+    assert_eq!(app.explore.step_count(), before_steps);
+}
+
+#[test]
+fn tui_ai_prompt_hook_handles_unset_env_and_never_auto_executes() {
+    use api::repl::lexer::is_complete;
+
+    // Lexer recognizes single-line `? <prompt>` and bare `?` as complete.
+    assert!(is_complete("? top 5 orders"));
+    assert!(is_complete("?"));
+    assert!(is_complete("  ? count rows  "));
+    assert!(!is_complete("SELECT ?"));
+    assert!(!is_complete("?no_space"));
+    assert!(!is_complete("? line1\nline2"));
+
+    // 1. Unset GOOSE_AI_CMD prints concise setup hint with zero error and zero backend requests.
+    let unset_ctx = goose_ir::GlobalContext::isolated().build();
+    {
+        let _guard = unset_ctx.enter();
+        let (mut app, _) = sample_app();
+        let _ = app.take_pending_scrollback(120);
+        app.editor.set_text("? top 5 nations");
+        app.handle_key(key(KeyCode::Enter), 10);
+        assert!(app.drain_requests().is_empty());
+        assert_eq!(app.status, StatusKind::Ready);
+        let output: String = app
+            .take_pending_scrollback(120)
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(output.contains("GOOSE_AI_CMD"), "{output}");
+    }
+
+    // 2. Configured GOOSE_AI_CMD dispatches GenerateSql; SqlGenerated ONLY populates editor.
+    let set_ctx = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_AI_CMD", "mock-ai-helper")
+        .build();
+    {
+        let _guard = set_ctx.enter();
+        let (mut app, _) = sample_app();
+        app.editor.set_text("? count nations");
+        app.handle_key(key(KeyCode::Enter), 20);
+        assert!(app.editor.is_empty());
+        assert_eq!(app.status, StatusKind::Running);
+        let reqs = app.drain_requests();
+        assert_eq!(reqs.len(), 1);
+        match &reqs[0] {
+            BackendRequest::GenerateSql {
+                prompt,
+                catalog,
+                snapshot,
+            } => {
+                assert_eq!(prompt, "count nations");
+                assert_eq!(catalog, "default");
+                assert!(!snapshot.tables.is_empty());
+            }
+            other => panic!("expected GenerateSql request, got {other:?}"),
+        }
+
+        // Deliver generated SQL -> ONLY populates editor; NEVER dispatches Execute!
+        app.handle_backend_event(
+            BackendEvent::SqlGenerated {
+                sql: "SELECT COUNT(*) FROM sample.tpch.nation;".to_owned(),
+            },
+            30,
+        );
+        assert_eq!(app.status, StatusKind::Ready);
+        assert_eq!(app.focus, FocusPane::Prompt);
+        assert_eq!(
+            app.editor.text(),
+            "SELECT COUNT(*) FROM sample.tpch.nation;"
+        );
+        assert!(
+            app.drain_requests().is_empty(),
+            "AI hook must NEVER auto-execute generated SQL"
+        );
+    }
 }

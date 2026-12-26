@@ -15,9 +15,13 @@
 //! Converged meta-command execution, `.read` script queue, and SQL submission for the TUI.
 
 use super::BackendRequest;
+use super::FocusPane;
+use super::InspectorTab;
+use super::Modal;
 use super::ScriptQueueItem;
 use super::StatusKind;
 use super::WorkbenchApp;
+use crate::output::GridCellKind;
 use crate::repl::MAX_READ_DEPTH;
 use crate::repl::MetaPlan;
 use crate::repl::ScriptEntry;
@@ -26,6 +30,10 @@ use crate::repl::read_script;
 use crate::repl::registry;
 use crate::repl::registry::CommandId;
 use crate::repl::split_script_entries;
+use crate::tui::ai;
+use crate::tui::explore::DEFAULT_GROUP_COUNT_LIMIT;
+use crate::tui::explore::FILTER_OPS;
+use crate::tui::explore::FilterOp;
 use crate::tui::theme::ThemeKind;
 use crate::tui::transcript::TurnBody;
 
@@ -49,11 +57,41 @@ impl WorkbenchApp {
         }
         let submitted = trimmed.to_owned();
         self.editor.clear();
+        if let Some(prompt) = ai::parse_ai_prompt(&submitted) {
+            self.handle_ai_prompt(&submitted, prompt, now_ns);
+            return;
+        }
         if is_meta {
             self.handle_meta_command(&submitted, now_ns);
             return;
         }
         self.dispatch_sql(&submitted, None, plan_only, now_ns);
+    }
+
+    fn handle_ai_prompt(&mut self, submitted: &str, prompt: &str, now_ns: u64) {
+        if prompt.is_empty() {
+            self.transcript.push_completed(
+                submitted.to_owned(),
+                TurnBody::Message(ai::usage_or_setup_hint()),
+            );
+            self.status = StatusKind::Ready;
+            self.status_detail = "Ready".to_owned();
+            return;
+        }
+        if ai::configured_ai_cmd().is_none() {
+            self.transcript
+                .push_completed(submitted.to_owned(), TurnBody::Message(ai::setup_hint()));
+            self.status = StatusKind::Ready;
+            self.status_detail = "Set GOOSE_AI_CMD to enable ? prompts".to_owned();
+            return;
+        }
+        self.transcript.push_running(submitted.to_owned());
+        self.start_running(now_ns, "Generating SQL…");
+        self.pending_requests.push(BackendRequest::GenerateSql {
+            prompt: prompt.to_owned(),
+            catalog: ai::active_catalog_from_label(&self.connection_label),
+            snapshot: self.catalog_snapshot.clone(),
+        });
     }
 
     fn push_meta_error(&mut self, text: &str, message: impl Into<String>) {
@@ -287,5 +325,184 @@ impl WorkbenchApp {
         self.status_detail = detail.to_owned();
         self.run_started_ns = Some(now_ns);
         self.live.start();
+    }
+
+    fn ensure_explorable_stage(&mut self, allow_when_summarized: bool) -> bool {
+        if self.has_inflight_request() {
+            self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
+            return false;
+        }
+        if !self.explore.is_explorable() {
+            self.status_detail = "Explore requires a SELECT/FROM/WITH/VALUES query".to_owned();
+            return false;
+        }
+        if !allow_when_summarized && self.explore.is_summarized() {
+            self.status_detail = "Press u/Backspace to leave SUMMARIZE first".to_owned();
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn open_column_filter_modal(&mut self) -> bool {
+        if !self.ensure_explorable_stage(false) {
+            return false;
+        }
+        let Some(col) = self.grid.selected_column().cloned() else {
+            return false;
+        };
+        let (kind, value) = match self.grid.selected_cell() {
+            Some((_, cell, _, _)) if cell.kind != GridCellKind::Null => {
+                (cell.kind, cell.text.clone())
+            }
+            _ => (
+                if col.numeric {
+                    GridCellKind::Number
+                } else {
+                    GridCellKind::Text
+                },
+                String::new(),
+            ),
+        };
+        self.modal = Some(Modal::ColumnFilter {
+            column: col.name,
+            kind,
+            op_idx: 0,
+            value,
+            error: None,
+        });
+        true
+    }
+
+    pub(super) fn apply_column_filter(
+        &mut self,
+        column: String,
+        kind: GridCellKind,
+        op_idx: usize,
+        value: String,
+        now_ns: u64,
+    ) -> Result<(), String> {
+        let op = FILTER_OPS[op_idx % FILTER_OPS.len()];
+        if op == FilterOp::Contains && value.is_empty() {
+            return Err("Filter text cannot be empty for ILIKE".to_owned());
+        }
+        if kind == GridCellKind::Number && op != FilterOp::Contains && value.trim().is_empty() {
+            return Err("Numeric filter value cannot be empty".to_owned());
+        }
+        if !self.ensure_explorable_stage(false) {
+            return Err(self.status_detail.clone());
+        }
+        let prev = self.explore.clone();
+        self.explore.push_filter(&column, op, &value, kind);
+        self.dispatch_explore_step(prev, now_ns);
+        Ok(())
+    }
+
+    pub(super) fn explore_quick_match(&mut self, now_ns: u64) {
+        if !self.ensure_explorable_stage(false) {
+            return;
+        }
+        let Some((col, cell, _, _)) = self.grid.selected_cell() else {
+            return;
+        };
+        let col_name = col.name.clone();
+        let value = cell.text.clone();
+        let kind = cell.kind;
+        let prev = self.explore.clone();
+        self.explore
+            .push_filter(&col_name, FilterOp::Eq, &value, kind);
+        self.dispatch_explore_step(prev, now_ns);
+    }
+
+    pub(super) fn explore_cycle_sort(&mut self, col_idx: usize, now_ns: u64) {
+        if !self.ensure_explorable_stage(false) {
+            return;
+        }
+        let Some(col) = self.grid.columns.get(col_idx) else {
+            return;
+        };
+        let col_name = col.name.clone();
+        self.grid.selected_col = col_idx;
+        let prev = self.explore.clone();
+        self.explore.cycle_sort(&col_name);
+        self.dispatch_explore_step(prev, now_ns);
+    }
+
+    pub(super) fn explore_group_count(&mut self, now_ns: u64) {
+        if !self.ensure_explorable_stage(false) {
+            return;
+        }
+        let Some(col_name) = self.grid.selected_column_name().map(str::to_owned) else {
+            return;
+        };
+        let prev = self.explore.clone();
+        self.explore
+            .push_group_count(&col_name, DEFAULT_GROUP_COUNT_LIMIT);
+        self.dispatch_explore_step(prev, now_ns);
+    }
+
+    pub(super) fn explore_cycle_nulls(&mut self, now_ns: u64) {
+        if !self.ensure_explorable_stage(false) {
+            return;
+        }
+        let Some(col_name) = self.grid.selected_column_name().map(str::to_owned) else {
+            return;
+        };
+        let prev = self.explore.clone();
+        self.explore.cycle_null_filter(&col_name);
+        self.dispatch_explore_step(prev, now_ns);
+    }
+
+    pub(super) fn explore_toggle_summarize(&mut self, now_ns: u64) {
+        if !self.ensure_explorable_stage(true) {
+            return;
+        }
+        let prev = self.explore.clone();
+        self.explore.toggle_summarize();
+        self.dispatch_explore_step(prev, now_ns);
+    }
+
+    pub(super) fn explore_undo(&mut self, now_ns: u64) {
+        if self.has_inflight_request() {
+            self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
+            return;
+        }
+        let prev = self.explore.clone();
+        if !self.explore.undo() {
+            self.status_detail = "Nothing to undo".to_owned();
+            return;
+        }
+        self.dispatch_explore_step(prev, now_ns);
+    }
+
+    pub(super) fn explore_edit_sql(&mut self) {
+        let sql = self
+            .explore
+            .compile_sql()
+            .filter(|_| !self.explore.steps.is_empty())
+            .unwrap_or_else(|| self.last_sql.clone());
+        self.modal = None;
+        if !sql.is_empty() {
+            self.editor.set_text(&sql);
+        }
+        self.focus = FocusPane::Prompt;
+        self.status_detail = "Loaded SQL into editor".to_owned();
+    }
+
+    fn dispatch_explore_step(
+        &mut self,
+        rollback: crate::tui::explore::ExplorePipeline,
+        now_ns: u64,
+    ) {
+        let Some(sql) = self.explore.compile_sql() else {
+            self.explore = rollback;
+            self.status_detail = "Could not compile explore SQL".to_owned();
+            return;
+        };
+        self.explore_rollback = Some(rollback);
+        self.pending_explore_dispatch = true;
+        self.modal = Some(Modal::Inspector {
+            tab: InspectorTab::Results,
+        });
+        self.dispatch_sql(&sql, None, false, now_ns);
     }
 }

@@ -14,9 +14,11 @@
 
 //! Terminal REPL workbench with default inline scrollback viewport and on-demand overlays.
 
+pub(crate) mod ai;
 pub(crate) mod app;
 pub(crate) mod catalog;
 pub(crate) mod editor;
+pub(crate) mod explore;
 pub(crate) mod grid;
 pub(crate) mod inline_table;
 pub(crate) mod modals;
@@ -27,6 +29,7 @@ pub(crate) mod transcript;
 
 use std::io;
 use std::io::Stdout;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
@@ -551,10 +554,40 @@ fn now_ns() -> u64 {
     goose_ir::GlobalContext::current().monotonic_ns()
 }
 
+/// Initial interaction mode when entering the terminal workbench.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TuiStartupMode {
+    /// Standard prompt-first REPL workbench.
+    #[default]
+    Prompt,
+    /// Auto-preview a single bare data file and open `Modal::Inspector { tab: Results }` on
+    /// arrival.
+    #[cfg_attr(
+        not(feature = "test-utils"),
+        expect(dead_code, reason = "wired by UX-2 bare-file ExploreTarget follow-up")
+    )]
+    ExploreFile { path: PathBuf, preview_sql: String },
+    /// Focus the Catalog sidebar on discovered local data files when launching on a bare directory.
+    #[cfg_attr(
+        not(feature = "test-utils"),
+        expect(dead_code, reason = "wired by UX-2 bare-dir ExploreTarget follow-up")
+    )]
+    ExploreDir,
+}
+
 pub(crate) fn run(
     driver: &mut dyn WorkbenchDriver,
     connection_origin: &str,
     settings: ReplSettings,
+) -> exn::Result<(), CliError> {
+    run_with_startup(driver, connection_origin, settings, TuiStartupMode::Prompt)
+}
+
+pub(crate) fn run_with_startup(
+    driver: &mut dyn WorkbenchDriver,
+    connection_origin: &str,
+    settings: ReplSettings,
+    startup: TuiStartupMode,
 ) -> exn::Result<(), CliError> {
     let initial_label = driver.label();
     let initial_catalogs = driver.catalogs();
@@ -577,6 +610,10 @@ pub(crate) fn run(
         cwd.as_deref(),
         detected_theme,
     );
+    app.apply_startup_mode(startup, now_ns());
+    for req in app.drain_requests() {
+        driver.dispatch(req);
+    }
     let mut last_progress_ns = 0u64;
 
     let run_result: exn::Result<(), CliError> = 'main: loop {
@@ -689,7 +726,7 @@ pub(crate) fn run(
                     app.handle_key(key, now_ns());
                 }
                 Ok(Event::Mouse(mouse)) => {
-                    app.handle_mouse(mouse);
+                    app.handle_mouse(mouse, now_ns());
                 }
                 Ok(Event::Paste(text)) => {
                     app.handle_paste(&text);

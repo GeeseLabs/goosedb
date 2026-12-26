@@ -31,6 +31,8 @@ use super::WorkbenchApp;
 use crate::repl::ident::expand_path;
 use crate::repl::lexer::is_complete;
 use crate::tui::catalog::CatalogAction;
+use crate::tui::explore::FILTER_OPS;
+use crate::tui::grid::GridClick;
 use crate::tui::modals::replace_extension;
 
 impl WorkbenchApp {
@@ -43,6 +45,10 @@ impl WorkbenchApp {
             }
             Some(Modal::Export { path, error, .. }) => {
                 path.push_str(&text.replace(['\r', '\n'], ""));
+                *error = None;
+            }
+            Some(Modal::ColumnFilter { value, error, .. }) => {
+                value.push_str(&text.replace(['\r', '\n'], " "));
                 *error = None;
             }
             Some(_) => {}
@@ -75,6 +81,7 @@ impl WorkbenchApp {
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
             if self.is_running() {
                 self.cancel_requested = true;
+                self.auto_open_inspector = false;
                 self.status_detail = "Cancelling…".to_owned();
                 self.last_interrupt_empty = false;
                 return;
@@ -105,7 +112,7 @@ impl WorkbenchApp {
         self.last_interrupt_empty = false;
 
         if self.modal.is_some() {
-            self.handle_modal_key(key);
+            self.handle_modal_key(key, now_ns);
             return;
         }
 
@@ -204,9 +211,10 @@ impl WorkbenchApp {
         }
     }
 
-    pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent) {
+    pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent, now_ns: u64) {
         let col = mouse.column;
         let row = mouse.row;
+        let mut header_sort_col: Option<usize> = None;
         match &mut self.modal {
             Some(Modal::CellInspector { scroll }) => {
                 match mouse.kind {
@@ -237,7 +245,11 @@ impl WorkbenchApp {
                                 usize::from(row.saturating_sub(self.hitbox.inspector_body.y));
                             let show_types = self.session.settings.render.show_types
                                 && self.hitbox.inspector_body.height >= 6;
-                            self.grid.click_at(rel_x, rel_y, show_types);
+                            if let GridClick::Header(col_idx) =
+                                self.grid.click_at(rel_x, rel_y, show_types)
+                            {
+                                header_sort_col = Some(col_idx);
+                            }
                         }
                     }
                     MouseEventKind::ScrollUp => match tab {
@@ -251,6 +263,9 @@ impl WorkbenchApp {
                         InspectorTab::Profile => self.profile.scroll_down(3),
                     },
                     _ => {}
+                }
+                if let Some(col_idx) = header_sort_col {
+                    self.explore_cycle_sort(col_idx, now_ns);
                 }
                 return;
             }
@@ -314,7 +329,7 @@ impl WorkbenchApp {
         });
     }
 
-    fn handle_modal_key(&mut self, key: KeyEvent) {
+    fn handle_modal_key(&mut self, key: KeyEvent, now_ns: u64) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Some(mut modal) = self.modal.take() else {
             return;
@@ -348,6 +363,10 @@ impl WorkbenchApp {
                     true
                 }
                 KeyCode::Char('e') if !ctrl => {
+                    self.explore_edit_sql();
+                    return;
+                }
+                KeyCode::Char('x') if !ctrl => {
                     self.open_export_modal();
                     return;
                 }
@@ -364,10 +383,24 @@ impl WorkbenchApp {
                             KeyCode::Right | KeyCode::Char('l') => self.grid.move_right(),
                             KeyCode::PageUp => self.grid.move_up(15),
                             KeyCode::PageDown => self.grid.move_down(15),
-                            KeyCode::Char('g') => self.grid.jump_top(),
-                            KeyCode::Char('G') => self.grid.jump_bottom(),
-                            KeyCode::Home | KeyCode::Char('0') => self.grid.jump_first_col(),
-                            KeyCode::End | KeyCode::Char('$') => self.grid.jump_last_col(),
+                            KeyCode::Char('t') | KeyCode::Home => self.grid.jump_top(),
+                            KeyCode::Char('G') | KeyCode::End => self.grid.jump_bottom(),
+                            KeyCode::Char('0') => self.grid.jump_first_col(),
+                            KeyCode::Char('$') => self.grid.jump_last_col(),
+                            KeyCode::Char('f') if !ctrl => {
+                                if self.open_column_filter_modal() {
+                                    return;
+                                }
+                            }
+                            KeyCode::Char('=') if !ctrl => self.explore_quick_match(now_ns),
+                            KeyCode::Char('s') if !ctrl => {
+                                self.explore_cycle_sort(self.grid.selected_col, now_ns);
+                            }
+                            KeyCode::Char('g') if !ctrl => self.explore_group_count(now_ns),
+                            KeyCode::Char('n') if !ctrl => self.explore_cycle_nulls(now_ns),
+                            KeyCode::Char('S') if !ctrl => self.explore_toggle_summarize(now_ns),
+                            KeyCode::Char('u') if !ctrl => self.explore_undo(now_ns),
+                            KeyCode::Backspace => self.explore_undo(now_ns),
                             KeyCode::Enter | KeyCode::Char(' ')
                                 if self.grid.selected_cell().is_some() =>
                             {
@@ -383,7 +416,9 @@ impl WorkbenchApp {
                             KeyCode::Right | KeyCode::Char('l') => self.plan.scroll_right(4),
                             KeyCode::PageUp => self.plan.scroll_up(15),
                             KeyCode::PageDown => self.plan.scroll_down(15),
-                            KeyCode::Char('g') => self.plan.scroll_y = 0,
+                            KeyCode::Char('g') | KeyCode::Char('t') | KeyCode::Home => {
+                                self.plan.scroll_y = 0
+                            }
                             _ => {}
                         },
                         InspectorTab::Profile => match key.code {
@@ -391,7 +426,9 @@ impl WorkbenchApp {
                             KeyCode::Down | KeyCode::Char('j') => self.profile.scroll_down(1),
                             KeyCode::PageUp => self.profile.scroll_up(15),
                             KeyCode::PageDown => self.profile.scroll_down(15),
-                            KeyCode::Char('g') => self.profile.scroll = 0,
+                            KeyCode::Char('g') | KeyCode::Char('t') | KeyCode::Home => {
+                                self.profile.scroll = 0
+                            }
                             _ => {}
                         },
                     }
@@ -511,6 +548,61 @@ impl WorkbenchApp {
                 }
                 KeyCode::Char(ch) if !ctrl => {
                     path.push(ch);
+                    *error = None;
+                    true
+                }
+                _ => true,
+            },
+            Modal::ColumnFilter {
+                column,
+                kind,
+                op_idx,
+                value,
+                error,
+            } => match key.code {
+                KeyCode::Esc => {
+                    self.modal = Some(Modal::Inspector {
+                        tab: InspectorTab::Results,
+                    });
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Right => {
+                    *op_idx = (*op_idx + 1) % FILTER_OPS.len();
+                    *error = None;
+                    true
+                }
+                KeyCode::BackTab | KeyCode::Left => {
+                    *op_idx = (*op_idx + FILTER_OPS.len() - 1) % FILTER_OPS.len();
+                    *error = None;
+                    true
+                }
+                KeyCode::Char('u') if ctrl => {
+                    value.clear();
+                    *error = None;
+                    true
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                    *error = None;
+                    true
+                }
+                KeyCode::Enter => {
+                    match self.apply_column_filter(
+                        column.clone(),
+                        *kind,
+                        *op_idx,
+                        value.clone(),
+                        now_ns,
+                    ) {
+                        Ok(()) => return,
+                        Err(msg) => {
+                            *error = Some(msg);
+                            true
+                        }
+                    }
+                }
+                KeyCode::Char(ch) if !ctrl => {
+                    value.push(ch);
                     *error = None;
                     true
                 }

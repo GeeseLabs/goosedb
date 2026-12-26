@@ -43,8 +43,17 @@ use crate::output::GridCellKind;
 use crate::output::GridColumn;
 use crate::output::QueryOutput;
 use crate::output::RenderOptions;
+use crate::tui::explore::SortDir;
 use crate::tui::theme::Theme;
 use crate::tui::theme::truncate_ellipsis;
+
+/// Hit-test outcome when clicking inside [`ResultGrid`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GridClick {
+    None,
+    Cell,
+    Header(usize),
+}
 
 /// Maximum rows materialized into the interactive grid (export still writes all rows).
 const MAX_GRID_ROWS: usize = 50_000;
@@ -55,7 +64,7 @@ const MAX_COL_WIDTH: usize = 36;
 pub struct ResultGrid {
     pub(crate) columns: Vec<GridColumn>,
     rows: Vec<Vec<GridCell>>,
-    pub(crate) total_rows: usize,
+    pub total_rows: usize,
     wall_ms: f64,
     bytes_scanned: u64,
     pruned_row_groups: u64,
@@ -64,6 +73,7 @@ pub struct ResultGrid {
     scroll_row: usize,
     scroll_col: usize,
     col_widths: Vec<usize>,
+    last_visible_cols: Vec<(usize, usize)>,
     raw_output: Option<Arc<QueryOutput>>,
 }
 
@@ -87,6 +97,7 @@ impl ResultGrid {
             scroll_row: 0,
             scroll_col: 0,
             col_widths: Vec::new(),
+            last_visible_cols: Vec::new(),
             raw_output: None,
         }
     }
@@ -111,6 +122,7 @@ impl ResultGrid {
             scroll_row: 0,
             scroll_col: 0,
             col_widths,
+            last_visible_cols: Vec::new(),
             raw_output: Some(output),
         }
     }
@@ -165,6 +177,23 @@ impl ResultGrid {
         Some((col, cell, self.selected_row, self.selected_col))
     }
 
+    pub(crate) fn selected_column(&self) -> Option<&GridColumn> {
+        self.columns.get(self.selected_col)
+    }
+
+    pub(crate) fn selected_column_name(&self) -> Option<&str> {
+        self.selected_column().map(|c| c.name.as_str())
+    }
+
+    pub(crate) fn select_column_by_name(&mut self, name: &str) -> bool {
+        if let Some(idx) = self.columns.iter().position(|c| c.name == name) {
+            self.selected_col = idx;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn move_up(&mut self, n: usize) {
         self.selected_row = self.selected_row.saturating_sub(n);
     }
@@ -205,28 +234,62 @@ impl ResultGrid {
         }
     }
 
-    pub(crate) fn click_at(&mut self, rel_x: usize, rel_y: usize, show_types: bool) {
+    pub(crate) fn click_at(&mut self, rel_x: usize, rel_y: usize, show_types: bool) -> GridClick {
+        if self.columns.is_empty() {
+            return GridClick::None;
+        }
         let header_lines = if show_types { 3 } else { 2 };
-        if rel_y < header_lines || self.rows.is_empty() || self.columns.is_empty() {
-            return;
+        let is_header = rel_y == 0 || (show_types && rel_y == 1);
+        let col_hit = self.column_at_x(rel_x);
+        if is_header {
+            if let Some(col_idx) = col_hit {
+                self.selected_col = col_idx;
+                return GridClick::Header(col_idx);
+            }
+            return GridClick::None;
+        }
+        if rel_y < header_lines || self.rows.is_empty() {
+            return GridClick::None;
         }
         let target_row = self.scroll_row + (rel_y - header_lines);
         if target_row < self.rows.len() {
             self.selected_row = target_row;
         }
-        let gutter = self.gutter_width();
-        if rel_x <= gutter {
-            return;
+        if let Some(col_idx) = col_hit {
+            self.selected_col = col_idx;
         }
-        let mut cursor_x = gutter + 3; // " │ "
-        for col_idx in self.scroll_col..self.columns.len() {
-            let w = self.col_widths[col_idx];
+        GridClick::Cell
+    }
+
+    fn column_at_x(&self, rel_x: usize) -> Option<usize> {
+        let gutter = self.gutter_width();
+        let start_x = gutter + 3; // " {:>gutter$} │"
+        if rel_x < start_x {
+            return None;
+        }
+        let mut cursor_x = start_x;
+        if !self.last_visible_cols.is_empty() {
+            for &(col_idx, w) in &self.last_visible_cols {
+                if rel_x < cursor_x + w + 3 {
+                    return Some(col_idx);
+                }
+                cursor_x += w + 3;
+            }
+            return None;
+        }
+        for (col_idx, &w) in self
+            .col_widths
+            .iter()
+            .enumerate()
+            .take(self.columns.len())
+            .skip(self.scroll_col)
+        {
             if rel_x < cursor_x + w + 3 {
-                self.selected_col = col_idx;
-                break;
+                return Some(col_idx);
             }
             cursor_x += w + 3;
         }
+        None
     }
 
     fn gutter_width(&self) -> usize {
@@ -240,6 +303,7 @@ impl ResultGrid {
         theme: Theme,
         focused: bool,
         show_types: bool,
+        active_sort: Option<(&str, SortDir)>,
     ) {
         if area.width == 0 || area.height == 0 {
             return;
@@ -315,6 +379,7 @@ impl ResultGrid {
                 break;
             }
         }
+        self.last_visible_cols = visible_cols.clone();
 
         let has_left = self.scroll_col > 0;
         let has_right = visible_cols
@@ -351,6 +416,8 @@ impl ResultGrid {
                 h_spans.push(Span::styled("│", sep_style.bg(theme.surface)));
             }
             let col = &self.columns[col_idx];
+            let sort_glyph =
+                active_sort.and_then(|(s_col, dir)| (s_col == col.name).then_some(dir.glyph()));
             let style = if focused && col_idx == self.selected_col {
                 if theme.is_mono() {
                     Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -360,10 +427,23 @@ impl ResultGrid {
                         .bg(theme.surface)
                         .add_modifier(Modifier::BOLD)
                 }
+            } else if sort_glyph.is_some() && !theme.is_mono() {
+                Style::default()
+                    .fg(theme.brand_orange)
+                    .bg(theme.surface)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 header_style
             };
-            let cell_str = pad_cell(&col.name, width, col.numeric);
+            let header_label = match sort_glyph {
+                Some(glyph) if width >= 3 => {
+                    let name_part = truncate_ellipsis(&col.name, width.saturating_sub(2));
+                    format!("{name_part} {glyph}")
+                }
+                Some(glyph) => glyph.to_owned(),
+                None => col.name.clone(),
+            };
+            let cell_str = pad_cell(&header_label, width, col.numeric);
             h_spans.push(Span::styled(format!(" {cell_str} "), style));
         }
         if has_right {
@@ -577,8 +657,7 @@ fn compute_col_widths(
     let mut widths: Vec<usize> = columns
         .iter()
         .map(|c| {
-            c.name
-                .width()
+            (c.name.width() + 2)
                 .max(c.type_label.width())
                 .clamp(MIN_COL_WIDTH, cap)
         })

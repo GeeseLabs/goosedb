@@ -18,6 +18,7 @@ mod commands;
 mod input;
 mod render;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,14 +26,18 @@ use goose_dataframe::ExecutionProgressSnapshot;
 use ratatui::layout::Rect;
 
 use crate::cli::OutputFormat;
+use crate::output::GridCellKind;
 use crate::output::QueryOutput;
 use crate::repl::CatalogSnapshot;
 use crate::repl::ReplSettings;
 use crate::repl::Session;
 use crate::repl::history;
 use crate::repl::history::ReplHistory;
+use crate::tui::TuiStartupMode;
+use crate::tui::catalog::CatalogAction;
 use crate::tui::catalog::CatalogExplorer;
 use crate::tui::editor::SqlEditor;
+use crate::tui::explore::ExplorePipeline;
 use crate::tui::grid::ResultGrid;
 use crate::tui::inline_table::InlineTable;
 use crate::tui::plan::PlanView;
@@ -94,6 +99,11 @@ pub enum BackendRequest {
         args: String,
     },
     RefreshCatalog,
+    GenerateSql {
+        prompt: String,
+        catalog: String,
+        snapshot: CatalogSnapshot,
+    },
 }
 
 pub enum BackendEvent {
@@ -126,6 +136,9 @@ pub enum BackendEvent {
         connection_label: String,
         catalogs: Vec<String>,
     },
+    SqlGenerated {
+        sql: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +165,13 @@ pub enum Modal {
     Export {
         path: String,
         format_idx: usize,
+        error: Option<String>,
+    },
+    ColumnFilter {
+        column: String,
+        kind: GridCellKind,
+        op_idx: usize,
+        value: String,
         error: Option<String>,
     },
 }
@@ -189,7 +209,12 @@ pub struct WorkbenchApp {
     pub history: ReplHistory,
     pub theme_kind: ThemeKind,
     pub(super) detected_theme: ThemeKind,
-    pub(crate) last_sql: String,
+    pub last_sql: String,
+    pub explore: ExplorePipeline,
+    pub(super) explore_rollback: Option<ExplorePipeline>,
+    pub(super) pending_explore_dispatch: bool,
+    pub(super) auto_open_inspector: bool,
+    pub(super) cwd: Option<PathBuf>,
     pub should_quit: bool,
     first_error: Option<exn::Exn<crate::error::CliError>>,
     pub(super) pending_requests: Vec<BackendRequest>,
@@ -278,6 +303,11 @@ impl WorkbenchApp {
             theme_kind,
             detected_theme: theme_kind,
             last_sql: String::new(),
+            explore: ExplorePipeline::default(),
+            explore_rollback: None,
+            pending_explore_dispatch: false,
+            auto_open_inspector: false,
+            cwd: cwd.map(std::path::Path::to_path_buf),
             should_quit: false,
             first_error: None,
             pending_requests: Vec::new(),
@@ -289,6 +319,58 @@ impl WorkbenchApp {
             run_started_ns: None,
             last_interrupt_empty: false,
             hitbox: LayoutHitbox::default(),
+        }
+    }
+
+    pub(crate) fn apply_startup_mode(&mut self, mode: TuiStartupMode, now_ns: u64) {
+        match mode {
+            TuiStartupMode::Prompt => {}
+            TuiStartupMode::ExploreFile { path, preview_sql } => {
+                self.auto_open_inspector = true;
+                let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                self.dispatch_sql(&preview_sql, None, false, now_ns);
+                self.status_detail = format!("Loading {file_name}…");
+            }
+            TuiStartupMode::ExploreDir => {
+                let Some(dir) = self.cwd.as_deref() else {
+                    return;
+                };
+                let scan = goose_control::scan_local_data_files(dir);
+                if scan.files.is_empty() {
+                    return;
+                }
+                self.catalog.visible = true;
+                self.focus = FocusPane::Catalog;
+                self.focus_first_local_file();
+                self.status_detail = format!(
+                    "{} local data {} · Enter to preview",
+                    scan.files.len(),
+                    if scan.files.len() == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    }
+                );
+            }
+        }
+    }
+
+    fn focus_first_local_file(&mut self) {
+        self.catalog.selected = 0;
+        self.catalog.scroll = 0;
+        loop {
+            if matches!(
+                self.catalog.insert_selected(),
+                Some(CatalogAction::InsertText(text)) if text.starts_with('\'')
+            ) {
+                return;
+            }
+            let before = self.catalog.selected;
+            self.catalog.move_down();
+            if self.catalog.selected == before {
+                self.catalog.selected = 0;
+                return;
+            }
         }
     }
 
@@ -391,6 +473,14 @@ impl WorkbenchApp {
                 }
                 self.profile.load(&output);
                 self.last_sql = sql.clone();
+                let was_explore = std::mem::take(&mut self.pending_explore_dispatch);
+                self.explore_rollback = None;
+                let prev_col = was_explore
+                    .then(|| self.grid.selected_column_name().map(str::to_owned))
+                    .flatten();
+                if !was_explore {
+                    self.explore = ExplorePipeline::new(&sql);
+                }
 
                 let is_explain_stmt = plan_only || output.explain_text.is_some();
                 match self.session.write_output_if_redirected(
@@ -403,6 +493,10 @@ impl WorkbenchApp {
                         let rows = output.total_rows;
                         let wall_ms = output.wall_ms;
                         self.grid = ResultGrid::from_output(output, &render_opts);
+                        if let Some(col_name) = &prev_col {
+                            self.grid.select_column_by_name(col_name);
+                        }
+                        self.auto_open_inspector = false;
                         self.status = StatusKind::Ready;
                         let timing = if self.session.settings.timer {
                             format!(" · {wall_ms:.2} ms")
@@ -419,6 +513,7 @@ impl WorkbenchApp {
                         self.pump_script_queue(now_ns);
                     }
                     Err(err) => {
+                        self.auto_open_inspector = false;
                         self.status = StatusKind::Error;
                         self.status_detail = "Error".to_owned();
                         self.transcript
@@ -427,6 +522,7 @@ impl WorkbenchApp {
                         self.script_depth = 0;
                     }
                     Ok(None) if is_explain_stmt => {
+                        self.auto_open_inspector = false;
                         let plan_text = output
                             .explain_text
                             .clone()
@@ -450,6 +546,17 @@ impl WorkbenchApp {
                             self.session.settings.timer,
                         );
                         self.grid = ResultGrid::from_output(output, &render_opts);
+                        if let Some(col_name) = &prev_col {
+                            self.grid.select_column_by_name(col_name);
+                        }
+                        if std::mem::take(&mut self.auto_open_inspector)
+                            && self.modal.is_none()
+                            && self.grid.has_data()
+                        {
+                            self.modal = Some(Modal::Inspector {
+                                tab: InspectorTab::Results,
+                            });
+                        }
                         self.status = StatusKind::Ready;
                         self.status_detail = format!("{rows} rows · {wall_ms:.2} ms");
                         self.transcript
@@ -467,6 +574,9 @@ impl WorkbenchApp {
                 self.live.stop();
                 self.run_started_ns = None;
                 self.pending_force_expanded = false;
+                self.pending_explore_dispatch = false;
+                self.explore_rollback = None;
+                self.auto_open_inspector = false;
                 self.session.once = None;
                 let suffix = self.pending_meta_suffix.take();
                 self.sync_catalog(connection_label, catalogs, catalog);
@@ -506,6 +616,11 @@ impl WorkbenchApp {
                 self.run_started_ns = None;
                 self.pending_force_expanded = false;
                 self.pending_meta_suffix = None;
+                self.pending_explore_dispatch = false;
+                self.auto_open_inspector = false;
+                if let Some(prev) = self.explore_rollback.take() {
+                    self.explore = prev;
+                }
                 self.session.once = None;
                 if interrupted {
                     self.script_queue.clear();
@@ -527,6 +642,19 @@ impl WorkbenchApp {
             } => {
                 self.sync_catalog(connection_label, catalogs, Some(snapshot));
                 self.status_detail = "Catalog refreshed".to_owned();
+            }
+            BackendEvent::SqlGenerated { sql } => {
+                self.live.stop();
+                self.run_started_ns = None;
+                self.pending_force_expanded = false;
+                self.pending_meta_suffix = None;
+                self.status = StatusKind::Ready;
+                self.status_detail = "SQL ready in editor (Enter to run)".to_owned();
+                self.transcript.finish_running(TurnBody::Message(
+                    "Generated SQL loaded into prompt (review & press Enter to run).".to_owned(),
+                ));
+                self.editor.set_text(&sql);
+                self.focus = FocusPane::Prompt;
             }
         }
     }
@@ -555,5 +683,47 @@ impl WorkbenchApp {
             .filter(|entry| needle.is_empty() || entry.to_ascii_lowercase().contains(&needle))
             .cloned()
             .collect()
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn apply_startup_explore_file(&mut self, path: PathBuf, preview_sql: String, now_ns: u64) {
+        self.apply_startup_mode(TuiStartupMode::ExploreFile { path, preview_sql }, now_ns);
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn apply_startup_explore_dir(&mut self, now_ns: u64) {
+        self.apply_startup_mode(TuiStartupMode::ExploreDir, now_ns);
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn inspector_body_rect(&self) -> Rect {
+        self.hitbox.inspector_body
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn handle_mouse_event(&mut self, mouse: crossterm::event::MouseEvent, now_ns: u64) {
+        self.handle_mouse(mouse, now_ns);
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn ai_build_schema_json(prompt: &str, catalog: &str, snapshot: &CatalogSnapshot) -> String {
+        crate::tui::ai::build_schema_json(prompt, catalog, snapshot)
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn ai_extract_sql(raw: &str) -> exn::Result<String, crate::error::CliError> {
+        crate::tui::ai::extract_generated_sql(raw)
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn ai_run_command(
+        ai_cmd: &str,
+        prompt: &str,
+        catalog: &str,
+        snapshot: &CatalogSnapshot,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> exn::Result<String, crate::error::CliError> {
+        let active = crate::tui::ai::ActiveAiChild::default();
+        crate::tui::ai::run_ai_command(ai_cmd, prompt, catalog, snapshot, cancel, &active)
     }
 }

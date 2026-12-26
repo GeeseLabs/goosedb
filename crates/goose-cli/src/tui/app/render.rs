@@ -45,9 +45,9 @@ impl WorkbenchApp {
                 Modal::Inspector { .. } | Modal::CellInspector { .. } => {
                     ((max_height * 3) / 5).clamp(12, 22)
                 }
-                Modal::Help => 22,
+                Modal::Help => 23,
                 Modal::HistorySearch { .. } => 14,
-                Modal::Export { .. } => 10,
+                Modal::Export { .. } | Modal::ColumnFilter { .. } => 10,
             };
             return h.min(max_height).max(4);
         }

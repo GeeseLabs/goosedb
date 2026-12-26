@@ -35,10 +35,14 @@ use ratatui::widgets::Paragraph;
 use ratatui::widgets::Wrap;
 
 use crate::cli::OutputFormat;
+use crate::output::GridCellKind;
 use crate::tui::app::EXPORT_FORMATS;
 use crate::tui::app::InspectorTab;
 use crate::tui::app::Modal;
 use crate::tui::app::WorkbenchApp;
+use crate::tui::explore::FILTER_OPS;
+use crate::tui::explore::INSPECTOR_EXPLORE_HINTS;
+use crate::tui::explore::format_filter_predicate;
 use crate::tui::grid::centered_rect;
 use crate::tui::grid::render_cell_inspector;
 use crate::tui::theme::Theme;
@@ -56,6 +60,7 @@ pub(crate) fn render_modal(
         Modal::Inspector { .. } => centered_rect(full, 92, 86),
         Modal::CellInspector { .. } | Modal::HistorySearch { .. } => centered_rect(full, 76, 65),
         Modal::Export { .. } => centered_rect(full, 62, 34),
+        Modal::ColumnFilter { .. } => centered_rect(full, 68, 38),
     };
     render_modal_in(app, frame, area, modal, theme);
 }
@@ -83,6 +88,22 @@ pub(crate) fn render_modal_in(
             format_idx,
             error,
         } => render_export_modal(frame, area, path, *format_idx, error.as_deref(), theme),
+        Modal::ColumnFilter {
+            column,
+            kind,
+            op_idx,
+            value,
+            error,
+        } => render_column_filter_modal(
+            frame,
+            area,
+            column,
+            *kind,
+            *op_idx,
+            value,
+            error.as_deref(),
+            theme,
+        ),
     }
 }
 
@@ -93,11 +114,24 @@ fn render_inspector_modal(
     tab: InspectorTab,
     theme: Theme,
 ) {
+    let title = if app.explore.step_count() > 0 {
+        format!(
+            " RESULT INSPECTOR (^O) · {} explore {} ",
+            app.explore.step_count(),
+            if app.explore.step_count() == 1 {
+                "step"
+            } else {
+                "steps"
+            }
+        )
+    } else {
+        " RESULT INSPECTOR (^O) ".to_owned()
+    };
     let inner = modal_frame(
         frame,
         area,
-        " RESULT INSPECTOR (^O) ",
-        " 1-3 Tabs · ↑↓←→ Pan · ↵ Cell · e Export · Esc Back to REPL ",
+        &title,
+        " 1-3 Tabs · ↑↓←→ Pan · ↵ Cell · e Edit SQL · x Export · Esc Back ",
         theme.bg,
         theme,
     );
@@ -106,15 +140,17 @@ fn render_inspector_modal(
     }
 
     let has_sql = !app.last_sql.is_empty() && inner.height >= 4;
+    let show_explore_hints = tab == InspectorTab::Results && inner.height >= 5;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(u16::from(has_sql)),
+            Constraint::Length(u16::from(show_explore_hints)),
             Constraint::Length(1),
             Constraint::Min(1),
         ])
         .split(inner);
-    let (sql_area, tab_area, body_area) = (chunks[0], chunks[1], chunks[2]);
+    let (sql_area, hint_area, tab_area, body_area) = (chunks[0], chunks[1], chunks[2], chunks[3]);
     app.hitbox.inspector_tabs = tab_area;
     app.hitbox.inspector_body = body_area;
 
@@ -130,6 +166,17 @@ fn render_inspector_modal(
         frame.render_widget(
             Paragraph::new(sql_line).style(Style::default().bg(theme.bg)),
             sql_area,
+        );
+    }
+
+    if show_explore_hints {
+        let hint_line = Line::from(Span::styled(
+            truncate_ellipsis(INSPECTOR_EXPLORE_HINTS, usize::from(hint_area.width)),
+            theme.muted_style(),
+        ));
+        frame.render_widget(
+            Paragraph::new(hint_line).style(Style::default().bg(theme.bg)),
+            hint_area,
         );
     }
 
@@ -169,13 +216,17 @@ fn render_inspector_modal(
     );
 
     match tab {
-        InspectorTab::Results => app.grid.render(
-            frame,
-            body_area,
-            theme,
-            true,
-            app.session.settings.render.show_types,
-        ),
+        InspectorTab::Results => {
+            let active_sort = app.explore.active_sort();
+            app.grid.render(
+                frame,
+                body_area,
+                theme,
+                true,
+                app.session.settings.render.show_types,
+                active_sort,
+            );
+        }
         InspectorTab::Plan => app.plan.render(frame, body_area, theme),
         InspectorTab::Profile => app.profile.render(frame, body_area, &app.live, theme),
     }
@@ -326,6 +377,78 @@ fn render_export_modal(
     );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders all fields of Modal::ColumnFilter without borrowing WorkbenchApp"
+)]
+fn render_column_filter_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    column: &str,
+    kind: GridCellKind,
+    op_idx: usize,
+    value: &str,
+    error: Option<&str>,
+    theme: Theme,
+) {
+    let title = format!(" FILTER COLUMN · {column} ");
+    let inner = modal_frame(
+        frame,
+        area,
+        &title,
+        " Tab Op · ^U Clear · Enter Apply · Esc Back ",
+        theme.surface,
+        theme,
+    );
+
+    let mut op_spans = vec![Span::styled(" Op    : ", theme.secondary_style())];
+    for (idx, op) in FILTER_OPS.iter().enumerate() {
+        let style = if idx == op_idx {
+            theme.active_cell_style()
+        } else {
+            theme.muted_style()
+        };
+        op_spans.push(Span::styled(format!(" {} ", op.label()), style));
+        op_spans.push(Span::raw(" "));
+    }
+
+    let op = FILTER_OPS[op_idx % FILTER_OPS.len()];
+    let preview = format_filter_predicate(column, op, value, kind);
+    let mut lines = vec![
+        Line::raw(""),
+        Line::from(op_spans),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(" Value : ", theme.secondary_style()),
+            Span::styled(format!("{value}▏"), theme.fg(theme.ink)),
+        ]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(" SQL   : ", theme.muted_style()),
+            Span::styled(
+                truncate_ellipsis(
+                    &format!("WHERE {preview}"),
+                    usize::from(inner.width).saturating_sub(10),
+                ),
+                theme.secondary_style(),
+            ),
+        ]),
+    ];
+    if let Some(err) = error {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            format!(" {err}"),
+            theme.fg(theme.err),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(theme.surface))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
 fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
     let inner = modal_frame(
         frame,
@@ -368,7 +491,11 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
         sec("ON-DEMAND OVERLAYS & THEME"),
         row(
             "Ctrl+O / F2",
-            "Open interactive 2D Result Grid / Plan / Profile inspector",
+            "Open interactive 2D Result Grid (f/= filter, s sort, g group, e edit SQL)",
+        ),
+        row(
+            "? <question>",
+            "External NL-to-SQL hook via GOOSE_AI_CMD (populates prompt only)",
         ),
         row(
             "Ctrl+B",
