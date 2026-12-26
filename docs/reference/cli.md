@@ -7,11 +7,30 @@ The single `goose` binary runs interactive and batch SQL, coordinates distribute
 ## Everyday CLI Examples
 
 ```sh
-# Query local Parquet/Iceberg or built-in sample data
-goose "SELECT o_orderstatus, COUNT(*) FROM sample.tpch.orders GROUP BY 1" --format markdown
+# Preview a local file or directory directly (non-TTY streams preview; TTY opens explorer)
+goose ./exports/orders.parquet | head
+goose ./exports | head
 
-# Inspect schema & column stats as structured JSON
+# Pipe JSONL/CSV/TSV/Parquet/.goose directly into goose without quoting '-'
+cat events.jsonl | goose
+cat events.jsonl | goose "FROM _ WHERE latency_ms > 20 LIMIT 10"
+
+# Query local Parquet/Iceberg or built-in sample data
+goose "FROM sample.tpch.orders SELECT o_orderstatus, COUNT(*) GROUP BY 1" --format markdown
+
+# Inspect schema, distinct counts, top values, percentiles & diagnostics (including stdin `-`)
 goose inspect ./exports/orders.parquet --format json --sample 3
+cat events.jsonl | goose inspect - --format json
+
+# Convert between CSV, TSV, JSON/JSONL, Parquet, and `.goose` (with --show-sql dry-run)
+goose convert ./raw.csv ./clean.parquet --where "amount > 0" --compression zstd
+goose convert ./clean.parquet - --to-format jsonl --limit 100
+
+# Compare two files, URIs, or workspace relations (exit 0 identical, 1 diff, 2 error)
+goose diff ./before.parquet ./after.parquet --key id
+
+# Generate shell completions (bash, zsh, fish, powershell)
+goose completions zsh > ~/.zfunc/_goose
 
 # Launch local Web Console with live Goosefile watch-reload
 goose ui -w ./Goosefile.toml --watch
@@ -28,10 +47,13 @@ goose perf export ./capture --no-sql --max-bytes 4MiB --out share.gprof.jsonl
 
 | Subcommand | Purpose |
 | --- | --- |
-| `goose inspect` | Inspect a local path, remote URI, or workspace table/view/catalog relation. |
+| `goose inspect` | Inspect a local path, remote URI, stdin (`-`), or workspace table/view/catalog relation (supports `--show-sql`). |
+| `goose convert` | Convert between CSV, TSV, JSON/JSONL, Parquet, and `.goose` files, remote URIs, or stdio (supports `--show-sql`). |
+| `goose diff` | Compare schemas, row counts, column summaries, and keyed or multiset rows across two datasets (supports `--show-sql`). |
+| `goose completions` | Generate static shell completion scripts for `bash`, `zsh`, `fish`, or `powershell`. |
 | `goose mcp` | Serve bounded SQL and catalog tools over standard input and output. |
 | `goose copy` | Copy a local file or `stdin` (`-`) into a local or remote table. |
-| `goose sql` (default) | Interactive SQL REPL (invoked directly by bare `goose`) and non-interactive local or remote query runner. |
+| `goose sql` (default) | Interactive SQL REPL (invoked directly by bare `goose`), bare-file/dir preview, stdin auto-sniffing, and non-interactive query runner. |
 | `goose ui` | Opens the local Web Console on `127.0.0.1` (supports `--watch` hot reload). |
 | `goose serve` | Starts the HTTP/1.1 Jobs API coordinator, Prometheus `/metrics`, and embedded Web Console (supports `--watch`). |
 | `goose worker` | Starts a stateless distributed execution worker (`--join`) or manages registered workers (`list`, `drain`, `undrain`). |
@@ -78,13 +100,73 @@ Tool replies contain JSON in a text block. `row_count` counts returned rows. Che
 ```sh
 goose inspect sales.parquet --sample 3
 goose inspect ./exports --format json --sample 0
+cat events.jsonl | goose inspect - --format json
+goose inspect sales.tsv --show-sql
 goose inspect lake.orders -w Goosefile.toml --format agent
 goose inspect s3://bucket/events.parquet -w Goosefile.toml --format json
 ```
 
-Inspect a local Parquet, CSV, JSON, JSONL, NDJSON or `.goose` file, a directory, a remote URI, or a workspace table/view/catalog relation. A local path takes precedence over a relation name. Directories collect supported files recursively in path order, skipping hidden entries and symlinks. Each `.goose` file contains one table. Inspection scans rows in batches up to `--max-scan-rows` to measure counts and null fractions. Sampling limits preview data only. The default is five rows across the target, with a maximum of 1,000. Use zero to omit samples.
+Inspect a local Parquet, CSV, TSV, JSON, JSONL, NDJSON or `.goose` file (including `.gz`/`.zst` compressed text), a directory, `stdin` (`-`, optionally with `--input-format`), a remote URI, or a workspace table/view/catalog relation. Pass `--show-sql` to print the equivalent `SUMMARIZE` and `FROM ... LIMIT` SQL statements and exit without running them. A local path takes precedence over a relation name. Directories collect supported files recursively in path order, skipping hidden entries and symlinks. Each `.goose` file contains one table. Inspection scans rows in batches up to `--max-scan-rows` to measure counts, null fractions, cardinality, top values, percentiles, and diagnostics. Sampling limits preview data only. The default is five rows across the target, with a maximum of 1,000. Use zero to omit samples.
 
-`--format` reuses the standard SQL output formats: `json`, `jsonl`, and `agent` emit structured JSON containing `version`, `target`, `row_count`, and `relations` (with agent payload bounds for `agent`), while tabular formats (default `table`) print a concise text summary. Each relation contains `name`, `schema`, `row_count`, `rows`, and `truncated`. Column descriptors include standard SQL type names (`BIGINT`, `INTEGER`, `VARCHAR`, `DOUBLE`, etc.), nullability, null count, null fraction, and observed minimum and maximum for ordered types.
+`--format` reuses the standard SQL output formats: `json`, `jsonl`, and `agent` emit structured JSON containing `version`, `target`, `row_count`, and `relations` (with agent payload bounds for `agent`), while tabular formats (default `table`) print a concise text summary. Each relation contains `name`, `schema`, `row_count`, `stats_truncated`, `rows`, and `truncated`. Column descriptors include standard SQL type names (`BIGINT`, `INTEGER`, `VARCHAR`, `DOUBLE`, etc.), nullability, `null_count`, `null_fraction`, observed `min`/`max`, `distinct_count`, `top_values` (top 5 when cardinality `<= 100`), numeric `percentiles` (`avg`, `std`, `q25`, `q50`, `q75`), and quality `diagnostics` flags (`all_null`, `high_null_rate`, `constant`, `whitespace_padded`).
+
+### `goose convert`
+
+```sh
+goose convert sales.csv sales.parquet --compression zstd --overwrite
+goose convert events.jsonl report.tsv --where "status = 'ok'" --limit 500
+cat raw.csv | goose convert - - --to-format jsonl
+goose convert sales.csv sales.parquet --show-sql
+```
+
+Converts between `csv`, `tsv`, `json`, `jsonl`/`ndjson`, `parquet`, and `goose` across local files, remote URIs (with `-w Goosefile.toml`), workspace relations, and stdio (`-`). File destinations compile to `COPY (...) TO ...` (mapping `.tsv` to `FORMAT CSV, DELIMITER '\t'`). Stdout (`-`) requires `--to-format` and refuses to emit raw binary Parquet/Goose bytes directly to a terminal unless `--force` is set.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `<SOURCE>` | Required | Local file, remote URI, workspace relation, or `-` for stdin. |
+| `<DESTINATION>` | Required | Local file, remote URI, or `-` for stdout. |
+| `--from-format <FMT>` | Extension / stdin auto-detect | Explicit source format: `csv`, `tsv`, `json`, `jsonl` (`ndjson`), `parquet`, or `goose`. |
+| `--to-format <FMT>` | Destination extension | Explicit destination format (required when `<DESTINATION>` is `-`). |
+| `--overwrite` | `false` | Overwrite an existing local destination file. |
+| `--compression <CODEC>` | Format default | Compression codec for `parquet` or `goose` output (for example `zstd`, `snappy`, `lz4`, `uncompressed`). |
+| `--delimiter <CHAR>` | `,` (or `\t` for TSV) | Single ASCII character delimiter for CSV input/output. |
+| `--no-header` | `false` | Treat delimited input as headerless and omit headers on CSV/TSV output. |
+| `--where <EXPR>` | none | Optional SQL `WHERE` predicate applied before writing. |
+| `--limit <N>` | unlimited | Maximum number of rows to convert. |
+| `--show-sql` | `false` | Print runnable GooseDB SQL and exit 0 without executing. |
+| `--force` | `false` | Allow writing raw binary (`parquet`/`goose`) output directly to a terminal. |
+| `-w, --workspace <FILE>`, `--profile <NAME>` | Auto-discovered | `Goosefile` and optional profile overlay for workspace relations or remote credentials. |
+
+### `goose diff`
+
+```sh
+goose diff v1.parquet v2.parquet
+goose diff before.csv after.csv --key id --limit 50
+goose diff prod.orders staging.orders -w Goosefile.toml --key order_id --format json
+goose diff before.csv after.csv --key id --show-sql
+```
+
+Compares two local files, remote URIs, or workspace relations by compiling to pure GooseDB SQL: schema diff (`DESCRIBE`), row-count and shared-column summary deltas, and row diff (keyed `FULL OUTER JOIN` with `IS DISTINCT FROM` when `--key` is given, or bounded multiset `EXCEPT ALL` otherwise). Exits `0` when identical, `1` when differences are found, and `2` on usage or runtime error.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `<LEFT>` `<RIGHT>` | Required | Two files, remote URIs, or workspace relations to compare. |
+| `--key <COL,...>` | none (multiset `EXCEPT ALL`) | Comma-separated key column(s) for keyed `ADDED`/`REMOVED`/`MODIFIED` diff. |
+| `--limit <N>` | `20` | Maximum differing rows displayed per section. |
+| `--format <FMT>` | `table` | Output format: `table`, `json`, or `agent`. |
+| `--show-sql` | `false` | Print runnable GooseDB SQL queries and exit 0 without executing. |
+| `-w, --workspace <FILE>`, `--profile <NAME>` | Auto-discovered | `Goosefile` and optional profile overlay. |
+
+### `goose completions`
+
+```sh
+goose completions bash > /usr/local/etc/bash_completion.d/goose
+goose completions zsh > ~/.zfunc/_goose
+goose completions fish > ~/.config/fish/completions/goose.fish
+goose completions powershell | Out-String | Invoke-Expression
+```
+
+Generates static shell completion scripts for `bash`, `zsh`, `fish`, and `powershell` covering all subcommands, flags, enum values, and analytical data file paths (`.parquet`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.ndjson`, `.goose`).
 
 ### `goose copy`
 
@@ -146,7 +228,8 @@ goose sql [CATALOG] [SQL] [OPTIONS]
 | `--profile <NAME>` | — | `GOOSE_PROFILE` | none | Select a named workspace profile overlay from the active `Goosefile`. |
 | `--no-workspace` | — | — | `false` | Disable automatic local `Goosefile` discovery. |
 | `--command <SQL>` | `-c`, `<SQL>` | — | Interactive REPL | Execute SQL string and exit. |
-| `--file <FILE>` | `-f` | — | none | Execute SQL statements from `FILE` (`-f -` reads `stdin`). |
+| `--file <FILE>` | `-f` | — | none | Execute SQL statements from `FILE` (`-f -` always reads SQL from `stdin`). |
+| `--input-format <FMT>` | — | — | `auto` | Override piped `stdin` classification: `auto`, `sql`, `csv`, `tsv`, `json`, `jsonl` (`ndjson`), `parquet`, or `goose`. |
 | `--detach` | — | — | `false` | Submit a remote job and print its reference without waiting: `<connection>:<job_id>` through a named connection or Flock, otherwise the job ID. `--format json` prints `{job_id, coordinator_id, ref}`. |
 | `--tag <NAME>` | — | — | none | With `--detach`, remember the job as `@<NAME>`. |
 | `--input <ALIAS=FILE_OR_ID>` | — | — | none | Bind a file, local draft ID, remote job ID or job reference as a relation (repeatable). |
@@ -373,8 +456,8 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Command succeeded, `--help`/`--version` printed, or downstream pipe closed cleanly (for example `head`). |
-| `1` | SQL execution, authentication, configuration, transport, or `goose workspace check` validation failure. |
-| `2` | CLI argument parse error or unreadable workspace input file. |
+| `1` | SQL execution, authentication, configuration, transport, `goose workspace check` validation failure, or differences detected by `goose diff`. |
+| `2` | CLI argument parse error, unreadable workspace input file, or `goose diff` runtime/usage error. |
 | `130` | Interrupted by `SIGINT` (`Ctrl-C`) during non-interactive execution. |
 
 ## Interactive REPL Dot-Commands

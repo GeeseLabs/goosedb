@@ -17,6 +17,7 @@
 use std::path::PathBuf;
 
 use clap::Args;
+use clap::ValueEnum;
 
 use super::Command;
 use super::ConfigFiles;
@@ -26,6 +27,28 @@ use super::ObjectCacheArgs;
 use super::OutputFormat;
 use crate::config::ByteSize;
 use crate::error::CliError;
+
+/// Target opened directly via bare `goose <file>` or `goose <dir>` shorthand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExploreTarget {
+    File(PathBuf),
+    Dir(PathBuf),
+}
+
+/// Explicit input format override for piped stdin (`--input-format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub enum InputFormatArg {
+    Auto,
+    Sql,
+    Csv,
+    Tsv,
+    Json,
+    #[value(alias = "ndjson")]
+    Jsonl,
+    Parquet,
+    Goose,
+}
 
 #[derive(Args, Default)]
 pub struct SqlOptions {
@@ -204,6 +227,16 @@ pub struct SqlArgs {
     pub coordinator_id: Option<String>,
     #[arg(skip)]
     pub shorthand_directory: bool,
+    #[arg(skip)]
+    pub explore_target: Option<ExploreTarget>,
+    /// Input format for piped stdin (auto-detected by default)
+    #[arg(
+        long = "input-format",
+        value_enum,
+        value_name = "FMT",
+        help_heading = "Workspace & Data"
+    )]
+    pub input_format: Option<InputFormatArg>,
     #[command(flatten)]
     pub options: SqlOptions,
     /// Print logical, optimized, and physical plans

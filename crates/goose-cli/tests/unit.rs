@@ -50,4 +50,5 @@ mod unit {
     mod worker;
     mod workspace;
     mod workspace_edits;
+    mod zero_sql;
 }

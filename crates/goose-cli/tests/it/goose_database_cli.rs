@@ -411,9 +411,20 @@ fn regular_file_shorthand_explains_how_to_query_it() {
         serde_json::from_str::<Value>(&direct).unwrap(),
         json!({"id": 99})
     );
-    // Passing a regular `.csv` or `.goose` file as a positional warehouse prints the query hint.
+    // Bare positional regular `.csv` or `.goose` file previews rows directly in non-TTY stdout.
+    let csv_preview = run(&[file.to_str().unwrap(), "--format", "jsonl"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&csv_preview).unwrap(),
+        json!({"id": 1})
+    );
+    let goose_preview = run(&[goose_file.to_str().unwrap(), "--format", "jsonl"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&goose_preview).unwrap(),
+        json!({"id": 99})
+    );
+    // Explicit `--catalog` pointing at a regular `.csv` or `.goose` file keeps its exact error.
     for target in [&file, &goose_file] {
-        let output = goose().arg(target).output().unwrap();
+        let output = goose().args(["--catalog"]).arg(target).output().unwrap();
         assert!(!output.status.success(), "{}", target.display());
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.contains("is a data file, not a directory"), "{error}");
