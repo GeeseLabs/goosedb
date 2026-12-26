@@ -900,32 +900,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fastrace"
-version = "0.7.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcef89a7c5b37f7c13551af01f509cbd5d32a8644c27423623639eb923cc2973"
-dependencies = [
- "fastant",
- "fastrace-macro",
- "parking_lot 0.12.5",
- "pin-project",
- "rand 0.10.5",
- "rtrb",
- "serde",
-]
-
-[[package]]
-name = "fastrace-macro"
-version = "0.7.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f1fdb97ada2fde7912c9cab29b560d550ccc467ca1f39c952ce4b05f8d152b3"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1129,7 +1103,6 @@ dependencies = [
  "bytes",
  "exn",
  "fastant",
- "fastrace",
  "goose-dataframe",
  "goose-exec",
  "goose-io",
@@ -1140,7 +1113,7 @@ dependencies = [
  "goose-vector",
  "libc",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
  "serde",
  "serde_json",
  "tokio",
@@ -1152,14 +1125,13 @@ version = "0.1.0"
 dependencies = [
  "exn",
  "goose-exec",
- "goose-function",
  "goose-io",
  "goose-ir",
  "goose-optimizer",
  "goose-sample",
  "goose-sql",
  "goose-vector",
- "parking_lot 0.13.0",
+ "parking_lot",
  "tikv-jemallocator",
 ]
 
@@ -1174,7 +1146,7 @@ dependencies = [
  "goose-function",
  "goose-ir",
  "goose-vector",
- "parking_lot 0.13.0",
+ "parking_lot",
  "rkyv",
  "stacksafe",
 ]
@@ -1278,7 +1250,6 @@ dependencies = [
  "goose-sample",
  "goose-vector",
  "http",
- "icu_normalizer",
  "io-uring",
  "jiff 1.1.1",
  "libc",
@@ -1286,7 +1257,7 @@ dependencies = [
  "lz4_flex",
  "opendal",
  "opendal-http-transport-reqwest",
- "parking_lot 0.13.0",
+ "parking_lot",
  "parquet",
  "quick-xml",
  "reqsign-aliyun-oss",
@@ -1323,7 +1294,6 @@ version = "0.1.0"
 dependencies = [
  "goose-function",
  "goose-ir",
- "goose-vector",
  "stacksafe",
 ]
 
@@ -1339,7 +1309,7 @@ dependencies = [
  "goose-ir",
  "goose-vector",
  "lz4_flex",
- "parking_lot 0.13.0",
+ "parking_lot",
  "parquet",
  "snap",
  "zstd",
@@ -1387,7 +1357,6 @@ dependencies = [
  "goose-function",
  "goose-io",
  "goose-ir",
- "goose-sample",
  "goose-sql",
  "goose-vector",
  "stacksafe",
@@ -2013,15 +1982,6 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "lock_api"
-version = "0.4.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
-dependencies = [
- "scopeguard",
-]
-
-[[package]]
-name = "lock_api"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
@@ -2476,35 +2436,12 @@ dependencies = [
 
 [[package]]
 name = "parking_lot"
-version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
-dependencies = [
- "lock_api 0.4.14",
- "parking_lot_core 0.9.12",
-]
-
-[[package]]
-name = "parking_lot"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
 dependencies = [
- "lock_api 0.5.0",
- "parking_lot_core 0.10.0",
-]
-
-[[package]]
-name = "parking_lot_core"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
-dependencies = [
- "cfg-if",
- "libc",
- "redox_syscall 0.5.18",
- "smallvec",
- "windows-link 0.2.1",
+ "lock_api",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -2514,7 +2451,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
- "redox_syscall 0.9.5",
+ "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -2585,26 +2522,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "pin-project"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9"
-dependencies = [
- "pin-project-internal",
-]
-
-[[package]]
-name = "pin-project-internal"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
 
 [[package]]
 name = "pin-project-lite"
@@ -2913,15 +2830,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "redox_syscall"
-version = "0.5.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
-dependencies = [
- "bitflags",
 ]
 
 [[package]]
@@ -3244,12 +3152,6 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
-
-[[package]]
-name = "rtrb"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "342e1478a6e1c839e7405033eabfdc954d4d5dabd39f34e83420a43a95acfb04"
 
 [[package]]
 name = "rust-ini"

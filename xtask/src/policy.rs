@@ -59,11 +59,12 @@ use self::unmanaged::is_crate_test_path;
 use self::unmanaged::wall_clock_sleep_sites;
 
 pub fn check() -> Result<(), String> {
-    deps::check_workspace_manifest()?;
     let metadata = crate::workspace::metadata()?;
+    deps::check_workspace_manifest(&metadata.packages)?;
     for pkg in &metadata.packages {
         deps::dependencies(pkg)?;
     }
+    deps::check_dev_dep_cycles(&metadata.packages, allowlists::DEV_DEP_CYCLE_ALLOWLIST)?;
     check_repository()?;
     println!("Workspace dependency and source policy checks passed.");
     Ok(())

@@ -43,7 +43,6 @@ goose-function = { workspace = true }
 # `fuzz::goose_file` re-seals checksums through a `test-utils` hook.
 goose-io = { workspace = true, features = ["test-utils"] }
 goose-ir = { workspace = true }
-goose-sample = { workspace = true }
 goose-sql = { workspace = true }
 goose-vector = { workspace = true }
 stacksafe = { workspace = true }
@@ -53,6 +52,7 @@ tempfile = { workspace = true }
 fastant = { workspace = true }
 goose-ir = { workspace = true, features = ["test-utils"] }
 goose-optimizer = { workspace = true }
+goose-sample = { workspace = true }
 goose-test-utils = { workspace = true, features = ["test-utils"] }
 insta = { workspace = true }
 serde_json = { workspace = true }

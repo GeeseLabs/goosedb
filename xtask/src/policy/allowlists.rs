@@ -489,6 +489,19 @@ pub const TEST_WALL_CLOCK_SLEEP_ALLOWLIST: &[(&str, usize)] = &[
 pub const SPILL_DATA_POOL_CHARGE_ALLOWLIST: &[(&str, usize)] =
     &[("crates/goose-io/src/spill.rs", 2)];
 
+/// Reviewed workspace dev-dependency cycles `(crate_a, crate_b)` where `crate_a`
+/// dev-depends on `crate_b` (`crate_a != crate_b`) and `crate_b` transitively
+/// reaches `crate_a` via normal workspace dependencies.
+///
+/// This list is a shrinking ratchet: adding a new dev-dependency cycle fails
+/// `cargo x policy`, and removing an existing cycle fails until its entry is deleted.
+pub const DEV_DEP_CYCLE_ALLOWLIST: &[(&str, &str)] = &[
+    ("goose-dataframe", "goose-test-utils"),
+    ("goose-exec", "goose-dataframe"),
+    ("goose-exec", "goose-test-utils"),
+    ("goose-io", "goose-test-utils"),
+];
+
 /// Reviewed call sites per file, `(path, count)`, that may only decrease. Each count is
 /// exact: a new site fails where it appears, and a removed site fails until its entry is
 /// lowered or deleted.

@@ -34,7 +34,6 @@ test-utils = ["goose-ir/test-utils"]
 [dependencies]
 goose-function = { workspace = true }
 goose-ir = { workspace = true }
-goose-vector = { workspace = true }
 stacksafe = { workspace = true }
 
 [dev-dependencies]

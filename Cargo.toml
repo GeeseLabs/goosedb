@@ -83,7 +83,6 @@ goose-types = { path = "crates/goose-types", version = "0.1.0" }
 goose-value = { path = "crates/goose-value", version = "0.1.0" }
 goose-variant = { path = "crates/goose-variant", version = "0.1.0" }
 goose-vector = { path = "crates/goose-vector", version = "0.1.0" }
-goosedb = { path = "crates/goosedb", version = "0.1.0" }
 
 annotate-snippets = "0.12"
 anyhow = "1"
@@ -119,16 +118,12 @@ datasketches = { version = "0.7.1", default-features = false, features = [
 divan = { version = "0.1.21", default-features = false, features = ["help"] }
 exn = "0.4.0-rc.1"
 fastant = "0.1"
-fastrace = { version = "0.7", features = ["enable"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-core = "0.3"
 goose-iceberg-catalog = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "ce075054c251c027eeb17b3e84145c83d4e5974c", version = "0.1.0", default-features = false }
 goose-iceberg-spec = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "ce075054c251c027eeb17b3e84145c83d4e5974c", version = "0.1.0" }
 hashcrew = { version = "0.3", features = ["xxhash"] }
 http = "1"
-icu_normalizer = { version = "2", default-features = false, features = [
-  "compiled_data",
-] }
 insta = { version = "1", default-features = false }
 io-uring = "0.7"
 jiff = { version = "1", default-features = false, features = ["std"] }
