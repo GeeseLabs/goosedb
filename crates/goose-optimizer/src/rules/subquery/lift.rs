@@ -514,15 +514,39 @@ impl Rewrite {
                 let shared = collect_shared_scalar_agg_sources(std::iter::once(&*predicate));
                 self.with_shared_scalar_agg_sources(shared, |this| {
                     let mut base = input.take();
-                    let conjuncts = split_conjunction(predicate.take());
+                    let mut conjuncts = split_conjunction(predicate.take());
+                    // Plain, infallible, definitely non-null leading conjuncts only evaluate to
+                    // TRUE or FALSE (never UNKNOWN), so filtering `base` up front preserves
+                    // left-to-right short-circuiting while keeping inner-join and window
+                    // decorrelation intact. Any remaining fallible subquery is still guarded
+                    // with `Some(lit(true))` so an empty filtered `base` never triggers a
+                    // build-side error.
+                    let prefix_len = conjuncts
+                        .iter()
+                        .take_while(|e| {
+                            !e.any_expr(&mut is_subquery)
+                                && e.is_infallible()
+                                && !e.nullable(&original)
+                        })
+                        .count();
+                    let rest = conjuncts.split_off(prefix_len);
+                    if !conjuncts.is_empty() {
+                        base = wrap_filter(base, conjuncts);
+                    }
                     // A separate filter drops UNKNOWN rows and a lifted join can
                     // evaluate its build side even when no probe rows survive.
-                    if conjuncts.iter().skip(1).any(|e| !infallible_conjunct(e)) {
-                        let predicate =
-                            this.expr(combine_conjunction(conjuncts).unwrap(), &mut base)?;
+                    if rest.iter().skip(1).any(|e| !infallible_conjunct(e))
+                        || (prefix_len > 0 && rest.iter().any(|e| !infallible_conjunct(e)))
+                    {
+                        let guard = (prefix_len > 0).then(|| lit(true));
+                        let predicate = this.guarded_expr(
+                            combine_conjunction(rest).unwrap(),
+                            &mut base,
+                            guard.as_ref(),
+                        )?;
                         return Ok(restore(wrap_filter(base, vec![predicate]), original));
                     }
-                    for mut expr in conjuncts {
+                    for mut expr in rest {
                         match &mut expr {
                             Expr::Exists { subquery, negated } => {
                                 base = this
@@ -1021,7 +1045,7 @@ impl Rewrite {
             _ => return Ok(node),
         };
         if kind == Kind::Scalar
-            && guard.is_none()
+            && (guard.is_none() || matches!(guard, Some(Expr::Literal(ScalarValue::Boolean(true)))))
             && let Some(value) = self.scalar_window(input, &inner)
         {
             return Ok(value);

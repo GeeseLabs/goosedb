@@ -101,6 +101,14 @@ fn short_circuit() {
             "SELECT x FROM (VALUES (0),(1)) t(x) WHERE x <> 0 AND (SELECT y FROM (VALUES (0),(0),(1)) s(y) WHERE y=t.x) = 1",
             false,
         ),
+        (
+            "SELECT 1 FROM (VALUES (1)) t(x) WHERE x = 0 AND (SELECT y FROM (VALUES (1),(2)) s(y)) = 1",
+            false,
+        ),
+        (
+            "SELECT 1 FROM (VALUES (CAST(NULL AS INT))) t(x) WHERE x = 0 AND (SELECT y FROM (VALUES (1),(2)) s(y)) = 1",
+            true,
+        ),
     ] {
         compare(&ctx, sql, fails);
     }
