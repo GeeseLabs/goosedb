@@ -494,10 +494,10 @@ FUNCTIONS: tuple[Case, ...] = (
         id="fn-json-extract-path",
         kind="function",
         category="JSON",
-        name="json_extract_string nested path, 2M rows",
+        name="json_extract nested path, 2M rows",
         sql=(
-            "SELECT sum(length(json_extract_string("
-            f"'{{\"a\":{{\"b\":\"' || {_str()} || '\"}}}}', '$.a.b'))) FROM {_series(N_FN_HEAVY)}"
+            "SELECT sum(length(CAST(json_extract("
+            f"'{{\"a\":{{\"b\":\"' || {_str()} || '\"}}}}', '$.a.b') AS VARCHAR))) FROM {_series(N_FN_HEAVY)}"
         ),
         rows=N_FN_HEAVY,
         expected=[[12888896]],

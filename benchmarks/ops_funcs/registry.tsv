@@ -1,3 +1,13 @@
+function	scalar	Ascii	String	SELECT sum(ascii(CAST(d AS VARCHAR))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	5250000
+function	scalar	Chr	String	SELECT sum(length(chr(65 + d))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
+function	scalar	Base64Encode	String	SELECT sum(length(base64_encode(CAST(d AS VARCHAR)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	400000
+function	scalar	Base64Decode	String	SELECT sum(octet_length(base64_decode(base64_encode(CAST(d AS VARCHAR))))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
+function	scalar	TryBase64Decode	String	SELECT sum(octet_length(try_base64_decode(base64_encode(CAST(d AS VARCHAR))))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
+function	scalar	Md5	String	SELECT sum(length(md5(CAST(d AS VARCHAR)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	3200000
+function	scalar	Sha256	String	SELECT sum(length(sha256(CAST(d AS VARCHAR)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	6400000
+function	scalar	Xxhash64	String	SELECT sum(CASE WHEN xxhash64(d) = xxhash64(CAST(d AS INT)) THEN 1 ELSE 0 END) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
+function	scalar	Uuid	String	SELECT sum(length(uuid())) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	3600000
+function	scalar	UuidV7	String	SELECT sum(length(uuid_v7())) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	3600000
 function	scalar	Length	String	SELECT sum(length(CAST(d AS VARCHAR))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
 function	scalar	OctetLength	String	SELECT sum(octet_length('é' || CAST(d AS VARCHAR))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	300000
 function	scalar	Hex	String	SELECT sum(length(hex(CAST(d AS VARCHAR)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	200000
@@ -20,6 +30,25 @@ function	scalar	Repeat	String	SELECT sum(length(repeat(CAST(d AS VARCHAR), d))) 
 function	scalar	ConcatWs	String	SELECT sum(length(concat_ws('-', CAST(d AS VARCHAR), CAST(d AS VARCHAR)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	300000
 function	scalar	ConcatStrict	String	SELECT sum(length(CAST(d AS VARCHAR) || CAST(d AS VARCHAR))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	200000
 function	scalar	RegexpExtract	Regex	SELECT sum(CAST(regexp_extract('x' || CAST(d AS VARCHAR), '([0-9])', 1) AS BIGINT)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
+function	scalar	Acos	Cast & Math	SELECT sum(round(degrees(acos(d % 2)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	4500000
+function	scalar	Asin	Cast & Math	SELECT sum(round(degrees(asin(d % 2)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	4500000
+function	scalar	Atan	Cast & Math	SELECT sum(round(degrees(atan(d % 2)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	2250000
+function	scalar	Atan2	Cast & Math	SELECT sum(round(degrees(atan2(d + 1, d + 1)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	4500000
+function	scalar	Cbrt	Cast & Math	SELECT sum(round(cbrt(d * d * d))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
+function	scalar	Cos	Cast & Math	SELECT sum(round(cos(radians(180 * d)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	0
+function	scalar	Degrees	Cast & Math	SELECT sum(round(degrees(radians(d)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
+function	scalar	Div0	Cast & Math	SELECT sum(div0(d, d)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	90000
+function	scalar	IsInf	Cast & Math	SELECT sum(CASE WHEN is_inf(d) THEN 0 ELSE 1 END) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
+function	scalar	IsNan	Cast & Math	SELECT sum(CASE WHEN is_nan(d) THEN 0 ELSE 1 END) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
+function	scalar	Log	Cast & Math	SELECT sum(round(log(2, power(2, d)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
+function	scalar	NullIfZero	Cast & Math	SELECT sum(coalesce(nullifzero(d), 10)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	550000
+function	scalar	Pi	Cast & Math	SELECT sum(round(pi() * d)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	1410000
+function	scalar	Radians	Cast & Math	SELECT sum(round(radians(d * 180))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	1410000
+function	scalar	Random	Cast & Math	SELECT sum(CASE WHEN random() BETWEEN 0 AND 1 THEN 1 ELSE 0 END) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
+function	scalar	Sin	Cast & Math	SELECT sum(round(sin(radians(90 * (d % 2))))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	50000
+function	scalar	Tan	Cast & Math	SELECT sum(round(tan(radians(45 * (d % 2))))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	50000
+function	scalar	WidthBucket	Cast & Math	SELECT sum(width_bucket(d, 0, 10, 10)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	550000
+function	scalar	ZeroIfNull	Cast & Math	SELECT sum(zeroifnull(nullif(d, 1))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	440000
 function	scalar	Coalesce	Cast & Math	SELECT sum(coalesce(nullif(d, 1), 5)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	490000
 function	scalar	NullIf	Cast & Math	SELECT sum(nullif(d, 4)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	410000
 function	scalar	TypeOf	Cast & Math	SELECT sum(length(typeof(d))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	500000
@@ -31,6 +60,13 @@ function	scalar	Sign	Cast & Math	SELECT sum(sign(d - 4)) FROM (SELECT value % 10
 function	scalar	Greatest	Cast & Math	SELECT sum(greatest(d, 5)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	600000
 function	scalar	Least	Cast & Math	SELECT sum(least(d, 5)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	350000
 function	scalar	Round	Cast & Math	SELECT sum(CAST(round(d + 0.6) AS BIGINT)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	550000
+function	scalar	ConvertTimezone	Date/Time	SELECT sum(extract(hour FROM convert_timezone('UTC', 'Asia/Shanghai', make_timestamp(2024, 1, 1, d, 0, 0)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	1250000
+function	scalar	EpochMs	Date/Time	SELECT sum(epoch_ms(to_timestamp(d))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000000
+function	scalar	LastDay	Date/Time	SELECT sum(extract(day FROM last_day(make_date(2024, 2, d + 1)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	2900000
+function	scalar	MakeDate	Date/Time	SELECT sum(extract(day FROM make_date(2024, 2, d + 1))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	550000
+function	scalar	MakeTimestamp	Date/Time	SELECT sum(extract(hour FROM make_timestamp(2024, 1, 1, d, 0, 0))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
+function	scalar	ToDate	Date/Time	SELECT sum(extract(day FROM to_date('2024-01-1' || CAST(d AS VARCHAR)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	1450000
+function	scalar	ToTimestamp	Date/Time	SELECT sum(extract(second FROM to_timestamp(d))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
 function	scalar	ExtractYear	Date/Time	SELECT sum(extract(year FROM date_add('day', d, TIMESTAMP '2020-01-01 00:00:00'))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	202000000
 function	scalar	ExtractMonth	Date/Time	SELECT sum(extract(month FROM date_add('day', d, TIMESTAMP '2020-01-01 00:00:00'))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
 function	scalar	ExtractDay	Date/Time	SELECT sum(extract(day FROM date_add('day', d, TIMESTAMP '2020-01-01 00:00:00'))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	550000
@@ -45,6 +81,19 @@ function	scalar	TryParseJson	JSON	SELECT sum(length(to_json(try_parse_json('{"a"
 function	scalar	ToJson	JSON	SELECT sum(length(to_json([d]))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	300000
 function	scalar	JsonExtract	JSON	SELECT sum(length(to_json(json_extract('{"a":' || CAST(d AS VARCHAR) || '}', '$.a')))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
 function	scalar	VariantTypeof	JSON	SELECT sum(length(variant_typeof(parse_json('{"a":' || CAST(d AS VARCHAR) || '}')))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	600000
+function	scalar	ArrayCompact	JSON	SELECT sum(array_length(array_compact([d, NULL, d]))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	200000
+function	scalar	ArrayConcat	JSON	SELECT sum(array_length(array_concat([d], [d, d]))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	300000
+function	scalar	ArrayContains	JSON	SELECT sum(CASE WHEN array_contains([d, d+1], 5) THEN 1 ELSE 0 END) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	20000
+function	scalar	ArrayDistinct	JSON	SELECT sum(array_length(array_distinct([d, d+1, d]))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	200000
+function	scalar	ArrayPosition	JSON	SELECT sum(array_position([d, d+1], d+1)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	200000
+function	scalar	ArraySort	JSON	SELECT sum(CAST(to_json(array_element(array_sort([d+1, d]), 1)) AS BIGINT)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
+function	scalar	ArrayToString	JSON	SELECT sum(length(array_to_string([d, d], ','))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	300000
+function	scalar	ArraysOverlap	JSON	SELECT sum(CASE WHEN arrays_overlap([d], [2, 5]) THEN 1 ELSE 0 END) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	20000
+function	scalar	JsonObject	JSON	SELECT sum(length(to_json(json_object('a', d)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	700000
+function	scalar	JsonRemove	JSON	SELECT sum(length(to_json(json_remove(json_object('a', d), '$.a')))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	200000
+function	scalar	JsonSet	JSON	SELECT sum(length(to_json(json_set(parse_json('{}'), '$.a', d)))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	700000
+function	scalar	JsonValid	JSON	SELECT sum(CASE WHEN json_valid(CAST(d AS VARCHAR)) THEN 1 ELSE 0 END) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
+function	scalar	StripNullValues	JSON	SELECT sum(length(to_json(strip_null_values(json_object('a', d, 'b', NULL))))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	700000
 function	scalar	ArrayLength	JSON	SELECT sum(array_length([d, d])) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	200000
 function	scalar	ArrayElement	JSON	SELECT sum(CAST(to_json(array_element([d, d+1], 1)) AS BIGINT)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
 function	scalar	ArraySlice	JSON	SELECT sum(array_length(array_slice([d, d, d], 1, 2))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	200000
@@ -80,6 +129,16 @@ function	scalar	Exp	Cast & Math	SELECT sum(exp(d)) FROM (SELECT value % 10 AS d 
 operator	op	Div	Scan & Filter	SELECT sum(d / 2) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	225000
 function	scalar	Unnest	JSON	SELECT sum(CAST(to_json(v) AS BIGINT)) FROM (SELECT unnest([d, d+1]) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) u	100000	1000000
 operator	scalar	SamplePriority	Scan & Filter	SELECT count(*) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits TABLESAMPLE BERNOULLI(1000 ROWS) REPEATABLE(42)	100000	1000
+function	agg	ApproxQuantile	Aggregate	SELECT approx_quantile(d, 1.0) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	9
+function	agg	ApproxPercentile	Aggregate	SELECT approx_percentile(d, 0.0) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	0
+function	agg	ApproxQuantiles	Aggregate	SELECT array_length(approx_quantiles(d, [0.0, 1.0])) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	2
+function	agg	BitAndAgg	Aggregate	SELECT bit_and_agg(d) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	0
+function	agg	BitOrAgg	Aggregate	SELECT bit_or_agg(d) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	15
+function	agg	BitXorAgg	Aggregate	SELECT bit_xor_agg(d) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	0
+function	agg	KurtosisPop	Aggregate	SELECT round(kurtosis_pop(d)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	-1
+function	agg	KurtosisSamp	Aggregate	SELECT round(kurtosis_samp(d)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	-1
+function	agg	SkewnessPop	Aggregate	SELECT round(skewness_pop(d)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	0
+function	agg	SkewnessSamp	Aggregate	SELECT round(skewness_samp(d)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	0
 function	agg	Avg	Aggregate	SELECT avg(d) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	4.5
 function	agg	StddevPop	Aggregate	SELECT stddev_pop(d) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	2.8722813232690143
 function	agg	StddevSampCentered	Aggregate	SELECT stddev_samp(d) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	2.8722956847833423
@@ -97,6 +156,16 @@ function	agg	ArgMin	Aggregate	SELECT arg_min(9-d, d) FROM (SELECT value % 10 AS 
 function	agg	Median	Aggregate	SELECT median(d) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	4.5
 function	agg	Mode	Aggregate	SELECT mode() WITHIN GROUP (ORDER BY CASE WHEN d < 5 THEN 0 ELSE d END) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	0
 function	agg	PercentileDisc	Aggregate	SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY d) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	4
+function	agg	JsonObjectAgg	Aggregate	SELECT sum(array_length(object_keys(obj))) FROM (SELECT json_object_agg(CAST(value % 10 AS VARCHAR), value) AS obj FROM generate_series(1, 100000) t(value) GROUP BY (value - 1) DIV 10) g	100000	100000
+function	win	Ntile	Window	SELECT sum(v) FROM (SELECT ntile(4) OVER (ORDER BY d) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) w	100000	250000
+function	win	NthValue	Window	SELECT sum(v) FROM (SELECT nth_value(d, 2) OVER (ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) w	100000	0
+function	win	PercentRank	Window	SELECT sum(CASE WHEN v > 0 THEN 1 ELSE 0 END) FROM (SELECT percent_rank() OVER (ORDER BY d) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) w	100000	90000
+function	win	CumeDist	Window	SELECT sum(CASE WHEN v > 0 THEN 1 ELSE 0 END) FROM (SELECT cume_dist() OVER (ORDER BY d) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) w	100000	100000
+function	win	StddevSamp	Window	SELECT sum(round(v)) FROM (SELECT stddev_samp(d) OVER (ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) w	100000	300000
+function	win	SkewnessPop	Window	SELECT sum(round(v)) FROM (SELECT skewness_pop(d) OVER (ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) w	100000	0
+function	win	SkewnessSamp	Window	SELECT sum(round(v)) FROM (SELECT skewness_samp(d) OVER (ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) w	100000	0
+function	win	KurtosisPop	Window	SELECT sum(round(v)) FROM (SELECT kurtosis_pop(d) OVER (ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) w	100000	-100000
+function	win	KurtosisSamp	Window	SELECT sum(round(v)) FROM (SELECT kurtosis_samp(d) OVER (ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) w	100000	-100000
 function	win	DenseRank	Window	SELECT sum(v) FROM (SELECT dense_rank() OVER (ORDER BY d) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) w	100000	550000
 function	win	Count	Window	SELECT sum(v) FROM (SELECT count(d) OVER (ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) w	100000	10000000000
 function	win	Avg	Window	SELECT sum(v) FROM (SELECT avg(d) OVER (ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) v FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits) w	100000	450000

@@ -16,11 +16,12 @@
 //! Each digit occurs equally often. Scalar pins sum one cycle of 0 through 9.
 const N: u64 = 100_000;
 
+#[cfg(not(test))]
 fn main() {
     print!("{}", catalog());
 }
 
-fn catalog() -> String {
+pub(crate) fn catalog() -> String {
     use std::fmt::Write;
 
     let source = format!("(SELECT value % 10 AS d FROM generate_series(1, {N}) t(value)) digits");
@@ -41,6 +42,32 @@ fn catalog() -> String {
     let cycles = (N / 10) as i64;
 
     for (key, expr, pin) in [
+        ("Ascii", "ascii(CAST(d AS VARCHAR))", 525),
+        ("Chr", "length(chr(65 + d))", 10),
+        (
+            "Base64Encode",
+            "length(base64_encode(CAST(d AS VARCHAR)))",
+            40,
+        ),
+        (
+            "Base64Decode",
+            "octet_length(base64_decode(base64_encode(CAST(d AS VARCHAR))))",
+            10,
+        ),
+        (
+            "TryBase64Decode",
+            "octet_length(try_base64_decode(base64_encode(CAST(d AS VARCHAR))))",
+            10,
+        ),
+        ("Md5", "length(md5(CAST(d AS VARCHAR)))", 320),
+        ("Sha256", "length(sha256(CAST(d AS VARCHAR)))", 640),
+        (
+            "Xxhash64",
+            "CASE WHEN xxhash64(d) = xxhash64(CAST(d AS INT)) THEN 1 ELSE 0 END",
+            10,
+        ),
+        ("Uuid", "length(uuid())", 360),
+        ("UuidV7", "length(uuid_v7())", 360),
         ("Length", r#"length(CAST(d AS VARCHAR))"#, 10),
         (
             "OctetLength",
@@ -123,20 +150,39 @@ fn catalog() -> String {
             &(pin * cycles),
         );
     }
-    for (key, expr, pin) in [(
+    emit(
+        "scalar",
         "RegexpExtract",
-        r#"CAST(regexp_extract('x' || CAST(d AS VARCHAR), '([0-9])', 1) AS BIGINT)"#,
-        45,
-    )] {
-        emit(
-            "scalar",
-            key,
-            "Regex",
-            &format!("SELECT sum({expr}) FROM {source}"),
-            &(pin * cycles),
-        );
-    }
+        "Regex",
+        &format!(
+            "SELECT sum(CAST(regexp_extract('x' || CAST(d AS VARCHAR), '([0-9])', 1) AS BIGINT)) FROM {source}"
+        ),
+        &(45 * cycles),
+    );
     for (key, expr, pin) in [
+        ("Acos", "round(degrees(acos(d % 2)))", 450),
+        ("Asin", "round(degrees(asin(d % 2)))", 450),
+        ("Atan", "round(degrees(atan(d % 2)))", 225),
+        ("Atan2", "round(degrees(atan2(d + 1, d + 1)))", 450),
+        ("Cbrt", "round(cbrt(d * d * d))", 45),
+        ("Cos", "round(cos(radians(180 * d)))", 0),
+        ("Degrees", "round(degrees(radians(d)))", 45),
+        ("Div0", "div0(d, d)", 9),
+        ("IsInf", "CASE WHEN is_inf(d) THEN 0 ELSE 1 END", 10),
+        ("IsNan", "CASE WHEN is_nan(d) THEN 0 ELSE 1 END", 10),
+        ("Log", "round(log(2, power(2, d)))", 45),
+        ("NullIfZero", "coalesce(nullifzero(d), 10)", 55),
+        ("Pi", "round(pi() * d)", 141),
+        ("Radians", "round(radians(d * 180))", 141),
+        (
+            "Random",
+            "CASE WHEN random() BETWEEN 0 AND 1 THEN 1 ELSE 0 END",
+            10,
+        ),
+        ("Sin", "round(sin(radians(90 * (d % 2))))", 5),
+        ("Tan", "round(tan(radians(45 * (d % 2))))", 5),
+        ("WidthBucket", "width_bucket(d, 0, 10, 10)", 55),
+        ("ZeroIfNull", "zeroifnull(nullif(d, 1))", 44),
         ("Coalesce", r#"coalesce(nullif(d, 1), 5)"#, 49),
         ("NullIf", r#"nullif(d, 4)"#, 41),
         ("TypeOf", r#"length(typeof(d))"#, 50),
@@ -158,6 +204,33 @@ fn catalog() -> String {
         );
     }
     for (key, expr, pin) in [
+        (
+            "ConvertTimezone",
+            "extract(hour FROM convert_timezone('UTC', 'Asia/Shanghai', make_timestamp(2024, 1, 1, d, 0, 0)))",
+            125,
+        ),
+        ("EpochMs", "epoch_ms(to_timestamp(d))", 45000),
+        (
+            "LastDay",
+            "extract(day FROM last_day(make_date(2024, 2, d + 1)))",
+            290,
+        ),
+        (
+            "MakeDate",
+            "extract(day FROM make_date(2024, 2, d + 1))",
+            55,
+        ),
+        (
+            "MakeTimestamp",
+            "extract(hour FROM make_timestamp(2024, 1, 1, d, 0, 0))",
+            45,
+        ),
+        (
+            "ToDate",
+            "extract(day FROM to_date('2024-01-1' || CAST(d AS VARCHAR)))",
+            145,
+        ),
+        ("ToTimestamp", "extract(second FROM to_timestamp(d))", 45),
         (
             "ExtractYear",
             r#"extract(year FROM date_add('day', d, TIMESTAMP '2020-01-01 00:00:00'))"#,
@@ -233,6 +306,55 @@ fn catalog() -> String {
             "VariantTypeof",
             r#"length(variant_typeof(parse_json('{"a":' || CAST(d AS VARCHAR) || '}')))"#,
             60,
+        ),
+        (
+            "ArrayCompact",
+            "array_length(array_compact([d, NULL, d]))",
+            20,
+        ),
+        ("ArrayConcat", "array_length(array_concat([d], [d, d]))", 30),
+        (
+            "ArrayContains",
+            "CASE WHEN array_contains([d, d+1], 5) THEN 1 ELSE 0 END",
+            2,
+        ),
+        (
+            "ArrayDistinct",
+            "array_length(array_distinct([d, d+1, d]))",
+            20,
+        ),
+        ("ArrayPosition", "array_position([d, d+1], d+1)", 20),
+        (
+            "ArraySort",
+            "CAST(to_json(array_element(array_sort([d+1, d]), 1)) AS BIGINT)",
+            45,
+        ),
+        ("ArrayToString", "length(array_to_string([d, d], ','))", 30),
+        (
+            "ArraysOverlap",
+            "CASE WHEN arrays_overlap([d], [2, 5]) THEN 1 ELSE 0 END",
+            2,
+        ),
+        ("JsonObject", "length(to_json(json_object('a', d)))", 70),
+        (
+            "JsonRemove",
+            "length(to_json(json_remove(json_object('a', d), '$.a')))",
+            20,
+        ),
+        (
+            "JsonSet",
+            "length(to_json(json_set(parse_json('{}'), '$.a', d)))",
+            70,
+        ),
+        (
+            "JsonValid",
+            "CASE WHEN json_valid(CAST(d AS VARCHAR)) THEN 1 ELSE 0 END",
+            10,
+        ),
+        (
+            "StripNullValues",
+            "length(to_json(strip_null_values(json_object('a', d, 'b', NULL))))",
+            70,
         ),
         ("ArrayLength", r#"array_length([d, d])"#, 20),
         (
@@ -360,6 +482,22 @@ fn catalog() -> String {
         )
     };
 
+    // Use endpoints so approximate quantiles have a deterministic answer.
+    agg("ApproxQuantile", "approx_quantile(d, 1.0)", "9");
+    agg("ApproxPercentile", "approx_percentile(d, 0.0)", "0");
+    agg(
+        "ApproxQuantiles",
+        "array_length(approx_quantiles(d, [0.0, 1.0]))",
+        "2",
+    );
+    agg("BitAndAgg", "bit_and_agg(d)", "0");
+    agg("BitOrAgg", "bit_or_agg(d)", "15");
+    agg("BitXorAgg", "bit_xor_agg(d)", "0");
+    // The symmetric ten-digit distribution has zero skew and excess kurtosis near -1.22.
+    agg("KurtosisPop", "round(kurtosis_pop(d))", "-1");
+    agg("KurtosisSamp", "round(kurtosis_samp(d))", "-1");
+    agg("SkewnessPop", "round(skewness_pop(d))", "0");
+    agg("SkewnessSamp", "round(skewness_samp(d))", "0");
     agg("Avg", "avg(d)", "4.5");
     agg("StddevPop", "stddev_pop(d)", &8.25_f64.sqrt().to_string());
     agg(
@@ -402,127 +540,51 @@ fn catalog() -> String {
         "4",
     );
 
+    emit(
+        "agg",
+        "JsonObjectAgg",
+        "Aggregate",
+        &format!(
+            "SELECT sum(array_length(object_keys(obj))) FROM (SELECT json_object_agg(CAST(value % 10 AS VARCHAR), value) AS obj FROM generate_series(1, {N}) t(value) GROUP BY (value - 1) DIV 10) g"
+        ),
+        &N,
+    );
+
     // Ties have equal d. Each aggregate sees the whole partition.
     for (key, expr, pin) in [
+        ("Ntile", "ntile(4)", 25),
+        ("NthValue", "nth_value(d, 2)", 0),
+        ("PercentRank", "percent_rank()", 9),
+        ("CumeDist", "cume_dist()", 10),
+        ("StddevSamp", "stddev_samp(d)", 30),
+        ("SkewnessPop", "skewness_pop(d)", 0),
+        ("SkewnessSamp", "skewness_samp(d)", 0),
+        ("KurtosisPop", "kurtosis_pop(d)", -10),
+        ("KurtosisSamp", "kurtosis_samp(d)", -10),
         ("DenseRank", "dense_rank()", 55),
-        ("Count", "count(d)", 10 * N),
+        ("Count", "count(d)", 10 * N as i64),
         ("Avg", "avg(d)", 45),
         ("Min", "min(d)", 0),
         ("Max", "max(d)", 90),
         ("FirstValue", "first_value(d)", 0),
         ("LastValue", "last_value(d)", 90),
     ] {
-        let frame = if key == "DenseRank" {
+        let frame = if matches!(key, "DenseRank" | "Ntile" | "PercentRank" | "CumeDist") {
             ""
         } else {
             " ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
         };
+        let reduce = match key {
+            "CumeDist" | "PercentRank" => "CASE WHEN v > 0 THEN 1 ELSE 0 END",
+            "StddevSamp" | "SkewnessPop" | "SkewnessSamp" | "KurtosisPop" | "KurtosisSamp" => {
+                "round(v)"
+            }
+            _ => "v",
+        };
         let sql = format!(
-            "SELECT sum(v) FROM (SELECT {expr} OVER (ORDER BY d{frame}) v FROM {source}) w"
+            "SELECT sum({reduce}) FROM (SELECT {expr} OVER (ORDER BY d{frame}) v FROM {source}) w"
         );
-        emit("win", key, "Window", &sql, &(pin * (N / 10)));
+        emit("win", key, "Window", &sql, &(pin * cycles));
     }
     output
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeSet;
-
-    #[test]
-    fn checked_in_catalog_matches_generator() {
-        assert_eq!(catalog(), include_str!("registry.tsv"));
-    }
-
-    #[test]
-    fn all_default_entries_have_a_case() {
-        let rust = include_str!("../../crates/goose-function/src/registry.rs");
-        let defaults = rust
-            .split_once("fn register_default_binaries")
-            .unwrap()
-            .1
-            .split_once("pub fn binary(")
-            .unwrap()
-            .0;
-        let mut registered = BTreeSet::new();
-        for (group, prefix) in [
-            ("op", "BinaryOp::"),
-            ("op", "UnaryOp::"),
-            ("agg", "AggFunc::"),
-            ("win", "WindowFunc::"),
-        ] {
-            for rest in defaults.split(prefix).skip(1) {
-                let key = rest
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .next()
-                    .unwrap();
-                registered.insert((group, key));
-            }
-        }
-        for rest in defaults.split("scalar_entry!(").skip(1) {
-            let key = rest
-                .split(',')
-                .next()
-                .unwrap()
-                .split_whitespace()
-                .last()
-                .unwrap();
-            registered.insert(("scalar", key));
-        }
-
-        let table = catalog();
-        let mut covered = BTreeSet::new();
-        for row in table.lines() {
-            let mut fields = row.split('\t').skip(1);
-            let entry = (fields.next().unwrap(), fields.next().unwrap());
-            assert!(covered.insert(entry), "duplicate {entry:?}");
-        }
-        // Larger cases already present in the suite. Check their IDs too.
-        let original = include_str!("cases.py");
-        for (group, id, keys) in [
-            ("scalar", "fn-str-lower-upper", "Lower Upper"),
-            ("scalar", "fn-str-substr", "Substring"),
-            ("scalar", "fn-str-concat", "Concat"),
-            ("scalar", "fn-str-split-part", "SplitPart"),
-            ("scalar", "fn-str-like-contains", "Like"),
-            ("scalar", "fn-regex-matches", "RegexpMatches"),
-            ("scalar", "fn-regex-replace", "RegexpReplace"),
-            ("scalar", "fn-dt-date-trunc", "DateTrunc"),
-            ("scalar", "fn-dt-date-add-diff", "DateAdd DateDiff"),
-            ("scalar", "fn-dt-strptime", "Strptime"),
-            ("scalar", "fn-json-extract-path", "JsonExtractString"),
-            ("scalar", "fn-math-bitwise", "Abs"),
-            ("scalar", "fn-math-transcendental", "Floor Sqrt Ceil Ln"),
-            ("agg", "op-agg-global-sum-min-max", "Sum Min Max"),
-            ("agg", "op-agg-count-distinct-int", "Count"),
-            ("agg", "fn-agg-approx-count-distinct", "ApproxCountDistinct"),
-            ("agg", "fn-agg-percentile-cont", "PercentileCont"),
-            ("agg", "fn-agg-string-agg", "StringAgg"),
-            ("agg", "fn-agg-array-agg", "ArrayAgg"),
-            ("win", "op-window-running-sum", "Sum"),
-            ("win", "op-window-row-number-partitioned", "RowNumber"),
-            ("win", "fn-win-lag-lead", "Lag Lead"),
-            ("win", "fn-win-rank", "Rank"),
-        ] {
-            assert!(original.contains(&format!("id=\"{id}\"")), "missing {id}");
-            for key in keys.split_whitespace() {
-                assert!(covered.insert((group, key)));
-            }
-        }
-        // Internal-only / retired-from-SQL scalar entries still registered in goose-function.
-        for key in [
-            "TimeBucket",
-            "DateParse",
-            "JsonExtractScalar",
-            "VariantGet",
-            "VariantGetStr",
-            "VariantGetField",
-            "VariantGetFieldStr",
-            "IsNullValue",
-        ] {
-            assert!(covered.insert(("scalar", key)));
-        }
-        assert_eq!(registered, covered);
-    }
 }

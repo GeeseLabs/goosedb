@@ -89,6 +89,14 @@ pub mod test_utils {
     pub use crate::vectorize::vectorize_2_nullable_fallible;
     pub use crate::vectorize::vectorize_3_fallible;
 
+    pub fn operator_names() -> impl Iterator<Item = String> {
+        let reg = crate::FuncRegistry::get();
+        reg.binaries
+            .keys()
+            .map(|op| format!("{op:?}"))
+            .chain(reg.unaries.keys().map(|op| format!("{op:?}")))
+    }
+
     pub fn cast_vector_with_active(
         vec: &goose_vector::Vector,
         active: Option<&goose_vector::Bitmap>,

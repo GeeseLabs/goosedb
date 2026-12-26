@@ -32,8 +32,10 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::binary;
+use goose_ir::col_ref;
 use goose_ir::col_typed;
 use goose_ir::lit;
+use goose_ir::next_column_id;
 use goose_ir::scalar_fn;
 use goose_ir::variant::parse_json;
 use goose_vector::MemoryTableSource;
@@ -55,14 +57,15 @@ fn subquery_join_residual_filter(bencher: Bencher) {
     let left_per_batch = 256usize;
     let right_rows = 512usize;
 
+    // The subquery executor projects residual inputs by bound column ID.
     let left_schema = Arc::new(Schema::new(vec![
-        Field::new("lk", DataType::Int64, false),
-        Field::new("l_code", DataType::Int64, false),
+        Field::new("lk", DataType::Int64, false).with_id(next_column_id()),
+        Field::new("l_code", DataType::Int64, false).with_id(next_column_id()),
     ]));
     let right_schema = Arc::new(Schema::new(vec![
-        Field::new("rk", DataType::Int64, false),
-        Field::new("r_tag", DataType::Utf8, false),
-        Field::new("r_code", DataType::Int64, false),
+        Field::new("rk", DataType::Int64, false).with_id(next_column_id()),
+        Field::new("r_tag", DataType::Utf8, false).with_id(next_column_id()),
+        Field::new("r_code", DataType::Int64, false).with_id(next_column_id()),
     ]));
 
     let mut left_batches = Vec::with_capacity(left_batches_n);
@@ -124,18 +127,18 @@ fn subquery_join_residual_filter(bencher: Bencher) {
     );
 
     let out_schema = Schema::new(vec![
-        Field::new("lk", DataType::Int64, false),
-        Field::new("l_code", DataType::Int64, false),
-        Field::new("mark", DataType::Boolean, true),
+        left_schema.field(0).clone(),
+        left_schema.field(1).clone(),
+        Field::new("mark", DataType::Boolean, true).with_id(next_column_id()),
     ]);
     let residual = binary(
         scalar_fn(
             ScalarFunc::Like,
-            vec![col_typed(None, "r_tag", DataType::Utf8), lit("%tag_3%")],
+            vec![col_ref(right_schema.field(1)), lit("%tag_3%")],
         ),
         BinaryOp::And,
         Expr::InList {
-            expr: Box::new(col_typed(None, "r_code", DataType::Int64)),
+            expr: Box::new(col_ref(right_schema.field(2))),
             list: vec![
                 lit(1_i64),
                 lit(3_i64),
@@ -158,16 +161,8 @@ fn subquery_join_residual_filter(bencher: Bencher) {
         build_side: BuildSide::Right,
         join_type: JoinType::LeftMark,
         on: vec![(
-            binary(
-                col_typed(None, "lk", DataType::Int64),
-                BinaryOp::Add,
-                lit(0_i64),
-            ),
-            binary(
-                col_typed(None, "rk", DataType::Int64),
-                BinaryOp::Add,
-                lit(0_i64),
-            ),
+            binary(col_ref(left_schema.field(0)), BinaryOp::Add, lit(0_i64)),
+            binary(col_ref(right_schema.field(0)), BinaryOp::Add, lit(0_i64)),
         )],
         filter: Some(residual),
         null_equals_null: vec![false],
@@ -177,6 +172,27 @@ fn subquery_join_residual_filter(bencher: Bencher) {
     let config = single_driver_config();
     let ctx = ExecutionContext::local(&config, &catalog);
     let total_rows = left_batches_n * left_per_batch;
+    if super::smoke() {
+        let (out, _) = execute_physical_plan(&plan, &ctx).unwrap();
+        assert_eq!(
+            out.iter().map(RowVector::active_rows).sum::<usize>(),
+            total_rows
+        );
+        for batch in &out {
+            for row in batch.active_indices() {
+                let ScalarValue::Int64(key) = batch.column(0).get_scalar(row) else {
+                    panic!("expected an integer join key");
+                };
+                let expected = (key as usize..right_rows)
+                    .step_by(64)
+                    .any(|i| i % 11 == 3 && matches!(i % 16, 1 | 3 | 5 | 7 | 9 | 11));
+                assert_eq!(
+                    batch.column(2).get_scalar(row),
+                    ScalarValue::Boolean(expected)
+                );
+            }
+        }
+    }
     bencher
         .counter(ItemsCount::new(total_rows))
         .bench_local(|| {

@@ -49,7 +49,7 @@ python3 -m unittest benchmarks/ops_funcs/test_ops_funcs.py
 
 ## Registry coverage
 
-The suite includes 47 larger workloads and 114 registry probes. Together they
+The suite includes 47 larger workloads and 175 registry probes. Together they
 exercise SQL for the default scalar, aggregate, window, binary and unary
 entries in `crates/goose-function/src/registry.rs`. This measures whole SQL
 queries, including input generation and result reduction. The optimizer may
@@ -72,13 +72,13 @@ cd benchmarks/ops_funcs
 mkdir -p results
 rustc --edition 2024 registry.rs -o results/catalog
 results/catalog > registry.tsv
-rustc --edition 2024 --test registry.rs -o results/catalog-tests
-results/catalog-tests
+cd ../..
+cargo test --locked -p goose-function --test benchmark_registry
 ```
 
-The tests compare the table byte for byte and check registry names against
-probes and existing case IDs. If the registration macros change, update the
-source scanner in the test as well.
+The workspace tests compare the table byte for byte and enumerate the live
+function registry. Each entry needs a probe or a mapping to a larger case
+in `crates/goose-function/tests/benchmark_registry.rs`.
 
 ## What is measured
 
@@ -112,7 +112,7 @@ partitioned `ROW_NUMBER`).
 Functions: string (`substr`, `lower`/`upper`, `concat`, `split_part`, `LIKE`,
 `ILIKE`), regex (`regexp_matches`, `regexp_replace`), date/time
 (`date_trunc`, `extract`, `date_add`/`date_diff`, string-to-timestamp casts,
-`strptime`), JSON (`json_extract_string`, `->`/`->>`), cast and math
+`strptime`), JSON (`JSON_EXTRACT`, nested subscripts), cast and math
 (int/string/double/decimal casts, bitwise operators, `sqrt`/`ln`), aggregate
 functions (`percentile_cont`, `approx_count_distinct`, `string_agg`,
 `array_agg`) and window functions (`lag`/`lead`, `rank`).
