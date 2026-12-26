@@ -350,6 +350,9 @@ impl ObjectStoreJobStore {
         let expected = if let Some((etag, data)) = current {
             let saved: JobRecord =
                 serde_json::from_slice(&data).map_err(|e| ControlError::internal(e.to_string()))?;
+            if saved.job_id != job.job_id {
+                exn::bail!(ControlError::internal("Mismatched job ID"));
+            }
             if saved.state.terminal() {
                 return Ok(Some(saved));
             }
@@ -363,7 +366,7 @@ impl ObjectStoreJobStore {
         }
         let winner = self
             .read_job(&job.job_id)?
-            .filter(|r| r.state.terminal())
+            .filter(|r| r.job_id == job.job_id && r.state.terminal())
             .ok_or_else(|| ControlError::cas_conflict("Concurrent job update"))?;
         Ok(Some(winner))
     }
@@ -413,6 +416,14 @@ impl ObjectStoreJobStore {
 
     fn load(&self, id: &str, missing: impl FnOnce() -> Option<JobRecord>) -> Option<JobRecord> {
         if let Some(job) = self.hot.get(id) {
+            if job.publication_uncertain
+                && let Ok(Some(saved)) = self.read_job(id)
+                && saved.job_id == id
+                && saved.state.terminal()
+            {
+                let _ = self.hot.update(&saved);
+                return Some(saved);
+            }
             return Some(job);
         }
         if !super::is_valid_job_id(id) {
@@ -485,29 +496,35 @@ impl JobStore for ObjectStoreJobStore {
             Err(e) => {
                 let mut failed = job.clone();
                 failed.result_uri = None;
-                if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
-                    // The server may have committed before the response timed out.
-                    // Fence a delayed PUT with the failure against the same version.
-                    let _cleanup = goose_vector::QueryDeadline::default().replace();
+                let error = if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
                     let timeout = super::StopReason::Timeout.error();
                     failed.finish_error(&timeout);
-                    match self.publish(&failed) {
-                        Ok(Some(winner)) => failed = winner,
-                        Ok(None) => {}
-                        Err(e) => log::warn!("Cannot persist job timeout: {e}"),
-                    }
-                    (failed, timeout.into())
+                    timeout.into()
                 } else {
-                    failed.finish(
-                        JobState::Failed,
-                        Some((e.code, "Cannot persist job state".into())),
-                    );
-                    (failed, e)
+                    if job.state == JobState::Succeeded {
+                        failed.finish(
+                            JobState::Failed,
+                            Some((e.code, "Cannot persist job state".into())),
+                        );
+                    }
+                    e
+                };
+                // Read the durable winner outside the query deadline. If unfinished,
+                // fence a delayed PUT with a conditional terminal write before cleanup.
+                let _cleanup = goose_vector::QueryDeadline::default().replace();
+                match self.publish(&failed) {
+                    Ok(Some(winner)) => failed = winner,
+                    Ok(None) => {}
+                    Err(e) => {
+                        failed.publication_uncertain = true;
+                        log::warn!("Cannot reconcile job publication: {e}");
+                    }
                 }
+                (failed, error)
             }
         };
         self.hot.update(&winner)?;
-        if winner.state == JobState::Succeeded && job.state == JobState::Succeeded {
+        if winner.same_result(job) {
             return Ok(());
         }
         Err(error)

@@ -21,6 +21,8 @@ use goose_control::BearerToken;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::JobOptions;
+use goose_control::JobRequest;
+use goose_control::JobState;
 use goose_control::JobStoreTier;
 use goose_control::MemoryJobStore;
 use goose_control::http_request;
@@ -3842,6 +3844,103 @@ async fn pause_terminal_put(
     spill.release.set();
     publish.wait().await;
     (job["job_id"].as_str().unwrap().into(), publish)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_put_reconciles_result_publication() {
+    use Fault::*;
+    #[derive(Clone, Copy)]
+    enum Fault {
+        MissingEtag,
+        Unreadable,
+        PutRejected,
+        Winner(JobState),
+    }
+
+    for fault in [
+        MissingEtag,
+        Unreadable,
+        PutRejected,
+        Winner(JobState::Cancelled),
+        Winner(JobState::Succeeded),
+    ] {
+        let data = Arc::new(mock_s3::MockS3Server::default());
+        let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+        let control = durable_plane(addr, Duration::from_secs(3600));
+        let jobs = control.jobs.clone();
+        let mut req = JobRequest::sql("SELECT 42");
+        req.result_mode = Some("spill_parquet".into());
+        let (mut job, reservation) = jobs.reserve_for_test(&control, &req, |_| Ok(())).unwrap();
+        let id = job.job_id.clone();
+        let key = format!("state/jobs/{id}.json");
+        let result = format!("state/results/{id}.parquet");
+        let put = data.pause_next("PUT", "state/jobs/");
+        let run_id = id.clone();
+        let run = tokio::task::spawn_blocking(move || {
+            control
+                .jobs
+                .run_for_test(&control, &run_id, req, None, true)
+        });
+        put.wait().await;
+        assert!(data.objects.read().unwrap().contains_key(&result));
+        match fault {
+            Winner(state) => {
+                job.state = state;
+                if state == JobState::Succeeded {
+                    job.result_uri = Some("stream://consumed".into());
+                }
+                data.insert(&key, serde_json::to_vec(&job).unwrap());
+            }
+            PutRejected => {
+                data.put_errors
+                    .lock()
+                    .push((".json", Some("403 Forbidden")));
+            }
+            MissingEtag | Unreadable => {
+                *data.omit_put_etag.lock() = Some(key.clone());
+                if matches!(fault, Unreadable) {
+                    data.head_errors.lock().push((".json", "403 Forbidden"));
+                }
+            }
+        }
+        put.release.set();
+        let answer = run.await.unwrap();
+        assert_eq!(jobs.active_job_count(), 0);
+        drop(reservation);
+        match fault {
+            Winner(state) => {
+                assert_eq!(answer.unwrap_err().code, goose_ir::ErrorCode::CasConflict);
+                assert_eq!(jobs.store.get(&id).unwrap().state, state);
+                assert_eq!(
+                    data.objects.read().unwrap().contains_key(&result),
+                    state == JobState::Succeeded
+                );
+            }
+            PutRejected => {
+                assert!(answer.is_err());
+                assert!(data.put_errors.lock().is_empty());
+                assert_eq!(jobs.store.get(&id).unwrap().state, JobState::Failed);
+                assert!(!data.objects.read().unwrap().contains_key(&result));
+            }
+            MissingEtag | Unreadable => {
+                if matches!(fault, MissingEtag) {
+                    answer.unwrap();
+                } else {
+                    assert!(answer.is_err());
+                    assert!(data.head_errors.lock().is_empty());
+                }
+                assert!(!data.delete_counts.read().unwrap().contains_key(&result));
+                assert_eq!(jobs.cancel_job(&id).unwrap().state, JobState::Succeeded);
+                let cold = durable_plane(addr, Duration::from_secs(3600));
+                let saved = cold.jobs.store.get(&id).unwrap();
+                assert_eq!(saved.state, JobState::Succeeded);
+                let rows = cold.jobs.results_for_test().page(&saved, 0, 1).unwrap();
+                assert_eq!(json!(rows), json!([[42]]));
+            }
+        }
+        shutdown.request_shutdown();
+        task.await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
