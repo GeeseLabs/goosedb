@@ -220,7 +220,8 @@ pub(super) fn push_in_scope(
         }
     }
     if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
-        let orig_child_ids = orig_id.map(|id| ctx.memo.child_ids_of(id).to_vec());
+        let orig_child_ids =
+            orig_id.map(|id| crate::support::bindings::cte_children(ctx.memo, id, ctes, body));
         let with_ptr = ctes.as_ptr() as usize;
         let mut undo = Vec::with_capacity(ctes.len());
         let mut struct_undo = Vec::with_capacity(ctes.len());
@@ -257,7 +258,7 @@ pub(super) fn push_in_scope(
                 let cte_inv = allow_inverse && !ctx.analysis.is_blocked(with_ptr, def.id);
                 ctx.analysis.forget_node(&def.plan);
                 let def_scope_id = ctx.memo.mask_scope(cur_scope_id, def.id);
-                let def_orig_id = orig_child_ids.as_ref().map(|ids| ids[i]);
+                let def_orig_id = orig_child_ids.as_ref().map(|(ids, _)| ids[i]);
                 let def_hint = def_orig_id.map_or(NodeMemoHint::None, NodeMemoHint::Exact);
                 let out = if env_defs.is_empty() {
                     push_in_scope(
@@ -310,7 +311,7 @@ pub(super) fn push_in_scope(
             }
             ctx.analysis.forget_with_ctes(with_ptr);
             ctx.analysis.forget_node(body.as_ref());
-            let body_orig_id = orig_child_ids.as_ref().map(|ids| ids[num_ctes]);
+            let body_orig_id = orig_child_ids.as_ref().map(|(_, body)| *body);
             let body_hint = body_orig_id.map_or(NodeMemoHint::None, NodeMemoHint::Exact);
             let body_env = if env_defs.is_empty() {
                 None
@@ -877,14 +878,8 @@ fn push_node(
             drop(columns);
             drop((ls, rs));
             *condition = combine_conjunction(keep);
-            let l_was_filter = matches!(left.as_ref(), LogicalPlan::Filter { .. });
-            let r_was_filter = matches!(right.as_ref(), LogicalPlan::Filter { .. });
-            let l_inner_id = cids
-                .as_ref()
-                .and_then(|ids| l_was_filter.then(|| ctx.memo.child_ids_of(ids[0])[0]));
-            let r_inner_id = cids
-                .as_ref()
-                .and_then(|ids| r_was_filter.then(|| ctx.memo.child_ids_of(ids[1])[0]));
+            // push_child_filter_tracked wraps the entire child, even
+            // when that child is itself a filter.
             let lc = push_child_filter_tracked(left, l, ctx.analysis);
             let rc = push_child_filter_tracked(right, r, ctx.analysis);
             let changed = normalized | lc | rc;
@@ -892,14 +887,14 @@ fn push_node(
                 let lh = if !lc {
                     NodeMemoHint::Exact(ids[0])
                 } else if matches!(left.as_ref(), LogicalPlan::Filter { .. }) {
-                    NodeMemoHint::FilterInput(l_inner_id.unwrap_or(ids[0]))
+                    NodeMemoHint::FilterInput(ids[0])
                 } else {
                     NodeMemoHint::None
                 };
                 let rh = if !rc {
                     NodeMemoHint::Exact(ids[1])
                 } else if matches!(right.as_ref(), LogicalPlan::Filter { .. }) {
-                    NodeMemoHint::FilterInput(r_inner_id.unwrap_or(ids[1]))
+                    NodeMemoHint::FilterInput(ids[1])
                 } else {
                     NodeMemoHint::None
                 };
@@ -922,7 +917,7 @@ fn push_node(
                 NodeMemoHint::FilterInput(iid) => Some(iid),
                 NodeMemoHint::None => None,
             };
-            let mut saved_children: Vec<(usize, PlanId, Option<PlanId>)> = Vec::new();
+            let mut saved_children: Vec<(usize, PlanId)> = Vec::new();
             if let Some(iid) = input_id
                 && !matches!(input.as_ref(), LogicalPlan::WithCtes { .. })
             {
@@ -931,10 +926,7 @@ fn push_node(
                 for (child, gid) in input.children().into_iter().zip(gids) {
                     let safe = plan_is_infallible_memo(child, gid, scope_id, env, ctx.memo);
                     ctx.analysis.set_node_safe(child, safe);
-                    let inner_gid = matches!(child, LogicalPlan::Filter { .. })
-                        .then(|| ctx.memo.child_ids_of(gid).first().copied())
-                        .flatten();
-                    saved_children.push((child as *const LogicalPlan as usize, gid, inner_gid));
+                    saved_children.push((child as *const LogicalPlan as usize, gid));
                 }
             }
             let input_schema_arc = input_id.map(|iid| ctx.memo.schema_of(iid));
@@ -967,9 +959,7 @@ fn push_node(
                     .into_iter()
                     .map(|c| {
                         let ptr = c as *const LogicalPlan as usize;
-                        if let Some(&(_, gid, inner_gid)) =
-                            saved_children.iter().find(|&&(p, _, _)| p == ptr)
-                        {
+                        if let Some(&(_, gid)) = saved_children.iter().find(|&&(p, _)| p == ptr) {
                             if !matches!(c, LogicalPlan::TableScan(_))
                                 && ctx.analysis.has_node_safe(c)
                             {
@@ -977,7 +967,7 @@ fn push_node(
                             } else if let LogicalPlan::Filter { input: cin, .. } = c
                                 && ctx.analysis.has_node_safe(cin)
                             {
-                                NodeMemoHint::FilterInput(inner_gid.unwrap_or(gid))
+                                NodeMemoHint::FilterInput(gid)
                             } else {
                                 NodeMemoHint::None
                             }

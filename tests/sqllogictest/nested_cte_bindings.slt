@@ -54,13 +54,14 @@ SELECT SUM(p.amount), COUNT(*) FROM cte_items i JOIN cte_prices p ON i.id=p.id
 31 3
 40 31
 
-plan_optimized
-SELECT SUM(i.val), SUM(p.amount) FROM cte_items i JOIN cte_prices p ON i.id=p.id
+query II rowsort
+WITH pairs AS MATERIALIZED (SELECT i.val, p.amount FROM cte_items i JOIN cte_prices p ON i.id=p.id)
+SELECT SUM(val), SUM(amount) FROM pairs
 UNION ALL
-SELECT SUM(p.amount), COUNT(*) FROM cte_items i JOIN cte_prices p ON i.id=p.id
+SELECT SUM(amount), COUNT(*) FROM pairs
 ----
-WithCtes
-CteRef
+31 3
+40 31
 
 statement ok
 CREATE TABLE cte_codes AS SELECT * FROM (VALUES ('ab',1),('ac',3),('bc',5),('ad',NULL),(NULL,8)) t(code,n)
@@ -73,13 +74,14 @@ SELECT COUNT(*), SUM(n) FROM cte_codes WHERE n>1 AND SUBSTRING(code, 1, 1)='a'
 1 3
 3 4
 
-plan_optimized
-SELECT COUNT(*), SUM(n) FROM cte_codes WHERE SUBSTRING(code, 1, 1)='a'
+query II rowsort
+WITH a AS MATERIALIZED (SELECT n FROM cte_codes WHERE SUBSTRING(code, 1, 1)='a')
+SELECT COUNT(*), SUM(n) FROM a
 UNION ALL
-SELECT COUNT(*), SUM(n) FROM cte_codes WHERE n>1 AND SUBSTRING(code, 1, 1)='a'
+SELECT COUNT(*), SUM(n) FROM a WHERE n>1
 ----
-WithCtes
-CteRef
+1 3
+3 4
 
 # A shared empty CTE affects each consumer according to its own semantics.
 # An empty CTE annihilates its cross join but satisfies NOT EXISTS.

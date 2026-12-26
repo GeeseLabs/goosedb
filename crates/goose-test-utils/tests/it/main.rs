@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod dst_smoke;
 mod iceberg_partitions;
 #[path = "../common/sql_logic.rs"]
 mod sql_logic;

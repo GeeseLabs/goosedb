@@ -127,6 +127,26 @@ pub(super) struct BindScope {
 }
 
 impl BindScope {
+    pub(super) fn qualify_relation(&mut self, parts: &[IdentRef<'_>], folded: bool) {
+        if parts.len() < 2 {
+            return;
+        }
+        let qualifiers = parts
+            .iter()
+            .map(|part| {
+                if folded && !part.quoted {
+                    part.value.to_ascii_lowercase()
+                } else {
+                    part.value.to_owned()
+                }
+            })
+            .collect::<Vec<_>>();
+        for col in &mut self.cols {
+            col.qualifier_parts.clone_from(&qualifiers);
+            col.qualifier_suffixes = true;
+        }
+    }
+
     pub(super) fn from_schema(qualifier: Option<String>, schema: &Schema) -> Self {
         Self::from_scan_schema(qualifier, schema, schema.len())
     }

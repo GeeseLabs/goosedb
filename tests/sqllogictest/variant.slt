@@ -33,7 +33,7 @@ ORDER BY id
 6 true NULL NULL
 
 # Strict PARSE_JSON must fail on malformed input
-statement error
+statement error InvalidSql
 SELECT PARSE_JSON('{not valid')
 
 # Subscript access, nested array/object paths, JSON_EXTRACT and ARRAY_LENGTH
@@ -146,7 +146,7 @@ SELECT t.a FROM (VALUES (1)) t(a)
 ----
 1
 
-statement error
+statement error InvalidSql
 SELECT catalog.t.a FROM (VALUES (1)) t(a)
 
 query I nosort
@@ -157,7 +157,7 @@ SELECT 3 AS user WHERE user = 3
 statement error ambiguous_column
 SELECT user FROM (VALUES (1)) a(user) CROSS JOIN (VALUES (2)) b(user)
 
-statement error
+statement error InvalidSql
 SELECT doc.zip FROM (VALUES (1)) t(doc)
 
 # UNNEST expands selected rows, with NULL padding for zipped arrays.
@@ -226,35 +226,35 @@ SELECT CAST(UNNEST((SELECT PARSE_JSON('[7]'))) AS BIGINT)
 ----
 7
 
-statement error
+statement error TypeMismatch
 SELECT UNNEST(PARSE_JSON('17'))
 
-statement error
+statement error TypeMismatch
 SELECT UNNEST(17)
 
-statement error
+statement error InvalidSql
 SELECT COUNT(UNNEST(PARSE_JSON('[1]')))
 
-statement error
+statement error InvalidSql
 SELECT 1 WHERE UNNEST(PARSE_JSON('[true]')) IS NOT NULL
 
-statement error
+statement error InvalidSql
 SELECT COUNT(*) GROUP BY UNNEST(PARSE_JSON('[1]'))
 
-statement error
+statement error InvalidSql
 SELECT COUNT(*) HAVING UNNEST(PARSE_JSON('[1]')) IS NOT NULL
 
-statement error
+statement error InvalidSql
 SELECT a.k FROM (VALUES (1)) a(k) JOIN (VALUES (2)) b(k)
 ON UNNEST(PARSE_JSON('[true]')) IS NOT NULL
 
-statement error
+statement error InvalidSql
 SELECT LAG(UNNEST(PARSE_JSON('[1]'))) OVER ()
 
-statement error
+statement error InvalidSql
 SELECT UNNEST(ARRAY_AGG(1))
 
-statement error
+statement error InvalidSql
 SELECT 1 ORDER BY UNNEST(PARSE_JSON('[1]'))
 
 query TTTT
@@ -335,19 +335,19 @@ SELECT to_json(map(ARRAY['k'],ARRAY[1])), to_json(map([2,1],[NULL,parse_json('{"
 ----
 {"k":1} {"1":{"n":3},"2":null} {} NULL
 
-statement error
+statement error InvalidSql
 SELECT map([1,2], ['a'])
 
-statement error
+statement error InvalidSql
 SELECT map([NULL], [1])
 
-statement error
+statement error InvalidSql
 SELECT map(['a','a'], [1,2])
 
-statement error
+statement error InvalidSql
 SELECT map([1,'1'], [1,2])
 
-statement error
+statement error InvalidSql
 SELECT map([[1]], [1])
 
 query T
@@ -489,7 +489,7 @@ WHERE id >= 1 ORDER BY id
 4 NULL
 
 # Row error policy applies to input decoding. A cast on an observed leaf still fails in SQL.
-statement error
+statement error TypeMismatch
 SELECT CAST(CAST(payload['user']['id'] AS VARCHAR) AS BIGINT)
 FROM read_jsonl('{fixtures}/mixed_variant.jsonl', ignore_errors = true)
 
@@ -537,7 +537,7 @@ FROM '{fixtures}/mixed_variant.jsonl' ORDER BY id
 3 NULL NULL
 4 NULL NULL
 
-statement error
+statement error TypeMismatch
 SELECT CAST(CAST(JSON_EXTRACT(payload, '$.user.id') AS VARCHAR) AS BIGINT)
 FROM read_jsonl('{fixtures}/mixed_variant.jsonl', ignore_errors = true)
 WHERE CAST(JSON_EXTRACT(payload, '$.user.name') AS VARCHAR) IS NULL

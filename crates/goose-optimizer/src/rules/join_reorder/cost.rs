@@ -470,19 +470,6 @@ pub(crate) fn single_key_factor(
     None
 }
 
-fn retained_join(mut plan: &LogicalPlan) -> bool {
-    while let LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } = plan {
-        plan = input;
-    }
-    matches!(
-        plan,
-        LogicalPlan::Join {
-            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
-            ..
-        }
-    )
-}
-
 /// Price equality keys using measured factors or an explicit model of the unknown domain.
 pub(super) fn price_join_pairs(
     leaves: &[LogicalPlan],
@@ -669,14 +656,7 @@ pub(super) fn price_join_pairs(
                 }
                 if ok {
                     let ratio = ei.base_rows.min(ej.base_rows) / domain;
-                    // Keeping a bridge together can turn two edges to different
-                    // tables into one composite key. Retain measured fanout here
-                    // so the search does not build on a large intermediate.
-                    if ratio >= 1. && !retained_join(&leaves[i]) && !retained_join(&leaves[j]) {
-                        None
-                    } else {
-                        Some((ratio.max(0.05), FactorModel::Composite, None))
-                    }
+                    Some((ratio.max(0.05), FactorModel::Composite, None))
                 } else {
                     None
                 }

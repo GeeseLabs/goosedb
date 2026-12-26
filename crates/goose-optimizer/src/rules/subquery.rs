@@ -17,6 +17,7 @@ mod cte;
 mod decorrelate;
 pub(crate) mod dependent;
 pub(crate) mod domain;
+mod guard_tree;
 mod join_on;
 pub(crate) mod lift;
 mod quantified;
@@ -91,6 +92,7 @@ pub(crate) struct Rewrite {
     reserved: HashSet<String>,
     pub(crate) lifted_ctes: Vec<CteDef>,
     pub(crate) cte_ids: HashSet<u64>,
+    safe_ctes: crate::algebra::Scope,
     domain_source: Option<LogicalPlan>,
     guarded_domain: bool,
     shared_scalar_agg_sources: HashSet<LogicalPlan>,

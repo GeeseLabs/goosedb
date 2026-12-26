@@ -484,6 +484,27 @@ impl Rewrite {
         outer: &mut LogicalPlan,
         guard: &Expr,
     ) -> Result<LogicalPlan, IrError> {
+        if !Self::plan_needs_evaluation_guard(&inner) {
+            return Ok(inner);
+        }
+        self.share_outer(outer);
+        let active = wrap_filter(outer.clone(), vec![guard.clone()]);
+        let field = guard
+            .to_named_field(&active.schema(), self.fresh())?
+            .with_id(next_column_id());
+        let permission = LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Project {
+                input: Box::new(active),
+                exprs: vec![guard.clone()],
+                schema: Schema::new(vec![field]),
+            }),
+            skip: 0,
+            fetch: Some(1),
+        };
+        self.guard_evaluation_with_permission(inner, permission)
+    }
+
+    fn plan_needs_evaluation_guard(inner: &LogicalPlan) -> bool {
         #[stacksafe::stacksafe]
         fn has_cardinality_check(plan: &LogicalPlan) -> bool {
             matches!(
@@ -494,24 +515,18 @@ impl Rewrite {
                 }
             ) || plan.children().into_iter().any(has_cardinality_check)
         }
-        if !inner.any_expr(&mut |e| !e.is_infallible()) && !has_cardinality_check(&inner) {
+        inner.any_expr(&mut |e| !e.is_infallible()) || has_cardinality_check(inner)
+    }
+
+    pub(super) fn guard_evaluation_with_permission(
+        &mut self,
+        inner: LogicalPlan,
+        permission: LogicalPlan,
+    ) -> Result<LogicalPlan, IrError> {
+        if !Self::plan_needs_evaluation_guard(&inner) {
             return Ok(inner);
         }
-        self.share_outer(outer);
-        let active = wrap_filter(outer.clone(), vec![guard.clone()]);
-        let field = guard
-            .to_named_field(&active.schema(), self.fresh())?
-            .with_id(next_column_id());
-        let flag = col_ref(&field);
-        let permission = LogicalPlan::Limit {
-            input: Box::new(LogicalPlan::Project {
-                input: Box::new(active),
-                exprs: vec![guard.clone()],
-                schema: Schema::new(vec![field]),
-            }),
-            skip: 0,
-            fetch: Some(1),
-        };
+        let flag = col_ref(permission.schema().field(0));
         Ok(transform_plan_up(inner, &mut |mut node| {
             let original = node.schema();
             // Empty every leaf, including the probe of a nested scalar join.

@@ -185,7 +185,21 @@ pub(super) fn build_file_column_mapping(
     let any_has_id = roots.iter().any(|root| parquet_type_has_id(root));
 
     let mut mapping = Vec::with_capacity(table_schema.len());
-    let mut is_identity = pq_cols.len() == table_schema.len();
+    // Iceberg v3 rewrites (OPTIMIZE / CoW DML) append physical `_row_id` and
+    // `_last_updated_sequence_number` columns after the table columns. Keep the
+    // native `ParquetMorsel` fast path when every table column `0..table_schema.len()`
+    // maps 1:1 and any extra trailing physical columns are strictly reserved v3
+    // lineage columns (unprojected by normal table queries; queries that project
+    // `_row_id` / `_last_updated_sequence_number` explicitly set `is_identity = false`
+    // in the loop below).
+    let mut is_identity = roots.len() == pq_cols.len()
+        && pq_cols.len() >= table_schema.len()
+        && pq_cols[table_schema.len()..].iter().all(|col| {
+            let info = col.self_type().get_basic_info();
+            col.path().parts().len() == 1
+                && info.has_id()
+                && matches!(info.id(), ROW_ID | LAST_UPDATED_SEQUENCE)
+        });
 
     for (table_idx, (field, ice_field)) in table_schema
         .fields

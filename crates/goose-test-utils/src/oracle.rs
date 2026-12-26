@@ -1542,6 +1542,13 @@ fn eval_expr(
             data_type,
         } => {
             let lv = eval_expr(ctx, left, schema, row)?;
+            if matches!(
+                (op, &lv),
+                (BinaryOp::And, ScalarValue::Boolean(false))
+                    | (BinaryOp::Or, ScalarValue::Boolean(true))
+            ) {
+                return Ok(lv);
+            }
             let rv = eval_expr(ctx, right, schema, row)?;
             scalar_binary(*op, &lv, &rv, data_type)
         }

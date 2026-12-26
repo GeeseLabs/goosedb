@@ -369,7 +369,7 @@ CREATE TEMP TABLE ledger_b4 (k INT, label VARCHAR)
 statement ok
 INSERT INTO ledger_b4(label,k) SELECT 'received',4
 
-statement error
+statement error TypeMismatch
 INSERT INTO ledger_b4 SELECT CAST(s AS INT),'new' FROM (VALUES ('12'),('bad'),('13')) t(s)
 
 query IT nosort
@@ -410,7 +410,7 @@ WITH dormant AS (SELECT absent FROM no_such_relation_b4) SELECT 19
 ----
 19
 
-statement error
+statement error InvalidSql
 WITH dormant AS (SELECT 2 + ) SELECT 19
 
 query TT nosort

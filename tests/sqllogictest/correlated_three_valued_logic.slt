@@ -1,0 +1,35 @@
+statement ok
+CREATE TABLE rhs AS SELECT * FROM (VALUES (1,5),(1,NULL),(2,7),(3,NULL)) t(k,v)
+
+# A matching value decides membership even in the presence of a NULL.
+query ITTTTT
+WITH probes(id,k,x) AS (VALUES (1,1,5),(2,1,6),(3,2,8),(4,3,5),(5,4,NULL),(6,2,NULL))
+SELECT id, x NOT IN (SELECT v FROM rhs WHERE k=p.k),
+       x > ALL (SELECT v FROM rhs WHERE k=p.k),
+       x = ANY (SELECT v FROM rhs WHERE k=p.k),
+       EXISTS (SELECT 1 FROM rhs WHERE k=p.k),
+       NOT EXISTS (SELECT 1 FROM rhs WHERE k=p.k AND v=p.x)
+FROM probes p ORDER BY id
+----
+1 false false true true false
+2 NULL NULL NULL true true
+3 true true false true true
+4 NULL NULL NULL true true
+5 true true false false true
+6 NULL NULL NULL true true
+
+# A padded key produces an empty subquery. A matched NULL value still has a key.
+query IITTTTT
+SELECT l.id, r.v, r.v NOT IN (SELECT v FROM rhs WHERE k=r.k),
+       r.v <> ALL (SELECT v FROM rhs WHERE k=r.k),
+       r.v = ANY (SELECT v FROM rhs WHERE k=r.k),
+       EXISTS (SELECT 1 FROM rhs WHERE k=r.k),
+       NOT EXISTS (SELECT 1 FROM rhs WHERE k=r.k)
+FROM (VALUES (1),(2),(3),(4)) l(id) LEFT JOIN rhs r ON l.id=r.k
+ORDER BY l.id, r.v NULLS LAST
+----
+1 5 false false true true false
+1 NULL NULL NULL NULL true false
+2 7 false false true true false
+3 NULL NULL NULL NULL true false
+4 NULL true true false false true

@@ -17,9 +17,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use goose_function::expr_is_infallible;
+use goose_ir::AggFunc;
+use goose_ir::BinaryOp;
+use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::memo::CteEnv;
 use goose_ir::memo::PlanFeatures;
@@ -124,17 +128,127 @@ fn child_schema_ref<'a>(
     }
 }
 
+/// Whether `expr` is a mathematically non-overflowing multiplication of a narrow-precision
+/// `SUM(Decimal(p, s))` output column by a small decimal literal (e.g. `0.5 * SUM(l_quantity)`).
+fn is_bounded_decimal_sum_scale(expr: &Expr, input: &LogicalPlan) -> bool {
+    let Expr::BinaryExpr {
+        left,
+        op: BinaryOp::Mul,
+        right,
+        data_type: DataType::Decimal(38, out_s),
+    } = expr
+    else {
+        return false;
+    };
+    let LogicalPlan::Aggregate {
+        aggr_exprs,
+        group_exprs,
+        grouping_sets,
+        schema: agg_schema,
+        ..
+    } = input
+    else {
+        return false;
+    };
+    let extract_small_dec = |e: &Expr| -> Option<(u16, i8)> {
+        let (inner, cast_scale) = match e {
+            Expr::Cast {
+                expr,
+                data_type: DataType::Decimal(_, cast_s),
+            } => (expr.as_ref(), Some(*cast_s)),
+            other => (other, None),
+        };
+        let Expr::Literal(ScalarValue::Decimal128(v, _, ls)) = inner else {
+            return None;
+        };
+        let mag = v.unsigned_abs();
+        let base_digits = if mag == 0 {
+            0
+        } else {
+            (mag.ilog10() + 1) as u16
+        };
+        let scale_growth = cast_scale
+            .map(|cs| u16::try_from((i16::from(cs) - i16::from(*ls)).max(0)).unwrap_or(u16::MAX))
+            .unwrap_or(0);
+        let eff_scale = cast_scale.map_or(*ls, |cs| (*ls).max(cs));
+        Some((base_digits.saturating_add(scale_growth), eff_scale))
+    };
+    let ((lit_digits, lit_scale), col_expr) = if let Some(dec) = extract_small_dec(left) {
+        (dec, right.as_ref())
+    } else if let Some(dec) = extract_small_dec(right) {
+        (dec, left.as_ref())
+    } else {
+        return false;
+    };
+    let Expr::Column { id: col_id, .. } = col_expr else {
+        return false;
+    };
+    let key_count = goose_ir::plan::agg_key_count(group_exprs.len(), grouping_sets);
+    agg_schema
+        .fields
+        .iter()
+        .skip(key_count)
+        .zip(aggr_exprs.iter())
+        .any(|(field, agg)| {
+            field.column_id() == *col_id
+                && matches!(
+                    agg,
+                    Expr::Aggregate {
+                        func: AggFunc::Sum,
+                        args,
+                        ..
+                    } if matches!(
+                        args.first().map(Expr::get_type),
+                        Some(DataType::Decimal(p, in_s))
+                            if u16::from(p) + 20 + lit_digits <= 38
+                                && i16::from(*out_s) <= i16::from(in_s) + i16::from(lit_scale)
+                    )
+                )
+        })
+}
+
+/// Semantic infallibility check that folds pure literal subexpressions (such as
+/// `CAST('2000-04-26' AS DATE)` or `DATE '1994-01-01' + INTERVAL '1' YEAR`) when
+/// `SubqueryDecorrelation` runs before `ConstantFolding`. Unfoldable/failing
+/// literals (e.g. `CAST('invalid-date' AS DATE)`) stay in place and remain fallible.
+pub(crate) fn expr_is_infallible_folded(
+    expr: &Expr,
+    schema: &Schema,
+    outer_in_scope: bool,
+) -> bool {
+    if expr.is_infallible_with(
+        Some(schema),
+        outer_in_scope,
+        &goose_function::scalar_is_total,
+        None,
+    ) {
+        return true;
+    }
+    crate::rules::constant_folding::fold_expr(expr.clone(), schema).is_ok_and(|folded| {
+        folded.transformed
+            && folded.data.is_infallible_with(
+                Some(schema),
+                outer_in_scope,
+                &goose_function::scalar_is_total,
+                None,
+            )
+    })
+}
+
 fn node_infallible_inner(
     plan: &LogicalPlan,
     structural: bool,
+    outer_in_scope: bool,
     child_schemas: Option<&[&Schema]>,
     cte_ok: impl Fn(u64, &Schema) -> bool,
 ) -> bool {
     let expr_ok = |e: &Expr, schema: &Schema| {
         if structural {
             e.is_infallible()
+        } else if outer_in_scope {
+            expr_is_infallible_folded(e, schema, true)
         } else {
-            expr_is_infallible(e, Some(schema))
+            e.is_infallible_with(Some(schema), false, &goose_function::scalar_is_total, None)
         }
     };
     match plan {
@@ -147,7 +261,7 @@ fn node_infallible_inner(
                 predicate.is_infallible()
             } else {
                 let source = child_schema_ref(child_schemas, 0, input);
-                expr_is_infallible(predicate, Some(&source))
+                expr_ok(predicate, &source)
             }
         }
         LogicalPlan::Project { input, exprs, .. } => {
@@ -155,18 +269,30 @@ fn node_infallible_inner(
                 exprs.iter().all(Expr::is_infallible)
             } else {
                 let source = child_schema_ref(child_schemas, 0, input);
-                exprs.iter().all(|e| expr_is_infallible(e, Some(&source)))
+                exprs.iter().all(|e| {
+                    expr_ok(e, &source)
+                        || (outer_in_scope && is_bounded_decimal_sum_scale(e, input))
+                })
             }
         }
-        LogicalPlan::Sort { exprs, .. } => exprs.iter().all(|s| s.expr.is_infallible()),
+        LogicalPlan::Sort { input, exprs } => {
+            if structural {
+                exprs.iter().all(|s| s.expr.is_infallible())
+            } else {
+                let source = child_schema_ref(child_schemas, 0, input);
+                exprs.iter().all(|s| expr_ok(&s.expr, &source))
+            }
+        }
         LogicalPlan::Join {
             left,
             right,
             condition,
             schema,
-            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
+            kind: goose_ir::JoinKind::Regular(join_type),
             ..
-        } => {
+        } if matches!(join_type, JoinType::Inner | JoinType::Cross)
+            || (outer_in_scope && !matches!(join_type, JoinType::Single)) =>
+        {
             let Some(c) = condition.as_ref() else {
                 return true;
             };
@@ -184,8 +310,13 @@ fn node_infallible_inner(
                             a.data_type(&ls)
                                 .is_ok_and(|ty| b.data_type(&rs).ok().as_ref() == Some(&ty))
                         })
+            } else if join_exprs_safe_with_output(&ls, &rs, Some(schema), Some(c)) {
+                true
+            } else if outer_in_scope {
+                let merged = ls.merge(&rs);
+                expr_ok(c, &merged)
             } else {
-                join_exprs_safe_with_output(&ls, &rs, Some(schema), Some(c))
+                false
             }
         }
         LogicalPlan::Aggregate {
@@ -196,9 +327,10 @@ fn node_infallible_inner(
             default_groups,
             schema,
         } => {
-            if !default_groups.is_empty()
-                || !aggr_exprs.iter().all(|e| e == &goose_ir::count_star())
-            {
+            if !default_groups.is_empty() {
+                return false;
+            }
+            if !outer_in_scope && !aggr_exprs.iter().all(|e| e == &goose_ir::count_star()) {
                 return false;
             }
             if structural && !group_exprs.iter().all(Expr::is_infallible) {
@@ -214,9 +346,29 @@ fn node_infallible_inner(
             )
             .is_ok()
                 && (structural
-                    || group_exprs
-                        .iter()
-                        .all(|e| expr_is_infallible(e, Some(&source))))
+                    || (group_exprs.iter().all(|e| expr_ok(e, &source))
+                        && (!outer_in_scope
+                            || aggr_exprs.iter().all(|e| {
+                                expr_ok(e, &source)
+                                    || matches!(
+                                        e,
+                                        Expr::Aggregate {
+                                            func: AggFunc::Avg,
+                                            args,
+                                            filter,
+                                            order_by,
+                                            data_type: DataType::Float64,
+                                            ..
+                                        } if matches!(
+                                            args.first().map(Expr::get_type),
+                                            Some(DataType::Decimal(_, _))
+                                        ) && args
+                                            .iter()
+                                            .chain(filter.as_deref())
+                                            .chain(order_by.iter().map(|k| &k.expr))
+                                            .all(|arg| expr_ok(arg, &source))
+                                    )
+                            }))))
         }
         LogicalPlan::Window {
             input,
@@ -229,7 +381,7 @@ fn node_infallible_inner(
                     && w.args.is_empty()
                     && w.filter.is_none()
                     && w.frame.is_none()
-                    && w.order_by.is_empty()
+                    && (outer_in_scope || w.order_by.is_empty())
             }) {
                 return false;
             }
@@ -242,7 +394,8 @@ fn node_infallible_inner(
                 window_exprs.iter().all(|w| {
                     w.partition_by
                         .iter()
-                        .all(|e| expr_is_infallible(e, Some(&source)))
+                        .chain(w.order_by.iter().map(|k| &k.expr))
+                        .all(|e| expr_ok(e, &source))
                 })
             }
         }
@@ -264,7 +417,7 @@ fn with_schema_refs<R>(child_schemas: &[Arc<Schema>], f: impl FnOnce(&[&Schema])
 }
 
 pub(crate) fn node_is_infallible(plan: &LogicalPlan, scope: &Scope) -> bool {
-    node_infallible_inner(plan, false, None, |id, schema| {
+    node_infallible_inner(plan, false, false, None, |id, schema| {
         scope.get(&id).is_some_and(|p| {
             p.infallible && p.schema.as_deref().is_some_and(|s| safe_replay(s, schema))
         })
@@ -282,12 +435,12 @@ pub(crate) fn node_is_infallible_with_schemas(
         })
     };
     with_schema_refs(child_schemas, |refs| {
-        node_infallible_inner(plan, false, Some(refs), cte_ok)
+        node_infallible_inner(plan, false, false, Some(refs), cte_ok)
     })
 }
 
 pub(crate) fn node_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &SafeCtes) -> bool {
-    node_infallible_inner(plan, true, None, |id, schema| {
+    node_infallible_inner(plan, true, false, None, |id, schema| {
         cte_safe.get(&id).is_some_and(|p| safe_replay(p, schema))
     })
 }
@@ -299,7 +452,7 @@ pub(crate) fn node_is_structurally_infallible_with_schemas(
 ) -> bool {
     let cte_ok = |id, schema: &Schema| cte_safe.get(&id).is_some_and(|p| safe_replay(p, schema));
     with_schema_refs(child_schemas, |refs| {
-        node_infallible_inner(plan, true, Some(refs), cte_ok)
+        node_infallible_inner(plan, true, false, Some(refs), cte_ok)
     })
 }
 
@@ -311,18 +464,20 @@ fn node_infallible_with_memo_children(
 ) -> bool {
     let needs_schemas = match plan {
         LogicalPlan::Join { condition, .. } => condition.is_some(),
-        LogicalPlan::Filter { .. } | LogicalPlan::Project { .. } => !structural,
+        LogicalPlan::Filter { .. } | LogicalPlan::Project { .. } | LogicalPlan::Sort { .. } => {
+            !structural
+        }
         LogicalPlan::Aggregate { .. } | LogicalPlan::Window { .. } => true,
         _ => false,
     };
     if !needs_schemas {
-        return node_infallible_inner(plan, structural, None, |_, _| false);
+        return node_infallible_inner(plan, structural, false, None, |_, _| false);
     }
     let child_ids = memo.child_ids_of(id);
     match child_ids {
         [c0] => {
             let s0 = memo.schema_of(*c0);
-            node_infallible_inner(plan, structural, Some(&[s0.as_ref()]), |_, _| false)
+            node_infallible_inner(plan, structural, false, Some(&[s0.as_ref()]), |_, _| false)
         }
         [c0, c1] => {
             let s0 = memo.schema_of(*c0);
@@ -330,6 +485,7 @@ fn node_infallible_with_memo_children(
             node_infallible_inner(
                 plan,
                 structural,
+                false,
                 Some(&[s0.as_ref(), s1.as_ref()]),
                 |_, _| false,
             )
@@ -337,7 +493,7 @@ fn node_infallible_with_memo_children(
         _ => {
             let arcs: Vec<Arc<Schema>> = child_ids.iter().map(|&cid| memo.schema_of(cid)).collect();
             with_schema_refs(&arcs, |refs| {
-                node_infallible_inner(plan, structural, Some(refs), |_, _| false)
+                node_infallible_inner(plan, structural, false, Some(refs), |_, _| false)
             })
         }
     }
@@ -352,6 +508,12 @@ fn plan_is_infallible_memo_impl(
     memo: &mut PlanMemo,
     structural: bool,
 ) -> bool {
+    // Never read or populate facts under a mismatched plan ID.
+    if let LogicalPlan::WithCtes { ctes, .. } = plan
+        && memo.child_ids_of(id).len() != ctes.len() + 1
+    {
+        return false;
+    }
     let fact = if structural {
         FACT_STRUCT_INFALLIBLE
     } else {
@@ -362,7 +524,7 @@ fn plan_is_infallible_memo_impl(
     }
     let result = match plan {
         LogicalPlan::WithCtes { ctes, body } => {
-            let child_ids: Vec<PlanId> = memo.child_ids_of(id).to_vec();
+            let (child_ids, body_id) = crate::support::bindings::cte_children(memo, id, ctes, body);
             let mut cur_scope = scope;
             let mut safe = true;
             let mut def_meta: Vec<(u64, PlanId, ScopeId)> = Vec::with_capacity(ctes.len());
@@ -388,7 +550,6 @@ fn plan_is_infallible_memo_impl(
                 .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
                 .collect();
             let body_env = CteEnv::push_defs(env, all_defs);
-            let body_id = child_ids[ctes.len()];
             safe && plan_is_infallible_memo_impl(
                 body, body_id, cur_scope, &body_env, memo, structural,
             )
@@ -481,15 +642,153 @@ pub(crate) fn plan_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &mut
 }
 
 #[stacksafe::stacksafe]
-pub(crate) fn plan_is_infallible_in_scope_mut(plan: &LogicalPlan, scope: &mut Scope) -> bool {
-    if matches!(plan, LogicalPlan::WithCtes { .. }) {
-        return LogicalProperties::in_scope_mut(plan, scope).infallible;
+fn is_guaranteed_single_row(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Aggregate {
+            group_exprs,
+            grouping_sets,
+            default_groups,
+            ..
+        } => group_exprs.is_empty() && grouping_sets.is_empty() && default_groups.is_empty(),
+        LogicalPlan::Project { input, .. } | LogicalPlan::WithCtes { body: input, .. } => {
+            is_guaranteed_single_row(input)
+        }
+        LogicalPlan::Limit { fetch: Some(n), .. } => *n <= 1,
+        _ => false,
     }
-    node_is_infallible(plan, scope)
+}
+
+/// Whether `expr` (which may contain nested `EXISTS`, `IN (SELECT ...)`, or guaranteed-single-row
+/// `ScalarSubquery` nodes) is semantically infallible under `scope`.
+#[stacksafe::stacksafe]
+pub(crate) fn expr_with_subqueries_infallible(
+    expr: &Expr,
+    schema: &Schema,
+    scope: &mut Scope,
+) -> bool {
+    if !expr.any_expr(&mut |e| {
+        matches!(
+            e,
+            Expr::ScalarSubquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }
+        )
+    }) {
+        return expr_is_infallible_folded(expr, schema, true);
+    }
+    match expr {
+        Expr::Exists { subquery, .. } => plan_is_infallible_subquery_mut(subquery, scope),
+        Expr::InSubquery { expr, subquery, .. } => {
+            expr_with_subqueries_infallible(expr, schema, scope)
+                && plan_is_infallible_subquery_mut(subquery, scope)
+        }
+        Expr::ScalarSubquery(sub) => {
+            is_guaranteed_single_row(sub) && plan_is_infallible_subquery_mut(sub, scope)
+        }
+        Expr::UnaryExpr {
+            op: goose_ir::UnaryOp::Not,
+            expr,
+            ..
+        } => expr_with_subqueries_infallible(expr, schema, scope),
+        Expr::Cast {
+            expr: inner,
+            data_type: DataType::Float64,
+        } => {
+            inner
+                .data_type(schema)
+                .is_ok_and(|t| t.is_numeric() || t == DataType::Null)
+                && expr_with_subqueries_infallible(inner, schema, scope)
+        }
+        Expr::BinaryExpr {
+            left,
+            op,
+            right,
+            data_type,
+        } if op.is_comparison()
+            || op.is_distinct_comparison()
+            || op.is_logical()
+            || (matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+                && matches!(data_type, DataType::Float32 | DataType::Float64)) =>
+        {
+            let types_ok = match (left.data_type(schema), right.data_type(schema)) {
+                (Ok(a), Ok(b)) if op.is_logical() => {
+                    (a == DataType::Boolean || a == DataType::Null)
+                        && (b == DataType::Boolean || b == DataType::Null)
+                }
+                (Ok(a), Ok(b)) if op.is_comparison() || op.is_distinct_comparison() => {
+                    a == b
+                        || (a.is_numeric() && b.is_numeric())
+                        || a == DataType::Null
+                        || b == DataType::Null
+                }
+                (Ok(a), Ok(b)) => {
+                    (a.is_numeric() || a == DataType::Null)
+                        && (b.is_numeric() || b == DataType::Null)
+                }
+                _ => false,
+            };
+            types_ok
+                && expr_with_subqueries_infallible(left, schema, scope)
+                && expr_with_subqueries_infallible(right, schema, scope)
+        }
+        _ => false,
+    }
+}
+
+#[stacksafe::stacksafe]
+fn plan_is_infallible_in_scope_impl(
+    plan: &LogicalPlan,
+    scope: &mut Scope,
+    outer_in_scope: bool,
+) -> bool {
+    if let LogicalPlan::WithCtes { ctes, body } = plan {
+        let mut undo = Vec::with_capacity(ctes.len());
+        let mut safe = true;
+        for def in ctes {
+            let prev = scope.remove(&def.id);
+            undo.push((def.id, prev));
+            let def_safe = plan_is_infallible_in_scope_impl(&def.plan, scope, outer_in_scope);
+            safe &= def_safe;
+            if def_safe {
+                scope.insert(
+                    def.id,
+                    LogicalProperties {
+                        infallible: true,
+                        schema: Some(Arc::new(def.plan.schema())),
+                        ..LogicalProperties::default()
+                    },
+                );
+            }
+        }
+        let body_safe = plan_is_infallible_in_scope_impl(body, scope, outer_in_scope);
+        restore_scope(scope, undo);
+        return safe && body_safe;
+    }
+    if outer_in_scope && let LogicalPlan::Filter { input, predicate } = plan {
+        let source = input.schema_ref();
+        return expr_with_subqueries_infallible(predicate, &source, scope)
+            && plan_is_infallible_in_scope_impl(input, scope, true);
+    }
+    let node_ok = node_infallible_inner(plan, false, outer_in_scope, None, |id, schema| {
+        scope.get(&id).is_some_and(|p| {
+            p.infallible && p.schema.as_deref().is_some_and(|s| safe_replay(s, schema))
+        })
+    });
+    node_ok
         && plan
             .children()
             .into_iter()
-            .all(|child| plan_is_infallible_in_scope_mut(child, scope))
+            .all(|child| plan_is_infallible_in_scope_impl(child, scope, outer_in_scope))
+}
+
+#[stacksafe::stacksafe]
+pub(crate) fn plan_is_infallible_in_scope_mut(plan: &LogicalPlan, scope: &mut Scope) -> bool {
+    plan_is_infallible_in_scope_impl(plan, scope, false)
+}
+
+/// Semantic infallibility check for a subquery plan whose `OuterColumn` references are
+/// bound by an enclosing scope.
+#[stacksafe::stacksafe]
+pub(crate) fn plan_is_infallible_subquery_mut(plan: &LogicalPlan, scope: &mut Scope) -> bool {
+    plan_is_infallible_in_scope_impl(plan, scope, true)
 }
 
 pub(crate) fn derive_node_props(
@@ -557,8 +856,9 @@ impl CteAnalysisWalker<'_> {
         if !features.intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER)) {
             return;
         }
-        let child_ids: Vec<PlanId> = self.memo.child_ids_of(id).to_vec();
         if let LogicalPlan::WithCtes { ctes, body } = plan {
+            let (child_ids, body_id) =
+                crate::support::bindings::cte_children(self.memo, id, ctes, body);
             let with_ptr = ctes.as_ptr() as usize;
             if in_subquery {
                 self.subquery_ctes.push(with_ptr);
@@ -581,7 +881,6 @@ impl CteAnalysisWalker<'_> {
                 .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
                 .collect();
             let body_env = CteEnv::push_defs(env, all_defs);
-            let body_id = child_ids[ctes.len()];
             self.mark(body, body_id, cur_scope, &body_env, in_subquery, blocked);
             for ((i, def), (cid, prev)) in ctes.iter().enumerate().zip(undo).rev() {
                 match prev {
@@ -615,6 +914,7 @@ impl CteAnalysisWalker<'_> {
             }
             return;
         }
+        let child_ids = self.memo.child_ids_of(id).to_vec();
         if features.intersects(PlanFeatures::HAS_SUBQUERY_OR_OUTER) {
             plan.visit_direct_subqueries(&mut |sub| {
                 let sub_id = self.memo.intern(sub);

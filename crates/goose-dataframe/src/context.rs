@@ -57,6 +57,7 @@ use goose_optimizer::Optimizer;
 use goose_sql::SchemaProvider;
 use goose_sql::SinkResolution;
 use goose_sql::SinkTableTarget;
+use goose_sql::SqlBinder;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
 use goose_vector::RowVector;
@@ -1763,6 +1764,14 @@ impl SessionContext {
     }
 
     pub(crate) fn bound_sql(&self, query: &str) -> exn::Result<SqlStatement, DataFrameError> {
+        self.bound_sql_with_params(query, None)
+    }
+
+    pub(crate) fn bound_sql_with_params(
+        &self,
+        query: &str,
+        params: Option<&HashMap<&str, &ScalarValue>>,
+    ) -> exn::Result<SqlStatement, DataFrameError> {
         if self.is_read_only()
             && let Err(reason) = goose_sql::validate_read_only_sql(query)
         {
@@ -1772,7 +1781,13 @@ impl SessionContext {
                 "Read-only SQL session: {reason}"
             )));
         }
-        let statement = sql_to_plan(query, self).map_err(DataFrameError::from_sql)?;
+        let statement = match params {
+            Some(params) => SqlBinder::new(self)
+                .with_params(params)
+                .sql_to_statement(query)
+                .map_err(DataFrameError::from_sql)?,
+            None => sql_to_plan(query, self).map_err(DataFrameError::from_sql)?,
+        };
         let statement = self.runtime_statement(statement);
         let statement = self.resolve_dynamic_pivot(statement)?;
         self.validate_statement_location(&statement)?;

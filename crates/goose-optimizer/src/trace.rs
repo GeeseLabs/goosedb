@@ -918,7 +918,7 @@ pub(crate) fn diagnose_why_not(
             }
         }
         Some(BuiltinRuleId::ProjectionPruning | BuiltinRuleId::FinalProjectionPruning) => {
-            "all projected and scanned columns are referenced or schemas already minimal".to_owned()
+            "no unused, infallible output can be removed".to_owned()
         }
         Some(BuiltinRuleId::ExistentialSelfJoin) => {
             if inv.joins == 0 {

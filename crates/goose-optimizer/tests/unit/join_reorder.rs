@@ -1081,6 +1081,34 @@ fn assert_subtree(plan: &LogicalPlan, expected: &LogicalPlan) {
 }
 
 #[test]
+fn composite_fanout_on_base_scans() {
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::scan;
+
+    let stats = MockStats::rows([("a", 1000), ("b", 1000), ("c", 1000)]).with_ndvs([
+        ("a", "x", 10),
+        ("a", "y", 10),
+        ("b", "u", 10),
+        ("b", "v", 10),
+    ]);
+    let pair = inner_join(
+        scan("a", &["x", "y", "z"]),
+        scan("b", &["u", "v"]),
+        vec![(col("x"), col("u")), (col("y"), col("v"))],
+    );
+    let root = inner_join(pair, scan("c", &["k"]), vec![(col("z"), col("k"))]);
+    let trace = RefCell::new(JoinTrace::default());
+    JoinReorder::LOCAL
+        .search(root, Some(&stats), Some(&trace))
+        .unwrap();
+    let trace = trace.into_inner();
+    let pair = trace.subsets.iter().find(|s| s.mask == 3).unwrap();
+    let extra = goose_optimizer::test_utils::cardinality::extra_key_selectivity(1);
+    assert_eq!(pair.cost_rows, Some(1000. * 1000. / (10. * 10.) * extra));
+}
+
+#[test]
 fn selective_bridge_precedes_many_to_many_join() {
     use goose_ir::DataType;
     use goose_optimizer::test_utils::MockStats;

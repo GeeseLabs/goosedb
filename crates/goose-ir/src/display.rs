@@ -40,7 +40,6 @@ pub use explain::ExplainFormat;
 pub use explain::ExplainNode;
 
 /// Shared by a plan and any subqueries nested in its expressions.
-/// Standalone expressions retain raw IDs for use as bound expression names.
 pub struct CteLabels(Option<RefCell<HashMap<u64, u64>>>);
 
 impl Default for CteLabels {
@@ -50,10 +49,6 @@ impl Default for CteLabels {
 }
 
 impl CteLabels {
-    pub(crate) fn raw() -> Self {
-        Self(None)
-    }
-
     pub fn label(&self, id: u64) -> u64 {
         let Some(labels) = &self.0 else { return id };
         let mut labels = labels.borrow_mut();
@@ -172,7 +167,7 @@ impl fmt::Display for ScalarFunc {
 
 impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.fmt_with_labels(f, &CteLabels::raw())
+        self.fmt_with_labels(f, &CteLabels::default())
     }
 }
 
@@ -395,7 +390,7 @@ impl fmt::Display for JoinType {
 
 impl fmt::Display for SortExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.display_with_labels(&CteLabels::raw()).fmt(f)
+        self.display_with_labels(&CteLabels::default()).fmt(f)
     }
 }
 

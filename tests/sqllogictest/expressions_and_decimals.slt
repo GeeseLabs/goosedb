@@ -67,7 +67,7 @@ SELECT 10 % 0
 statement error Overflow
 SELECT -(-9223372036854775807 - 1)
 
-statement error
+statement error TypeMismatch
 SELECT CAST('not_an_int' AS BIGINT)
 
 # Safe TRY_CAST returns NULL instead of failing
@@ -186,10 +186,10 @@ ORDER BY id
 1000000
 0
 
-statement error
+statement error InvalidSql
 SELECT STRPTIME('2023-02-29', '%F')
 
-statement error
+statement error Overflow
 SELECT DATE_ADD('day', 9223372036854775807, DATE '2024-01-01')
 
 # String, numeric, conditional and regular-expression functions.
@@ -291,16 +291,16 @@ FROM (VALUES ('safe'),('safe')) t(s)
 true
 true
 
-statement error
+statement error Overflow
 SELECT REPEAT('ab', 9223372036854775807)
 
-statement error
+statement error InvalidSql
 SELECT SQRT(-1)
 
-statement error
+statement error InvalidSql
 SELECT LN(0)
 
-statement error
+statement error InvalidSql
 SELECT REGEXP_MATCHES('a', '[')
 
 query I nosort
@@ -496,7 +496,7 @@ SELECT typeof(CAST(3 AS DECIMAL(4,0)) DIV 2), CAST(3 AS DECIMAL(4,0)) DIV 2
 ----
 Decimal(38,0) 1
 
-statement error
+statement error TypeMismatch
 SELECT 3e0 DIV 2
 
 query II
