@@ -20,11 +20,8 @@ use goose_exec::config::ExecutionConfig;
 use goose_exec::engine::ExecutionContext;
 use goose_exec::engine::execute_physical_plan;
 use goose_exec::engine::execute_physical_plan_stream;
-use goose_exec::memory_pool::MemoryPool;
-use goose_exec::metrics::OperatorMetrics;
 use goose_exec::planner::PhysicalPlan;
 use goose_exec::planner::PhysicalPlanner;
-use goose_exec::test_utils::ext::MorselThreadPoolTestExt;
 use goose_exec::test_utils::flow::*;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -40,7 +37,6 @@ use goose_ir::count_star;
 use goose_ir::lit;
 use goose_vector::MemoryTableSource;
 use goose_vector::RowVector;
-use goose_vector::ScanByteBudget;
 use goose_vector::TableSource;
 use goose_vector::Vector;
 use goose_vector::WorkerScanSnapshot;
@@ -466,6 +462,11 @@ fn thread_heat_tracker_sorts_naturally_and_clears_idle_ops() {
 ))]
 #[test]
 fn local_flow_sampler_emits_per_thread_heat_with_active_ops_and_pool_propagation() {
+    use goose_exec::memory_pool::MemoryPool;
+    use goose_exec::metrics::OperatorMetrics;
+    use goose_exec::test_utils::ext::MorselThreadPoolTestExt;
+    use goose_vector::ScanByteBudget;
+
     let _lock = SAMPLER_TEST_LOCK.lock();
     let out_path = std::env::temp_dir().join(format!(
         "goose_flow_threads_{}.jsonl",
