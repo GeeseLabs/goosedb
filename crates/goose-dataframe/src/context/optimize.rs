@@ -28,7 +28,6 @@ use goose_exec::distributed::transport::send_rpc;
 use goose_exec::distributed::transport::spawn_rpc;
 use goose_exec::pool::MorselThreadPool;
 use goose_exec::pool::QuantumStep;
-use goose_io::IcebergTableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::CatalogTableTarget;
 use goose_io::iceberg::CompactionGroupOutcome;
@@ -40,8 +39,6 @@ use goose_io::iceberg::compact::CompactionRequest;
 use goose_io::iceberg::compact::CompactionRun;
 use goose_io::iceberg::compact::CompactionStrategy;
 use goose_io::iceberg::decode_compaction_outcome_json;
-use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
-use goose_io::mounts::MountKind;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
@@ -51,6 +48,8 @@ use goose_sql::OptimizeKind;
 
 use super::SessionContext;
 use super::SqlOutput;
+use super::runtime::IcebergTargetMode;
+use super::runtime::ResolvedIcebergTarget;
 use super::runtime::context_rows;
 use crate::DataFrameError;
 
@@ -314,124 +313,21 @@ impl SessionContext {
         &self,
         name: &str,
     ) -> exn::Result<Option<OptimizeLocation>, DataFrameError> {
-        let io = DataFrameError::from_io;
-        if let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) {
-            if mount.read_only {
-                exn::bail!(DataFrameError::invalid_sql(
-                    "Cannot optimize a read-only mount"
-                ));
-            }
-            if mount.kind == MountKind::Iceberg {
-                let credentials = self.mount_credentials(mount, &mount.source).map_err(io)?;
-                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-                    &mount.source,
-                    credentials.clone(),
-                )
-                .map_err(io)?;
-                let id = super::runtime::directory_table_id(namespace, table);
-                let Some(loaded) = catalog.load_table(&id.namespace, &id.name).map_err(io)? else {
-                    return Ok(None);
-                };
-                self.check_owner(
-                    name,
-                    loaded
-                        .metadata
-                        .json()
-                        .pointer("/properties/goose.managed_by")
-                        .and_then(|o| o.as_str()),
-                )
-                .map_err(io)?;
-                let location = loaded
-                    .metadata
-                    .json()
-                    .get("location")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim_end_matches('/').to_owned())
-                    .ok_or_else(|| {
-                        DataFrameError::invalid_sql("Iceberg S3 table metadata missing location")
-                    })?;
-                self.validate_maintain_location(&location)?;
-                return Ok(Some(OptimizeLocation {
+        Ok(self
+            .resolve_iceberg_target(name, IcebergTargetMode::MaintainOptimize)?
+            .map(
+                |ResolvedIcebergTarget {
+                     location,
+                     credentials,
+                     catalog,
+                     ..
+                 }| OptimizeLocation {
                     location,
                     format: SinkFormat::Iceberg,
                     credentials,
-                    catalog: Some(CatalogTableTarget::S3Cas(S3CasTableTarget {
-                        warehouse: catalog.warehouse().to_owned(),
-                        namespace: id.namespace,
-                        name: id.name,
-                    })),
-                }));
-            }
-            if matches!(mount.kind, MountKind::IcebergRest) {
-                self.catalog_mutation(name, mount, namespace, table, None)
-                    .map_err(io)?;
-                let rest = self.rest_table(mount, namespace, table).map_err(io)?;
-                let Some(loaded) = rest.load().map_err(io)? else {
-                    return Ok(None);
-                };
-                let location = loaded.metadata.location.trim_end_matches('/').to_owned();
-                self.validate_maintain_location(&location)?;
-                let credentials = self
-                    .rest_credentials(mount, &location, loaded.credentials)
-                    .map_err(io)?
-                    .with_table_publisher(rest.clone());
-                return Ok(Some(OptimizeLocation {
-                    location,
-                    format: SinkFormat::Iceberg,
-                    credentials,
-                    catalog: Some(CatalogTableTarget::Rest(Box::new(rest))),
-                }));
-            }
-        }
-        if self
-            .registered_target(name)
-            .is_some_and(|t| t.format == SinkFormat::Goose)
-        {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table"
-            ));
-        }
-        let source = if let Some(source) = self.registered_source(name) {
-            source
-        } else if let Some((mount, namespace, table)) = self.runtime_mount_for_table(name)
-            && mount.kind == MountKind::Directory
-        {
-            let Some(resolved) = self
-                .inspect_mount_table(&mount.alias, namespace, table, name)
-                .map_err(io)?
-            else {
-                return Ok(None);
-            };
-            if resolved.source.as_any().is::<goose_io::GooseTableSource>() {
-                exn::bail!(DataFrameError::invalid_sql(
-                    "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table"
-                ));
-            }
-            resolved.source
-        } else if let Some(source) = self.resolve_adhoc_uri_source_checked(name).map_err(io)? {
-            source
-        } else {
-            return Ok(None);
-        };
-        let Some(iceberg) = source.as_any().downcast_ref::<IcebergTableSource>() else {
-            return Ok(None);
-        };
-        if self.catalog.contains_key(name) && !self.sink_targets.contains_key(name) {
-            exn::bail!(DataFrameError::invalid_sql(
-                "OPTIMIZE requires a writable Iceberg table root"
-            ));
-        }
-        let location = iceberg.table_location().to_owned();
-        self.validate_maintain_location(&location)?;
-        let grants = StorageCredentials::from_wire_entries(source.storage_credentials_wire())
-            .map_err(io)?
-            .with_location_policy(self.location_policy().clone());
-        Ok(Some(OptimizeLocation {
-            location,
-            format: SinkFormat::Iceberg,
-            credentials: grants,
-            catalog: None,
-        }))
+                    catalog,
+                },
+            ))
     }
 
     pub(crate) fn optimize_context(
@@ -453,13 +349,8 @@ impl SessionContext {
             }
         }
         let counts = result?;
-        let kind = if target.format == SinkFormat::Goose {
-            "goose"
-        } else {
-            "iceberg"
-        };
         self.clear_adhoc_sources();
-        optimize_output(schema, &target.location, kind, counts, options.dry_run)
+        optimize_output(schema, &target.location, "iceberg", counts, options.dry_run)
     }
 
     /// Refreshes registered tables and lazy sources after publishing maintenance results.
@@ -521,7 +412,7 @@ pub fn optimize_output(
 }
 
 /// Runs maintenance with local compute threads or the supplied worker addresses.
-pub fn execute_optimize_target(
+fn execute_optimize_target(
     target: &OptimizeLocation,
     options: &OptimizeOptions,
     worker_addrs: &[String],

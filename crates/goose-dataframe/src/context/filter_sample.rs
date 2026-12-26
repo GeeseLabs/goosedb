@@ -27,6 +27,7 @@
 //! [`crate::SessionContext::import_filter_samples`].
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use goose_exec::filter_sample::FilterSample;
 use goose_exec::filter_sample::normalize_sample_filters;
@@ -34,8 +35,12 @@ use goose_exec::filter_sample::sample_filter_selectivity;
 use goose_exec::filter_sample::sample_predicate_key;
 use goose_ir::Expr;
 use goose_ir::GlobalContext;
+use goose_ir::LogicalPlan;
 use goose_vector::TableSource;
 use parking_lot::RwLock;
+
+use super::SessionContext;
+use crate::error::DataFrameError;
 
 /// One offline selectivity measurement bound to a specific table statistics version.
 #[derive(Debug, Clone, PartialEq)]
@@ -170,5 +175,108 @@ impl FilterSampleCache {
 
     pub(crate) fn clear(&self) {
         self.entries.write().clear();
+    }
+}
+
+impl SessionContext {
+    /// Explicitly collects an offline selectivity sample for `filters` on `table` and caches it
+    /// under the source's current [`TableSource::statistics_version`].
+    ///
+    /// Planning never invokes this method; callers run it offline outside query planning.
+    pub fn collect_filter_sample(
+        &self,
+        table: &str,
+        filters: &[Expr],
+    ) -> Option<VersionedFilterSample> {
+        let _context = self.enter_context();
+        let source = self.resident_source(table)?;
+        self.filter_samples
+            .collect(&self.global, table, source.as_ref(), filters)
+    }
+
+    /// Collects offline filter samples for all filtered table scans in `sql` and stores them
+    /// under each table's current [`TableSource::statistics_version`].
+    pub fn collect_filter_samples_for_sql(
+        &self,
+        sql: &str,
+    ) -> exn::Result<Vec<VersionedFilterSample>, DataFrameError> {
+        let _context = self.enter_context();
+        let statement = self.query_logical_plan(sql)?;
+        let mut targets: Vec<(String, Vec<Expr>)> = Vec::new();
+        fn walk(plan: &LogicalPlan, out: &mut Vec<(String, Vec<Expr>)>) {
+            match plan {
+                LogicalPlan::TableScan(spec) if !spec.filters.is_empty() => {
+                    out.push((spec.table_name.clone(), spec.filters.clone()));
+                }
+                LogicalPlan::Filter { predicate, input } => {
+                    let (base, chained) =
+                        goose_ir::stats::cardinality::filter_chain(input, predicate);
+                    if let LogicalPlan::TableScan(spec) = base {
+                        let mut combined = spec.filters.clone();
+                        combined.extend(chained);
+                        out.push((spec.table_name.clone(), combined));
+                        return;
+                    }
+                    walk(base, out);
+                }
+                _ => {
+                    plan.any_direct_expr(&mut |expr| {
+                        match expr {
+                            Expr::ScalarSubquery(sub)
+                            | Expr::InSubquery { subquery: sub, .. }
+                            | Expr::Exists { subquery: sub, .. } => walk(sub, out),
+                            _ => {}
+                        }
+                        false
+                    });
+                    for child in plan.children() {
+                        walk(child, out);
+                    }
+                }
+            }
+        }
+        walk(&statement.plan, &mut targets);
+        let mut collected = Vec::new();
+        let mut seen = HashSet::new();
+        for (table, filters) in targets {
+            let terms = normalize_sample_filters(&filters);
+            if terms.is_empty() {
+                continue;
+            }
+            let key = (table.clone(), sample_predicate_key(&terms));
+            if seen.insert(key)
+                && let Some(entry) = self.collect_filter_sample(&table, &terms)
+            {
+                collected.push(entry);
+            }
+        }
+        Ok(collected)
+    }
+
+    /// Inserts a precomputed offline filter sample bound to `table_version`.
+    pub fn insert_filter_sample(
+        &self,
+        table: impl Into<String>,
+        table_version: impl Into<String>,
+        filters: &[Expr],
+        sample: FilterSample,
+    ) -> Option<VersionedFilterSample> {
+        self.filter_samples
+            .insert(table.into(), table_version.into(), filters, sample)
+    }
+
+    /// Imports precomputed versioned filter samples (for example, exported from an offline job).
+    pub fn import_filter_samples(&self, entries: impl IntoIterator<Item = VersionedFilterSample>) {
+        self.filter_samples.import(entries);
+    }
+
+    /// Returns a deterministic snapshot of all cached versioned filter samples.
+    pub fn cached_filter_samples(&self) -> Vec<VersionedFilterSample> {
+        self.filter_samples.snapshot()
+    }
+
+    /// Clears all cached filter samples from this session and its forks.
+    pub fn clear_filter_samples(&self) {
+        self.filter_samples.clear();
     }
 }

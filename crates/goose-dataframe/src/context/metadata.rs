@@ -23,6 +23,7 @@ use goose_vector::Vector;
 
 use super::SessionContext;
 use super::ddl::ddl_status_schema;
+use super::information_schema::InformationView;
 use crate::error::DataFrameError;
 
 impl SessionContext {
@@ -88,7 +89,7 @@ impl SessionContext {
             SqlStatement::ShowTables => self.build_show_tables_batch(false),
             SqlStatement::DescribeTable { table_name } => {
                 if super::is_information_schema_table(&table_name) {
-                    let view = super::InformationView::named(&table_name).ok_or_else(|| {
+                    let view = InformationView::named(&table_name).ok_or_else(|| {
                         DataFrameError::table_not_found(self.missing_table_message(&table_name))
                     })?;
                     return describe_fields_batch(&view.schema(), &[]);
@@ -130,16 +131,24 @@ impl SessionContext {
         {
             let schema = goose_sql::context_statement_result_schema(statement);
             if views_only {
-                let super::SqlOutput::Rows {
-                    batches, schema, ..
-                } = self.read_context_statement(&goose_sql::ContextStatement::ShowViewsFrom {
-                    database: database.clone(),
-                    namespace: namespace.clone(),
-                })?
-                else {
-                    unreachable!()
-                };
-                return Ok((batches, schema));
+                let schema = goose_sql::context_statement_result_schema(
+                    &goose_sql::ContextStatement::ShowViewsFrom {
+                        database: database.clone(),
+                        namespace: namespace.clone(),
+                    },
+                );
+                let rows = self
+                    .list_sql_views(database, namespace.as_deref())?
+                    .into_iter()
+                    .map(|(name, ns)| {
+                        vec![
+                            ScalarValue::Utf8(name),
+                            ScalarValue::Utf8(ns.replace('\x1f', ".")),
+                        ]
+                    })
+                    .collect();
+                let batch = super::runtime::rows_batch(&schema, rows)?;
+                return Ok((vec![batch], schema));
             }
             let mut tables: std::collections::BTreeMap<_, _> = self
                 .list_mounted_tables(database, namespace.as_deref())
@@ -174,13 +183,8 @@ impl SessionContext {
                     ]
                 })
                 .collect();
-            let super::SqlOutput::Rows {
-                batches, schema, ..
-            } = super::runtime::context_rows(schema, rows)?
-            else {
-                unreachable!("SHOW TABLES returns rows")
-            };
-            return Ok((batches, schema));
+            let batch = super::runtime::rows_batch(&schema, rows)?;
+            return Ok((vec![batch], schema));
         }
         if views_only {
             let schema = show_views_schema();
@@ -199,13 +203,8 @@ impl SessionContext {
                     ]
                 })
                 .collect();
-            let super::SqlOutput::Rows {
-                batches, schema, ..
-            } = super::runtime::context_rows(schema, rows)?
-            else {
-                unreachable!("SHOW VIEWS returns rows")
-            };
-            return Ok((batches, schema));
+            let batch = super::runtime::rows_batch(&schema, rows)?;
+            return Ok((vec![batch], schema));
         }
         let schema = show_tables_schema();
         let mut names: Vec<&String> = registered
@@ -225,17 +224,12 @@ impl SessionContext {
                 ]
             })
             .collect();
-        let super::SqlOutput::Rows {
-            batches, schema, ..
-        } = super::runtime::context_rows(schema, rows)?
-        else {
-            unreachable!("SHOW TABLES returns rows")
-        };
-        Ok((batches, schema))
+        let batch = super::runtime::rows_batch(&schema, rows)?;
+        Ok((vec![batch], schema))
     }
 
     /// Describes the columns in a single-table `.goose` file.
-    pub fn describe_goose_location(
+    fn describe_goose_location(
         &self,
         location: &str,
     ) -> exn::Result<Option<(Vec<RowVector>, Schema)>, DataFrameError> {
@@ -248,27 +242,7 @@ impl SessionContext {
             .map_err(DataFrameError::from_io)?;
         let file = goose_io::GooseFile::open_location(location, credentials)
             .map_err(DataFrameError::from_io)?;
-        let fields = vec![
-            goose_ir::Field::new("column_name", goose_ir::DataType::Utf8, false),
-            goose_ir::Field::new("data_type", goose_ir::DataType::Utf8, false),
-            goose_ir::Field::new("nullable", goose_ir::DataType::Boolean, false),
-            goose_ir::Field::new("partition_key", goose_ir::DataType::Boolean, false),
-        ];
-        let table_schema = file.schema();
-        let rows = table_schema.len();
-        let schema = Schema::new(fields);
-        let mut columns = vec![Vec::with_capacity(rows); schema.len()];
-        for field in &table_schema.fields {
-            columns[0].push(ScalarValue::Utf8(field.name.clone()));
-            columns[1].push(ScalarValue::Utf8(format_ir_data_type(&field.data_type)));
-            columns[2].push(ScalarValue::Boolean(field.nullable));
-            columns[3].push(ScalarValue::Boolean(false));
-        }
-        let batch = row_vector_from_columns(&schema, &columns, rows)?;
-        Ok(Some((
-            if rows == 0 { Vec::new() } else { vec![batch] },
-            schema,
-        )))
+        describe_fields_batch(file.schema(), &[]).map(Some)
     }
 
     fn build_describe_table_batch(
@@ -306,30 +280,16 @@ impl SessionContext {
                     if let Some((parent, suffix)) = table_name.rsplit_once('.')
                         && let Some(meta_kind) = goose_io::IcebergMetadataTable::parse(suffix)
                     {
-                        let parent_src = match self.registered_source(parent) {
-                            Some(source) => {
-                                self.check_registered_source_policy(parent, source.as_ref())
-                                    .map_err(DataFrameError::from_io)?;
-                                Some(source)
-                            }
-                            None => self
-                                .mounted_table(parent)
-                                .map_err(DataFrameError::from_io)?,
-                        };
-                        if let Some(src) = parent_src {
-                            self.check_registered_source_policy(parent, src.as_ref())
-                                .map_err(DataFrameError::from_io)?;
-                            if src
-                                .as_any()
-                                .downcast_ref::<goose_io::IcebergTableSource>()
-                                .is_some()
-                            {
-                                return describe_fields_batch(&meta_kind.schema(), &[]);
-                            }
-                            exn::bail!(DataFrameError::invalid_sql(format!(
-                                "Iceberg metadata table '{}' requires an Iceberg table",
-                                meta_kind.as_str()
-                            )));
+                        let err_ctx = format!(
+                            "Iceberg metadata table '{}' requires an Iceberg table",
+                            meta_kind.as_str()
+                        );
+                        if self
+                            .with_iceberg_source_checked(parent, &err_ctx, |_| Ok(()))
+                            .map_err(DataFrameError::from_io)?
+                            .is_some()
+                        {
+                            return describe_fields_batch(&meta_kind.schema(), &[]);
                         }
                     }
                     exn::bail!(DataFrameError::table_not_found(

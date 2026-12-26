@@ -32,7 +32,7 @@ use super::runtime::rows_batch;
 use crate::DataFrameError;
 
 /// Returns whether the qualified name belongs to the read-only SQL metadata namespace.
-pub fn is_information_schema_table(name: &str) -> bool {
+pub(crate) fn is_information_schema_table(name: &str) -> bool {
     name.split_once('.')
         .is_some_and(|(schema, _)| schema.eq_ignore_ascii_case("information_schema"))
 }

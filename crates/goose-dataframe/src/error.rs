@@ -17,7 +17,6 @@ use std::fmt;
 use exn::Exn;
 use goose_exec::DistributedError;
 use goose_exec::ExecError;
-use goose_function::FunctionError;
 use goose_io::IoError;
 use goose_ir::ErrorCode;
 use goose_ir::ErrorReport;
@@ -40,8 +39,7 @@ pub struct DataFrameError {
 
 macro_rules! from_crate_error {
     ($fn_name:ident, $err_ty:ty) => {
-        #[doc(hidden)]
-        pub fn $fn_name(err: Exn<$err_ty>) -> Exn<Self> {
+        pub(crate) fn $fn_name(err: Exn<$err_ty>) -> Exn<Self> {
             let code = err.code;
             let message = err.message.clone();
             let report = report_from_exn_frame(code, message.clone(), err.frame());
@@ -95,8 +93,7 @@ impl DataFrameError {
         Self::new(ErrorCode::Internal, message)
     }
 
-    #[doc(hidden)]
-    pub fn from_sql(err: Exn<SqlError>) -> Exn<Self> {
+    pub(crate) fn from_sql(err: Exn<SqlError>) -> Exn<Self> {
         let sql = (*err).clone();
         let message = sql.to_string();
         let report = report_from_exn_frame(sql.code, message.clone(), err.frame());
@@ -138,8 +135,7 @@ impl DataFrameError {
         err.raise(Self::new(code, message).with_report(report))
     }
 
-    #[doc(hidden)]
-    pub fn from_distributed(err: Exn<DistributedError>) -> Exn<Self> {
+    pub(crate) fn from_distributed(err: Exn<DistributedError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
         let report = err
@@ -152,7 +148,6 @@ impl DataFrameError {
 
     from_crate_error!(from_io, IoError);
     from_crate_error!(from_vector, VectorError);
-    from_crate_error!(from_function, FunctionError);
 }
 
 #[doc(hidden)]

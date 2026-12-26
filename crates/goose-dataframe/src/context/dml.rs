@@ -29,15 +29,12 @@ use goose_io::iceberg::IcebergDmlRequest;
 use goose_io::iceberg::commit_iceberg_dml_catalog;
 use goose_io::iceberg::commit_iceberg_dml_location;
 use goose_io::iceberg::is_retryable_physical_replace_conflict;
-use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
 use goose_io::iceberg::stage_dml_batches_with_row_ids;
-use goose_io::mounts::MountKind;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::SinkFormat;
 use goose_ir::Transformed;
-use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 use goose_ir::transform_expr_up_infallible;
 use goose_ir::transform_plan_exprs_infallible;
@@ -49,14 +46,37 @@ use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-use super::PlannedQuery;
 use super::SessionContext;
 use super::SqlOutput;
 use super::ddl_status_output;
 use super::optimize::OptimizeLocation;
+use super::runtime::IcebergTargetMode;
+use super::runtime::ResolvedIcebergTarget;
 use crate::DataFrameError;
+use crate::stream::PlannedQuery;
 
 const MAX_PHYSICAL_REPLACE_RETRIES: usize = 3;
+
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeAction {
+    Delete = 1,
+    Update = 2,
+    Insert = 3,
+}
+
+impl MergeAction {
+    fn from_i32(raw: i32) -> exn::Result<Self, DataFrameError> {
+        match raw {
+            1 => Ok(Self::Delete),
+            2 => Ok(Self::Update),
+            3 => Ok(Self::Insert),
+            other => {
+                Err(DataFrameError::internal(format!("Unexpected MERGE action tag {other}")).into())
+            }
+        }
+    }
+}
 
 enum DmlAttempt {
     Done(Box<DmlOutcome>),
@@ -321,7 +341,7 @@ impl SessionContext {
 
     /// Resolves a named Iceberg table for row-level DML without leaking `OPTIMIZE` diagnostics,
     /// preserving authoritative catalog `metadata_location` pointers for REST and S3-CAS mounts.
-    pub fn resolve_iceberg_dml_target(
+    fn resolve_iceberg_dml_target(
         &self,
         name: &str,
         require_write: bool,
@@ -335,241 +355,30 @@ impl SessionContext {
         require_write: bool,
         op: &str,
     ) -> exn::Result<Option<DmlTarget>, DataFrameError> {
-        let _context = self.enter_context();
-        let io = DataFrameError::from_io;
-        if let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) {
-            if require_write && mount.read_only {
-                exn::bail!(DataFrameError::invalid_sql(format!(
-                    "Cannot {op} on a read-only mount"
-                )));
-            }
-            if mount.kind == MountKind::Iceberg {
-                let credentials = self.mount_credentials(mount, &mount.source).map_err(io)?;
-                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-                    &mount.source,
-                    credentials.clone(),
-                )
-                .map_err(io)?;
-                let id = super::runtime::directory_table_id(namespace, table);
-                let Some(loaded) = catalog.load_table(&id.namespace, &id.name).map_err(io)? else {
-                    return Ok(None);
-                };
-                if require_write {
-                    self.check_owner(
-                        name,
-                        loaded
-                            .metadata
-                            .json()
-                            .pointer("/properties/goose.managed_by")
-                            .and_then(|o| o.as_str()),
-                    )
-                    .map_err(io)?;
-                }
-                let location = loaded
-                    .metadata
-                    .json()
-                    .get("location")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim_end_matches('/').to_owned())
-                    .ok_or_else(|| {
-                        DataFrameError::invalid_sql("Iceberg S3 table metadata missing location")
-                    })?;
-                if require_write {
-                    if !super::runtime::location_within_directory(&mount.source, &location) {
-                        exn::bail!(DataFrameError::access_denied(
-                            "Table location is outside its Iceberg mount"
-                        ));
-                    }
-                    self.validate_write_location(&location)?;
-                    self.validate_table_boundary(&location).map_err(io)?;
-                    credentials
-                        .location_policy()
-                        .check_write_path(&location)
-                        .map_err(io)?;
-                }
-                let metadata_location = loaded.pointer.metadata_location;
-                let warehouse = catalog.warehouse().to_owned();
-                let catalog_write = IcebergCatalogWrite {
-                    kind: IcebergCatalogKind::S3Cas,
-                    warehouse: warehouse.clone(),
-                    namespace: id.namespace.clone(),
-                    name: id.name.clone(),
-                    base: Some((loaded.etag, metadata_location.clone())),
-                };
-                return Ok(Some(DmlTarget {
+        Ok(self
+            .resolve_iceberg_target(name, IcebergTargetMode::WriteDml { require_write, op })?
+            .map(
+                |ResolvedIcebergTarget {
+                     location,
+                     metadata_location,
+                     credentials,
+                     catalog,
+                     catalog_write,
+                     ..
+                 }| DmlTarget {
                     location,
-                    metadata_location: Some(metadata_location),
+                    metadata_location,
                     credentials,
-                    catalog: Some(CatalogTableTarget::S3Cas(S3CasTableTarget {
-                        warehouse,
-                        namespace: id.namespace,
-                        name: id.name,
-                    })),
-                    catalog_write: Some(catalog_write),
-                }));
-            }
-            if matches!(mount.kind, MountKind::IcebergRest) {
-                if require_write {
-                    self.catalog_mutation(name, mount, namespace, table, None)
-                        .map_err(io)?;
-                }
-                let rest = self.rest_table(mount, namespace, table).map_err(io)?;
-                let Some(loaded) = rest.load().map_err(io)? else {
-                    return Ok(None);
-                };
-                let catalog_write = rest.bind(Some(&loaded));
-                let location = loaded.metadata.location.trim_end_matches('/').to_owned();
-                let credentials = self
-                    .rest_credentials(mount, &location, loaded.credentials)
-                    .map_err(io)?
-                    .with_table_publisher(rest.clone());
-                if require_write {
-                    self.validate_write_location(&location)?;
-                    self.validate_table_boundary(&location).map_err(io)?;
-                    credentials
-                        .location_policy()
-                        .check_write_path(&location)
-                        .map_err(io)?;
-                }
-                return Ok(Some(DmlTarget {
-                    location,
-                    metadata_location: Some(loaded.metadata_location),
-                    credentials,
-                    catalog: Some(CatalogTableTarget::Rest(Box::new(rest))),
-                    catalog_write: Some(catalog_write),
-                }));
-            }
-        }
-        if self
-            .registered_target(name)
-            .is_some_and(|t| t.format != SinkFormat::Iceberg)
-        {
-            exn::bail!(DataFrameError::invalid_sql(format!(
-                "Row-level {op} is currently supported only on Iceberg tables"
-            )));
-        }
-        let dir_mount = self
-            .runtime_mount_for_table(name)
-            .filter(|(mount, _, _)| mount.kind == MountKind::Directory)
-            .map(|(mount, _, _)| mount);
-        let registered = self.registered_source(name);
-        let source = if let Some(source) = registered.clone() {
-            source
-        } else if let Some((mount, namespace, table)) = self.runtime_mount_for_table(name)
-            && mount.kind == MountKind::Directory
-        {
-            let Some(resolved) = self
-                .inspect_mount_table(&mount.alias, namespace, table, name)
-                .map_err(io)?
-            else {
-                return Ok(None);
-            };
-            resolved.source
-        } else if let Some(source) = self.resolve_adhoc_uri_source_checked(name).map_err(io)? {
-            source
-        } else {
-            return Ok(None);
-        };
-        let Some(iceberg) = source.as_any().downcast_ref::<IcebergTableSource>() else {
-            exn::bail!(DataFrameError::invalid_sql(format!(
-                "Row-level {op} is currently supported only on Iceberg tables"
-            )));
-        };
-        if require_write && registered.is_some() && self.registered_target(name).is_none() {
-            exn::bail!(DataFrameError::invalid_sql(format!(
-                "Row-level {op} requires a writable Iceberg table"
-            )));
-        }
-        let location = iceberg.table_location().to_owned();
-        let credentials = if let Some(mount) = dir_mount {
-            if !super::runtime::location_within_directory(&mount.source, &location) {
-                exn::bail!(DataFrameError::access_denied(
-                    "Table location is outside its directory mount"
-                ));
-            }
-            self.mount_credentials(mount, &location).map_err(io)?
-        } else {
-            StorageCredentials::from_wire_entries(source.storage_credentials_wire())
-                .map_err(io)?
-                .with_location_policy(self.location_policy().clone())
-        };
-        if require_write {
-            self.validate_write_location(&location)?;
-            self.validate_table_boundary(&location).map_err(io)?;
-            credentials
-                .location_policy()
-                .check_write_path(&location)
-                .map_err(io)?;
-        }
-        Ok(Some(DmlTarget {
-            location,
-            metadata_location: None,
-            credentials,
-            catalog: None,
-            catalog_write: None,
-        }))
+                    catalog,
+                    catalog_write,
+                },
+            ))
     }
 
-    pub(super) fn execute_delete(
+    pub(super) fn execute_dml(
         &mut self,
-        table: String,
-        file_col: String,
-        pos_col: String,
-        plan: LogicalPlan,
-        explain: Option<ExplainOptions>,
+        req: DmlExecutionRequest,
     ) -> exn::Result<SqlOutput, DataFrameError> {
-        self.execute_dml(DmlExecutionRequest {
-            kind: DmlKind::Delete,
-            table,
-            file_col,
-            pos_col,
-            row_id_col: None,
-            plan,
-            explain,
-        })
-    }
-
-    pub(super) fn execute_update(
-        &mut self,
-        table: String,
-        file_col: String,
-        pos_col: String,
-        row_id_col: String,
-        plan: LogicalPlan,
-        explain: Option<ExplainOptions>,
-    ) -> exn::Result<SqlOutput, DataFrameError> {
-        self.execute_dml(DmlExecutionRequest {
-            kind: DmlKind::Update,
-            table,
-            file_col,
-            pos_col,
-            row_id_col: Some(row_id_col),
-            plan,
-            explain,
-        })
-    }
-
-    pub(super) fn execute_merge(
-        &mut self,
-        table: String,
-        file_col: String,
-        pos_col: String,
-        row_id_col: String,
-        plan: LogicalPlan,
-        explain: Option<ExplainOptions>,
-    ) -> exn::Result<SqlOutput, DataFrameError> {
-        self.execute_dml(DmlExecutionRequest {
-            kind: DmlKind::Merge,
-            table,
-            file_col,
-            pos_col,
-            row_id_col: Some(row_id_col),
-            plan,
-            explain,
-        })
-    }
-
-    fn execute_dml(&mut self, req: DmlExecutionRequest) -> exn::Result<SqlOutput, DataFrameError> {
         let outcome = self.execute_dml_outcome(req)?;
         if outcome.committed {
             self.refresh_optimized_target(&outcome.target.as_optimize_location())?;
@@ -890,16 +699,19 @@ impl SessionContext {
             }
             let mut staged_indices: Vec<u32> = Vec::new();
             for r in 0..batch.num_rows {
-                let action = if kind == DmlKind::Merge {
-                    read_i32_row(&batch.columns[2], r).ok_or_else(|| {
-                        DataFrameError::internal("MERGE action column returned non-integer value")
-                    })?
-                } else if kind == DmlKind::Update {
-                    2
-                } else {
-                    1
+                let action = match kind {
+                    DmlKind::Merge => {
+                        let raw = read_i32_row(&batch.columns[2], r).ok_or_else(|| {
+                            DataFrameError::internal(
+                                "MERGE action column returned non-integer value",
+                            )
+                        })?;
+                        MergeAction::from_i32(raw)?
+                    }
+                    DmlKind::Update => MergeAction::Update,
+                    DmlKind::Delete => MergeAction::Delete,
                 };
-                if action == 1 || action == 2 {
+                if matches!(action, MergeAction::Delete | MergeAction::Update) {
                     let path = borrow_utf8_row(&batch.columns[0], r).ok_or_else(|| {
                         DataFrameError::internal(format!(
                             "{op} locator file column returned non-string value"
@@ -937,19 +749,14 @@ impl SessionContext {
                     }
                 }
                 match action {
-                    1 => merge_deleted += 1,
-                    2 => {
+                    MergeAction::Delete => merge_deleted += 1,
+                    MergeAction::Update => {
                         merge_updated += 1;
                         staged_indices.push(r as u32);
                     }
-                    3 => {
+                    MergeAction::Insert => {
                         merge_inserted += 1;
                         staged_indices.push(r as u32);
-                    }
-                    other => {
-                        exn::bail!(DataFrameError::internal(format!(
-                            "Unexpected MERGE action tag {other}"
-                        )));
                     }
                 }
             }

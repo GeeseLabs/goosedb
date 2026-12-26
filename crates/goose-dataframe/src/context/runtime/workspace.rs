@@ -34,6 +34,8 @@ use goose_sample::SampleMountSpec;
 use goose_vector::QueryDeadline;
 use goose_vector::ReadLimits;
 use goose_vector::ScanByteBudget;
+pub(crate) use views::ResolvedRemoteSources;
+pub(crate) use views::resolve_remote_sources;
 
 use super::RuntimeContext;
 use super::SessionContext;

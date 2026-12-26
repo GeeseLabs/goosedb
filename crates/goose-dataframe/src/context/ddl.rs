@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod clone;
+mod validation;
+
 use std::sync::Arc;
 
 use goose_ir::Schema;
@@ -34,8 +37,6 @@ use super::registration::infer_storage_ownership;
 use super::rows_output;
 use super::runtime::location_within_directory;
 use crate::error::DataFrameError;
-
-const DIRECTORY_DROP_REQUIRES_PURGE: &str = "Directory-mounted tables mirror storage entries. Use DROP TABLE ... PURGE or unmount the directory in your workspace";
 
 struct EmptyTableSpec<'a> {
     name: &'a str,
@@ -247,7 +248,15 @@ impl SessionContext {
                 pos_col,
                 plan,
                 explain,
-            } => self.execute_delete(table, file_col, pos_col, plan, explain),
+            } => self.execute_dml(super::DmlExecutionRequest {
+                kind: super::DmlKind::Delete,
+                table,
+                file_col,
+                pos_col,
+                row_id_col: None,
+                plan,
+                explain,
+            }),
             SqlStatement::Update {
                 table,
                 file_col,
@@ -255,7 +264,15 @@ impl SessionContext {
                 row_id_col,
                 plan,
                 explain,
-            } => self.execute_update(table, file_col, pos_col, row_id_col, plan, explain),
+            } => self.execute_dml(super::DmlExecutionRequest {
+                kind: super::DmlKind::Update,
+                table,
+                file_col,
+                pos_col,
+                row_id_col: Some(row_id_col),
+                plan,
+                explain,
+            }),
             SqlStatement::Merge {
                 table,
                 file_col,
@@ -264,338 +281,20 @@ impl SessionContext {
                 plan,
                 explain,
                 ..
-            } => self.execute_merge(table, file_col, pos_col, row_id_col, plan, explain),
+            } => self.execute_dml(super::DmlExecutionRequest {
+                kind: super::DmlKind::Merge,
+                table,
+                file_col,
+                pos_col,
+                row_id_col: Some(row_id_col),
+                plan,
+                explain,
+            }),
             SqlStatement::NoOp { message } => ddl_status_output(&message),
             _ => exn::bail!(DataFrameError::invalid_sql(
                 "Expected a metadata or DDL statement"
             )),
         }
-    }
-
-    pub(crate) fn validate_sink_write(
-        &self,
-        spec: &SinkSpec,
-        schema: &Schema,
-    ) -> exn::Result<(), DataFrameError> {
-        self.validate_sink_location(spec)?;
-        let fallback_iceberg_goose = self.is_existing_goose_iceberg_sink(spec, schema)?;
-        Self::validate_storage_options(&spec.format, &spec.options, schema, fallback_iceberg_goose)
-    }
-
-    fn is_existing_goose_iceberg_sink(
-        &self,
-        spec: &SinkSpec,
-        schema: &Schema,
-    ) -> exn::Result<bool, DataFrameError> {
-        if spec.format != SinkFormat::Iceberg
-            || spec
-                .options
-                .format_options
-                .contains_key("write.format.default")
-        {
-            return Ok(false);
-        }
-        let only_goose_valid = !goose_io::is_remote_uri(&spec.target_path)
-            || (goose_io::AdaptiveEncoderConfig::from_sink_options(&spec.options)
-                .validate_for_schema(schema)
-                .is_err()
-                && goose_io::GooseWriteOptions::from_sink_options(&spec.options)
-                    .validate_for_schema(schema)
-                    .is_ok());
-        if !only_goose_valid {
-            return Ok(false);
-        }
-        let creds = self
-            .credentials_for_sink(&spec.target_path, spec.table_name.as_deref())
-            .map_err(DataFrameError::from_io)?;
-        Ok(
-            goose_io::iceberg::writer::resolve_existing_iceberg_write_format(
-                &spec.target_path,
-                &creds,
-                spec.options.iceberg_catalog.as_deref(),
-            )
-            .map_err(DataFrameError::from_io)?
-                == Some(goose_io::iceberg::metadata::IcebergDataFormat::Goose),
-        )
-    }
-
-    fn validate_storage_options(
-        format: &SinkFormat,
-        options: &goose_ir::SinkOptions,
-        schema: &Schema,
-        fallback_iceberg_goose: bool,
-    ) -> exn::Result<(), DataFrameError> {
-        match format {
-            SinkFormat::Goose => goose_io::GooseWriteOptions::from_sink_options(options)
-                .validate_for_schema(schema)
-                .map_err(DataFrameError::from_io),
-            SinkFormat::Iceberg
-                if options
-                    .format_options
-                    .get("write.format.default")
-                    .map_or(fallback_iceberg_goose, |v| v.eq_ignore_ascii_case("goose")) =>
-            {
-                goose_io::GooseWriteOptions::from_sink_options(options)
-                    .validate_for_schema(schema)
-                    .map_err(DataFrameError::from_io)
-            }
-            SinkFormat::Parquet | SinkFormat::Iceberg => {
-                goose_io::AdaptiveEncoderConfig::from_sink_options(options)
-                    .validate_for_schema(schema)
-                    .map_err(DataFrameError::from_io)
-            }
-            SinkFormat::Csv | SinkFormat::Jsonl | SinkFormat::Memory
-                if !options.column_options.is_empty() =>
-            {
-                Err(DataFrameError::invalid_sql(format!(
-                    "{format} does not support column ENCODING/COMPRESSION"
-                ))
-                .into())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    pub(super) fn validate_sink_location(
-        &self,
-        spec: &SinkSpec,
-    ) -> exn::Result<(), DataFrameError> {
-        self.ensure_writable()?;
-        spec.options
-            .validate_format_options(&spec.format)
-            .map_err(DataFrameError::from)?;
-        if spec.format == SinkFormat::Memory {
-            return Ok(());
-        }
-        self.validate_write_mount(spec.table_name.as_deref())?;
-        self.validate_sink_path(&spec.target_path, spec.table_name.is_some())?;
-        if spec
-            .format
-            .custom_driver()
-            .is_some_and(|driver| self.format_driver(driver).is_none())
-        {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Custom sink format driver is not registered"
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) fn validate_sink_path(
-        &self,
-        location: &str,
-        named: bool,
-    ) -> exn::Result<(), DataFrameError> {
-        // The catalog of a new table has yet to assign its location.
-        if location.is_empty() {
-            return Ok(());
-        }
-        self.validate_write_location(location)?;
-        if named {
-            self.validate_table_boundary(location)
-                .map_err(DataFrameError::from_io)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn validate_write_mount(
-        &self,
-        name: Option<&str>,
-    ) -> exn::Result<(), DataFrameError> {
-        if let Some((mount, _, _)) = name.and_then(|name| self.runtime_mount_for_table(name)) {
-            mount
-                .check_caller(self.caller.as_ref())
-                .map_err(DataFrameError::from_io)?;
-            if !mount.read_only {
-                return Ok(());
-            }
-            exn::bail!(DataFrameError::invalid_sql(
-                "Cannot write to a read-only mount"
-            ));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn ensure_writable(&self) -> exn::Result<(), DataFrameError> {
-        if self.is_read_only() {
-            exn::bail!(DataFrameError::access_denied(
-                "Read-only SQL session: writes are disabled"
-            ));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn validate_write_location(
-        &self,
-        location: &str,
-    ) -> exn::Result<(), DataFrameError> {
-        self.validate_mutating_location(location, false)
-    }
-
-    pub(crate) fn validate_maintain_location(
-        &self,
-        location: &str,
-    ) -> exn::Result<(), DataFrameError> {
-        self.validate_mutating_location(location, true)
-    }
-
-    fn validate_mutating_location(
-        &self,
-        location: &str,
-        maintain_only: bool,
-    ) -> exn::Result<(), DataFrameError> {
-        let catalog_target = location
-            .trim()
-            .to_ascii_lowercase()
-            .strip_prefix("sample.")
-            .and_then(|name| name.split_once('.'))
-            .is_some_and(|(dataset, table)| {
-                goose_sample::SampleDataset::ALL
-                    .iter()
-                    .any(|ds| ds.as_str() == dataset)
-                    && !table.is_empty()
-                    && table
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            });
-        if goose_sample::is_sample_uri(location)
-            || (catalog_target && self.runtime.mounts().get("sample").is_none())
-        {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Cannot write to the read-only sample catalog"
-            ));
-        }
-        if self
-            .read_only_mount_overlaps(location)
-            .map_err(DataFrameError::from_io)?
-        {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Cannot write to a read-only mount"
-            ));
-        }
-        if maintain_only {
-            self.location_policy()
-                .check_maintain_path(location)
-                .map_err(DataFrameError::from_io)?;
-        } else {
-            self.location_policy()
-                .check_write_path(location)
-                .map_err(DataFrameError::from_io)?;
-        }
-        if self
-            .external_storage_overlaps(location)
-            .map_err(DataFrameError::from_io)?
-        {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Workspace relation is read-only"
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) fn validate_workspace_write(&self, name: &str) -> exn::Result<(), DataFrameError> {
-        if self.is_workspace_relation(name) {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Workspace relation is read-only"
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn validate_statement_location(
-        &self,
-        statement: &SqlStatement,
-    ) -> exn::Result<(), DataFrameError> {
-        let target = match statement {
-            SqlStatement::DropTable { name, .. }
-            | SqlStatement::CreateTable { name, .. }
-            | SqlStatement::CloneTable { name, .. }
-            | SqlStatement::AlterTable { name, .. }
-            | SqlStatement::RenameTable { name, .. } => Some(name.as_str()),
-            SqlStatement::Delete { table, .. }
-            | SqlStatement::Update { table, .. }
-            | SqlStatement::Merge { table, .. } => Some(table.as_str()),
-            SqlStatement::Sink { spec, .. }
-            | SqlStatement::Explain {
-                sink: Some(spec), ..
-            } => spec.table_name.as_deref(),
-            _ => None,
-        };
-        if let Some(name) = target {
-            self.validate_workspace_write(name)?;
-        }
-        let table = match statement {
-            SqlStatement::CreateTable {
-                name,
-                temporary: false,
-                ..
-            }
-            | SqlStatement::CloneTable { name, .. }
-            | SqlStatement::AlterTable { name, .. }
-            | SqlStatement::RenameTable { name, .. } => Some(name.as_str()),
-            SqlStatement::Delete { table, .. }
-            | SqlStatement::Update { table, .. }
-            | SqlStatement::Merge { table, .. } => Some(table.as_str()),
-            SqlStatement::Sink { spec, .. }
-            | SqlStatement::Explain {
-                sink: Some(spec), ..
-            } if spec.format != SinkFormat::Memory => spec.table_name.as_deref(),
-            _ => None,
-        };
-        self.validate_write_mount(table)?;
-
-        match statement {
-            SqlStatement::CreateTable {
-                format,
-                options,
-                schema,
-                ..
-            } => {
-                options
-                    .validate_format_options(format)
-                    .map_err(DataFrameError::from)?;
-                Self::validate_storage_options(format, options, schema, false)?;
-            }
-            SqlStatement::Sink { spec, input }
-            | SqlStatement::Explain {
-                plan: input,
-                sink: Some(spec),
-                ..
-            } => {
-                spec.options
-                    .validate_format_options(&spec.format)
-                    .map_err(DataFrameError::from)?;
-                let schema = input.schema();
-                let fallback_iceberg_goose = self.is_existing_goose_iceberg_sink(spec, &schema)?;
-                Self::validate_storage_options(
-                    &spec.format,
-                    &spec.options,
-                    &schema,
-                    fallback_iceberg_goose,
-                )?;
-            }
-            _ => {}
-        }
-        let check = |location: &str| self.validate_sink_path(location, table.is_some());
-        match statement {
-            SqlStatement::CreateTable {
-                temporary: true, ..
-            } => (),
-            SqlStatement::Sink { spec, .. }
-            | SqlStatement::Explain {
-                sink: Some(spec), ..
-            } if spec.format == SinkFormat::Memory => (),
-            SqlStatement::CreateTable { location, .. }
-            | SqlStatement::CloneTable { location, .. } => check(location)?,
-            SqlStatement::Sink { spec, .. }
-            | SqlStatement::Explain {
-                sink: Some(spec),
-                options: goose_sql::ExplainOptions { analyze: true, .. },
-                ..
-            } => check(&spec.target_path)?,
-            _ => {}
-        }
-        Ok(())
     }
 
     pub(super) fn sink_owner(
@@ -703,345 +402,6 @@ impl SessionContext {
             self.refresh_iceberg_table(name, location, creds, options.explicit_location)?;
         }
         Ok(format!("Created table '{name}' at {location}"))
-    }
-
-    fn resolve_clone_source(
-        &self,
-        source: &str,
-    ) -> exn::Result<
-        (
-            String,
-            Option<goose_io::iceberg::CatalogTableTarget>,
-            goose_io::credentials::StorageCredentials,
-            Option<i64>,
-        ),
-        DataFrameError,
-    > {
-        let io = DataFrameError::from_io;
-        let resolve_registered_or_adhoc = |resolved: Arc<dyn goose_vector::TableSource>| -> exn::Result<
-            (
-                String,
-                Option<goose_io::iceberg::CatalogTableTarget>,
-                goose_io::credentials::StorageCredentials,
-                Option<i64>,
-            ),
-            DataFrameError,
-        > {
-            let Some(iceberg) = resolved
-                .as_any()
-                .downcast_ref::<goose_io::IcebergTableSource>()
-            else {
-                exn::bail!(DataFrameError::invalid_sql(format!(
-                    "CREATE TABLE ... CLONE requires an Iceberg source table, but '{source}' is not an Iceberg table"
-                )));
-            };
-            let location = iceberg
-                .metadata_location()
-                .unwrap_or_else(|| iceberg.table_location())
-                .to_owned();
-            if let Some(filter) = &self.catalog_filter {
-                let canonical = self.resolve_registered_key(source);
-                for candidate in std::iter::once(source).chain(canonical) {
-                    if !filter(candidate, None, Some(&location), true)
-                        || !filter(candidate, None, Some(iceberg.table_location()), true)
-                    {
-                        exn::bail!(DataFrameError::access_denied("Table access denied"));
-                    }
-                }
-            }
-            let pinned_snapshot_id = iceberg.active_snapshot_id().filter(|_| {
-                iceberg.metadata_location().is_none()
-                    || iceberg.active_snapshot_id() != iceberg.current_snapshot_id()
-            });
-            let wire_creds = goose_io::credentials::StorageCredentials::from_wire_entries(
-                resolved.storage_credentials_wire(),
-            )
-            .map_err(io)?
-            .with_location_policy(self.location_policy().clone());
-            let credentials = if wire_creds.is_empty() {
-                self.credentials_for_location(&location).map_err(io)?
-            } else {
-                wire_creds
-            };
-            credentials
-                .location_policy()
-                .check_read_path(&location)
-                .map_err(io)?;
-            credentials
-                .location_policy()
-                .check_read_path(iceberg.table_location())
-                .map_err(io)?;
-            Ok((location, None, credentials, pinned_snapshot_id))
-        };
-
-        // Match SELECT precedence: registered session sources take priority over active mounts.
-        if let Some(src) = self.registered_source(source) {
-            return resolve_registered_or_adhoc(src);
-        }
-
-        if let Some((mount, namespace, table)) = self.runtime_mount_for_table(source) {
-            let check_filter = |path: &str| -> exn::Result<(), DataFrameError> {
-                if self
-                    .catalog_filter
-                    .as_ref()
-                    .is_some_and(|filter| !filter(source, Some(&mount.alias), Some(path), true))
-                {
-                    exn::bail!(DataFrameError::access_denied("Table access denied"));
-                }
-                Ok(())
-            };
-            check_filter(&mount.source)?;
-            mount.check_caller(self.caller.as_ref()).map_err(io)?;
-            if mount.kind == goose_io::mounts::MountKind::Iceberg {
-                let credentials = self.mount_credentials(mount, &mount.source).map_err(io)?;
-                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-                    &mount.source,
-                    credentials.clone(),
-                )
-                .map_err(io)?;
-                let id = super::runtime::directory_table_id(namespace, table);
-                let Some(loaded) = catalog.load_table(&id.namespace, &id.name).map_err(io)? else {
-                    exn::bail!(DataFrameError::table_not_found(
-                        self.missing_table_message(source)
-                    ));
-                };
-                let location = loaded
-                    .metadata
-                    .json()
-                    .get("location")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim_end_matches('/').to_owned())
-                    .ok_or_else(|| {
-                        DataFrameError::invalid_sql("Iceberg S3 table metadata missing location")
-                    })?;
-                check_filter(&loaded.pointer.metadata_location)?;
-                check_filter(&location)?;
-                if !location_within_directory(&mount.source, &location) {
-                    exn::bail!(DataFrameError::access_denied(
-                        "Source table location is outside its Iceberg mount"
-                    ));
-                }
-                credentials
-                    .location_policy()
-                    .check_read_path(&loaded.pointer.metadata_location)
-                    .map_err(io)?;
-                credentials
-                    .location_policy()
-                    .check_read_path(&location)
-                    .map_err(io)?;
-                return Ok((
-                    location,
-                    Some(goose_io::iceberg::CatalogTableTarget::S3Cas(
-                        goose_io::iceberg::s3_cas_catalog::S3CasTableTarget {
-                            warehouse: catalog.warehouse().to_owned(),
-                            namespace: id.namespace,
-                            name: id.name,
-                        },
-                    )),
-                    credentials,
-                    None,
-                ));
-            }
-            if mount.kind == goose_io::mounts::MountKind::IcebergRest {
-                let rest = self.rest_table(mount, namespace, table).map_err(io)?;
-                let Some(loaded) = rest.load().map_err(io)? else {
-                    exn::bail!(DataFrameError::table_not_found(
-                        self.missing_table_message(source)
-                    ));
-                };
-                let location = loaded.metadata.location.trim_end_matches('/').to_owned();
-                check_filter(&loaded.metadata_location)?;
-                check_filter(&location)?;
-                self.location_policy()
-                    .check_read_path(&loaded.metadata_location)
-                    .map_err(io)?;
-                let credentials = self
-                    .rest_credentials(mount, &location, loaded.credentials)
-                    .map_err(io)?;
-                credentials
-                    .location_policy()
-                    .check_read_path(&loaded.metadata_location)
-                    .map_err(io)?;
-                credentials
-                    .location_policy()
-                    .check_read_path(&location)
-                    .map_err(io)?;
-                return Ok((
-                    location,
-                    Some(goose_io::iceberg::CatalogTableTarget::Rest(Box::new(rest))),
-                    credentials,
-                    None,
-                ));
-            }
-            if mount.kind == goose_io::mounts::MountKind::Directory {
-                let Some(resolved) = self.mounted_table(source).map_err(io)? else {
-                    exn::bail!(DataFrameError::table_not_found(
-                        self.missing_table_message(source)
-                    ));
-                };
-                let Some(iceberg) = resolved
-                    .as_any()
-                    .downcast_ref::<goose_io::IcebergTableSource>()
-                else {
-                    exn::bail!(DataFrameError::invalid_sql(format!(
-                        "CREATE TABLE ... CLONE requires an Iceberg source table, but '{source}' is not an Iceberg table"
-                    )));
-                };
-                let table_loc = iceberg.table_location().to_owned();
-                let meta_loc = iceberg
-                    .metadata_location()
-                    .unwrap_or(iceberg.table_location())
-                    .to_owned();
-                check_filter(&meta_loc)?;
-                check_filter(&table_loc)?;
-                if !location_within_directory(&mount.source, &meta_loc)
-                    || !location_within_directory(&mount.source, &table_loc)
-                {
-                    exn::bail!(DataFrameError::access_denied(
-                        "Source table location is outside its directory mount"
-                    ));
-                }
-                let credentials = self.mount_credentials(mount, &meta_loc).map_err(io)?;
-                credentials
-                    .location_policy()
-                    .check_read_path(&meta_loc)
-                    .map_err(io)?;
-                credentials
-                    .location_policy()
-                    .check_read_path(&table_loc)
-                    .map_err(io)?;
-                return Ok((meta_loc, None, credentials, None));
-            }
-        }
-
-        if let Some(src) = self.resolve_adhoc_uri_source_checked(source).map_err(io)? {
-            return resolve_registered_or_adhoc(src);
-        }
-        exn::bail!(DataFrameError::table_not_found(
-            self.missing_table_message(source)
-        ));
-    }
-
-    fn execute_clone_table_ddl(
-        &mut self,
-        name: &str,
-        source: &str,
-        time_travel: Option<&goose_sql::TimeTravel>,
-        location: &str,
-        options: &goose_ir::SinkOptions,
-        conflict: goose_sql::CreateConflict,
-    ) -> exn::Result<String, DataFrameError> {
-        let or_replace = conflict == goose_sql::CreateConflict::Replace;
-        let if_not_exists = conflict == goose_sql::CreateConflict::Ignore;
-        let (src_location, src_catalog, src_creds, pinned_snapshot_id) =
-            self.resolve_clone_source(source)?;
-        if location.is_empty() {
-            exn::bail!(DataFrameError::invalid_sql(format!(
-                "CREATE TABLE '{name}' CLONE requires a concrete destination location"
-            )));
-        }
-        let dst_creds = self
-            .credentials_for_sink(location, Some(name))
-            .map_err(DataFrameError::from_io)?;
-        if if_not_exists {
-            if options.iceberg_catalog.is_some() {
-                if self
-                    .mounted_table(name)
-                    .map_err(DataFrameError::from_io)?
-                    .is_some()
-                {
-                    return Ok(format!("Table '{name}' already exists; skipped"));
-                }
-            } else if goose_io::IcebergTableSource::open_location(
-                name,
-                location,
-                None,
-                dst_creds.clone(),
-            )
-            .is_ok()
-            {
-                self.refresh_iceberg_table(name, location, dst_creds, options.explicit_location)?;
-                return Ok(format!("Table '{name}' already exists; registered"));
-            }
-        }
-        let selector = match time_travel {
-            None => match pinned_snapshot_id {
-                Some(id) => goose_io::IcebergSnapshotSelector::SnapshotId(id),
-                None => goose_io::IcebergSnapshotSelector::Current,
-            },
-            Some(goose_sql::TimeTravel::SnapshotId(id)) => {
-                goose_io::IcebergSnapshotSelector::SnapshotId(*id)
-            }
-            Some(goose_sql::TimeTravel::TimestampMs(ts)) => {
-                goose_io::IcebergSnapshotSelector::TimestampMs(*ts)
-            }
-            Some(goose_sql::TimeTravel::Branch(branch)) => {
-                goose_io::IcebergSnapshotSelector::Branch(branch.clone())
-            }
-            Some(goose_sql::TimeTravel::Tag(tag)) => {
-                goose_io::IcebergSnapshotSelector::Tag(tag.clone())
-            }
-        };
-        let req = goose_io::IcebergCloneRequest {
-            selector,
-            replace: or_replace,
-            target_catalog: options.iceberg_catalog.as_deref().cloned(),
-            write_origin: self.write_origin.clone(),
-        };
-        let report = match goose_io::clone_iceberg_table(
-            &src_location,
-            src_catalog,
-            &src_creds,
-            location,
-            &dst_creds,
-            req,
-        ) {
-            Ok(report) => report,
-            Err(err) if if_not_exists && err.code == goose_ir::ErrorCode::CasConflict => {
-                if options.iceberg_catalog.is_some() {
-                    if self
-                        .mounted_table(name)
-                        .map_err(DataFrameError::from_io)?
-                        .is_some()
-                    {
-                        return Ok(format!("Table '{name}' already exists; skipped"));
-                    }
-                    return Err(DataFrameError::from_io(err));
-                }
-                self.refresh_iceberg_table(name, location, dst_creds, options.explicit_location)?;
-                return Ok(format!("Table '{name}' already exists; registered"));
-            }
-            Err(err) => return Err(DataFrameError::from_io(err)),
-        };
-        self.storage_committed(location);
-        if options.iceberg_catalog.is_none() {
-            self.refresh_iceberg_table(name, location, dst_creds, options.explicit_location)?;
-        }
-        Ok(format!(
-            "Cloned table '{name}' from '{source}' ({} rows)",
-            report.cloned_rows
-        ))
-    }
-
-    fn validate_directory_drop(
-        &self,
-        root: &str,
-        location: &str,
-        purge: bool,
-    ) -> exn::Result<(), DataFrameError> {
-        if !purge {
-            exn::bail!(DataFrameError::invalid_sql(DIRECTORY_DROP_REQUIRES_PURGE));
-        }
-        if goose_io::same_storage_location(root, location)
-            || !location_within_directory(root, location)
-        {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Refusing to purge storage outside or at the mount root"
-            ));
-        }
-        self.location_policy()
-            .check_write_path(location)
-            .map_err(DataFrameError::from_io)
     }
 
     /// Drops a table belonging to a writable attached database.
@@ -1461,23 +821,4 @@ pub(super) fn ddl_status_schema() -> Schema {
         goose_ir::DataType::Utf8,
         false,
     )])
-}
-
-#[cfg(feature = "test-utils")]
-#[doc(hidden)]
-impl SessionContext {
-    pub fn validate_sink_write_for_test(
-        &self,
-        spec: &SinkSpec,
-        schema: &Schema,
-    ) -> exn::Result<(), DataFrameError> {
-        self.validate_sink_write(spec, schema)
-    }
-
-    pub fn validate_write_location_for_test(
-        &self,
-        location: &str,
-    ) -> exn::Result<(), DataFrameError> {
-        self.validate_write_location(location)
-    }
 }

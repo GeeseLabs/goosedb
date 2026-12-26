@@ -16,14 +16,15 @@
 
 use goose_io::iceberg::rest_table::CreatedRestTable;
 use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use goose_ir::ErrorCode;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableChange;
-use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 
+use super::iceberg_target::LoadedCatalogBackend;
 use super::sql_views::MANAGED_BY;
 use super::sql_views::Store;
 use super::sql_views::optional_endpoint;
@@ -74,45 +75,22 @@ impl SessionContext {
         namespace: Option<&str>,
         table: &str,
     ) -> exn::Result<Option<CatalogTable>, IoError> {
-        if mount.kind == MountKind::IcebergRest {
-            let rest = self.rest_table(mount, namespace, table)?;
-            let Some(loaded) = rest.load()? else {
-                return Ok(None);
-            };
-            let binding = rest.bind(Some(&loaded));
-            self.location_policy()
-                .check_read_path(&loaded.metadata_location)?;
-            let credentials =
-                self.rest_credentials(mount, &loaded.metadata_location, loaded.credentials)?;
-            return Ok(Some(CatalogTable {
-                metadata_location: loaded.metadata_location,
-                location: loaded.metadata.location,
-                credentials,
-                binding,
-            }));
-        }
-        let credentials = self.mount_credentials(mount, &mount.source)?;
-        let catalog = S3CasCatalogAdapter::open(&mount.source, credentials.clone())?;
-        let id = directory_table_id(namespace, table);
-        let Some(loaded) = catalog.load_table(&id.namespace, &id.name)? else {
+        let Some(entry) = self.load_iceberg_catalog_entry(mount, namespace, table)? else {
             return Ok(None);
         };
-        let location = loaded.metadata.json()["location"]
-            .as_str()
-            .ok_or_else(|| IoError::data_corruption("Iceberg table metadata has no location"))?
-            .to_owned();
-        let metadata_location = loaded.pointer.metadata_location;
+        let credentials = match entry.backend {
+            LoadedCatalogBackend::Rest { grants, .. } => {
+                self.location_policy()
+                    .check_read_path(&entry.metadata_location)?;
+                self.rest_credentials(mount, &entry.metadata_location, grants)?
+            }
+            LoadedCatalogBackend::S3Cas { credentials, .. } => credentials,
+        };
         Ok(Some(CatalogTable {
-            binding: IcebergCatalogWrite {
-                kind: IcebergCatalogKind::S3Cas,
-                warehouse: catalog.warehouse().to_owned(),
-                namespace: id.namespace,
-                name: id.name,
-                base: Some((loaded.etag, metadata_location.clone())),
-            },
-            metadata_location,
-            location,
+            metadata_location: entry.metadata_location,
+            location: entry.location,
             credentials,
+            binding: entry.binding,
         }))
     }
 

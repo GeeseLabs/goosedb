@@ -39,6 +39,111 @@ use super::SessionContext;
 use crate::DataFrameError;
 use crate::context::same_columns;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedRemoteSources {
+    pub(crate) endpoint: String,
+    pub(crate) auth: Option<String>,
+    pub(crate) read_only_catalog: Option<String>,
+}
+
+/// Classifies a statement's or view's referenced sources into either local execution (`Ok(None)`)
+/// or a single remote compute target (`Ok(Some(..))`), rejecting cross-target or local+remote
+/// mixes.
+pub(crate) fn resolve_remote_sources(
+    spec: &WorkspaceSpec,
+    sources: &[StatementSource],
+    remote_views: &[RemoteView],
+    is_session_table: impl Fn(&str) -> bool,
+    is_local_single_name: impl Fn(&str) -> bool,
+    err_prefix: &str,
+) -> exn::Result<Option<ResolvedRemoteSources>, DataFrameError> {
+    let default_catalog = spec
+        .defaults
+        .catalog
+        .as_deref()
+        .and_then(|db| db.split('.').next());
+    let mut local = false;
+    let mut target_route: Option<(String, Option<String>)> = None;
+    let mut read_only_catalog: Option<String> = None;
+
+    for source in sources {
+        let mut matched_remote: Option<(String, Option<String>, Option<String>)> = None;
+        if let StatementSource::Table(parts) = source
+            && let [single] = parts.as_slice()
+            && !is_session_table(single)
+            && let Some(rv) = remote_views
+                .iter()
+                .find(|v| v.name == *single || v.name.eq_ignore_ascii_case(single))
+        {
+            matched_remote = Some((
+                rv.endpoint.clone(),
+                rv.auth.clone(),
+                rv.read_only_catalog.clone(),
+            ));
+        }
+        if matched_remote.is_none() {
+            // Session tables shadow the default catalog. Explicit mount names
+            // take precedence over namespaces of the default catalog.
+            let catalog = match source {
+                StatementSource::Local => None,
+                StatementSource::Catalog(cat) => cat.as_deref().or(default_catalog),
+                StatementSource::Table(parts) => match parts.as_slice() {
+                    [single]
+                        if is_local_single_name(single) || single.contains(['/', '\\', ':']) =>
+                    {
+                        None
+                    }
+                    [_] => default_catalog,
+                    [cat, _] if cat == "information_schema" || cat == "sample" => None,
+                    [cat, _] if !spec.catalogs.contains_key(cat) => default_catalog,
+                    [cat, _] | [cat, _, _] => Some(cat.as_str()),
+                    _ => None,
+                },
+            };
+            if let Some((cat_name, binding, (endpoint, auth))) = catalog.and_then(|cat| {
+                let binding = spec.catalogs.get(cat)?;
+                Some((cat, binding, binding.remote_target()?))
+            }) {
+                matched_remote = Some((
+                    endpoint.trim_end_matches('/').to_owned(),
+                    auth.filter(|a| *a != "none").map(str::to_owned),
+                    binding.is_read_only().then(|| cat_name.to_owned()),
+                ));
+            }
+        }
+        let Some((endpoint, auth, ro_cat)) = matched_remote else {
+            local = true;
+            continue;
+        };
+        if let Some(ro) = ro_cat {
+            read_only_catalog = Some(ro);
+        }
+        let key = (endpoint, auth);
+        if target_route
+            .replace(key.clone())
+            .is_some_and(|existing| existing != key)
+        {
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "{err_prefix}Query spans multiple remote catalog targets. Run each part separately"
+            )));
+        }
+    }
+
+    let Some((endpoint, auth)) = target_route else {
+        return Ok(None);
+    };
+    if local {
+        exn::bail!(DataFrameError::invalid_sql(format!(
+            "{err_prefix}Query mixes local and remote sources. No data was transferred. Run each part separately"
+        )));
+    }
+    Ok(Some(ResolvedRemoteSources {
+        endpoint,
+        auth,
+        read_only_catalog,
+    }))
+}
+
 #[derive(Clone)]
 pub(super) struct View {
     sql: String,
@@ -222,90 +327,26 @@ impl SessionContext {
                 || self.independent_table(candidate)
         })
         .map_err(|error| view_error(name, error))?;
-
-        let default_catalog = spec
-            .defaults
-            .catalog
-            .as_deref()
-            .and_then(|db| db.split('.').next());
-        let mut local = false;
-        let mut target_route: Option<(String, Option<String>)> = None;
-        let mut read_only_catalog: Option<String> = None;
-
-        for source in &sources.sources {
-            let mut matched_remote: Option<(String, Option<String>, Option<String>)> = None;
-            if let StatementSource::Table(parts) = source
-                && let [single] = parts.as_slice()
-                && !self.catalog().contains_key(single)
-                && let Some(rv) = bound.and_then(|b| {
-                    b.remote_views
-                        .iter()
-                        .find(|v| v.name == *single || v.name.eq_ignore_ascii_case(single))
-                })
-            {
-                matched_remote = Some((
-                    rv.endpoint.clone(),
-                    rv.auth.clone(),
-                    rv.read_only_catalog.clone(),
-                ));
-            }
-            if matched_remote.is_none() {
-                let catalog = match source {
-                    StatementSource::Local => None,
-                    StatementSource::Catalog(cat) => cat.as_deref().or(default_catalog),
-                    StatementSource::Table(parts) => match parts.as_slice() {
-                        [single]
-                            if self.catalog().contains_key(single)
-                                || spec.tables.contains_key(single)
-                                || bound.is_some_and(|b| b.views.contains_key(single))
-                                || single.contains(['/', '\\', ':']) =>
-                        {
-                            None
-                        }
-                        [_] => default_catalog,
-                        [cat, _] if cat == "information_schema" || cat == "sample" => None,
-                        [cat, _] if !spec.catalogs.contains_key(cat) => default_catalog,
-                        [cat, _] | [cat, _, _] => Some(cat.as_str()),
-                        _ => None,
-                    },
-                };
-                if let Some((cat_name, binding, (endpoint, auth))) = catalog.and_then(|cat| {
-                    let binding = spec.catalogs.get(cat)?;
-                    Some((cat, binding, binding.remote_target()?))
-                }) {
-                    matched_remote = Some((
-                        endpoint.trim_end_matches('/').to_owned(),
-                        auth.filter(|a| *a != "none").map(str::to_owned),
-                        binding.is_read_only().then(|| cat_name.to_owned()),
-                    ));
-                }
-            }
-            let Some((endpoint, auth, ro_cat)) = matched_remote else {
-                local = true;
-                continue;
-            };
-            if let Some(ro) = ro_cat {
-                read_only_catalog = Some(ro);
-            }
-            let key = (endpoint, auth);
-            if let Some(existing) = &target_route
-                && existing != &key
-            {
-                exn::bail!(DataFrameError::invalid_sql(format!(
-                    "views.{name}.sql: Query spans multiple remote catalog targets. Run each part separately"
-                )));
-            }
-            target_route = Some(key);
-        }
-
-        let Some((endpoint, auth)) = target_route else {
+        let remote_views = bound.map_or(&[][..], |b| b.remote_views.as_slice());
+        let Some(ResolvedRemoteSources {
+            endpoint,
+            auth,
+            read_only_catalog,
+        }) = resolve_remote_sources(
+            spec,
+            &sources.sources,
+            remote_views,
+            |single| self.catalog().contains_key(single),
+            |single| {
+                self.catalog().contains_key(single)
+                    || spec.tables.contains_key(single)
+                    || bound.is_some_and(|b| b.views.contains_key(single))
+            },
+            &format!("views.{name}.sql: "),
+        )?
+        else {
             return Ok(None);
         };
-        if local {
-            exn::bail!(DataFrameError::invalid_sql(format!(
-                "views.{name}.sql: Query mixes local and remote sources. No data was transferred. Run each part separately"
-            )));
-        }
 
         let default_db = spec.defaults.catalog.as_deref().filter(|db| {
             let cat = db.split('.').next().unwrap_or_default();

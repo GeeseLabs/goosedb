@@ -1,0 +1,620 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Authoritative Iceberg catalog/mount/source target resolution shared across
+//! `CLONE`, row-level DML (`DELETE`/`UPDATE`/`MERGE`), `OPTIMIZE`, `ALTER`,
+//! and read-only metadata/time-travel/diff scans.
+
+use std::sync::Arc;
+
+use goose_io::GooseTableSource;
+use goose_io::IcebergTableSource;
+use goose_io::IoError;
+use goose_io::credentials::StorageCredentials;
+use goose_io::iceberg::CatalogTableTarget;
+use goose_io::iceberg::rest_table::RestTable;
+use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
+use goose_io::mounts::MountKind;
+use goose_io::mounts::MountSpec;
+use goose_ir::SinkFormat;
+use goose_ir::plan::IcebergCatalogKind;
+use goose_ir::plan::IcebergCatalogWrite;
+use goose_vector::TableSource;
+
+use super::directory_table_id;
+use super::location_within_directory;
+use crate::DataFrameError;
+use crate::context::SessionContext;
+
+const GOOSE_IMMUTABLE_OPTIMIZE_MSG: &str =
+    "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table";
+
+/// Resolution contract for [`SessionContext::resolve_iceberg_target`].
+#[derive(Clone, Copy, Debug)]
+pub(in crate::context) enum IcebergTargetMode<'a> {
+    ReadClone,
+    WriteDml { require_write: bool, op: &'a str },
+    MaintainOptimize,
+}
+
+impl IcebergTargetMode<'_> {
+    const fn requires_mutation(self) -> bool {
+        matches!(
+            self,
+            Self::WriteDml {
+                require_write: true,
+                ..
+            } | Self::MaintainOptimize
+        )
+    }
+}
+
+/// Converged resolved Iceberg target returned by [`SessionContext::resolve_iceberg_target`].
+#[derive(Clone, Debug)]
+pub(in crate::context) struct ResolvedIcebergTarget {
+    pub location: String,
+    pub metadata_location: Option<String>,
+    pub credentials: StorageCredentials,
+    pub catalog: Option<CatalogTableTarget>,
+    pub catalog_write: Option<IcebergCatalogWrite>,
+    pub pinned_snapshot_id: Option<i64>,
+}
+
+/// Raw catalog entry loaded from an S3-CAS or Iceberg REST mount before policy/boundary checks.
+pub(super) enum LoadedCatalogBackend {
+    S3Cas {
+        credentials: StorageCredentials,
+        target: S3CasTableTarget,
+        owner: Option<String>,
+    },
+    Rest {
+        rest: RestTable,
+        grants: StorageCredentials,
+    },
+}
+
+pub(super) struct LoadedCatalogEntry {
+    pub location: String,
+    pub metadata_location: String,
+    pub binding: IcebergCatalogWrite,
+    pub backend: LoadedCatalogBackend,
+}
+
+impl SessionContext {
+    /// Loads a table entry from an attached S3-CAS or Iceberg REST catalog mount.
+    pub(super) fn load_iceberg_catalog_entry(
+        &self,
+        mount: &MountSpec,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> exn::Result<Option<LoadedCatalogEntry>, IoError> {
+        if mount.kind == MountKind::IcebergRest {
+            let rest = self.rest_table(mount, namespace, table)?;
+            let Some(loaded) = rest.load()? else {
+                return Ok(None);
+            };
+            let binding = rest.bind(Some(&loaded));
+            return Ok(Some(LoadedCatalogEntry {
+                location: loaded.metadata.location,
+                metadata_location: loaded.metadata_location,
+                binding,
+                backend: LoadedCatalogBackend::Rest {
+                    rest,
+                    grants: loaded.credentials,
+                },
+            }));
+        }
+        let credentials = self.mount_credentials(mount, &mount.source)?;
+        let catalog = S3CasCatalogAdapter::open(&mount.source, credentials.clone())?;
+        let id = directory_table_id(namespace, table);
+        let Some(loaded) = catalog.load_table(&id.namespace, &id.name)? else {
+            return Ok(None);
+        };
+        let location = loaded
+            .metadata
+            .json()
+            .get("location")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| IoError::data_corruption("Iceberg table metadata has no location"))?
+            .to_owned();
+        let owner = loaded
+            .metadata
+            .json()
+            .pointer("/properties/goose.managed_by")
+            .and_then(|o| o.as_str())
+            .map(str::to_owned);
+        let metadata_location = loaded.pointer.metadata_location;
+        let warehouse = catalog.warehouse().to_owned();
+        let binding = IcebergCatalogWrite {
+            kind: IcebergCatalogKind::S3Cas,
+            warehouse: warehouse.clone(),
+            namespace: id.namespace.clone(),
+            name: id.name.clone(),
+            base: Some((loaded.etag, metadata_location.clone())),
+        };
+        Ok(Some(LoadedCatalogEntry {
+            location,
+            metadata_location,
+            binding,
+            backend: LoadedCatalogBackend::S3Cas {
+                credentials,
+                target: S3CasTableTarget {
+                    warehouse,
+                    namespace: id.namespace,
+                    name: id.name,
+                },
+                owner,
+            },
+        }))
+    }
+
+    /// Resolves a registered or mounted table by name, enforces read policy, verifies it is an
+    /// Iceberg table (failing with `err_ctx` otherwise), and invokes `f` with the downcast source.
+    /// Returns `Ok(None)` when no registered or mounted table matches `name`.
+    pub(in crate::context) fn with_iceberg_source_checked<T>(
+        &self,
+        name: &str,
+        err_ctx: &str,
+        f: impl FnOnce(&IcebergTableSource) -> exn::Result<T, IoError>,
+    ) -> exn::Result<Option<T>, IoError> {
+        let source = match self.registered_source(name) {
+            Some(source) => source,
+            None => match self.mounted_table(name)? {
+                Some(source) => source,
+                None => return Ok(None),
+            },
+        };
+        self.check_registered_source_policy(name, source.as_ref())?;
+        let iceberg = source
+            .as_any()
+            .downcast_ref::<IcebergTableSource>()
+            .ok_or_else(|| IoError::invalid_sql(err_ctx))?;
+        f(iceberg).map(Some)
+    }
+
+    /// Resolves a named or ad-hoc Iceberg table for `CLONE`, row-level DML, or `OPTIMIZE` with
+    /// uniform precedence (`registered_source` -> `runtime_mount_for_table` -> ad-hoc URI),
+    /// mount-boundary enforcement, table-boundary validation, and delegated mount credentials.
+    pub(in crate::context) fn resolve_iceberg_target(
+        &self,
+        name: &str,
+        mode: IcebergTargetMode<'_>,
+    ) -> exn::Result<Option<ResolvedIcebergTarget>, DataFrameError> {
+        let _context = self.enter_context();
+        let io = DataFrameError::from_io;
+
+        // Match SELECT / CLONE / DROP / ALTER precedence: session-registered tables shadow mounts.
+        if let Some(source) = self.registered_source(name) {
+            return self.resolve_iceberg_source_target(name, source, true, mode);
+        }
+
+        if let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) {
+            if matches!(mode, IcebergTargetMode::ReadClone) {
+                self.check_clone_filter(name, Some(&mount.alias), &mount.source)?;
+            }
+            mount.check_caller(self.caller.as_ref()).map_err(io)?;
+            if mount.read_only {
+                match mode {
+                    IcebergTargetMode::WriteDml {
+                        require_write: true,
+                        op,
+                    } => {
+                        exn::bail!(DataFrameError::invalid_sql(format!(
+                            "Cannot {op} on a read-only mount"
+                        )));
+                    }
+                    IcebergTargetMode::MaintainOptimize => {
+                        exn::bail!(DataFrameError::invalid_sql(
+                            "Cannot optimize a read-only mount"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            match mount.kind {
+                MountKind::Iceberg => {
+                    let Some(entry) = self
+                        .load_iceberg_catalog_entry(mount, namespace, table)
+                        .map_err(io)?
+                    else {
+                        return Ok(None);
+                    };
+                    let LoadedCatalogBackend::S3Cas {
+                        credentials,
+                        target,
+                        owner,
+                    } = entry.backend
+                    else {
+                        unreachable!("S3-CAS mount yields S3Cas backend");
+                    };
+                    if mode.requires_mutation() {
+                        self.check_owner(name, owner.as_deref()).map_err(io)?;
+                    }
+                    let location = entry.location.trim_end_matches('/').to_owned();
+                    let metadata_location = entry.metadata_location;
+                    if matches!(mode, IcebergTargetMode::ReadClone) {
+                        self.check_clone_filter(name, Some(&mount.alias), &metadata_location)?;
+                        self.check_clone_filter(name, Some(&mount.alias), &location)?;
+                    }
+                    if !location_within_directory(&mount.source, &location) {
+                        let msg = if matches!(mode, IcebergTargetMode::ReadClone) {
+                            "Source table location is outside its Iceberg mount"
+                        } else {
+                            "Table location is outside its Iceberg mount"
+                        };
+                        exn::bail!(DataFrameError::access_denied(msg));
+                    }
+                    self.validate_target_policy(
+                        &location,
+                        Some(&metadata_location),
+                        &credentials,
+                        mode,
+                    )?;
+                    return Ok(Some(ResolvedIcebergTarget {
+                        location,
+                        metadata_location: Some(metadata_location),
+                        credentials,
+                        catalog: Some(CatalogTableTarget::S3Cas(target)),
+                        catalog_write: Some(entry.binding),
+                        pinned_snapshot_id: None,
+                    }));
+                }
+                MountKind::IcebergRest => {
+                    if mode.requires_mutation() {
+                        self.catalog_mutation(name, mount, namespace, table, None)
+                            .map_err(io)?;
+                    }
+                    let Some(entry) = self
+                        .load_iceberg_catalog_entry(mount, namespace, table)
+                        .map_err(io)?
+                    else {
+                        return Ok(None);
+                    };
+                    let LoadedCatalogBackend::Rest { rest, grants } = entry.backend else {
+                        unreachable!("IcebergRest mount yields Rest backend");
+                    };
+                    let location = entry.location.trim_end_matches('/').to_owned();
+                    let metadata_location = entry.metadata_location;
+                    if matches!(mode, IcebergTargetMode::ReadClone) {
+                        self.check_clone_filter(name, Some(&mount.alias), &metadata_location)?;
+                        self.check_clone_filter(name, Some(&mount.alias), &location)?;
+                        self.location_policy()
+                            .check_read_path(&metadata_location)
+                            .map_err(io)?;
+                    }
+                    let mut credentials = self
+                        .rest_credentials(mount, &location, grants)
+                        .map_err(io)?;
+                    if !matches!(mode, IcebergTargetMode::ReadClone) {
+                        credentials = credentials.with_table_publisher(rest.clone());
+                    }
+                    self.validate_target_policy(
+                        &location,
+                        Some(&metadata_location),
+                        &credentials,
+                        mode,
+                    )?;
+                    return Ok(Some(ResolvedIcebergTarget {
+                        location,
+                        metadata_location: Some(metadata_location),
+                        credentials,
+                        catalog: Some(CatalogTableTarget::Rest(Box::new(rest))),
+                        catalog_write: Some(entry.binding),
+                        pinned_snapshot_id: None,
+                    }));
+                }
+                MountKind::Directory => {
+                    let source = if matches!(mode, IcebergTargetMode::ReadClone) {
+                        self.mounted_table(name).map_err(io)?
+                    } else {
+                        self.inspect_mount_table(&mount.alias, namespace, table, name)
+                            .map_err(io)?
+                            .map(|resolved| resolved.source)
+                    };
+                    let Some(source) = source else {
+                        return Ok(None);
+                    };
+                    let Some(iceberg) = self.downcast_iceberg_target(name, &source, mode)? else {
+                        return Ok(None);
+                    };
+                    let table_loc = iceberg.table_location().to_owned();
+                    let meta_loc = iceberg
+                        .metadata_location()
+                        .unwrap_or(iceberg.table_location())
+                        .to_owned();
+                    if matches!(mode, IcebergTargetMode::ReadClone) {
+                        self.check_clone_filter(name, Some(&mount.alias), &meta_loc)?;
+                        self.check_clone_filter(name, Some(&mount.alias), &table_loc)?;
+                        if !location_within_directory(&mount.source, &meta_loc)
+                            || !location_within_directory(&mount.source, &table_loc)
+                        {
+                            exn::bail!(DataFrameError::access_denied(
+                                "Source table location is outside its directory mount"
+                            ));
+                        }
+                    } else if !location_within_directory(&mount.source, &table_loc) {
+                        exn::bail!(DataFrameError::access_denied(
+                            "Table location is outside its directory mount"
+                        ));
+                    }
+                    let cred_loc = if matches!(mode, IcebergTargetMode::ReadClone) {
+                        &meta_loc
+                    } else {
+                        &table_loc
+                    };
+                    let credentials = self.mount_credentials(mount, cred_loc).map_err(io)?;
+                    self.validate_target_policy(
+                        &table_loc,
+                        matches!(mode, IcebergTargetMode::ReadClone).then_some(meta_loc.as_str()),
+                        &credentials,
+                        mode,
+                    )?;
+                    return Ok(Some(ResolvedIcebergTarget {
+                        location: table_loc,
+                        metadata_location: matches!(mode, IcebergTargetMode::ReadClone)
+                            .then_some(meta_loc),
+                        credentials,
+                        catalog: None,
+                        catalog_write: None,
+                        pinned_snapshot_id: None,
+                    }));
+                }
+                MountKind::Sample => {}
+            }
+        }
+
+        if let Some(source) = self.resolve_adhoc_uri_source_checked(name).map_err(io)? {
+            return self.resolve_iceberg_source_target(name, source, false, mode);
+        }
+        Ok(None)
+    }
+
+    fn resolve_iceberg_source_target(
+        &self,
+        name: &str,
+        source: Arc<dyn TableSource>,
+        registered: bool,
+        mode: IcebergTargetMode<'_>,
+    ) -> exn::Result<Option<ResolvedIcebergTarget>, DataFrameError> {
+        let io = DataFrameError::from_io;
+        if registered {
+            match mode {
+                IcebergTargetMode::WriteDml { op, .. }
+                    if self
+                        .registered_target(name)
+                        .is_some_and(|t| t.format != SinkFormat::Iceberg) =>
+                {
+                    exn::bail!(DataFrameError::invalid_sql(format!(
+                        "Row-level {op} is currently supported only on Iceberg tables"
+                    )));
+                }
+                IcebergTargetMode::MaintainOptimize
+                    if self
+                        .registered_target(name)
+                        .is_some_and(|t| t.format == SinkFormat::Goose) =>
+                {
+                    exn::bail!(DataFrameError::invalid_sql(GOOSE_IMMUTABLE_OPTIMIZE_MSG));
+                }
+                _ => {}
+            }
+        }
+        let Some(iceberg) = self.downcast_iceberg_target(name, &source, mode)? else {
+            return Ok(None);
+        };
+        if registered && self.registered_target(name).is_none() {
+            match mode {
+                IcebergTargetMode::WriteDml {
+                    require_write: true,
+                    op,
+                } => {
+                    exn::bail!(DataFrameError::invalid_sql(format!(
+                        "Row-level {op} requires a writable Iceberg table"
+                    )));
+                }
+                IcebergTargetMode::MaintainOptimize => {
+                    exn::bail!(DataFrameError::invalid_sql(
+                        "OPTIMIZE requires a writable Iceberg table root"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let table_loc = iceberg.table_location().to_owned();
+        let meta_loc = iceberg
+            .metadata_location()
+            .unwrap_or(iceberg.table_location())
+            .to_owned();
+        if matches!(mode, IcebergTargetMode::ReadClone)
+            && let Some(filter) = &self.catalog_filter
+        {
+            let canonical = self.resolve_registered_key(name);
+            for candidate in std::iter::once(name).chain(canonical) {
+                if !filter(candidate, None, Some(&meta_loc), true)
+                    || !filter(candidate, None, Some(&table_loc), true)
+                {
+                    exn::bail!(DataFrameError::access_denied("Table access denied"));
+                }
+            }
+        }
+        // When a registered table belongs to a directory mount, keep the mount's boundary
+        // and delegated/mount credentials instead of falling back to wire entries.
+        let dir_mount = registered
+            .then(|| self.sink_mount(name))
+            .flatten()
+            .and_then(|alias| self.runtime.mounts().resolve(&alias))
+            .filter(|mount| mount.kind == MountKind::Directory);
+        let credentials = if let Some(mount) = dir_mount {
+            mount.check_caller(self.caller.as_ref()).map_err(io)?;
+            if mount.read_only {
+                match mode {
+                    IcebergTargetMode::WriteDml {
+                        require_write: true,
+                        op,
+                    } => {
+                        exn::bail!(DataFrameError::invalid_sql(format!(
+                            "Cannot {op} on a read-only mount"
+                        )));
+                    }
+                    IcebergTargetMode::MaintainOptimize => {
+                        exn::bail!(DataFrameError::invalid_sql(
+                            "Cannot optimize a read-only mount"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if !location_within_directory(&mount.source, &table_loc) {
+                let msg = if matches!(mode, IcebergTargetMode::ReadClone) {
+                    "Source table location is outside its directory mount"
+                } else {
+                    "Table location is outside its directory mount"
+                };
+                exn::bail!(DataFrameError::access_denied(msg));
+            }
+            let cred_loc = if matches!(mode, IcebergTargetMode::ReadClone) {
+                &meta_loc
+            } else {
+                &table_loc
+            };
+            self.mount_credentials(mount, cred_loc).map_err(io)?
+        } else {
+            let wire_creds =
+                StorageCredentials::from_wire_entries(source.storage_credentials_wire())
+                    .map_err(io)?
+                    .with_location_policy(self.location_policy().clone());
+            if wire_creds.is_empty() {
+                let cred_loc = if matches!(mode, IcebergTargetMode::ReadClone) {
+                    &meta_loc
+                } else {
+                    &table_loc
+                };
+                self.credentials_for_location(cred_loc).map_err(io)?
+            } else {
+                wire_creds
+            }
+        };
+        let pinned_snapshot_id = matches!(mode, IcebergTargetMode::ReadClone)
+            .then(|| {
+                iceberg.active_snapshot_id().filter(|_| {
+                    iceberg.metadata_location().is_none()
+                        || iceberg.active_snapshot_id() != iceberg.current_snapshot_id()
+                })
+            })
+            .flatten();
+        self.validate_target_policy(
+            &table_loc,
+            matches!(mode, IcebergTargetMode::ReadClone).then_some(meta_loc.as_str()),
+            &credentials,
+            mode,
+        )?;
+        Ok(Some(ResolvedIcebergTarget {
+            location: table_loc,
+            metadata_location: matches!(mode, IcebergTargetMode::ReadClone).then_some(meta_loc),
+            credentials,
+            catalog: None,
+            catalog_write: None,
+            pinned_snapshot_id,
+        }))
+    }
+
+    fn downcast_iceberg_target<'a>(
+        &self,
+        name: &str,
+        source: &'a Arc<dyn TableSource>,
+        mode: IcebergTargetMode<'_>,
+    ) -> exn::Result<Option<&'a IcebergTableSource>, DataFrameError> {
+        if let Some(iceberg) = source.as_any().downcast_ref::<IcebergTableSource>() {
+            return Ok(Some(iceberg));
+        }
+        match mode {
+            IcebergTargetMode::ReadClone => exn::bail!(DataFrameError::invalid_sql(format!(
+                "CREATE TABLE ... CLONE requires an Iceberg source table, but '{name}' is not an Iceberg table"
+            ))),
+            IcebergTargetMode::WriteDml { op, .. } => exn::bail!(DataFrameError::invalid_sql(
+                format!("Row-level {op} is currently supported only on Iceberg tables")
+            )),
+            IcebergTargetMode::MaintainOptimize => {
+                if source.as_any().is::<GooseTableSource>() {
+                    exn::bail!(DataFrameError::invalid_sql(GOOSE_IMMUTABLE_OPTIMIZE_MSG));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn check_clone_filter(
+        &self,
+        name: &str,
+        mount_alias: Option<&str>,
+        path: &str,
+    ) -> exn::Result<(), DataFrameError> {
+        if self
+            .catalog_filter
+            .as_ref()
+            .is_some_and(|filter| !filter(name, mount_alias, Some(path), true))
+        {
+            exn::bail!(DataFrameError::access_denied("Table access denied"));
+        }
+        Ok(())
+    }
+
+    fn validate_target_policy(
+        &self,
+        location: &str,
+        metadata_location: Option<&str>,
+        credentials: &StorageCredentials,
+        mode: IcebergTargetMode<'_>,
+    ) -> exn::Result<(), DataFrameError> {
+        let io = DataFrameError::from_io;
+        match mode {
+            IcebergTargetMode::ReadClone => {
+                if let Some(meta) = metadata_location {
+                    credentials
+                        .location_policy()
+                        .check_read_path(meta)
+                        .map_err(io)?;
+                }
+                credentials
+                    .location_policy()
+                    .check_read_path(location)
+                    .map_err(io)?;
+            }
+            IcebergTargetMode::WriteDml {
+                require_write: true,
+                ..
+            } => {
+                self.validate_write_location(location)?;
+                self.validate_table_boundary(location).map_err(io)?;
+                credentials
+                    .location_policy()
+                    .check_write_path(location)
+                    .map_err(io)?;
+            }
+            IcebergTargetMode::WriteDml {
+                require_write: false,
+                ..
+            } => {}
+            IcebergTargetMode::MaintainOptimize => {
+                self.validate_maintain_location(location)?;
+                self.validate_table_boundary(location).map_err(io)?;
+                credentials
+                    .location_policy()
+                    .check_maintain_path(location)
+                    .map_err(io)?;
+            }
+        }
+        Ok(())
+    }
+}

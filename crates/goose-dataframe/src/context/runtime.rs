@@ -13,8 +13,11 @@
 // limitations under the License.
 
 mod catalog_ddl;
+mod iceberg_target;
+mod mounts;
 mod sql_views;
 mod workspace;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 #[cfg(unix)]
@@ -24,7 +27,6 @@ use std::sync::Arc;
 
 pub(crate) use catalog_ddl::finish_created_table;
 pub use catalog_ddl::settle_created_table;
-use goose_io::IcebergTableSource;
 use goose_io::IoError;
 use goose_io::child_uri;
 use goose_io::credentials::StorageCredentials;
@@ -35,14 +37,15 @@ use goose_io::mounts::MountRegistry;
 use goose_io::mounts::MountSpec;
 use goose_io::secrets::SecretRegistry;
 use goose_io::workspace::WorkspaceSpec;
-use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_sample::SampleDataset;
-use goose_sample::SampleMountSpec;
 use goose_sql::ContextStatement;
-use goose_vector::TableSource;
+pub(in crate::context) use iceberg_target::IcebergTargetMode;
+pub(in crate::context) use iceberg_target::ResolvedIcebergTarget;
+pub use mounts::MountedTable;
 pub use workspace::RemoteView;
+pub(crate) use workspace::ResolvedRemoteSources;
+pub(crate) use workspace::resolve_remote_sources;
 pub use workspace::workspace_limits;
 
 use super::SessionContext;
@@ -109,7 +112,7 @@ impl RuntimeContext {
         self.settings.get(key).map(String::as_str)
     }
 
-    pub(super) fn name_parts<'a>(
+    pub(in crate::context) fn name_parts<'a>(
         &'a self,
         name: &'a str,
     ) -> Option<(&'a MountSpec, Option<&'a str>, &'a str)> {
@@ -158,7 +161,10 @@ impl RuntimeContext {
     }
 }
 
-pub(super) fn directory_table_id(namespace: Option<&str>, name: &str) -> TableIdentifier {
+pub(in crate::context) fn directory_table_id(
+    namespace: Option<&str>,
+    name: &str,
+) -> TableIdentifier {
     TableIdentifier {
         namespace: namespace
             .unwrap_or("default")
@@ -167,13 +173,6 @@ pub(super) fn directory_table_id(namespace: Option<&str>, name: &str) -> TableId
             .collect(),
         name: name.to_owned(),
     }
-}
-
-/// A resolved table with the storage authority of its mount.
-pub struct MountedTable {
-    pub source: Arc<dyn TableSource>,
-    pub location: String,
-    pub credentials: StorageCredentials,
 }
 
 /// Resolved target for `REGISTER TABLE ... USING ICEBERG LOCATION '...'`.
@@ -311,7 +310,7 @@ impl SessionContext {
     }
 
     /// A table of an attached REST catalog, with the client session that may change it.
-    pub(super) fn rest_table(
+    pub(in crate::context) fn rest_table(
         &self,
         mount: &MountSpec,
         namespace: Option<&str>,
@@ -324,7 +323,7 @@ impl SessionContext {
 
     /// Storage credentials of a REST table: the grants its catalog vended, or those of the
     /// mount or session when the catalog vends none.
-    pub(super) fn rest_credentials(
+    pub(in crate::context) fn rest_credentials(
         &self,
         mount: &MountSpec,
         location: &str,
@@ -363,585 +362,7 @@ impl SessionContext {
         Ok(grants.with_location_policy(self.location_policy().clone()))
     }
 
-    pub(crate) fn mounted_table(
-        &self,
-        name: &str,
-    ) -> exn::Result<Option<Arc<dyn TableSource>>, IoError> {
-        let Some((mount, namespace, table)) = self.runtime.name_parts(name) else {
-            return Ok(None);
-        };
-        Ok(self
-            .resolve_mount_table(mount, namespace, table, name, true)?
-            .map(|table| table.source))
-    }
-
-    /// Resolves one table in an attached mount without adding it to the session catalog.
-    pub fn inspect_mount_table(
-        &self,
-        database: &str,
-        namespace: Option<&str>,
-        table: &str,
-        name: &str,
-    ) -> exn::Result<Option<MountedTable>, IoError> {
-        let _context = self.enter_context();
-        let mount = self
-            .runtime
-            .mounts
-            .resolve(database)
-            .ok_or_else(|| IoError::table_not_found("Database is not attached"))?;
-        self.resolve_mount_table(mount, namespace, table, name, false)
-    }
-
-    fn resolve_mount_table(
-        &self,
-        mount: &MountSpec,
-        namespace: Option<&str>,
-        table: &str,
-        name: &str,
-        scan: bool,
-    ) -> exn::Result<Option<MountedTable>, IoError> {
-        let check = |path: &str| -> exn::Result<(), IoError> {
-            if self
-                .catalog_filter
-                .as_ref()
-                .is_some_and(|filter| !filter(name, Some(&mount.alias), Some(path), scan))
-            {
-                exn::bail!(IoError::access_denied("Table access denied"));
-            }
-            Ok(())
-        };
-        check(&mount.source)?;
-        mount.check_caller(self.caller.as_ref())?;
-        let (source, location, credentials): (Arc<dyn TableSource>, _, _) = match mount.kind {
-            MountKind::Sample => {
-                let (sample, location) = match (mount.sample(), namespace) {
-                    (Some(sample), None | Some("main" | "default")) => {
-                        (sample, mount.public_source())
-                    }
-                    (None, Some(dataset)) => {
-                        let Ok(dataset) = SampleDataset::parse(dataset) else {
-                            return Ok(None);
-                        };
-                        let sample = SampleMountSpec::for_dataset(dataset);
-                        (sample, sample.uri())
-                    }
-                    _ => return Ok(None),
-                };
-                let source = match sample.open(name, table) {
-                    Ok(source) => source,
-                    Err(error) if error.code == ErrorCode::TableNotFound => return Ok(None),
-                    Err(error) => return Err(error),
-                };
-                (Arc::new(source), location, StorageCredentials::default())
-            }
-            MountKind::Directory => {
-                return self.open_directory_table(mount, namespace, table, name, check);
-            }
-            MountKind::Iceberg => {
-                let credentials = self.mount_credentials(mount, &mount.source)?;
-                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-                    &mount.source,
-                    credentials.clone(),
-                )?;
-                let identifier = directory_table_id(namespace, table);
-                let location = if let Some(loaded) =
-                    catalog.load_table(&identifier.namespace, &identifier.name)?
-                {
-                    loaded.pointer.metadata_location
-                } else if let Some(path) =
-                    catalog.discover(&identifier.namespace, &identifier.name)?
-                {
-                    path
-                } else {
-                    return Ok(None);
-                };
-                check(&location)?;
-                let source =
-                    IcebergTableSource::open_location(name, &location, None, credentials.clone())?;
-                (Arc::new(source), location, credentials)
-            }
-            MountKind::IcebergRest => {
-                let client = mount.rest_client_for(&self.runtime.secrets, self.caller.as_ref())?;
-                let ns_owned = namespace.unwrap_or("default").to_owned();
-                let table_owned = table.to_owned();
-                let found = goose_io::run_io(async move {
-                    client.load_registration(&ns_owned, &table_owned).await
-                });
-                let (location, grants) = match found {
-                    Ok(value) => value,
-                    Err(err) if err.code == ErrorCode::TableNotFound => return Ok(None),
-                    Err(err) => return Err(err),
-                };
-                check(&location)?;
-                self.location_policy().check_read_path(&location)?;
-                let grants = self.rest_credentials(mount, &location, grants)?;
-                let source =
-                    IcebergTableSource::open_location(name, &location, None, grants.clone())?;
-                (Arc::new(source), location, grants)
-            }
-        };
-        Ok(Some(MountedTable {
-            source,
-            location,
-            credentials,
-        }))
-    }
-
-    pub(super) fn active_directory_namespace(&self, mount: &MountSpec) -> Option<&str> {
-        self.runtime.namespace().filter(|_| {
-            mount.kind == MountKind::Directory
-                && self.runtime.database() == Some(mount.alias.as_str())
-        })
-    }
-
-    /// Resolves the physical root directory for a `Directory` mount namespace.
-    /// Maps schema `"default"` to the mount root (`Ok(None)`) when no physical
-    /// `<mount.source>/default` directory exists.
-    pub(super) fn resolve_directory_namespace_root(
-        &self,
-        mount: &MountSpec,
-        namespace: Option<&str>,
-    ) -> exn::Result<Option<String>, IoError> {
-        let Some(ns) = namespace else {
-            return Ok(None);
-        };
-        let candidate = namespace_root(&mount.source, ns)?;
-        if ns == "default" && self.active_directory_namespace(mount) != Some("default") {
-            if goose_io::is_remote_uri(&candidate) {
-                let store = goose_io::OpenDalObjectStore::from_uri(
-                    &candidate,
-                    self.mount_credentials(mount, &candidate)?,
-                )?;
-                let candidate_owned = candidate.clone();
-                let entries =
-                    goose_io::run_io(
-                        async move { store.list_entries(&candidate_owned, false).await },
-                    );
-                match entries {
-                    Ok(list) if !list.is_empty() => return Ok(Some(candidate)),
-                    Ok(_) => return Ok(None),
-                    Err(err) if err.code == ErrorCode::TableNotFound => return Ok(None),
-                    Err(err) => return Err(err),
-                }
-            } else {
-                self.location_policy().check_read_path(&candidate)?;
-                if !goose_io::local_path_from_location(&candidate)?.is_dir() {
-                    return Ok(None);
-                }
-            }
-        }
-        Ok(Some(candidate))
-    }
-
-    pub(super) fn is_active_namespace_root(
-        &self,
-        mount: &MountSpec,
-        location: &str,
-    ) -> exn::Result<bool, IoError> {
-        let Some(namespace) = self.active_directory_namespace(mount) else {
-            return Ok(false);
-        };
-        let Some(root) = self.resolve_directory_namespace_root(mount, Some(namespace))? else {
-            return Ok(false);
-        };
-        Ok(location_within_directory(location, &root))
-    }
-
-    pub(super) fn read_only_mount_overlaps(&self, location: &str) -> exn::Result<bool, IoError> {
-        for mount in self.runtime.mounts().iter().filter(|mount| mount.read_only) {
-            if location_within_directory(&mount.source, location) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Validate the physical destination even when lookup hid a namespace,
-    /// or a registration supplied a path under a different mount alias.
-    pub(super) fn validate_table_boundary(&self, location: &str) -> exn::Result<(), IoError> {
-        if self.sink_targets.values().any(|target| {
-            !goose_io::same_storage_location(location, &target.path)
-                && location_within_directory(location, &target.path)
-        }) {
-            exn::bail!(IoError::invalid_sql(
-                "Cannot modify a directory containing another table"
-            ));
-        }
-        for mount in self
-            .runtime
-            .mounts()
-            .iter()
-            .filter(|mount| mount.kind == MountKind::Directory)
-        {
-            if self.is_active_namespace_root(mount, location)?
-                || location_within_directory(location, &mount.source)
-            {
-                exn::bail!(IoError::invalid_sql(
-                    "Cannot modify a mount or active namespace root"
-                ));
-            }
-        }
-        // Remote inspection needs the per-table credentials selected for publication.
-        if !goose_io::is_remote_uri(location) {
-            goose_io::validate_dataset_ancestors(location, &self.default_credentials())?;
-        }
-        Ok(())
-    }
-
-    fn open_directory_table(
-        &self,
-        mount: &MountSpec,
-        namespace: Option<&str>,
-        table: &str,
-        name: &str,
-        check: impl Fn(&str) -> exn::Result<(), IoError>,
-    ) -> exn::Result<Option<MountedTable>, IoError> {
-        let open = |location: &str| -> exn::Result<MountedTable, IoError> {
-            check(location)?;
-            let credentials = self.mount_credentials(mount, location)?;
-            let source = goose_io::open_any_location_with_registry(
-                name,
-                location,
-                credentials.clone(),
-                &self.format_registry,
-            )?;
-            Ok(MountedTable {
-                source,
-                location: location.to_owned(),
-                credentials,
-            })
-        };
-        let root = self.resolve_directory_namespace_root(mount, namespace)?;
-        let location = safe_child(root.as_deref().unwrap_or(&mount.source), table)?;
-        let open_dataset = || -> exn::Result<Option<MountedTable>, IoError> {
-            if self.is_active_namespace_root(mount, &location)? {
-                return Ok(None);
-            }
-            if !goose_io::is_remote_uri(&location) {
-                check(&location)?;
-                let path = goose_io::local_path_from_location(&location)?;
-                if path.is_dir() && contains_child_tables(&path)? {
-                    return Ok(None);
-                }
-            }
-            let resolved = open(&location)?;
-            if let Some(parquet) = resolved
-                .source
-                .as_any()
-                .downcast_ref::<goose_io::ParquetTableSource>()
-                && goose_io::is_dedicated_dir_location(&location, parquet.keys())
-                && !goose_io::is_parquet_layout(&location, parquet.keys())?
-            {
-                return Ok(None);
-            }
-            Ok(Some(resolved))
-        };
-        if !goose_io::is_remote_uri(&location) {
-            self.location_policy().check_read_path(&location)?;
-            let path = goose_io::local_path_from_location(&location)?;
-            if path.exists()
-                && let Some(resolved) = open_dataset()?
-            {
-                return Ok(Some(resolved));
-            }
-        } else {
-            // Opening a remote directory already discovers the schema and reads
-            // the file footers. Keep that exact source for the rest of this bind.
-            match open_dataset() {
-                Ok(Some(resolved)) => return Ok(Some(resolved)),
-                Ok(None) => {}
-                Err(err) if err.code == ErrorCode::TableNotFound => {}
-                Err(err) => return Err(err),
-            }
-        }
-        let custom = self.format_registry.extensions();
-        for extension in ["parquet", "csv", "tsv", "jsonl", "ndjson", "goose"]
-            .into_iter()
-            .chain(custom.iter().map(String::as_str))
-        {
-            let candidate = format!("{location}.{extension}");
-            if goose_io::is_remote_uri(&candidate) {
-                use goose_io::ObjectStore;
-                let store = goose_io::OpenDalObjectStore::from_uri(
-                    &candidate,
-                    self.mount_credentials(mount, &candidate)?,
-                )?;
-                let candidate_check = candidate.clone();
-                match goose_io::run_io(async move { store.file_len(&candidate_check).await }) {
-                    Ok(_) => return open(&candidate).map(Some),
-                    Err(err) if err.code == ErrorCode::TableNotFound => {}
-                    Err(err) => return Err(err),
-                }
-            } else {
-                self.location_policy().check_read_path(&candidate)?;
-                if goose_io::local_path_from_location(&candidate)?.is_file() {
-                    return open(&candidate).map(Some);
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    // An independent registration can share a name or even a location with
-    // a mounted table. Deduplicate only readers of the same physical table.
-    pub(super) fn registration_matches_mount(
-        &self,
-        name: &str,
-        alias: &str,
-        resolved: &MountedTable,
-    ) -> bool {
-        let matches = |target: &goose_sql::SinkTableTarget| {
-            goose_io::same_storage_location(&target.path, &resolved.location)
-        };
-        self.sink_mount(name).as_deref() == Some(alias)
-            && self.registered_target(name).as_ref().is_some_and(matches)
-    }
-
-    pub(super) fn metadata_namespaces(
-        &self,
-        mount: &MountSpec,
-    ) -> impl Iterator<Item = Option<&str>> {
-        std::iter::once(None).chain(self.active_directory_namespace(mount).map(Some))
-    }
-
-    pub(crate) fn catalog_metadata(&self) -> crate::internal::CatalogMetadata {
-        let _context = self.enter_context();
-        let mut metadata = crate::internal::CatalogMetadata::default();
-        let mut registered = self.registered_catalog();
-        registered.retain(|name, source| {
-            self.visible_table(name)
-                && self
-                    .check_registered_source_policy(name, source.as_ref())
-                    .is_ok()
-        });
-        for mount in self
-            .runtime
-            .mounts
-            .catalogs()
-            .filter(|m| self.visible_mount(m))
-        {
-            metadata.databases.push(mount.alias.clone());
-            let mut seen = BTreeSet::new();
-            for active in self.metadata_namespaces(mount) {
-                let Ok(tables) = self.list_mounted_tables(&mount.alias, active) else {
-                    continue;
-                };
-                for (table, namespace) in tables {
-                    let namespace =
-                        (matches!(mount.kind, MountKind::IcebergRest | MountKind::Iceberg)
-                            || active.is_some()
-                            || namespace != "default")
-                            .then_some(namespace.as_str());
-                    let mut parts = vec![mount.alias.clone()];
-                    if let Some(ns) = namespace {
-                        let separator = if mount.kind == MountKind::Directory {
-                            '.'
-                        } else {
-                            '\x1f'
-                        };
-                        parts.extend(ns.split(separator).map(str::to_owned));
-                    }
-                    parts.push(table.clone());
-                    let full = parts.join(".");
-                    let Ok(Some(resolved)) =
-                        self.inspect_mount_table(&mount.alias, namespace, &table, &full)
-                    else {
-                        continue;
-                    };
-                    let relative = parts[1..].join(".");
-                    for key in [&full, &relative, &table] {
-                        if self.registration_matches_mount(key, &mount.alias, &resolved) {
-                            registered.remove(key);
-                        }
-                    }
-                    if mount.kind == MountKind::Directory
-                        && let Some(path) = relative_location(&mount.source, &resolved.location)
-                        && !seen.insert(path)
-                    {
-                        continue;
-                    }
-                    metadata
-                        .tables
-                        .insert(parts, resolved.source.schema().clone());
-                }
-            }
-        }
-        for (name, source) in registered {
-            metadata.tables.insert(vec![name], source.schema().clone());
-        }
-        for (name, schema) in self.views().filter(|(name, _)| {
-            self.visible_table(name) && self.check_view_sources_policy(name).is_ok()
-        }) {
-            metadata.tables.insert(vec![name.clone()], schema.clone());
-        }
-        metadata
-    }
-
-    /// Lists table names and namespaces in one mount. REST namespaces use the catalog separator.
-    pub fn list_mounted_tables(
-        &self,
-        database: &str,
-        namespace: Option<&str>,
-    ) -> exn::Result<Vec<(String, String)>, IoError> {
-        let _context = self.enter_context();
-        let mount = self
-            .runtime
-            .mounts
-            .resolve(database)
-            .ok_or_else(|| IoError::table_not_found("Database is not attached"))?;
-        mount.check_caller(self.caller.as_ref())?;
-        let mut names = BTreeSet::new();
-        match mount.kind {
-            MountKind::Sample => {
-                if let Some(sample) = mount.sample() {
-                    let ns = namespace.unwrap_or("default");
-                    if matches!(ns, "main" | "default") {
-                        names.extend(
-                            sample
-                                .dataset
-                                .tables()
-                                .iter()
-                                .map(|table| ((*table).to_owned(), "default".to_owned())),
-                        );
-                    }
-                } else {
-                    let selected = namespace.map(SampleDataset::parse).transpose()?;
-                    for dataset in SampleDataset::ALL
-                        .into_iter()
-                        .filter(|ds| selected.is_none_or(|s| *ds == s))
-                    {
-                        names.extend(
-                            dataset
-                                .tables()
-                                .iter()
-                                .map(|table| ((*table).to_owned(), dataset.as_str().to_owned())),
-                        );
-                    }
-                }
-            }
-            MountKind::Directory => {
-                let root = self.resolve_directory_namespace_root(mount, namespace)?;
-                let root = root.as_deref().unwrap_or(&mount.source);
-                self.location_policy().check_read_path(root)?;
-                let extensions = self.format_registry.extensions();
-                let mut add = |name: &str, is_dir: bool| {
-                    let stem = if is_dir {
-                        Some(name)
-                    } else if let Some((stem, extension)) = name.rsplit_once('.') {
-                        let extension = extension.to_ascii_lowercase();
-                        (matches!(
-                            extension.as_str(),
-                            "parquet" | "csv" | "tsv" | "jsonl" | "ndjson" | "goose"
-                        ) || extensions.contains(&extension))
-                        .then_some(stem)
-                    } else {
-                        None
-                    };
-                    if let Some(stem) = stem.filter(|stem| !stem.starts_with(['.', '_'])) {
-                        names.insert((stem.to_owned(), namespace.unwrap_or("default").to_owned()));
-                    }
-                };
-                if goose_io::is_remote_uri(root) {
-                    let store = goose_io::OpenDalObjectStore::from_uri(
-                        root,
-                        self.mount_credentials(mount, root)?,
-                    )?;
-                    let root_owned = root.to_owned();
-                    for entry in
-                        goose_io::run_io(
-                            async move { store.list_entries(&root_owned, false).await },
-                        )?
-                    {
-                        if entry.is_dir && self.is_active_namespace_root(mount, &entry.uri)? {
-                            continue;
-                        }
-                        if self.location_policy().check_read_path(&entry.uri).is_err() {
-                            continue;
-                        }
-                        if let Some(name) = entry.uri.trim_end_matches('/').rsplit('/').next() {
-                            add(name, entry.is_dir);
-                        }
-                    }
-                } else {
-                    let path = goose_io::local_path_from_location(root)?;
-                    let entries = std::fs::read_dir(&path)
-                        .map_err(|err| goose_io::local_access_error(&path, err))?;
-                    for entry in entries {
-                        let entry =
-                            entry.map_err(|err| goose_io::local_access_error(&path, err))?;
-                        if entry.file_name().to_string_lossy().starts_with(['.', '_']) {
-                            continue;
-                        }
-                        if self
-                            .location_policy()
-                            .check_read_path(&entry.path().to_string_lossy())
-                            .is_err()
-                        {
-                            continue;
-                        }
-                        let file_type = entry
-                            .file_type()
-                            .map_err(|err| goose_io::local_access_error(&path, err))?;
-                        if file_type.is_dir()
-                            && (self
-                                .is_active_namespace_root(mount, &entry.path().to_string_lossy())?
-                                || contains_child_tables(&entry.path())?)
-                        {
-                            continue;
-                        }
-                        add(&entry.file_name().to_string_lossy(), file_type.is_dir());
-                    }
-                }
-            }
-            MountKind::Iceberg => {
-                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-                    &mount.source,
-                    self.mount_credentials(mount, &mount.source)?,
-                )?;
-                for (ns_parts, tbl) in catalog.list_all_tables()? {
-                    let ns = ns_parts.join("\x1f");
-                    if namespace.is_none_or(|want| want == ns) {
-                        names.insert((tbl, ns));
-                    }
-                }
-            }
-            MountKind::IcebergRest => {
-                let client = mount.rest_client_for(&self.runtime.secrets, self.caller.as_ref())?;
-                let namespaces = if let Some(namespace) = namespace {
-                    vec![namespace.to_owned()]
-                } else {
-                    let client_ns = client.clone();
-                    goose_io::run_io(async move { client_ns.list_namespaces().await })?
-                        .into_iter()
-                        .map(|parts| parts.join("\x1f"))
-                        .collect()
-                };
-                for ns in namespaces {
-                    let client_tbl = client.clone();
-                    for ident in goose_io::run_io(async move { client_tbl.list_tables(&ns).await })?
-                    {
-                        names.insert((ident.name, ident.namespace.join("\x1f")));
-                    }
-                }
-            }
-        }
-        if let Some(filter) = &self.catalog_filter {
-            names.retain(|(table, ns)| {
-                let name = if namespace.is_none()
-                    && ns == "default"
-                    && !matches!(mount.kind, MountKind::IcebergRest | MountKind::Iceberg)
-                {
-                    format!("{database}.{table}")
-                } else {
-                    format!("{database}.{}.{table}", ns.replace('\x1f', "."))
-                };
-                filter(&name, Some(database), Some(&mount.source), false)
-            });
-        }
-        Ok(names.into_iter().collect())
-    }
-
-    pub fn read_context_statement(
+    pub(super) fn read_context_statement(
         &self,
         statement: &ContextStatement,
     ) -> exn::Result<SqlOutput, DataFrameError> {
@@ -1286,7 +707,7 @@ impl SessionContext {
         self.clear_adhoc_sources();
     }
 
-    pub(super) fn unregister_sinks_at(&mut self, matches: impl Fn(&str) -> bool) {
+    pub(in crate::context) fn unregister_sinks_at(&mut self, matches: impl Fn(&str) -> bool) {
         let names: Vec<_> = self
             .sink_targets
             .iter()
@@ -1316,7 +737,9 @@ impl SessionContext {
 
 /// Path canonicalization does not collapse hard links to the same local file.
 #[cfg(unix)]
-pub(super) fn local_file_identity(location: &str) -> exn::Result<Option<(u64, u64)>, IoError> {
+pub(in crate::context) fn local_file_identity(
+    location: &str,
+) -> exn::Result<Option<(u64, u64)>, IoError> {
     if goose_io::is_remote_uri(location) {
         return Ok(None);
     }
@@ -1333,7 +756,7 @@ pub fn location_within_directory(root: &str, location: &str) -> bool {
     relative_location(root, location).is_some()
 }
 
-pub(super) fn relative_location(root: &str, location: &str) -> Option<String> {
+pub(in crate::context) fn relative_location(root: &str, location: &str) -> Option<String> {
     match (
         goose_io::is_remote_uri(root),
         goose_io::is_remote_uri(location),
@@ -1368,32 +791,16 @@ pub(super) fn relative_location(root: &str, location: &str) -> Option<String> {
     }
 }
 
-// Reject namespace directories before recursive discovery opens child table files.
-fn contains_child_tables(path: &Path) -> exn::Result<bool, IoError> {
-    let access_error = |err| goose_io::local_access_error(path, err);
-    for entry in std::fs::read_dir(path).map_err(access_error)? {
-        let entry = entry.map_err(access_error)?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if goose_io::glob_hive::hidden_entry(&name) {
-            continue;
-        }
-        let dir = entry.file_type().map_err(access_error)?.is_dir();
-        if dir && !goose_io::hive_partition(&name) && !matches!(name.as_ref(), "data" | "metadata")
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-pub(super) fn namespace_root(root: &str, namespace: &str) -> exn::Result<String, IoError> {
+pub(in crate::context) fn namespace_root(
+    root: &str,
+    namespace: &str,
+) -> exn::Result<String, IoError> {
     namespace
         .split('.')
         .try_fold(root.to_owned(), |parent, part| safe_child(&parent, part))
 }
 
-pub(super) fn safe_child(root: &str, child: &str) -> exn::Result<String, IoError> {
+pub(in crate::context) fn safe_child(root: &str, child: &str) -> exn::Result<String, IoError> {
     if child.is_empty()
         || matches!(child, "." | "..")
         || child.contains(['/', '\\', '%', '?', '#', '\0'])
@@ -1413,11 +820,7 @@ pub(crate) fn context_rows(
     rows: Vec<Vec<ScalarValue>>,
 ) -> exn::Result<SqlOutput, DataFrameError> {
     let batch = rows_batch(&schema, rows)?;
-    Ok(SqlOutput::Rows {
-        batches: vec![batch],
-        schema,
-        profile: Default::default(),
-    })
+    Ok(super::rows_output(vec![batch], schema))
 }
 
 pub(super) fn rows_batch(
