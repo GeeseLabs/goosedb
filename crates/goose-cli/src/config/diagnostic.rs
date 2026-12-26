@@ -81,7 +81,7 @@ pub fn parse(text: &str, path: &Path) -> exn::Result<(toml::Table, ServerConfigF
                 .split('`')
                 .skip(1)
                 .step_by(2)
-                .map(|k| (goose_parser::edit_distance(unknown, k), k))
+                .map(|k| (goose_control::edit_distance(unknown, k), k))
                 .filter(|(d, _)| *d <= 2)
                 .min()
             {

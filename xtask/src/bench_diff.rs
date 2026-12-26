@@ -226,6 +226,8 @@ fn build() -> Result<String> {
             "--release",
             "-p",
             "goose-bench",
+            "--features",
+            "bench-internals",
             "--bin",
             "adaptive_bench",
             "--message-format=json-render-diagnostics",

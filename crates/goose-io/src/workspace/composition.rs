@@ -19,7 +19,6 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use goose_ir::GlobalContext;
-use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -61,34 +60,60 @@ impl fmt::Debug for ResourcePatch {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(try_from = "RawProfileOverlay")]
 pub struct ProfileOverlay {
     pub defaults: WorkspaceDefaults,
     pub limits: WorkspaceLimits,
-    #[schemars(with = "BTreeMap<String,Value>")]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(with = "BTreeMap<String,Value>")
+    )]
     pub auth: BTreeMap<String, ResourcePatch>,
-    #[schemars(with = "BTreeMap<String,Value>")]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(with = "BTreeMap<String,Value>")
+    )]
     pub catalogs: BTreeMap<String, ResourcePatch>,
-    #[schemars(with = "BTreeMap<String,Value>")]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(with = "BTreeMap<String,Value>")
+    )]
     pub tables: BTreeMap<String, ResourcePatch>,
-    #[schemars(with = "BTreeMap<String,Value>")]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(with = "BTreeMap<String,Value>")
+    )]
     pub views: BTreeMap<String, ResourcePatch>,
 }
 
-#[derive(Default, Deserialize, JsonSchema)]
+#[derive(Default, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
-#[schemars(rename = "ProfileOverlay")]
+#[cfg_attr(feature = "workspace-schema", schemars(rename = "ProfileOverlay"))]
 struct RawProfileOverlay {
     defaults: WorkspaceDefaults,
     limits: WorkspaceLimits,
-    #[schemars(with = "BTreeMap<String,Value>")]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(with = "BTreeMap<String,Value>")
+    )]
     auth: BTreeMap<String, ResourcePatch>,
-    #[schemars(with = "BTreeMap<String,Value>")]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(with = "BTreeMap<String,Value>")
+    )]
     catalogs: BTreeMap<String, ResourcePatch>,
-    #[schemars(with = "BTreeMap<String,Value>")]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(with = "BTreeMap<String,Value>")
+    )]
     tables: BTreeMap<String, ResourcePatch>,
-    #[schemars(with = "BTreeMap<String,Value>")]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(with = "BTreeMap<String,Value>")
+    )]
     views: BTreeMap<String, ResourcePatch>,
 }
 

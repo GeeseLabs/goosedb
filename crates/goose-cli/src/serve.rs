@@ -136,7 +136,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     let warehouse_location = match resolved.warehouse.as_deref() {
         Some(location)
             if location != ":memory:"
-                && !goose_sample::is_sample_uri(location)
+                && !goose_io::is_sample_uri(location)
                 && !goose_io::is_remote_uri(location) =>
         {
             let path = goose_io::local_path_from_location(location).map_err(CliError::from_io)?;

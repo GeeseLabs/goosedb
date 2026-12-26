@@ -14,17 +14,19 @@
 
 //! Executes the same SQL against a fixture catalog through the embedding API and
 //! exposes its logical plan separately for the differential oracle.
-use goose_dataframe::DataFrameError;
-use goose_dataframe::Database;
-use goose_dataframe::QueryStream;
-use goose_dataframe::SessionContext;
-use goose_dataframe::context::StatementPlan;
-use goose_dataframe::internal::SqlOutput;
+
 use goose_exec::ExecutionProfile;
 use goose_exec::PhysicalPlan;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_vector::RowVector;
+
+use crate::DataFrameError;
+use crate::Database;
+use crate::QueryStream;
+use crate::SessionContext;
+use crate::context::StatementPlan;
+use crate::internal::SqlOutput;
 
 pub struct FixtureQuery<'a> {
     pub ctx: &'a SessionContext,
@@ -37,6 +39,7 @@ pub trait SqlFixture {
     fn fixture_table(&self, name: &str) -> exn::Result<FixtureQuery<'_>, DataFrameError>;
     fn fixture_output(&self, sql: &str) -> exn::Result<SqlOutput, DataFrameError>;
 }
+
 impl SqlFixture for SessionContext {
     fn fixture_query(&self, sql: &str) -> exn::Result<FixtureQuery<'_>, DataFrameError> {
         Ok(FixtureQuery {
@@ -45,9 +48,11 @@ impl SqlFixture for SessionContext {
             plan: self.query_logical_plan(sql)?,
         })
     }
+
     fn fixture_table(&self, name: &str) -> exn::Result<FixtureQuery<'_>, DataFrameError> {
         self.fixture_query(&format!("SELECT * FROM \"{}\"", name.replace('"', "\"\"")))
     }
+
     fn fixture_output(&self, sql: &str) -> exn::Result<SqlOutput, DataFrameError> {
         Database::from_context(self.fork())
             .session(Default::default())?
@@ -55,25 +60,32 @@ impl SqlFixture for SessionContext {
             .into_sql_output()
     }
 }
+
 impl FixtureQuery<'_> {
     pub fn logical_plan(&self) -> &LogicalPlan {
         &self.plan
     }
+
     pub fn schema(&self) -> Schema {
         self.plan.schema()
     }
+
     pub fn optimized_plan(&self) -> exn::Result<StatementPlan<LogicalPlan>, DataFrameError> {
         self.ctx.optimize_logical(&self.plan)
     }
+
     pub fn physical_plan(&self) -> exn::Result<StatementPlan<PhysicalPlan>, DataFrameError> {
         self.ctx.physical_query_plan(&self.plan)
     }
+
     pub fn explain(&self) -> exn::Result<String, DataFrameError> {
         self.explain_sql("EXPLAIN")
     }
+
     pub fn explain_analyze(&self) -> exn::Result<String, DataFrameError> {
         self.explain_sql("EXPLAIN ANALYZE")
     }
+
     fn explain_sql(&self, prefix: &str) -> exn::Result<String, DataFrameError> {
         match self.ctx.fixture_output(&format!("{prefix} {}", self.sql))? {
             SqlOutput::Explain(s) => Ok(s),
@@ -82,19 +94,23 @@ impl FixtureQuery<'_> {
             }
         }
     }
+
     pub fn execute_stream(&self) -> exn::Result<QueryStream, DataFrameError> {
         Database::from_context(self.ctx.fork())
             .session(Default::default())?
             .query(&self.sql, &[])
     }
+
     pub fn collect(&self) -> exn::Result<Vec<RowVector>, DataFrameError> {
         Ok(self.collect_with_profile()?.0)
     }
+
     pub fn collect_with_profile(
         &self,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
         self.execute_stream()?.collect_with_profile()
     }
+
     pub fn into_arrow_c_stream(self) -> exn::Result<goose_io::ArrowArrayStream, DataFrameError> {
         self.execute_stream()?.into_arrow_c_stream()
     }

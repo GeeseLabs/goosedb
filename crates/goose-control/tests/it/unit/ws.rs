@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_io::websocket::*;
+use std::time::Duration;
+
+use goose_control::worker_channel::ws::*;
+use goose_ir::ErrorCode;
 use tokio::io::AsyncWriteExt;
 
 #[test]
@@ -76,4 +79,15 @@ async fn enforces_max_bytes_and_masking_rules() {
     let mut server = WsStream::new(b, WsRole::Server, Vec::new());
     client.write_binary(&[1u8; 200]).await.unwrap();
     assert!(server.read_message(64).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn ws_read_message_timeout_detects_silent_half_open_peer() {
+    let (_peer, local) = tokio::io::duplex(1024);
+    let mut ws = WsStream::new(local, WsRole::Client, Vec::new());
+    let err = ws
+        .read_message_timeout(64 * 1024, Duration::from_secs(30))
+        .await
+        .expect_err("silent peer must trigger WebSocket read timeout");
+    assert_eq!(err.code, ErrorCode::Timeout);
 }

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod behavior {
+    mod byte_size;
     mod cgroup_and_simd;
     mod clock;
     mod duration;

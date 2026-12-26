@@ -583,16 +583,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bsize"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c872febc3a9f154d82c27a6510b1529553e8524e17b40943d73f0621c4b61a97"
-dependencies = [
- "macroweave",
- "serde_core",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1509,7 +1499,6 @@ version = "0.1.0"
 dependencies = [
  "annotate-snippets",
  "asyncband 0.8.0",
- "bsize",
  "clap",
  "crossterm",
  "exn",
@@ -1520,8 +1509,6 @@ dependencies = [
  "goose-exec",
  "goose-io",
  "goose-ir",
- "goose-parser",
- "goose-sample",
  "goose-vector",
  "libc",
  "log",
@@ -1588,7 +1575,7 @@ dependencies = [
  "goose-optimizer",
  "goose-sample",
  "goose-sql",
- "goose-test-utils",
+ "goose-test-kit",
  "goose-vector",
  "insta",
  "parking_lot 0.13.0",
@@ -1699,7 +1686,6 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "blake3",
- "bsize",
  "bytes",
  "cache2",
  "clap",
@@ -1717,7 +1703,7 @@ dependencies = [
  "goose-ir",
  "goose-parquet",
  "goose-sample",
- "goose-test-utils",
+ "goose-test-kit",
  "goose-vector",
  "http",
  "io-uring",
@@ -1832,6 +1818,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-test-kit"
+version = "0.1.0"
+dependencies = [
+ "exn",
+ "goose-ir",
+ "goose-vector",
+ "tempfile",
+]
+
+[[package]]
 name = "goose-test-s3"
 version = "0.1.0"
 dependencies = [
@@ -1857,6 +1853,7 @@ dependencies = [
  "goose-optimizer",
  "goose-sample",
  "goose-sql",
+ "goose-test-kit",
  "goose-test-utils",
  "goose-vector",
  "insta",

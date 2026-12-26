@@ -26,9 +26,6 @@ use goose_exec::distributed::transport::decode_tunnel_frame;
 use goose_exec::distributed::transport::dispatch_coordinator_tunnel_request;
 use goose_exec::distributed::transport::register_worker_tunnel;
 use goose_exec::distributed::transport::unregister_worker_tunnel;
-use goose_io::websocket::WsMessage;
-use goose_io::websocket::WsRole;
-use goose_io::websocket::WsStream;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -44,6 +41,9 @@ use super::queue::bounded_tunnel_sender;
 use super::queue::configure_ws_tcp_keepalive;
 use super::queue::spawn_ws_writer_loop;
 use super::queue::ws_timeout;
+use super::ws::WsMessage;
+use super::ws::WsRole;
+use super::ws::WsStream;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::cluster::WorkerHeartbeat;
@@ -124,7 +124,7 @@ pub async fn accept_worker_channel_with_timeouts(
             if e.code == goose_ir::ErrorCode::Timeout {
                 ControlError::transport("Timed out waiting for worker channel Hello").into()
             } else {
-                ControlError::from_io(e)
+                e
             }
         })?;
     let WsMessage::Binary(hello_frame) = hello_msg else {
@@ -240,8 +240,7 @@ pub async fn accept_worker_channel_with_timeouts(
     })?;
     writer
         .write_binary_timeout(&registered, timeouts.write_timeout)
-        .await
-        .map_err(ControlError::from_io)?;
+        .await?;
 
     let writer_task = spawn_ws_writer_loop(
         writer,

@@ -15,7 +15,11 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use super::allowlists::LIBRARIES;
 use crate::workspace::Package;
+
+const FORBIDDEN_SHIPPING_FEATURES: [&str; 3] =
+    ["bench-internals", "credential-test-fixtures", "test-utils"];
 
 const IO_ONLY: [&str; 10] = [
     "arrow-ipc",
@@ -81,7 +85,6 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
         "goose-cli" => Some(&[
             "annotate-snippets",
             "asyncband",
-            "bsize",
             "clap",
             "crossterm",
             "exn",
@@ -90,8 +93,6 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-exec",
             "goose-io",
             "goose-ir",
-            "goose-parser",
-            "goose-sample",
             "goose-vector",
             "libc",
             "log",
@@ -185,7 +186,6 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "aws-lc-rs",
             "base64",
             "blake3",
-            "bsize",
             "bytes",
             "cache2",
             "crc32fast",
@@ -260,6 +260,7 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-parser",
             "stacksafe",
         ]),
+        "goose-test-kit" => Some(&["exn", "goose-ir", "goose-vector", "tempfile"]),
         "goose-test-s3" => Some(&[]),
         "goose-test-utils" => Some(&[
             "exn",
@@ -269,9 +270,9 @@ pub fn expected_normal_dependencies(package_name: &str) -> Option<&'static [&'st
             "goose-io",
             "goose-ir",
             "goose-sql",
+            "goose-test-kit",
             "goose-vector",
             "stacksafe",
-            "tempfile",
         ]),
         "goose-types" => Some(&["goose-common", "rkyv"]),
         "goose-value" => Some(&["goose-common", "goose-types", "goose-variant", "rkyv"]),
@@ -412,6 +413,8 @@ pub fn check_normal_dependencies(
         "goose-cli" => &[
             "goose-format",
             "goose-parquet",
+            "goose-parser",
+            "goose-sample",
             "arrow-array",
             "arrow-buffer",
             "arrow-ipc",
@@ -447,10 +450,65 @@ pub fn check_normal_dependencies(
     Ok(())
 }
 
+fn is_forbidden_shipping_feature(feature: &str) -> bool {
+    let bare = feature.rsplit('/').next().unwrap_or(feature);
+    FORBIDDEN_SHIPPING_FEATURES.contains(&bare)
+}
+
+/// Rejects shipping crates (`LIBRARIES` and `goose-cli`) that activate test-only or
+/// benchmark-only features (`test-utils`, `bench-internals`, `credential-test-fixtures`)
+/// in normal `[dependencies]` (including target-specific tables) or `[features].default`.
+pub fn check_shipping_features(package_name: &str, source: &str) -> Result<(), String> {
+    if !LIBRARIES.contains(&package_name) && package_name != "goose-cli" {
+        return Ok(());
+    }
+    let manifest = source
+        .parse::<toml::Table>()
+        .map_err(|err| err.to_string())?;
+    if let Some(default_features) = manifest
+        .get("features")
+        .and_then(toml::Value::as_table)
+        .and_then(|features| features.get("default"))
+        .and_then(toml::Value::as_array)
+    {
+        for entry in default_features.iter().filter_map(toml::Value::as_str) {
+            if is_forbidden_shipping_feature(entry) {
+                return Err(format!(
+                    "shipping crate {package_name} must not enable {entry:?} in [features].default"
+                ));
+            }
+        }
+    }
+    let targets = manifest
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|targets| targets.values().filter_map(toml::Value::as_table));
+    for table in std::iter::once(&manifest).chain(targets) {
+        let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (dep_name, spec) in deps {
+            let Some(features) = spec.get("features").and_then(toml::Value::as_array) else {
+                continue;
+            };
+            for feature in features.iter().filter_map(toml::Value::as_str) {
+                if is_forbidden_shipping_feature(feature) {
+                    return Err(format!(
+                        "shipping crate {package_name} must not enable forbidden feature {feature:?} on normal dependency {dep_name}; enable test/bench features only in [dev-dependencies] or behind an opt-in feature"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn dependencies(package: &Package) -> Result<(), String> {
     let path = &package.manifest_path;
     let source = std::fs::read_to_string(path).map_err(|err| format!("{path}: {err}"))?;
     check_inheritance(&source).map_err(|err| format!("{path}: {err}"))?;
+    check_shipping_features(&package.name, &source).map_err(|err| format!("{path}: {err}"))?;
     for dep in &package.dependencies {
         if dep.name == "chrono" {
             return Err(format!(

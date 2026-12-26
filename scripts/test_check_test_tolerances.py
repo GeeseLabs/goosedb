@@ -53,7 +53,7 @@ mod tests {
 
     def test_rust_skips_canonical_comparison_module(self) -> None:
         src = "fn check(a: f64, b: f64) { assert!((a - b).abs() <= 1e-9); }\n"
-        self.assertEqual(MOD.check_rust("crates/goose-test-utils/src/comparison.rs", src), [])
+        self.assertEqual(MOD.check_rust("crates/goose-test-kit/src/comparison.rs", src), [])
 
     def test_python_flags_isclose_abs_and_blanket_tol(self) -> None:
         src = """

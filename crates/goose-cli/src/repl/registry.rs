@@ -595,7 +595,7 @@ pub fn suggest_command(input: &str) -> Option<&'static str> {
     let mut best: Option<(usize, &'static str)> = None;
     for spec in COMMANDS {
         for candidate in std::iter::once(spec.name).chain(spec.aliases.iter().copied()) {
-            let dist = goose_parser::edit_distance(&needle, candidate);
+            let dist = goose_control::edit_distance(&needle, candidate);
             if dist <= 2 && best.is_none_or(|(b, _)| dist < b) {
                 best = Some((dist, spec.name));
             }

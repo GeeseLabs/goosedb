@@ -74,7 +74,6 @@ pub mod table_source;
 pub(crate) mod text_source;
 mod text_stream;
 mod uring;
-pub mod websocket;
 #[cfg(any(windows, feature = "test-utils"))]
 mod windows_file;
 pub mod workspace;
@@ -124,6 +123,7 @@ pub use goose_db::GooseWriteOptions;
 pub use goose_db::GooseWriteSummary;
 pub use goose_db::write_goose_file;
 pub use goose_format;
+pub use goose_sample::is_sample_uri;
 pub use goose_vector::IoError;
 pub use goose_vector::MemoryTableSource;
 pub use iceberg::CompactionGroupOutcome;

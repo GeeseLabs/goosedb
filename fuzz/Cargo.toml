@@ -31,7 +31,7 @@ members = ["."]
 
 [dependencies]
 goose-control = { path = "../crates/goose-control", features = ["test-utils"] }
-goose-test-utils = { path = "../crates/goose-test-utils" }
+goose-test-utils = { path = "../crates/goose-test-utils", features = ["fuzz"] }
 libfuzzer-sys = "0.4"
 
 [profile.release]

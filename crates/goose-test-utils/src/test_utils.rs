@@ -18,6 +18,7 @@ use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 
 use crate::TestUtilError;
+#[cfg(feature = "fuzz")]
 pub use crate::fuzz::mutate::MAX_INPUT_BYTES;
 pub use crate::oracle::scalar_ref::civil;
 pub use crate::oracle::scalar_ref::compare;

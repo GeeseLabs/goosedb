@@ -18,7 +18,7 @@
 Checks:
 1. Rust tests (`crates/**/tests/**`, `crates/**/examples/**`, `#[cfg(test)]` blocks):
    flags ad-hoc `.abs() < eps` / `.abs() <= eps` epsilon assertions outside
-   `crates/goose-test-utils/src/comparison.rs` and the explicit allowlist.
+   `crates/goose-test-kit/src/comparison.rs` and the explicit allowlist.
 2. Python test/bench scripts (`scripts/**/*.py`, `benchmarks/verify/**/*.py`):
    flags `math.isclose` / `pytest.approx` / `assertAlmostEqual`, `abs(a - b) <= tol`
    comparisons, and blanket `*_TOL` constants outside the allowlist.
@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ALLOWLIST = Path(__file__).resolve().with_name("test-tolerance-allowlist.json")
 
 CANONICAL_RUST_FILES = {
-    "crates/goose-test-utils/src/comparison.rs",
+    "crates/goose-test-kit/src/comparison.rs",
 }
 SKIP_PY_FILES = {
     "scripts/check-test-tolerances.py",
@@ -172,7 +172,7 @@ def check_rust(rel: str, src: str) -> list[Finding]:
                     symbol=current_fn,
                     message=(
                         "ad-hoc `.abs()` tolerance comparison in test code; "
-                        "use exact comparison or `goose_test_utils::comparison`"
+                        "use exact comparison or `goose_test_kit::comparison`"
                     ),
                 )
             )

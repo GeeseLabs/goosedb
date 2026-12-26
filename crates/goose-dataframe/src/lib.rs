@@ -26,6 +26,9 @@ mod database;
 #[doc(hidden)]
 pub mod error;
 pub mod ffi;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod sql_fixture;
 #[doc(hidden)]
 pub fn register_allocator_purge_hook() {
     #[cfg(all(

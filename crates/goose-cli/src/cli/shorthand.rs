@@ -297,7 +297,7 @@ fn is_bare_unknown_subcommand(arg: &str) -> bool {
 }
 
 fn is_catalog_shorthand(arg: &str) -> bool {
-    if goose_sample::is_sample_uri(arg) {
+    if goose_io::is_sample_uri(arg) {
         return !arg.chars().any(char::is_whitespace);
     }
     let path = std::path::Path::new(arg);

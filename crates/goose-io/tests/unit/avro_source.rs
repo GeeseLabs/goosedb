@@ -458,18 +458,27 @@ fn avro_nested_decimals_and_multifile_nullable_schema() {
 }
 
 #[test]
-fn parse_byte_size_matches_bsize64_on_standard_units() {
-    for raw in [
-        "0", "1", "4096", "512B", "4KB", "4KiB", "16MB", "16MiB", "2GB", "2GiB", "1TB", "1TiB",
-        "1.5MiB", "128 MiB", "64 k", "32 mi",
+fn parse_byte_size_matches_standard_si_and_iec_units() {
+    for (raw, expected) in [
+        ("0", 0),
+        ("1", 1),
+        ("4096", 4096),
+        ("512B", 512),
+        ("4KB", 4_000),
+        ("4KiB", 4 << 10),
+        ("16MB", 16_000_000),
+        ("16MiB", 16 << 20),
+        ("2GB", 2_000_000_000),
+        ("2GiB", 2 << 30),
+        ("1TB", 1_000_000_000_000),
+        ("1TiB", 1 << 40),
+        ("1.5MiB", 1_572_864),
+        ("128 MiB", 128 << 20),
+        ("64 k", 64_000),
+        ("32 mi", 32 << 20),
     ] {
         let ours = goose_ir::parse_byte_size(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
-        let theirs = raw
-            .trim()
-            .parse::<bsize::BSize64>()
-            .unwrap_or_else(|e| panic!("bsize {raw}: {e}"))
-            .bytes();
-        assert_eq!(ours, theirs, "mismatch on '{raw}'");
+        assert_eq!(ours, expected, "mismatch on '{raw}'");
     }
     for bad in ["", "-1", "-1MiB", "abc", "10XB", "1.2.3MiB"] {
         assert!(goose_ir::parse_byte_size(bad).is_err(), "{bad}");

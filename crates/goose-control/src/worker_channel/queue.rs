@@ -26,13 +26,13 @@ use goose_exec::distributed::transport::TUNNEL_FRAME_CONTROL;
 use goose_exec::distributed::transport::TunnelSender;
 use goose_exec::distributed::transport::TunnelSession;
 use goose_exec::distributed::transport::decode_tunnel_frame;
-use goose_io::websocket::WsWriter;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpStream;
 
 use super::WorkerChannelTimeouts;
+use super::ws::WsWriter;
 
 const MAX_CONTROL_QUEUE_FRAMES: usize = 1024;
 const MAX_PRIORITY_CONTROL_PAYLOAD_BYTES: usize = 64 * 1024;

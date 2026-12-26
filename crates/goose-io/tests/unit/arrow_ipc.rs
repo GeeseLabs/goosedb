@@ -24,10 +24,8 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_test_utils::fault::FailAfterNBytes;
-use goose_test_utils::fault::TruncatingReader;
-use goose_test_utils::fault::tight_memory_pool;
-use goose_test_utils::fault::truncation_cutoffs;
+use goose_test_kit::fault::TruncatingReader;
+use goose_test_kit::fault::truncation_cutoffs;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -127,13 +125,4 @@ fn ipc_reports_cut_streams_and_never_returns_partial_batches() {
         assert!(failing.fault_triggered());
         assert!(err.to_string().contains("peer reset"), "{cutoff}: {err:?}");
     }
-
-    // The budget primitives link against the same `goose-io` build as this crate's tests.
-    let budget = FailAfterNBytes::new(encoded.len());
-    let mut charge = budget.reservation("Arrow IPC");
-    charge.try_grow(encoded.len()).unwrap();
-    assert!(charge.try_grow(1).is_err());
-    drop(charge);
-    budget.assert_clean();
-    assert_eq!(tight_memory_pool(1).limit_bytes(), 1);
 }

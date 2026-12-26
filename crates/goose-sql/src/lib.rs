@@ -60,6 +60,7 @@ pub use goose_function::FuncRegistry;
 pub use goose_ir::SourceSpan;
 pub use goose_ir::display::ExplainFormat;
 pub use goose_parser::CreateConflict;
+pub use goose_parser::edit_distance;
 pub use goose_parser::split_sql_prefix;
 pub use goose_parser::split_sql_statement_ranges;
 pub use goose_parser::split_sql_statements;
@@ -90,4 +91,44 @@ pub fn sql_to_plan(
 ) -> exn::Result<SqlStatement, SqlError> {
     let mut binder = SqlBinder::new(provider);
     binder.sql_to_statement(sql)
+}
+
+/// Returns true when `sql` parses as a single query statement (not DDL, DML, or `EXPLAIN`).
+pub fn is_plain_query_sql(sql: &str) -> bool {
+    matches!(
+        goose_parser::parse(sql),
+        Ok(goose_parser::ast::Statement::Query(_))
+    )
+}
+
+/// Finds `job('<ref>')` calls outside strings and comments, returning their byte
+/// ranges and unquoted references. Scripts that do not tokenize are left to the parser.
+pub fn job_function_calls(sql: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    use goose_parser::Kind;
+    let Ok(tokens) = goose_parser::lex(sql) else {
+        return Vec::new();
+    };
+    let tokens: Vec<_> = tokens
+        .into_iter()
+        .filter(|t| t.kind != Kind::Trivia)
+        .collect();
+    tokens
+        .windows(4)
+        .enumerate()
+        .filter_map(|(idx, w)| {
+            let [name, open, arg, close] = w else {
+                return None;
+            };
+            if idx > 0 && tokens[idx - 1].text == "." {
+                return None;
+            }
+            let call = name.kind == Kind::Word
+                && name.text.eq_ignore_ascii_case("job")
+                && open.text == "("
+                && arg.kind == Kind::String
+                && close.text == ")";
+            let inner = arg.text.strip_prefix('\'')?.strip_suffix('\'')?;
+            call.then(|| (name.span.start..close.span.end, inner.replace("''", "'")))
+        })
+        .collect()
 }

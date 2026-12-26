@@ -44,17 +44,7 @@ where
     };
     let parsed = match value {
         Value::Number(n) => n.as_u64(),
-        Value::String(text) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() || trimmed.starts_with('-') {
-                None
-            } else {
-                trimmed
-                    .parse::<bsize::BSize64>()
-                    .ok()
-                    .map(bsize::BSize64::bytes)
-            }
-        }
+        Value::String(text) => goose_ir::parse_byte_size(&text).ok(),
         _ => None,
     };
     parsed.map(Some).ok_or_else(|| {

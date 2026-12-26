@@ -36,7 +36,7 @@ use goose_ir::Schema;
 use goose_ir::types::canonical_f64_bits;
 use goose_vector::RowVector;
 
-use crate::TestUtilError;
+use crate::TestKitError;
 
 /// Accepted numerical error for one result column.
 ///
@@ -61,21 +61,21 @@ pub enum Comparison {
 
 impl Comparison {
     /// Rejects malformed bounds before any value is compared.
-    pub fn validate(&self) -> Result<(), TestUtilError> {
+    pub fn validate(&self) -> Result<(), TestKitError> {
         match *self {
             Self::Exact => Ok(()),
             Self::Ulp { justification, .. } if justification.trim().is_empty() => Err(
-                TestUtilError::internal("Ulp comparison requires a justification"),
+                TestKitError::internal("Ulp comparison requires a justification"),
             ),
-            Self::Ulp { max: 0, .. } => Err(TestUtilError::internal(
+            Self::Ulp { max: 0, .. } => Err(TestKitError::internal(
                 "Ulp comparison with max 0 is Comparison::Exact",
             )),
             Self::Ulp { .. } => Ok(()),
             Self::Relative { justification, .. } if justification.trim().is_empty() => Err(
-                TestUtilError::internal("Relative comparison requires a justification"),
+                TestKitError::internal("Relative comparison requires a justification"),
             ),
             Self::Relative { max, .. } if !(max.is_finite() && max > 0.0 && max < 1.0) => {
-                Err(TestUtilError::internal(format!(
+                Err(TestKitError::internal(format!(
                     "Relative comparison bound must be finite and in (0, 1), got {max:?}"
                 )))
             }
@@ -177,19 +177,19 @@ impl ResultPolicy {
             .map_or(Comparison::Exact, |policy| policy.comparison)
     }
 
-    fn validate(&self, width: Option<usize>) -> Result<(), TestUtilError> {
+    fn validate(&self, width: Option<usize>) -> Result<(), TestKitError> {
         for policy in &self.columns {
             policy.comparison.validate()?;
             if let Some(width) = width
                 && policy.column >= width
             {
-                return Err(TestUtilError::internal(format!(
+                return Err(TestKitError::internal(format!(
                     "policy names column {} but the result has {width} columns",
                     policy.column
                 )));
             }
             if self.identity == FloatIdentity::Bits && !policy.comparison.is_exact() {
-                return Err(TestUtilError::internal(format!(
+                return Err(TestKitError::internal(format!(
                     "bitwise comparison cannot apply {} to column {}",
                     policy.comparison, policy.column
                 )));
@@ -198,7 +198,7 @@ impl ResultPolicy {
         Ok(())
     }
 
-    fn validate_types(&self, types: &[Option<DataType>]) -> Result<(), TestUtilError> {
+    fn validate_types(&self, types: &[Option<DataType>]) -> Result<(), TestKitError> {
         for policy in &self.columns {
             if policy.comparison.is_exact() {
                 continue;
@@ -206,7 +206,7 @@ impl ResultPolicy {
             if let Some(Some(data_type)) = types.get(policy.column)
                 && !data_type.is_float()
             {
-                return Err(TestUtilError::type_mismatch(format!(
+                return Err(TestKitError::type_mismatch(format!(
                     "{} applies only to floating-point columns; column {} is {data_type}",
                     policy.comparison, policy.column
                 )));
@@ -217,9 +217,9 @@ impl ResultPolicy {
 }
 
 /// Compares two schemas field by field: names, types and nullability.
-pub fn compare_schemas(expected: &Schema, actual: &Schema) -> Result<(), TestUtilError> {
+pub fn compare_schemas(expected: &Schema, actual: &Schema) -> Result<(), TestKitError> {
     if expected.fields.len() != actual.fields.len() {
-        return Err(TestUtilError::type_mismatch(format!(
+        return Err(TestKitError::type_mismatch(format!(
             "column count mismatch: expected {}, actual {}",
             expected.fields.len(),
             actual.fields.len()
@@ -227,7 +227,7 @@ pub fn compare_schemas(expected: &Schema, actual: &Schema) -> Result<(), TestUti
     }
     for (index, (e, a)) in expected.fields.iter().zip(&actual.fields).enumerate() {
         if e.name != a.name || e.data_type != a.data_type || e.nullable != a.nullable {
-            return Err(TestUtilError::type_mismatch(format!(
+            return Err(TestKitError::type_mismatch(format!(
                 "schema mismatch at column {index}: expected {}:{}:{}, actual {}:{}:{}",
                 e.name,
                 e.data_type,
@@ -250,7 +250,7 @@ pub fn compare_batches(
     expected: &[RowVector],
     actual: &[RowVector],
     policy: &ResultPolicy,
-) -> Result<(), TestUtilError> {
+) -> Result<(), TestKitError> {
     let expected_schema = batches_schema(expected)?;
     let actual_schema = batches_schema(actual)?;
     if let (Some(e), Some(a)) = (&expected_schema, &actual_schema) {
@@ -272,7 +272,7 @@ pub fn compare_batches(
     )
 }
 
-fn batches_schema(batches: &[RowVector]) -> Result<Option<Schema>, TestUtilError> {
+fn batches_schema(batches: &[RowVector]) -> Result<Option<Schema>, TestKitError> {
     let Some(first) = batches.first() else {
         return Ok(None);
     };
@@ -287,7 +287,7 @@ pub fn compare_rows(
     expected: &[Vec<ScalarValue>],
     actual: &[Vec<ScalarValue>],
     policy: &ResultPolicy,
-) -> Result<(), TestUtilError> {
+) -> Result<(), TestKitError> {
     let width = expected.first().or(actual.first()).map(Vec::len);
     policy.validate(width)?;
     let Some(width) = width else {
@@ -295,7 +295,7 @@ pub fn compare_rows(
     };
     for (side, rows) in [("expected", expected), ("actual", actual)] {
         if let Some((index, row)) = rows.iter().enumerate().find(|(_, r)| r.len() != width) {
-            return Err(TestUtilError::type_mismatch(format!(
+            return Err(TestKitError::type_mismatch(format!(
                 "column count mismatch: {side} row {index} has {} columns, expected {width}",
                 row.len()
             )));
@@ -311,7 +311,7 @@ pub fn compare_rows(
         .collect();
     policy.validate_types(&types)?;
     if expected.len() != actual.len() {
-        return Err(TestUtilError::internal(format!(
+        return Err(TestKitError::internal(format!(
             "row count mismatch: expected {}, actual {}\n{}",
             expected.len(),
             actual.len(),
@@ -342,21 +342,21 @@ fn compare_row(
     expected: &[ScalarValue],
     actual: &[ScalarValue],
     policy: &ResultPolicy,
-) -> Result<(), TestUtilError> {
+) -> Result<(), TestKitError> {
     for (column, (e, a)) in expected.iter().zip(actual).enumerate() {
         compare_values(e, a, policy.comparison(column), policy.identity)
-            .map_err(|err| TestUtilError::new(err.code, format!("column {column}: {err}")))?;
+            .map_err(|err| TestKitError::new(err.code, format!("column {column}: {err}")))?;
     }
     Ok(())
 }
 
 fn row_error(
     location: &str,
-    err: TestUtilError,
+    err: TestKitError,
     expected: &[Vec<ScalarValue>],
     actual: &[Vec<ScalarValue>],
-) -> TestUtilError {
-    TestUtilError::new(
+) -> TestKitError {
+    TestKitError::new(
         err.code,
         format!(
             "{location}, {}\n{}",
@@ -372,12 +372,12 @@ pub fn compare_values(
     actual: &ScalarValue,
     comparison: Comparison,
     identity: FloatIdentity,
-) -> Result<(), TestUtilError> {
+) -> Result<(), TestKitError> {
     match (expected.is_null(), actual.is_null()) {
         (true, true) => return Ok(()),
         (false, false) => {}
         _ => {
-            return Err(TestUtilError::internal(format!(
+            return Err(TestKitError::internal(format!(
                 "nullability mismatch: expected {}, actual {}",
                 describe(expected),
                 describe(actual)
@@ -386,7 +386,7 @@ pub fn compare_values(
     }
     let (expected_type, actual_type) = (expected.data_type(), actual.data_type());
     if expected_type != actual_type {
-        return Err(TestUtilError::type_mismatch(format!(
+        return Err(TestKitError::type_mismatch(format!(
             "type mismatch: expected {} ({expected_type}), actual {} ({actual_type})",
             describe(expected),
             describe(actual)
@@ -400,7 +400,7 @@ pub fn compare_values(
             compare_float(Float::F32(*e), Float::F32(*a), comparison, identity)
         }
         _ if !comparison.is_exact() => {
-            return Err(TestUtilError::type_mismatch(format!(
+            return Err(TestKitError::type_mismatch(format!(
                 "{comparison} applies only to floating-point values, got {expected_type}"
             )));
         }
@@ -410,7 +410,7 @@ pub fn compare_values(
         _ => Err(None),
     };
     outcome.map_err(|distance| {
-        TestUtilError::internal(format!(
+        TestKitError::internal(format!(
             "value mismatch under {comparison}: expected {}, actual {}{}",
             describe(expected),
             describe(actual),
@@ -603,7 +603,7 @@ fn compare_multisets(
     expected: &[Vec<ScalarValue>],
     actual: &[Vec<ScalarValue>],
     policy: &ResultPolicy,
-) -> Result<(), TestUtilError> {
+) -> Result<(), TestKitError> {
     let width = expected.first().map_or(0, Vec::len);
     let exact: Vec<usize> = (0..width)
         .filter(|&c| policy.comparison(c).is_exact())
@@ -633,7 +633,7 @@ fn compare_multisets(
                 render_rows(std::slice::from_ref(&actual[a])).trim()
             );
         }
-        TestUtilError::internal(format!("{message}\n{}", render_sides(expected, actual)))
+        TestKitError::internal(format!("{message}\n{}", render_sides(expected, actual)))
     };
     let (mut i, mut j) = (0, 0);
     while i < exp_order.len() {
@@ -656,7 +656,7 @@ fn compare_multisets(
             return Err(missing(unmatched, group_a.first().copied()));
         }
         if group_e.len() != group_a.len() {
-            return Err(TestUtilError::internal(format!(
+            return Err(TestKitError::internal(format!(
                 "unordered rows differ: {} expected and {} actual rows share {}\n{}",
                 group_e.len(),
                 group_a.len(),

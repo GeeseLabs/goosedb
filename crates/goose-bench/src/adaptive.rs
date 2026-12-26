@@ -18,15 +18,23 @@
 use std::sync::Arc;
 
 use fastant::Instant;
+#[cfg(feature = "bench-internals")]
 use goose_exec::HashAggMode;
 use goose_exec::MemoryPool;
+#[cfg(feature = "bench-internals")]
 use goose_ir::DataType;
+#[cfg(feature = "bench-internals")]
 use goose_ir::Field;
 use goose_ir::GlobalContext;
+#[cfg(feature = "bench-internals")]
 use goose_ir::Schema;
+#[cfg(feature = "bench-internals")]
 use goose_ir::hash::TableSet;
+#[cfg(feature = "bench-internals")]
 use goose_vector::RowVector;
+#[cfg(feature = "bench-internals")]
 use goose_vector::StringViewBuilder;
+#[cfg(feature = "bench-internals")]
 use goose_vector::Vector;
 
 pub(crate) const MIB: usize = 1 << 20;
@@ -143,12 +151,14 @@ pub fn sweep(
         .collect()
 }
 
+#[cfg(feature = "bench-internals")]
 pub struct Utf8AggPageBench {
     batches: Vec<RowVector>,
     ndv: usize,
     fanout: usize,
 }
 
+#[cfg(feature = "bench-internals")]
 impl Utf8AggPageBench {
     pub fn new(high_ndv: bool, quick: bool, fanout: usize) -> Self {
         assert!(fanout.is_power_of_two());
@@ -194,6 +204,7 @@ impl Utf8AggPageBench {
     }
 }
 
+#[cfg(feature = "bench-internals")]
 impl ComponentBench for Utf8AggPageBench {
     const ID: &'static str = "utf8-agg";
     type Output = (Vec<RowVector>, Vec<u32>);

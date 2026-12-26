@@ -37,6 +37,7 @@ test-utils = [
   "goose-parquet/test-utils",
   "goose-vector/test-utils",
 ]
+workspace-schema = ["dep:schemars"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -44,7 +45,6 @@ asyncband = { workspace = true, features = ["once-cell"] }
 aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 blake3 = { workspace = true }
-bsize = { workspace = true }
 bytes = { workspace = true }
 cache2 = { workspace = true }
 crc32fast = { workspace = true }
@@ -84,7 +84,7 @@ reqsign-aws-v4 = { workspace = true }
 reqsign-core = { workspace = true }
 reqwest = { workspace = true }
 roaring = { workspace = true }
-schemars = { workspace = true }
+schemars = { workspace = true, optional = true }
 serde = { workspace = true }
 serde-saphyr = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -110,8 +110,9 @@ clap = { workspace = true }
 goose-io = { workspace = true, features = [
   "credential-test-fixtures",
   "test-utils",
+  "workspace-schema",
 ] }
-goose-test-utils = { workspace = true }
+goose-test-kit = { workspace = true }
 num-integer = { workspace = true }
 rand = { workspace = true }
 rand_pcg = { workspace = true }

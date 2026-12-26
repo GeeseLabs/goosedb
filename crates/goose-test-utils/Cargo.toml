@@ -33,26 +33,27 @@ name = "goose-dst"
 path = "src/main.rs"
 
 [features]
-test-utils = []
+fuzz = ["goose-exec/test-utils", "goose-io/test-utils"]
+test-utils = ["goose-dataframe/test-utils", "goose-exec/test-utils"]
 
 [dependencies]
 exn = { workspace = true }
 goose-dataframe = { workspace = true }
-goose-exec = { workspace = true, features = ["test-utils"] }
+goose-exec = { workspace = true }
 goose-function = { workspace = true }
-# `fuzz::goose_file` re-seals checksums through a `test-utils` hook.
-goose-io = { workspace = true, features = ["test-utils"] }
+goose-io = { workspace = true }
 goose-ir = { workspace = true }
 goose-sql = { workspace = true }
+goose-test-kit = { workspace = true }
 goose-vector = { workspace = true }
 stacksafe = { workspace = true }
-tempfile = { workspace = true }
 
 [dev-dependencies]
 fastant = { workspace = true }
 goose-ir = { workspace = true, features = ["test-utils"] }
 goose-optimizer = { workspace = true }
 goose-sample = { workspace = true }
-goose-test-utils = { workspace = true, features = ["test-utils"] }
+goose-test-utils = { workspace = true, features = ["fuzz", "test-utils"] }
 insta = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }

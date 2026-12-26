@@ -19,7 +19,7 @@ use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::parse_date32;
-pub use goose_test_utils::fixtures::TestDir;
+pub use goose_test_kit::fixtures::TestDir;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 

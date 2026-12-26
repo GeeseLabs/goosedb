@@ -528,12 +528,56 @@ fn byte_size_parses_si_iec_raw_and_rejects_invalid() {
     assert_eq!(ByteSize(256 << 20).to_string(), "256MiB");
     assert_eq!(ByteSize(0).to_string(), "0B");
 
-    for bad in ["", "-1", "-64MiB", "MiB", "12XB", "99999999999999TiB"] {
+    for bad in [
+        "",
+        "-1",
+        "-64MiB",
+        "MiB",
+        ".5MiB",
+        "12XB",
+        "18446744073709551615.5",
+        "99999999999999TiB",
+    ] {
         assert!(
             ByteSize::from_str(bad).is_err(),
             "expected ByteSize to reject '{bad}'"
         );
     }
+
+    // Serde parity: integers, SI/IEC strings, u64::MAX, and error rejection across JSON & TOML.
+    assert_eq!(
+        serde_json::from_str::<ByteSize>("1048576").unwrap(),
+        ByteSize(1 << 20)
+    );
+    assert_eq!(
+        serde_json::from_str::<ByteSize>("\"2.5 MiB\"").unwrap(),
+        ByteSize(2_621_440)
+    );
+    assert_eq!(
+        serde_json::from_str::<ByteSize>("\"18.446_744_073_709_551_615 EB\"").unwrap(),
+        ByteSize(u64::MAX)
+    );
+    assert_eq!(
+        serde_json::to_string(&ByteSize(1 << 20)).unwrap(),
+        "1048576"
+    );
+    assert!(serde_json::from_str::<ByteSize>("-1").is_err());
+    assert!(serde_json::from_str::<ByteSize>("\"16EiB\"").is_err());
+    #[derive(serde::Deserialize)]
+    struct TomlWrap {
+        size: ByteSize,
+    }
+    assert_eq!(
+        toml::from_str::<TomlWrap>("size = 4096").unwrap().size,
+        ByteSize(4096)
+    );
+    assert_eq!(
+        toml::from_str::<TomlWrap>("size = \"1.5 GiB\"")
+            .unwrap()
+            .size,
+        ByteSize(1536 << 20)
+    );
+    assert!(toml::from_str::<TomlWrap>("size = -5").is_err());
 }
 
 #[test]

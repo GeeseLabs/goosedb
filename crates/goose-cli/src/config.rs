@@ -34,9 +34,9 @@ use crate::cli::ShuffleModeArg;
 use crate::cli::WorkerTransportArg;
 use crate::error::CliError;
 
-/// Human-readable byte capacity backed by `bsize::BSize64`, supporting raw byte integers
-/// and SI (`K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB`) or IEC (`Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`,
-/// `Ti`/`TiB`) suffixes.
+/// Human-readable byte capacity parsed with `goose_ir::parse_byte_size`, supporting raw byte
+/// integers and SI (`K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB`, `P`/`PB`, `E`/`EB`) or IEC
+/// (`Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`, `Ti`/`TiB`, `Pi`/`PiB`, `Ei`/`EiB`) suffixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ByteSize(pub u64);
 
@@ -56,29 +56,13 @@ impl ByteSize {
     }
 }
 
-impl From<bsize::BSize64> for ByteSize {
-    fn from(value: bsize::BSize64) -> Self {
-        Self(value.bytes())
-    }
-}
-
 impl FromStr for ByteSize {
     type Err = CliError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(CliError::invalid_arg("Byte size cannot be empty"));
-        }
-        if trimmed.starts_with('-') {
-            return Err(CliError::invalid_arg(format!(
-                "Invalid byte size '{raw}': negative values are not allowed"
-            )));
-        }
-        trimmed
-            .parse::<bsize::BSize64>()
-            .map(Self::from)
-            .map_err(|err| CliError::invalid_arg(format!("Invalid byte size '{raw}': {err}")))
+        goose_ir::parse_byte_size(raw)
+            .map(Self)
+            .map_err(|err| CliError::invalid_arg(err.to_string()))
     }
 }
 
@@ -119,7 +103,43 @@ impl<'de> Deserialize<'de> for ByteSize {
     where
         D: Deserializer<'de>,
     {
-        bsize::BSize64::deserialize(deserializer).map(Self::from)
+        struct ByteSizeVisitor;
+
+        impl serde::de::Visitor<'_> for ByteSizeVisitor {
+            type Value = ByteSize;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a non-negative byte integer or size string such as '512MiB' or '2GiB'")
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(ByteSize(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                u64::try_from(value)
+                    .map(ByteSize)
+                    .map_err(|_| E::custom("byte size cannot be negative"))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                goose_ir::parse_byte_size(value)
+                    .map(ByteSize)
+                    .map_err(E::custom)
+            }
+        }
+
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_any(ByteSizeVisitor)
+        } else {
+            deserializer.deserialize_u64(ByteSizeVisitor)
+        }
     }
 }
 

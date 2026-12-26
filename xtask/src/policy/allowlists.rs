@@ -496,10 +496,8 @@ pub const SPILL_DATA_POOL_CHARGE_ALLOWLIST: &[(&str, usize)] =
 /// This list is a shrinking ratchet: adding a new dev-dependency cycle fails
 /// `cargo x policy`, and removing an existing cycle fails until its entry is deleted.
 pub const DEV_DEP_CYCLE_ALLOWLIST: &[(&str, &str)] = &[
-    ("goose-dataframe", "goose-test-utils"),
     ("goose-exec", "goose-dataframe"),
     ("goose-exec", "goose-test-utils"),
-    ("goose-io", "goose-test-utils"),
 ];
 
 /// Reviewed call sites per file, `(path, count)`, that may only decrease. Each count is
