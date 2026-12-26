@@ -20,7 +20,9 @@ on:
   workflow_dispatch:
 
 env:
+  # Include panic stacks without capturing a stack for every recoverable error.
   RUST_BACKTRACE: "1"
+  RUST_LIB_BACKTRACE: "0"
 
 permissions:
   contents: read
