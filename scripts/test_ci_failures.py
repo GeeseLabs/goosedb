@@ -110,7 +110,9 @@ class Reports(unittest.TestCase):
         first = "       FAIL [ 0.2s] (   1/5213) goose-io::unit unit::reader\n"
         second = "    TIMEOUT [60.0s] (  32/5213) goose-exec::it join::sample\n"
         log = " Nextest run ID 42\n" + first + "    thread 'unit::reader' panicked at src/a.rs:2:\n    oops\n"
+        log += "        PASS [ 0.1s] (   2/5213) goose-io::unit not_related\n"
         a, b = ci.failures(job, log + second + "Summary\n" + first + second)
+        self.assertNotIn("not_related", a.evidence)
         self.assertEqual((a.area, b.area), ("io", "exec"))
         self.assertIn("oops", a.evidence)
         self.assertIn("TIMEOUT", b.evidence)

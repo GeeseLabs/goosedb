@@ -195,14 +195,14 @@ def diagnostics(job, log):
     # Separate its test blocks so a timeout or process exit also has a name.
     if "Nextest run ID" in log:
         header = re.compile(
-            r"^ *(?:FAIL|TIMEOUT|SIG[A-Z]+|ABORT|EXEC FAIL) +\[[^\n]+?\] +\( *\d+/ *\d+\) +(\S+) +([^\n]+)$",
+            r"^ *(PASS|SKIP|FAIL|TIMEOUT|SIG[A-Z]+|ABORT|EXEC FAIL) +\[[^\n]+?\] +\( *\d+/ *\d+\) +(\S+) +([^\n]+)$",
             re.MULTILINE,
         )
         matches = list(header.finditer(log))
         seen = set()
         for i, match in enumerate(matches):
-            binary, test = match.groups()
-            if (binary, test) in seen:
+            status, binary, test = match.groups()
+            if status in ("PASS", "SKIP") or (binary, test) in seen:
                 continue
             seen.add((binary, test))
             end = matches[i + 1].start() if i + 1 < len(matches) else len(log)
@@ -219,7 +219,7 @@ def diagnostics(job, log):
                 match[0] + "\n" + excerpt(detail),
                 replay(job, log, test),
             )
-        if matches:
+        if seen:
             return
     failed = dict.fromkeys(FAILED.findall(log))
     panics = {}
