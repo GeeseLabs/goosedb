@@ -15,7 +15,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::time::Duration;
 
+use goose_io::http_client as io_http;
+pub use goose_io::http_client::HttpResponse;
 use goose_io::percent;
 use serde::Serialize;
 use serde_json::json;
@@ -26,6 +29,52 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 use crate::ControlError;
+
+pub async fn http_request(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    headers: &[(&str, &str)],
+) -> exn::Result<HttpResponse, ControlError> {
+    io_http::http_request(method, url, body, headers)
+        .await
+        .map_err(ControlError::from_io)
+}
+
+pub(crate) async fn http_request_with_timeout(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    headers: &[(&str, &str)],
+    timeout: Option<Duration>,
+) -> exn::Result<HttpResponse, ControlError> {
+    io_http::http_request_with_timeout(method, url, body, headers, timeout)
+        .await
+        .map_err(ControlError::from_io)
+}
+
+pub async fn http_post_json<T: serde::Serialize>(
+    url: &str,
+    payload: &T,
+) -> exn::Result<HttpResponse, ControlError> {
+    io_http::http_post_json(url, payload)
+        .await
+        .map_err(ControlError::from_io)
+}
+
+pub(crate) fn redacted_auth_scheme(header: Option<&str>) -> &'static str {
+    let Some(raw) = header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "none";
+    };
+    if raw
+        .split_once(' ')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+    {
+        "bearer_redacted"
+    } else {
+        "other_redacted"
+    }
+}
 
 pub(super) const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -354,21 +403,10 @@ pub async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
     if content_len > INITIAL_HTTP_BODY_CAPACITY {
         let auth_header = headers.get("authorization").map(String::as_str);
         if refuses_credential(path.as_str(), auth_header) {
-            let auth_scheme = match auth_header.map(str::trim).filter(|s| !s.is_empty()) {
-                None => "none",
-                Some(raw)
-                    if raw
-                        .split_once(' ')
-                        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer")) =>
-                {
-                    "bearer_redacted"
-                }
-                Some(_) => "other_redacted",
-            };
             return Err(HttpFrameError::Unauthorized {
                 method,
                 path,
-                auth_scheme,
+                auth_scheme: redacted_auth_scheme(auth_header),
             });
         }
     }
@@ -416,9 +454,7 @@ pub async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
 
     Ok(Some(ParsedHttpRequest {
         method,
-
         path,
-
         query,
         headers,
         body,
@@ -559,49 +595,27 @@ impl HttpOut {
                     .map(|(i, _)| i)
                     .chain(std::iter::once(limit_byte))
                     .collect();
-                let mut lo = 1usize;
-                let mut hi = boundaries.len().saturating_sub(1);
-                let mut best = None;
-                while lo <= hi {
-                    let mid_idx = lo + (hi - lo) / 2;
-                    let cut = boundaries[mid_idx];
-                    envelope.message.clear();
-                    envelope.message.push_str(&orig[..cut]);
-                    let candidate = Self::json(status, &json!({ "error": &envelope }));
-                    if candidate.body.len() <= max_bytes {
-                        best = Some(candidate);
-                        lo = mid_idx + 1;
-                    } else if mid_idx == 0 {
-                        break;
-                    } else {
-                        hi = mid_idx - 1;
-                    }
-                }
-                if let Some(fitted) = best {
+                if let Some(fitted) = fit_error_message_to_budget(
+                    status,
+                    &mut envelope,
+                    &orig,
+                    &boundaries,
+                    1,
+                    max_bytes,
+                ) {
                     response = fitted;
                 } else {
                     // Last resort: drop optional `detail` and refit `message` on char boundaries.
                     envelope.detail = None;
-                    let mut lo = 0usize;
-                    let mut hi = boundaries.len().saturating_sub(1);
-                    let mut fitted = None;
-                    while lo <= hi {
-                        let mid_idx = lo + (hi - lo) / 2;
-                        let cut = boundaries[mid_idx];
-                        envelope.message.clear();
-                        envelope.message.push_str(&orig[..cut]);
-                        let candidate = Self::json(status, &json!({ "error": &envelope }));
-                        if candidate.body.len() <= max_bytes {
-                            fitted = Some(candidate);
-                            lo = mid_idx + 1;
-                        } else if mid_idx == 0 {
-                            break;
-                        } else {
-                            hi = mid_idx - 1;
-                        }
-                    }
-                    response = fitted
-                        .unwrap_or_else(|| Self::json(status, &json!({ "error": &envelope })));
+                    response = fit_error_message_to_budget(
+                        status,
+                        &mut envelope,
+                        &orig,
+                        &boundaries,
+                        0,
+                        max_bytes,
+                    )
+                    .unwrap_or_else(|| Self::json(status, &json!({ "error": &envelope })));
                 }
             }
         }
@@ -625,6 +639,35 @@ impl HttpOut {
     pub fn empty(status: u16) -> Self {
         Self::bytes(status, "text/plain; charset=utf-8", Vec::new())
     }
+}
+
+fn fit_error_message_to_budget(
+    status: u16,
+    envelope: &mut crate::error::ErrorEnvelope,
+    orig: &str,
+    boundaries: &[usize],
+    min_idx: usize,
+    max_bytes: usize,
+) -> Option<HttpOut> {
+    let mut lo = min_idx;
+    let mut hi = boundaries.len().saturating_sub(1);
+    let mut best = None;
+    while lo <= hi {
+        let mid_idx = lo + (hi - lo) / 2;
+        let cut = boundaries[mid_idx];
+        envelope.message.clear();
+        envelope.message.push_str(&orig[..cut]);
+        let candidate = HttpOut::json(status, &json!({ "error": &envelope }));
+        if candidate.body.len() <= max_bytes {
+            best = Some(candidate);
+            lo = mid_idx + 1;
+        } else if mid_idx == 0 {
+            break;
+        } else {
+            hi = mid_idx - 1;
+        }
+    }
+    best
 }
 
 pub(crate) fn conflict_reason(err: &ControlError) -> &'static str {
@@ -713,11 +756,7 @@ fn strip_rust_source_paths(text: &str) -> String {
             (!cleaned.is_empty()).then(|| cleaned.to_owned())
         })
         .collect();
-    if lines.is_empty() {
-        String::new()
-    } else {
-        lines.join("\n")
-    }
+    lines.join("\n")
 }
 
 fn sanitize_local_access_message(message: &str) -> Option<&'static str> {
@@ -747,13 +786,19 @@ fn sanitize_local_access_message(message: &str) -> Option<&'static str> {
     Some("Server filesystem permission denied")
 }
 
-pub(crate) fn sanitize_http_error_message(code: goose_ir::ErrorCode, message: &str) -> String {
-    if matches!(
-        code,
-        goose_ir::ErrorCode::Internal
-            | goose_ir::ErrorCode::QuotaExceeded
-            | goose_ir::ErrorCode::Transport
-    ) && let Some(sanitized) = sanitize_local_access_message(message)
+fn sanitize_http_error_text(
+    code: Option<goose_ir::ErrorCode>,
+    fallback_code: &str,
+    message: &str,
+) -> String {
+    if let Some(code) = code
+        && matches!(
+            code,
+            goose_ir::ErrorCode::Internal
+                | goose_ir::ErrorCode::QuotaExceeded
+                | goose_ir::ErrorCode::Transport
+        )
+        && let Some(sanitized) = sanitize_local_access_message(message)
         && (code == goose_ir::ErrorCode::Internal
             || sanitized != "Server filesystem permission denied")
     {
@@ -762,33 +807,25 @@ pub(crate) fn sanitize_http_error_message(code: goose_ir::ErrorCode, message: &s
     let redacted = goose_io::redact_uri_in_text(message);
     let stripped = strip_rust_source_paths(&redacted);
     if stripped.is_empty() {
-        code.as_str().to_owned()
+        fallback_code.to_owned()
     } else {
         stripped
     }
+}
+
+pub(crate) fn sanitize_http_error_message(code: goose_ir::ErrorCode, message: &str) -> String {
+    sanitize_http_error_text(Some(code), code.as_str(), message)
 }
 
 pub(crate) fn sanitize_http_error_detail(
     mut detail: crate::error::ErrorDetailDto,
 ) -> crate::error::ErrorDetailDto {
     for frame in &mut detail.causes {
-        let is_internal = frame.code == goose_ir::ErrorCode::Internal.as_str();
-        let is_storage_code = is_internal
-            || frame.code == goose_ir::ErrorCode::QuotaExceeded.as_str()
-            || frame.code == goose_ir::ErrorCode::Transport.as_str();
-        if is_storage_code
-            && let Some(sanitized) = sanitize_local_access_message(&frame.message)
-            && (is_internal || sanitized != "Server filesystem permission denied")
-        {
-            frame.message = sanitized.to_owned();
-        } else {
-            let stripped = strip_rust_source_paths(&frame.message);
-            frame.message = if stripped.is_empty() {
-                frame.code.clone()
-            } else {
-                stripped
-            };
-        }
+        frame.message = sanitize_http_error_text(
+            goose_ir::ErrorCode::from_str_name(&frame.code),
+            &frame.code,
+            &frame.message,
+        );
     }
     detail
 }
@@ -861,7 +898,7 @@ fn reason_phrase(status: u16) -> &'static str {
 }
 
 async fn write_part(stream: &mut TcpStream, bytes: &[u8]) -> exn::Result<(), ControlError> {
-    tokio::time::timeout(super::http_server::HTTP_IO_TIMEOUT, stream.write_all(bytes))
+    super::http_server::http_timeout(stream.write_all(bytes))
         .await
         .map_err(|_| ControlError::transport("HTTP response write timed out"))?
         .map_err(|e| ControlError::transport(format!("HTTP response write: {e}")).into())

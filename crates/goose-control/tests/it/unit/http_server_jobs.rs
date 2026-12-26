@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::io::Write;
 
+use goose_control::ControlPlane;
 use goose_control::http_protocol::HttpOut;
+use goose_control::http_protocol::ParsedHttpRequest;
 use goose_control::http_server::jobs::*;
+use goose_control::http_server::route_request_for_test;
 use tokio::io::AsyncReadExt;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -44,4 +48,26 @@ async fn a_panicking_result_encoder_never_terminates_the_body() {
         assert!(text.contains("partial,"), "{text}");
         assert_eq!(text.ends_with("0\r\n\r\n"), !panics, "{text}");
     }
+}
+
+#[tokio::test]
+async fn jobs_list_emits_listing_scope_directly_in_json_payload() {
+    let control = ControlPlane::new(Default::default());
+    let req = ParsedHttpRequest {
+        method: "GET".into(),
+        path: "/api/v1/jobs".into(),
+        query: HashMap::new(),
+        headers: HashMap::from([("host".into(), "127.0.0.1:8080".into())]),
+        body: Vec::new(),
+        keep_alive: false,
+        http_11: true,
+    };
+    let resp = route_request_for_test(req, ([127, 0, 0, 1], 8080).into(), &control).await;
+    assert_eq!(resp.status, 200);
+    let payload: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(payload["listing_scope"], "memory");
+    assert_eq!(payload["total_count"], 0);
+    assert_eq!(payload["returned_count"], 0);
+    assert_eq!(payload["truncated"], false);
+    assert_eq!(payload["jobs"].as_array().unwrap().len(), 0);
 }

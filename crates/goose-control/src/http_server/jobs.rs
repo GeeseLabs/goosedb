@@ -502,11 +502,20 @@ pub(super) async fn route(
                     .map(|j| control.jobs.live_record(j))
                     .collect();
                 let next_cursor = jobs.last().filter(|_| more).map(|j| &j.job_id);
+                let listing_scope = if control.jobs.state_id().is_some() {
+                    "hot_cache"
+                } else {
+                    "memory"
+                };
                 HttpOut::json(
                     200,
                     &json!({
-                        "total_count": total, "returned_count": jobs.len(), "truncated": more,
-                        "next_cursor": next_cursor, "jobs": jobs,
+                        "total_count": total,
+                        "returned_count": jobs.len(),
+                        "truncated": more,
+                        "next_cursor": next_cursor,
+                        "jobs": jobs,
+                        "listing_scope": listing_scope,
                     }),
                 )
             }

@@ -787,3 +787,103 @@ async fn idle_clients_leave_room_for_worker_bootstrap_and_channel() {
     shutdown.request_shutdown();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn internal_worker_auth_enforces_identical_guards_for_http_and_ws_upgrade() {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    async fn raw_get(addr: std::net::SocketAddr, path: &str, host: &str, extra: &str) -> String {
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let conn = if extra.contains("Connection:") {
+            ""
+        } else {
+            "Connection: close\r\n"
+        };
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{conn}{extra}\r\n");
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(sock.read_u8().await.unwrap());
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    let ws_headers = concat!(
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n",
+        "Sec-WebSocket-Version: 13\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+    );
+
+    // 1. Unauthenticated serve mode: both HTTP & WS reject mismatched Host and Origin headers.
+    let open_server = HttpControlServer::bind("127.0.0.1:0", ControlPlane::new(Default::default()))
+        .await
+        .unwrap();
+    let open_addr = open_server.local_addr();
+    let (shutdown, guard) = asyncband::shutdown::new();
+    let task = tokio::spawn(open_server.serve(guard.watch()));
+    for (path, extra) in [
+        ("/api/v1/internal/worker/bootstrap", ""),
+        ("/api/v1/internal/worker/channel", ws_headers),
+    ] {
+        let bad_host = raw_get(open_addr, path, "evil.example:80", extra).await;
+        assert!(bad_host.starts_with("HTTP/1.1 403"), "{path}: {bad_host}");
+        let with_origin = raw_get(
+            open_addr,
+            path,
+            &open_addr.to_string(),
+            &format!("{extra}Origin: http://{open_addr}\r\n"),
+        )
+        .await;
+        assert!(
+            with_origin.starts_with("HTTP/1.1 403"),
+            "{path}: {with_origin}"
+        );
+    }
+    shutdown.request_shutdown();
+    task.await.unwrap().unwrap();
+
+    // 2. Cluster-auth serve mode: both HTTP & WS require valid cluster bearer token.
+    let auth_ctrl = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(goose_control::MemoryJobStore::new(4)),
+            goose_control::JobOptions {
+                cluster_auth: goose_control::BearerToken::new("cluster-secret".into())
+                    .unwrap()
+                    .into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let auth_server = HttpControlServer::bind("127.0.0.1:0", auth_ctrl)
+        .await
+        .unwrap();
+    let auth_addr = auth_server.local_addr();
+    let (shutdown, guard) = asyncband::shutdown::new();
+    let task = tokio::spawn(auth_server.serve(guard.watch()));
+    for (path, extra, ok_prefix) in [
+        ("/api/v1/internal/worker/bootstrap", "", "HTTP/1.1 200"),
+        (
+            "/api/v1/internal/worker/channel",
+            ws_headers,
+            "HTTP/1.1 101",
+        ),
+    ] {
+        let unauth = raw_get(auth_addr, path, &auth_addr.to_string(), extra).await;
+        assert!(unauth.starts_with("HTTP/1.1 401"), "{path}: {unauth}");
+        assert!(
+            unauth.contains("WWW-Authenticate: Bearer"),
+            "{path}: {unauth}"
+        );
+        let authed = raw_get(
+            auth_addr,
+            path,
+            &auth_addr.to_string(),
+            &format!("{extra}Authorization: Bearer cluster-secret\r\n"),
+        )
+        .await;
+        assert!(authed.starts_with(ok_prefix), "{path}: {authed}");
+    }
+    shutdown.request_shutdown();
+    task.await.unwrap().unwrap();
+}
