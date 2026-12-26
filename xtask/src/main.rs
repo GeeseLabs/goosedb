@@ -75,6 +75,7 @@ fn lint(fix: bool) -> Result<(), String> {
 // standalone storage, protocol and execution matrices exercise integration.
 fn external_test_layer(name: &str) -> &'static str {
     match name {
+        "unit" => "unit",
         "it"
         | "asof_join"
         | "bench_suite_tests"
@@ -118,8 +119,8 @@ fn test_layer(layer: &str, args: &[&str]) -> Result<(), String> {
             _ => {}
         }
     }
-    if layer != "unit" && targets.is_empty() {
-        return Err(format!("No {layer} test targets found"));
+    if !targets.iter().any(|[flag, _]| *flag == "--test") {
+        return Err(format!("No external {layer} test targets found"));
     }
     cmd.extend(targets.into_iter().flatten());
     cmd.extend_from_slice(args);
@@ -201,6 +202,22 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn external_harnesses_belong_to_one_layer() {
+        for (target, expected) in [
+            ("unit", "unit"),
+            ("it", "integration"),
+            ("bench_suite_tests", "integration"),
+            ("behavior", "behavior"),
+            ("custom_contract", "behavior"),
+        ] {
+            assert_eq!(super::external_test_layer(target), expected, "{target}");
         }
     }
 }

@@ -29,12 +29,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - name: Check distributed layout properties
+        shell: bash
         env:
           PROPTEST_CASES: 10000
         run: |
           export PROPTEST_RNG_SEED=$(python3 -c 'import secrets; print(secrets.randbits(64))')
-          echo "Replay locally with PROPTEST_CASES=$PROPTEST_CASES PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED cargo test --locked --release -p goose-exec --lib layout_property"
-          cargo test --locked --release -p goose-exec --lib layout_property
+          args=(--locked --release -p goose-exec --test unit layout_property)
+          cargo test "${args[@]}" -- --list | grep ': test$'
+          echo "Replay locally with PROPTEST_CASES=$PROPTEST_CASES PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED cargo test ${args[*]}"
+          cargo test "${args[@]}"
       - name: Keep minimized regressions
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
