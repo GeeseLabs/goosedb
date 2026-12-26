@@ -104,7 +104,11 @@ impl ShuffleAttemptWriter {
         }
         let wire_len = u32::try_from(bytes.len())
             .map_err(|_| DistributedError::internal("Encoded shuffle chunk exceeds 4 GiB limit"))?;
-        let has_drain_tier = self.spill.is_some() || self.attempt.overflow_store.is_some();
+        let has_drain_tier = if self.attempt.consume_once {
+            self.spill.is_some()
+        } else {
+            self.spill.is_some() || self.attempt.overflow_store.is_some()
+        };
         let force_spill = self.store.force_spill && has_drain_tier;
         let cap = bytes.capacity();
         let mut mem_err = None;
@@ -157,18 +161,32 @@ impl ShuffleAttemptWriter {
                     }
                     Err(err) => {
                         drop(reservation);
-                        if self.attempt.consume_once
-                            && !has_drain_tier
-                            && cap <= self.store.pool.limit_bytes()
-                        {
-                            let mut guard = self.store.space_mu.lock();
-                            self.attempt.check_open()?;
-                            let wait = QueryDeadline::current().cap(Duration::from_millis(5));
-                            if wait.is_zero() {
-                                return Err(DistributedError::cancelled("Query deadline expired"));
+                        if self.attempt.consume_once {
+                            if has_drain_tier {
+                                match self.write_direct_chunk(p_idx, wire_len, Arc::clone(&bytes)) {
+                                    Ok(outcome) => return Ok(outcome),
+                                    Err(spill_err)
+                                        if cap <= self.store.pool.limit_bytes()
+                                            && !matches!(
+                                                spill_err.code,
+                                                goose_ir::ErrorCode::Cancelled
+                                                    | goose_ir::ErrorCode::Timeout
+                                            ) => {}
+                                    Err(spill_err) => return Err(spill_err),
+                                }
                             }
-                            self.store.space_cv.wait_for(&mut guard, wait);
-                            continue;
+                            if cap <= self.store.pool.limit_bytes() {
+                                let mut guard = self.store.space_mu.lock();
+                                self.attempt.check_open()?;
+                                let wait = QueryDeadline::current().cap(Duration::from_millis(5));
+                                if wait.is_zero() {
+                                    return Err(DistributedError::cancelled(
+                                        "Query deadline expired",
+                                    ));
+                                }
+                                self.store.space_cv.wait_for(&mut guard, wait);
+                                continue;
+                            }
                         }
                         if !self.attempt.consume_once && has_drain_tier {
                             let dispatched = self.try_dispatch_drains(cap);
@@ -222,7 +240,7 @@ impl ShuffleAttemptWriter {
     ) -> Result<SpillWriteOutcome, DistributedError> {
         let block_bytes = bytes.len().max(1);
         let has_local = self.spill.is_some();
-        let has_s3 = self.attempt.overflow_store.is_some();
+        let has_s3 = !self.attempt.consume_once && self.attempt.overflow_store.is_some();
         let mut slot_guard = loop {
             self.attempt.check_open()?;
             let over_80 = self.is_local_disk_over_80pct();
@@ -254,6 +272,59 @@ impl ShuffleAttemptWriter {
 
         if slot_guard.route() == DrainRoute::Local {
             let spill = self.spill.as_ref().expect("local spill present");
+            if self.attempt.consume_once {
+                let write_res =
+                    (|| -> Result<(Arc<dyn SpillFileReader>, u64), DistributedError> {
+                        self.attempt.check_open()?;
+                        let mut writer = spill
+                            .create_spill_file("exchange")
+                            .map_err(|e| DistributedError::from_io_value(&e))?;
+                        let written = writer
+                            .write_wire_chunk(&bytes)
+                            .map_err(|e| DistributedError::from_io_value(&e))?;
+                        let reader: Arc<dyn SpillFileReader> = Arc::from(
+                            writer
+                                .finish()
+                                .map_err(|e| DistributedError::from_io_value(&e))?,
+                        );
+                        Ok((reader, written))
+                    })();
+                match write_res {
+                    Ok((reader, spilled_bytes)) => {
+                        slot_guard.complete_ok(spilled_bytes);
+                        let mut part = self.attempt.partitions[p_idx].lock();
+                        self.attempt.check_open()?;
+                        let prev_readable = part.readable_bytes;
+                        part.push_chunk(
+                            wire_len,
+                            ChunkLoc::Spilled {
+                                reader,
+                                chunk_idx: 0,
+                            },
+                        );
+                        let advanced = part.readable_bytes > prev_readable;
+                        drop(part);
+                        if advanced {
+                            self.attempt.notify_waiters();
+                        }
+                        return Ok(SpillWriteOutcome {
+                            spilled_bytes,
+                            created_file: true,
+                        });
+                    }
+                    Err(local_err) => {
+                        if matches!(
+                            local_err.code,
+                            goose_ir::ErrorCode::Cancelled | goose_ir::ErrorCode::Timeout
+                        ) {
+                            slot_guard.complete_aborted();
+                        } else {
+                            slot_guard.complete_local_disk_error();
+                        }
+                        return Err(local_err);
+                    }
+                }
+            }
             let shard_idx = p_idx % self.shards.len();
             let write_res = (|| -> Result<(usize, u64, bool), DistributedError> {
                 let mut shard = self.shards[shard_idx].lock();
@@ -317,13 +388,10 @@ impl ShuffleAttemptWriter {
             .overflow_store
             .as_ref()
             .expect("s3 overflow store present");
-        let (byte_offset, chunk_idx) = {
+        let byte_offset = {
             let mut part = self.attempt.partitions[p_idx].lock();
             self.attempt.check_open()?;
-            let idx = part.chunks.len();
-            let offset = part.push_chunk(wire_len, ChunkLoc::Draining);
-            part.pending_spill_count += 1;
-            (offset, idx)
+            part.push_chunk(wire_len, ChunkLoc::Draining)
         };
         let payload = ChunkPayload::from_arc_vec(bytes);
         let upload_res = self.upload_remote_block(
@@ -336,17 +404,43 @@ impl ShuffleAttemptWriter {
         match upload_res {
             Ok(ext) => {
                 slot_guard.complete_ok(u64::from(ext.wire_len));
+                self.attempt.remote_extents.lock().push(ext);
                 let mut part = self.attempt.partitions[p_idx].lock();
-                if let Some(c) = part.chunks.get_mut(chunk_idx) {
+                if let Ok(c_idx) = part
+                    .chunks
+                    .binary_search_by_key(&byte_offset, |c| c.byte_offset)
+                    && let Some(c) = part.chunks.get_mut(c_idx)
+                    && matches!(c.loc, ChunkLoc::Draining)
+                {
                     c.loc = ChunkLoc::RemoteOverflow;
                     part.pending_spill_count = part.pending_spill_count.saturating_sub(1);
                 }
+                let advanced = part.refresh_readable();
                 drop(part);
-                self.attempt.remote_extents.lock().push(ext);
+                if advanced {
+                    self.attempt.notify_waiters();
+                }
                 Ok(SpillWriteOutcome::default())
             }
             Err(err) => {
                 slot_guard.complete_aborted();
+                let mut part = self.attempt.partitions[p_idx].lock();
+                if let Ok(c_idx) = part
+                    .chunks
+                    .binary_search_by_key(&byte_offset, |c| c.byte_offset)
+                    && matches!(part.chunks[c_idx].loc, ChunkLoc::Draining)
+                {
+                    part.pending_spill_count = part.pending_spill_count.saturating_sub(1);
+                    if c_idx + 1 == part.chunks.len() {
+                        part.chunks.pop_back();
+                        part.total_bytes = byte_offset;
+                    }
+                }
+                let advanced = part.refresh_readable();
+                drop(part);
+                if advanced {
+                    self.attempt.notify_waiters();
+                }
                 Err(err)
             }
         }
@@ -468,8 +562,8 @@ impl ShuffleAttemptWriter {
                 let start_offset = part.chunks[first_hot].byte_offset;
                 let last = &part.chunks[end - 1];
                 let end_offset = last.byte_offset.saturating_add(u64::from(last.byte_len));
-                let mut items: Vec<(usize, u64, ChunkLoc)> = Vec::with_capacity(end - first_hot);
-                for (c_idx, chunk) in part.chunks.iter_mut().enumerate().take(end).skip(first_hot) {
+                let mut items: Vec<(u64, ChunkLoc)> = Vec::with_capacity(end - first_hot);
+                for chunk in part.chunks.iter_mut().take(end).skip(first_hot) {
                     let prev = std::mem::replace(&mut chunk.loc, ChunkLoc::Draining);
                     match &prev {
                         ChunkLoc::HotWire { hot_guard, .. }
@@ -478,7 +572,7 @@ impl ShuffleAttemptWriter {
                         }
                         _ => {}
                     }
-                    items.push((c_idx, chunk.byte_offset, prev));
+                    items.push((chunk.byte_offset, prev));
                 }
                 part.hot_bytes = part.hot_bytes.saturating_sub(block_mem);
                 part.pending_spill_count += items.len();
@@ -508,25 +602,41 @@ impl ShuffleAttemptWriter {
                 let _host = host_ctx.enter();
                 let _tenant = tenant.enter();
                 let _deadline = deadline.enter();
+                let _interrupt =
+                    goose_vector::io_scheduler::InterruptScope::enter(&[&attempt.cancelled]);
+
+                let release_pending_on_error = |offsets: &[u64]| {
+                    let mut part = attempt.partitions[p_idx].lock();
+                    for &offset in offsets {
+                        if let Ok(c_idx) =
+                            part.chunks.binary_search_by_key(&offset, |c| c.byte_offset)
+                            && matches!(part.chunks[c_idx].loc, ChunkLoc::Draining)
+                        {
+                            part.pending_spill_count = part.pending_spill_count.saturating_sub(1);
+                        }
+                    }
+                    part.refresh_readable();
+                };
 
                 // Materialize any `HotLocal` row batches into wire payloads before writing.
-                let mut wire_items: Vec<(usize, u64, ChunkPayload)> =
-                    Vec::with_capacity(items.len());
-                for (c_idx, offset, loc) in items {
+                let all_offsets: Vec<u64> = items.iter().map(|&(offset, _)| offset).collect();
+                let mut wire_items: Vec<(u64, ChunkPayload)> = Vec::with_capacity(items.len());
+                for (offset, loc) in items {
                     match loc {
                         ChunkLoc::HotWire { payload, .. } => {
-                            wire_items.push((c_idx, offset, payload));
+                            wire_items.push((offset, payload));
                         }
                         ChunkLoc::HotLocal { batch, wire, .. } => {
                             let payload = match encode_hot_local_payload(&batch, &wire) {
                                 Ok(payload) => payload,
                                 Err(dist_err) => {
                                     slot_guard.complete_aborted();
+                                    release_pending_on_error(&all_offsets);
                                     attempt.record_drain_error(dist_err);
                                     return;
                                 }
                             };
-                            wire_items.push((c_idx, offset, payload));
+                            wire_items.push((offset, payload));
                         }
                         _ => {}
                     }
@@ -543,7 +653,7 @@ impl ShuffleAttemptWriter {
                                 .create_spill_file("exchange")
                                 .map_err(|e| DistributedError::from_io_value(&e))?;
                             let mut written = 0u64;
-                            for (_, _, payload) in &wire_items {
+                            for (_, payload) in &wire_items {
                                 attempt.check_open()?;
                                 written = written.saturating_add(
                                     writer
@@ -560,18 +670,26 @@ impl ShuffleAttemptWriter {
                         })();
                     match local_res {
                         Ok((reader, written)) => {
-                            {
+                            let advanced = {
                                 let mut part = attempt.partitions[p_idx].lock();
-                                for (local_idx, &(c_idx, _, _)) in wire_items.iter().enumerate() {
-                                    if let Some(slot) = part.chunks.get_mut(c_idx) {
+                                for (local_idx, &(offset, _)) in wire_items.iter().enumerate() {
+                                    if let Ok(c_idx) =
+                                        part.chunks.binary_search_by_key(&offset, |c| c.byte_offset)
+                                        && let Some(slot) = part.chunks.get_mut(c_idx)
+                                        && matches!(slot.loc, ChunkLoc::Draining)
+                                    {
                                         slot.loc = ChunkLoc::Spilled {
                                             reader: Arc::clone(&reader),
                                             chunk_idx: local_idx,
                                         };
+                                        part.pending_spill_count =
+                                            part.pending_spill_count.saturating_sub(1);
                                     }
                                 }
-                                part.pending_spill_count =
-                                    part.pending_spill_count.saturating_sub(wire_items.len());
+                                part.refresh_readable()
+                            };
+                            if advanced {
+                                attempt.notify_waiters();
                             }
                             attempt
                                 .async_spilled_bytes
@@ -588,12 +706,14 @@ impl ShuffleAttemptWriter {
                             ) {
                                 drop(wire_items);
                                 slot_guard.complete_aborted();
+                                release_pending_on_error(&all_offsets);
                                 attempt.record_drain_error(local_err);
                                 return;
                             }
                             slot_guard.complete_local_disk_error();
                             if attempt.overflow_store.is_none() {
                                 drop(wire_items);
+                                release_pending_on_error(&all_offsets);
                                 attempt.record_drain_error(local_err);
                                 return;
                             }
@@ -604,6 +724,7 @@ impl ShuffleAttemptWriter {
                                 Ok(guard) => guard,
                                 Err(err) => {
                                     drop(wire_items);
+                                    release_pending_on_error(&all_offsets);
                                     attempt.record_drain_error(err);
                                     return;
                                 }
@@ -618,10 +739,6 @@ impl ShuffleAttemptWriter {
                         let s3_store = attempt.overflow_store.as_ref().ok_or_else(|| {
                             DistributedError::internal("Missing object store for S3 overflow drain")
                         })?;
-                        let chunks_for_encode: Vec<(u64, ChunkPayload)> = wire_items
-                            .iter()
-                            .map(|(_, off, p)| (*off, p.clone()))
-                            .collect();
                         upload_remote_block_to_store(
                             s3_store.as_ref(),
                             attempt.job_id,
@@ -629,28 +746,37 @@ impl ShuffleAttemptWriter {
                             p_idx as u16,
                             start_offset,
                             end_offset,
-                            &chunks_for_encode,
+                            &wire_items,
                         )
                     })();
                     match s3_res {
                         Ok(ext) => {
-                            {
+                            attempt.remote_extents.lock().push(ext);
+                            let advanced = {
                                 let mut part = attempt.partitions[p_idx].lock();
-                                for &(c_idx, _, _) in &wire_items {
-                                    if let Some(slot) = part.chunks.get_mut(c_idx) {
+                                for &(offset, _) in &wire_items {
+                                    if let Ok(c_idx) =
+                                        part.chunks.binary_search_by_key(&offset, |c| c.byte_offset)
+                                        && let Some(slot) = part.chunks.get_mut(c_idx)
+                                        && matches!(slot.loc, ChunkLoc::Draining)
+                                    {
                                         slot.loc = ChunkLoc::RemoteOverflow;
+                                        part.pending_spill_count =
+                                            part.pending_spill_count.saturating_sub(1);
                                     }
                                 }
-                                part.pending_spill_count =
-                                    part.pending_spill_count.saturating_sub(wire_items.len());
+                                part.refresh_readable()
+                            };
+                            if advanced {
+                                attempt.notify_waiters();
                             }
-                            attempt.remote_extents.lock().push(ext);
                             drop(wire_items);
                             slot_guard.complete_ok(u64::from(ext.wire_len));
                         }
                         Err(err) => {
                             drop(wire_items);
                             slot_guard.complete_aborted();
+                            release_pending_on_error(&all_offsets);
                             attempt.record_drain_error(err);
                         }
                     }
@@ -691,8 +817,12 @@ impl ShuffleAttemptWriter {
                 self.attempt.num_partitions
             )));
         }
-        if self.store.force_spill && (self.spill.is_some() || self.attempt.overflow_store.is_some())
-        {
+        let has_drain_tier = if self.attempt.consume_once {
+            self.spill.is_some()
+        } else {
+            self.spill.is_some() || self.attempt.overflow_store.is_some()
+        };
+        if self.store.force_spill && has_drain_tier {
             return Ok(false);
         }
         if self.store.reservoir.is_draining() {
@@ -746,7 +876,6 @@ impl ShuffleAttemptWriter {
         if advanced {
             self.attempt.notify_waiters();
         }
-        let has_drain_tier = self.spill.is_some() || self.attempt.overflow_store.is_some();
         if !self.attempt.consume_once && has_drain_tier && self.store.reservoir.is_draining() {
             self.try_dispatch_drains(0);
         }

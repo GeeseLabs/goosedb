@@ -187,3 +187,146 @@ fn writer_growth_does_not_prevent_retrying_a_frame_or_other_victims() {
             .contains("stalled attempts")
     );
 }
+
+#[test]
+fn fused_agg_driver_poisons_on_mid_spill_eviction_failure_without_silent_group_loss() {
+    use goose_exec::MemoryPool;
+    use goose_exec::metrics::OperatorMetrics;
+    use goose_exec::test_utils::ext::MemoryPoolTestExt;
+    use goose_exec::test_utils::operators::hash_agg::HashAggExec;
+    use goose_exec::test_utils::operators::hash_agg::HashAggMode;
+    use goose_exec::test_utils::operators::hash_agg::spill::AggSpillCoordinator;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_ir::col;
+    use goose_vector::IoError;
+    use goose_vector::RowVector;
+    use goose_vector::SpillFileReader;
+    use goose_vector::SpillFileWriter;
+    use goose_vector::SpillRuntime;
+    use goose_vector::Vector;
+
+    struct FailingSpillWriter;
+    impl SpillFileWriter for FailingSpillWriter {
+        fn retained_bytes(&self) -> usize {
+            0
+        }
+        fn write_batch(&mut self, _batch: &RowVector) -> exn::Result<u64, IoError> {
+            exn::bail!(IoError::internal("disk full during fused agg eviction"))
+        }
+        fn finish(self: Box<Self>) -> exn::Result<Box<dyn SpillFileReader>, IoError> {
+            exn::bail!(IoError::internal("disk full during fused agg eviction"))
+        }
+    }
+
+    struct FailingSpillRuntime;
+    impl SpillRuntime for FailingSpillRuntime {
+        fn create_spill_file(&self, _tag: &str) -> exn::Result<Box<dyn SpillFileWriter>, IoError> {
+            Ok(Box::new(FailingSpillWriter))
+        }
+        fn bytes_spilled(&self) -> u64 {
+            0
+        }
+        fn files_created(&self) -> u64 {
+            0
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("cnt", DataType::Int64, false),
+    ]));
+    let agg = Arc::new(
+        HashAggExec::new(
+            vec![col("k")],
+            &[goose_ir::count_star()],
+            &schema,
+            HashAggMode::Single,
+            out_schema,
+            1,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap(),
+    );
+
+    let make_batch = |start: i64, rows: usize| {
+        let vals: Vec<_> = (start..start + rows as i64)
+            .map(ScalarValue::Int64)
+            .collect();
+        let col = Vector::from_scalars(&DataType::Int64, &vals).unwrap();
+        RowVector::new_with_rows(Arc::clone(&schema), vec![col], rows).unwrap()
+    };
+
+    let pool = MemoryPool::new(512 * 1024);
+    let runtime: Arc<dyn SpillRuntime> = Arc::new(FailingSpillRuntime);
+    let spill = Arc::new(AggSpillCoordinator::new(
+        Arc::clone(&agg),
+        runtime,
+        64,
+        Some(&pool),
+        1,
+    ));
+    let mut sink = agg
+        .fused_sink_with_spill(&schema, Some(spill), Arc::clone(&pool))
+        .expect("fusible grouped count");
+
+    // Driver A accumulates 128 distinct groups in `DriverStateKind::Primitive`.
+    sink.ingest(make_batch(0, 128), None).unwrap();
+
+    // Thread B triggers `SpillArbiter` eviction on Driver A's `Mutex<FusedAggDriver>`, failing
+    // mid-spill after `Primitive(inner)` was taken.
+    let evict_err = pool
+        .spill_arbiter_ref()
+        .retry(denied, || Ok(()))
+        .unwrap_err();
+    assert!(
+        evict_err
+            .to_string()
+            .contains("disk full during fused agg eviction"),
+        "unexpected eviction error: {evict_err}"
+    );
+
+    // Subsequent arbiter passes must see 0 reclaimable bytes on the poisoned driver (returning the
+    // caller's `denied` admission error directly rather than re-entering the broken spill).
+    let second_arbiter_err = pool
+        .spill_arbiter_ref()
+        .retry(denied, || Ok(()))
+        .unwrap_err();
+    assert!(
+        second_arbiter_err
+            .to_string()
+            .contains("blocked frame admission"),
+        "poisoned driver must report 0 reclaimable bytes: {second_arbiter_err}"
+    );
+
+    // Every entry point on Driver A (`ingest`, `flush_memory`, `finish`) must return the latched
+    // spill error rather than silently succeeding with missing groups.
+    let ingest_err = sink.ingest(make_batch(1000, 8), None).unwrap_err();
+    assert!(
+        ingest_err
+            .to_string()
+            .contains("disk full during fused agg eviction"),
+        "poisoned ingest must fail: {ingest_err}"
+    );
+    let flush_err = sink.flush_memory().unwrap_err();
+    assert!(
+        flush_err
+            .to_string()
+            .contains("disk full during fused agg eviction"),
+        "poisoned flush_memory must fail: {flush_err}"
+    );
+    let finish_err = match sink.finish() {
+        Ok(_) => panic!("poisoned FusedAggSink::finish must not succeed with lost groups"),
+        Err(err) => err,
+    };
+    assert!(
+        finish_err
+            .to_string()
+            .contains("disk full during fused agg eviction"),
+        "poisoned finish must return latched spill error: {finish_err}"
+    );
+    assert_eq!(pool.reserved_bytes(), 0);
+}

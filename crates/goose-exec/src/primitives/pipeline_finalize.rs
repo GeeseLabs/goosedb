@@ -70,8 +70,17 @@ impl HashAggExec {
         input: &Schema,
         pool: Arc<MemoryPool>,
     ) -> Option<FusedAggSink> {
+        self.fused_sink_with_spill(input, None, pool)
+    }
+
+    pub fn fused_sink_with_spill(
+        self: &Arc<Self>,
+        input: &Schema,
+        spill: Option<Arc<AggSpillCoordinator>>,
+        pool: Arc<MemoryPool>,
+    ) -> Option<FusedAggSink> {
         let plan = FusedAggPlan::try_compile(self, input, &[], 1)?;
-        Some(FusedAggSink::new(plan, None, Some(pool)))
+        Some(FusedAggSink::new(plan, spill, Some(pool)))
     }
 
     /// Aggregates each element of `inputs` in a driver of its own and merges the drivers.
@@ -144,9 +153,10 @@ impl FusedAggSink {
     pub fn flush_memory(&mut self) -> exn::Result<(), ExecError> {
         match self {
             Self::Failed(err) => Err(err.clone().into()),
-            Self::Local(_) => Ok(()),
+            Self::Local(d) => d.check_poison(),
             Self::Spillable(d, _) => {
                 let mut driver = d.lock();
+                driver.check_poison()?;
                 if matches!(&driver.state, DriverStateKind::Primitive(inner) if inner.mode.has_groups())
                 {
                     driver.transition_to_fallback()?;
@@ -172,6 +182,7 @@ impl FusedAggSink {
                     .into_inner()
             }
         };
+        driver.check_poison()?;
         match driver.state {
             DriverStateKind::Primitive(inner) => {
                 Ok(FusedDriverOutcome::Primitive(inner, driver.reservation))

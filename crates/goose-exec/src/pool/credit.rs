@@ -273,6 +273,17 @@ pub fn run<T: Send>(
     let deadline = goose_vector::QueryDeadline::current();
     let scan = goose_vector::ScanByteBudget::current();
     let aborted = AtomicBool::new(false);
+    struct AbortOnUnwind<'a> {
+        aborted: &'a AtomicBool,
+        armed: bool,
+    }
+    impl Drop for AbortOnUnwind<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.aborted.store(true, Ordering::Release);
+            }
+        }
+    }
     std::thread::scope(|scope| {
         let first_error = Mutex::new(None);
         let results: Vec<_> = (0..count).map(|_| Mutex::new(None)).collect();
@@ -286,106 +297,129 @@ pub fn run<T: Send>(
         // Start the stack only after its first fair CPU admission. Queued
         // drivers have neither an operating-system thread nor a pending frame.
         let init = |driver| {
-            if aborted.load(Ordering::Acquire) {
-                return Err(ExecError::cancelled(
-                    "Shuffle driver retired after a sibling failed",
-                ));
-            }
-            let (grant, grants) = channel();
-            let (events, event) = channel();
-            let (host, tenant, scan, pool, work) = (
-                host.clone(),
-                tenant.clone(),
-                scan.clone(),
-                pool.clone(),
-                &work,
-            );
-            let branch = &branch;
-            let handle = std::thread::Builder::new()
-                .name("goose-shuffle-driver".into())
-                .spawn_scoped(scope, move || {
-                    // The driver's scopes close before it reports, so nothing of this
-                    // stack runs once the scheduler resumes.
-                    let (continuation, result) = {
-                        let _node =
-                            MorselThreadPool::enter_worker(pool.worker_node.then(|| pool.clone()));
-                        let _host = host.enter();
-                        let _tenant = tenant.enter();
-                        let _deadline = deadline.replace();
-                        let _scan = scan.enter();
-                        let continuation = Rc::new(Continuation {
-                            grants,
-                            events,
-                            pool,
-                            start: Cell::new(fastant::Instant::ZERO),
-                            nested_start: Cell::new(0),
-                            cpu: Cell::new(None),
-                            quantum: RefCell::new(None),
-                        });
-                        if !continuation.resume() {
-                            return Err(ExecError::cancelled(
-                                "Shuffle driver stopped before admission",
-                            )
-                            .into());
-                        }
-                        if driver == 0
-                            && let (Some(start), Some(now)) = (detach_ns, branch.now_ns())
-                        {
-                            branch.add_wait(
-                                goose_ir::task_path::Wait::PoolQueue,
-                                now.saturating_sub(start),
+            let mut unwind_guard = AbortOnUnwind {
+                aborted: &aborted,
+                armed: true,
+            };
+            let res = 'init: {
+                if aborted.load(Ordering::Acquire) {
+                    break 'init Err(ExecError::cancelled(
+                        "Shuffle driver retired after a sibling failed",
+                    ));
+                }
+                let (grant, grants) = channel();
+                let (events, event) = channel();
+                let (host, tenant, scan, pool, work) = (
+                    host.clone(),
+                    tenant.clone(),
+                    scan.clone(),
+                    pool.clone(),
+                    &work,
+                );
+                let branch = &branch;
+                let handle = match std::thread::Builder::new()
+                    .name("goose-shuffle-driver".into())
+                    .spawn_scoped(scope, move || {
+                        // The driver's scopes close before it reports, so nothing of this
+                        // stack runs once the scheduler resumes.
+                        let (continuation, result) = {
+                            let _node = MorselThreadPool::enter_worker(
+                                pool.worker_node.then(|| pool.clone()),
                             );
-                        }
-                        CURRENT.set(Some(continuation.clone()));
-                        let result = with_driver(
-                            &continuation.pool.state,
-                            &tenant,
-                            pipeline,
-                            driver,
-                            || branch.run(driver, || work(driver)),
-                        );
-                        if result.is_ok() {
-                            branch.completed(driver);
-                        }
-                        CURRENT.set(None);
-                        (continuation, result)
-                    };
-                    continuation.report(Event::Done);
-                    result
+                            let _host = host.enter();
+                            let _tenant = tenant.enter();
+                            let _deadline = deadline.replace();
+                            let _scan = scan.enter();
+                            let continuation = Rc::new(Continuation {
+                                grants,
+                                events,
+                                pool,
+                                start: Cell::new(fastant::Instant::ZERO),
+                                nested_start: Cell::new(0),
+                                cpu: Cell::new(None),
+                                quantum: RefCell::new(None),
+                            });
+                            if !continuation.resume() {
+                                return Err(ExecError::cancelled(
+                                    "Shuffle driver stopped before admission",
+                                )
+                                .into());
+                            }
+                            if driver == 0
+                                && let (Some(start), Some(now)) = (detach_ns, branch.now_ns())
+                            {
+                                branch.add_wait(
+                                    goose_ir::task_path::Wait::PoolQueue,
+                                    now.saturating_sub(start),
+                                );
+                            }
+                            CURRENT.set(Some(continuation.clone()));
+                            let result = with_driver(
+                                &continuation.pool.state,
+                                &tenant,
+                                pipeline,
+                                driver,
+                                || branch.run(driver, || work(driver)),
+                            );
+                            if result.is_ok() {
+                                branch.completed(driver);
+                            }
+                            CURRENT.set(None);
+                            (continuation, result)
+                        };
+                        continuation.report(Event::Done);
+                        result
+                    }) {
+                    Ok(handle) => handle,
+                    Err(e) => {
+                        break 'init Err(ExecError::internal(format!(
+                            "Could not start shuffle driver: {e}"
+                        )));
+                    }
+                };
+                Ok::<_, ExecError>(Stack {
+                    grant: Some(grant),
+                    events: event,
+                    handle: Some(handle),
                 })
-                .map_err(|e| ExecError::internal(format!("Could not start shuffle driver: {e}")))?;
-            Ok::<_, ExecError>(Stack {
-                grant: Some(grant),
-                events: event,
-                handle: Some(handle),
-            })
+            };
+            unwind_guard.armed = false;
+            res
         };
         pool.scope_quanta(count, &init, &|driver, state, budget| {
-            let stack = match state {
-                Ok(stack) => stack,
-                Err(error) => {
-                    finish(driver, Err(error.into()));
-                    return QuantumStep::Done;
+            let mut unwind_guard = AbortOnUnwind {
+                aborted: &aborted,
+                armed: true,
+            };
+            let step = 'step: {
+                let stack = match state {
+                    Ok(stack) => stack,
+                    Err(error) => {
+                        finish(driver, Err(error.into()));
+                        break 'step QuantumStep::Done;
+                    }
+                };
+                if aborted.load(Ordering::Acquire) {
+                    // Withdrawing the grant resumes the stack with a stop; it returns
+                    // without running more work, and the first error stays the result.
+                    finish(driver, stack.join());
+                    break 'step QuantumStep::Done;
+                }
+                let worker = std::ptr::eq(WORKER_POOL.get(), Arc::as_ptr(&pool.state));
+                match stack.step(Grant {
+                    worker,
+                    quantum: budget.simulated().cloned(),
+                }) {
+                    Some(Event::Ready) => QuantumStep::Continue(Ok(stack)),
+                    Some(Event::Blocked(reason)) => QuantumStep::Blocked(Ok(stack), reason),
+                    Some(Event::Done) | None => {
+                        finish(driver, stack.join());
+                        QuantumStep::Done
+                    }
                 }
             };
-            if aborted.load(Ordering::Acquire) {
-                // Withdrawing the grant resumes the stack with a stop; it returns
-                // without running more work, and the first error stays the result.
-                finish(driver, stack.join());
-                return QuantumStep::Done;
-            }
-            let worker = std::ptr::eq(WORKER_POOL.get(), Arc::as_ptr(&pool.state));
-            match stack.step(Grant {
-                worker,
-                quantum: budget.simulated().cloned(),
-            }) {
-                Some(Event::Ready) => QuantumStep::Continue(Ok(stack)),
-                Some(Event::Blocked(reason)) => QuantumStep::Blocked(Ok(stack), reason),
-                Some(Event::Done) | None => {
-                    finish(driver, stack.join());
-                    QuantumStep::Done
-                }
-            }
+            unwind_guard.armed = false;
+            step
         });
         if let Some(error) = first_error.into_inner() {
             return Err(error);

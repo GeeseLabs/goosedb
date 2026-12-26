@@ -47,7 +47,6 @@ use crate::distributed::partition_store::LocalFetchResponse;
 use crate::distributed::partition_store::MAX_PARTITION_SPILL_SHARDS;
 use crate::distributed::partition_store::MAX_PIPELINED_WAIT_MS;
 use crate::distributed::partition_store::OwnedSpan;
-use crate::distributed::partition_store::ReplayActiveGuard;
 use crate::distributed::partition_store::ReplayLease;
 use crate::distributed::partition_store::ReplayWaiters;
 use crate::distributed::partition_store::SelectedChunk;
@@ -191,7 +190,7 @@ impl ShufflePartitionStore {
 
     /// Registers a per-job spill arbiter so cold partition reads can trigger operator spill
     /// when worker memory is tight.
-    pub(crate) fn set_job_arbiter(&self, job_id: u64, arbiter: Arc<SpillArbiter>) {
+    pub fn set_job_arbiter(&self, job_id: u64, arbiter: Arc<SpillArbiter>) {
         self.job_arbiters.lock().insert(job_id, arbiter);
     }
 
@@ -278,6 +277,7 @@ impl ShufflePartitionStore {
 
     /// Releases every attempt and spill file owned by `job_id`.
     pub fn clear_job(&self, job_id: u64) {
+        const CLEAR_DRAIN_TIMEOUT_NS: u64 = 5_000_000_000;
         self.cancelled_jobs.lock().remove(&job_id);
         self.aborted_attempts
             .lock()
@@ -293,12 +293,35 @@ impl ShufflePartitionStore {
         };
         self.job_arbiters.lock().remove(&job_id);
         for attempt in &removed {
+            attempt.cancelled.store(true, Ordering::Release);
             let mut aborted = attempt.aborted.lock();
             if aborted.is_none() && !attempt.sealed.load(Ordering::Acquire) {
                 *aborted = Some(DistributedError::cancelled("Shuffle job cleared"));
             }
             drop(aborted);
             attempt.notify_waiters();
+        }
+        self.notify_space();
+        self.reservoir.notify_all();
+        let deadline_ns = GlobalContext::current()
+            .monotonic_ns()
+            .saturating_add(CLEAR_DRAIN_TIMEOUT_NS);
+        for attempt in &removed {
+            let mut inflight = attempt.inflight_drains.lock();
+            while *inflight > 0 {
+                let now_ns = GlobalContext::current().monotonic_ns();
+                if now_ns >= deadline_ns {
+                    break;
+                }
+                let wait = Duration::from_nanos(deadline_ns - now_ns);
+                if attempt
+                    .drain_done_cv
+                    .wait_for(&mut inflight, wait)
+                    .timed_out()
+                {
+                    break;
+                }
+            }
         }
         drop(removed);
         self.notify_space();
@@ -550,55 +573,78 @@ impl ShufflePartitionStore {
         non_blocking: bool,
     ) -> Result<Option<ReplayLease>, DistributedError> {
         const MAX_TRANSIENT_WAITS: u32 = 20;
-        let mut users = self.replays.users.lock();
+        const MAX_STALLED_REPLAY_WAITS: u32 = 4;
+        const MAX_PEER_REPLAY_WAITS: u32 = 20;
+        let mut state = self.replays.state.lock();
         let mut memory = MemoryReservation::new(Some(self.pool.clone()), "ShufflePartitionReplay");
         let mut can_evict = true;
         let mut transient_waits = 0u32;
+        let mut stalled_waits = 0u32;
+        let mut peer_waits = 0u32;
         loop {
             if self.is_attempt_dropped(job_id, attempt) {
                 return Err(DistributedError::cancelled("Shuffle replay cancelled"));
             }
             match memory.try_grow(peak) {
                 Ok(()) => {
-                    *users += 1;
+                    state.active += 1;
                     return Ok(Some(ReplayLease {
                         memory,
                         waiters: Arc::clone(&self.replays),
                     }));
                 }
                 Err(_) if non_blocking => return Ok(None),
-                Err(_) if can_evict && peak <= self.pool.limit_bytes() => {
+                Err(err) if peak > self.pool.limit_bytes() => {
+                    return Err((*err).clone());
+                }
+                Err(_) if can_evict => {
                     let evict_target = peak.max(self.pool.limit_bytes() / 2);
-                    let freed = MutexGuard::unlocked(&mut users, || {
+                    let freed = MutexGuard::unlocked(&mut state, || {
                         self.evict_for_headroom(job_id, attempt, evict_target)
                     })?;
                     if freed > 0 {
                         // Keep `can_evict = true` so if concurrent producers refill the pool
                         // before our next `try_grow`, we can evict another batch.
                         transient_waits = 0;
+                        stalled_waits = 0;
                         continue;
                     }
                     can_evict = false;
                 }
-                Err(_)
-                    if peak <= self.pool.limit_bytes()
-                        && MutexGuard::unlocked(&mut users, || {
-                            self.has_inflight_drains(job_id)
-                        }) =>
-                {
-                    MutexGuard::unlocked(&mut users, || {
-                        let wait = QueryDeadline::current().cap(Duration::from_millis(5));
-                        if !wait.is_zero() {
-                            self.reservoir.wait_for_slot_or_space(wait);
-                        }
+                Err(_) if MutexGuard::unlocked(&mut state, || self.has_inflight_drains(job_id)) => {
+                    let wait = QueryDeadline::current().cap(Duration::from_millis(5));
+                    if wait.is_zero() {
+                        return Err(DistributedError::cancelled("Query deadline expired"));
+                    }
+                    MutexGuard::unlocked(&mut state, || {
+                        self.reservoir.wait_for_slot_or_space(wait);
                     });
                     can_evict = true;
                     transient_waits = 0;
                     continue;
                 }
                 Err(_)
-                    if *users == 0
-                        && peak <= self.pool.limit_bytes()
+                    if state.active > 0
+                        && stalled_waits < MAX_STALLED_REPLAY_WAITS
+                        && peer_waits < MAX_PEER_REPLAY_WAITS =>
+                {
+                    let wait = QueryDeadline::current().cap(Duration::from_millis(10));
+                    if wait.is_zero() {
+                        return Err(DistributedError::cancelled("Query deadline expired"));
+                    }
+                    let prev_epoch = state.epoch;
+                    self.replays.changed.wait_for(&mut state, wait);
+                    if state.epoch == prev_epoch {
+                        stalled_waits += 1;
+                    } else {
+                        stalled_waits = 0;
+                    }
+                    peer_waits += 1;
+                    can_evict = true;
+                    continue;
+                }
+                Err(_)
+                    if state.active == 0
                         && transient_waits < MAX_TRANSIENT_WAITS
                         && self.pool.reserved_bytes().saturating_add(peak)
                             > self.pool.limit_bytes() =>
@@ -606,17 +652,18 @@ impl ShufflePartitionStore {
                     // A concurrent hot fetch/encode may momentarily hold a cloned
                     // `Arc<MemoryReservation>` after eviction; wait briefly for it to drop
                     // before escalating to `arbiter.retry` / OOM.
+                    let wait = QueryDeadline::current().cap(Duration::from_millis(5));
+                    if wait.is_zero() {
+                        return Err(DistributedError::cancelled("Query deadline expired"));
+                    }
                     transient_waits += 1;
-                    MutexGuard::unlocked(&mut users, || {
-                        let wait = QueryDeadline::current().cap(Duration::from_millis(5));
-                        if !wait.is_zero() {
-                            self.reservoir.wait_for_slot_or_space(wait);
-                        }
+                    MutexGuard::unlocked(&mut state, || {
+                        self.reservoir.wait_for_slot_or_space(wait);
                     });
                     can_evict = true;
                     continue;
                 }
-                Err(err) if *users == 0 && peak <= self.pool.limit_bytes() => {
+                Err(err) => {
                     let Some(arbiter) = self.job_arbiters.lock().get(&job_id).cloned() else {
                         return Err((*err).clone());
                     };
@@ -626,28 +673,18 @@ impl ShufflePartitionStore {
                         }
                         Ok(())
                     };
-                    let res = MutexGuard::unlocked(&mut users, || {
+                    let res = MutexGuard::unlocked(&mut state, || {
                         arbiter.retry(|| memory.try_grow(peak), check_cancelled)
                     });
                     res.map_err(|e| (*e).clone())?;
                     if self.is_attempt_dropped(job_id, attempt) {
                         return Err(DistributedError::cancelled("Shuffle replay cancelled"));
                     }
-                    *users += 1;
+                    state.active += 1;
                     return Ok(Some(ReplayLease {
                         memory,
                         waiters: Arc::clone(&self.replays),
                     }));
-                }
-                Err(err) if *users == 0 || peak > self.pool.limit_bytes() => {
-                    return Err((*err).clone());
-                }
-                Err(_) => {
-                    self.replays
-                        .changed
-                        .wait_for(&mut users, Duration::from_millis(10));
-                    can_evict = true;
-                    transient_waits = 0;
                 }
             }
         }
@@ -937,7 +974,7 @@ impl ShufflePartitionStore {
                     let owned = Arc::new(OwnedSpan {
                         bytes: span.bytes,
                         _reservation: span_res,
-                        _replay_guard: ReplayActiveGuard::acquire(&self.replays),
+                        replays: Arc::clone(&self.replays),
                     });
                     for range in span.ranges {
                         let (out_idx, _, _) = group[cursor];
@@ -981,7 +1018,7 @@ impl ShufflePartitionStore {
                         let owned = Arc::new(OwnedSpan {
                             bytes: slice,
                             _reservation: item_res,
-                            _replay_guard: ReplayActiveGuard::acquire(&self.replays),
+                            replays: Arc::clone(&self.replays),
                         });
                         results[out_idx] = Some(ChunkPayload::from_reserved(SpanSlice {
                             span: owned,

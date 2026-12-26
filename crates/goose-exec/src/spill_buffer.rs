@@ -421,7 +421,7 @@ impl BatchStream {
     /// Drains all remaining batches into a `Vec<RowVector>` while holding their pool reservations
     /// until collection completes. Batches stay encapsulated until the reservations drop on
     /// return, so exclusive buffers remain on the lock-free fast path without slab promotion.
-    pub(crate) fn collect_bounded(
+    pub fn collect_bounded(
         &self,
         pool: &Arc<MemoryPool>,
         label: &'static str,
@@ -440,8 +440,11 @@ impl BatchStream {
             };
             self.transform.apply(&mut batch);
             let reservation = match reservation {
-                Some(reservation) => reservation,
-                None => charge_owned_batch_exclusive(&batch, Some(Arc::clone(pool)), label, None)?,
+                Some(reservation) if same_pool(reservation.pool(), Some(pool)) => reservation,
+                other => {
+                    drop(other);
+                    charge_owned_batch_exclusive(&batch, Some(Arc::clone(pool)), label, None)?
+                }
             };
             batches.push(batch);
             reservations.push(reservation);
@@ -474,11 +477,14 @@ impl BatchStream {
         };
         self.transform.apply(&mut batch);
         let reservation = match reservation {
-            Some(mut reservation) => {
+            Some(mut reservation) if same_pool(reservation.pool(), pool.as_ref()) => {
                 reservation.promote_exclusive_slabs(&batch)?;
                 reservation
             }
-            None => charge_batch(&batch, pool, label, None)?,
+            other => {
+                drop(other);
+                charge_batch(&batch, pool, label, None)?
+            }
         };
         Ok(Some((batch, reservation)))
     }
@@ -788,6 +794,14 @@ pub fn finish_spill_partitions<T: Send + Sync>(
         }
     }
     Ok(BatchStream::concat(streams.into_iter().flatten()))
+}
+
+fn same_pool(a: Option<&Arc<MemoryPool>>, b: Option<&Arc<MemoryPool>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn classify_batch_allocations(batch: &RowVector, pool: &MemoryPool) -> (usize, SharedSlabs) {
