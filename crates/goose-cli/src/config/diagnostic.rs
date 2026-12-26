@@ -81,7 +81,7 @@ pub fn parse(text: &str, path: &Path) -> exn::Result<(toml::Table, ServerConfigF
                 .split('`')
                 .skip(1)
                 .step_by(2)
-                .map(|k| (levenshtein(unknown, k), k))
+                .map(|k| (goose_parser::edit_distance(unknown, k), k))
                 .filter(|(d, _)| *d <= 2)
                 .min()
             {
@@ -117,21 +117,6 @@ pub fn parse(text: &str, path: &Path) -> exn::Result<(toml::Table, ServerConfigF
     let parsed = toml::from_str(text).map_err(invalid)?;
     let table = toml::from_str(text).map_err(invalid)?;
     Ok((table, parsed))
-}
-
-fn levenshtein(a: &str, b: &str) -> usize {
-    let b_chars: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
-    let mut curr = vec![0; b_chars.len() + 1];
-    for (i, ca) in a.chars().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in b_chars.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b_chars.len()]
 }
 
 fn key_at(table: &DeTable<'_>, offset: usize) -> String {

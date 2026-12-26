@@ -305,7 +305,7 @@ fn uri_reader(uri: &str) -> Option<&'static str> {
     reader(Path::new(without_query))
 }
 
-pub async fn run(args: Inspect) -> exn::Result<(), CliError> {
+pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
     let is_remote =
         goose_io::is_remote_uri(&args.target) || goose_sample::is_sample_uri(&args.target);
     let glob_target = if is_remote {
@@ -355,27 +355,14 @@ pub async fn run(args: Inspect) -> exn::Result<(), CliError> {
             )?);
         }
     } else {
-        let settings = crate::config::client::ClientSettings::resolve(
-            &crate::cli::SqlOptions {
-                remote: crate::cli::ConnectionArgs {
-                    files: args.files,
-                    ..Default::default()
-                },
-                workspace: args.workspace,
-                profile: args.profile.clone(),
-                ..Default::default()
-            },
-            false,
-            false,
-        )?;
-        let posture = crate::sql::local_workspace_posture(
-            settings.workspace.is_some(),
-            settings.workspace_explicit,
-        )?;
-        let spec = if settings.workspace.is_some() {
+        let (workspace_loc, workspace_explicit) =
+            crate::config::client::resolve_workspace_only(&args.files, args.workspace)?;
+        let posture =
+            crate::sql::local_workspace_posture(workspace_loc.is_some(), workspace_explicit)?;
+        let spec = if workspace_loc.is_some() {
             Some(
                 crate::workspace::load_with_profile(
-                    settings.workspace.as_deref(),
+                    workspace_loc.as_deref(),
                     args.profile.as_deref(),
                     posture.clone(),
                 )

@@ -270,14 +270,14 @@ pub struct CatalogAccessSpec {
 /// Composable policy fragment loaded from `access.policies_dir` (`policies.d/*.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct AccessPolicyFile {
-    pub access: AccessPolicyFragment,
+struct AccessPolicyFile {
+    access: AccessPolicyFragment,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct AccessPolicyFragment {
-    pub catalogs: BTreeMap<String, CatalogAccessSpec>,
+struct AccessPolicyFragment {
+    catalogs: BTreeMap<String, CatalogAccessSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -569,35 +569,42 @@ pub(super) fn resolve_config_path(p: &Path, base_dir: &Path) -> exn::Result<Path
     }
 }
 
-pub fn non_empty_env(key: &str) -> Option<String> {
+pub(crate) fn non_empty_env(key: &str) -> Option<String> {
     goose_ir::GlobalContext::current().non_empty_env(key)
 }
 
-pub(crate) fn insecure_no_auth(flag: bool) -> exn::Result<bool, CliError> {
-    match non_empty_env("GOOSE_INSECURE_NO_AUTH")
-        .map(|v| v.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        None | Some("false" | "0") => Ok(flag),
-        Some("true" | "1") => Ok(true),
-        _ => Err(CliError::invalid_arg("GOOSE_INSECURE_NO_AUTH must be true or false").into()),
+pub(crate) fn parse_bool_env(
+    key: &str,
+    accept_yes_no: bool,
+    error_message: &str,
+) -> exn::Result<Option<bool>, CliError> {
+    let Some(raw) = non_empty_env(key) else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(Some(true)),
+        "0" | "false" => Ok(Some(false)),
+        "yes" | "on" if accept_yes_no => Ok(Some(true)),
+        "no" | "off" if accept_yes_no => Ok(Some(false)),
+        _ => exn::bail!(CliError::invalid_arg(error_message)),
     }
+}
+
+pub(crate) fn insecure_no_auth(flag: bool) -> exn::Result<bool, CliError> {
+    let env_enabled = parse_bool_env(
+        "GOOSE_INSECURE_NO_AUTH",
+        false,
+        "GOOSE_INSECURE_NO_AUTH must be true or false",
+    )?
+    .unwrap_or(false);
+    Ok(flag || env_enabled)
 }
 
 pub fn resolve_bool_env(flag: bool, key: &str, fallback: bool) -> exn::Result<bool, CliError> {
     if flag {
         return Ok(true);
     }
-    let Some(value) = non_empty_env(key) else {
-        return Ok(fallback);
-    };
-    match value.trim() {
-        "1" | "true" => Ok(true),
-        "0" | "false" => Ok(false),
-        _ => exn::bail!(CliError::invalid_arg(format!(
-            "{key} must be true or false"
-        ))),
-    }
+    Ok(parse_bool_env(key, false, &format!("{key} must be true or false"))?.unwrap_or(fallback))
 }
 
 pub(crate) fn resolve_allow_local_paths(flag: bool, fallback: bool) -> exn::Result<bool, CliError> {
@@ -633,7 +640,7 @@ pub fn resolve_grants(
         .collect()
 }
 
-pub fn parse_env_size(key: &str) -> exn::Result<Option<ByteSize>, CliError> {
+pub(crate) fn parse_env_size(key: &str) -> exn::Result<Option<ByteSize>, CliError> {
     match non_empty_env(key) {
         Some(raw) => ByteSize::from_str(&raw)
             .map(Some)
@@ -642,7 +649,7 @@ pub fn parse_env_size(key: &str) -> exn::Result<Option<ByteSize>, CliError> {
     }
 }
 
-pub fn parse_env_duration_secs(key: &str) -> exn::Result<Option<DurationSecs>, CliError> {
+pub(crate) fn parse_env_duration_secs(key: &str) -> exn::Result<Option<DurationSecs>, CliError> {
     match non_empty_env(key) {
         Some(raw) => DurationSecs::from_str(&raw)
             .map(Some)
@@ -660,11 +667,11 @@ fn parse_env_int<T: std::str::FromStr>(key: &str) -> exn::Result<Option<T>, CliE
     }
 }
 
-pub fn parse_env_usize(key: &str) -> exn::Result<Option<usize>, CliError> {
+pub(crate) fn parse_env_usize(key: &str) -> exn::Result<Option<usize>, CliError> {
     parse_env_int(key)
 }
 
-pub fn resolve_bearer_credential(
+pub(crate) fn resolve_bearer_credential(
     token: Option<&str>,
     token_file: Option<&Path>,
     fallback: impl FnOnce() -> exn::Result<Option<String>, CliError>,
@@ -678,7 +685,7 @@ pub fn resolve_bearer_credential(
     fallback()
 }
 
-pub fn resolve_explicit_credential(
+pub(crate) fn resolve_explicit_credential(
     token: Option<&str>,
     token_file: Option<&Path>,
 ) -> exn::Result<Option<String>, CliError> {
@@ -696,7 +703,7 @@ pub fn resolve_explicit_credential(
     Ok(None)
 }
 
-pub fn env_credential() -> exn::Result<Option<String>, CliError> {
+pub(crate) fn env_credential() -> exn::Result<Option<String>, CliError> {
     let credential = |key: &str| {
         goose_ir::GlobalContext::current()
             .env_var_os(key)
@@ -758,7 +765,7 @@ pub fn cluster_credentials(
     Ok(tokens)
 }
 
-pub fn read_token(path: &Path) -> exn::Result<String, CliError> {
+pub(crate) fn read_token(path: &Path) -> exn::Result<String, CliError> {
     let value = read_credential_file(path)?;
     if !goose_io::auth::valid_bearer(&value) {
         return Err(CliError::auth_required("Invalid credential file").into());

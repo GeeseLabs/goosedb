@@ -26,7 +26,6 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use fastant::Instant;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -103,15 +102,49 @@ pub struct JemallocStats {
     mapped: u64,
 }
 
-pub(super) struct Sampler {
-    origin: Instant,
+#[cfg(feature = "test-utils")]
+pub struct SamplerThreadProbe(std::sync::Weak<(Mutex<bool>, Condvar)>);
+
+#[cfg(feature = "test-utils")]
+impl SamplerThreadProbe {
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
+pub struct Sampler {
+    origin_ns: u64,
     interval_ms: u64,
+    prof_active: bool,
     stop: Arc<(Mutex<bool>, Condvar)>,
-    handle: JoinHandle<(Vec<MemorySample>, Option<HeapDumpInfo>)>,
+    handle: Option<JoinHandle<(Vec<MemorySample>, Option<HeapDumpInfo>)>>,
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let (lock, cvar) = &*self.stop;
+            {
+                let mut stopped = lock.lock();
+                *stopped = true;
+                cvar.notify_one();
+            }
+            let _ = handle.join();
+        }
+        if self.prof_active {
+            prof_disable();
+            self.prof_active = false;
+        }
+    }
 }
 
 impl Sampler {
-    pub(super) fn start(origin: Instant) -> io::Result<Option<Self>> {
+    #[cfg(feature = "test-utils")]
+    pub fn thread_probe(&self) -> SamplerThreadProbe {
+        SamplerThreadProbe(Arc::downgrade(&self.stop))
+    }
+
+    pub fn start(origin_ns: u64) -> io::Result<Option<Self>> {
         let global = goose_ir::GlobalContext::current();
         if global.env_var(ENABLE_ENV).as_deref() != Some("1") {
             return Ok(None);
@@ -125,9 +158,9 @@ impl Sampler {
         let prof_enabled = prof_enable();
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
-        let initial = sample_now(origin);
+        let initial = sample_now(origin_ns);
         let interval = Duration::from_millis(interval_ms);
-        let handle = std::thread::Builder::new()
+        let handle = match std::thread::Builder::new()
             .name("goose-mem-sampler".into())
             .spawn(move || {
                 let mut samples = Vec::with_capacity(256);
@@ -143,7 +176,7 @@ impl Sampler {
                         break;
                     }
                     drop(stopped);
-                    let s = sample_now(origin);
+                    let s = sample_now(origin_ns);
                     if prof_enabled
                         && let Some(dir) = capture_dir.as_deref()
                         && let Some(info) = maybe_dump_peak_heap(
@@ -161,31 +194,46 @@ impl Sampler {
                     stopped = lock.lock();
                 }
                 (samples, heap_dump)
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                if prof_enabled {
+                    prof_disable();
+                }
+                return Err(err);
+            }
+        };
         Ok(Some(Self {
-            origin,
+            origin_ns,
             interval_ms,
+            prof_active: prof_enabled,
             stop,
-            handle,
+            handle: Some(handle),
         }))
     }
 
-    pub(super) fn finish(self, dir: &Path) -> io::Result<()> {
+    pub(super) fn finish(mut self, dir: &Path) -> io::Result<()> {
         let (lock, cvar) = &*self.stop;
         {
             let mut stopped = lock.lock();
             *stopped = true;
             cvar.notify_one();
         }
-        let (mut samples, mut heap_dump) = self
+        let handle = self
             .handle
+            .take()
+            .ok_or_else(|| io::Error::other("memory sampler already stopped"))?;
+        let (mut samples, mut heap_dump) = handle
             .join()
             .map_err(|_| io::Error::other("memory sampler thread panicked"))?;
-        let final_sample = sample_now(self.origin);
+        let final_sample = sample_now(self.origin_ns);
         if heap_dump.is_none() {
             heap_dump = force_dump_heap(dir, &final_sample);
         }
-        prof_disable();
+        if self.prof_active {
+            prof_disable();
+            self.prof_active = false;
+        }
         if samples.len() < MAX_SAMPLES {
             samples.push(final_sample);
         }
@@ -202,8 +250,10 @@ impl Sampler {
     }
 }
 
-fn sample_now(origin: Instant) -> MemorySample {
-    let t_ns = origin.elapsed().as_nanos() as u64;
+fn sample_now(origin_ns: u64) -> MemorySample {
+    let t_ns = goose_ir::GlobalContext::current()
+        .monotonic_ns()
+        .saturating_sub(origin_ns);
     let rss_bytes = read_rss_bytes();
     let jem = read_jemalloc_stats();
     MemorySample {
@@ -265,21 +315,7 @@ fn read_vm_hwm_bytes() -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 fn read_rss_bytes() -> Option<u64> {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
-    // SAFETY: `RUSAGE_INFO_V4` matches `libc::rusage_info_v4`; kernel initializes the buffer
-    // before returning 0.
-    let usage = unsafe {
-        if libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V4,
-            usage.as_mut_ptr().cast(),
-        ) != 0
-        {
-            return None;
-        }
-        usage.assume_init()
-    };
-    Some(usage.ri_phys_footprint)
+    super::sys::proc_rusage_v4().map(|usage| usage.ri_phys_footprint)
 }
 
 #[cfg(target_os = "macos")]

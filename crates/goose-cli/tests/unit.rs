@@ -24,6 +24,7 @@ mod unit {
     mod flock_profile;
     mod grant_cli;
     mod job_ref;
+    mod mcp;
     mod output;
     mod profile;
     mod profile_export;

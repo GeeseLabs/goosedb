@@ -294,16 +294,16 @@ fn start_fd_sampler()
                     let Ok(peak) = receiver.recv() else { return };
                     active.push(peak);
                 }
-                let until = fastant::Instant::now() + std::time::Duration::from_millis(100);
+                let clock = goose_ir::GlobalContext::current();
+                let until = clock.monotonic_ns().saturating_add(100_000_000);
                 loop {
-                    match receiver
-                        .recv_timeout(until.saturating_duration_since(fastant::Instant::now()))
-                    {
+                    let remaining = until.saturating_sub(clock.monotonic_ns());
+                    match receiver.recv_timeout(std::time::Duration::from_nanos(remaining)) {
                         Ok(peak) => active.push(peak),
                         Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
-                    if fastant::Instant::now() >= until {
+                    if clock.monotonic_ns() >= until {
                         break;
                     }
                 }
@@ -327,7 +327,8 @@ pub(super) fn observe(worker: String) -> goose_exec::distributed::cluster::Fragm
     let samples = start_fd_sampler().ok();
     Box::new(move |execution, stage, fragment, attempt| {
         let worker = worker.clone();
-        let start = fastant::Instant::now();
+        let clock = goose_ir::GlobalContext::current();
+        let start_ns = clock.monotonic_ns();
         #[cfg(target_os = "linux")]
         let fd = samples.as_ref().and_then(|sender| {
             let peak = FdPeak::new(std::sync::atomic::AtomicU64::new(count_fds()));
@@ -342,7 +343,7 @@ pub(super) fn observe(worker: String) -> goose_exec::distributed::cluster::Fragm
         Box::new(move |reply| {
             event("fragment_finished", || {
                 let mut fields = fields();
-                fields["elapsed_us"] = json!(start.elapsed().as_micros() as u64);
+                fields["elapsed_us"] = json!(clock.monotonic_ns().saturating_sub(start_ns) / 1_000);
                 #[cfg(target_os = "linux")]
                 let peak = fd
                     .map(|p| {

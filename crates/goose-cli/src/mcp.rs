@@ -32,6 +32,61 @@ use crate::config::ByteSize;
 use crate::error::CliError;
 use crate::workspace;
 
+/// Maximum accepted JSON-RPC line length over stdio (4 MiB) to bound memory on malformed streams.
+pub(crate) const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LineRead {
+    Eof,
+    Line(Vec<u8>),
+    TooLong,
+}
+
+/// Reads one newline-delimited frame without allocating more than `limit` bytes.
+/// Oversized lines are drained to the next newline (or EOF) so subsequent valid requests recover.
+pub fn read_bounded_line(reader: &mut impl BufRead, limit: usize) -> io::Result<LineRead> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if exceeded {
+                LineRead::TooLong
+            } else if buf.is_empty() {
+                LineRead::Eof
+            } else {
+                LineRead::Line(buf)
+            });
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !exceeded {
+                if buf.len() + pos <= limit {
+                    buf.extend_from_slice(&available[..pos]);
+                } else {
+                    exceeded = true;
+                    buf.clear();
+                }
+            }
+            reader.consume(pos + 1);
+            return Ok(if exceeded {
+                LineRead::TooLong
+            } else {
+                LineRead::Line(buf)
+            });
+        }
+        let len = available.len();
+        if !exceeded {
+            if buf.len() + len <= limit {
+                buf.extend_from_slice(available);
+            } else {
+                exceeded = true;
+                buf.clear();
+            }
+        }
+        reader.consume(len);
+    }
+}
+
 #[derive(Debug, clap::Args)]
 pub struct Options {
     /// Local Goosefile (otherwise discover in the current directory)
@@ -86,7 +141,7 @@ struct Server {
     bytes: usize,
 }
 
-pub async fn run(opts: Options) -> exn::Result<(), CliError> {
+pub(crate) async fn run(opts: Options) -> exn::Result<(), CliError> {
     let read_only = opts.read_only || !opts.allow_writes;
     let mut scan =
         crate::platform::resolve_size(opts.max_scan_bytes, "GOOSE_DEFAULT_MAX_SCAN", None)?
@@ -139,14 +194,26 @@ pub async fn run(opts: Options) -> exn::Result<(), CliError> {
         rows: opts.max_rows as usize,
         bytes: opts.max_output_bytes as usize,
     };
-    let mut out = io::stdout().lock();
-    for line in io::stdin().lock().split(b'\n') {
-        let line = line.map_err(|e| CliError::transport(e.to_string()))?;
-        let reply = match serde_json::from_slice(&line) {
-            Ok(request) => server.dispatch(request).await,
-            Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
+    loop {
+        let read = {
+            let mut stdin = io::stdin().lock();
+            read_bounded_line(&mut stdin, MAX_MCP_LINE_BYTES)
+        }
+        .map_err(|e| CliError::transport(e.to_string()))?;
+        let reply = match read {
+            LineRead::Eof => break,
+            LineRead::TooLong => Some(error(
+                &Value::Null,
+                -32600,
+                "Request exceeds maximum line length",
+            )),
+            LineRead::Line(line) => match serde_json::from_slice(&line) {
+                Ok(request) => server.dispatch(request).await,
+                Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
+            },
         };
         if let Some(reply) = reply {
+            let mut out = io::stdout().lock();
             writeln!(out, "{reply}")
                 .and_then(|_| out.flush())
                 .map_err(CliError::from_output)?;

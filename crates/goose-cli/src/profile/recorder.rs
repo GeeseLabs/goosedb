@@ -22,7 +22,6 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use fastant::Instant;
 use goose_ir::timeline::Activity;
 use goose_ir::timeline::DriverInterval;
 use goose_ir::timeline::Event;
@@ -42,10 +41,10 @@ thread_local! {
 }
 
 struct Capture {
-    clock_start: super::clocks::Clock,
+    clock_start: super::sys::Clock,
     scheduler_start: super::scheduler::Snapshot,
-    origin: Instant,
-    counters: Option<super::counters::Counts>,
+    origin_ns: u64,
+    counters: Option<super::sys::Counts>,
     memory: Mutex<Option<super::memory::Sampler>>,
     data: Mutex<Data>,
 }
@@ -143,15 +142,15 @@ struct Lane {
 
 pub fn start() -> Result<(), &'static str> {
     let scheduler_start = super::scheduler::Snapshot::read();
-    let origin = Instant::now();
-    let memory = super::memory::Sampler::start(origin)
+    let origin_ns = goose_ir::GlobalContext::current().monotonic_ns();
+    let memory = super::memory::Sampler::start(origin_ns)
         .map_err(|_| "could not start memory sampler thread")?;
     CAPTURE
         .set(Capture {
             scheduler_start,
-            clock_start: super::clocks::Clock::now(),
-            origin,
-            counters: super::counters::read(),
+            clock_start: super::sys::Clock::now(),
+            origin_ns,
+            counters: super::sys::read_counts(),
             memory: Mutex::new(memory),
             data: Mutex::default(),
         })
@@ -167,12 +166,10 @@ pub fn start() -> Result<(), &'static str> {
             current_operator,
             operator_cost,
             timestamp: || {
-                CAPTURE
-                    .get()
-                    .expect("capture installed")
-                    .origin
-                    .elapsed()
-                    .as_nanos() as u64
+                let origin_ns = CAPTURE.get().expect("capture installed").origin_ns;
+                goose_ir::GlobalContext::current()
+                    .monotonic_ns()
+                    .saturating_sub(origin_ns)
             },
         })
         .map_err(|_| "a trace observer is already installed")?;
@@ -230,7 +227,7 @@ fn record(event: Event) {
             let id = d.threads.len();
             d.threads.push((
                 std::thread::current().name().unwrap_or("worker").to_owned(),
-                super::clocks::tid(),
+                super::sys::tid(),
             ));
             id
         });
@@ -245,9 +242,10 @@ fn record(event: Event) {
             }
             return;
         }
+        let clock = goose_ir::GlobalContext::current();
         let tick = Tick {
-            wall: capture.origin.elapsed().as_nanos() as u64,
-            cpu: goose_ir::GlobalContext::current().thread_cpu_time_ns(),
+            wall: clock.monotonic_ns().saturating_sub(capture.origin_ns),
+            cpu: clock.thread_cpu_time_ns(),
         };
         if let (Some(frame), Some(last)) = (lane.stack.last_mut(), lane.previous) {
             let duration = tick.wall.saturating_sub(last.wall);
@@ -401,11 +399,13 @@ pub(crate) fn finish(
     if let Some(sampler) = capture.memory.lock().take() {
         sampler.finish(dir)?;
     }
-    let clock_end = super::clocks::Clock::now();
-    let counters = super::counters::read()
+    let clock_end = super::sys::Clock::now();
+    let counters = super::sys::read_counts()
         .zip(capture.counters)
         .and_then(|(end, start)| end.since(start));
-    let query_wall_ns = capture.origin.elapsed().as_nanos() as u64;
+    let query_wall_ns = goose_ir::GlobalContext::current()
+        .monotonic_ns()
+        .saturating_sub(capture.origin_ns);
     let scheduler_end = super::scheduler::Snapshot::read();
     let pid = std::process::id();
     let driver_pid = pid ^ (1 << 30);

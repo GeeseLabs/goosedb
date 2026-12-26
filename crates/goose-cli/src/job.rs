@@ -239,20 +239,15 @@ pub(crate) async fn local_result_file(
             job.job_id
         )));
     };
-    let opts = SqlOptions {
-        remote: ConnectionArgs {
-            files: crate::cli::ConfigFiles {
-                config: files.config.clone(),
-                no_config: files.no_config,
-            },
-            connect: Some(compute),
-            ..Default::default()
+    let remote_args = ConnectionArgs {
+        files: crate::cli::ConfigFiles {
+            config: files.config.clone(),
+            no_config: files.no_config,
         },
+        connect: Some(compute),
         ..Default::default()
     };
-    let client = ClientSettings::resolve(&opts, false, true)?;
-    let target = client
-        .target()?
+    let target = crate::config::client::resolve_coordinator_target(&remote_args, true)?
         .ok_or_else(|| CliError::invalid_arg("The job connection has no coordinator endpoint"))?;
     let remote = Remote::from_target(&target)?;
     let coordinator = job.affinity().map(str::to_owned);

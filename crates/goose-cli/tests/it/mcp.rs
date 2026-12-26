@@ -309,3 +309,27 @@ fn remote_pages_and_limits() {
     payload(&replies[0], true);
     assert_eq!(payload(&replies[1], false)["rows"], json!([[1]]));
 }
+
+#[test]
+fn oversized_jsonrpc_line_returns_invalid_request_and_recovers() {
+    let home = fixture();
+    let mut input = String::with_capacity(4 * 1024 * 1024 + 128);
+    input.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"");
+    for _ in 0..(4 * 1024 * 1024 + 32) {
+        input.push('a');
+    }
+    input.push_str("\"}\n");
+    input.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");
+
+    let mut cmd = goose(&home);
+    cmd.arg("mcp");
+    let output = pipe(cmd, &["-w", "Goosefile.toml"], &input);
+    let replies: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0]["error"]["code"], -32600);
+    assert_eq!(replies[1]["id"], 2);
+    assert_eq!(replies[1]["result"], json!({}));
+}

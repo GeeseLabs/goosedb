@@ -45,7 +45,7 @@ fn output_format(path: &Path) -> exn::Result<WorkspaceFormat, CliError> {
     }
 }
 
-pub fn init(path: &Path) -> exn::Result<(), CliError> {
+pub(crate) fn init(path: &Path) -> exn::Result<(), CliError> {
     const STARTER: &str = r#"# Goose workspace
 [defaults]
 catalog = "lake"
@@ -73,7 +73,7 @@ read_only = true
         })
 }
 
-pub fn location(
+pub(crate) fn location(
     flag: Option<String>,
     configured: Option<String>,
     discover: bool,
@@ -89,7 +89,7 @@ pub fn location(
         .map(|p| p.to_string_lossy().into_owned()))
 }
 
-pub fn profile(flag: Option<&str>) -> Option<String> {
+pub(crate) fn profile(flag: Option<&str>) -> Option<String> {
     flag.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -279,7 +279,7 @@ fn session_input(mut text: &str) -> &str {
     text
 }
 
-pub fn is_declaration(text: &str) -> bool {
+pub(crate) fn is_declaration(text: &str) -> bool {
     session_input(text)
         .split_whitespace()
         .next()
@@ -292,7 +292,7 @@ pub fn is_declaration(text: &str) -> bool {
 
 /// Save only reusable configuration. A literal must never become a file
 /// on disk or be silently replaced by a nonfunctional redaction marker.
-pub fn save(path: &Path, spec: &WorkspaceSpec) -> exn::Result<(), CliError> {
+pub(crate) fn save(path: &Path, spec: &WorkspaceSpec) -> exn::Result<(), CliError> {
     if spec
         .auth
         .values()

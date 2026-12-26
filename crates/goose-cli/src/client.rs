@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Remote coordinator client, job submission/polling, session state, and catalog caching.
+
+mod http;
+mod stream;
+
+use std::collections::BTreeMap;
 use std::io;
 use std::io::IsTerminal;
 use std::io::Write;
@@ -24,6 +30,10 @@ use reqwest::Url;
 use serde_json::Value;
 use serde_json::json;
 
+#[cfg(feature = "test-utils")]
+pub use self::http::fetch_oauth2_token;
+#[cfg(feature = "test-utils")]
+pub use self::http::parse_http_error;
 use crate::config::CoordinatorTarget;
 use crate::error::CliError;
 use crate::repl;
@@ -101,9 +111,6 @@ impl RemoteCatalogCache {
     }
 }
 
-const COORDINATOR_HEADER: &str = "X-Goose-Coordinator-Id";
-const STATE_HEADER: &str = "X-Goose-State-Id";
-
 pub struct JobRef {
     pub id: String,
     pub coordinator: Option<String>,
@@ -118,35 +125,6 @@ impl From<String> for JobRef {
     }
 }
 
-fn check_affinity(
-    response: &reqwest::Response,
-    coordinator: Option<&str>,
-) -> exn::Result<(), CliError> {
-    let Some(expected) = coordinator else {
-        return Ok(());
-    };
-    let active_state = response
-        .headers()
-        .get(STATE_HEADER)
-        .filter(|v| !v.is_empty());
-    let active_coordinator = response
-        .headers()
-        .get(COORDINATOR_HEADER)
-        .filter(|v| !v.is_empty());
-    if active_state.is_some_and(|actual| actual == expected)
-        || active_coordinator.is_some_and(|actual| actual == expected)
-    {
-        return Ok(());
-    }
-    if let Some(actual) = active_state.or(active_coordinator) {
-        let active = actual.to_str().unwrap_or("<non-utf8>");
-        exn::bail!(CliError::transport(format!(
-            "HTTP 409: Coordinator changed while accessing a job (expected '{expected}', active '{active}'). Re-run the query on the active coordinator or check 'goose flock status'."
-        )));
-    }
-    Ok(())
-}
-
 pub(crate) enum RemoteStructuredOutcome {
     Output(Box<crate::output::QueryOutput>),
     Message(String),
@@ -154,9 +132,9 @@ pub(crate) enum RemoteStructuredOutcome {
 
 #[derive(Clone)]
 pub struct Remote {
-    http: Client,
-    base: String,
-    token: Option<String>,
+    pub(super) http: Client,
+    pub(super) base: String,
+    pub(super) token: Option<String>,
     workspace: WorkspaceSpec,
     baseline: WorkspaceSpec,
     layers: crate::workspace::SessionSettings,
@@ -183,11 +161,11 @@ pub(crate) fn coordinator_url(endpoint: &str) -> exn::Result<Url, CliError> {
 }
 
 impl Remote {
-    pub fn from_target(target: &CoordinatorTarget) -> exn::Result<Self, CliError> {
+    pub(crate) fn from_target(target: &CoordinatorTarget) -> exn::Result<Self, CliError> {
         Self::from_endpoint_and_token(&target.endpoint, target.token.clone())
     }
 
-    pub async fn from_workspace_route(
+    pub(crate) async fn from_workspace_route(
         endpoint: &str,
         auth_name: Option<&str>,
         spec: &WorkspaceSpec,
@@ -215,7 +193,7 @@ impl Remote {
                 Some(crate::config::read_token(&path)?)
             }
             goose_io::iceberg::rest_client::RestCatalogAuth::OAuth2(creds) => {
-                Some(fetch_oauth2_token(&creds).await?)
+                Some(http::fetch_oauth2_token(&creds).await?)
             }
             goose_io::iceberg::rest_client::RestCatalogAuth::SigV4(_) => {
                 exn::bail!(CliError::invalid_arg(format!(
@@ -369,168 +347,6 @@ impl Remote {
         Ok(Some(format!("Active catalog: {display}\n")))
     }
 
-    pub(crate) async fn call(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<&Value>,
-    ) -> exn::Result<Value, CliError> {
-        self.call_on(method, path, body, None).await
-    }
-
-    pub async fn call_on(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<&Value>,
-        coordinator: Option<&str>,
-    ) -> exn::Result<Value, CliError> {
-        let job_path = path
-            .split('?')
-            .next()
-            .and_then(|p| p.strip_prefix("/api/v1/jobs/"))
-            .filter(|_| method == Method::GET);
-        let status_id = job_path.filter(|id| goose_control::jobs::is_valid_job_id(id));
-        let results = job_path
-            .and_then(|p| p.strip_suffix("/results"))
-            .is_some_and(goose_control::jobs::is_valid_job_id);
-        let mut req = self.http.request(method, format!("{}{path}", self.base));
-        if let Some(b) = body {
-            req = req.json(b);
-        }
-        self.send(req, coordinator, status_id, results).await
-    }
-
-    pub(crate) async fn upload(
-        &self,
-        file: std::fs::File,
-        format: &str,
-        coordinator: Option<&str>,
-    ) -> exn::Result<(String, String), CliError> {
-        // Uploads can legitimately outlive the control client's response deadline.
-        let http = goose_io::build_http_client(|| {
-            Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(std::time::Duration::from_secs(15))
-        })
-        .map_err(|e| request_error(&self.base, e))?;
-        let req = http
-            .post(format!("{}/api/v1/uploads?format={format}", self.base))
-            .body(tokio::fs::File::from_std(file));
-        let record = self.send(req, coordinator, None, false).await?;
-        let id = record["upload_id"]
-            .as_str()
-            .filter(|id| id.starts_with("upl_") && goose_control::jobs::is_valid_job_id(id))
-            .ok_or_else(|| CliError::transport("Invalid upload ID"))?;
-        let owner = record["coordinator_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| CliError::transport("Missing upload coordinator"))?;
-        Ok((id.into(), owner.into()))
-    }
-
-    async fn send(
-        &self,
-        mut req: reqwest::RequestBuilder,
-        coordinator: Option<&str>,
-        status_id: Option<&str>,
-        results: bool,
-    ) -> exn::Result<Value, CliError> {
-        if let Some(coordinator) = coordinator {
-            req = req.header(COORDINATOR_HEADER, coordinator);
-        }
-        if let Some(t) = &self.token {
-            req = req.bearer_auth(t);
-        }
-        // Only job status GETs can be replayed. Keep affinity and authentication
-        // on every attempt and surface the final response through the normal parser.
-        if let Some(id) = status_id {
-            for retry in 0..3 {
-                let Some(attempt) = req.try_clone() else {
-                    break;
-                };
-                if let Some(record) = self
-                    .send_once(attempt, coordinator, Some(id), results, true)
-                    .await?
-                {
-                    return Ok(record);
-                }
-                Self::poll_delay(retry).await;
-            }
-        }
-        Ok(self
-            .send_once(req, coordinator, status_id, results, false)
-            .await?
-            .expect("final attempt cannot request a retry"))
-    }
-
-    async fn send_once(
-        &self,
-        req: reqwest::RequestBuilder,
-        coordinator: Option<&str>,
-        status_id: Option<&str>,
-        results: bool,
-        retry: bool,
-    ) -> exn::Result<Option<Value>, CliError> {
-        let mut response = match req.send().await {
-            Err(e) if retry && (e.is_timeout() || e.is_connect() || e.is_request()) => {
-                return Ok(None);
-            }
-            Err(e) => return Err(request_error(&self.base, e).into()),
-            Ok(response) => response,
-        };
-        let status = response.status();
-        if retry && status.is_server_error() {
-            return Ok(None);
-        }
-        if status != reqwest::StatusCode::OK || (status_id.is_none() && !results) {
-            check_affinity(&response, coordinator)?;
-        }
-        let limit = if status.is_success() {
-            64 * 1024 * 1024
-        } else {
-            16 * 1024
-        };
-        let mut body = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if chunk.len() <= limit - body.len() => {
-                    body.extend_from_slice(&chunk)
-                }
-                Ok(Some(chunk)) if !status.is_success() => {
-                    body.extend_from_slice(&chunk[..limit - body.len()]);
-                    break;
-                }
-                Ok(Some(_)) => exn::bail!(CliError::transport(
-                    "Coordinator response exceeds the size limit"
-                )),
-                Ok(None) => break,
-                Err(_) if !status.is_success() => break,
-                Err(_) if retry => return Ok(None),
-                Err(error) => {
-                    return Err(request_error(&self.base, error).into());
-                }
-            }
-        }
-        let json = serde_json::from_slice::<Value>(&body);
-        if !status.is_success() {
-            return Err(parse_http_error(status, &body, None).into());
-        }
-        if body.is_empty() && status.as_u16() == 204 {
-            return Ok(Some(Value::Null));
-        }
-        let record = json
-            .map_err(|_| CliError::transport(format!("Invalid JSON response (HTTP {status})")))?;
-        if let Some(id) = status_id
-            && record["job_id"].as_str() != Some(id)
-        {
-            exn::bail!(CliError::transport(
-                "Unexpected job ID from the coordinator"
-            ));
-        }
-        Ok(Some(record))
-    }
-
     fn scan_progress(p: &Value) -> goose_dataframe::ExecutionProgressSnapshot {
         let n = |key: &str| p[key].as_u64().unwrap_or(0);
         let mut snap = goose_dataframe::ExecutionProgressSnapshot::new(
@@ -604,7 +420,7 @@ impl Remote {
         }
     }
 
-    async fn poll_delay(retry: u32) {
+    pub(super) async fn poll_delay(retry: u32) {
         tokio::time::sleep(std::time::Duration::from_millis(100 << retry)).await;
     }
 
@@ -654,7 +470,8 @@ impl Remote {
         {
             return Ok(None);
         }
-        self.run_query(sql, settings, out, interrupt).await
+        self.query_timed_with_inputs(sql, &BTreeMap::new(), None, settings, out, interrupt)
+            .await
     }
 
     async fn edit_workspace(
@@ -722,14 +539,13 @@ impl Remote {
     }
 
     pub async fn submit(&self, sql: &str) -> exn::Result<JobRef, CliError> {
-        self.submit_with_inputs(sql, &std::collections::BTreeMap::new(), None)
-            .await
+        self.submit_with_inputs(sql, &BTreeMap::new(), None).await
     }
 
     pub(crate) async fn submit_with_inputs(
         &self,
         sql: &str,
-        inputs: &std::collections::BTreeMap<String, String>,
+        inputs: &BTreeMap<String, String>,
         coordinator_id: Option<&str>,
     ) -> exn::Result<JobRef, CliError> {
         self.submit_detached(sql, inputs, coordinator_id)
@@ -756,7 +572,7 @@ impl Remote {
         known_catalogs.insert("memory".to_owned());
         known_catalogs.insert("sample".to_owned());
         let empty_session_tables = std::collections::BTreeSet::new();
-        let empty_views = std::collections::BTreeMap::new();
+        let empty_views = BTreeMap::new();
         let ctx = goose_control::RemoteRewriteContext {
             default_db: Some(active_db.as_str()),
             known_catalogs: &known_catalogs,
@@ -782,7 +598,7 @@ impl Remote {
     pub(crate) async fn submit_detached(
         &self,
         sql: &str,
-        inputs: &std::collections::BTreeMap<String, String>,
+        inputs: &BTreeMap<String, String>,
         coordinator_id: Option<&str>,
     ) -> exn::Result<(JobRef, Option<String>), CliError> {
         let (effective_sql, needs_workspace_default) = self.prepare_sql_for_active_catalog(sql);
@@ -846,89 +662,16 @@ impl Remote {
         Ok((reference, state))
     }
 
-    /// Waits for a job and reads its whole retained result, refusing streams over `max_bytes`.
-    pub(crate) async fn download(
-        &self,
-        reference: &JobRef,
-        max_bytes: u64,
-    ) -> exn::Result<(Value, goose_ir::Schema, Vec<goose_vector::RowVector>), CliError> {
-        let record = self.wait(reference, false).await?;
-        let coordinator = reference
-            .coordinator
-            .as_deref()
-            .or_else(|| record["state_id"].as_str().filter(|s| !s.is_empty()))
-            .or_else(|| record["coordinator_id"].as_str().filter(|s| !s.is_empty()));
-        let mut response = self.fetch_results(reference, None, coordinator).await?;
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| CliError::transport(e.without_url().to_string()))?
-        {
-            if body.len() as u64 + chunk.len() as u64 > max_bytes {
-                exn::bail!(CliError::invalid_arg(format!(
-                    "Job result exceeds the local cache budget of {max_bytes} bytes. Aggregate or add LIMIT on the coordinator, or raise --cache-disk."
-                )));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        // The body is already bounded by the cache budget; decode it in place.
-        let (schema, batches) =
-            goose_io::arrow_ipc::decode_batches_from_arrow_ipc(io::Cursor::new(body))
-                .map_err(CliError::from_io)?;
-        Ok((record, schema, batches))
-    }
-
     pub(crate) async fn query_timed_with_inputs(
         &self,
         sql: &str,
-        inputs: &std::collections::BTreeMap<String, String>,
+        inputs: &BTreeMap<String, String>,
         coordinator_id: Option<&str>,
         settings: &repl::ReplSettings,
         out: &mut dyn Write,
         interrupt: Option<&mut repl::Interrupt>,
     ) -> exn::Result<Option<f64>, CliError> {
         let submitted = self.submit_with_inputs(sql, inputs, coordinator_id);
-        tokio::pin!(submitted);
-        let Some(interrupt) = interrupt else {
-            let reference = submitted.await?;
-            return self
-                .render_waited_job(&reference, Some(sql), settings, out)
-                .await;
-        };
-        let reference = tokio::select! {
-            biased;
-            received = interrupt.recv() => {
-                received?;
-                if let Ok(Ok(reference)) = tokio::time::timeout(
-                    std::time::Duration::from_secs(2), &mut submitted
-                ).await {
-                    self.cancel_interrupted_job(&reference).await;
-                }
-                exn::bail!(CliError::interrupted());
-            }
-            response = &mut submitted => response?,
-        };
-
-        tokio::select! {
-            biased;
-            received = interrupt.recv() => {
-                received?;
-                self.cancel_interrupted_job(&reference).await;
-                exn::bail!(CliError::interrupted());
-            }
-            result = self.render_waited_job(&reference, Some(sql), settings, out) => result,
-        }
-    }
-
-    async fn run_query(
-        &self,
-        sql: &str,
-        settings: &repl::ReplSettings,
-        out: &mut dyn Write,
-        interrupt: Option<&mut repl::Interrupt>,
-    ) -> exn::Result<Option<f64>, CliError> {
-        let submitted = self.submit(sql);
         tokio::pin!(submitted);
         let Some(interrupt) = interrupt else {
             let reference = submitted.await?;
@@ -977,139 +720,6 @@ impl Remote {
         .await;
     }
 
-    pub(crate) async fn render_waited_job(
-        &self,
-        reference: &JobRef,
-        submitted_sql: Option<&str>,
-        settings: &repl::ReplSettings,
-        out: &mut dyn Write,
-    ) -> exn::Result<Option<f64>, CliError> {
-        self.render_job_results(reference, None, submitted_sql, settings, out)
-            .await
-    }
-
-    pub(crate) async fn render_preview(
-        &self,
-        reference: &JobRef,
-        offset: usize,
-        limit: usize,
-        settings: &repl::ReplSettings,
-        out: &mut dyn Write,
-    ) -> exn::Result<Option<f64>, CliError> {
-        self.render_job_results(reference, Some((offset, limit)), None, settings, out)
-            .await
-    }
-
-    pub async fn fetch_results(
-        &self,
-        reference: &JobRef,
-        page: Option<(usize, usize)>,
-        coordinator: Option<&str>,
-    ) -> exn::Result<reqwest::Response, CliError> {
-        let url = match page {
-            Some((offset, limit)) => format!(
-                "{}/api/v1/jobs/{}/results?offset={offset}&limit={limit}",
-                self.base, reference.id
-            ),
-            None => format!("{}/api/v1/jobs/{}/results", self.base, reference.id),
-        };
-        let mut request = self
-            .http
-            .get(url)
-            .header("Accept", "application/vnd.apache.arrow.stream");
-        if let Some(id) = coordinator {
-            request = request.header(COORDINATOR_HEADER, id);
-        }
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|e| CliError::transport(e.without_url().to_string()))?;
-        if response.status() != reqwest::StatusCode::OK {
-            check_affinity(&response, coordinator)?;
-        }
-        if !response.status().is_success() {
-            let status = response.status();
-            let mut err_body = Vec::new();
-            while let Ok(Some(chunk)) = response.chunk().await {
-                let remaining = (64 * 1024usize).saturating_sub(err_body.len());
-                if remaining == 0 {
-                    break;
-                }
-                err_body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-            }
-            let fallback = if status == reqwest::StatusCode::GONE {
-                "Job results expired"
-            } else {
-                "Cannot fetch job results"
-            };
-            let mut err = parse_http_error(status, &err_body, Some(fallback));
-            if status == reqwest::StatusCode::GONE && !err.message.contains("Job results expired") {
-                err.message = format!("Job results expired ({})", err.message);
-            }
-            return Err(err.into());
-        }
-        Ok(response)
-    }
-
-    async fn decode_job_output(
-        &self,
-        reference: &JobRef,
-        page: Option<(usize, usize)>,
-        waited: Value,
-    ) -> exn::Result<(crate::output::QueryOutput, usize, String, String), CliError> {
-        let waited_state = waited["state_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let mut job: goose_control::JobRecord = serde_json::from_value(waited)
-            .map_err(|e| CliError::transport(format!("Invalid job metadata: {e}")))?;
-        let coordinator = reference
-            .coordinator
-            .as_deref()
-            .or(waited_state.as_deref())
-            .or_else(|| (!job.coordinator_id.is_empty()).then_some(job.coordinator_id.as_str()));
-        let mut response = self.fetch_results(reference, page, coordinator).await?;
-        // Bridge the asynchronous HTTP body to the blocking Arrow reader with bounded backpressure.
-        let bridge = std::sync::Arc::new(BodyBridge::new(2));
-        let reader_bridge = std::sync::Arc::clone(&bridge);
-        struct CloseOnDrop(std::sync::Arc<BodyBridge>);
-        impl Drop for CloseOnDrop {
-            fn drop(&mut self) {
-                self.0.close();
-            }
-        }
-        let producer = CloseOnDrop(bridge.clone());
-        let decode = tokio::task::spawn_blocking(move || {
-            let _guard = CloseOnDrop(std::sync::Arc::clone(&reader_bridge));
-            goose_io::arrow_ipc::decode_batches_from_arrow_ipc(BodyReader {
-                bridge: reader_bridge,
-                chunk: std::io::Cursor::new(Vec::new()),
-            })
-        });
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| CliError::transport(e.without_url().to_string()))?
-        {
-            if !bridge.push(chunk.to_vec()).await {
-                break;
-            }
-        }
-        drop(producer);
-        let (schema, batches) = decode
-            .await
-            .map_err(|e| CliError::internal(e.to_string()))?
-            .map_err(CliError::from_io)?;
-        let total_job_rows = job.total_rows;
-        let job_coordinator = job.coordinator_id.clone();
-        let stored_sql = std::mem::take(&mut job.sql);
-        let result = crate::output::QueryOutput::from(job.into_query_response(schema, batches));
-        Ok((result, total_job_rows, job_coordinator, stored_sql))
-    }
-
     pub(crate) async fn execute_structured(
         &mut self,
         sql: &str,
@@ -1136,57 +746,6 @@ impl Remote {
         Ok(RemoteStructuredOutcome::Output(Box::new(result)))
     }
 
-    async fn render_job_results(
-        &self,
-        reference: &JobRef,
-        page: Option<(usize, usize)>,
-        submitted_sql: Option<&str>,
-        settings: &repl::ReplSettings,
-        out: &mut dyn Write,
-    ) -> exn::Result<Option<f64>, CliError> {
-        let waited = self.wait(reference, settings.editor.color).await?;
-        let (result, total_job_rows, job_coordinator, stored_sql) =
-            self.decode_job_output(reference, page, waited).await?;
-        if let Some((offset, limit)) = page
-            && settings.render.format == crate::cli::OutputFormat::Json
-        {
-            let (cols, rows, returned_rows, _) =
-                goose_control::batches_to_json_rows(&result.schema, &result.batches, usize::MAX);
-            let has_more = offset.saturating_add(returned_rows) < total_job_rows;
-            let payload = serde_json::json!({
-                "job_id": reference.id,
-                "coordinator_id": job_coordinator,
-                "offset": offset,
-                "limit": limit,
-                "returned_rows": returned_rows,
-                "total_rows": returned_rows,
-                "total_job_rows": total_job_rows,
-                "has_more": has_more,
-                "wall_ms": result.wall_ms,
-                "columns": cols,
-                "rows": rows,
-            });
-            writeln!(
-                out,
-                "{}",
-                serde_json::to_string_pretty(&payload)
-                    .map_err(|e| CliError::internal(e.to_string()))?
-            )
-            .map_err(repl::output_error)?;
-            return Ok(Some(result.wall_ms));
-        }
-        settings
-            .render
-            .render_and_export(
-                &result,
-                submitted_sql.unwrap_or(&stored_sql),
-                settings.profile,
-                Some((out, settings.explain)),
-            )
-            .map_err(repl::output_error)?;
-        Ok(Some(result.wall_ms))
-    }
-
     pub(crate) fn label(&self) -> &str {
         self.base
             .split_once("://")
@@ -1207,229 +766,4 @@ impl Remote {
         self.wait(&reference, false).await?;
         Ok(())
     }
-}
-
-type BodyQueue = (
-    std::collections::VecDeque<(Vec<u8>, asyncband::semaphore::OwnedSemaphorePermit)>,
-    bool,
-);
-
-struct BodyBridge {
-    slots: std::sync::Arc<asyncband::semaphore::Semaphore>,
-    closed: asyncband::event::ManualResetEvent,
-    queue: parking_lot::Mutex<BodyQueue>,
-    ready: parking_lot::Condvar,
-}
-
-impl BodyBridge {
-    fn new(capacity: usize) -> Self {
-        Self {
-            slots: std::sync::Arc::new(asyncband::semaphore::Semaphore::new(capacity)),
-            closed: asyncband::event::ManualResetEvent::new(),
-            queue: parking_lot::Mutex::new((std::collections::VecDeque::new(), false)),
-            ready: parking_lot::Condvar::new(),
-        }
-    }
-
-    async fn push(&self, chunk: Vec<u8>) -> bool {
-        let permit = tokio::select! {
-            biased;
-            () = self.closed.wait() => return false,
-            p = std::sync::Arc::clone(&self.slots).acquire_owned(1) => p,
-        };
-        let mut guard = self.queue.lock();
-        if guard.1 {
-            return false;
-        }
-        guard.0.push_back((chunk, permit));
-        drop(guard);
-        self.ready.notify_one();
-        true
-    }
-
-    fn close(&self) {
-        self.queue.lock().1 = true;
-        self.closed.set();
-        self.ready.notify_all();
-    }
-
-    fn pop_blocking(&self) -> Option<Vec<u8>> {
-        let mut guard = self.queue.lock();
-        loop {
-            if let Some((chunk, permit)) = guard.0.pop_front() {
-                drop(guard);
-                drop(permit);
-                return Some(chunk);
-            }
-            if guard.1 {
-                return None;
-            }
-            self.ready.wait(&mut guard);
-        }
-    }
-}
-
-struct BodyReader {
-    bridge: std::sync::Arc<BodyBridge>,
-    chunk: std::io::Cursor<Vec<u8>>,
-}
-impl io::Read for BodyReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            let n = self.chunk.read(buf)?;
-            if n > 0 {
-                return Ok(n);
-            }
-            let Some(chunk) = self.bridge.pop_blocking() else {
-                return Ok(0);
-            };
-            self.chunk = std::io::Cursor::new(chunk);
-        }
-    }
-}
-
-fn request_error(base: &str, error: reqwest::Error) -> CliError {
-    use std::error::Error as _;
-
-    let endpoint = goose_io::redact_uri(base);
-    let is_connect = error.is_connect();
-    let is_timeout = error.is_timeout();
-    let mut cause = None;
-    let mut current = error.source();
-    while let Some(source) = current {
-        cause = Some(source.to_string());
-        current = source.source();
-    }
-    let summary = error.without_url().to_string();
-    let detail = match cause {
-        Some(root) if !root.is_empty() => format!("{summary}: {root}"),
-        _ => summary,
-    };
-    if is_connect {
-        CliError::transport(format!("Cannot connect to {endpoint}: {detail}"))
-    } else if is_timeout {
-        CliError::transport(format!("Request to {endpoint} timed out: {detail}"))
-    } else {
-        CliError::transport(format!("Request to {endpoint} failed: {detail}"))
-    }
-}
-
-pub fn parse_http_error(
-    status: reqwest::StatusCode,
-    body: &[u8],
-    fallback: Option<&str>,
-) -> CliError {
-    const MAX_HTTP_ERROR_SNIPPET_CHARS: usize = 2048;
-    let parsed = serde_json::from_slice::<Value>(body).ok();
-    let code = parsed.as_ref().and_then(|value| {
-        value["error"]["code"]
-            .as_str()
-            .or_else(|| value["error_code"].as_str())
-    });
-    let detail = parsed.as_ref().and_then(|value| {
-        value["error"]["message"]
-            .as_str()
-            .or_else(|| value["error"].as_str())
-    });
-    let raw = String::from_utf8_lossy(body);
-    let detail = detail.unwrap_or(raw.trim());
-    let detail = goose_io::redact_uri_in_text(detail);
-    let snippet: String = detail
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .take(MAX_HTTP_ERROR_SNIPPET_CHARS)
-        .collect();
-    let message = if !snippet.is_empty() {
-        format!("HTTP {status}: {snippet}")
-    } else if let Some(fallback) = fallback {
-        fallback.to_owned()
-    } else {
-        format!("HTTP {status}")
-    };
-    let mut err = CliError::from_code_or_status(code, status.as_u16(), message);
-    if status.as_u16() == 403 && snippet.contains("Local path is outside the configured roots") {
-        err.message.push_str("\nHint: file paths inside remote SQL resolve on the server; bind local files with '--input <name>=<local_path>' or run 'goose copy <local_path> <target_table>'.");
-    }
-    if let Some(body) = parsed.as_ref() {
-        err = err.with_remote_location(body).with_remote_detail(body);
-    }
-    err
-}
-
-fn percent_encode_form(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "%{byte:02X}");
-            }
-        }
-    }
-    out
-}
-
-async fn fetch_oauth2_token(
-    creds: &goose_io::iceberg::rest_client::OAuthClientCredentials,
-) -> exn::Result<String, CliError> {
-    let token_url = creds
-        .token_endpoint
-        .as_deref()
-        .ok_or_else(|| CliError::invalid_arg("OAuth2 auth requires token_url"))?;
-    let mut form = format!(
-        "grant_type=client_credentials&client_id={}&client_secret={}",
-        percent_encode_form(&creds.client_id),
-        percent_encode_form(&creds.client_secret)
-    );
-    if let Some(scope) = creds.scope.as_deref() {
-        form.push_str("&scope=");
-        form.push_str(&percent_encode_form(scope));
-    }
-    if let Some(audience) = creds.audience.as_deref() {
-        form.push_str("&audience=");
-        form.push_str(&percent_encode_form(audience));
-    }
-    let http = goose_io::build_http_client(|| {
-        Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .read_timeout(std::time::Duration::from_secs(30))
-    })
-    .map_err(|e| CliError::transport(format!("Could not create HTTP client: {e}")))?;
-    let response = http
-        .post(token_url)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .body(form)
-        .send()
-        .await
-        .map_err(|e| CliError::transport(format!("OAuth2 token request failed: {e}")))?;
-    let status = response.status();
-    let body = response
-        .bytes()
-        .await
-        .map_err(|e| CliError::transport(format!("Could not read OAuth2 response: {e}")))?;
-    if !status.is_success() {
-        exn::bail!(parse_http_error(
-            status,
-            &body,
-            Some("OAuth2 token request failed")
-        ));
-    }
-    let parsed: Value = serde_json::from_slice(&body)
-        .map_err(|e| CliError::transport(format!("Invalid OAuth2 token response: {e}")))?;
-    parsed
-        .get("access_token")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| CliError::transport("OAuth2 token response missing access_token").into())
 }

@@ -547,3 +547,117 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
         "missing JSON-formatted log::info! coordinator startup record: {server_logs:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn worker_readiness_banner_redacts_coordinator_credentials() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = hdr.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut sink = vec![0u8; content_len];
+                let _ = std::io::Read::read_exact(&mut reader, &mut sink);
+            }
+            let (status, body, stop) = if request_line.contains("/register") {
+                ("200 OK", r#"{"generation":"1"}"#, false)
+            } else if request_line.contains("/drain") {
+                ("200 OK", r#"{"releasable":true}"#, true)
+            } else if request_line.contains("/heartbeat") {
+                ("200 OK", r#"{"state":"Healthy"}"#, false)
+            } else {
+                ("404 Not Found", r#"{"error":"not found"}"#, false)
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut writer = stream;
+            let _ = writer.write_all(reply.as_bytes());
+            if stop {
+                break;
+            }
+        }
+    });
+
+    let fixture = CliFixture::new();
+    let join_url = format!("http://{addr}/?token=query-secret");
+    let mut worker = crate::common::ServerGuard(
+        Command::new(env!("CARGO_BIN_EXE_goose"))
+            .env("HOME", &fixture.0)
+            .env_remove("RUST_LOG")
+            .env_remove("GOOSE_TOKEN")
+            .env_remove("GOOSE_CLUSTER_TOKEN_FILE")
+            .args([
+                "worker",
+                "--join",
+                &join_url,
+                "--id",
+                "redacted-banner",
+                "--threads",
+                "1",
+                "--memory-limit",
+                "128MiB",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn goose worker"),
+    );
+
+    let mut stdout = BufReader::new(worker.0.stdout.take().expect("worker stdout"));
+    let mut banner = String::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        banner.clear();
+        let n = stdout.read_line(&mut banner).expect("read worker stdout");
+        assert!(n > 0, "worker exited before printing readiness banner");
+        if banner.contains("Goose worker 'redacted-banner' started") {
+            break;
+        }
+    }
+    assert!(
+        banner.contains("Goose worker 'redacted-banner' started"),
+        "missing readiness banner: {banner}"
+    );
+    assert!(
+        banner.contains(&format!("http://{addr}")),
+        "missing coordinator host in banner: {banner}"
+    );
+    assert!(
+        !banner.contains("query-secret") && !banner.contains("?token="),
+        "worker readiness banner leaked query secret: {banner}"
+    );
+
+    let pid = worker.0.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = worker.0.wait().expect("wait worker");
+    assert!(status.success(), "worker failed clean drain: {status:?}");
+    let _ = server.join();
+}
