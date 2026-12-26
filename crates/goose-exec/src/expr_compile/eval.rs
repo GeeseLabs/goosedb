@@ -1157,6 +1157,11 @@ impl DagNode {
 }
 
 fn dynamic_in(args: &[Value], negated: bool, active: Mask<'_>, n: usize) -> Vector {
+    if args.len() == 1 {
+        return Vector::new_constant(ScalarValue::Boolean(negated), n)
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .expect("validated mask");
+    }
     super::matchers::boolean(n, |r| {
         if active.is_some_and(|a| !a.is_selected(r)) || args[0].is_null(r) {
             return None;

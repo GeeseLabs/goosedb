@@ -221,6 +221,7 @@ impl IcebergTableSource {
             table_location: scan.table_location,
             table_uuid: None,
             format_version: scan.format_version,
+            current_schema_id: scan.all_schemas.last().map_or(0, |s| s.schema_id),
             current_snapshot_id: scan.current_snapshot_id,
             active_snapshot_id: scan.current_snapshot_id,
             snapshots: Vec::new(),

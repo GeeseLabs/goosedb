@@ -26,6 +26,7 @@ use goose_ir::runtime::EntropyDomain;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
 use goose_vector::BinaryViewBuilder;
+use goose_vector::Bitmap;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::FlatVector;
 use goose_vector::InfallibleFlatVectorBuilder;
@@ -36,6 +37,7 @@ use goose_vector::StringViewBuilder;
 use goose_vector::Utf8Type;
 use goose_vector::Vector;
 use goose_vector::concrete::BinaryType;
+use goose_vector::eval_memory::EvalScratchGuard;
 use hashcrew::xxhash::Xxh64;
 use hashcrew::xxhash::xxh64;
 
@@ -122,20 +124,96 @@ fn xxh64_scalar(value: &ScalarValue) -> u64 {
     }
 }
 
+#[inline]
+fn xxh64_flat_row(flat: &FlatVector, i: usize, null_hash: u64) -> u64 {
+    if flat.is_null(i) {
+        return null_hash;
+    }
+    match flat {
+        FlatVector::Utf8 { views, buffers, .. } => xxh64(views[i].as_bytes(buffers), 0),
+        FlatVector::Binary { views, buffers, .. } => xxh64(views[i].0.as_bytes(buffers), 0),
+        FlatVector::Variant { slices, arena, .. } => {
+            let mut h = Xxh64::with_seed(0);
+            slices[i].as_variant(arena).hash(&mut h);
+            h.digest()
+        }
+        other => xxh64_scalar(&other.get_scalar(i)),
+    }
+}
+
 fn xxh64_cell(col: &Vector, row: usize) -> u64 {
+    let null_hash = xxh64(&[], NULL_XXH64_SEED);
     match col.decoded_row(row) {
-        None => xxh64(&[], NULL_XXH64_SEED),
+        None => null_hash,
         Some(goose_vector::DecodedRow::Constant(v)) => xxh64_scalar(v),
-        Some(goose_vector::DecodedRow::Flat(flat, i)) => match flat {
-            FlatVector::Utf8 { views, buffers, .. } => xxh64(views[i].as_bytes(buffers), 0),
-            FlatVector::Binary { views, buffers, .. } => xxh64(views[i].0.as_bytes(buffers), 0),
-            FlatVector::Variant { slices, arena, .. } => {
-                let mut h = Xxh64::with_seed(0);
-                slices[i].as_variant(arena).hash(&mut h);
-                h.digest()
+        Some(goose_vector::DecodedRow::Flat(flat, i)) => xxh64_flat_row(flat, i, null_hash),
+    }
+}
+
+enum PreparedXxh64Arg<'a> {
+    Const(u64),
+    Dict {
+        indices: &'a [u32],
+        outer_nulls: Option<&'a Bitmap>,
+        entry_hashes: Vec<u64>,
+    },
+    Dynamic(&'a Vector),
+}
+
+impl<'a> PreparedXxh64Arg<'a> {
+    fn prepare(
+        arg: &'a Vector,
+        active_bm: Option<&Bitmap>,
+        active_rows: usize,
+        null_hash: u64,
+        scratch: &mut EvalScratchGuard,
+    ) -> Self {
+        match arg {
+            Vector::Constant(c) => Self::Const(xxh64_scalar(c.value())),
+            Vector::Dictionary(d) => {
+                let dict_len = d.values.len();
+                if dict_len == 0 {
+                    return Self::Const(null_hash);
+                }
+                let scratch_bytes = dict_len
+                    .saturating_mul(size_of::<u64>())
+                    .saturating_add(dict_len.div_ceil(64) * size_of::<u64>());
+                if dict_len < active_rows && scratch.try_reserve_additional(scratch_bytes).is_ok() {
+                    let (_, used) = d.active_codes(active_bm);
+                    let mut entry_hashes = vec![null_hash; dict_len];
+                    for code in used.iter_set_bits() {
+                        entry_hashes[code] = xxh64_flat_row(d.values.as_ref(), code, null_hash);
+                    }
+                    Self::Dict {
+                        indices: d.indices.as_slice(),
+                        outer_nulls: d.nulls.as_ref(),
+                        entry_hashes,
+                    }
+                } else {
+                    Self::Dynamic(arg)
+                }
             }
-            other => xxh64_scalar(&other.get_scalar(i)),
-        },
+            Vector::Flat(_) => Self::Dynamic(arg),
+        }
+    }
+
+    #[inline]
+    fn hash_row(&self, row: usize, null_hash: u64) -> u64 {
+        match self {
+            Self::Const(h) => *h,
+            Self::Dict {
+                indices,
+                outer_nulls,
+                entry_hashes,
+            } => {
+                if outer_nulls.is_some_and(|n| !n.is_set(row)) {
+                    null_hash
+                } else {
+                    entry_hashes[indices[row] as usize]
+                }
+            }
+            Self::Dynamic(col) => xxh64_cell(col, row),
+        }
     }
 }
 
@@ -170,15 +248,23 @@ pub(crate) fn eval_xxhash64(
             .with_active_rows(active.and_then(SelectivityVector::bitmap))
             .map_err(FunctionError::from_vector);
     }
+    let null_hash = xxh64(&[], NULL_XXH64_SEED);
+    let active_bm = active.and_then(SelectivityVector::bitmap);
+    let active_rows = active.map_or(len, SelectivityVector::active_count);
+    let mut scratch = EvalScratchGuard::default();
+    let prepared: Vec<_> = args
+        .iter()
+        .map(|&arg| PreparedXxh64Arg::prepare(arg, active_bm, active_rows, null_hash, &mut scratch))
+        .collect();
     let mut builder = <Int64Type as goose_vector::ConcreteType>::Builder::with_capacity(len);
     for row in 0..len {
         if active.is_some_and(|sel| !sel.is_selected(row)) {
             builder.append_null();
             continue;
         }
-        let mut acc = xxh64_cell(args[0], row);
-        for arg in &args[1..] {
-            acc = combine_xxh64(acc, xxh64_cell(arg, row));
+        let mut acc = prepared[0].hash_row(row, null_hash);
+        for arg in &prepared[1..] {
+            acc = combine_xxh64(acc, arg.hash_row(row, null_hash));
         }
         builder.append(Int64(acc as i64));
     }

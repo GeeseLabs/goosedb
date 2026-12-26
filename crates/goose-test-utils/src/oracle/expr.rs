@@ -433,6 +433,9 @@ pub(super) fn eval_expr(
             negated,
         } => {
             let v = eval_expr(ctx, expr, schema, row)?;
+            if list.is_empty() {
+                return Ok(ScalarValue::Boolean(*negated));
+            }
             if v.is_null() {
                 return Ok(ScalarValue::Null(DataType::Boolean));
             }

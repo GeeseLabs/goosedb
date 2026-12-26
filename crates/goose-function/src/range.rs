@@ -147,14 +147,13 @@ pub fn eval_expr_range_with(
             if !safe(expr) || !list.iter().all(safe) {
                 return None;
             }
-            let vr = eval_expr_range_with(expr, schema, column_range);
             if list.is_empty() {
-                // The matcher propagates a NULL probe before testing membership.
                 return Some(DataRange::Boolean(NullRange::new(
                     (*negated, *negated),
-                    vr.as_ref().is_none_or(DataRange::contains_null),
+                    false,
                 )));
             }
+            let vr = eval_expr_range_with(expr, schema, column_range);
             // IN with a NULL arm can be true or unknown, never false. Keep
             // both outcomes even when the probe has no usable statistics.
             if vr.is_none()

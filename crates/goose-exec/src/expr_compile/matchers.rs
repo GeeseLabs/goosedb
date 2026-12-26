@@ -169,6 +169,7 @@ fn number_key(value: &ScalarValue) -> Option<i128> {
 #[derive(Debug, Clone)]
 pub struct CompiledInSet {
     keys: Storage,
+    empty: bool,
     has_null: bool,
     negated: bool,
 }
@@ -257,6 +258,7 @@ impl CompiledInSet {
         };
         Some(Self {
             keys,
+            empty: list.is_empty(),
             has_null,
             negated,
         })
@@ -277,6 +279,9 @@ impl CompiledInSet {
     }
 
     pub fn probe(&self, input: &Vector, row: usize) -> Option<bool> {
+        if self.empty {
+            return Some(self.negated);
+        }
         let found = match input.decoded_row(row)? {
             goose_vector::DecodedRow::Flat(flat, r) => self.keys.flat(flat, r),
             goose_vector::DecodedRow::Constant(sv) => self.keys.scalar(sv),
@@ -293,6 +298,9 @@ impl CompiledInSet {
             return 0;
         }
         let masked = active.is_some_and(|m| !m.is_all_selected());
+        if self.empty {
+            return eval::bitmap_bytes(input.len()) * usize::from(masked);
+        }
         match input {
             Vector::Dictionary(d) if d.values.len() < input.len() => {
                 let mut bytes = 0usize;
@@ -315,6 +323,11 @@ impl CompiledInSet {
         let len = input.len();
         if len == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
             return Vector::new_null(DataType::Boolean, len);
+        }
+        if self.empty {
+            return Vector::new_constant(ScalarValue::Boolean(self.negated), len)
+                .with_active_rows(active.and_then(SelectivityVector::bitmap))
+                .expect("validated mask");
         }
         if let Vector::Constant(_) = input {
             let v = self
@@ -344,7 +357,7 @@ impl CompiledInSet {
 
     pub(super) fn filter_workspace(&self, input: &Vector) -> usize {
         let mut bytes = eval::bitmap_bytes(input.len());
-        if self.negated && self.has_null {
+        if self.empty || (self.negated && self.has_null) {
             return bytes;
         }
         if let Vector::Dictionary(d) = input
@@ -367,6 +380,15 @@ impl CompiledInSet {
             || active.is_some_and(SelectivityVector::is_empty_selection)
         {
             return SelectivityVector::empty(len);
+        }
+        if self.empty {
+            return if self.negated {
+                active
+                    .cloned()
+                    .unwrap_or_else(|| SelectivityVector::all(len))
+            } else {
+                SelectivityVector::empty(len)
+            };
         }
         if let Vector::Constant(_) = input {
             return if self.probe(input, 0) == Some(true) {

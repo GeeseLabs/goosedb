@@ -2427,6 +2427,257 @@ fn added_time_column_uses_its_iceberg_default() {
     }
 }
 
+#[test]
+fn v3_appendix_d_nested_struct_list_map_defaults_decode_by_schema() {
+    use goose_ir::variant::VariantRef;
+
+    let struct_field: goose_io::test_utils::iceberg::reader::IcebergField =
+        serde_json::from_value(serde_json::json!({
+            "id": 10,
+            "name": "meta",
+            "type": {
+                "type": "struct",
+                "fields": [
+                    {"id": 11, "name": "count", "required": true, "type": "int"},
+                    {"id": 12, "name": "day", "required": false, "type": "date"},
+                    {"id": 13, "name": "tag", "required": false, "type": "string", "initial-default": "v0"},
+                    {"id": 14, "name": "note", "required": false, "type": "string"}
+                ]
+            },
+            "required": false,
+            "initial-default": {"11": 42, "12": "2026-01-02"}
+        }))
+        .unwrap();
+    let ScalarValue::Variant(v) = struct_field
+        .parse_default(struct_field.initial_default.as_ref().unwrap())
+        .unwrap()
+    else {
+        panic!("expected Variant for struct default");
+    };
+    assert_eq!(v.as_ref().get_field("count"), Some(VariantRef::Int(42)));
+    assert_eq!(v.as_ref().get_field("tag"), Some(VariantRef::String("v0")));
+    assert_eq!(v.as_ref().get_field("note"), Some(VariantRef::JsonNull));
+    assert!(matches!(
+        v.as_ref().get_field("day"),
+        Some(VariantRef::Date32(_))
+    ));
+    // Field names instead of stringified field-ids must fail closed.
+    assert!(
+        struct_field
+            .parse_default(&serde_json::json!({"count": 42}))
+            .is_err()
+    );
+
+    let map_field: goose_io::test_utils::iceberg::reader::IcebergField =
+        serde_json::from_value(serde_json::json!({
+            "id": 20,
+            "name": "labels",
+            "type": {
+                "type": "map",
+                "key-id": 21,
+                "key": "string",
+                "value-id": 22,
+                "value": "long",
+                "value-required": true
+            },
+            "required": false,
+            "initial-default": {"keys": ["env", "tier"], "values": [1, 2]}
+        }))
+        .unwrap();
+    let ScalarValue::Variant(mv) = map_field
+        .parse_default(map_field.initial_default.as_ref().unwrap())
+        .unwrap()
+    else {
+        panic!("expected Variant for map default");
+    };
+    assert_eq!(mv.as_ref().get_field("env"), Some(VariantRef::Int(1)));
+    assert_eq!(mv.as_ref().get_field("tier"), Some(VariantRef::Int(2)));
+    assert_eq!(mv.as_ref().get_field("keys"), None);
+    // Mismatched keys/values or raw JSON objects must fail closed.
+    assert!(
+        map_field
+            .parse_default(&serde_json::json!({"keys": ["a"], "values": [1, 2]}))
+            .is_err()
+    );
+    assert!(
+        map_field
+            .parse_default(&serde_json::json!({"env": 1}))
+            .is_err()
+    );
+
+    let list_field: goose_io::test_utils::iceberg::reader::IcebergField =
+        serde_json::from_value(serde_json::json!({
+            "id": 30,
+            "name": "items",
+            "type": {
+                "type": "list",
+                "element-id": 31,
+                "element-required": true,
+                "element": {
+                    "type": "struct",
+                    "fields": [{"id": 32, "name": "k", "required": true, "type": "int"}]
+                }
+            },
+            "required": false,
+            "initial-default": [{"32": 7}, {"32": 9}]
+        }))
+        .unwrap();
+    let ScalarValue::Variant(lv) = list_field
+        .parse_default(list_field.initial_default.as_ref().unwrap())
+        .unwrap()
+    else {
+        panic!("expected Variant for list default");
+    };
+    assert_eq!(
+        lv.as_ref().get_index(0).and_then(|e| e.get_field("k")),
+        Some(VariantRef::Int(7))
+    );
+    assert_eq!(
+        lv.as_ref().get_index(1).and_then(|e| e.get_field("k")),
+        Some(VariantRef::Int(9))
+    );
+}
+
+#[test]
+fn existing_entry_with_none_sequence_does_not_inherit_manifest_sequence() {
+    use goose_io::iceberg::manifest::DataFileEntry;
+    use goose_io::iceberg::manifest::ManifestEntry;
+    use goose_io::iceberg::manifest::ManifestListEntry;
+    use goose_io::iceberg::manifest::write_manifest_file;
+    use goose_io::iceberg::manifest::write_manifest_list_with_meta;
+
+    let dir = integer_snapshot();
+    let meta = goose_io::IcebergTableMetadata::load_from_table_dir(dir.path()).unwrap();
+    let snap = meta.resolve_snapshot(None).unwrap().unwrap().clone();
+    let ml_path = dir.path().join(
+        snap.manifest_list
+            .trim_start_matches(&meta.location)
+            .trim_start_matches('/'),
+    );
+    let mut mlist = goose_io::iceberg::manifest::read_manifest_list(&ml_path).unwrap();
+    let manifest_path = dir.path().join(
+        mlist[0]
+            .manifest_path
+            .trim_start_matches(&meta.location)
+            .trim_start_matches('/'),
+    );
+    let mut entries = goose_io::iceberg::manifest::read_manifest_file(&manifest_path).unwrap();
+    // Rewrite data entry as EXISTING (`status = 0`) with `sequence_number = None` inside a
+    // manifest whose `manifest.sequence_number = 5`, plus a pos-delete at `sequence_number = 3`
+    // deleting row 0. If EXISTING wrongly inherited seq=5, the delete (seq=3) would be skipped!
+    let data_path = entries[0].data_file.file_path.clone();
+    entries[0].status = 0;
+    entries[0].sequence_number = None;
+    write_manifest_file(
+        &manifest_path,
+        meta.current_schema().unwrap(),
+        None,
+        &entries,
+    )
+    .unwrap();
+    mlist[0].manifest_length = std::fs::metadata(&manifest_path).unwrap().len() as i64;
+    mlist[0].sequence_number = 5;
+    mlist[0].min_sequence_number = 0;
+    mlist[0].added_files_count = 0;
+    mlist[0].existing_files_count = entries.len() as i32;
+    mlist[0].added_rows_count = Some(0);
+    mlist[0].existing_rows_count = Some(entries.iter().map(|e| e.data_file.record_count).sum());
+
+    // Write a separate position-delete file at seq=3 deleting row 0 of `data_path`.
+    let del_parquet = dir.path().join("data/pos-del-seq3.parquet");
+    let del_schema = Schema::new(vec![
+        Field::non_null("file_path", DataType::Utf8),
+        Field::non_null("pos", DataType::Int64),
+    ]);
+    let del_batch = RowVector::new(
+        Arc::new(del_schema.clone()),
+        vec![
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(data_path)]).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(0)]).unwrap(),
+        ],
+    )
+    .unwrap();
+    goose_io::write_parquet_file(&del_parquet, &del_schema, &[del_batch], 1024).unwrap();
+    let del_uri = format!(
+        "{}/data/pos-del-seq3.parquet",
+        meta.location.trim_end_matches('/')
+    );
+    let del_manifest = dir.path().join("metadata/del-seq3.avro");
+    let del_entry = ManifestEntry {
+        status: 1,
+        snapshot_id: Some(snap.snapshot_id),
+        sequence_number: Some(3),
+        file_sequence_number: Some(3),
+        first_row_id: None,
+        data_file: DataFileEntry {
+            content: 1,
+            file_path: del_uri,
+            file_format: "PARQUET".into(),
+            partition: Default::default(),
+            record_count: 1,
+            file_size_in_bytes: std::fs::metadata(&del_parquet).unwrap().len() as i64,
+            column_sizes: Default::default(),
+            value_counts: Default::default(),
+            null_value_counts: Default::default(),
+            nan_value_counts: Default::default(),
+            lower_bounds: Default::default(),
+            upper_bounds: Default::default(),
+            split_offsets: vec![],
+            equality_ids: vec![],
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        },
+    };
+    write_manifest_file(
+        &del_manifest,
+        meta.current_schema().unwrap(),
+        None,
+        &[del_entry],
+    )
+    .unwrap();
+    mlist.push(ManifestListEntry {
+        manifest_path: format!(
+            "{}/metadata/del-seq3.avro",
+            meta.location.trim_end_matches('/')
+        ),
+        manifest_length: std::fs::metadata(&del_manifest).unwrap().len() as i64,
+        partition_spec_id: 0,
+        content: 1,
+        sequence_number: 3,
+        min_sequence_number: 3,
+        added_snapshot_id: snap.snapshot_id,
+        added_files_count: 1,
+        existing_files_count: 0,
+        deleted_files_count: 0,
+        added_rows_count: Some(1),
+        existing_rows_count: Some(0),
+        deleted_rows_count: 0,
+        partitions: Some(vec![]),
+        first_row_id: None,
+    });
+    write_manifest_list_with_meta(&ml_path, &mlist, 2, snap.snapshot_id, None, 5).unwrap();
+
+    let source = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    let (morsels, _) = source
+        .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1024))
+        .unwrap();
+    let mut rows = Vec::new();
+    for m in &morsels {
+        for batch in source.read_morsel(m, 1024).unwrap() {
+            for r in batch.active_indices() {
+                rows.push(batch.get_row(r));
+            }
+        }
+    }
+    // `integer_snapshot` has 2 rows (2, 7); deleting pos 0 must leave exactly 1 row!
+    assert_eq!(
+        rows.len(),
+        1,
+        "EXISTING file with seq=None must resolve to seq=0 so seq=3 position delete still applies"
+    );
+}
+
 // Model a second live file in a rewritten manifest, before either statistics
 // path consumes it. Each path starts with a fresh source.
 fn second_file_metrics(

@@ -221,7 +221,7 @@ fn test_data_file() -> DataFileEntry {
 }
 
 #[test]
-fn inherited_ids_include_deleted_predecessors_and_skip_already_assigned_files() {
+fn inherited_ids_exclude_deleted_entries_and_skip_already_assigned_files() {
     let data = test_data_file();
     let mut entries =
         [(2, None), (0, Some(3)), (1, None), (0, None)].map(|(status, first_row_id)| {
@@ -237,7 +237,7 @@ fn inherited_ids_include_deleted_predecessors_and_skip_already_assigned_files() 
     resolve_file_row_ids(&mut entries, 0, Some(42)).unwrap();
     assert_eq!(
         entries.map(|e| e.first_row_id),
-        [Some(42), Some(3), Some(45), Some(48)]
+        [None, Some(3), Some(42), Some(45)]
     );
 }
 

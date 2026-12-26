@@ -339,12 +339,9 @@ pub(super) fn build_snapshot_artifacts(
                 continue;
             }
             manifest.first_row_id = state.next_row_id_after(inherited_rows)?;
-            // File ID inheritance advances past deleted entries as well.
-            for count in [
-                manifest.added_rows_count,
-                manifest.existing_rows_count,
-                Some(manifest.deleted_rows_count),
-            ] {
+            // Per the Iceberg v3 Row Lineage spec, inherited manifest row ID ranges advance only
+            // across live (`added` + `existing`) entries and exclude `deleted_rows_count`.
+            for count in [manifest.added_rows_count, manifest.existing_rows_count] {
                 let rows = count.filter(|&n| n >= 0).ok_or_else(|| {
                     IoError::data_corruption("Invalid inherited manifest row count")
                 })?;

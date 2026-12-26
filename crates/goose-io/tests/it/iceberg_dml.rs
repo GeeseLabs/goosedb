@@ -417,7 +417,19 @@ fn commit_iceberg_dml_puffin_dv_merge_file_drop_and_conflicts() {
         vec![0, 2, 4]
     );
 
-    // 4. Negative edge matrix: stale snapshot, unknown file, out-of-bounds pos.
+    // 4. Negative edge matrix: stale snapshot, schema evolution, unknown file, out-of-bounds pos.
+    let mut schema_conflict = IcebergDmlRequest::new(snap3);
+    schema_conflict.base_schema_id = Some(999);
+    schema_conflict
+        .deleted_positions
+        .insert(file_a.clone(), vec![0]);
+    let schema_err = commit_iceberg_dml_location(&loc, schema_conflict, &creds).unwrap_err();
+    assert_eq!(schema_err.code, ErrorCode::CasConflict);
+    assert!(
+        schema_err.message.contains("schema evolved"),
+        "expected schema evolution conflict, got: {}",
+        schema_err.message
+    );
     assert_eq!(
         commit_iceberg_dml_location(&loc, IcebergDmlRequest::new(init.snapshot_id), &creds)
             .unwrap_err()

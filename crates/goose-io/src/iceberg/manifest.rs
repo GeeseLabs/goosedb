@@ -687,6 +687,21 @@ fn scalar_to_raw_partition(sv: &ScalarValue) -> spec_raw::RawPartitionValue {
 }
 
 /// Resolve inherited IDs in manifest order before skipping deleted or unselected files.
+/// Resolves a manifest entry's effective data sequence number per the Iceberg v2/v3 spec:
+/// only `ADDED` (`status == 1`) entries inherit `manifest.sequence_number`; `EXISTING`
+/// (`status == 0`) entries with a missing sequence number belong to v1/pre-sequence snapshots
+/// and resolve to `0`, never inheriting a rewritten manifest's higher sequence number.
+pub(crate) fn effective_entry_sequence_number(
+    entry: &ManifestEntry,
+    manifest: &ManifestListEntry,
+) -> i64 {
+    if entry.status == 1 {
+        entry.sequence_number.unwrap_or(manifest.sequence_number)
+    } else {
+        entry.sequence_number.unwrap_or(0)
+    }
+}
+
 pub(crate) fn resolve_file_row_ids(
     entries: &mut [ManifestEntry],
     content: i32,
@@ -708,7 +723,7 @@ pub(crate) fn resolve_file_row_ids(
                 "Invalid manifest entry status or row count",
             )));
         }
-        if content == 0 && entry.data_file.content == 0 {
+        if content == 0 && entry.data_file.content == 0 && entry.status != 2 {
             if entry.first_row_id.is_none()
                 && let Some(start) = cursor
             {

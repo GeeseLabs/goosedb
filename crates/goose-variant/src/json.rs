@@ -21,6 +21,7 @@ use goose_types::temporal::format_date32;
 use stacksafe::stacksafe;
 
 use super::builder::VariantBuilder;
+use super::path::PathSegment;
 use super::value::VariantRef;
 use super::value::VariantValue;
 
@@ -158,8 +159,16 @@ pub fn parse_json_paths_with_scratch(
 /// Validate the entire input and borrow the selected member's original JSON
 /// bytes. A later duplicate replaces an earlier value, including a missing path.
 pub fn json_leaf<'a>(input: &'a str, path: &[String]) -> Result<Option<&'a str>, IrError> {
-    let mut scratch = String::new();
-    let mut parser = JsonParser::new(input, &mut scratch);
+    json_leaf_with_scratch(input, path, &mut String::new())
+}
+
+/// Like [`json_leaf`], reusing a caller-owned escape scratch buffer across rows.
+pub fn json_leaf_with_scratch<'a>(
+    input: &'a str,
+    path: &[String],
+    scratch: &mut String,
+) -> Result<Option<&'a str>, IrError> {
+    let mut parser = JsonParser::new(input, scratch);
     let mut unused = VariantBuilder::new();
     let mut found = None;
     parser.skip_ws();
@@ -182,11 +191,31 @@ pub fn json_leaf<'a>(input: &'a str, path: &[String]) -> Result<Option<&'a str>,
     Ok(found)
 }
 
+/// Validate the entire input and borrow the raw JSON bytes of the value at `path`,
+/// supporting object fields and non-negative array indexes. Later duplicate object
+/// keys replace earlier values, including clearing descendants when absent.
+pub fn json_path_leaf_with_scratch<'a>(
+    input: &'a str,
+    path: &[PathSegment],
+    scratch: &mut String,
+) -> Result<Option<&'a str>, IrError> {
+    let mut parser = JsonParser::new(input, scratch);
+    let mut unused = VariantBuilder::new();
+    let mut found = None;
+    parser.parse_leaf_step(&mut unused, path, &mut found)?;
+    parser.end()?;
+    Ok(found)
+}
+
 enum ObjectMode<'a, 'p, 'r> {
     Full,
     Prune(&'p FieldProjection),
     SingleLeaf {
         path: &'p [String],
+        found: &'r mut Option<&'a str>,
+    },
+    SinglePathLeaf {
+        path: &'p [PathSegment],
         found: &'r mut Option<&'a str>,
     },
     MultiLeaf {
@@ -307,6 +336,71 @@ impl<'a, 's> JsonParser<'a, 's> {
         }
     }
 
+    fn parse_leaf_step(
+        &mut self,
+        builder: &mut VariantBuilder,
+        path: &[PathSegment],
+        found: &mut Option<&'a str>,
+    ) -> Result<(), IrError> {
+        self.skip_ws();
+        match path.first() {
+            None => {
+                let start = self.pos;
+                self.parse_value::<false>(builder)?;
+                *found = Some(&self.src[start..self.pos]);
+                Ok(())
+            }
+            Some(PathSegment::Field(_)) if self.peek() == Some(b'{') => {
+                self.parse_object::<false>(builder, ObjectMode::SinglePathLeaf { path, found })
+            }
+            Some(PathSegment::Index(i)) if *i >= 0 && self.peek() == Some(b'[') => {
+                self.parse_array_leaf(builder, *i as usize, &path[1..], found)
+            }
+            _ => self.parse_value::<false>(builder),
+        }
+    }
+
+    #[stacksafe]
+    fn parse_array_leaf(
+        &mut self,
+        builder: &mut VariantBuilder,
+        target_index: usize,
+        rest: &[PathSegment],
+        found: &mut Option<&'a str>,
+    ) -> Result<(), IrError> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(());
+        }
+        let mut index = 0usize;
+        loop {
+            if index == target_index {
+                self.parse_leaf_step(builder, rest, found)?;
+            } else {
+                self.parse_value::<false>(builder)?;
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    index += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(IrError::invalid_sql(format!(
+                        "Expected ',' or ']' in JSON array at byte {}",
+                        self.pos
+                    )));
+                }
+            }
+        }
+    }
+
     #[stacksafe]
     fn parse_array<const EMIT: bool>(
         &mut self,
@@ -382,7 +476,9 @@ impl<'a, 's> JsonParser<'a, 's> {
             let keep = match &mode {
                 ObjectMode::Full => EMIT,
                 ObjectMode::Prune(_) => EMIT && selected.is_some(),
-                ObjectMode::SingleLeaf { .. } | ObjectMode::MultiLeaf { .. } => false,
+                ObjectMode::SingleLeaf { .. }
+                | ObjectMode::SinglePathLeaf { .. }
+                | ObjectMode::MultiLeaf { .. } => false,
             };
             if keep {
                 builder.add_string(key)?;
@@ -391,10 +487,15 @@ impl<'a, 's> JsonParser<'a, 's> {
                 ObjectMode::MultiLeaf { tree, .. } => tree.children.get(key),
                 _ => None,
             };
-            let follow_single = matches!(
-                &mode,
-                ObjectMode::SingleLeaf { path, .. } if path.first().is_some_and(|field| field == key)
-            );
+            let follow_single = match &mode {
+                ObjectMode::SingleLeaf { path, .. } => {
+                    path.first().is_some_and(|field| field == key)
+                }
+                ObjectMode::SinglePathLeaf { path, .. } => {
+                    matches!(path.first(), Some(PathSegment::Field(field)) if field == key)
+                }
+                _ => false,
+            };
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(IrError::invalid_sql(format!(
@@ -444,6 +545,10 @@ impl<'a, 's> JsonParser<'a, 's> {
                             **found = Some(&self.src[start..self.pos]);
                         }
                     }
+                }
+                ObjectMode::SinglePathLeaf { path, found } if follow_single => {
+                    **found = None;
+                    self.parse_leaf_step(builder, &path[1..], found)?;
                 }
                 ObjectMode::Prune(_)
                     if let Some(child) = selected.filter(|field| keep && !field.whole)

@@ -548,6 +548,7 @@ impl IcebergTableSource {
             table_uuid: (!metadata.table_uuid.is_empty())
                 .then(|| metadata.table_uuid.into_boxed_str()),
             format_version: metadata.format_version,
+            current_schema_id: metadata.current_schema_id,
             current_snapshot_id: metadata.current_snapshot_id,
             active_snapshot_id,
             snapshots: metadata.snapshots,

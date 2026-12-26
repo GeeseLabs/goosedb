@@ -151,6 +151,146 @@ where
     ))
 }
 
+fn append_dedup_variant_slice(
+    builder: &mut VariantVectorBuilder,
+    seen: &mut TableMap<(usize, u32, u32), VariantSlice>,
+    seen_guard: &mut crate::eval_memory::EvalScratchGuard,
+    arena_ptr: usize,
+    arena_bytes: &[u8],
+    slice: VariantSlice,
+) -> exn::Result<(), VectorError> {
+    let key = (arena_ptr, slice.offset, slice.len);
+    if let Some(&dest) = seen.get(&key) {
+        return builder.try_append_slice(dest);
+    }
+    let dest = builder.try_append_variant_bytes_slice(slice.as_bytes(arena_bytes))?;
+    if crate::eval_memory::is_active() && seen.len() == seen.capacity() {
+        let next_cap = seen.capacity().max(8).saturating_mul(2);
+        seen_guard.try_reserve_total(
+            next_cap.saturating_mul(size_of::<((usize, u32, u32), VariantSlice)>() + 8),
+        )?;
+    }
+    seen.insert(key, dest);
+    Ok(())
+}
+
+fn concat_variant_vectors(
+    vectors: &[&Vector],
+    total_len: usize,
+) -> exn::Result<FlatVector, VectorError> {
+    let mut builder = VariantVectorBuilder::try_with_capacity(total_len)?;
+    let mut seen: TableMap<(usize, u32, u32), VariantSlice> = TableMap::default();
+    let mut seen_guard = crate::eval_memory::EvalScratchGuard::default();
+    for v in vectors {
+        match *v {
+            Vector::Constant(c) => {
+                if v.data_type() != DataType::Variant {
+                    exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
+                }
+                if c.len == 0 {
+                    continue;
+                }
+                match c.value() {
+                    ScalarValue::Null(_) => {
+                        for _ in 0..c.len {
+                            builder.append_null();
+                        }
+                    }
+                    ScalarValue::Variant(vv) => {
+                        let bytes = vv.as_bytes();
+                        let len = checked_vector_u32(bytes.len(), "Variant payload")?;
+                        let key = (bytes.as_ptr() as usize, 0, len);
+                        let (dest, remaining) = if let Some(&dest) = seen.get(&key) {
+                            (dest, c.len)
+                        } else {
+                            let dest = builder.try_append_variant_bytes_slice(bytes)?;
+                            if crate::eval_memory::is_active() && seen.len() == seen.capacity() {
+                                let next_cap = seen.capacity().max(8).saturating_mul(2);
+                                seen_guard.try_reserve_total(next_cap.saturating_mul(
+                                    size_of::<((usize, u32, u32), VariantSlice)>() + 8,
+                                ))?;
+                            }
+                            seen.insert(key, dest);
+                            (dest, c.len - 1)
+                        };
+                        for _ in 0..remaining {
+                            builder.try_append_slice(dest)?;
+                        }
+                    }
+                    _ => exn::bail!(VectorError::type_mismatch("Type mismatch during concat")),
+                }
+            }
+            Vector::Dictionary(d) => {
+                let FlatVector::Variant {
+                    slices,
+                    arena,
+                    nulls: val_nulls,
+                } = d.values.as_ref()
+                else {
+                    exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
+                };
+                let arena_ptr = arena.as_ptr() as usize;
+                let arena_bytes = arena.as_slice();
+                let dict_slices = slices.as_slice();
+                let outer_nulls = d.nulls.as_ref();
+                let inner_nulls = val_nulls.as_ref();
+                for (row, &idx) in d.indices.as_slice().iter().enumerate() {
+                    if outer_nulls.is_some_and(|n| !n.is_set(row)) {
+                        builder.append_null();
+                        continue;
+                    }
+                    let i = idx as usize;
+                    if i >= dict_slices.len() {
+                        exn::bail!(VectorError::data_corruption(
+                            "Dictionary index out of bounds during concat"
+                        ));
+                    }
+                    if inner_nulls.is_some_and(|n| !n.is_set(i)) {
+                        builder.append_null();
+                        continue;
+                    }
+                    append_dedup_variant_slice(
+                        &mut builder,
+                        &mut seen,
+                        &mut seen_guard,
+                        arena_ptr,
+                        arena_bytes,
+                        dict_slices[i],
+                    )?;
+                }
+            }
+            Vector::Flat(FlatVector::Variant {
+                slices,
+                arena,
+                nulls,
+            }) => {
+                let arena_ptr = arena.as_ptr() as usize;
+                let arena_bytes = arena.as_slice();
+                for (i, &slice) in slices.as_slice().iter().enumerate() {
+                    if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
+                        builder.append_null();
+                    } else {
+                        append_dedup_variant_slice(
+                            &mut builder,
+                            &mut seen,
+                            &mut seen_guard,
+                            arena_ptr,
+                            arena_bytes,
+                            slice,
+                        )?;
+                    }
+                }
+            }
+            Vector::Flat(_) => {
+                exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
+            }
+        }
+    }
+    drop(seen);
+    drop(seen_guard);
+    builder.try_finish()
+}
+
 impl Vector {
     pub fn from_scalars(
         data_type: &DataType,
@@ -505,28 +645,7 @@ impl Vector {
                     nulls,
                 }
             }
-            DataType::Variant => {
-                let mut builder = VariantVectorBuilder::with_capacity(total_len);
-                for v in vectors {
-                    let FlatVector::Variant {
-                        slices,
-                        arena,
-                        nulls,
-                    } = v.try_to_flat_shared()?
-                    else {
-                        exn::bail!(VectorError::type_mismatch("Type mismatch during concat"));
-                    };
-                    let arena_bytes = arena.as_slice();
-                    for (i, slice) in slices.as_slice().iter().enumerate() {
-                        if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                            builder.append_null();
-                        } else {
-                            builder.try_append_variant_bytes(slice.as_bytes(arena_bytes))?;
-                        }
-                    }
-                }
-                builder.try_finish()?
-            }
+            DataType::Variant => concat_variant_vectors(vectors, total_len)?,
             DataType::Null => return Ok(Vector::new_null(DataType::Null, total_len)),
             _ => exn::bail!(VectorError::type_mismatch(format!(
                 "Unsupported DataType during concat: {data_type:?}"

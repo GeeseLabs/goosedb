@@ -24,6 +24,7 @@ use goose_ir::variant::PathSegment;
 use goose_ir::variant::VariantBuilder;
 use goose_ir::variant::VariantPath;
 use goose_ir::variant::VariantRef;
+use goose_ir::variant::json::json_path_leaf_with_scratch;
 use goose_ir::variant::json::parse_json_paths_with_scratch;
 use goose_ir::variant::parse_json;
 use goose_vector::AlignedBuffer;
@@ -671,14 +672,188 @@ enum LookupKey<'a> {
     ParsedPath(&'a VariantPath),
 }
 
-fn eval_path<'a>(mut cur: VariantRef<'a>, path: &VariantPath) -> Option<VariantRef<'a>> {
-    for seg in path.segments() {
+fn eval_path<'a>(cur: VariantRef<'a>, path: &VariantPath) -> Option<VariantRef<'a>> {
+    eval_path_segments(cur, path.segments())
+}
+
+fn eval_path_segments<'a>(
+    mut cur: VariantRef<'a>,
+    segments: &[PathSegment],
+) -> Option<VariantRef<'a>> {
+    for seg in segments {
         cur = match seg {
             PathSegment::Field(k) => cur.get_field(k)?,
             PathSegment::Index(i) => cur.get_index(*i)?,
         };
     }
     Some(cur)
+}
+
+/// Validates full JSON text per active row while materializing only the projected
+/// leaf at `segments` instead of building a full-document `Variant` column.
+fn eval_utf8_json_path(
+    target: &Vector,
+    segments: &[PathSegment],
+    as_str: bool,
+    active: Option<&SelectivityVector>,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    let out_dt = if as_str {
+        DataType::Utf8
+    } else {
+        DataType::Variant
+    };
+    let prefix_len = segments
+        .iter()
+        .position(|seg| matches!(seg, PathSegment::Index(i) if *i < 0))
+        .unwrap_or(segments.len());
+    let (prefix, tail) = segments.split_at(prefix_len);
+
+    let mut json_scratch = String::new();
+    let mut vb = VariantBuilder::new();
+    let mut bytes = Vec::new();
+    if let Some(value) = target.broadcast_value() {
+        if value.is_null() {
+            return Ok(Vector::new_null(out_dt, len));
+        }
+        let ScalarValue::Utf8(s) = value else {
+            exn::bail!(FunctionError::type_mismatch(format!(
+                "Variant extraction expects Variant or Utf8, got {}",
+                value.data_type()
+            )));
+        };
+        let Some(leaf_json) = json_path_leaf_with_scratch(s, prefix, &mut json_scratch)
+            .map_err(FunctionError::from_ir)?
+        else {
+            return Ok(Vector::new_null(out_dt, len));
+        };
+        let mut parse_guard = EvalScratchGuard::default();
+        if goose_vector::eval_memory::is_active() {
+            parse_guard
+                .try_reserve_total(VariantVectorBuilder::row_workspace(
+                    leaf_json.len(),
+                    json_entries(leaf_json),
+                ))
+                .map_err(FunctionError::from_vector)?;
+        }
+        parse_json_paths_with_scratch(leaf_json, &mut vb, None, &mut json_scratch)
+            .map_err(FunctionError::from_ir)?;
+        vb.finish_append_to(&mut bytes)
+            .map_err(FunctionError::from_ir)?;
+        let found = eval_path_segments(VariantRef::from_trusted_bytes(&bytes), tail);
+        return constant_lookup(found, as_str, len)?
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector);
+    }
+
+    if as_str {
+        let mut out =
+            StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
+        let mut parse_guard = EvalScratchGuard::default();
+        let mut format_guard = EvalScratchGuard::default();
+        let mut fmt_scratch = String::new();
+        for row in 0..len {
+            if active.is_some_and(|s| !s.is_selected(row)) {
+                out.append_null();
+                continue;
+            }
+            let Some(text) = text_at(target, row)? else {
+                out.append_null();
+                continue;
+            };
+            let Some(leaf_json) = json_path_leaf_with_scratch(text, prefix, &mut json_scratch)
+                .map_err(FunctionError::from_ir)?
+            else {
+                out.append_null();
+                continue;
+            };
+            if goose_vector::eval_memory::is_active() {
+                parse_guard
+                    .try_reserve_total(VariantVectorBuilder::row_workspace(
+                        leaf_json.len(),
+                        json_entries(leaf_json),
+                    ))
+                    .map_err(FunctionError::from_vector)?;
+            }
+            vb.clear();
+            bytes.clear();
+            parse_json_paths_with_scratch(leaf_json, &mut vb, None, &mut json_scratch)
+                .map_err(FunctionError::from_ir)?;
+            vb.finish_append_to(&mut bytes)
+                .map_err(FunctionError::from_ir)?;
+            let found = eval_path_segments(VariantRef::from_trusted_bytes(&bytes), tail);
+            if let Some(value) = found {
+                admit_format(value, &mut fmt_scratch, &mut format_guard)?;
+            }
+            match found.and_then(|v| v.display_text(&mut fmt_scratch)) {
+                Some(text) => out
+                    .try_append_str(text)
+                    .map_err(FunctionError::from_vector)?,
+                None => out.append_null(),
+            }
+        }
+        return Ok(Vector::Flat(out.finish()));
+    }
+
+    let mut out =
+        VariantVectorBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
+    let mut parse_guard = EvalScratchGuard::default();
+    for row in 0..len {
+        if active.is_some_and(|s| !s.is_selected(row)) {
+            out.append_null();
+            continue;
+        }
+        let Some(text) = text_at(target, row)? else {
+            out.append_null();
+            continue;
+        };
+        let Some(leaf_json) = json_path_leaf_with_scratch(text, prefix, &mut json_scratch)
+            .map_err(FunctionError::from_ir)?
+        else {
+            out.append_null();
+            continue;
+        };
+        if tail.is_empty() {
+            if goose_vector::eval_memory::is_active() {
+                out.try_reserve_row(leaf_json.len(), json_entries(leaf_json))
+                    .map_err(FunctionError::from_vector)?;
+            }
+            vb.clear();
+            parse_json_paths_with_scratch(leaf_json, &mut vb, None, &mut json_scratch)
+                .map_err(FunctionError::from_ir)?;
+            out.try_append_builder(&mut vb)
+                .map_err(FunctionError::from_vector)?;
+        } else {
+            if goose_vector::eval_memory::is_active() {
+                parse_guard
+                    .try_reserve_total(VariantVectorBuilder::row_workspace(
+                        leaf_json.len(),
+                        json_entries(leaf_json),
+                    ))
+                    .map_err(FunctionError::from_vector)?;
+            }
+            vb.clear();
+            bytes.clear();
+            parse_json_paths_with_scratch(leaf_json, &mut vb, None, &mut json_scratch)
+                .map_err(FunctionError::from_ir)?;
+            vb.finish_append_to(&mut bytes)
+                .map_err(FunctionError::from_ir)?;
+            match eval_path_segments(VariantRef::from_trusted_bytes(&bytes), tail) {
+                Some(value) => {
+                    out.try_reserve_row(value.encoded_size_upper_bound(), 1)
+                        .map_err(FunctionError::from_vector)?;
+                    vb.clear();
+                    vb.add_value(value).map_err(FunctionError::from_ir)?;
+                    out.try_append_builder(&mut vb)
+                        .map_err(FunctionError::from_vector)?;
+                }
+                None => out.append_null(),
+            }
+        }
+    }
+    Ok(Vector::Flat(
+        out.try_finish().map_err(FunctionError::from_vector)?,
+    ))
 }
 
 fn path_workspace(path: &str) -> exn::Result<EvalScratchGuard, FunctionError> {
@@ -863,6 +1038,33 @@ pub(crate) fn eval_variant_get(
     if target.data_type() == DataType::Null {
         return Ok(Vector::new_null(out_dt, len));
     }
+
+    if target.data_type() == DataType::Utf8
+        && let Some(key) = key_vec.broadcast_value()
+    {
+        match key {
+            ScalarValue::Utf8(s) if exact_field => {
+                let seg = [PathSegment::Field(s.clone())];
+                return eval_utf8_json_path(target, &seg, as_str, active, len);
+            }
+            ScalarValue::Utf8(s) => {
+                let _path_charge = path_workspace(s)?;
+                if let Ok(parsed) = VariantPath::parse(s) {
+                    return eval_utf8_json_path(target, parsed.segments(), as_str, active, len);
+                }
+            }
+            ScalarValue::Int32(i) => {
+                let seg = [PathSegment::Index(i64::from(*i))];
+                return eval_utf8_json_path(target, &seg, as_str, active, len);
+            }
+            ScalarValue::Int64(i) => {
+                let seg = [PathSegment::Index(*i)];
+                return eval_utf8_json_path(target, &seg, as_str, active, len);
+            }
+            _ => {}
+        }
+    }
+
     let src = variant_input(target, active)?;
     let src = src.as_ref();
 
@@ -1013,6 +1215,13 @@ pub fn eval_variant_field_path(
     let len = src.len();
     if len == 0 || active.is_some_and(|s| s.active_count() == 0) {
         return constant_lookup(None, text, len);
+    }
+    if src.data_type() == DataType::Utf8 {
+        let segments: Vec<_> = fields
+            .iter()
+            .map(|field| PathSegment::Field(field.as_ref().to_owned()))
+            .collect();
+        return eval_utf8_json_path(src, &segments, text, active, len);
     }
     let src = variant_input(src, active)?;
     let src = src.as_ref();

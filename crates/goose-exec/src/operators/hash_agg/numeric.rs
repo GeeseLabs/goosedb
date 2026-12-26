@@ -710,8 +710,9 @@ impl NumericAcc {
                         rows.for_each(|(g, r)| visit(g, values[r]))
                     }
                     FlatVector::Decimal128 { values, scale, .. } => {
-                        let divisor = 10f64.powi((*scale).into());
-                        rows.for_each(|(g, r)| visit(g, values[r] as f64 / divisor));
+                        rows.for_each(|(g, r)| {
+                            visit(g, goose_ir::decimal::to_f64(values[r], *scale))
+                        });
                     }
                     other => goose_vector::for_each_int_flat!(
                         other,

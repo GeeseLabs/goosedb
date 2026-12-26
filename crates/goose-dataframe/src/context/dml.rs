@@ -566,6 +566,7 @@ impl SessionContext {
                         })
             })?;
 
+        let live_schema_id = live_src.current_schema_id();
         let live_schema = goose_vector::TableSource::schema(&live_src);
         for bound_visible in &rebound_schemas {
             if bound_visible.len() != live_schema.fields.len()
@@ -882,6 +883,11 @@ impl SessionContext {
             })));
         };
         let mut req = IcebergDmlRequest::new(base_snapshot_id);
+        req.base_schema_id = Some(
+            staging_meta
+                .as_ref()
+                .map_or(live_schema_id, DmlStagingMetadata::schema_id),
+        );
         req.base_spec_id = staging_meta.as_ref().map(DmlStagingMetadata::spec_id);
         req.added_files = files;
         req.write_origin = self.write_origin.clone();

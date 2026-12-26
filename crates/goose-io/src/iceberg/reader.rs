@@ -252,6 +252,7 @@ pub struct IcebergTableSource {
     pub(crate) table_location: String,
     table_uuid: Option<Box<str>>,
     format_version: i32,
+    current_schema_id: i32,
     current_snapshot_id: Option<i64>,
     active_snapshot_id: Option<i64>,
     pub(crate) snapshots: Vec<IcebergSnapshot>,
@@ -563,6 +564,10 @@ impl IcebergTableSource {
             })
     }
 
+    pub fn current_schema_id(&self) -> i32 {
+        self.current_schema_id
+    }
+
     /// Returns the Iceberg field IDs corresponding to each column in `self.schema()`.
     pub fn field_ids(&self) -> Vec<i32> {
         self.ice_fields
@@ -713,10 +718,12 @@ impl IcebergTableSource {
                     "Invalid Iceberg manifest entry status or row count",
                 )));
             }
+            let sequence_number =
+                crate::iceberg::manifest::effective_entry_sequence_number(&entry, manifest);
             let tracked = TrackedFile {
                 file: entry.data_file,
                 spec_id: manifest.partition_spec_id,
-                sequence_number: entry.sequence_number.unwrap_or(manifest.sequence_number),
+                sequence_number,
                 legacy_mixed_manifest: manifest.content == 0,
             };
             match tracked.file.content {

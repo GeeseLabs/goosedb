@@ -87,57 +87,10 @@ impl IcebergField {
         IcebergTemporalType::parse(self.primitive_type()?)
     }
 
-    /// Decode an initial or write default before losing the distinction between time and long.
+    /// Decode an initial or write default before losing the distinction between time, stored
+    /// primitive types, and Iceberg Appendix D nested (`struct`/`list`/`map`) schemas.
     pub fn parse_default(&self, value: &serde_json::Value) -> exn::Result<ScalarValue, IoError> {
-        if self.primitive_type() == Some("time") && !value.is_null() {
-            let invalid =
-                || IoError::data_corruption(format!("Invalid Iceberg time default {value}"));
-            let micros = if let Some(text) = value.as_str() {
-                let (hms, frac) = match text.split_once('.') {
-                    Some((hms, frac)) if !frac.is_empty() && frac.len() <= 6 => (hms, frac),
-                    Some(_) => return Err(invalid().into()),
-                    None => (text, ""),
-                };
-                let mut parts = hms.split(':');
-                let (Some(h), Some(m), Some(s), None) =
-                    (parts.next(), parts.next(), parts.next(), parts.next())
-                else {
-                    return Err(invalid().into());
-                };
-                if h.len() != 2
-                    || m.len() != 2
-                    || s.len() != 2
-                    || !frac.bytes().all(|b| b.is_ascii_digit())
-                {
-                    return Err(invalid().into());
-                }
-                let h: i8 = h.parse().map_err(|_| invalid())?;
-                let m: i8 = m.parse().map_err(|_| invalid())?;
-                let s: i8 = s.parse().map_err(|_| invalid())?;
-                let mut scale = 100_000i32;
-                let mut subsec_micros = 0i32;
-                for b in frac.bytes() {
-                    subsec_micros += i32::from(b - b'0') * scale;
-                    scale /= 10;
-                }
-                let time = jiff::civil::Time::new(h, m, s, subsec_micros * 1_000)
-                    .map_err(|_| invalid())?;
-                let secs = i64::from(time.hour()) * 3_600
-                    + i64::from(time.minute()) * 60
-                    + i64::from(time.second());
-                secs * 1_000_000 + i64::from(time.subsec_nanosecond() / 1_000)
-            } else {
-                value
-                    .as_i64()
-                    .filter(|v| (0..super::partition::MICROS_PER_DAY).contains(v))
-                    .ok_or_else(invalid)?
-            };
-            return Ok(ScalarValue::Int64(micros));
-        }
-        if let Some(stored) = self.stored_type().filter(|_| !value.is_null()) {
-            return parse_stored_default(stored, value);
-        }
-        parse_iceberg_default_value(value, &iceberg_type_to_ir(&self.field_type)?)
+        parse_iceberg_typed_default(&self.field_type, value)
     }
 }
 
@@ -1023,4 +976,4 @@ pub use types::iceberg_schema_to_ir;
 pub use types::iceberg_type_to_ir;
 pub use types::ir_type_to_iceberg;
 pub use types::parse_iceberg_default_value;
-use types::parse_stored_default;
+use types::parse_iceberg_typed_default;

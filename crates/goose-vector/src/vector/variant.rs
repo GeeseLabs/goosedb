@@ -115,6 +115,14 @@ impl VariantVectorBuilder {
     }
 
     pub fn try_append_variant_bytes(&mut self, bytes: &[u8]) -> exn::Result<(), VectorError> {
+        self.try_append_variant_bytes_slice(bytes)?;
+        Ok(())
+    }
+
+    pub fn try_append_variant_bytes_slice(
+        &mut self,
+        bytes: &[u8],
+    ) -> exn::Result<VariantSlice, VectorError> {
         let offset = checked_vector_u32(self.arena.len(), "Variant arena")?;
         let len = checked_vector_u32(bytes.len(), "Variant payload")?;
         offset
@@ -136,7 +144,25 @@ impl VariantVectorBuilder {
         }
         self.try_reserve_slot()?;
         self.arena.extend_from_slice(bytes);
-        self.slices.push(VariantSlice { offset, len });
+        let slice = VariantSlice { offset, len };
+        self.slices.push(slice);
+        self.nulls.push(true);
+        Ok(slice)
+    }
+
+    /// Reuses an existing `(offset, len)` span already stored in this builder's arena.
+    pub fn try_append_slice(&mut self, slice: VariantSlice) -> exn::Result<(), VectorError> {
+        let end = slice
+            .offset
+            .checked_add(slice.len)
+            .ok_or_else(|| VectorError::overflow("Variant arena exceeds 32-bit size limit"))?;
+        if end as usize > self.arena.len() {
+            exn::bail!(VectorError::data_corruption(
+                "VariantSlice out of bounds for builder arena"
+            ));
+        }
+        self.try_reserve_slot()?;
+        self.slices.push(slice);
         self.nulls.push(true);
         Ok(())
     }
@@ -225,10 +251,12 @@ impl VariantVectorBuilder {
         if len >= self.slices.len() {
             return;
         }
-        // Empty slices represent SQL NULL and carry no arena offset.
-        if let Some(first) = self.slices.as_slice()[len..].iter().find(|s| s.len != 0) {
-            self.arena.truncate(first.offset as usize);
-        }
+        let retained = self.slices.as_slice()[..len]
+            .iter()
+            .map(|s| s.offset as usize + s.len as usize)
+            .max()
+            .unwrap_or(0);
+        self.arena.truncate(retained);
         self.slices.resize(len, VariantSlice::default());
         self.nulls.truncate(len);
     }

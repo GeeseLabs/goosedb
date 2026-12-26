@@ -1326,3 +1326,110 @@ fn narrow_decimal_pair_matches_decimal128_and_leaves_state_on_wrap() {
     assert_eq!(decimal_state(&sum), vec![(i128::MAX - 1, 0, 1)]);
     assert_eq!(decimal_state(&avg), vec![(0, 0, 0)]);
 }
+
+#[test]
+fn stddev_and_var_decimal128_scale38_matches_scalar_single_rounding() {
+    // 10^38 is not exactly representable in f64, so `v as f64 / 10f64.powi(38)`
+    // double-rounds differently from `goose_ir::decimal::to_f64(v, 38)`.
+    let scale = 38i8;
+    let raw_vals: Vec<i128> = (1i128..=16)
+        .map(|k| 10_i128.pow(36) * k + 123_456_789_012_345_678_901_i128 * k)
+        .collect();
+    assert!(
+        raw_vals.iter().any(|&v| {
+            let naive = v as f64 / 10f64.powi(i32::from(scale));
+            let exact = goose_ir::decimal::to_f64(v, scale);
+            naive.to_bits() != exact.to_bits()
+        }),
+        "test inputs must exercise double-rounding divergence"
+    );
+
+    let flat = FlatVector::Decimal128 {
+        values: AlignedBuffer::from_slice(&raw_vals),
+        precision: 38,
+        scale,
+        nulls: None,
+    };
+    let mut vec_acc = NumericAcc::Stddev {
+        counts: vec![0],
+        means: vec![0.0],
+        m2s: vec![0.0],
+    };
+    vec_acc.update(&flat, (0..raw_vals.len()).map(|r| (0, r)));
+
+    // Compare vectorized NumericAcc::Stddev against scalar AggSlot::Stddev (`cast_to(Float64)`).
+    let mut scalar_acc = goose_exec::test_utils::operators::hash_agg::slot::AggSlot::Stddev {
+        n: 0,
+        mean: 0.0,
+        m2: 0.0,
+    };
+    for &v in &raw_vals {
+        scalar_acc.add_scalar(&ScalarValue::Decimal128(v, 38, scale));
+    }
+
+    let NumericAcc::Stddev { counts, means, m2s } = vec_acc else {
+        unreachable!()
+    };
+    let goose_exec::test_utils::operators::hash_agg::slot::AggSlot::Stddev { n, mean, m2 } =
+        scalar_acc
+    else {
+        unreachable!()
+    };
+    assert_eq!(counts[0], n);
+    assert_eq!(means[0].to_bits(), mean.to_bits());
+    assert_eq!(m2s[0].to_bits(), m2.to_bits());
+
+    // End-to-end grouped HashAggExec for STDDEV_SAMP on DECIMAL(38, 38) (routes via
+    // NumericAcc::Stddev).
+    let dec_dt = DataType::Decimal(38, scale);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int64, false),
+        Field::new("v", dec_dt, false),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int64, false),
+        Field::new("sd", DataType::Float64, true),
+    ]));
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::new_filled(1, raw_vals.len()),
+                nulls: None,
+            }),
+            Vector::Flat(flat),
+        ],
+    )
+    .unwrap();
+    let agg_expr = Expr::Aggregate {
+        func: AggFunc::StddevSamp,
+        args: vec![col("v")],
+        order_by: vec![],
+        distinct: false,
+        filter: None,
+        data_type: DataType::Float64,
+        ignore_nulls: false,
+        limit: None,
+    };
+    let exec = HashAggExec::new(
+        vec![col("g")],
+        &[agg_expr],
+        &schema,
+        HashAggMode::Single,
+        output,
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    let mut state = exec.new_driver_state();
+    exec.ingest_batch(&mut state, &batch).unwrap();
+    let out_batches = exec.finalize_parallel(vec![state], 1, 1024).unwrap();
+    assert_eq!(out_batches.len(), 1);
+    let out = &out_batches[0];
+    assert_eq!(out.num_rows, 1);
+    let ScalarValue::Float64(got_sd) = out.column(1).get_scalar(0) else {
+        panic!("expected Float64 stddev");
+    };
+    let expect_sd = (m2 / (n - 1) as f64).sqrt();
+    assert_eq!(got_sd.to_bits(), expect_sd.to_bits());
+}

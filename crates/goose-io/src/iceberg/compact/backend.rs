@@ -417,11 +417,8 @@ impl CompactBackend {
                     }
                 }
                 let is_added = entry.status == 1;
-                let effective_seq = if is_added {
-                    entry.sequence_number.unwrap_or(manifest.sequence_number)
-                } else {
-                    entry.sequence_number.unwrap_or(0)
-                };
+                let effective_seq =
+                    crate::iceberg::manifest::effective_entry_sequence_number(&entry, manifest);
                 // Rewritten existing entries must not inherit the new manifest's sequence.
                 entry.sequence_number = Some(effective_seq);
                 if is_added {

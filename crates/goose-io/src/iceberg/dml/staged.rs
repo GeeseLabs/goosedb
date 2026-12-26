@@ -61,6 +61,7 @@ use crate::sink::validate_relative_file;
 #[derive(Debug, Clone)]
 pub struct DmlStagingMetadata {
     schema: Schema,
+    schema_id: i32,
     field_ids: Vec<i32>,
     ice_fields: Vec<IcebergField>,
     format_version: i32,
@@ -101,6 +102,7 @@ impl DmlStagingMetadata {
             .cloned();
         Ok(Self {
             schema,
+            schema_id: meta.current_schema_id,
             field_ids,
             ice_fields: ice_schema.fields.clone(),
             format_version: meta.format_version,
@@ -131,6 +133,7 @@ impl DmlStagingMetadata {
         let partition_spec = source.partition_specs.get(&spec_id).cloned();
         Ok(Self {
             schema: source.schema.clone(),
+            schema_id: source.current_schema_id(),
             field_ids,
             ice_fields: source.ice_fields.clone(),
             format_version: source.format_version(),
@@ -174,6 +177,10 @@ impl DmlStagingMetadata {
 
     pub fn schema(&self) -> &Schema {
         &self.schema
+    }
+
+    pub fn schema_id(&self) -> i32 {
+        self.schema_id
     }
 
     pub fn spec_id(&self) -> i32 {
