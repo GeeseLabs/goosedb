@@ -505,7 +505,9 @@ fn try_legacy_from_select<'a>(
     let mut project = rule! {"SELECT" ~ #distinct? ~ ^#clause_list(item)}.map(|(_, d, p)| (d, p));
     let (mut rest, (distinct, projection)) = if i.at("SELECT") {
         project.parse(i).ok()?
-    } else if i.at("DISTINCT") && !i.tokens.get(i.pos + 1).is_some_and(|t| t.word("ON")) {
+    } else if i.at("ALL")
+        || (i.at("DISTINCT") && !i.tokens.get(i.pos + 1).is_some_and(|t| t.word("ON")))
+    {
         let (r, d) = distinct(i).ok()?;
         (r, (Some(d), Vec::new()))
     } else {
@@ -557,6 +559,7 @@ fn try_legacy_from_select<'a>(
     let is_legacy = having.is_some()
         || qualify_expr.is_some()
         || !named_window.is_empty()
+        || (projection.is_empty() && matches!(distinct, Some(Distinct::All)))
         || (!projection.is_empty() && has_group_by && projection_has_function(&projection));
     if !is_legacy {
         return None;
