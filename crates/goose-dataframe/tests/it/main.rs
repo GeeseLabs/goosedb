@@ -19,16 +19,19 @@
 ))]
 mod allocator;
 mod approx_quantile;
+mod arithmetic_equijoin;
 mod arrow_c_ffi;
 mod binder_and_typed_params;
 mod context;
 mod cooperative_scan;
+mod cross_join_fanout;
 mod database;
 mod ddl;
 mod distributed_exchange;
 mod external_spill;
 mod ffi;
 mod format_spi;
+mod generate_series_sum;
 mod iceberg_cas_sql;
 mod iceberg_diff_sql;
 mod iceberg_lineage_fastpath;
@@ -49,9 +52,13 @@ pub use goose_test_kit::fixtures as test_dir;
 mod parquet_extrema;
 mod parquet_fixture;
 mod product_api_pr3;
+mod r5_02_and_subquery_spill;
 mod runtime;
 mod sample_load;
 mod session_metadata;
+mod single_scan_window;
+mod ungrouped_count_distinct;
+mod window_prefix_scan;
 
 pub(crate) trait WorkspaceTestExt {
     fn edit_workspace(&mut self, text: &str) -> exn::Result<(), goose_dataframe::DataFrameError>;

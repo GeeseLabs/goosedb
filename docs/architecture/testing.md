@@ -32,7 +32,7 @@ The `.slt` runner automatically discovers top-level suites under `tests/sqllogic
 
 Beyond `.slt`, specialized suites hammer every subtle boundary:
 
-- **Direct 4-mode differential parity & adversarial SQL (`goose-exec/tests/sql_adversarial_diff.rs`):** fuzzes `NULL`, `NaN`, correlated subqueries, windows, `GROUPING SETS`, and outer-join corner cases against a plain-Rust value oracle.
+- **Direct 4-mode differential parity & adversarial SQL (`goose-dataframe/tests/sql_adversarial_diff.rs`):** fuzzes `NULL`, `NaN`, correlated subqueries, windows, `GROUPING SETS`, and outer-join corner cases against a plain-Rust value oracle.
 - **Corrupt file resilience (`goose-io/tests/goose_db_corrupt_adversarial.rs`):** verifies that truncated, bit-flipped, and re-sealed `.goose` files fail deterministically with `DataCorruption` on both local and object-store reads.
 - **Cross-format TPC-H matrix:** runs TPC-H across all storage formats (**264 runs** in total).
 - **C11 ABI & Python verification:** `./scripts/verify-release.sh` audits all **16 `goose.h` exports** (including `goose_session_last_error_json`) and builds a C11 smoke binary; `python3 -m unittest discover -s python/tests` exercises both the dependency-free stdlib path and PyArrow Arrow C Stream interop.
@@ -55,7 +55,8 @@ npm --prefix docs ci && npm --prefix docs run build
 
 ## Code Entry Points & Further Reading
 
-- `crates/goose-test-utils/`: row-by-row reference oracle, `.slt` runner, parity harness, and TPC-H generator.
+- `crates/goose-test-kit/`: cycle-free `ResultPolicy` value comparisons, pure I/O fault injectors (`TruncatingReader`), and low-level vector/batch test fixtures usable across the workspace.
+- `crates/goose-test-utils/`: row-by-row reference oracle, `.slt` runner, `goose-dst` simulator, cross-layer parity harness, and TPC-H generator.
 - `tests/sqllogictest/`: multi-mode SQL logic test suites.
 - `crates/goose-bench/` and `crates/goose-test-s3/`: regression benchmarks and S3 interop tests.
 - `formal/memory-protocol/`: Lean 4 formal proofs for shuffle memory safety.

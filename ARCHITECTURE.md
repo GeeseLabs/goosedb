@@ -6,7 +6,7 @@ GooseDB is an analytical SQL engine written in Rust. The same engine runs embedd
 
 ```mermaid
 flowchart LR
-  SQL[SQL text] --> P[Parse<br/>goose-sql]
+  SQL[SQL text] --> P[Parse<br/>goose-parser]
   P --> B[Bind and type-check<br/>goose-sql + goose-function]
   B --> O1[Rewrite<br/>goose-optimizer]
   O1 --> R{Where does it run?}
@@ -33,29 +33,35 @@ flowchart LR
 
 ## Crates and why the boundaries are where they are
 
-The rule behind the split: **the engine core never touches the outside world.** Parsing, planning and execution know nothing about files, networks, async runtimes or serialization. Everything that does I/O sits at the edge and is passed in through traits. This keeps the core deterministic and testable, and lets the same engine run embedded or distributed. `cargo x lint` enforces the allowed dependencies (`xtask/src/policy.rs`).
+The rule behind the split: **the engine core never touches the outside world.** Parsing, planning and execution know nothing about files, networks, async runtimes or serialization. Everything that does I/O sits at the edge and is passed in through traits. This keeps the core deterministic and testable, and lets the same engine run embedded or distributed. `cargo x policy` (run by `cargo x lint`) enforces exact dependency allowlists for all 24 workspace packages, shipping-crate feature hygiene, and zero dev-dependency cycles (`xtask/src/policy/`).
 
 **Core (no I/O):**
 
-- **`goose-ir`**: the shared vocabulary — logical plans, expressions, schemas, error codes, statistics. Everything else depends on it, so it depends on almost nothing.
-- **`goose-vector`**: columnar data in memory — aligned buffers, string views, selection masks — plus the traits through which the engine reads and writes data. The traits are defined here so that the engine can call storage without depending on it.
+- **`goose-common`**: the single host/runtime boundary (`GlobalContext`, `SimRuntime`), SIMD dispatch boundary, and shared utilities.
+- **`goose-types`**, **`goose-variant`**, **`goose-value`**: logical data types, semi-structured `Variant` values, and scalar value/comparison semantics.
+- **`goose-ir`**: the shared vocabulary — logical plans, expressions, schemas, error codes, statistics (re-exporting `GlobalContext` and `runtime` from `goose-common`).
+- **`goose-vector`**: columnar data in memory — aligned buffers, string views, selection masks, spill workspace — plus the traits through which the engine reads and writes data. The traits are defined here so that the engine can call storage without depending on it.
 - **`goose-function`**: every scalar, aggregate and window function, with its type rules. Kept separate so the binder and the executor use one registry.
 - **`goose-optimizer`**: logical rewrites and join ordering. It sees plans and statistics only.
+- **`goose-parser`**: SQL lexer, parser, and AST.
 - **`goose-exec`**: physical planning, the morsel scheduler, memory accounting, spilling, and the distributed stage runtime.
 
-**Edge (talks to the world):**
+**SQL front end, codecs, and edge (talks to the world):**
 
-- **`goose-sql`**: parser and binder. Pure, but kept apart from the core because it owns the grammar dependencies.
-- **`goose-format`**: portable metadata (`rkyv` v2), column encodings, and pruning indexes for native `.goose` files.
-- **`goose-parquet`** reads individual Parquet files synchronously, prunes row groups and pages, and decodes selected columns into vectors.
-- **`goose-io`**: Parquet integration and writes, Iceberg, CSV/JSON and the native `.goose` format; object stores through OpenDAL; the cache; credentials and authentication; the workspace file (`Goosefile`). It is the only crate allowed to use OpenDAL, the cache and the storage clients. It may use the core data crates, but not the planner or executor.
+- **`goose-sql`**: SQL binder and type-checker built on `goose-parser` and `goose-function`.
+- **`goose-format`**: portable metadata (`rkyv`), column encodings, and pruning indexes for native `.goose` files.
+- **`goose-parquet`**: reads individual Parquet files synchronously, prunes row groups and pages, and decodes selected columns into vectors.
+- **`goose-sample`**: bundled sample datasets and sample URI resolution.
+- **`goose-io`**: Parquet integration and writes, Iceberg, CSV/JSON/Avro and the native `.goose` format; object stores through OpenDAL; the cache and spill runtime; credentials and authentication; the workspace file (`Goosefile`, with JSON Schema generation gated behind optional `workspace-schema`). It is the only crate allowed to use OpenDAL, the cache and the storage clients. It may use the core data crates, codecs, and `goose-sample`, but never the parser, planner, or executor.
 - **`goose-dataframe`**: the embeddable API: databases, sessions, streaming results and the C ABI (`goose.h`). It wires the core to `goose-io`. → [Embedding API](docs/architecture/embedding.md)
-- **`goose-control`**: the coordinator service — HTTP job API, cluster membership, metrics, the web console. → [Coordinator service and CLI](docs/architecture/coordinator.md)
+- **`goosedb`**: thin public Rust facade re-exporting `goose-dataframe`.
+- **`goose-control`**: the coordinator service — HTTP job API, PGWire, worker WebSocket channels, cluster membership, metrics, and the web console. → [Coordinator service and CLI](docs/architecture/coordinator.md)
 - **`goose-cli`**: the single `goose` binary and its subcommands.
 
 **Testing and benchmarks:** → [Testing](docs/architecture/testing.md)
 
-- **`goose-test-utils`**: a row-by-row reference engine, the `.slt` runner and multi-mode parity tests.
+- **`goose-test-kit`**: lean, cycle-free test primitives (`ResultPolicy`, pure I/O fault injectors, low-level batch/vector fixtures) usable across the workspace.
+- **`goose-test-utils`**: a row-by-row reference engine, the `.slt` runner, `goose-dst` simulator, and cross-layer multi-mode parity tests.
 - **`goose-bench`**: benchmarks, run with `cargo x bench`.
 - **`goose-test-s3`**: S3 interoperability tests.
 

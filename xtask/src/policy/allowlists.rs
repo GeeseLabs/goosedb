@@ -421,11 +421,11 @@ pub const TEST_WALL_CLOCK_SLEEP_ALLOWLIST: &[(&str, usize)] = &[
         4,
     ),
     ("crates/goose-dataframe/tests/audit_fix_c.rs", 1),
+    ("crates/goose-dataframe/tests/goose_scan_ceiling.rs", 1),
     ("crates/goose-dataframe/tests/it/cooperative_scan.rs", 1),
     ("crates/goose-dataframe/tests/it/database.rs", 1),
     ("crates/goose-dataframe/tests/it/ffi.rs", 2),
     ("crates/goose-dataframe/tests/it/session_metadata.rs", 1),
-    ("crates/goose-exec/tests/goose_scan_ceiling.rs", 1),
     ("crates/goose-exec/tests/it/distributed_fix_g.rs", 1),
     ("crates/goose-exec/tests/it/memory_pool.rs", 1),
     ("crates/goose-exec/tests/it/pull_shuffle.rs", 1),
@@ -493,12 +493,9 @@ pub const SPILL_DATA_POOL_CHARGE_ALLOWLIST: &[(&str, usize)] =
 /// dev-depends on `crate_b` (`crate_a != crate_b`) and `crate_b` transitively
 /// reaches `crate_a` via normal workspace dependencies.
 ///
-/// This list is a shrinking ratchet: adding a new dev-dependency cycle fails
-/// `cargo x policy`, and removing an existing cycle fails until its entry is deleted.
-pub const DEV_DEP_CYCLE_ALLOWLIST: &[(&str, &str)] = &[
-    ("goose-exec", "goose-dataframe"),
-    ("goose-exec", "goose-test-utils"),
-];
+/// This list stays empty: adding a new workspace dev-dependency cycle fails
+/// `cargo x policy`.
+pub const DEV_DEP_CYCLE_ALLOWLIST: &[(&str, &str)] = &[];
 
 /// Reviewed call sites per file, `(path, count)`, that may only decrease. Each count is
 /// exact: a new site fails where it appears, and a removed site fails until its entry is

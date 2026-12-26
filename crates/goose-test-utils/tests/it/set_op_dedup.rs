@@ -30,9 +30,8 @@ use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::col_ref;
+use goose_test_utils::fixtures::row_batch;
 use goose_vector::RowVector;
-
-use crate::rows::make_batch;
 
 fn query_rows(db: &Arc<Database>, sql: &str) -> Vec<Vec<ScalarValue>> {
     let stream = db
@@ -378,17 +377,17 @@ fn hash_join_null_safe_existence_bitset_uses_int_bitset_and_handles_nulls() {
     let field = Field::new("k", DataType::Int64, true);
     let schema = Arc::new(Schema::new(vec![field.clone()]));
     let key_expr = col_ref(&field);
-    let build = make_batch(
+    let build = row_batch(
         &schema,
-        vec![vec![
+        &[vec![
             ScalarValue::Int64(10),
             ScalarValue::Int64(20),
             ScalarValue::Null(DataType::Int64),
         ]],
     );
-    let probe = make_batch(
+    let probe = row_batch(
         &schema,
-        vec![vec![
+        &[vec![
             ScalarValue::Int64(10),
             ScalarValue::Int64(15),
             ScalarValue::Null(DataType::Int64),

@@ -45,13 +45,11 @@ stacksafe = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }
-goose-dataframe = { workspace = true }
 goose-exec = { workspace = true, features = ["test-utils"] }
 goose-io = { workspace = true, features = ["test-utils"] }
 goose-ir = { workspace = true, features = ["test-utils"] }
 goose-optimizer = { workspace = true }
-goose-sample = { workspace = true }
-goose-test-utils = { workspace = true }
+goose-test-kit = { workspace = true }
 goose-vector = { workspace = true, features = ["test-utils"] }
 proptest.workspace = true
 tempfile = { workspace = true }
