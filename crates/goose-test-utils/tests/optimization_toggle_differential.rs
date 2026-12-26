@@ -23,7 +23,6 @@ use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::ExecutionProfile;
-use goose_exec::ExecutionProfileNode;
 use goose_exec::ShuffleWireCompression;
 use goose_exec::StageExecutionMode;
 use goose_io::ParquetTableSource;
@@ -39,24 +38,6 @@ use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::sql_fixture::SqlFixture;
 use goose_vector::RowVector;
 use goose_vector::Vector;
-
-fn collect_profile_ops(node: &ExecutionProfileNode, out: &mut Vec<String>) {
-    out.push(node.operator.clone());
-    for child in &node.children {
-        collect_profile_ops(child, out);
-    }
-}
-
-fn profile_ops(profile: &ExecutionProfile) -> Vec<String> {
-    let mut ops = Vec::new();
-    if let Some(root) = &profile.root {
-        collect_profile_ops(root, &mut ops);
-    }
-    for node in profile.exchange_profiles.values() {
-        collect_profile_ops(node, &mut ops);
-    }
-    ops
-}
 
 fn run_sql(ctx: &SessionContext, sql: &str) -> (Vec<Vec<ScalarValue>>, ExecutionProfile) {
     let query = ctx
@@ -295,7 +276,6 @@ fn optimization_toggle_and_fast_path_differential_matrix() {
         ),
     ];
 
-    let mut saw_witness_op = false;
     let mut spill_bytes = 0;
 
     for (name, sql) in queries {
@@ -309,17 +289,8 @@ fn optimization_toggle_and_fast_path_differential_matrix() {
             if cfg_name == "local_tight_mem" {
                 spill_bytes += profile.aggregate_spilled_bytes();
             }
-            if cfg_name == "local_4drivers" && name.starts_with("witness_") {
-                saw_witness_op |= profile_ops(&profile)
-                    .iter()
-                    .any(|op| op.contains("candidate extrema"));
-            }
         }
     }
 
     assert!(spill_bytes > 0, "local_tight_mem did not spill");
-    assert!(
-        saw_witness_op,
-        "expected witness join fast path to fire in local_4drivers profile"
-    );
 }

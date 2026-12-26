@@ -1004,25 +1004,7 @@ impl Session {
                 ctx.query_pool = Some(goose_exec::MemoryPool::new(current));
             }
         }
-        let statement = if !sql.contains('$') {
-            ctx.bound_sql(sql)?
-        } else {
-            if ctx.is_read_only()
-                && let Err(reason) = goose_sql::validate_read_only_sql(sql)
-            {
-                goose_sql::validate_sql_syntax(sql).map_err(DataFrameError::from_sql)?;
-                exn::bail!(DataFrameError::access_denied(format!(
-                    "Read-only SQL session: {reason}"
-                )));
-            }
-            let statement = SqlBinder::new(ctx)
-                .with_params(params)
-                .sql_to_statement(sql)
-                .map_err(DataFrameError::from_sql)?;
-            let statement = ctx.resolve_dynamic_pivot(ctx.runtime_statement(statement))?;
-            ctx.validate_statement_location(&statement)?;
-            statement
-        };
+        let statement = ctx.bound_sql_with_params(sql, sql.contains('$').then_some(params))?;
         drop(shared);
         if scoped && !matches!(&statement, SqlStatement::Query(_)) {
             exn::bail!(DataFrameError::invalid_sql(
