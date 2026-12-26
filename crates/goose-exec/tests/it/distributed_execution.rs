@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "common/rows.rs"]
-mod rows;
-
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -41,6 +38,8 @@ use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVectorChunkEncoder;
+
+use crate::rows;
 
 fn chunk(worker: &WorkerNode) -> ExchangeDirectory {
     let writer = worker

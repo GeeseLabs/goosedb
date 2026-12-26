@@ -29,6 +29,7 @@ mod unit {
     mod filter_merge;
     mod generalization;
     mod intersect_inputs;
+    mod join_and_cardinality;
     mod join_reductions;
     mod join_reorder;
     mod join_reorder_equivalent;
@@ -46,5 +47,7 @@ mod unit {
     mod subquery_domain;
     mod subquery_lift;
     mod subquery_window;
+    mod topn_and_decorrelation;
+    mod window_and_join_reorder;
     mod window_topn;
 }

@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -30,6 +32,7 @@ use goose_exec::distributed::partition_store::ExchangeDirectory;
 use goose_exec::distributed::partition_store::FetchChunkRequest;
 use goose_exec::distributed::partition_store::FetchChunkResponse;
 use goose_exec::distributed::partition_store::FetchStatus;
+use goose_exec::distributed::partition_store::PartitionByteSlice;
 use goose_exec::distributed::partition_store::ShufflePartitionStore;
 use goose_exec::distributed::protocol::BufReader;
 use goose_exec::distributed::protocol::BufWriter;
@@ -545,10 +548,23 @@ fn pipelined_over_pull_live_streaming_and_abort_wakeup() {
 
     // Producer abort wakes a waiting pipelined consumer immediately with the exact error.
     let writer_abort = store
-        .begin_attempt(21, 2, 0, 1, None, cancelled.clone())
+        .begin_pipelined_attempt(21, 2, 0, 1, None, cancelled.clone())
         .unwrap();
     let store_for_thread = store.clone();
+    // Signal from the blocking fetch itself and freeze its deadline until the producer aborts.
+    struct FetchClock(mpsc::Sender<()>);
+    impl goose_ir::runtime::Clock for FetchClock {
+        fn now_ns(&self) -> u64 {
+            let _ = self.0.send(());
+            0
+        }
+    }
+    let (waiting, ready) = mpsc::channel();
     let waiter = std::thread::spawn(move || {
+        let host = goose_ir::GlobalContext::isolated()
+            .monotonic_clock(Arc::new(FetchClock(waiting)))
+            .build();
+        let _guard = host.enter();
         store_for_thread.fetch_chunks(FetchChunkRequest {
             job_id: 21,
             exchange_id: 4,
@@ -561,11 +577,47 @@ fn pipelined_over_pull_live_streaming_and_abort_wakeup() {
             pipelined: true,
         })
     });
-    std::thread::sleep(Duration::from_millis(5));
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
     writer_abort.abort(DistributedError::internal("synthetic producer boom"));
     let err = waiter.join().unwrap().unwrap_err();
     assert_eq!(err.code, ErrorCode::Internal);
     assert!(err.message.contains("synthetic producer boom"));
+}
+
+#[test]
+fn dropping_prefetch_interrupts_a_silent_peer() {
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    let pool = MemoryPool::new(64 << 20);
+    let stream = PullShuffleStream::new(
+        1,
+        vec![PartitionByteSlice {
+            exchange_id: 1,
+            attempt_id: 1,
+            producer_id: 0,
+            producer_addr: peer.local_addr().unwrap().to_string(),
+            partition_id: 0,
+            start_offset: 0,
+            end_offset: 1024,
+            remote_block: None,
+        }],
+        pool.clone(),
+        DataLaneShuffleFetcher::new(None, Some(pool.clone())),
+        None,
+        Arc::default(),
+        PullShuffleConfig::for_pool(&pool, 1, false),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(peer.accept().unwrap().0).unwrap());
+    let socket = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(stream);
+        done.send(()).unwrap();
+    });
+    wait.recv_timeout(Duration::from_secs(2))
+        .expect("prefetch waited for peer");
+    drop(socket);
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 
 #[test]
@@ -861,7 +913,22 @@ fn batched_tcp_pull_coalesces_64_buckets_into_single_rpc_and_preserves_order() {
         Arc::clone(&cancelled),
         cfg,
     );
+    let first = stream.next_batch().unwrap().unwrap();
+    // The remaining slices pin exactly one reply, including status and length fields.
+    let payload = stream.stats().wire_bytes_fetched as usize;
+    let retained = pool.reserved_bytes();
+    assert!(
+        retained >= payload && retained <= payload + 5 + 64 * 17,
+        "{retained} for {payload}"
+    );
     let mut got = collect_ids(&stream);
+    got.extend((0..first.num_rows).map(|row| {
+        let ScalarValue::Int64(id) = first.column(0).get_scalar(row) else {
+            panic!("expected id")
+        };
+        id
+    }));
+    assert_eq!(pool.reserved_bytes(), 0);
     got.sort_unstable();
     assert_eq!(got, expected_unordered);
     assert_eq!(

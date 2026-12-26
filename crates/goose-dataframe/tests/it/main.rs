@@ -26,6 +26,8 @@ mod context;
 mod cooperative_scan;
 mod cross_join_fanout;
 mod database;
+mod dataframe_exec_regressions;
+mod dataframe_io_regressions;
 mod ddl;
 mod distributed_exchange;
 mod external_spill;
@@ -51,15 +53,17 @@ pub(crate) mod prelude {
 pub use goose_dataframe::sql_fixture;
 pub use goose_test_kit::fixtures as test_dir;
 
+mod optimizer_exec_regressions;
 mod parquet_extrema;
 mod parquet_fixture;
-mod product_api_pr3;
-mod r5_02_and_subquery_spill;
+mod product_api_contracts;
 mod runtime;
 mod sample_load;
+mod session_hardening;
 mod session_metadata;
 mod single_scan_window;
 mod storage_pruning_dv_differential;
+mod subquery_spill_and_rf;
 mod ungrouped_count_distinct;
 mod window_prefix_scan;
 

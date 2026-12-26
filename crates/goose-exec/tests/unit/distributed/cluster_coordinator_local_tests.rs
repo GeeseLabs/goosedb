@@ -45,25 +45,29 @@ fn in_process_hash_exchange_observes_parent_cancel_during_bucket_scan() {
     let pool = MemoryPool::new(512 << 10);
     let compiled = CompiledPartitioning::new(&by).with_pool(Some(&pool));
     let polls = Cell::new(0);
-    let inboxes = StageInboxes::default();
-    let error = route_batches(
-        &compiled,
-        workers,
-        1,
-        &inboxes,
-        std::iter::once(batch),
-        &|| {
-            polls.set(polls.get() + 1);
-            if polls.get() == 5 {
-                parent.store(true, Ordering::Release);
-            }
-            ctx.check_cancelled()
-        },
-    )
-    .unwrap_err();
+    let mut inboxes = Vec::new();
+    let error = compiled
+        .scatter_batch_compiled(
+            batch,
+            workers,
+            &Default::default(),
+            0,
+            &|| {
+                polls.set(polls.get() + 1);
+                if polls.get() == 5 {
+                    parent.store(true, Ordering::Release);
+                }
+                ctx.check_cancelled()
+            },
+            |id, batch| {
+                inboxes.push((id, batch));
+                Ok(())
+            },
+        )
+        .unwrap_err();
     assert_eq!(error.code, ErrorCode::Cancelled);
     assert_eq!(polls.get(), 5);
-    assert!(inboxes.lock().is_empty());
+    assert!(inboxes.is_empty());
     drop(compiled);
     assert_eq!(pool.reserved_bytes(), 0);
 }

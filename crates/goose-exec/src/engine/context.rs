@@ -295,7 +295,7 @@ impl<'a> ExecutionContext<'a> {
             config,
             catalog,
             sink_runtime: None,
-            memory_pool: None,
+            memory_pool: config.memory_pool.clone(),
             spill_runtime: None,
             cancel: None,
             parent_cancelled: None,

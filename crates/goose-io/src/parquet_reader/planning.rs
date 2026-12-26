@@ -630,7 +630,10 @@ impl ParquetTableSource {
                     store,
                     &ranges,
                     self.object_store_opts.coalesce,
-                    self.object_store_opts.max_prefetch_bytes.min(16 << 20),
+                    self.object_store_opts
+                        .max_prefetch_bytes
+                        .min(goose_vector::source::PrefetchLimit::current())
+                        .min(16 << 20),
                 )?;
             }
             let skip = if remote.is_some() {

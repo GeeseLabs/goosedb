@@ -12,18 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use x::policy::allowlists::CORE_CRATES;
+use x::policy::allowlists::CORE_NET_ALLOWLIST;
 use x::policy::allowlists::HOST_BOUNDARIES;
 use x::policy::allowlists::NON_BLOCKING_SCAN_CURSORS;
 use x::policy::allowlists::SIMD_DISPATCH_BOUNDARY;
 use x::policy::check_file;
 use x::policy::check_source;
 use x::policy::source::check_clean_sheet;
+use x::policy::source::check_core_io;
 use x::policy::source::check_src_cfg;
 use x::policy::source::check_src_directories;
 use x::policy::source::check_src_snapshot_path;
 use x::policy::source::module_directory;
 use x::policy::source::test_module_paths;
 use x::policy::tokens::cfg_test_only;
+use x::policy::tokens::production_tokens;
 use x::policy::tokens::rust_tokens;
 
 const LIB: &str = "crates/goose-exec/src/lib.rs";
@@ -466,5 +470,43 @@ fn rejects_snapshots_under_crate_src_directories() {
         "tests/optimizer/pushdown.snap",
     ] {
         assert!(check_src_snapshot_path(good).is_ok(), "{good}");
+    }
+}
+
+#[test]
+fn core_io_is_confined_to_edges_and_tests() {
+    for package in CORE_CRATES {
+        let path = format!("crates/{package}/src/example.rs");
+        for source in [
+            "use std::fs::File as Output;",
+            "use std::{io, net::{TcpStream as Stream}};",
+            "use std::{fs as _};",
+            "use std as host; use host as os; fn f() { os::fs::read(p); }",
+            "extern crate std as host; use host::net;",
+            "use ::std::r#fs;",
+            "use std::*;",
+        ] {
+            assert!(check_source(&path, source).is_err(), "{path}: {source}");
+        }
+        assert!(check_source(&path, "use std::io::Write; // std::net").is_ok());
+    }
+    for path in [
+        "crates/goose-dataframe/src/context.rs",
+        "crates/goose-exec/tests/io.rs",
+    ] {
+        assert!(check_source(path, "use std::{fs, net};").is_ok());
+    }
+}
+
+#[test]
+fn tcp_allowances_are_exact_and_never_permit_filesystem_access() {
+    assert!(CORE_NET_ALLOWLIST.is_sorted_by(|a, b| a.0 < b.0));
+    for &(path, count) in CORE_NET_ALLOWLIST {
+        let source = "use std::net::TcpStream;".repeat(count);
+        let check = |s: &str| check_core_io(path, s, &production_tokens(s));
+        assert!(check(&source).is_ok());
+        assert!(check("").is_err());
+        assert!(check(&format!("{source} use std::net::Shutdown;")).is_err());
+        assert!(check(&format!("{source} use std::{{fs, io}};")).is_err());
     }
 }

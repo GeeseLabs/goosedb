@@ -41,6 +41,7 @@ use crate::engine::steps::StreamStep;
 use crate::engine::steps::pipeline_limit_exhausted;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::memory_pool::PrepaidEvalTracker;
 use crate::metrics::OperatorMetrics;
 use crate::metrics::ScanTiming;
 use crate::morsel::MorselDispatcher;
@@ -117,6 +118,7 @@ type LookaheadMorsel = (
 
 struct ActiveMorsel {
     reader: MorselReader,
+    eval_tracker: Option<Arc<PrepaidEvalTracker>>,
     charge: MemoryReservation,
     sequence: u64,
     timer: ScanReadTimer,
@@ -428,9 +430,14 @@ pub(super) fn run_table_source<'a>(
             },
         };
 
+        let eval_tracker = ctx
+            .memory_pool
+            .as_ref()
+            .and_then(|pool| pool.prepaid_eval_tracker(decoder_slot));
         source_metrics.add_wall_ns(timer.stop());
         Ok(ActiveMorsel {
             reader,
+            eval_tracker,
             charge,
             sequence,
             timer,
@@ -481,7 +488,7 @@ pub(super) fn run_table_source<'a>(
             id: active.sequence,
         });
         let stopped = || pipeline_limit_exhausted(steps) || sink_kind.branch_done();
-        let mut feed = |mut batch: RowVector| -> exn::Result<(), ExecError> {
+        let mut feed = |mut batch: RowVector, scope| -> exn::Result<(), ExecError> {
             ctx.check_cancelled()?;
             if let Some(schema) = scan_schema_override
                 .as_ref()
@@ -494,9 +501,14 @@ pub(super) fn run_table_source<'a>(
             }
             let bytes = batch.decoded_bytes();
             budget.observe_scan(batch.active_rows(), bytes);
-            active
-                .charge
-                .try_resize(bytes.saturating_sub(decoder_slot))?;
+            let held_pool_bytes = match (&active.eval_tracker, scope) {
+                (Some(tracker), Some(scope)) => tracker.take_scope_pool_bytes(&scope),
+                _ => 0,
+            };
+            active.charge.absorb_reserved_bytes_resize(
+                held_pool_bytes,
+                bytes.saturating_sub(decoder_slot),
+            )?;
             {
                 let _scan = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
                     operator: "Scan",
@@ -536,6 +548,10 @@ pub(super) fn run_table_source<'a>(
         match &mut active.reader {
             MorselReader::Cursor(cursor) => {
                 let scan = source_metrics.enter_compute("Scan", || 0);
+                let scope = active
+                    .eval_tracker
+                    .as_ref()
+                    .map(PrepaidEvalTracker::enter_scope);
                 let poll = cursor.poll_next_batch();
                 source_metrics.add_wall_ns(active.timer.stop());
                 drop(scan);
@@ -546,7 +562,7 @@ pub(super) fn run_table_source<'a>(
                         ))));
                     }
                     MorselPoll::Batch(batch) => {
-                        feed(batch)?;
+                        feed(batch, scope)?;
                         if !stopped() {
                             return Ok(MorselStep::EmittedBatch);
                         }
@@ -572,7 +588,7 @@ pub(super) fn run_table_source<'a>(
                 let mut emit = |batch| {
                     source_metrics.add_wall_ns(active.timer.stop());
                     drop(scan.take());
-                    failure = feed(batch).err();
+                    failure = feed(batch, None).err();
                     scan = Some(source_metrics.enter_compute("Scan", || 0));
                     active.timer.start();
                     Ok(failure.is_none() && !stopped())

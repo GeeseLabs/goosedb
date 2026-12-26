@@ -681,6 +681,7 @@ mod task_tails {
         let label = match node.kind {
             Kind::Scan { .. } => "Scan",
             Kind::HashJoin => "Hash join",
+            Kind::SortMergeJoin => "Sort merge join",
             Kind::AsofJoin => "ASOF join",
             Kind::HashAgg(_) => "Hash aggregate",
             Kind::Distinct { .. } => "Distinct",

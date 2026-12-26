@@ -16,6 +16,8 @@
 mod fsst;
 #[path = "unit/paged.rs"]
 mod paged;
+#[path = "unit/roundtrip_hardening.rs"]
+mod roundtrip_hardening;
 #[path = "unit/skip_index.rs"]
 mod skip_index;
 #[path = "unit/stripe.rs"]

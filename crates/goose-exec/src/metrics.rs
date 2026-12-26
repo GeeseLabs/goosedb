@@ -529,6 +529,7 @@ pub enum ProfileOperatorKind {
     Values,
     EmptyRelation,
     Other,
+    SortMergeJoin,
 }
 
 #[derive(

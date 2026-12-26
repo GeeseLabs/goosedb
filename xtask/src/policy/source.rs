@@ -17,10 +17,14 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use super::allowlists::CORE_NET_ALLOWLIST;
+use super::allowlists::Ratchet;
+use super::tokens::Imports;
 use super::tokens::Token;
 use super::tokens::after_pair;
 use super::tokens::cfg_arguments;
 use super::tokens::inert_macro_end;
+use super::tokens::is_word;
 use super::tokens::rust_tokens;
 use super::tokens::source_violation;
 use super::tokens::starts_with;
@@ -351,6 +355,58 @@ pub fn check_src_directories<'a>(paths: impl IntoIterator<Item = &'a str>) -> Re
         }
     }
     Ok(())
+}
+
+pub const CORE_NET: Ratchet<'_> = Ratchet {
+    name: "CORE_NET_ALLOWLIST",
+    allowlist: CORE_NET_ALLOWLIST,
+    calls: "std::net",
+    rule: "core crates must not add std::net references",
+};
+
+/// Check direct paths and grouped imports, including aliases of the standard library.
+pub fn check_core_io(path: &str, source: &str, tokens: &[Token<'_>]) -> Result<(), String> {
+    let mut network = Vec::new();
+    let imports = Imports::collect(tokens);
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        if let Some(end) = inert_macro_end(tokens, index) {
+            index = end;
+            continue;
+        }
+        let rest = &tokens[index..];
+        index += 1;
+        if !is_word(token) || !starts_with(&rest[1..], &[":", ":"]) {
+            continue;
+        }
+        let module = text_at(rest, 3);
+        if !matches!(module, "fs" | "net" | "*" | "{") {
+            continue;
+        }
+        if token.text != "std"
+            && !imports
+                .expand(&[token.text])
+                .iter()
+                .any(|p| p.as_slice() == ["std"])
+        {
+            continue;
+        }
+        for item in Imports::tree_paths(rest, 3) {
+            match item.as_slice() {
+                [] | ["fs", ..] => {
+                    return Err(source_violation(
+                        path,
+                        source,
+                        token.offset,
+                        "core crates must not use std::fs or import std::*",
+                    ));
+                }
+                ["net", ..] => network.push(token.offset),
+                _ => {}
+            }
+        }
+    }
+    CORE_NET.check_sites(path, source, &network)
 }
 
 pub fn check_src_snapshot_path(path: &str) -> Result<(), String> {

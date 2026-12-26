@@ -414,6 +414,34 @@ fn session_context_drop_table_purge_deletes_owned_files_preserves_siblings_and_r
 }
 
 #[test]
+fn concurrent_queries_keep_separate_flow_traces() {
+    let dir = crate::test_dir::TestDir::new("flow");
+    let path = dir.join("nested/trace.jsonl");
+    let host = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_FLOW_SAMPLE_MS", "1000")
+        .env("GOOSE_FLOW_SAMPLE_OUT", &path)
+        .build();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let ctx = SessionContext::new().with_global_context(host.clone());
+                start.wait();
+                ctx.fixture_query("SELECT 1").unwrap().collect().unwrap();
+            });
+        }
+    });
+    assert!(path.is_file());
+    let traces: Vec<_> = std::fs::read_dir(dir.join("nested")).unwrap().collect();
+    assert_eq!(traces.len(), 2);
+    for trace in traces {
+        let content = std::fs::read_to_string(trace.unwrap().path()).unwrap();
+        assert_eq!(content.matches("goose-flow-v0").count(), 1);
+        assert!(content.contains("\"rows_out\":1"));
+    }
+}
+
+#[test]
 fn session_and_fork_use_their_configured_sql_clock() {
     let fixed = goose_ir::GlobalContext::isolated()
         .unix_micros(3_600_123_456)

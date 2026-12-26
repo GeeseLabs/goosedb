@@ -42,6 +42,8 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 use serde_json::json;
 
+use crate::remote_storage::mock_s3;
+
 fn batch() -> RowVector {
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     RowVector::new(
@@ -334,13 +336,6 @@ fn avro_bounds_expanded_records_and_decimal_coefficients() {
         .unwrap();
     assert!(source.read_morsel(&morsels[0], 16).is_err());
 }
-
-#[expect(
-    dead_code,
-    reason = "Only conditional writes use the shared storage fixture here"
-)]
-#[path = "../../goose-control/tests/it/common/mock_s3.rs"]
-mod mock_s3;
 
 fn s3_credentials(addr: std::net::SocketAddr) -> StorageCredentials {
     StorageCredentials::from_properties(

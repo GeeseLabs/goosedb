@@ -102,6 +102,7 @@ fn incremental_overhead_enforces_sum_minus_max_budget() {
 
 #[test]
 fn parallel_union_prevents_heavy_overlap_and_preserves_profile_order() {
+    let _workers = MorselThreadPool::enter_worker(Some(Arc::new(MorselThreadPool::for_worker(2))));
     let cfg = ExecutionConfig::default();
     let catalog = HashMap::new();
     let ctx = ExecutionContext::local(&cfg, &catalog);
@@ -120,25 +121,23 @@ fn parallel_union_prevents_heavy_overlap_and_preserves_profile_order() {
     .expect("heavy + light should produce 2-way schedule");
     assert_eq!(schedule.max_concurrency, 2);
 
-    let heavy_in_flight = AtomicUsize::new(0);
-    let max_heavy_in_flight = AtomicUsize::new(0);
+    let heavy = Mutex::new(());
+    let started = Mutex::new(Vec::new());
+    let both_started = Condvar::new();
     let done = || false;
     let flush = || Ok(());
     let profiles = run_parallel_union_branches(schedule, false, &ctx, &done, &flush, &|idx, _| {
-        let is_heavy = idx != 1;
-        if is_heavy {
-            let cur = heavy_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-            max_heavy_in_flight.fetch_max(cur, Ordering::AcqRel);
-            std::thread::sleep(Duration::from_millis(15));
-            heavy_in_flight.fetch_sub(1, Ordering::AcqRel);
-        } else {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let _heavy = (idx != 1).then(|| heavy.try_lock().expect("heavy branches overlapped"));
+        let mut branches = started.lock();
+        branches.push(idx);
+        both_started.notify_all();
+        // Hold the first two admissions until we can inspect the pair in either order.
+        both_started.wait_while_for(&mut branches, |v| v.len() < 2, Duration::from_secs(5));
+        assert!(matches!(branches.as_slice(), [1, 2, ..] | [2, 1, ..]));
         Ok(dummy_profile(&format!("branch-{idx}")))
     })
     .expect("all branches succeed");
 
-    assert_eq!(max_heavy_in_flight.load(Ordering::Acquire), 1);
     let names: Vec<&str> = profiles.iter().map(|p| p.operator.as_str()).collect();
     assert_eq!(names, vec!["branch-0", "branch-1", "branch-2"]);
 }
@@ -160,28 +159,17 @@ fn parallel_union_respects_live_pool_headroom_and_propagates_errors() {
     )
     .expect("static schedule admits 2 light branches");
 
-    let in_flight = AtomicUsize::new(0);
-    let max_in_flight = AtomicUsize::new(0);
-    let flush_calls = AtomicUsize::new(0);
+    let wave = AtomicUsize::new(0);
     let done = || false;
     let flush = || {
-        flush_calls.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(wave.fetch_add(1, Ordering::AcqRel), 0);
         Ok(())
     };
     let profiles = run_parallel_union_branches(schedule, true, &ctx, &done, &flush, &|idx, _| {
-        let cur = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-        max_in_flight.fetch_max(cur, Ordering::AcqRel);
-        std::thread::sleep(Duration::from_millis(10));
-        in_flight.fetch_sub(1, Ordering::AcqRel);
+        assert_eq!(wave.load(Ordering::Acquire), idx);
         Ok(dummy_profile(&format!("b-{idx}")))
     })
     .expect("branches finish sequentially under pressure");
-    assert_eq!(max_in_flight.load(Ordering::Acquire), 1);
-    assert_eq!(
-        flush_calls.load(Ordering::Acquire),
-        1,
-        "flush must run between waves when pool stays above half capacity"
-    );
     assert_eq!(profiles.len(), 2);
 
     // After flush relieves memory pressure, the next wave must respawn parallel workers.

@@ -15,6 +15,7 @@
 mod agent_mode_cli;
 mod auth_cli;
 mod cache_cli;
+mod cli_commands;
 mod common;
 mod flock_ops_cli;
 mod goose_database_cli;
@@ -25,5 +26,6 @@ mod mcp;
 mod pg_port_cli;
 mod repl_cli;
 mod workbench;
+mod worker_lifecycle;
 mod worker_ops_cli;
 mod zero_sql_cli;

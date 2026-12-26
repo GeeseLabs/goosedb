@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 use super::allowlists::DISCARDED_RESERVATION_ALLOWLIST;
 use super::allowlists::Ratchet;
 use super::allowlists::SPILL_DATA_POOL_CHARGE_ALLOWLIST;
+use super::tokens::Imports;
 use super::tokens::Token;
 use super::tokens::after_pair;
 use super::tokens::call_open;
@@ -461,15 +462,18 @@ pub fn is_spill_isolation_path(path: &str) -> bool {
 }
 
 fn spill_data_pool_charge_sites(tokens: &[Token<'_>]) -> Vec<usize> {
+    let imports = Imports::collect(tokens);
     let mut sites = Vec::new();
-    for index in 0..tokens.len() {
-        if tokens[index].text == "IoMemoryCharge"
-            && text_at(tokens, index + 1) == ":"
-            && text_at(tokens, index + 2) == ":"
-            && text_at(tokens, index + 3) == "new"
+    for (index, token) in tokens.iter().enumerate() {
+        if starts_with(&tokens[index + 1..], &[":", ":", "new"])
             && call_open(tokens, index + 4).is_some()
+            && (token.text == "IoMemoryCharge"
+                || imports
+                    .expand(&[token.text])
+                    .iter()
+                    .any(|path| path.last() == Some(&"IoMemoryCharge")))
         {
-            sites.push(tokens[index].offset);
+            sites.push(token.offset);
         }
     }
     sites

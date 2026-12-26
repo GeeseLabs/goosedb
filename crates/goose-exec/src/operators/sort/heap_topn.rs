@@ -65,7 +65,7 @@ pub const HEAP_SLOT: usize = std::mem::size_of::<HeapItem>();
 
 /// Heap bytes `get_scalar(row)` allocates for a variable-width value, read from the vector
 /// without copying the value.
-fn value_heap_bytes(vector: &Vector, row: usize) -> usize {
+pub(crate) fn value_heap_bytes(vector: &Vector, row: usize) -> usize {
     match vector.decoded_row(row) {
         Some(goose_vector::DecodedRow::Constant(constant)) => {
             scalar_slice_bytes(std::slice::from_ref(constant))

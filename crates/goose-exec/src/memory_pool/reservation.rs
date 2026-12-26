@@ -202,6 +202,16 @@ impl MemoryReservation {
         target_total: usize,
     ) -> exn::Result<(), ExecError> {
         let held = scope.as_ref().map_or(0, |s| s.take_held_bytes());
+        self.absorb_reserved_bytes_resize(held, target_total)
+    }
+
+    /// Atomically absorbs `held` already-reserved pool bytes into `self` and resizes `self` to
+    /// `target_total`.
+    pub(crate) fn absorb_reserved_bytes_resize(
+        &mut self,
+        held: usize,
+        target_total: usize,
+    ) -> exn::Result<(), ExecError> {
         if self.pool.is_none() {
             self.bytes = target_total;
             self.exclusive_bytes = self.exclusive_bytes.min(self.bytes);

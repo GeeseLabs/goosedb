@@ -20,11 +20,13 @@ mod unit {
     mod decoder_gather;
     mod decoder_page_cursor;
     mod decoder_rle_bitpack;
+    mod decoder_validation;
     mod decoder_zero_value_pages;
     mod endpoints;
     mod filter;
     mod filter_predicate;
     mod filter_shifted;
+    mod footer_limits;
     mod metadata;
     mod pruning_page_index;
     mod reader;

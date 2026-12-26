@@ -29,6 +29,7 @@ use goose_exec::ExecutionProfileNode;
 use goose_exec::HashAggMode;
 use goose_exec::MemoryPool;
 use goose_exec::PhysicalPlan;
+use goose_exec::ProfileOperatorKind;
 use goose_exec::execute_physical_plan;
 use goose_exec::execute_physical_plan_stream;
 use goose_exec::planner::BuildSide;
@@ -1262,6 +1263,17 @@ fn sort_merge_join_all_six_types_multi_col_nulls_and_many_to_many_spill() {
                 &expected,
                 &format!("SMJ {join_type} null_eq={null_eq:?} res={with_residual}"),
             );
+            let limited = PhysicalPlan::Limit {
+                input: Box::new(plan),
+                skip: 0,
+                fetch: Some(3),
+            };
+            let (prefix, profile) = execute_streaming_rows(&limited, &ctx);
+            assert_eq!(prefix, actual_rows[..3]);
+            let join = &profile.root.as_ref().unwrap().children[0];
+            assert_eq!(join.kind, ProfileOperatorKind::SortMergeJoin);
+            assert!(join.metrics.rows_in < prof.root.as_ref().unwrap().metrics.rows_in);
+            assert!(join.metrics.rows_out <= 32);
             assert!(pool.peak_bytes() <= pool.limit_bytes());
             drop(spill);
             assert_eq!(pool.reserved_bytes(), 0);

@@ -494,7 +494,7 @@ fn bench_standalone_lane_filter_project_ab() {
     ];
 
     for (label, sql) in cases {
-        let measure = |primitives_on: bool| -> (f64, usize) {
+        let measure = |primitives_on: bool| {
             let global = GlobalContext::isolated()
                 .env(
                     "GOOSE_EXEC_PRIMITIVES",
@@ -521,12 +521,20 @@ fn bench_standalone_lane_filter_project_ab() {
                 times.push(t0.elapsed().as_secs_f64() * 1000.0);
             }
             times.sort_by(f64::total_cmp);
-            (times[times.len() / 2], rows)
+            let values = warm
+                .iter()
+                .flat_map(|b| {
+                    b.active_indices()
+                        .map(|r| b.get_row(r).into_iter().map(norm_cell).collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>();
+            (times[times.len() / 2], values)
         };
 
         let (base_ms, base_rows) = measure(false);
         let (prim_ms, prim_rows) = measure(true);
-        assert_eq!(base_rows, prim_rows);
+        assert_eq!(base_rows, prim_rows, "{label}");
+        let prim_rows = prim_rows.len();
         eprintln!(
             "STANDALONE_FILTER_PROJECT_1M[{label}]: baseline={base_ms:.2}ms lane_program={prim_ms:.2}ms speedup={:.2}x rows={prim_rows}",
             base_ms / prim_ms

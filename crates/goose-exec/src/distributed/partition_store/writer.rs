@@ -128,7 +128,7 @@ impl ShuffleAttemptWriter {
                             bytes: cap,
                             transferred: AtomicBool::new(false),
                         });
-                        let payload = ChunkPayload::from_owner(ChargedWireBytes {
+                        let payload = ChunkPayload::from_reserved(ChargedWireBytes {
                             bytes,
                             _reservation: reservation,
                             _hot_guard: Arc::clone(&hot_guard),

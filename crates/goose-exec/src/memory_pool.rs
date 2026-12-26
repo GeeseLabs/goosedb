@@ -326,6 +326,16 @@ impl MemoryPool {
         ))
     }
 
+    pub(crate) fn prepaid_eval_tracker(
+        self: &Arc<Self>,
+        prepaid: usize,
+    ) -> Option<Arc<PrepaidEvalTracker>> {
+        if !self.is_bounded() {
+            return None;
+        }
+        Some(PrepaidEvalTracker::new(Arc::clone(self), prepaid))
+    }
+
     /// Releases previously reserved bytes back to the pool.
     pub fn release(&self, bytes: usize) {
         if bytes == 0 {
@@ -389,6 +399,90 @@ impl goose_vector::eval_memory::EvalMemoryTracker for MemoryPool {
 
     fn release(&self, bytes: usize) {
         MemoryPool::release(self, bytes);
+    }
+}
+
+/// Evaluation memory tracker backed by a prepaid reservation slice (such as a scan driver's
+/// `decoder_slot` inside `scan_workspace`). Only allocations exceeding `prepaid` charge the
+/// underlying [`MemoryPool`], preventing double-charging against pre-reserved scan headroom
+/// while still rejecting oversized allocations before allocation.
+pub(crate) struct PrepaidEvalTracker {
+    pool: Arc<MemoryPool>,
+    prepaid: usize,
+    used: parking_lot::Mutex<usize>,
+}
+
+impl PrepaidEvalTracker {
+    pub(crate) fn new(pool: Arc<MemoryPool>, prepaid: usize) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            prepaid,
+            used: parking_lot::Mutex::new(0),
+        })
+    }
+
+    pub(crate) fn enter_scope(self: &Arc<Self>) -> goose_vector::eval_memory::EvalMemoryScope {
+        goose_vector::eval_memory::EvalMemoryScope::enter(
+            Arc::clone(self) as Arc<dyn goose_vector::eval_memory::EvalMemoryTracker>
+        )
+    }
+
+    /// Transfers bytes held by `scope` out of this tracker and returns only the portion that
+    /// was actually reserved from the underlying `MemoryPool` (above `self.prepaid`).
+    pub(crate) fn take_scope_pool_bytes(
+        &self,
+        scope: &goose_vector::eval_memory::EvalMemoryScope,
+    ) -> usize {
+        let held = scope.take_held_bytes();
+        if held == 0 {
+            return 0;
+        }
+        let mut used = self.used.lock();
+        let prev = *used;
+        let next = prev.saturating_sub(held);
+        *used = next;
+        prev.saturating_sub(self.prepaid)
+            .saturating_sub(next.saturating_sub(self.prepaid))
+    }
+}
+
+impl goose_vector::eval_memory::EvalMemoryTracker for PrepaidEvalTracker {
+    fn try_reserve(&self, bytes: usize) -> exn::Result<(), goose_vector::VectorError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut used = self.used.lock();
+        let prev = *used;
+        let next = prev.saturating_add(bytes);
+        let overflow = next
+            .saturating_sub(self.prepaid)
+            .saturating_sub(prev.saturating_sub(self.prepaid));
+        if overflow > 0 {
+            self.pool
+                .try_reserve(overflow, "Expression evaluation")
+                .map_err(|err| {
+                    exn::Exn::new(goose_vector::VectorError::new(
+                        err.code,
+                        err.message.clone(),
+                    ))
+                })?;
+        }
+        *used = next;
+        Ok(())
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut used = self.used.lock();
+        let prev = *used;
+        let next = prev.saturating_sub(bytes);
+        *used = next;
+        let release_pool = prev
+            .saturating_sub(self.prepaid)
+            .saturating_sub(next.saturating_sub(self.prepaid));
+        self.pool.release(release_pool);
     }
 }
 

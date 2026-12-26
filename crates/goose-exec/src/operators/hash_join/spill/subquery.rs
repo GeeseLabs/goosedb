@@ -52,6 +52,7 @@ use crate::operators::hash_join::spill::grace_partition_keys;
 use crate::operators::hash_join::spill::partition_scratch;
 use crate::operators::hash_join::spill::unpooled_chunk_bytes;
 use crate::operators::subquery_join::BuildDomainFacts;
+use crate::operators::subquery_join::Candidates;
 use crate::operators::subquery_join::ResidualProjection;
 use crate::primitives::radix_scatter::SkewDecision;
 
@@ -274,26 +275,6 @@ impl<'a> SubqueryPartitionTable<'a> {
         })
     }
 
-    fn eval_residual_pairs(
-        &self,
-        probe: &RowVector,
-        cand_p: &[u32],
-        cand_b: &[u32],
-    ) -> exn::Result<Vec<(u32, u32)>, ExecError> {
-        let Some(residual) = &self.residual else {
-            return Ok(Vec::new());
-        };
-        if cand_p.is_empty() {
-            return Ok(Vec::new());
-        }
-        let sel = residual.eval_pairs(probe, &self.build, cand_p, cand_b)?;
-        let mut out = Vec::with_capacity(sel.active_count());
-        for idx in sel.iter_selected() {
-            out.push((cand_p[idx], cand_b[idx]));
-        }
-        Ok(out)
-    }
-
     /// Probes `probe` against this build table chunk and updates `matched` / `unknown` /
     /// `chunk_single_ids` in place.
     fn probe_into_state(
@@ -333,64 +314,13 @@ impl<'a> SubqueryPartitionTable<'a> {
             (&mut h64, &mut h128),
         );
 
-        let has_residual = self.residual.is_some();
-        let mut cand_p = Vec::new();
-        let mut cand_b = Vec::new();
-
-        let flush_residual = |cand_p: &mut Vec<u32>,
-                              cand_b: &mut Vec<u32>,
-                              matched: &mut [bool],
-                              unknown: &mut Option<&mut [bool]>,
-                              chunk_single_ids: &mut Option<&mut [u32]>|
-         -> exn::Result<(), ExecError> {
-            if !has_residual || cand_p.is_empty() {
-                return Ok(());
-            }
-            let qualifying = self.eval_residual_pairs(probe, cand_p, cand_b)?;
-            cand_p.clear();
-            cand_b.clear();
-            for (pr, br) in qualifying {
-                let r = pr as usize;
-                match params.join_type {
-                    JoinType::LeftMark => {
-                        matched[r] = true;
-                    }
-                    JoinType::Single => {
-                        if matched[r] {
-                            exn::bail!(ExecError::invalid_sql(
-                                "Scalar subquery returned more than one row"
-                            ));
-                        }
-                        matched[r] = true;
-                        if let Some(ids) = chunk_single_ids.as_deref_mut() {
-                            ids[r] = br;
-                        }
-                    }
-                    JoinType::LeftMarkIn => {
-                        if matched[r] {
-                            continue;
-                        }
-                        if uncorrelated_in {
-                            matched[r] = true;
-                        } else {
-                            let pm = &probe_keys_flat[self.domain_len];
-                            let bm = &self.build_keys_flat[self.domain_len];
-                            if pm.is_null(r) || bm.is_null(br as usize) {
-                                if let Some(u) = unknown.as_deref_mut() {
-                                    u[r] = true;
-                                }
-                            } else if equal_value(pm, r, bm, br as usize) {
-                                matched[r] = true;
-                            }
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            Ok(())
-        };
-
-        let cand_cap = params.batch_size.max(256);
+        let mut candidates = Candidates::new(
+            probe,
+            &self.build,
+            self.residual.as_ref(),
+            params.batch_size,
+            params.memory_pool.clone(),
+        )?;
         let mut dup_err = false;
         for r in 0..n {
             if uncorrelated_in && probe_keys_flat[0].is_null(r) {
@@ -402,92 +332,68 @@ impl<'a> SubqueryPartitionTable<'a> {
             if matched[r] && params.join_type != JoinType::Single {
                 continue;
             }
-            if has_residual {
-                probe_handle.visit(r, |br| {
-                    cand_p.push(r as u32);
-                    cand_b.push(br);
-                    true
-                });
-                if cand_p.len() >= cand_cap {
-                    flush_residual(
-                        &mut cand_p,
-                        &mut cand_b,
-                        matched,
-                        &mut unknown,
-                        &mut chunk_single_ids,
-                    )?;
-                }
-            } else {
-                match params.join_type {
-                    JoinType::LeftMark => {
-                        if probe_handle.contains(r) {
-                            matched[r] = true;
-                        }
+            match params.join_type {
+                JoinType::LeftMark => {
+                    if candidates.any(&probe_handle, r, None)? {
+                        matched[r] = true;
                     }
-                    JoinType::Single => {
-                        probe_handle.visit(r, |br| {
-                            if matched[r] {
-                                dup_err = true;
+                }
+                JoinType::Single => {
+                    candidates.visit_qualifying(&probe_handle, r, None, |br| {
+                        if matched[r] {
+                            dup_err = true;
+                            return false;
+                        }
+                        matched[r] = true;
+                        if let Some(ids) = chunk_single_ids.as_deref_mut() {
+                            ids[r] = br;
+                        }
+                        true
+                    })?;
+                    if dup_err {
+                        exn::bail!(ExecError::invalid_sql(
+                            "Scalar subquery returned more than one row"
+                        ));
+                    }
+                }
+                JoinType::LeftMarkIn => {
+                    if uncorrelated_in {
+                        if candidates.any(&probe_handle, r, None)? {
+                            matched[r] = true;
+                        } else if facts
+                            .map_or(self.local_build_has_null, BuildDomainFacts::has_null)
+                            && let Some(u) = unknown.as_deref_mut()
+                        {
+                            u[r] = true;
+                        }
+                    } else {
+                        let pm = &probe_keys_flat[self.domain_len];
+                        let bm = &self.build_keys_flat[self.domain_len];
+                        let p_null = pm.is_null(r);
+                        candidates.visit_qualifying(&probe_handle, r, None, |br| {
+                            if p_null {
+                                if let Some(u) = unknown.as_deref_mut() {
+                                    u[r] = true;
+                                }
                                 return false;
                             }
-                            matched[r] = true;
-                            if let Some(ids) = chunk_single_ids.as_deref_mut() {
-                                ids[r] = br;
+                            if bm.is_null(br as usize) {
+                                if let Some(u) = unknown.as_deref_mut() {
+                                    u[r] = true;
+                                }
+                                return true;
+                            }
+                            if equal_value(pm, r, bm, br as usize) {
+                                matched[r] = true;
+                                return false;
                             }
                             true
-                        });
-                        if dup_err {
-                            exn::bail!(ExecError::invalid_sql(
-                                "Scalar subquery returned more than one row"
-                            ));
-                        }
+                        })?;
                     }
-                    JoinType::LeftMarkIn => {
-                        if uncorrelated_in {
-                            if probe_handle.contains(r) {
-                                matched[r] = true;
-                            } else if facts
-                                .map_or(self.local_build_has_null, BuildDomainFacts::has_null)
-                                && let Some(u) = unknown.as_deref_mut()
-                            {
-                                u[r] = true;
-                            }
-                        } else {
-                            let pm = &probe_keys_flat[self.domain_len];
-                            let bm = &self.build_keys_flat[self.domain_len];
-                            let p_null = pm.is_null(r);
-                            probe_handle.visit(r, |br| {
-                                if p_null {
-                                    if let Some(u) = unknown.as_deref_mut() {
-                                        u[r] = true;
-                                    }
-                                    return false;
-                                }
-                                if bm.is_null(br as usize) {
-                                    if let Some(u) = unknown.as_deref_mut() {
-                                        u[r] = true;
-                                    }
-                                    return true;
-                                }
-                                if equal_value(pm, r, bm, br as usize) {
-                                    matched[r] = true;
-                                    return false;
-                                }
-                                true
-                            });
-                        }
-                    }
-                    _ => unreachable!(),
                 }
+                _ => unreachable!(),
             }
         }
-        flush_residual(
-            &mut cand_p,
-            &mut cand_b,
-            matched,
-            &mut unknown,
-            &mut chunk_single_ids,
-        )?;
         Ok(())
     }
 }

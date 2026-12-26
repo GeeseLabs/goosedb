@@ -100,11 +100,11 @@ impl<'a> ResidualProjection<'a> {
         let columns = self
             .left_filter_cols
             .iter()
-            .map(|&column| left.column(column).take(l_indices))
+            .map(|&column| left.column(column).take_shared(l_indices))
             .chain(
                 self.right_filter_cols
                     .iter()
-                    .map(|&column| right.column(column).take(r_indices)),
+                    .map(|&column| right.column(column).take_shared(r_indices)),
             )
             .collect();
         let pairs = RowVector::new_with_rows(Arc::clone(&self.schema), columns, l_indices.len())
@@ -134,10 +134,50 @@ pub struct Candidates<'a> {
     chunk_limit: usize,
     rows: Vec<u32>,
     repeated: Vec<u32>,
+    _charge: MemoryReservation,
 }
 
-impl Candidates<'_> {
-    fn visit_qualifying(
+impl<'a> Candidates<'a> {
+    pub(super) fn new(
+        left: &'a RowVector,
+        right: &'a RowVector,
+        residual: Option<&'a ResidualProjection<'a>>,
+        batch_size: usize,
+        pool: Option<Arc<MemoryPool>>,
+    ) -> exn::Result<Self, ExecError> {
+        let mut charge = MemoryReservation::new(pool, "Subquery residual pairs");
+        let mut limit = batch_size.clamp(1, 4096).min(right.num_rows.max(1));
+        if let Some(projection) = residual {
+            // Two index arrays, selection and gathered values (views share their backing).
+            let width =
+                projection
+                    .schema
+                    .fields
+                    .iter()
+                    .fold(2 * size_of::<u32>() + 1, |width, field| {
+                        width + field.data_type.nominal_byte_width().max(size_of::<u32>()) + 1
+                    });
+            while let Err(err) = charge.try_resize(limit * width) {
+                if limit == 1 {
+                    return Err(err);
+                }
+                limit /= 2;
+            }
+        } else {
+            limit = 0;
+        }
+        Ok(Self {
+            left,
+            right,
+            residual,
+            chunk_limit: limit,
+            rows: Vec::with_capacity(limit),
+            repeated: Vec::with_capacity(limit),
+            _charge: charge,
+        })
+    }
+
+    pub(super) fn visit_qualifying(
         &mut self,
         domain: &Probe<'_>,
         left_row: usize,
@@ -183,7 +223,7 @@ impl Candidates<'_> {
             .all(visit))
     }
 
-    fn any(
+    pub(super) fn any(
         &mut self,
         domain: &Probe<'_>,
         row: usize,
@@ -248,6 +288,7 @@ pub struct SubqueryJoin<'a> {
     pub membership: Option<Membership>,
     global_facts: Option<BuildDomainFacts>,
     residual: Option<ResidualProjection<'a>>,
+    memory: Option<Arc<MemoryPool>>,
     _charges: Vec<MemoryReservation>,
 }
 
@@ -489,6 +530,7 @@ impl<'a> SubqueryJoin<'a> {
             membership,
             global_facts,
             residual,
+            memory,
             _charges: charges,
         })
     }
@@ -584,14 +626,13 @@ impl<'a> SubqueryJoin<'a> {
             let mut values = MutableBitmap::with_capacity(n);
             let mut validity = MutableBitmap::with_capacity(n);
             let mut payload = Vec::new();
-            let mut candidates = Candidates {
-                left: &batch,
-                right: self.right,
-                residual: self.residual.as_ref(),
-                chunk_limit: size,
-                rows: Vec::new(),
-                repeated: Vec::new(),
-            };
+            let mut candidates = Candidates::new(
+                &batch,
+                self.right,
+                self.residual.as_ref(),
+                size,
+                self.memory.clone(),
+            )?;
             for row in 0..n {
                 let (mark, valid) = match self.kind {
                     JoinType::LeftMark => (candidates.any(&domain, row, None)?, true),

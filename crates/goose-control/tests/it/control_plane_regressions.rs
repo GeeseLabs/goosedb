@@ -31,6 +31,8 @@ use goose_ir::TenantTag;
 use goose_ir::VariantValue;
 use serde_json::json;
 
+use crate::common::mock_s3;
+
 fn cached_control() -> ControlPlane {
     ControlPlane::new(ControlPlaneConfig {
         allow_local_paths: true,
@@ -323,9 +325,6 @@ fn notebook_read_rejects_fifo_without_a_writer() {
         ErrorCode::AccessDenied
     );
 }
-
-#[path = "it/common/mock_s3.rs"]
-pub mod mock_s3;
 
 #[tokio::test]
 async fn iceberg_registration_discovers_metadata_once() {

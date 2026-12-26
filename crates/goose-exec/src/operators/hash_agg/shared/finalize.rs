@@ -276,6 +276,7 @@ where
 }
 
 struct RadixKindInput<K: GroupKeyStore> {
+    charges: Vec<MemoryReservation>,
     locals: Vec<AggHashTable<K>>,
     per_part_stages: Vec<Vec<PartitionPiece>>,
     radix_partitions: usize,
@@ -296,6 +297,7 @@ where
     F: Fn(&mut AggHashTable<K>, &mut Vec<u32>, PartitionPiece) -> StagePart + Sync,
 {
     let RadixKindInput {
+        mut charges,
         locals,
         per_part_stages,
         radix_partitions,
@@ -355,28 +357,40 @@ where
         .into_iter()
         .zip(per_part_stages)
         .filter(|(ls, ss)| !ls.is_empty() || !ss.is_empty())
-        .collect();
-    run_partition_merge_tasks(tasks, params.num_drivers, |(locals, stages)| {
-        let mut charge = MemoryReservation::new(params.pool.cloned(), "HashAggRadixPartition");
-        let Some(tbl) = merge_radix_partition(
-            locals,
-            stages,
-            cfg,
-            &part_spec,
-            &mut charge,
-            &prepare_part,
-            &probe_piece,
-        )?
-        else {
-            return Ok(Vec::new());
-        };
-        tbl.emit_final_batches(
-            params.output_schema,
-            params.mode,
-            params.batch_size,
-            params.sink,
-        )
-    })
+        .map(|(locals, stages)| {
+            let staged = stages
+                .iter()
+                .map(|piece| piece.part.allocated_bytes())
+                .sum();
+            let charge = super::super::adaptive::partition_charge(&mut charges, &locals, staged)?;
+            Ok((locals, stages, charge))
+        })
+        .collect::<exn::Result<_, ExecError>>()?;
+    run_partition_merge_tasks(
+        tasks,
+        params.num_drivers,
+        |(locals, stages, _input_charge)| {
+            let mut charge = MemoryReservation::new(params.pool.cloned(), "HashAggRadixPartition");
+            let Some(tbl) = merge_radix_partition(
+                locals,
+                stages,
+                cfg,
+                &part_spec,
+                &mut charge,
+                &prepare_part,
+                &probe_piece,
+            )?
+            else {
+                return Ok(Vec::new());
+            };
+            tbl.emit_final_batches(
+                params.output_schema,
+                params.mode,
+                params.batch_size,
+                params.sink,
+            )
+        },
+    )
 }
 
 impl crate::operators::hash_agg::spill::AggSpillCoordinator {
@@ -421,6 +435,7 @@ impl crate::operators::hash_agg::spill::AggSpillCoordinator {
 pub(in super::super) fn finalize_radix(
     driver_states: Vec<DriverAggState>,
     params: &RadixFinalizeParams<'_>,
+    charges: Vec<MemoryReservation>,
 ) -> exn::Result<Vec<RowVector>, ExecError> {
     enum KeyKind {
         I64(DataType),
@@ -558,6 +573,7 @@ pub(in super::super) fn finalize_radix(
     match kind {
         KeyKind::I64(dt) => finalize_radix_kind(
             RadixKindInput {
+                charges,
                 locals: local_i64,
                 per_part_stages,
                 radix_partitions,
@@ -577,6 +593,7 @@ pub(in super::super) fn finalize_radix(
         ),
         KeyKind::Utf8 => finalize_radix_kind(
             RadixKindInput {
+                charges,
                 locals: local_utf8,
                 per_part_stages,
                 radix_partitions,
@@ -617,6 +634,7 @@ pub(in super::super) fn finalize_radix(
             let static_layout = packed::Layout::static_fixed(&types);
             finalize_radix_kind(
                 RadixKindInput {
+                    charges,
                     locals: local_row,
                     per_part_stages,
                     radix_partitions,

@@ -538,12 +538,22 @@ impl PerfectAggState {
         mode: &HashAggMode,
         batch_size: usize,
     ) -> exn::Result<Vec<RowVector>, ExecError> {
+        self.emit_final_batches(output_schema, mode, batch_size, None)
+    }
+
+    pub(super) fn emit_final_batches(
+        &self,
+        output_schema: &Arc<Schema>,
+        mode: &HashAggMode,
+        batch_size: usize,
+        sink: Option<super::FinalGroupSink<'_>>,
+    ) -> exn::Result<Vec<RowVector>, ExecError> {
         let total = self.present_slots.len();
         if total == 0 {
             return Ok(Vec::new());
         }
         let step = batch_size.max(1);
-        let mut out = Vec::with_capacity(total.div_ceil(step));
+        let mut out = Vec::new();
         let mut start = 0;
         while start < total {
             let end = (start + step).min(total);
@@ -551,10 +561,13 @@ impl PerfectAggState {
             let mut cols = self.decode_key_columns(start, end)?;
             let agg_cols = self.accs.emit_columns(start, len, mode.clone())?;
             cols.extend(agg_cols);
-            out.push(
-                RowVector::new_with_rows(Arc::clone(output_schema), cols, len)
-                    .map_err(ExecError::from_vector)?,
-            );
+            let batch = RowVector::new_with_rows(Arc::clone(output_schema), cols, len)
+                .map_err(ExecError::from_vector)?;
+            if let Some(consume) = sink {
+                out.extend(consume(batch)?);
+            } else {
+                out.push(batch);
+            }
             start = end;
         }
         Ok(out)
