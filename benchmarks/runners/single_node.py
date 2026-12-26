@@ -72,6 +72,7 @@ from benchmarks.runners.distributed_flock import (
     open_remote_session,
     run_cli_connect_smoke,
     run_flock_concurrency,
+    run_flock_rounds,
     run_remote_upload_smoke,
     submit_flock_query,
 )
@@ -319,14 +320,13 @@ def execute_hot_engine_worker(args: argparse.Namespace) -> None:
                 signal.alarm(0)
 
                 walls: list[float] = []
-                for _ in range(iters):
+                for rnd in range(iters):
                     signal.alarm(timeout_s)
                     t0 = time.monotonic()
                     last_rows = [list(r) for r in db.sql(sql).fetchall()]
                     walls.append(time.monotonic() - t0)
                     signal.alarm(0)
-
-                (rows_dir / f"{qid}.pkl").write_bytes(pickle.dumps(last_rows))
+                    (rows_dir / f"{qid}-{rnd}.pkl").write_bytes(pickle.dumps(last_rows))
                 med = statistics.median(walls)
                 rusage = resource.getrusage(resource.RUSAGE_SELF)
                 results[qid] = {
@@ -425,52 +425,75 @@ def convert_directory_to_goose(
     }
 
 
+def _clickbench_reference(db: Any, qid: str, sql: str, paths: list[Path]) -> list[list[Any]]:
+    """Resolve ambiguous LIMITs against the full input after all timed runs."""
+    if qid == "Q17":
+        # Recount every candidate on the reference engine. Include a LIMIT sample
+        # independently so a truncated candidate cannot set its own cardinality.
+        ids = {row[0] for path in paths for row in pickle.loads(path.read_bytes()) if row and type(row[0]) is int}
+        if not ids:
+            return db.execute(sql).fetchall()
+        return db.execute(
+            f"SELECT * FROM ({sql}) AS sample UNION "
+            f"SELECT UserID, SearchPhrase, COUNT(*) FROM hits WHERE UserID IN ({','.join('?' for _ in ids)}) "
+            "GROUP BY UserID, SearchPhrase", list(ids),
+        ).fetchall()
+    # Include every occurrence tied with the final timestamp, even beyond LIMIT.
+    cutoff = sql.replace("SELECT SearchPhrase", "SELECT EventTime", 1)
+    return db.execute(
+        "SELECT SearchPhrase, EventTime FROM hits WHERE SearchPhrase <> '' "
+        f"AND EventTime <= (SELECT MAX(EventTime) FROM ({cutoff}) AS earliest)"
+    ).fetchall()
+
+
 def _apply_verification(
     suite: str,
     queries: dict[str, str],
     results_by_engine: dict[str, dict[str, Any]],
-    rows_by_qid: dict[str, dict[str, list[list[Any]]]],
+    rows_by_qid: dict[str, dict[str, list[Path]]],
     external_oracle: dict[str, list[list[Any]]],
+    data_dir: Path,
+    work_dir: Path,
 ) -> None:
     """Verify engine outputs strictly against external oracle or paired reference engine."""
     for qid, sql in queries.items():
         by_eng = rows_by_qid.get(qid, {})
         ext_ref = external_oracle.get(qid)
-        ref_engine = "duckdb" if "duckdb" in by_eng else None
+        records = {eng: results[qid] for eng, results in results_by_engine.items() if qid in results}
+        for eng, rec in records.items():
+            rec.update(verified=False, verify_mode="unverified")
+            paths = by_eng.get(eng, [])
+            if rec["status"] == "ok" and (not paths or not all(p.exists() for p in paths)):
+                rec.update(status="error", error="missing timed result")
 
-        for eng, rec in ((e, results_by_engine[e][qid]) for e in results_by_engine if qid in results_by_engine[e]):
-            if rec.get("status") != "ok":
-                rec["verified"] = False
-                continue
-            rows = by_eng.get(eng)
-            if rows is None:
-                rec["verified"] = False
-                continue
-            if ext_ref is not None:
-                try:
-                    rec["verify_mode"] = verify_query_results(qid, sql, ext_ref, rows, suite=suite)
-                    rec["verified"] = True
-                except Exception as exc:
-                    rec["verified"] = False
-                    rec["status"] = "mismatch"
-                    rec["verify_error"] = str(exc)
-            elif ref_engine is not None and len(by_eng) >= 2:
-                if eng == ref_engine:
-                    # Reference engine is marked verified once at least one peer matches it.
-                    continue
-                try:
-                    rec["verify_mode"] = verify_query_results(qid, sql, by_eng[ref_engine], rows, suite=suite)
-                    rec["verified"] = True
-                    results_by_engine[ref_engine][qid]["verified"] = True
-                    results_by_engine[ref_engine][qid]["verify_mode"] = "reference_parity"
-                except Exception as exc:
-                    rec["verified"] = False
-                    rec["status"] = "mismatch"
-                    rec["verify_error"] = str(exc)
+        paired = ext_ref is None and len(records) > 1 and records.get("duckdb", {}).get("status") == "ok"
+        if paired:
+            if suite == "clickbench" and qid in {"Q17", "Q24"}:
+                paths = [p for e, r in records.items() if r["status"] == "ok" for p in by_eng[e]]
+                with open_engine_session("duckdb", data_dir=data_dir, scratch_dir=work_dir / "oracle") as db:
+                    ext_ref = _clickbench_reference(db, qid, sql, paths)
             else:
-                # Single engine with no external oracle must NEVER self-certify as verified.
-                rec["verified"] = False
-                rec["verify_mode"] = "unverified"
+                ext_ref = pickle.loads(by_eng["duckdb"][0].read_bytes())
+        for eng, rec in records.items():
+            if rec["status"] != "ok" or not isinstance(ext_ref, list):
+                continue
+            try:
+                for path in by_eng[eng]:
+                    rows = pickle.loads(path.read_bytes())
+                    rec["verify_mode"] = verify_query_results(qid, sql, ext_ref, rows, suite=suite)
+                rec["verified"] = True
+            except (ValueError, TypeError, IndexError) as exc:
+                rec.update(status="mismatch", verify_error=str(exc))
+        if paired:
+            ref = records["duckdb"]
+            if ref["status"] != "ok" or not any(r["verified"] for e, r in records.items() if e != "duckdb"):
+                for rec in records.values():
+                    rec["verified"] = False
+            else:
+                ref["verify_mode"] = "reference_parity"
+        for paths in by_eng.values():
+            for path in paths:
+                path.unlink(missing_ok=True)
 
 
 def run_cold_profile(
@@ -498,7 +521,7 @@ def run_cold_profile(
     rounds_base = int(args.rounds or prof_cfg.get("timed_rounds", 2))
     spread_limit = prof_cfg.get("extra_round_if_spread_pct_gt")
     results_by_engine: dict[str, dict[str, Any]] = {eng: {} for eng in engines}
-    rows_by_qid: dict[str, dict[str, list[list[Any]]]] = {}
+    rows_by_qid: dict[str, dict[str, list[Path]]] = {}
 
     for idx, (qid, sql) in enumerate(queries.items(), start=1):
         sql_file = work_dir / f"{qid}.sql"
@@ -548,15 +571,13 @@ def run_cold_profile(
                 except subprocess.TimeoutExpired:
                     rec = {"status": "timeout", "error": f"exceeded {timeout_s}s", "wall_s": None}
                 samples.append(rec)
-                if rnd == 1 and (sdir / "rows.pkl").exists():
-                    rows_by_qid.setdefault(qid, {})[eng] = pickle.loads((sdir / "rows.pkl").read_bytes())
-                (sdir / "rows.pkl").unlink(missing_ok=True)
+                rows_by_qid.setdefault(qid, {}).setdefault(eng, []).append(sdir / "rows.pkl")
                 if rec.get("status") != "ok":
                     break
 
             results_by_engine[eng][qid] = aggregate_cold_samples(samples)
 
-    _apply_verification(args.suite, queries, results_by_engine, rows_by_qid, external_oracle)
+    _apply_verification(args.suite, queries, results_by_engine, rows_by_qid, external_oracle, data_dir, work_dir)
     return results_by_engine
 
 
@@ -586,7 +607,7 @@ def run_hot_profile(
     iters = int(args.rounds or prof_cfg.get("timed_rounds", 3))
     timeout_s = int(args.timeout or load_profiles_config()["query_timeout_s"])
     results_by_engine: dict[str, dict[str, Any]] = {}
-    rows_by_qid: dict[str, dict[str, list[list[Any]]]] = {}
+    rows_by_qid: dict[str, dict[str, list[Path]]] = {}
 
     for eng in engines:
         sdir = work_dir / f"hot-{eng}"
@@ -610,12 +631,9 @@ def run_hot_profile(
         subprocess.run(cmd, check=True)
         results_by_engine[eng] = json.loads((sdir / "hot_results.json").read_text())
         for qid in queries:
-            rp = sdir / "rows" / f"{qid}.pkl"
-            if rp.exists():
-                rows_by_qid.setdefault(qid, {})[eng] = pickle.loads(rp.read_bytes())
-                rp.unlink(missing_ok=True)
+            rows_by_qid.setdefault(qid, {})[eng] = [sdir / "rows" / f"{qid}-{rnd}.pkl" for rnd in range(iters)]
 
-    _apply_verification(args.suite, queries, results_by_engine, rows_by_qid, external_oracle)
+    _apply_verification(args.suite, queries, results_by_engine, rows_by_qid, external_oracle, data_dir, work_dir)
     return results_by_engine
 
 
@@ -749,43 +767,11 @@ def run_s64_flock_control(
             upload_smoke = run_remote_upload_smoke(session)
             for qid, sql in queries.items():
                 submit_flock_query(session, sql, token=token, timeout_ms=timeout_ms, fetch_rows=False)
-                samples: list[dict[str, Any]] = []
-                first_rows: list[list[Any]] | None = None
-                need_rows = qid in external_oracle
-                for r in range(rounds):
-                    res, rows = submit_flock_query(
-                        session,
-                        sql,
-                        token=token,
-                        timeout_ms=timeout_ms,
-                        fetch_rows=(need_rows and r == 0),
-                    )
-                    samples.append(res)
-                    if res.get("http_5xx"):
-                        unexpected_http_5xx += 1
-                    if r == 0 and rows is not None:
-                        first_rows = rows
-                    if res["status"] != "ok":
-                        break
-                failed = [s for s in samples if s["status"] != "ok" or s["wall_s"] is None]
-                if failed:
-                    q_results[qid] = {**failed[0], "verified": False, "rounds": samples}
-                    continue
-                med = statistics.median(float(s["wall_s"]) for s in samples)
-                rec = {**samples[0], "wall_s": med, "rounds": samples}
-                if qid in external_oracle and first_rows is not None:
-                    try:
-                        rec["verify_mode"] = verify_query_results(
-                            qid, sql, external_oracle[qid], first_rows, suite=args.suite
-                        )
-                        rec["verified"] = True
-                    except Exception as exc:
-                        rec["verified"] = False
-                        rec["status"] = "mismatch"
-                        rec["verify_error"] = str(exc)
-                else:
-                    rec["verified"] = False
-                    rec["verify_mode"] = "unverified"
+                rec = run_flock_rounds(
+                    session, qid, sql, suite=args.suite, rounds=rounds, token=token,
+                    timeout_ms=timeout_ms, expected=external_oracle.get(qid),
+                )
+                unexpected_http_5xx += int(rec.get("http_5xx", False))
                 q_results[qid] = rec
         try:
             metrics_after = scrape_prometheus_metrics(cluster.origin, token=token)

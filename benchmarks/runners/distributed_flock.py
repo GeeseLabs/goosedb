@@ -283,19 +283,12 @@ def submit_flock_query(
             stage_execution_mode=stage_mode,
             limits={"timeout_ms": timeout_ms},
         )
-        if fetch_rows:
-            res = job.result()
-            rows: list[list[Any]] | None = [list(r) for r in res.fetchall()]
-            # Refresh job record so wall_ms, bytes_scanned, and profile are populated.
-            try:
-                job.wait(timeout=10.0)
-            except Exception:
-                pass
-        else:
-            job.wait(timeout=(timeout_ms / 1000.0) + 30.0)
-            rows = None
-
-        wall_s = time.monotonic() - t0
+        job.wait(timeout=(timeout_ms / 1000.0) + 30.0)
+        finished = time.monotonic()
+        if job.state != "SUCCEEDED":
+            raise RuntimeError(f"Job {job.job_id} ended in {job.state}")
+        rows = [list(r) for r in job.result().fetchall()] if fetch_rows else None
+        fetch_s = time.monotonic() - finished if fetch_rows else None
         rec = getattr(job, "_record", {}) or {}
         if origin is None and hasattr(session, "_endpoint"):
             ep = session._endpoint
@@ -303,6 +296,8 @@ def submit_flock_query(
         if origin and job.job_id and not rec.get("profile"):
             fetched = _fetch_job_record(origin, job.job_id, token=token)
             if isinstance(fetched, dict):
+                if fetched.get("state", job.state) != "SUCCEEDED":
+                    raise RuntimeError(f"Job {job.job_id} ended in {fetched['state']}")
                 rec = fetched
 
         profile = rec.get("profile") or getattr(job, "profile", None)
@@ -313,7 +308,8 @@ def submit_flock_query(
         out = {
             "status": "ok",
             "job_id": job.job_id,
-            "wall_s": round(wall_s, 6),
+            "wall_s": round(finished - t0, 6),
+            "fetch_s": round(fetch_s, 6) if fetch_s is not None else None,
             "server_wall_ms": getattr(job, "wall_ms", None),
             "queue_ms": getattr(job, "queue_ms", None),
             "routing_mode": getattr(job, "routing_mode", None),
@@ -356,6 +352,45 @@ def submit_flock_query(
                 session.close()
             except Exception:
                 pass
+
+
+def run_flock_rounds(
+    session: Any, qid: str, sql: str, *, suite: str, rounds: int,
+    token: str | None, timeout_ms: int, expected: Any, fetch_rows: bool = False,
+) -> dict[str, Any]:
+    """Measure submission through completion, then fetch and verify each result."""
+    samples = []
+    for _ in range(rounds):
+        sample, rows = submit_flock_query(
+            session, sql, token=token, timeout_ms=timeout_ms,
+            fetch_rows=fetch_rows or expected is not None,
+        )
+        samples.append(sample)
+        sample.update(verified=False, verify_mode="unverified")
+        if sample["status"] != "ok" or sample["wall_s"] is None:
+            return {**sample, "rounds": samples}
+        if isinstance(expected, list):
+            try:
+                if rows is None:
+                    raise ValueError("missing result rows")
+                sample["verify_mode"] = verify_query_results(qid, sql, expected, rows, suite=suite)
+                sample["verified"] = True
+            except (ValueError, TypeError, IndexError) as exc:
+                sample.update(status="mismatch", verify_error=str(exc))
+        elif isinstance(expected, dict) and "rows" in expected:
+            sample["verify_mode"] = "oracle_row_count"
+            if sample["rows"] != int(expected["rows"]):
+                sample.update(status="mismatch", verify_mode="row_count_mismatch")
+        if sample["status"] == "mismatch":
+            return {**sample, "wall_s": None, "rounds": samples}
+
+    rec = {**samples[0], "rounds": samples}
+    for field in ("wall_s", "fetch_s", "server_wall_ms"):
+        if all(s.get(field) is not None for s in samples):
+            rec[field] = statistics.median(s[field] for s in samples)
+        else:
+            rec[field] = None
+    return rec
 
 
 def run_flock_concurrency(
@@ -571,7 +606,6 @@ def main() -> None:
         rounds = int(args.rounds or prof_cfg.get("timed_rounds", 1))
         warmup = int(prof_cfg.get("warmup_runs", 0))
         q_results: dict[str, dict[str, Any]] = {}
-        need_rows = args.fetch_rows or bool(oracle)
 
         with open_remote_session(
             args.origin,
@@ -592,54 +626,14 @@ def main() -> None:
                     if exp_res["status"] == "ok" and exp_res["wall_s"] is not None:
                         compile_s = round(float(exp_res["wall_s"]), 6)
 
-                samples: list[dict[str, Any]] = []
-                first_rows: list[list[Any]] | None = None
-                for r in range(rounds):
-                    res, rows = submit_flock_query(
-                        session,
-                        sql,
-                        token=token,
-                        timeout_ms=timeout_ms,
-                        fetch_rows=(need_rows and r == 0),
-                    )
-                    samples.append(res)
-                    if res.get("http_5xx"):
-                        unexpected_http_5xx += 1
-                    if r == 0 and rows is not None:
-                        first_rows = rows
-                    if res["status"] != "ok":
-                        break
-
-                failed = [s for s in samples if s["status"] != "ok" or s["wall_s"] is None]
-                if failed:
-                    q_results[qid] = {**failed[0], "verified": False, "rounds": samples}
-                    continue
-
-                med = statistics.median(float(s["wall_s"]) for s in samples)
-                rec = {**samples[0], "wall_s": med, "rounds": samples}
-                if compile_s is not None:
+                rec = run_flock_rounds(
+                    session, qid, sql, suite=args.suite, rounds=rounds, token=token,
+                    timeout_ms=timeout_ms, expected=oracle.get(qid), fetch_rows=args.fetch_rows,
+                )
+                unexpected_http_5xx += int(rec.get("http_5xx", False))
+                if compile_s is not None and rec["wall_s"] is not None:
                     rec["compile_s"] = compile_s
-                    rec["execute_est_s"] = round(max(0.0, med - compile_s), 6)
-
-                if qid in oracle and first_rows is not None:
-                    exp = oracle[qid]
-                    if isinstance(exp, list):
-                        try:
-                            rec["verify_mode"] = verify_query_results(qid, sql, exp, first_rows, suite=args.suite)
-                            rec["verified"] = True
-                        except Exception as exc:
-                            rec["verified"] = False
-                            rec["status"] = "mismatch"
-                            rec["verify_error"] = str(exc)
-                    elif isinstance(exp, dict) and "rows" in exp:
-                        ok = rec["rows"] == int(exp["rows"])
-                        rec["verified"] = False
-                        rec["verify_mode"] = "oracle_row_count" if ok else "row_count_mismatch"
-                        if not ok:
-                            rec["status"] = "mismatch"
-                else:
-                    rec["verified"] = False
-                    rec["verify_mode"] = "unverified"
+                    rec["execute_est_s"] = round(max(0.0, rec["wall_s"] - compile_s), 6)
                 q_results[qid] = rec
 
         rolled = rollup_ds39_results(q_results) if args.suite == "tpcds" else q_results

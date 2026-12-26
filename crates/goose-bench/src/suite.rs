@@ -163,6 +163,9 @@ pub struct BenchDataset {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkloadResult {
     pub name: String,
+    /// Effective execution drivers. Older reports only recorded suite threads.
+    #[serde(default)]
+    pub drivers: usize,
     pub rows_out: usize,
     pub checksum: String,
     pub exact_checksum: String,
@@ -1148,12 +1151,18 @@ fn consume_benchmark_result(
         ));
     }
 
+    // The spill budget cannot retain all batches. Pause timing while signing each one.
+    let mut elapsed = started.elapsed();
     let mut signature = OrderedResultSignature::new(&schema, &bounded);
+    let mut resumed = Instant::now();
     for batch in stream.by_ref() {
         let batch = batch.map_err(BenchError::from_dataframe)?;
+        elapsed += resumed.elapsed();
         signature.push(&batch);
+        drop(batch);
+        resumed = Instant::now();
     }
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let elapsed_ms = (elapsed + resumed.elapsed()).as_secs_f64() * 1000.0;
     let profile = stream.profile().cloned().ok_or_else(|| {
         BenchError::internal("Ordered result stream finished without an execution profile")
     })?;
@@ -1512,6 +1521,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
 
         results.push(WorkloadResult {
             name: wl.name.to_owned(),
+            drivers: ctx.config().num_drivers,
             rows_out: signature.rows_out,
             checksum: format!("{:#018x}", signature.checksum),
             exact_checksum: format!("{:#018x}", signature.exact_checksum),
@@ -1751,7 +1761,7 @@ pub fn print_report_table(report: &BenchReport, cache_reused: bool) {
         |suite| format!("input={}", suite.dataset),
     );
     println!(
-        "=== Goose Reproducible Benchmark (git={}, {}/{}, threads={}, rows={}, {}, dataset={:.2} MiB) ===",
+        "=== Goose Reproducible Benchmark (git={}, {}/{}, requested_threads={}, rows={}, {}, dataset={:.2} MiB) ===",
         report.git_sha,
         report.os,
         report.arch,
@@ -1764,17 +1774,26 @@ pub fn print_report_table(report: &BenchReport, cache_reused: bool) {
         println!("Rows/s and MiB/s use the declared input rows and bytes.");
     }
     println!(
-        "{:<28} | {:>8} | {:>8} | {:>8} | {:>7} | {:>10} | {:>8} | {:>18}",
-        "Workload", "Min(ms)", "Med(ms)", "P95(ms)", "MAD", "Rows/s", "MiB/s", "Checksum"
+        "{:<28} | {:>7} | {:>8} | {:>8} | {:>8} | {:>7} | {:>10} | {:>8} | {:>18}",
+        "Workload",
+        "Drivers",
+        "Min(ms)",
+        "Med(ms)",
+        "P95(ms)",
+        "MAD",
+        "Rows/s",
+        "MiB/s",
+        "Checksum"
     );
     println!(
-        "{:-<28}-+-{:-<8}-+-{:-<8}-+-{:-<8}-+-{:-<7}-+-{:-<10}-+-{:-<8}-+-{:-<18}",
-        "", "", "", "", "", "", "", ""
+        "{:-<28}-+-{:-<7}-+-{:-<8}-+-{:-<8}-+-{:-<8}-+-{:-<7}-+-{:-<10}-+-{:-<8}-+-{:-<18}",
+        "", "", "", "", "", "", "", "", ""
     );
     for w in &report.workloads {
         println!(
-            "{:<28} | {:>8.2} | {:>8.2} | {:>8.2} | {:>7.2} | {:>8.2} M | {:>8.1} | {:>18}",
+            "{:<28} | {:>7} | {:>8.2} | {:>8.2} | {:>8.2} | {:>7.2} | {:>8.2} M | {:>8.1} | {:>18}",
             w.name,
+            w.drivers,
             w.min_ms,
             w.median_ms,
             w.p95_ms,
