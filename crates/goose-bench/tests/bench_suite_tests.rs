@@ -61,7 +61,7 @@ fn deterministic_dataset_manifest_caching_and_eight_workloads_verify_checksums()
         seed: DEFAULT_BENCH_SEED,
         rows: 4_000,
         row_group_size: 512,
-        threads: 2,
+        threads: 8,
         warmup: 0,
         iterations: 2,
         data_dir: Some(data_dir),
@@ -99,6 +99,8 @@ fn deterministic_dataset_manifest_caching_and_eight_workloads_verify_checksums()
         .iter()
         .find(|w| w.name == "q08_external_lz4_spill")
         .unwrap();
+    assert_eq!(q1.drivers, cfg.threads);
+    assert_eq!(q8.drivers, 4);
     assert!(
         q8.spilled_bytes > 0,
         "q08_external_lz4_spill must exercise DiskSpillRuntime"

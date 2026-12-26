@@ -332,14 +332,17 @@ NULL
 
 # A materialized CTE groups by (tag,id). An authoritative tag filter proves
 # that id alone is unique, so an unused LEFT JOIN cannot multiply input rows.
-plan_optimized
+query I rowsort
 WITH keys AS MATERIALIZED (
   SELECT grp, id FROM sq_left GROUP BY grp, id
 )
 SELECT l.id FROM sq_left l LEFT JOIN (SELECT id FROM keys WHERE grp = 'a') k ON l.id = k.id
 ----
-! Join (Left)
-TableScan: sq_left
+1
+2
+3
+4
+5
 
 query I rowsort
 WITH keys AS MATERIALIZED (

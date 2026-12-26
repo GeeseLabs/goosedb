@@ -54,10 +54,10 @@ SELECT APPROX_QUANTILE(x, 1.01) FROM q
 statement error numeric constant
 SELECT APPROX_QUANTILE(x, x) FROM q
 
-statement error
+statement error InvalidSql
 SELECT APPROX_QUANTILE(x) FROM q
 
-statement error
+statement error InvalidSql
 SELECT APPROX_QUANTILE(grp, 0.5) FROM q
 
 statement error DISTINCT is not supported
@@ -149,5 +149,5 @@ SELECT JSON_ARRAYAGG(v) FROM j WHERE FALSE
 ----
 NULL
 
-statement error
+statement error InvalidSql
 SELECT JSON_ARRAYAGG(v, ord) FROM j

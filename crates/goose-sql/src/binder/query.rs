@@ -165,7 +165,7 @@ impl SqlBinder<'_> {
             }
         };
 
-        Self::apply_limit(
+        self.apply_limit(
             plan,
             query.modifiers.limit_clause.as_ref(),
             query.modifiers.fetch.as_ref(),
@@ -173,6 +173,7 @@ impl SqlBinder<'_> {
     }
 
     pub(super) fn apply_limit(
+        &self,
         mut plan: LogicalPlan,
         limit: Option<&LimitClause>,
         fetch: Option<&ast::FetchClause>,
@@ -180,18 +181,18 @@ impl SqlBinder<'_> {
         if limit.is_some() || fetch.is_some() {
             let fetch_count = if let Some(fetch_clause) = fetch {
                 Some(match &fetch_clause.quantity {
-                    Some(expr) => eval_usize_expr(expr)?,
+                    Some(expr) => eval_usize_expr(self, expr)?,
                     None => 1,
                 })
             } else {
                 limit
                     .and_then(|l| l.limit.as_ref())
-                    .map(eval_usize_expr)
+                    .map(|expr| eval_usize_expr(self, expr))
                     .transpose()?
             };
             let skip = limit
                 .and_then(|l| l.offset.as_ref())
-                .map(eval_usize_expr)
+                .map(|expr| eval_usize_expr(self, expr))
                 .transpose()?
                 .unwrap_or(0);
             plan = LogicalPlan::Limit {
@@ -790,9 +791,10 @@ fn validate_select_clauses(
     Ok(())
 }
 
-fn eval_usize_expr(expr: &SqlExpr) -> exn::Result<usize, SqlError> {
+fn eval_usize_expr(binder: &SqlBinder<'_>, expr: &SqlExpr) -> exn::Result<usize, SqlError> {
     match &expr.kind {
         ExprKind::Value(v) => match &v.value {
+            Value::Placeholder(token) => binder.integer_parameter(token, expr.span),
             Value::Number(s) => s.parse::<usize>().map_err(|e| {
                 exn::Exn::new(SqlError::invalid_sql(format!(
                     "Invalid LIMIT/OFFSET number '{s}': {e}"

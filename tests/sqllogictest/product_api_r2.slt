@@ -81,13 +81,13 @@ SELECT column0, column1 FROM csv_pipe_nohdr ORDER BY column0
 20 z|w
 
 # 3. Removed types & parser syntax: MEDIUMINT, JSON, BYTEA, BLOB, OPTIMIZE DATABASE
-statement error
+statement error InvalidSql
 SELECT CAST(1 AS MEDIUMINT)
 
-statement error
+statement error InvalidSql
 SELECT CAST(1 AS MEDIUMINT UNSIGNED)
 
-statement error
+statement error InvalidSql
 CREATE TEMP TABLE bad_mediumint (x MEDIUMINT)
 
 query TTTT
@@ -106,20 +106,20 @@ SELECT CAST(X'0102' AS BYTEA), CAST(X'0102' AS BLOB), CAST(X'0102' AS BINARY), C
 ----
 \x0102 \x0102 \x0102 \x0102
 
-statement error
+statement error InvalidSql
 OPTIMIZE DATABASE
 
-statement error
+statement error InvalidSql
 OPTIMIZE DATABASE main
 
 # 4. Catalog & schema unification: SHOW CATALOGS / SHOW SCHEMAS / SHOW TABLES / SHOW VIEWS
-statement error
+statement error InvalidSql
 SHOW DATABASES
 
-statement error
+statement error InvalidSql
 SHOW NAMESPACES
 
-statement error
+statement error InvalidSql
 SHOW NAMESPACES FROM sample
 
 query_schema
@@ -207,22 +207,22 @@ statement ok
 DROP TABLE default.mem_items_2
 
 # 5. Removed semi-structured operators (->, ->>, v.field) and Variant functions
-statement error
+statement error InvalidSql
 SELECT PARSE_JSON('{"a":1}') -> 'a'
 
-statement error
+statement error InvalidSql
 SELECT PARSE_JSON('{"a":1}') ->> 'a'
 
-statement error
+statement error InvalidSql
 SELECT PARSE_JSON('{"a":1}').a
 
-statement error
+statement error InvalidSql
 SELECT v.a FROM (SELECT PARSE_JSON('{"a":1}') AS v) t
 
-statement error
+statement error InvalidSql
 SELECT t.v.a FROM (SELECT PARSE_JSON('{"a":1}') AS v) t
 
-statement error
+statement error InvalidSql
 SELECT v['a'].b FROM (SELECT PARSE_JSON('{"a":{"b":1}}') AS v) t
 
 # Subscript access & ordinary table.col still work cleanly

@@ -72,12 +72,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - id: range
         run: |
-          python3 -c 'import json; print("shards="+json.dumps(list(range(32))))' >> "$GITHUB_OUTPUT"
-          echo 'count=3125' >> "$GITHUB_OUTPUT"
+          python3 -c 'import json; print("shards="+json.dumps(list(range(8))))' >> "$GITHUB_OUTPUT"
+          echo 'count=12500' >> "$GITHUB_OUTPUT"
           echo "start=$(( GITHUB_RUN_NUMBER * 100000 ))" >> "$GITHUB_OUTPUT"
-      - name: Build both test executables
+      - name: Build test executables
         run: |
-          cargo test --locked --release -p goose-test-utils --test seeded_sql --test optimizer_shapes --no-run --message-format=json-render-diagnostics > build.jsonl
+          cargo test --locked --release -p goose-test-utils --test seeded_sql --test optimizer_shapes --test sql_metamorphic_fuzzer --no-run --message-format=json-render-diagnostics > build.jsonl
           python3 - <<'PY'
           import json, shutil
           for line in open("build.jsonl"):
@@ -85,7 +85,7 @@ jobs:
               if record.get("executable") and record["target"]["kind"] == ["test"]:
                   shutil.copy(record["executable"], record["target"]["name"])
           PY
-          tar czf tests.tgz seeded_sql optimizer_shapes
+          tar czf tests.tgz seeded_sql optimizer_shapes sql_metamorphic_fuzzer
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: tests
@@ -98,28 +98,75 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        direction: [seeded_sql, joins, subqueries, aggregate_window, sets_ctes, predicates]
         shard: ${{ fromJSON(needs.build.outputs.shards) }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: tests
-      - name: Run seed interval
+      - name: Run all 7 seed directions (4-way concurrent per runner)
+        shell: bash
         env:
-          GOOSE_SQL_DIRECTION: ${{ matrix.direction }}
           GOOSE_SQL_TEST_CASES: ${{ needs.build.outputs.count }}
           START: ${{ needs.build.outputs.start }}
           SHARD: ${{ matrix.shard }}
         run: |
+          set -euo pipefail
           tar xzf tests.tgz
           export GOOSE_SQL_TEST_SEED=$(( START + SHARD * GOOSE_SQL_TEST_CASES ))
-          binary=optimizer_shapes
-          if [[ "$GOOSE_SQL_DIRECTION" == seeded_sql ]]; then binary=seeded_sql; fi
-          echo "$binary direction=$GOOSE_SQL_DIRECTION start=$GOOSE_SQL_TEST_SEED cases=$GOOSE_SQL_TEST_CASES"
-          "./$binary" --nocapture
+          printf '%s\n' seeded_sql joins subqueries aggregate_window sets_ctes predicates fallible \
+            | xargs -I{} -P 4 bash -euo pipefail -c '
+              dir="$1"
+              binary=optimizer_shapes
+              if [[ "$dir" == seeded_sql ]]; then binary=seeded_sql; fi
+              echo "$binary direction=$dir start=$GOOSE_SQL_TEST_SEED cases=$GOOSE_SQL_TEST_CASES"
+              GOOSE_SQL_DIRECTION="$dir" "./$binary" --nocapture
+            ' _ {}
+      - name: Run rotating 2,500-seed metamorphic optimizer soak
+        if: matrix.shard == 0
+        env:
+          GOOSE_OPT_FUZZ_SEEDS: "2500"
+        run: |
+          export GOOSE_OPT_FUZZ_SEED_BASE=$(( GITHUB_RUN_NUMBER * 2500 + 1 ))
+          echo "sql_metamorphic_fuzzer base=$GOOSE_OPT_FUZZ_SEED_BASE seeds=$GOOSE_OPT_FUZZ_SEEDS"
+          ./sql_metamorphic_fuzzer sql_metamorphic_differential_gate --nocapture
       - name: Compare optimizer search strategies once per sweep
-        if: matrix.direction == 'joins' && matrix.shard == 0
+        if: matrix.shard == 0
         env:
           GOOSE_SQL_SEARCH_CPU_MS: "5000"
           GOOSE_SQL_TEST_SEED: ${{ needs.build.outputs.start }}
         run: ./optimizer_shapes compare_random_and_coverage --ignored --nocapture
+
+  fuzz-nightly:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: |
+            . -> target
+            fuzz -> fuzz/target
+      - uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf
+        with:
+          tool: cargo-fuzz
+      - name: Generate seed corpora for all 6 fuzz targets
+        env:
+          GOOSE_FUZZ_CORPUS_DIR: ${{ github.workspace }}/fuzz/corpus
+        run: cargo test --locked -p goose-test-utils --test fuzz_smoke write_seed_corpora
+      - name: Coverage-guided fuzz short run (all 6 targets)
+        shell: bash
+        working-directory: fuzz
+        run: |
+          set -euo pipefail
+          for target in fuzz_variant fuzz_goose_v2 fuzz_wire_codec fuzz_http_parser fuzz_sql_parser fuzz_arrow_ffi; do
+            echo "=== Fuzzing $target (30s) ==="
+            cargo +nightly fuzz run "$target" "corpus/$target" -- -max_total_time=30
+          done
+      - name: Upload fuzz crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fuzz-nightly-crashes
+          path: fuzz/artifacts
+          if-no-files-found: ignore

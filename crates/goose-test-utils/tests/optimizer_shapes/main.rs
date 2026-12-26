@@ -35,29 +35,10 @@ use goose_ir::ScalarValue;
 use goose_ir::stats::cardinality::estimate_cardinality;
 use goose_optimizer::Optimizer;
 use goose_test_utils::eval_oracle;
+use goose_test_utils::fixtures::compare_with_oracle;
 use goose_test_utils::fixtures::concat_batches_to_rows;
+use goose_test_utils::fixtures::plan_is_ordered;
 use goose_test_utils::sql_fixture::SqlFixture;
-
-const RULES: [&str; 18] = [
-    "SubqueryDecorrelation",
-    "InlineCte",
-    "MergeSameTableAggregates",
-    "ConstantFolding",
-    "FilterMerge",
-    "JoinReductions",
-    "EquivalencePropagation",
-    "PredicatePushdown",
-    "SharedCteFilters",
-    "WindowTopNPushdown",
-    "ProjectionPruning",
-    "ExistentialSelfJoin",
-    "LimitPushdown",
-    "RedundantElimination",
-    "GroupedMembership",
-    "CommonSubplans",
-    "FinalProjectionPruning",
-    "JoinReorder",
-];
 
 #[derive(Default)]
 struct Coverage {
@@ -120,7 +101,7 @@ impl Mismatch {
     fn check(stage: &'static str, expected: &Outcome, actual: &Outcome) -> Result<(), Self> {
         let (expected, actual) = match (expected, actual) {
             (Ok(expected), Ok(actual)) => (expected, actual),
-            (Err(a), Err(b)) if a == b => return Ok(()),
+            (Err(a), Err(b)) if a == b && *a != ErrorCode::Internal => return Ok(()),
             _ => {
                 return Err(Self {
                     stage,
@@ -161,6 +142,42 @@ impl Mismatch {
             };
         Err(Self { stage, difference })
     }
+}
+
+#[test]
+fn matching_internal_errors_are_a_mismatch() {
+    let internal = Err(ErrorCode::Internal);
+    assert!(Mismatch::check("default rules", &internal, &internal).is_err());
+    let overflow = Err(ErrorCode::Overflow);
+    assert!(Mismatch::check("default rules", &overflow, &overflow).is_ok());
+}
+
+#[test]
+fn empty_results_still_require_matching_schemas() {
+    let context = |sql| {
+        let mut ctx = SessionContext::new();
+        let schema = ctx.fixture_query(sql).unwrap().schema();
+        ctx.register_memory("t", schema, vec![]);
+        ctx
+    };
+    let reference = context("SELECT 1 AS x");
+    for sql in ["SELECT 'a' AS x", "SELECT 1 AS x, 2 AS y"] {
+        let actual = context(sql);
+        let err = compare_with_oracle(&reference, &[&actual], "SELECT * FROM t").unwrap_err();
+        assert_eq!(err.code, ErrorCode::TypeMismatch);
+    }
+}
+
+#[test]
+fn only_the_cte_body_orders_the_result() {
+    let ctx = SessionContext::new();
+    let ordered = |sql| plan_is_ordered(ctx.fixture_query(sql).unwrap().logical_plan());
+    assert!(ordered(
+        "WITH c AS MATERIALIZED (SELECT 1 AS x) SELECT x FROM c ORDER BY x LIMIT 1"
+    ));
+    assert!(!ordered(
+        "WITH c AS MATERIALIZED (SELECT 1 AS x ORDER BY x) SELECT x FROM c"
+    ));
 }
 
 struct Input {
@@ -215,7 +232,7 @@ impl Input {
     ) -> Result<(), Mismatch> {
         let query = self.checked(ctx.fixture_query(sql), sql, "bind");
         let bound = query.logical_plan();
-        let ordered = has_outer_order(bound);
+        let ordered = plan_is_ordered(bound);
         let normalize = |outcome: Outcome| {
             outcome.map(|mut rows| {
                 if !ordered {
@@ -252,7 +269,7 @@ impl Input {
         for step in optimized.trace.iter().filter(|step| step.changed) {
             *coverage.rewrites.entry(step.rule_name).or_default() += 1;
         }
-        for rule in RULES {
+        for rule in optimizer().registered_rule_names() {
             let alternate = optimizer()
                 .without_rule(rule)
                 .optimize_with_stats(bound.clone(), Some(ctx));
@@ -388,18 +405,6 @@ fn compare_interior(
     }
 }
 
-// An ORDER BY inside a window or a join input does not order the outer result.
-fn has_outer_order(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Sort { .. } => true,
-        LogicalPlan::Project { input, .. } | LogicalPlan::Limit { input, .. } => {
-            has_outer_order(input)
-        }
-        LogicalPlan::WithCtes { body, .. } => has_outer_order(body),
-        _ => false,
-    }
-}
-
 fn positive_v(expr: &Expr) -> bool {
     match expr {
         Expr::BinaryExpr {
@@ -481,7 +486,7 @@ fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshol
         combined.shapes.len(),
         combined.rewrites.values().sum::<u64>() as f64 / count as f64
     );
-    for name in RULES {
+    for name in Optimizer::for_worker_pool(workers, threshold).registered_rule_names() {
         let hit_percent =
             100.0 * totals.get(name).copied().unwrap_or_default() as f64 / count as f64;
         let changes = combined.rewrites.get(name).copied().unwrap_or_default();

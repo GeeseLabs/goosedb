@@ -32,7 +32,7 @@ use crate::sql_fixture::SqlFixture;
 
 /// Runs declarative `.slt` SQL logic test files supporting:
 /// - `statement ok` (including `CREATE TABLE name AS <query>`)
-/// - `statement error [code] [message substring]`
+/// - `statement error` or `query error` followed by a code, message substring, or both
 /// - `query <types> [rowsort|nosort]` (`B` verifies Binary, `U` verifies unsigned integer, `R`
 ///   verifies a numeric column). Every value compares exactly: floats as their shortest round-trip
 ///   text (`NaN`, `inf`, `-inf`, and `0` for either zero), decimals with their full scale.
@@ -69,7 +69,11 @@ pub fn run_slt_str(
 
         let start_line = i + 1;
         let parts: Vec<&str> = line.split_whitespace().collect();
-        let directive = parts[0];
+        // Error queries use the same blank-line-terminated SQL block as statements.
+        let directive = match parts.as_slice() {
+            ["query", "error", ..] => "statement",
+            _ => parts[0],
+        };
         i += 1;
 
         if !pending.is_empty() && !matches!(directive, "policy" | "query" | "query_oracle") {
@@ -112,12 +116,12 @@ pub fn run_slt_str(
                 }
                 let expectation = match parts.as_slice() {
                     ["statement", "ok"] => None,
-                    ["statement", "error", ..] => {
-                        let suffix = line["statement".len()..].trim_start();
+                    ["statement" | "query", "error", ..] => {
+                        let suffix = line[parts[0].len()..].trim_start();
                         Some(suffix["error".len()..].trim_start())
                     }
                     _ => exn::bail!(TestUtilError::internal(format!(
-                        "{label}:{start_line}: expected 'statement ok' or 'statement error [pattern]', got '{line}'"
+                        "{label}:{start_line}: expected 'statement ok' or 'statement error <pattern>', got '{line}'"
                     ))),
                 };
                 match (expectation, exec_slt_statement(ctx, &sql)) {
@@ -131,6 +135,13 @@ pub fn run_slt_str(
                         exn::bail!(TestUtilError::internal(format!(
                             "{label}:{start_line}: statement error unexpectedly succeeded:\nSQL: {sql}"
                         )));
+                    }
+                    (Some(""), Err(error)) => {
+                        let msg = format!(
+                            "{label}:{start_line}: expected an error code or message substring for {sql}, got {}: {}",
+                            error.code, error.message
+                        );
+                        return Err(error.raise(TestUtilError::internal(msg)));
                     }
                     (Some(pattern), Err(error))
                         if !error_matches(pattern, error.code, &error.message) =>
@@ -355,6 +366,9 @@ pub fn run_slt_str(
 }
 
 pub(crate) fn error_matches(pattern: &str, actual: ErrorCode, message: &str) -> bool {
+    if actual == ErrorCode::Internal {
+        return false;
+    }
     let (token, remainder) = pattern
         .split_once(char::is_whitespace)
         .unwrap_or((pattern, ""));
@@ -362,7 +376,7 @@ pub(crate) fn error_matches(pattern: &str, actual: ErrorCode, message: &str) -> 
     let code = if token == "outofmemory" {
         Some(ErrorCode::MemoryLimitExceeded)
     } else {
-        (1..=u8::MAX).filter_map(ErrorCode::from_u8).find(|code| {
+        ErrorCode::ALL.iter().copied().find(|code| {
             code.as_str()
                 .bytes()
                 .filter(|&b| b != b'_')

@@ -169,7 +169,7 @@ fn expand_prunes_uniformly_and_pushes_only_invariant_keys() {
                     Schema::new(vec![
                         Field::new("o_custkey", DataType::Int64, false),
                         Field::new("o_orderkey", DataType::Int64, false),
-                        Field::new("o_totalprice", DataType::Int64, false),
+                        Field::new("o_totalprice", DataType::Float64, false),
                     ]),
                 ))),
                 group_exprs: vec![col("o_custkey"), col("o_orderkey")],
@@ -189,7 +189,7 @@ fn expand_prunes_uniformly_and_pushes_only_invariant_keys() {
                     Field::new("fixed", DataType::Int64, false),
                     Field::new("rolled", DataType::Int64, true),
                     Field::new("set_id", DataType::Int64, false),
-                    Field::new("price", DataType::Int64, true),
+                    Field::new("price", DataType::Float64, true),
                 ]),
             }),
             predicate: surviving_pred,

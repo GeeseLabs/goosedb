@@ -182,13 +182,13 @@ GROUP BY k ORDER BY k
 1 0
 2 1
 
-statement error
+statement error InvalidSql
 SELECT SUM(k) FILTER (WHERE k) FROM (VALUES (1)) t(k)
 
-statement error
+statement error InvalidSql
 SELECT COUNT(*) FILTER (WHERE COUNT(*) > 0) FROM (VALUES (1)) t(k)
 
-statement error
+statement error InvalidSql
 SELECT PERCENTILE_CONT(1.1) WITHIN GROUP (ORDER BY k) FROM (VALUES (1)) t(k)
 
 query III nosort
@@ -254,10 +254,10 @@ FROM range(1,5) AS t(x) GROUP BY x % 2 ORDER BY g
 0 2 NULL NULL
 1 2 NULL NULL
 
-statement error
+statement error InvalidSql
 SELECT percentile_disc('0.5') WITHIN GROUP (ORDER BY x) FROM range(1,4) t(x)
 
-statement error
+statement error TypeMismatch
 SELECT percentile_cont('0.5') WITHIN GROUP (ORDER BY x DESC) FROM range(1,4) t(x)
 
 query IIIIT
@@ -328,22 +328,23 @@ ORDER BY yr, total DESC, tag NULLS LAST
 1993 CHINA    1 NULL 1.5 25 2
 1994 UNITED KI1 NULL NULL 10 2
 
-# Invariant: the Q6 global aggregate exposes the revenue alias, while Q1 sorts grouped results.
-plan_logical
+# Filtered revenue and totals by return flag.
+policy 1 ulp 1 workers merge partial revenue sums in different orders
+query R
 SELECT SUM(l_extendedprice * l_discount) AS revenue FROM lineitem
 WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01'
   AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24
 ----
-Aggregate:
-AS revenue
+4722.98
 
-plan_logical
+query TRI
 SELECT l_returnflag, SUM(l_quantity) AS sum_qty, COUNT(*) AS count_order
 FROM lineitem WHERE l_shipdate <= DATE '1998-09-02'
 GROUP BY l_returnflag ORDER BY l_returnflag
 ----
-Sort:
-Aggregate:
+A 7841 302
+N 8012 317
+R 8358 336
 
 # Compare unsigned extrema across the signed boundary and merge nullable partials.
 query III rowsort
@@ -378,11 +379,11 @@ dept:Utf8
 tot:Float64:null
 cnt:Int64:notnull
 
-plan_analyzed
+query TR
 SELECT dept, SUM(salary) AS tot FROM salaries WHERE salary > 90 GROUP BY dept ORDER BY dept
 ----
-Execution Profile
-Output rows: 2
+eng 300
+sales 120
 
 # Borrowed extrema preserve text and numeric Variant ordering, including null groups.
 query ITTTT rowsort
@@ -441,7 +442,7 @@ SELECT SUM(f.v) FROM (VALUES (1), (2)) d(k) LEFT JOIN
 ----
 9223372036854775807
 
-statement error
+statement error Overflow
 SELECT SUM(f.v) FROM (VALUES (1)) d(k) LEFT JOIN
  (VALUES (1,9223372036854775807),(1,1)) f(k,v)
  ON d.k=f.k GROUP BY d.k
@@ -485,14 +486,13 @@ GROUP BY d.g
 ----
 a 3
 
-plan_optimized
+query TI rowsort
 SELECT d.g, COUNT(f.v)
 FROM outer_fact f JOIN outer_dim d ON d.k=f.k
 WHERE d.k IN (SELECT k FROM outer_fact GROUP BY k HAVING COUNT(v)>0)
 GROUP BY d.g
 ----
-! Join (LeftSemi)
-SUM(COUNT(v))
+a 5
 
 # Two qualifying subgroups of one key still represent one membership match.
 query TI rowsort
@@ -508,14 +508,14 @@ c 1
 statement ok
 CREATE TABLE membership_large AS SELECT * FROM (VALUES (8,9223372036854775807),(8,1),(2,5)) t(k,v)
 
-statement error
+statement error Overflow
 SELECT d.g, SUM(f.v) FROM outer_dim d JOIN membership_large f ON d.k=f.k
 WHERE d.k IN (SELECT k FROM membership_large GROUP BY k HAVING SUM(v)>0) GROUP BY d.g
 
 statement ok
 CREATE TABLE membership_repeat AS SELECT * FROM (VALUES (1,9223372036854775807),(2,1)) t(k,v)
 
-statement error
+statement error Overflow
 SELECT d.g, SUM(f.v) FROM outer_dim d JOIN membership_repeat f ON d.k=f.k
 WHERE d.k IN (SELECT k FROM membership_repeat GROUP BY k HAVING SUM(v)>0) GROUP BY d.g
 
@@ -538,12 +538,14 @@ JOIN (SELECT k, MIN(g) AS g FROM outer_dim GROUP BY k) d ON f.k=d.k GROUP BY d.g
 a 4
 c 1
 
-plan_optimized
+query ITIIII rowsort
 SELECT d.k, d.g, COUNT(*), SUM(f.v), MIN(f.v), MAX(f.v)
 FROM (SELECT k, MIN(g) AS g FROM outer_dim GROUP BY k) d
 JOIN outer_fact f ON d.k=f.k GROUP BY d.k,d.g
 ----
-__outer_state_
+1 a 3 15 5 10
+2 a 1 3 3 3
+4 c 1 NULL NULL NULL
 
 # An unmatched overflowing partial must survive until the join discards it.
 query II rowsort
@@ -552,7 +554,7 @@ JOIN (VALUES (8,9223372036854775807),(8,1),(2,5)) f(k,v) ON d.k=f.k GROUP BY d.k
 ----
 2 5
 
-statement error
+statement error Overflow
 SELECT d.k, SUM(f.v) FROM (SELECT k FROM outer_dim GROUP BY k) d
 JOIN (VALUES (2,9223372036854775807),(2,1)) f(k,v) ON d.k=f.k GROUP BY d.k
 
@@ -607,7 +609,7 @@ statement error Overflow
 WITH q(k,x) AS (VALUES (1,9223372036854775806),(2,3),(3,-2))
 SELECT SUM(x) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING) FROM q
 
-statement error
+statement error InvalidSql
 SELECT y AS x,COUNT(*) FROM (VALUES (3,7),(3,11),(5,7)) q(x,y) GROUP BY x
 
 query II nosort

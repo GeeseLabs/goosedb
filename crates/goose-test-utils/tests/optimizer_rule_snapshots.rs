@@ -1652,6 +1652,14 @@ ORDER BY d.region NULLS LAST, f.qty NULLS LAST",
                 name: "positive_eliminate_unneeded_left_join_against_unique_keys",
                 sql: "SELECT d.id, d.region
 FROM dim d
+LEFT JOIN (SELECT k, COUNT(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
+ORDER BY d.id NULLS LAST, d.region NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "retain_left_join_with_fallible_sum",
+                sql: "SELECT d.id, d.region
+FROM dim d
 LEFT JOIN (SELECT k, SUM(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
 ORDER BY d.id NULLS LAST, d.region NULLS LAST",
                 expect_fired: true,

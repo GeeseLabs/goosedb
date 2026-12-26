@@ -81,13 +81,13 @@ WHERE grp = 'a';
 6 20 10 30 NULL -9 30
 
 # Conflicting / unsupported NULLS treatment must fail
-statement error
+statement error InvalidSql
 SELECT FIRST_VALUE(val IGNORE NULLS) RESPECT NULLS OVER (ORDER BY seq) FROM win_nulls;
 
-statement error
+statement error InvalidSql
 SELECT SUM(val) IGNORE NULLS OVER (ORDER BY seq) FROM win_nulls;
 
-statement error
+statement error InvalidSql
 SELECT ROW_NUMBER() IGNORE NULLS OVER (ORDER BY seq) FROM win_nulls;
 
 # ---------------------------------------------------------------------------
@@ -135,16 +135,16 @@ WHERE grp = 'y';
 NULL NULL
 
 # NTILE(n <= 0) and NTH_VALUE(x, n <= 0) must fail
-statement error
+statement error InvalidSql
 SELECT NTILE(0) OVER (ORDER BY score) FROM win_ranks;
 
-statement error
+statement error InvalidSql
 SELECT NTILE(-3) OVER (ORDER BY score) FROM win_ranks;
 
-statement error
+statement error InvalidSql
 SELECT NTH_VALUE(score, 0) OVER (ORDER BY score) FROM win_ranks;
 
-statement error
+statement error InvalidSql
 SELECT NTH_VALUE(score, -1) OVER (ORDER BY score) FROM win_ranks;
 
 # ---------------------------------------------------------------------------
@@ -231,16 +231,16 @@ WHERE rn <= 1;
 1 1 42
 
 # Invalid interval RANGE offsets must fail
-statement error
+statement error InvalidSql
 SELECT SUM(amt) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '-1 hour' PRECEDING AND CURRENT ROW) FROM ts_events;
 
-statement error
+statement error InvalidSql
 SELECT SUM(amt) OVER (ORDER BY id RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW) FROM ts_events;
 
-statement error
+statement error InvalidSql
 SELECT SUM(amt) OVER (ORDER BY ts, id RANGE BETWEEN INTERVAL '1 hour' PRECEDING AND CURRENT ROW) FROM ts_events;
 
-statement error
+statement error InvalidSql
 SELECT SUM(amt) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1 hour' PRECEDING AND 10 FOLLOWING) FROM ts_events;
 
 # ---------------------------------------------------------------------------
@@ -305,16 +305,16 @@ SELECT TO_JSON(APPROX_QUANTILES(x, [])) FROM quant_t WHERE grp = 's';
 []
 
 # Out-of-bounds quantiles must fail
-statement error
+statement error InvalidSql
 SELECT APPROX_PERCENTILE(x, -0.01) FROM quant_t;
 
-statement error
+statement error InvalidSql
 SELECT APPROX_PERCENTILE(x, 1.01) FROM quant_t;
 
-statement error
+statement error InvalidSql
 SELECT APPROX_QUANTILES(x, [0.5, 1.5]) FROM quant_t;
 
-statement error
+statement error InvalidSql
 SELECT APPROX_QUANTILES(x, [-0.1, 0.5]) FROM quant_t;
 
 # ---------------------------------------------------------------------------
@@ -355,10 +355,10 @@ SELECT TO_JSON(ARRAY_AGG(val IGNORE NULLS ORDER BY ord LIMIT 2)) FROM arr_t WHER
 NULL
 
 # Invalid ARRAY_AGG LIMIT must fail
-statement error
+statement error InvalidSql
 SELECT ARRAY_AGG(val LIMIT 0) FROM arr_t;
 
-statement error
+statement error InvalidSql
 SELECT ARRAY_AGG(val LIMIT -2) FROM arr_t;
 
 # ---------------------------------------------------------------------------

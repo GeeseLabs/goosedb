@@ -304,7 +304,7 @@ impl SqlBinder<'_> {
                 "An INTERVAL value requires temporal arithmetic, a bucket width or a series step"
             )),
             ExprKind::Nested(inner) => self.lower_expr(inner, scope, aliases),
-            ExprKind::Value(val_span) => bind_value_untyped(&val_span.value),
+            ExprKind::Value(val_span) => bind_value_untyped(self, &val_span.value),
             ExprKind::TypedString(ts) => bind_typed_string(ts),
             ExprKind::Trim {
                 expr,
@@ -1076,7 +1076,7 @@ pub(super) fn object_name_str(name: &ObjectName) -> String {
         .join(".")
 }
 
-fn bind_value_untyped(val: &Value) -> exn::Result<UntypedExpr, SqlError> {
+fn bind_value_untyped(binder: &SqlBinder<'_>, val: &Value) -> exn::Result<UntypedExpr, SqlError> {
     match val {
         Value::Number(s) => {
             if !s.contains(['e', 'E']) && (s.contains('.') || s.parse::<i64>().is_err()) {
@@ -1112,9 +1112,7 @@ fn bind_value_untyped(val: &Value) -> exn::Result<UntypedExpr, SqlError> {
         ))),
         Value::Boolean(b) => Ok(UntypedExpr::Literal(ScalarValue::Boolean(*b))),
         Value::Null => Ok(UntypedExpr::Literal(ScalarValue::Null(DataType::Null))),
-        Value::Placeholder(other) => Err(exn::Exn::new(SqlError::invalid_sql(format!(
-            "Unsupported SQL literal value: {other}"
-        )))),
+        Value::Placeholder(token) => Ok(UntypedExpr::Literal(binder.parameter(token)?.clone())),
     }
 }
 

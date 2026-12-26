@@ -15,8 +15,10 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use goose_ir::AggFunc;
+use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -38,6 +40,7 @@ use goose_ir::lit;
 use goose_ir::map_expr_children;
 use goose_ir::map_plan_children;
 use goose_ir::next_column_id;
+use goose_ir::properties::LogicalProperties;
 use goose_ir::split_conjunction;
 use goose_ir::unary;
 
@@ -53,6 +56,10 @@ use super::is_subquery;
 use super::project;
 use super::restore;
 use super::split_correlation_predicates_in;
+use crate::algebra::Scope;
+use crate::algebra::expr_is_infallible_folded;
+use crate::algebra::expr_with_subqueries_infallible;
+use crate::algebra::plan_is_infallible_subquery_mut;
 use crate::support::bindings::wrap_filter;
 
 // Structural equality omits qualifiers, bound spellings and some literal
@@ -168,6 +175,61 @@ fn collect_shared_scalar_agg_sources<'a>(
         .into_iter()
         .filter_map(|(source, count)| (count >= 2).then_some(source))
         .collect()
+}
+
+fn expr_infallible_in_scope(expr: &Expr, schema: &Schema) -> bool {
+    expr_is_infallible_folded(expr, schema, true)
+}
+
+fn mark_cte_safe(scope: &mut Scope, id: u64, schema: Schema) {
+    scope.insert(
+        id,
+        LogicalProperties {
+            infallible: true,
+            schema: Some(Arc::new(schema)),
+            ..LogicalProperties::default()
+        },
+    );
+}
+
+#[stacksafe::stacksafe]
+fn collect_outer_cte_refs(plan: &LogicalPlan, scope: &mut Scope) {
+    match plan {
+        LogicalPlan::CteRef { id, schema } => {
+            mark_cte_safe(scope, *id, schema.clone());
+        }
+        LogicalPlan::Project { input, .. }
+        | LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Window { input, .. } => collect_outer_cte_refs(input, scope),
+        LogicalPlan::Join {
+            left,
+            right,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
+            ..
+        } => {
+            collect_outer_cte_refs(left, scope);
+            collect_outer_cte_refs(right, scope);
+        }
+        _ => {}
+    }
+}
+
+/// Whether an `EXISTS` / `NOT EXISTS` subquery can fail on its own even when the outer probe side
+/// is empty (i.e. it contains a fallible expression that does not depend on an outer correlation).
+fn exists_needs_empty_outer_guard(subquery: &LogicalPlan, safe_ctes: &mut Scope) -> bool {
+    let mut node = subquery;
+    while let LogicalPlan::Project { input, .. } | LogicalPlan::Limit { input, .. } = node {
+        node = input;
+    }
+    if let LogicalPlan::Filter { input, predicate } = node
+        && predicate.any_expr(&mut |e| matches!(e, Expr::OuterColumn { .. }))
+        && plan_is_infallible_subquery_mut(input, safe_ctes)
+    {
+        return false;
+    }
+    !plan_is_infallible_subquery_mut(subquery, safe_ctes)
 }
 
 fn expr_needs_guard(expr: &Expr, shared_sources: &HashSet<LogicalPlan>) -> bool {
@@ -367,7 +429,37 @@ fn simplify_case(mut node: Expr) -> Result<Transformed<Expr>, IrError> {
 }
 
 impl Rewrite {
-    fn with_shared_scalar_agg_sources<T>(
+    pub(super) fn lift_filter_conjunct(
+        &mut self,
+        mut base: LogicalPlan,
+        mut expr: Expr,
+    ) -> Result<LogicalPlan, IrError> {
+        match &mut expr {
+            Expr::Exists { subquery, negated } => {
+                base = self
+                    .attach(base, subquery.take(), Kind::Exists, *negated, None, true)?
+                    .0;
+            }
+            Expr::InSubquery {
+                comparison: goose_ir::BinaryOp::Eq,
+                expr,
+                subquery,
+                negated: false,
+            } => {
+                let probe = self.expr(expr.take(), &mut base)?;
+                base = self
+                    .attach(base, subquery.take(), Kind::In, false, Some(probe), true)?
+                    .0;
+            }
+            _ => {
+                let rewritten = self.expr(expr, &mut base)?;
+                base = wrap_filter(base, vec![rewritten]);
+            }
+        }
+        Ok(base)
+    }
+
+    pub(super) fn with_shared_scalar_agg_sources<T>(
         &mut self,
         shared: HashSet<LogicalPlan>,
         f: impl FnOnce(&mut Self) -> T,
@@ -384,12 +476,16 @@ impl Rewrite {
         // legally reference its local CTE definitions in topological order.
         if let LogicalPlan::WithCtes { ctes, body } = &mut node {
             let saved = std::mem::take(&mut self.lifted_ctes);
+            let saved_safe = self.safe_ctes.clone();
             let result = (|| -> Result<(), IrError> {
                 let mut out_ctes = Vec::with_capacity(ctes.len());
                 for mut cte in std::mem::take(ctes) {
                     let plan = self.plan(cte.plan)?;
                     let cte_lifted = std::mem::take(&mut self.lifted_ctes);
                     cte.plan = plan;
+                    if plan_is_infallible_subquery_mut(&cte.plan, &mut self.safe_ctes) {
+                        mark_cte_safe(&mut self.safe_ctes, cte.id, cte.plan.schema());
+                    }
                     out_ctes.extend(cte_lifted);
                     out_ctes.push(cte);
                 }
@@ -401,6 +497,7 @@ impl Rewrite {
                 Ok(())
             })();
             self.lifted_ctes = saved;
+            self.safe_ctes = saved_safe;
             result?;
             return Ok(node);
         }
@@ -500,48 +597,142 @@ impl Rewrite {
             LogicalPlan::Filter { input, predicate } if predicate.any_expr(&mut is_subquery) => {
                 let original = input.schema();
                 let shared = collect_shared_scalar_agg_sources(std::iter::once(&*predicate));
+                let mut filter_safe_ctes = self.safe_ctes.clone();
+                collect_outer_cte_refs(input, &mut filter_safe_ctes);
                 self.with_shared_scalar_agg_sources(shared, |this| {
-                    let (with, plain): (Vec<_>, _) = split_conjunction(predicate.take())
-                        .into_iter()
-                        .partition(|e| e.any_expr(&mut is_subquery));
-                    let mut base = wrap_filter(input.take(), plain);
-                    for mut expr in with {
-                        match &mut expr {
-                            Expr::Exists { subquery, negated } => {
-                                base = this
-                                    .attach(
-                                        base,
-                                        subquery.take(),
-                                        Kind::Exists,
-                                        *negated,
-                                        None,
-                                        true,
-                                    )?
-                                    .0;
+                    let conjuncts = split_conjunction(predicate.take());
+                    if conjuncts.iter().all(|e| {
+                        expr_with_subqueries_infallible(e, &original, &mut filter_safe_ctes)
+                    }) {
+                        let (with, plain): (Vec<_>, _) = conjuncts
+                            .into_iter()
+                            .partition(|e| e.any_expr(&mut is_subquery));
+                        let mut base = wrap_filter(input.take(), plain);
+                        for expr in with {
+                            base = this.lift_filter_conjunct(base, expr)?;
+                        }
+                        return Ok(restore(base, original));
+                    }
+
+                    if let Some(lifted) = this.try_lift_with_non_cross_guard(
+                        input,
+                        &conjuncts,
+                        &original,
+                        &mut filter_safe_ctes,
+                    )? {
+                        return Ok(lifted);
+                    }
+
+                    // Preserve strict 3VL short-circuiting whenever any conjunct can fail:
+                    // - Dropping `FALSE` is always sound (`FALSE AND x = FALSE`).
+                    // - Dropping `UNKNOWN` (`NULL`) is sound iff `!expr.nullable` OR no later
+                    //   conjunct can fail.
+                    // - For an infallible nullable plain conjunct before a fallible conjunct,
+                    //   filtering `expr IS NOT FALSE` drops `FALSE` rows up front while keeping
+                    //   `TRUE` and `UNKNOWN` rows so the later fallible conjunct still fires on
+                    //   `UNKNOWN`, and deferring `expr` to the end rejects `UNKNOWN` afterwards.
+                    let mut base = input.take();
+                    let mut deferred_null_checks = Vec::new();
+                    let mut has_leading_filter = false;
+                    let mut iter = conjuncts.into_iter();
+                    while let Some(expr) = iter.next() {
+                        let rest_has_fallible = iter.as_slice().iter().any(|e| {
+                            !expr_with_subqueries_infallible(e, &original, &mut filter_safe_ctes)
+                        });
+                        let cur_schema = base.schema();
+                        if !expr.any_expr(&mut is_subquery) {
+                            if !rest_has_fallible
+                                || (expr_infallible_in_scope(&expr, &cur_schema)
+                                    && !expr.nullable(&cur_schema))
+                            {
+                                base = wrap_filter(base, vec![expr]);
+                                has_leading_filter = true;
+                                continue;
                             }
-                            Expr::InSubquery {
-                                comparison: goose_ir::BinaryOp::Eq,
-                                expr,
-                                subquery,
-                                negated: false,
-                            } => {
-                                let probe = this.expr(expr.take(), &mut base)?;
-                                base = this
-                                    .attach(
-                                        base,
-                                        subquery.take(),
-                                        Kind::In,
-                                        false,
-                                        Some(probe),
-                                        true,
-                                    )?
-                                    .0;
+                            let plain_more = iter
+                                .as_slice()
+                                .iter()
+                                .take_while(|e| !e.any_expr(&mut is_subquery))
+                                .count();
+                            let after_plain_has_fallible =
+                                iter.as_slice()[plain_more..].iter().any(|e| {
+                                    !expr_with_subqueries_infallible(
+                                        e,
+                                        &original,
+                                        &mut filter_safe_ctes,
+                                    )
+                                });
+                            if plain_more > 0 && !after_plain_has_fallible {
+                                let mut run = Vec::with_capacity(1 + plain_more);
+                                run.push(expr);
+                                for _ in 0..plain_more {
+                                    run.push(iter.next().unwrap());
+                                }
+                                base = wrap_filter(base, vec![combine_conjunction(run).unwrap()]);
+                                has_leading_filter = true;
+                                continue;
+                            }
+                            if expr_infallible_in_scope(&expr, &cur_schema)
+                                && !matches!(expr, Expr::Literal(_))
+                                && matches!(iter.as_slice().first(), Some(Expr::Exists { .. }))
+                            {
+                                let not_false =
+                                    conditional(expr.clone().eq(lit(false)), lit(false), lit(true));
+                                base = wrap_filter(base, vec![not_false]);
+                                deferred_null_checks.push(expr);
+                                has_leading_filter = true;
+                                continue;
+                            }
+                            let mut remaining = vec![expr];
+                            remaining.extend(iter);
+                            let guard = has_leading_filter.then(|| lit(true));
+                            let pred = this.guarded_expr(
+                                combine_conjunction(remaining).unwrap(),
+                                &mut base,
+                                guard.as_ref(),
+                            )?;
+                            base = wrap_filter(base, vec![pred]);
+                            break;
+                        }
+                        if rest_has_fallible && expr.nullable(&cur_schema) {
+                            let mut remaining = vec![expr];
+                            remaining.extend(iter);
+                            let guard = has_leading_filter.then(|| lit(true));
+                            let pred = this.guarded_expr(
+                                combine_conjunction(remaining).unwrap(),
+                                &mut base,
+                                guard.as_ref(),
+                            )?;
+                            base = wrap_filter(base, vec![pred]);
+                            break;
+                        }
+                        let needs_guard = match &expr {
+                            Expr::Exists { subquery, .. } => {
+                                has_leading_filter
+                                    && exists_needs_empty_outer_guard(
+                                        subquery,
+                                        &mut filter_safe_ctes,
+                                    )
                             }
                             _ => {
-                                let rewritten = this.expr(expr, &mut base)?;
-                                base = wrap_filter(base, vec![rewritten]);
+                                has_leading_filter
+                                    && !expr_with_subqueries_infallible(
+                                        &expr,
+                                        &cur_schema,
+                                        &mut filter_safe_ctes,
+                                    )
                             }
+                        };
+                        if needs_guard {
+                            let guarded = this.guarded_expr(expr, &mut base, Some(&lit(true)))?;
+                            base = wrap_filter(base, vec![guarded]);
+                        } else {
+                            base = this.lift_filter_conjunct(base, expr)?;
                         }
+                        has_leading_filter = true;
+                    }
+                    if !deferred_null_checks.is_empty() {
+                        base = wrap_filter(base, deferred_null_checks);
                     }
                     Ok(restore(base, original))
                 })?
@@ -780,6 +971,47 @@ impl Rewrite {
             return Ok(e);
         }
         let mut node = simplify_case(e)?.data;
+        if let Expr::BinaryExpr {
+            left, op, right, ..
+        } = &mut node
+            && op.is_logical()
+            && !expr_with_subqueries_infallible(right, &input.schema_ref(), &mut self.safe_ctes)
+            && (expr_needs_guard(right, &self.shared_scalar_agg_sources)
+                || (*op == BinaryOp::And && left.nullable(&input.schema_ref())))
+        {
+            let absorb = *op == BinaryOp::Or;
+            let right_has_subquery = expr_needs_guard(right, &self.shared_scalar_agg_sources);
+            let mut value = self.guarded_expr(left.take(), input, guard)?;
+            if matches!(&value, Expr::Literal(ScalarValue::Boolean(b)) if *b == absorb) {
+                return Ok(value);
+            }
+            // Materialize the left operand once, only on active rows. UNKNOWN
+            // still needs the right operand for both AND and OR.
+            if let Some(mask) = guard {
+                value = conditional(
+                    mask.clone(),
+                    value,
+                    lit(ScalarValue::Null(DataType::Boolean)),
+                );
+            }
+            **left = self.guard_slot(input, value)?;
+            let active = conditional(left.as_ref().clone().eq(lit(absorb)), lit(false), lit(true));
+            let active = match guard {
+                Some(mask) => mask.clone().and(active),
+                None => active,
+            };
+            if !right_has_subquery {
+                // Plain fallible RHS after a nullable LHS under AND: keep `FALSE` and outer-mask
+                // short-circuiting while ensuring `FilterExec` still evaluates `right` on
+                // `UNKNOWN`.
+                let rhs = self.guarded_expr(right.take(), input, guard)?;
+                let lhs = left.as_ref().clone();
+                return Ok(conditional(active, rhs.and(lhs.clone()), lhs));
+            }
+            let mask = self.guard_slot(input, active)?;
+            **right = self.guarded_expr(right.take(), input, Some(&mask))?;
+            return Ok(node);
+        }
         if let Expr::Case {
             operand,
             when_then,
@@ -973,7 +1205,7 @@ impl Rewrite {
             _ => return Ok(node),
         };
         if kind == Kind::Scalar
-            && guard.is_none()
+            && (guard.is_none() || matches!(guard, Some(Expr::Literal(ScalarValue::Boolean(true)))))
             && let Some(value) = self.scalar_window(input, &inner)
         {
             return Ok(value);

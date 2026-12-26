@@ -206,10 +206,10 @@ SELECT to_json(generate_series(2,6,2)), to_json(generate_series(5,2,-2)), to_jso
 ----
 [2,4,6] [5,3] [] NULL
 
-statement error
+statement error InvalidSql
 SELECT generate_series(0, 2, 0)
 
-statement error
+statement error Overflow
 SELECT generate_series(-9223372036854775807, 9223372036854775807)
 
 query TTT
@@ -219,10 +219,10 @@ SELECT strftime(date_bin(INTERVAL '15 minutes', TIMESTAMP '1969-12-31 23:58:03',
 ----
 23:47:00 02:00:00 03:45:04
 
-statement error
+statement error InvalidSql
 SELECT date_bin(INTERVAL '1 month', current_timestamp, current_timestamp)
 
-statement error
+statement error InvalidSql
 SELECT date_bin(INTERVAL '0 minutes', current_timestamp)
 
 query TTT
@@ -232,7 +232,7 @@ SELECT strftime(TIMESTAMP '2000-01-01 00:00:00' + INTERVAL '1 hour 2 minutes 3.2
 ----
 01:02:03.250000 02:00 01:30
 
-statement error
+statement error InvalidSql
 SELECT date_bin(INTERVAL '0.00000001 seconds', current_timestamp)
 
 query TTTT

@@ -55,10 +55,10 @@ COPY (SELECT 1 AS x) TO '{root}/bad.jsonl' ('compression.x' = 'auto')
 statement error InvalidSql TEMP tables do not support ENCODING/COMPRESSION
 CREATE TEMP TABLE bad (x INT COMPRESSION 'snappy') AS SELECT 1
 
-statement error
+statement error TypeMismatch
 CREATE TABLE bad (x INT NOT NULL) LOCATION '{root}/bad.csv' USING CSV AS SELECT NULL
 
-statement error
+statement error TypeMismatch
 CREATE TABLE bad (x INT NOT NULL) LOCATION '{root}/bad.jsonl' USING JSONL AS SELECT NULL
 
 statement ok

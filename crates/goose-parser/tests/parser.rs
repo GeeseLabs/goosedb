@@ -171,6 +171,30 @@ fn escape_literals_preserve_parameters_and_statement_boundaries() {
 }
 
 #[test]
+fn placeholders_keep_their_spelling_and_source_span() {
+    let sql = "SELECT $Name, $1, ?";
+    let Statement::Query(query) = parse(sql).unwrap() else {
+        panic!()
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        panic!()
+    };
+    assert_eq!(select.projection.len(), 3);
+    for (item, expected) in select.projection.iter().zip(["$Name", "$1", "?"]) {
+        let SelectItem::UnnamedExpr(Expr {
+            kind: ExprKind::Value(v),
+            ..
+        }) = item
+        else {
+            panic!()
+        };
+        let span = v.span.unwrap();
+        assert_eq!(v.value, Value::Placeholder(expected.into()));
+        assert_eq!(&sql[span.start..span.end], expected);
+    }
+}
+
+#[test]
 fn octal_escapes_reject_values_beyond_one_byte() {
     assert!(parse(r"SELECT E'\501'").is_err());
     let Statement::Query(query) = parse(r"SELECT E'\101\177'").unwrap() else {

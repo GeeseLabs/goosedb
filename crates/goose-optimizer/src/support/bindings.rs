@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
+use goose_ir::CteDef;
 use goose_ir::Expr;
 use goose_ir::JoinKind;
 use goose_ir::LogicalPlan;
@@ -37,6 +38,25 @@ use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::transform_expr_up_infallible;
 use goose_ir::transform_expr_up_opt;
 use goose_ir::transform_plan_exprs_opt;
+
+/// Memo children preserve definition order, including repeated IDs, with the
+/// body last. Discard a stale hint as a unit, never pairing a body with a definition.
+pub(crate) fn cte_children(
+    memo: &mut PlanMemo,
+    id: PlanId,
+    ctes: &[CteDef],
+    body: &LogicalPlan,
+) -> (Vec<PlanId>, PlanId) {
+    if let Some((&body_id, defs)) = memo.child_ids_of(id).split_last()
+        && defs.len() == ctes.len()
+    {
+        return (defs.to_vec(), body_id);
+    }
+    (
+        ctes.iter().map(|def| memo.intern(&def.plan)).collect(),
+        memo.intern(body),
+    )
+}
 
 pub(crate) fn column_id(e: &Expr) -> Option<ColumnId> {
     if let Expr::Column { id, .. } = e

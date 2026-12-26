@@ -18,10 +18,14 @@
 //! The first input byte selects the decoder and the remaining bytes are its payload. Every value
 //! that decodes must re-encode to bytes that decode again and re-encode identically.
 
+use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::OnceLock;
 
 use goose_dataframe::SessionContext;
 use goose_exec::DistributedError;
+use goose_exec::ExecutionProfileNode;
+use goose_exec::ProfileOperatorKind;
 use goose_exec::distributed::protocol::BufReader;
 use goose_exec::distributed::protocol::BufWriter;
 use goose_exec::distributed::protocol::WireMessage;
@@ -44,9 +48,16 @@ use goose_exec::distributed::protocol::encode_sink_spec;
 use goose_io::ensure_wire_chunk_compression;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
+use goose_ir::GlobalContext;
+use goose_ir::Partitioning;
 use goose_ir::ScalarValue;
+use goose_ir::SinkFormat;
+use goose_ir::SinkSpec;
+use goose_ir::SinkWriteMode;
 use goose_ir::col_typed;
 use goose_ir::lit;
+use goose_ir::runtime::SimClock;
+use goose_vector::QueryDeadline;
 use goose_vector::decode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk;
 use goose_vector::encode_row_vector_chunk_compressed;
@@ -63,39 +74,57 @@ const DATATYPE: u8 = 6;
 const SINK: u8 = 7;
 const PARTITIONING: u8 = 8;
 const PROFILE: u8 = 9;
-const DECODERS: u8 = 10;
+pub const DECODERS: u8 = 10;
 /// Rows in the seed chunk; enough for dictionary and run encodings.
 const WIRE_SEED_ROWS: usize = 300;
 
 type Decoded<T> = exn::Result<T, DistributedError>;
 
+// Deadlines serialize as remaining milliseconds. Keep time fixed across both codecs.
+static MESSAGE_CONTEXT: LazyLock<Arc<GlobalContext>> = LazyLock::new(|| {
+    GlobalContext::isolated()
+        .monotonic_clock(Arc::new(SimClock::default()))
+        .build()
+});
+
 /// Decodes `data[1..]` with the decoder selected by `data[0]`.
 pub fn fuzz_once(data: &[u8]) {
+    let _ = check_round_trip(data);
+}
+
+/// Return the initial decode error. Any failure after a successful decode is a bug.
+pub fn check_round_trip(data: &[u8]) -> Decoded<()> {
     let Some((&selector, payload)) = data.split_first() else {
-        return;
+        exn::bail!(DistributedError::data_corruption("missing wire selector"));
     };
     ensure_wire_chunk_compression();
     match selector % DECODERS {
         MESSAGE => {
-            if let Ok(message) = WireMessage::decode(payload) {
-                let encoded = message.encode();
-                let again = WireMessage::decode(&encoded)
-                    .unwrap_or_else(|err| panic!("re-encoded {message:?} does not decode: {err}"));
-                assert_eq!(again.encode(), encoded, "unstable encoding of {message:?}");
-            }
+            let _clock = MESSAGE_CONTEXT.enter();
+            let message = WireMessage::decode(payload)?;
+            let encoded = message.encode();
+            let again = WireMessage::decode(&encoded)
+                .unwrap_or_else(|err| panic!("re-encoded {message:?} does not decode: {err}"));
+            assert_eq!(again.encode(), encoded, "unstable encoding of {message:?}");
+            Ok(())
         }
         CHUNK => {
-            if let Ok(batches) = decode_row_vector_chunk(payload) {
-                for batch in &batches {
-                    for row in batch.active_indices().take(8) {
-                        let _ = batch.get_row(row);
-                    }
+            let batches =
+                decode_row_vector_chunk(payload).map_err(DistributedError::from_vector)?;
+            let encoded = encode_row_vector_chunk(&batches);
+            let again = decode_row_vector_chunk(&encoded)
+                .unwrap_or_else(|err| panic!("re-encoded chunk does not decode: {err}"));
+            assert_eq!(batches.len(), again.len());
+            for (before, after) in batches.iter().zip(&again) {
+                assert_eq!(before.schema, after.schema);
+                assert_eq!(before.num_rows, after.num_rows);
+                assert_eq!(before.active_rows(), after.active_rows());
+                for (i, j) in before.active_indices().zip(after.active_indices()) {
+                    assert_eq!(before.get_row(i), after.get_row(j));
                 }
-                let encoded = encode_row_vector_chunk(&batches);
-                let again = decode_row_vector_chunk(&encoded)
-                    .unwrap_or_else(|err| panic!("re-encoded chunk does not decode: {err}"));
-                assert_eq!(encode_row_vector_chunk(&again), encoded);
             }
+            assert_eq!(encode_row_vector_chunk(&again), encoded);
+            Ok(())
         }
         PLAN => round_trip(payload, decode_physical_plan, encode_physical_plan),
         EXPR => round_trip(payload, decode_expr, encode_expr),
@@ -114,10 +143,8 @@ fn round_trip<T: std::fmt::Debug>(
     payload: &[u8],
     decode: impl Fn(&mut BufReader) -> Decoded<T>,
     encode: impl Fn(&mut BufWriter, &T),
-) {
-    let Ok(value) = decode(&mut BufReader::new(payload)) else {
-        return;
-    };
+) -> Decoded<()> {
+    let value = decode(&mut BufReader::new(payload))?;
     let encoded = encode_with(&encode, &value);
     let again = decode(&mut BufReader::new(&encoded))
         .unwrap_or_else(|err| panic!("re-encoded {value:?} does not decode: {err}"));
@@ -126,6 +153,7 @@ fn round_trip<T: std::fmt::Debug>(
         encoded,
         "unstable encoding of {value:?}"
     );
+    Ok(())
 }
 
 fn encode_with<T>(encode: impl Fn(&mut BufWriter, &T), value: &T) -> Vec<u8> {
@@ -150,6 +178,28 @@ pub fn corpus() -> Vec<Vec<u8>> {
 fn build_corpus() -> Vec<Vec<u8>> {
     ensure_wire_chunk_compression();
     let (schema, batch) = seed_batch(WIRE_SEED_ROWS);
+    let stage = {
+        let _clock = MESSAGE_CONTEXT.enter();
+        WireMessage::PreparePipelineStage {
+            job_id: 1,
+            stage_id: 2,
+            reserve: true,
+            tenant: Default::default(),
+            deadline: QueryDeadline::after_ms(Some(250)),
+        }
+        .encode()
+    };
+    let sink = SinkSpec::new("out.parquet", SinkFormat::Parquet, SinkWriteMode::Overwrite);
+    let partitioning = Partitioning::Hash(vec![col_typed(None, "id", DataType::Int64)], 4);
+    let profile = ExecutionProfileNode {
+        kind: ProfileOperatorKind::Scan {
+            table_name: "t".into(),
+        },
+        operator: "Scan".into(),
+        rf_meta: Default::default(),
+        metrics: Default::default(),
+        children: Vec::new(),
+    };
     let mut corpus = vec![
         framed(MESSAGE, WireMessage::ping().encode()),
         framed(
@@ -162,6 +212,13 @@ fn build_corpus() -> Vec<Vec<u8>> {
             encode_row_vector_chunk_compressed(std::slice::from_ref(&batch)),
         ),
         framed(SCHEMA, encode_with(encode_schema, &schema)),
+        framed(MESSAGE, stage),
+        framed(SINK, encode_with(encode_sink_spec, &sink)),
+        framed(
+            PARTITIONING,
+            encode_with(encode_partitioning, &partitioning),
+        ),
+        framed(PROFILE, encode_with(encode_profile_node, &profile)),
     ];
     for field in &schema.fields {
         corpus.push(framed(
