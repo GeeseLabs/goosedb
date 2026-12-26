@@ -232,7 +232,7 @@ impl SqlBinder<'_> {
                 let scope = BindScope::from_schema(None, &plan.schema());
                 plan = self.bind_order_by(plan, &scope, order)?;
             }
-            plan = Self::apply_limit(plan, tail.limit_clause.as_ref(), tail.fetch.as_ref())?;
+            plan = self.apply_limit(plan, tail.limit_clause.as_ref(), tail.fetch.as_ref())?;
         }
         Ok(SqlStatement::Query(plan))
     }

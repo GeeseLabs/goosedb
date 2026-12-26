@@ -71,12 +71,19 @@ fn temporal_type(ty: &ast::DataType) -> Option<IcebergTemporalType> {
     }
 }
 
-fn align_expr_to_field(expr: Expr, src_type: &DataType, target: &Field) -> Expr {
-    if *src_type != target.data_type {
-        cast(expr, target.data_type.clone())
-    } else {
-        expr
+fn align_expr_to_field(expr: Expr, target: &Field) -> exn::Result<Expr, SqlError> {
+    let src = expr.get_type();
+    let dst = &target.data_type;
+    if src == *dst {
+        return Ok(expr);
     }
+    if !goose_ir::is_cast_supported(&src, dst) {
+        exn::bail!(SqlError::type_mismatch(format!(
+            "Unsupported cast from {src} to {dst} for column '{}'",
+            target.name
+        )));
+    }
+    Ok(cast(expr, dst.clone()))
 }
 
 fn lookup_catalog_name<T>(
