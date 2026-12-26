@@ -228,7 +228,11 @@ pub(crate) fn simplify(
     normalize_not: bool,
 ) -> Result<Transformed<Expr>, goose_ir::IrError> {
     let reg = FuncRegistry::get();
-    transform_expr_up(expr, &mut |mut node| {
+    // Only a nested rewrite can expose a new literal to a parent.
+    let original = expr
+        .any_child(|e| e.any_child(|_| true))
+        .then(|| expr.clone());
+    let result = transform_expr_up(expr, &mut |mut node| {
         let all_lit = match &node {
             Expr::BinaryExpr { left, right, .. } => matches!(
                 (left.as_ref(), right.as_ref()),
@@ -428,7 +432,16 @@ pub(crate) fn simplify(
             }
             _ => Ok(Transformed::no(node)),
         }
-    })
+    })?;
+    // A newly literal argument can change its parent's bound signature.
+    if result.transformed
+        && let Some(original) = original
+        && !crate::verify::expr_preserves_derived_types(&result.data)
+        && crate::verify::expr_preserves_derived_types(&original)
+    {
+        return Ok(Transformed::no(original));
+    }
+    Ok(result)
 }
 
 fn is_zero_lit(expr: &Expr) -> bool {

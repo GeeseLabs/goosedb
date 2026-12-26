@@ -555,7 +555,6 @@ fn fold_properties<F: Fn(ScalarFunc) -> bool>(
             args,
             order_by,
             filter,
-            data_type,
             ..
         } => {
             let mut combined = ExprProperties {
@@ -571,20 +570,8 @@ fn fold_properties<F: Fn(ScalarFunc) -> bool>(
                 combined = combined.join(fold_properties(child, totality));
             }
             if let Some(ctx) = totality {
-                let agg_total = match func {
-                    AggFunc::Count | AggFunc::Min | AggFunc::Max => true,
-                    AggFunc::Sum => *data_type == DataType::Float64,
-                    AggFunc::Avg | AggFunc::StddevSamp => args.first().is_some_and(|arg| {
-                        matches!(
-                            ctx.ty(arg),
-                            DataType::Int32
-                                | DataType::Int64
-                                | DataType::Float32
-                                | DataType::Float64
-                        )
-                    }),
-                    _ => false,
-                };
+                let agg_total = func
+                    .accumulation_is_infallible(&ctx.ty(expr), args.first().map(|arg| ctx.ty(arg)));
                 combined.fallibility = if combined.is_infallible() && agg_total {
                     Fallibility::Infallible
                 } else {
@@ -598,6 +585,22 @@ fn fold_properties<F: Fn(ScalarFunc) -> bool>(
         props.fallibility = Fallibility::Fallible;
     }
     props
+}
+
+impl AggFunc {
+    /// Whether valid inputs can be accumulated and finalized without error.
+    /// The caller checks argument, filter and ordering expressions separately.
+    pub fn accumulation_is_infallible(self, output: &DataType, input: Option<DataType>) -> bool {
+        match self {
+            Self::Count | Self::Min | Self::Max => true,
+            Self::Sum => *output == DataType::Float64,
+            Self::Avg | Self::StddevSamp => matches!(
+                input,
+                Some(DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64)
+            ),
+            _ => false,
+        }
+    }
 }
 
 fn binary_op_is_total<F: Fn(ScalarFunc) -> bool>(

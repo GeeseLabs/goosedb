@@ -39,11 +39,26 @@ Sort: [region ASC NULLS LAST, qty ASC NULLS LAST]
 == positive_eliminate_unneeded_left_join_against_unique_keys
 SELECT d.id, d.region
 FROM dim d
-LEFT JOIN (SELECT k, SUM(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
+LEFT JOIN (SELECT k, COUNT(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
 ORDER BY d.id NULLS LAST, d.region NULLS LAST
 ---- optimized
 Sort: [id ASC NULLS LAST, region ASC NULLS LAST]
 └─ TableScan: dim projection=[id, region]
+
+
+== retain_left_join_with_fallible_sum
+SELECT d.id, d.region
+FROM dim d
+LEFT JOIN (SELECT k, SUM(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
+ORDER BY d.id NULLS LAST, d.region NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, region ASC NULLS LAST]
+└─ Project: [id, region]
+   └─ Join (Left): on=[id = k]
+      ├─ TableScan: dim projection=[id, region]
+      └─ Project: [k]
+         └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+            └─ TableScan: fact projection=[k, qty]
 
 
 == positive_prune_unused_columns_from_shared_materialized_cte

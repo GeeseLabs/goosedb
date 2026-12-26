@@ -766,7 +766,8 @@ impl OptimizerRule for ExistentialSelfJoin {
                 }
             }
             if let LogicalPlan::WithCtes { ctes, body } = p {
-                let orig_children: Vec<PlanId> = ctx.memo.child_ids_of(orig_id).to_vec();
+                let (orig_children, body_id) =
+                    crate::support::bindings::cte_children(ctx.memo, orig_id, ctes, body);
                 let saved_cards = ctx.cards.clone();
                 let saved_order = ctx.cte_order.clone();
                 let saved_defs = ctx.cte_defs.clone();
@@ -803,7 +804,7 @@ impl OptimizerRule for ExistentialSelfJoin {
                                 .extend_scope(cur_scope, cte.id, final_def_id, def_scope);
                         new_cte_plans.push(next_opt);
                     }
-                    let body_id = orig_children[ctes.len()];
+
                     let next_body = walk(ctx, body, body_id, cur_scope, mode)?;
                     changed |= next_body.is_some();
                     if !changed {

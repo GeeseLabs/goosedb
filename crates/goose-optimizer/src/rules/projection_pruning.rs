@@ -293,7 +293,7 @@ fn may_fail(expr: &Expr, input: &Schema) -> bool {
     !goose_function::expr_is_infallible(expr, Some(input))
 }
 
-/// Whether pruning keeps a projection output. Shared CTE consumers and the
+/// Whether pruning keeps a projection or aggregate output. Shared CTE consumers and the
 /// rewrite itself must agree, or a kept output would read a pruned column.
 fn keeps_projection(
     expr: &Expr,
@@ -304,37 +304,12 @@ fn keeps_projection(
     required.contains(&field.column_id()) || may_fail(expr, input)
 }
 
-/// Whether pruning keeps an aggregate output; see [`keeps_projection`].
-fn keeps_aggregate(
-    agg: &Expr,
-    field: &goose_ir::Field,
-    required: &HashSet<ColumnId>,
-    input: &Schema,
-) -> bool {
-    required.contains(&field.column_id()) || aggregate_inputs_may_fail(agg, input)
-}
-
-/// Whether an unused aggregate reads an input expression that can fail. The
-/// interpreter evaluates those inputs for every row the aggregate consumes.
-fn aggregate_inputs_may_fail(agg: &Expr, input: &Schema) -> bool {
-    match agg {
-        Expr::Aggregate {
-            args,
-            filter,
-            order_by,
-            ..
-        } => args
-            .iter()
-            .chain(filter.as_deref())
-            .chain(order_by.iter().map(|key| &key.expr))
-            .any(|e| may_fail(e, input)),
-        other => may_fail(other, input),
-    }
-}
-
-/// Whether an unused window function reads an input expression that can fail.
+/// Window aggregates can fail during accumulation even on plain columns.
 fn window_may_fail(w: &goose_ir::WindowExpr, schema: &Schema) -> bool {
     w.expressions().any(|e| may_fail(e, schema))
+        || w.func.aggregate().is_some_and(|func| {
+            !func.accumulation_is_infallible(&w.get_type(), w.args.first().map(Expr::get_type))
+        })
 }
 
 fn required_for<'a>(
@@ -628,7 +603,7 @@ fn collect_cte_uses_memo<'a>(
             let kept = aggr_exprs
                 .iter()
                 .zip(schema.fields.iter().skip(key_count))
-                .filter(|(agg, f)| keeps_aggregate(agg, f, required, &input_schema))
+                .filter(|(agg, f)| keeps_projection(agg, f, required, &input_schema))
                 .map(|(e, _)| e);
             let cid = child_ids.and_then(|ids| ids.first().copied());
             collect(
@@ -671,7 +646,8 @@ fn collect_cte_uses_memo<'a>(
             Ok(())
         }
         LogicalPlan::WithCtes { ctes, body } => {
-            let body_id = child_ids.and_then(|ids| ids.get(ctes.len()).copied());
+            let child_ids = child_ids.filter(|ids| ids.len() == ctes.len() + 1);
+            let body_id = child_ids.and_then(|ids| ids.last().copied());
             collect_cte_uses_memo(body, required, found, body_id, memo)?;
             for (idx, cte) in ctes.iter().enumerate().rev() {
                 // Resolve the carrier once, after combining every use, so
@@ -1073,7 +1049,7 @@ fn prune_inner(
             let fields = schema.fields.split_off(key_count);
             let mut kept = Vec::new();
             for (agg, f) in std::mem::take(aggr_exprs).into_iter().zip(fields) {
-                if keeps_aggregate(&agg, &f, required, &input_schema) {
+                if keeps_projection(&agg, &f, required, &input_schema) {
                     kept.push(agg);
                     schema.fields.push(f);
                 }
@@ -1286,6 +1262,7 @@ fn prune_inner(
             let mut local = uses.clone();
             let mut changed = false;
             let num_ctes = ctes.len();
+            let child_ids = child_ids.filter(|ids| ids.len() == num_ctes + 1);
             let mut new_cids: Vec<PlanId> = Vec::with_capacity(num_ctes + 1);
             let mut all_ids = orig_id.is_some();
             for (idx, cte) in ctes.iter_mut().enumerate() {
@@ -1355,9 +1332,7 @@ fn prune_inner(
                 }
                 cte.plan = child;
             }
-            let body_orig = child_ids
-                .as_ref()
-                .and_then(|ids| ids.get(num_ctes).copied());
+            let body_orig = child_ids.and_then(|mut ids| ids.pop());
             let (new_body, body_changed, body_id) =
                 prune_with_id(body.take(), required, &local, body_orig, memo)?;
             changed |= body_changed;

@@ -112,19 +112,38 @@ WHERE f.flag = 1
 GROUP BY d.region
 ORDER BY d.region NULLS LAST
 ---- optimized
-Sort: [region ASC NULLS LAST]
-└─ Project: [region, SUM(qty) AS total_qty]
-   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(qty)]]
-      └─ Join (Inner): on=[id = k]
-         ├─ Join (LeftSemi): on=[id = __subquery_0]
-         │  ├─ TableScan: dim projection=[id, region]
-         │  └─ Project: [k AS __subquery_0]
-         │     └─ Filter: (SUM(qty) > 5)
-         │        └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
-         │           └─ TableScan: fact projection=[k, qty]
-         └─ Project: [k, qty]
-            └─ Filter: (flag = 1)
-               └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1)]
+WithCtes
+├─ CTE 1:
+│  └─ Project: [id, region, qty, __narrow_0 AS __subquery_0, CASE WHEN (__narrow_0 = false) THEN false ELSE true END AS __subquery_1]
+│     └─ Join (Inner): on=[id = k]
+│        ├─ TableScan: dim projection=[id, region]
+│        └─ Project: [k, qty, (flag = 1) AS __narrow_0]
+│           └─ Filter: ((flag = 1) OR CASE WHEN ((flag = 1) = false) THEN false ELSE true END)
+│              └─ TableScan: fact projection=[k, qty, flag], filters=[((flag = 1) OR CASE WHEN ((flag = 1) = false) THEN false ELSE true END)]
+└─ Body:
+   └─ Sort: [region ASC NULLS LAST]
+      └─ Project: [region, SUM(qty) AS total_qty]
+         └─ Aggregate: groupBy=[[region]], aggr=[[SUM(qty)]]
+            └─ Project: [region, qty]
+               └─ Filter: __subquery_4
+                  └─ Join (LeftMarkIn): on=[id = __subquery_3], filter=__subquery_1
+                     ├─ Project: [id, region, qty, __subquery_1]
+                     │  └─ Filter: __subquery_0
+                     │     └─ CteRef 1
+                     └─ Project: [k AS __subquery_3]
+                        └─ Filter: (SUM(qty) > 5)
+                           └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+                              └─ Join (LeftSemi): on=[]
+                                 ├─ Join (LeftSemi): on=[]
+                                 │  ├─ TableScan: fact projection=[k, qty]
+                                 │  └─ Limit: skip=0, fetch=Some(1)
+                                 │     └─ Project: [true AS __const]
+                                 │        └─ Filter: __subquery_1
+                                 │           └─ CteRef 1
+                                 └─ Limit: skip=0, fetch=Some(1)
+                                    └─ Project: [true AS __const]
+                                       └─ Filter: __subquery_1
+                                          └─ CteRef 1
 
 
 == negative_avg_aggregate_not_reusable

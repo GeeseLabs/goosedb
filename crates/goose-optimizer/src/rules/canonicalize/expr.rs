@@ -298,6 +298,11 @@ fn fold_bounded_linear_arith(
     let Expr::Literal(rhs_val) = right else {
         return None;
     };
+    // Leave literal arithmetic to ConstantFolding, which verifies the
+    // enclosing signature before exposing a literal argument.
+    if crate::verify::is_literal_expr(left) {
+        return None;
+    }
     let dt = exact_int_type(left, schema)?;
     if *data_type != DataType::Null && *data_type != dt {
         return None;
@@ -327,7 +332,9 @@ fn fold_bounded_linear_arith(
     let Expr::Literal(lhs_val) = inner_right.as_ref() else {
         return None;
     };
-    if exact_int_type(inner_left, schema).as_ref() != Some(&dt) {
+    if crate::verify::is_literal_expr(inner_left)
+        || exact_int_type(inner_left, schema).as_ref() != Some(&dt)
+    {
         return None;
     }
     if *inner_ty != DataType::Null && *inner_ty != dt {
