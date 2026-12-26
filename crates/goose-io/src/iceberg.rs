@@ -83,10 +83,12 @@ pub use dml::DmlStagingMetadata;
 pub use dml::IcebergDmlPolicy;
 pub use dml::IcebergDmlReport;
 pub use dml::IcebergDmlRequest;
+pub use dml::RETRYABLE_PHYSICAL_REPLACE_REASON;
 pub use dml::StagedDmlFiles;
 pub use dml::StagedDmlGuard;
 pub use dml::commit_iceberg_dml_catalog;
 pub use dml::commit_iceberg_dml_location;
+pub use dml::is_retryable_physical_replace_conflict;
 pub use dml::stage_dml_batches_to_parquet;
 pub use dml::stage_dml_batches_with_row_ids;
 // Share the catalog's view request and metadata types with SQL execution.

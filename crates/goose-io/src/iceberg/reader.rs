@@ -1173,6 +1173,14 @@ impl IcebergTableSource {
         self.format_version
     }
 
+    pub(crate) fn default_spec_id(&self) -> i32 {
+        self.default_spec_id
+    }
+
+    pub(crate) fn table_properties(&self) -> &HashMap<String, String> {
+        &self.properties
+    }
+
     pub fn current_snapshot_id(&self) -> Option<i64> {
         self.current_snapshot_id
     }

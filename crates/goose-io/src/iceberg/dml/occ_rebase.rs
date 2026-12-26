@@ -61,9 +61,11 @@ const REPLACE_FORBIDDEN_ADDED_DELETE_KEYS: &[&str] = &[
 /// Validated intervening snapshot lineage between a DML request's `base_snapshot_id` and the
 /// current table head.
 pub(super) struct RebaseContext {
+    pub(super) base_snapshot_id: i64,
     pub(super) base_seq: i64,
     pub(super) intervening_snaps: HashSet<i64>,
     pub(super) allow_intervening_deletes: bool,
+    pub(super) all_intervening_pure_replace: bool,
 }
 
 fn summary_zero(snap: &IcebergSnapshot, key: &str) -> bool {
@@ -121,13 +123,16 @@ pub(super) fn validate_dml_rebase_chain(
     }
 
     let mut intervening = HashSet::new();
+    let mut all_intervening_pure_replace = true;
     let mut cursor = Some(current_id);
     while let Some(snap_id) = cursor {
         if snap_id == base_snapshot_id {
             return Ok(RebaseContext {
+                base_snapshot_id,
                 base_seq: base_snap.sequence_number,
                 intervening_snaps: intervening,
                 allow_intervening_deletes: policy == DmlConflictPolicy::Disjoint,
+                all_intervening_pure_replace,
             });
         }
         if !intervening.insert(snap_id) {
@@ -145,6 +150,7 @@ pub(super) fn validate_dml_rebase_chain(
                 "Iceberg DML conflict: schema evolved in concurrent snapshot {snap_id}"
             )));
         }
+        all_intervening_pure_replace &= is_pure_replace(snap);
         let allowed = match policy {
             DmlConflictPolicy::Serializable => is_pure_replace(snap),
             DmlConflictPolicy::Snapshot => is_pure_append(snap) || is_pure_replace(snap),
@@ -168,9 +174,12 @@ pub(super) fn validate_dml_rebase_chain(
 }
 
 /// Proves that every targeted data file in `requested_by_key` remains live and untouched in the
-/// head snapshot and that no intervening delete file applies to any targeted data file.
+/// head snapshot and that any intervening deletes affecting a targeted data file are strictly
+/// disjoint Puffin deletion vectors (`delta_dv ∩ req_pos == ∅`) under
+/// `DmlConflictPolicy::Disjoint`.
 pub(super) fn validate_dml_rebase_disjointness(
     ctx: &RebaseContext,
+    metadata: &IcebergTableMetadata,
     backend: &CompactBackend,
     base_uri: &str,
     loaded: &LoadedSnapshotEntries,
@@ -195,11 +204,13 @@ pub(super) fn validate_dml_rebase_disjointness(
         ));
     }
 
+    let mut base_loaded: Option<LoadedSnapshotEntries> = None;
+
     for data in &loaded.data {
         let key = backend.file_key(base_uri, &data.entry.data_file.file_path);
-        if !requested_by_key.contains_key(&key) {
+        let Some(req_pos) = requested_by_key.get(&key) else {
             continue;
-        }
+        };
         if data.effective_seq > ctx.base_seq
             || data
                 .entry
@@ -210,16 +221,83 @@ pub(super) fn validate_dml_rebase_disjointness(
                 "Iceberg DML target data file was modified by a concurrent snapshot"
             ));
         }
-        if !intervening_deletes.is_empty()
-            && backend.data_file_has_applicable_deletes(
-                base_uri,
-                data,
-                &intervening_deletes,
-                partition_specs,
-            )
-        {
+        if intervening_deletes.is_empty() {
+            continue;
+        }
+        let applicable_intervening: Vec<&TrackedManifestEntry> = intervening_deletes
+            .iter()
+            .filter(|del| {
+                backend.data_file_has_applicable_deletes(
+                    base_uri,
+                    data,
+                    std::slice::from_ref(*del),
+                    partition_specs,
+                )
+            })
+            .collect();
+        if applicable_intervening.is_empty() {
+            continue;
+        }
+        let all_target_dvs = applicable_intervening.iter().all(|del| {
+            super::is_puffin_dv(&del.entry)
+                && del
+                    .entry
+                    .data_file
+                    .referenced_data_file
+                    .as_deref()
+                    .is_some_and(|rf| backend.file_key(base_uri, rf) == key)
+        });
+        if !all_target_dvs {
             exn::bail!(IoError::cas_conflict(
-                "Iceberg DML conflict: concurrent snapshot added a delete file affecting a target data file"
+                "Iceberg DML conflict: concurrent snapshot added a non-DV delete file affecting a target data file"
+            ));
+        }
+        let record_count = u64::try_from(data.entry.data_file.record_count)
+            .map_err(|_| IoError::data_corruption("Negative Iceberg data file record count"))?;
+        let (dv_head, head_has_non_dv) = super::load_existing_dv(
+            backend,
+            base_uri,
+            &key,
+            data,
+            record_count,
+            &loaded.deletes,
+            partition_specs,
+        )?;
+        if head_has_non_dv {
+            exn::bail!(IoError::cas_conflict(
+                "Iceberg DML conflict: target data file has non-DV delete files alongside concurrent Puffin DV"
+            ));
+        }
+        let base_entries = match base_loaded.as_ref() {
+            Some(entries) => entries,
+            None => {
+                let base_snap = metadata
+                    .snapshots
+                    .iter()
+                    .find(|s| s.snapshot_id == ctx.base_snapshot_id)
+                    .ok_or_else(|| {
+                        IoError::cas_conflict(format!(
+                            "Iceberg DML conflict: base snapshot {} is no longer retained",
+                            ctx.base_snapshot_id
+                        ))
+                    })?;
+                let entries = backend.load_snapshot_entries(metadata, base_snap)?;
+                base_loaded.insert(entries)
+            }
+        };
+        let (dv_base, _) = super::load_existing_dv(
+            backend,
+            base_uri,
+            &key,
+            data,
+            record_count,
+            &base_entries.deletes,
+            partition_specs,
+        )?;
+        let delta_dv = &dv_head - &dv_base;
+        if !(&delta_dv & req_pos).is_empty() {
+            exn::bail!(IoError::cas_conflict(
+                "Iceberg DML conflict: concurrent Puffin DV modified overlapping row position(s) in target data file"
             ));
         }
     }
