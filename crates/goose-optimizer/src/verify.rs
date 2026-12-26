@@ -20,13 +20,12 @@ use std::fmt;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
 use goose_ir::IrError;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
-use goose_ir::Transformed;
 use goose_ir::UnaryOp;
-use goose_ir::map_expr_children_infallible;
+use goose_ir::UntypedExpr;
+use goose_ir::UntypedSortExpr;
 pub use goose_ir::verify::ExprTypeOracle;
 pub use goose_ir::verify::Phase;
 pub use goose_ir::verify::PlanVerifyError;
@@ -49,55 +48,120 @@ pub(crate) fn is_literal_expr(expr: &Expr) -> bool {
     }
 }
 
+// An outer column carries its type through binding without a schema lookup.
+// Keep literal values (including signed literals) for value-dependent signatures.
+fn argument(child: &Expr) -> UntypedExpr {
+    if is_literal_expr(child) {
+        return child.clone().into();
+    }
+    UntypedExpr::OuterColumn {
+        id: ColumnId::UNBOUND,
+        qualifier: None,
+        name: String::new(),
+        data_type: child.get_type(),
+        nullable: true,
+        depth: 1,
+    }
+}
+
+fn boxed(child: &Expr) -> Box<UntypedExpr> {
+    Box::new(argument(child))
+}
+
 impl ExprTypeOracle for RegistryTypeOracle {
     fn derive_type(&self, node: &Expr) -> Result<Option<DataType>, IrError> {
-        if !matches!(
-            node,
-            Expr::BinaryExpr { .. }
-                | Expr::UnaryExpr { .. }
-                | Expr::Cast { .. }
-                | Expr::TryCast { .. }
-                | Expr::Aggregate { .. }
-                | Expr::ScalarFunction { .. }
-                | Expr::Case { .. }
-                | Expr::Between { .. }
-                | Expr::InList { .. }
-                | Expr::IsNull(_)
-                | Expr::IsNotNull(_)
-        ) {
-            return Ok(None);
-        }
-        // Children are verified separately, so stand each one in by a column of its stored
-        // type. Literals stay in place because some signatures read their values, and equal
-        // children share a column because some signatures compare them.
-        let mut children: Vec<Expr> = Vec::new();
-        let mut fields = Vec::new();
-        let shallow = map_expr_children_infallible(node.clone(), |child| {
-            if is_literal_expr(&child) {
-                return Transformed::no(child);
-            }
-            let slot = match children.iter().position(|seen| *seen == child) {
-                Some(slot) => slot,
-                None => {
-                    fields.push(Field::new(
-                        format!("\u{1}verify{}", fields.len()),
-                        child.get_type(),
-                        true,
-                    ));
-                    children.push(child);
-                    fields.len() - 1
+        let shallow = match node {
+            Expr::BinaryExpr {
+                left, op, right, ..
+            } => UntypedExpr::BinaryExpr {
+                left: boxed(left),
+                op: *op,
+                right: boxed(right),
+            },
+            Expr::UnaryExpr { op, expr, .. } => UntypedExpr::UnaryExpr {
+                op: *op,
+                expr: boxed(expr),
+            },
+            Expr::Cast { expr, data_type } => UntypedExpr::Cast {
+                expr: boxed(expr),
+                data_type: data_type.clone(),
+            },
+            Expr::TryCast { expr, data_type } => UntypedExpr::TryCast {
+                expr: boxed(expr),
+                data_type: data_type.clone(),
+            },
+            Expr::ScalarFunction { func, args, .. } => UntypedExpr::ScalarFunction {
+                func: *func,
+                args: args.iter().map(argument).collect(),
+            },
+            Expr::Aggregate {
+                func,
+                args,
+                order_by,
+                distinct,
+                ignore_nulls,
+                limit,
+                filter,
+                ..
+            } => {
+                // Ordered sets compare the actual key with their first argument.
+                if !func.valid_ordered_set(args, order_by) {
+                    return Err(IrError::type_mismatch("Invalid ordered-set key"));
                 }
-            };
-            let field = &fields[slot];
-            Transformed::yes(Expr::Column {
-                id: ColumnId::UNBOUND,
-                qualifier: None,
-                name: field.name.clone(),
-                data_type: field.data_type.clone(),
-            })
-        })
-        .data;
-        let checked = goose_function::type_check_expr(shallow, &Schema::new(fields))
+                UntypedExpr::Aggregate {
+                    func: *func,
+                    args: args.iter().map(argument).collect(),
+                    order_by: order_by
+                        .iter()
+                        .map(|s| UntypedSortExpr {
+                            expr: argument(&s.expr),
+                            asc: s.asc,
+                            nulls_first: s.nulls_first,
+                        })
+                        .collect(),
+                    distinct: *distinct,
+                    ignore_nulls: *ignore_nulls,
+                    limit: *limit,
+                    filter: filter.as_deref().map(boxed),
+                }
+            }
+            Expr::Case {
+                operand,
+                when_then,
+                else_expr,
+                ..
+            } => UntypedExpr::Case {
+                operand: operand.as_deref().map(boxed),
+                when_then: when_then
+                    .iter()
+                    .map(|(w, t)| (argument(w), argument(t)))
+                    .collect(),
+                else_expr: else_expr.as_deref().map(boxed),
+            },
+            Expr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => UntypedExpr::Between {
+                expr: boxed(expr),
+                negated: *negated,
+                low: boxed(low),
+                high: boxed(high),
+            },
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => UntypedExpr::InList {
+                expr: boxed(expr),
+                list: list.iter().map(argument).collect(),
+                negated: *negated,
+            },
+            Expr::IsNull(_) | Expr::IsNotNull(_) => return Ok(Some(DataType::Boolean)),
+            _ => return Ok(None),
+        };
+        let checked = goose_function::type_check(shallow, &Schema::empty())
             .map_err(|error| IrError::type_mismatch(error.to_string()))?;
         Ok(Some(checked.get_type()))
     }

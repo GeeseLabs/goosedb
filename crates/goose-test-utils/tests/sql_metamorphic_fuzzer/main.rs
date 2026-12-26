@@ -21,7 +21,7 @@
 //!
 //! 1. **Unoptimized reference**: direct physical execution of the bound plan (or Stage-1-only
 //!    subquery decorrelation when correlated expressions exist), plus the row interpreter oracle
-//!    (`eval_oracle`) on non-short-circuiting queries.
+//!    (`eval_oracle`) on every query.
 //! 2. **Full optimized**: default [`Optimizer`] + `verify_plan(_, Phase::Optimized)` +
 //!    **idempotence** (`optimize(optimize(plan))` produces identical rows/errors and passes
 //!    verification).
@@ -45,6 +45,7 @@ use generator::generate_query;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::PhysicalPlanner;
+use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
@@ -53,6 +54,10 @@ use goose_ir::GlobalContext;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::tree::Transformed;
+use goose_ir::tree::transform_expr_up_infallible;
+use goose_ir::tree::transform_plan_exprs_infallible;
+use goose_ir::tree::transform_plan_up_infallible;
 use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::rules;
@@ -66,27 +71,6 @@ use goose_test_utils::fixtures::normalize_for_plan;
 use goose_test_utils::fixtures::plan_is_ordered;
 use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::sql_fixture::SqlFixture;
-
-const ABLATION_RULES: &[&str] = &[
-    "InlineCte",
-    "ConstantFolding",
-    "MergeSameTableAggregates",
-    "FilterMerge",
-    "JoinReductions",
-    "EquivalencePropagation",
-    "PredicatePushdown",
-    "SharedCteFilters",
-    "WindowTopNPushdown",
-    "ProjectionPruning",
-    "ExistentialSelfJoin",
-    "LimitPushdown",
-    "RedundantElimination",
-    "CommonSubplans",
-    "FinalProjectionPruning",
-    "NarrowJoinProject",
-    "EagerDistinctPushdown",
-    "JoinReorder",
-];
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
@@ -385,63 +369,68 @@ fn execute_logical(
     }
 }
 
-type RuleEntry = (&'static str, fn() -> Box<dyn OptimizerRule>);
+// The interpreter evaluates binary operands eagerly. A simple CASE skips the right
+// operand only for a decisive left value. NULL still needs the full three-valued result.
+fn short_circuit(expr: Expr) -> Transformed<Expr> {
+    let Expr::BinaryExpr { left, op, .. } = &expr else {
+        return Transformed::no(expr);
+    };
+    let decisive = match op {
+        BinaryOp::And => false,
+        BinaryOp::Or => true,
+        _ => return Transformed::no(expr),
+    };
+    let value = Expr::Literal(ScalarValue::Boolean(decisive));
+    Transformed::yes(Expr::Case {
+        operand: Some(left.clone()),
+        when_then: vec![(value.clone(), value)],
+        else_expr: Some(Box::new(expr)),
+        data_type: DataType::Boolean,
+    })
+}
 
 fn build_random_subset_optimizer(seed: u64, needs_decorrelation: bool) -> (String, Optimizer) {
     let mut rng = SplitMixRng::new(seed ^ 0xD1B5_4A32_D192_ED03);
     if rng.gen_range(0, 2) == 0 {
-        let rule = ABLATION_RULES[rng.gen_range(0, ABLATION_RULES.len() as u64) as usize];
+        let optimizer = Optimizer::new();
+        let mut rules = optimizer.registered_rule_names();
+        if needs_decorrelation {
+            rules.retain(|&name| name != "SubqueryDecorrelation");
+        }
+        let rule = rules[rng.gen_range(0, rules.len() as u64) as usize];
         return (
             format!("without_rule({rule})"),
-            Optimizer::new().without_rule(rule),
+            optimizer.without_rule(rule),
         );
     }
 
+    // Custom pipelines take rule instances. Obtain their labels from the rules themselves.
     let mut chosen: Vec<Box<dyn OptimizerRule>> = Vec::new();
-    let mut names: Vec<&'static str> = Vec::new();
     if needs_decorrelation {
         chosen.push(Box::new(rules::SubqueryDecorrelation));
-        names.push("SubqueryDecorrelation");
     }
-    let pool: Vec<RuleEntry> = vec![
-        ("InlineCte", || Box::new(rules::InlineCte)),
-        ("ConstantFolding", || Box::new(rules::ConstantFolding)),
-        ("FilterMerge", || Box::new(rules::FilterMerge)),
-        ("JoinReductions", || Box::new(rules::JoinReductions)),
-        ("EquivalencePropagation", || {
-            Box::new(rules::EquivalencePropagation)
-        }),
-        ("PredicatePushdown", || Box::new(rules::PredicatePushdown)),
-        ("SharedCteFilters", || Box::new(rules::SharedCteFilters)),
-        ("WindowTopNPushdown", || Box::new(rules::WindowTopNPushdown)),
-        ("ProjectionPruning", || {
-            Box::new(rules::ProjectionPruning::new())
-        }),
-        ("ExistentialSelfJoin", || {
-            Box::new(rules::ExistentialSelfJoin)
-        }),
-        ("LimitPushdown", || Box::new(rules::LimitPushdown)),
-        ("RedundantElimination", || {
-            Box::new(rules::RedundantElimination)
-        }),
-        ("EagerDistinctPushdown", || {
-            Box::new(rules::EagerDistinctPushdown)
-        }),
+    let pool: Vec<Box<dyn OptimizerRule>> = vec![
+        Box::new(rules::InlineCte),
+        Box::new(rules::ConstantFolding),
+        Box::new(rules::FilterMerge),
+        Box::new(rules::JoinReductions),
+        Box::new(rules::EquivalencePropagation),
+        Box::new(rules::PredicatePushdown),
+        Box::new(rules::SharedCteFilters),
+        Box::new(rules::WindowTopNPushdown),
+        Box::new(rules::ProjectionPruning::new()),
+        Box::new(rules::ExistentialSelfJoin),
+        Box::new(rules::LimitPushdown),
+        Box::new(rules::RedundantElimination),
+        Box::new(rules::EagerDistinctPushdown),
     ];
-    for (name, ctor) in pool {
-        if rng.gen_range(0, 3) == 0 {
-            chosen.push(ctor());
-            names.push(name);
-        }
-    }
+    chosen.extend(pool.into_iter().filter(|_| rng.gen_range(0, 3) == 0));
     if chosen.is_empty() {
         chosen.push(Box::new(rules::PredicatePushdown));
-        names.push("PredicatePushdown");
     }
-    (
-        format!("subset([{}])", names.join(",")),
-        Optimizer::with_rules(chosen, 4),
-    )
+    let optimizer = Optimizer::with_rules(chosen, 4);
+    let names = optimizer.registered_rule_names();
+    (format!("subset([{}])", names.join(",")), optimizer)
 }
 
 #[derive(Default)]
@@ -505,6 +494,13 @@ fn check_seed(
     let unopt_raw = execute_logical_raw(ctx_1d, &unopt_plan);
     let expected = match &unopt_raw {
         Ok(rows) => Outcome::Rows(normalize_strict(&bound, rows.clone())),
+        // All generated fallible expressions are guarded and must return rows.
+        Err(code) if *code == ErrorCode::Internal || query.has_fallible_short_circuit => {
+            return Err(format!(
+                "UNEXPECTED UNOPTIMIZED ERROR {code:?} (seed={})\nSQL:\n{}",
+                query.seed, query.sql
+            ));
+        }
         Err(code) => Outcome::Error(*code),
     };
     match &expected {
@@ -512,30 +508,35 @@ fn check_seed(
         Outcome::Error(_) => stats.error_queries += 1,
     }
 
-    // Arm 1b: Independent row-interpreter oracle on the raw bound plan (skips only fallible
-    // short-circuit queries where eval_oracle evaluates both operands eagerly). Compares using
-    // SQL value equality (`normalize_for_plan`) because HashAggregate canonicalizes `-0.0` group
-    // keys to `+0.0` while all engine-vs-engine arms above/below enforce bit-exact `-0.0` vs
-    // `+0.0`.
-    if !query.has_fallible_short_circuit {
-        stats.oracle_checked += 1;
-        let oracle_out = match eval_oracle(&bound, ctx_1d) {
-            Ok(rows) => Outcome::Rows(normalize_for_plan(&bound, rows)),
-            Err(e) => Outcome::Error(e.code),
-        };
-        let expected_sql = match unopt_raw {
-            Ok(rows) => Outcome::Rows(normalize_for_plan(&bound, rows)),
-            Err(code) => Outcome::Error(code),
-        };
-        if oracle_out != expected_sql {
-            return Err(format!(
-                "ORACLE vs UNOPTIMIZED MISMATCH (seed={}, family={})\nSQL:\n{}\nORACLE: {oracle_out:?}\nUNOPT:  {expected_sql:?}\nBOUND PLAN:\n{}",
-                query.seed,
-                query.family.as_str(),
-                query.sql,
-                bound.display_tree()
-            ));
-        }
+    // Arm 1b: compare every seed using SQL equality because grouping can canonicalize -0.
+    stats.oracle_checked += 1;
+    let oracle = if query.has_fallible_short_circuit {
+        let guarded = transform_plan_up_infallible(bound.clone(), &mut |plan| {
+            transform_plan_exprs_infallible(plan, &mut |expr| {
+                transform_expr_up_infallible(expr, &mut short_circuit)
+            })
+        })
+        .data;
+        eval_oracle(&guarded, ctx_1d)
+    } else {
+        eval_oracle(&bound, ctx_1d)
+    };
+    let oracle_out = match oracle {
+        Ok(rows) => Outcome::Rows(normalize_for_plan(&bound, rows)),
+        Err(e) => Outcome::Error(e.code),
+    };
+    let expected_sql = match unopt_raw {
+        Ok(rows) => Outcome::Rows(normalize_for_plan(&bound, rows)),
+        Err(code) => Outcome::Error(code),
+    };
+    if oracle_out != expected_sql {
+        return Err(format!(
+            "ORACLE vs UNOPTIMIZED MISMATCH (seed={}, family={})\nSQL:\n{}\nORACLE: {oracle_out:?}\nUNOPT:  {expected_sql:?}\nBOUND PLAN:\n{}",
+            query.seed,
+            query.family.as_str(),
+            query.sql,
+            bound.display_tree()
+        ));
     }
 
     // Arm 2: Full default optimizer + Phase::Optimized verifier + idempotence check.
@@ -784,6 +785,7 @@ fn run_fuzz_batch(seed_base: u64, count: usize) {
         failure_msgs.join("\n\n========================================\n\n")
     );
     assert_eq!(stats.total, count);
+    assert_eq!(stats.oracle_checked, count);
     if count >= QueryFamily::ALL.len() {
         for fam in QueryFamily::ALL {
             assert!(

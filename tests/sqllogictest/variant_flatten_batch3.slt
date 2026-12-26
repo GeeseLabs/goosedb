@@ -11,16 +11,16 @@ SELECT TO_JSON(JSON_OBJECT()),
 {} {"a":"hi","b":2,"n":null} {"a":99} {"arr":[1,2],"obj":{"k":true}}
 
 # JSON_OBJECT errors on odd arity, non-string key, or SQL NULL key on active row
-statement error
+statement error InvalidSql
 SELECT JSON_OBJECT('a')
 
-statement error
+statement error InvalidSql
 SELECT JSON_OBJECT('a', 1, 'b')
 
-statement error
+statement error TypeMismatch
 SELECT JSON_OBJECT(1, 'a')
 
-statement error
+statement error InvalidSql
 SELECT JSON_OBJECT(NULL, 1)
 
 # Inactive CASE arm with NULL key must NOT error
@@ -45,13 +45,13 @@ SELECT JSON_SET(CAST(NULL AS VARIANT), '$.a', 1),
 ----
 NULL NULL
 
-statement error
+statement error InvalidSql
 SELECT JSON_SET(PARSE_JSON('{}'), '$.a')
 
-statement error
+statement error InvalidSql
 SELECT JSON_SET(PARSE_JSON('{}'), 'invalid_path', 1)
 
-statement error
+statement error InvalidSql
 SELECT JSON_SET(PARSE_JSON('{}'), '$.a[-1]', 1)
 
 # --- 3. JSON_REMOVE ---
@@ -64,10 +64,10 @@ SELECT TO_JSON(JSON_REMOVE(PARSE_JSON('{"a":1,"b":2,"c":{"d":3,"e":4}}'), '$.b',
 ----
 {"a":1,"c":{"e":4}} [30] {"a":[1,2]} NULL
 
-statement error
+statement error InvalidSql
 SELECT JSON_REMOVE(PARSE_JSON('{"a":1}'), '$')
 
-statement error
+statement error InvalidSql
 SELECT JSON_REMOVE(PARSE_JSON('{"a":1}'), 'bad')
 
 # --- 4. STRIP_NULL_VALUES ---
@@ -99,7 +99,7 @@ SELECT JSON_VALID(CAST(NULL AS VARIANT)),
 ----
 NULL true
 
-statement error
+statement error TypeMismatch
 SELECT JSON_VALID(123)
 
 # --- 6. Variant Array Functions ---
@@ -169,31 +169,31 @@ SELECT ARRAYS_OVERLAP([1, 2], [2.0, 3]),
 true false false false NULL
 
 # Non-array Variant inputs must error explicitly on all 8 array functions
-statement error
+statement error InvalidSql
 SELECT ARRAY_CONTAINS(PARSE_JSON('{"a":1}'), 1)
 
-statement error
+statement error InvalidSql
 SELECT ARRAY_POSITION(PARSE_JSON('null'), 1)
 
-statement error
+statement error InvalidSql
 SELECT ARRAY_CONCAT([1], PARSE_JSON('123'))
 
-statement error
+statement error InvalidSql
 SELECT ARRAY_COMPACT(PARSE_JSON('{"a":1}'))
 
-statement error
+statement error InvalidSql
 SELECT ARRAY_DISTINCT(PARSE_JSON('"str"'))
 
-statement error
+statement error InvalidSql
 SELECT ARRAY_SORT(PARSE_JSON('123'))
 
-statement error
+statement error InvalidSql
 SELECT ARRAY_SORT([1, 2], 'UP')
 
-statement error
+statement error InvalidSql
 SELECT ARRAY_TO_STRING(PARSE_JSON('{"a":1}'), ',')
 
-statement error
+statement error InvalidSql
 SELECT ARRAYS_OVERLAP([1], PARSE_JSON('123'))
 
 # --- 7. FLATTEN(v[, path]) and LATERAL FLATTEN ---
@@ -335,19 +335,19 @@ ORDER BY d.id
 1
 
 # FLATTEN errors on invalid arity, non-Variant input, invalid path, or unsupported RIGHT JOIN LATERAL
-statement error
+statement error InvalidSql
 SELECT * FROM FLATTEN()
 
-statement error
+statement error InvalidSql
 SELECT * FROM FLATTEN(PARSE_JSON('[]'), '$', 'extra')
 
-statement error
+statement error TypeMismatch
 SELECT * FROM FLATTEN(123)
 
-statement error
+statement error InvalidSql
 SELECT * FROM FLATTEN(PARSE_JSON('{"a":1}'), '$.a[')
 
-statement error
+statement error InvalidSql
 SELECT * FROM docs d RIGHT JOIN LATERAL FLATTEN(d.payload) AS f ON TRUE
 
 # Bare identifier `flatten` remains usable as a table and column name

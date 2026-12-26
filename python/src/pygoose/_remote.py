@@ -698,6 +698,7 @@ class RemoteJob(Job):
             pass
 
     def wait(self, timeout=None):
+        """Wait for a terminal state. Cancellation returns the job with state CANCELLED."""
         end = None if timeout is None else time.monotonic() + timeout
         try:
             while self.state not in _DONE:
@@ -738,7 +739,7 @@ class RemoteJob(Job):
 
     def result(self):
         if not self._stream:
-            self.wait()
+            self._materialized()
         try:
             wait_ms = int(500 * min(x for x in (self._session.timeout, 10) if x is not None))
             suffix = f"/results?wait_ms={wait_ms}" if self._stream else "/results"

@@ -603,8 +603,8 @@ fn align_ctas_schema(input: LogicalPlan, schema: &Schema) -> exn::Result<Logical
         .fields
         .iter()
         .zip(&schema.fields)
-        .map(|(from, to)| align_expr_to_field(goose_ir::col_ref(from), &from.data_type, to))
-        .collect();
+        .map(|(from, to)| align_expr_to_field(goose_ir::col_ref(from), to))
+        .collect::<Result<_, _>>()?;
     Ok(LogicalPlan::Project {
         input: Box::new(input),
         exprs,

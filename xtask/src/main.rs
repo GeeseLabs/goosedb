@@ -82,11 +82,19 @@ fn external_test_layer(name: &str) -> &'static str {
         | "distributed_parity_tests"
         | "goose_db_corrupt_adversarial"
         | "goose_scan_ceiling"
+        | "iceberg_dml"
+        | "iceberg_dml_optimize_retry"
+        | "iceberg_merge_dml"
+        | "iceberg_time_travel_clone"
+        | "iceberg_update_dml"
         | "o2_pruning_matrix"
         | "opendal_client"
         | "optimization_toggle_differential"
         | "optimizer_and_cte_tests"
+        | "physical_differential"
+        | "recursive_cte"
         | "scale_longtail_invariants"
+        | "spill_oracle"
         | "sql_differential_correctness" => "integration",
         _ => "behavior",
     }

@@ -42,6 +42,7 @@ pub use dependencies::prepare_remote_sql;
 pub use dependencies::statement_sources;
 pub use exploratory::DynamicPivot;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_parser::CreateConflict;
@@ -488,6 +489,7 @@ pub(super) enum InsertCsvHint {
 }
 
 pub struct SqlBinder<'a> {
+    params: Option<&'a std::collections::HashMap<&'a str, &'a ScalarValue>>,
     provider: &'a dyn SchemaProvider,
     named_windows: std::collections::HashMap<String, crate::syntax::ast::WindowSpec>,
     specials: std::cell::RefCell<expr::SelectSpecials>,
@@ -505,6 +507,7 @@ impl<'a> SqlBinder<'a> {
     pub fn new(provider: &'a dyn SchemaProvider) -> Self {
         Self {
             provider,
+            params: None,
             named_windows: Default::default(),
             specials: Default::default(),
             ctes: Vec::new(),
@@ -518,9 +521,61 @@ impl<'a> SqlBinder<'a> {
         }
     }
 
+    /// Bind dollar placeholders by name, including numeric names such as `1`.
+    pub fn with_params(
+        mut self,
+        params: &'a std::collections::HashMap<&'a str, &'a ScalarValue>,
+    ) -> Self {
+        self.params = Some(params);
+        self
+    }
+
+    fn parameter(&self, placeholder: &str) -> exn::Result<&ScalarValue, SqlError> {
+        let (Some(params), Some(name)) = (
+            self.params,
+            placeholder.strip_prefix('$').filter(|name| name.is_ascii()),
+        ) else {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "Unsupported SQL literal value: {placeholder}"
+            )));
+        };
+        let value = params
+            .get(name)
+            .copied()
+            .ok_or_else(|| SqlError::invalid_sql(format!("Missing parameter '{name}'")))?;
+        match value {
+            ScalarValue::Decimal128(n, p, s) => {
+                goose_ir::decimal::checked_coefficient(*n, *p, *s).map_err(SqlError::from)?;
+            }
+            ScalarValue::Null(goose_ir::DataType::Decimal(p, s)) => {
+                goose_ir::decimal::decimal_type((*p).into(), (*s).into())
+                    .map_err(SqlError::from)?;
+            }
+            _ => {}
+        }
+        Ok(value)
+    }
+
+    fn integer_parameter<T: TryFrom<i128>>(
+        &self,
+        token: &str,
+        span: Option<goose_parser::SourceSpan>,
+    ) -> exn::Result<T, SqlError> {
+        self.parameter(token)
+            .map_err(|err| SqlError::at_span(err, span))?
+            .as_integer()
+            .and_then(|n| T::try_from(n).ok())
+            .ok_or_else(|| {
+                SqlError::invalid_sql(format!("Expected an integer in range for {token}"))
+                    .with_span(span)
+                    .into()
+            })
+    }
+
     fn child_binder(&self) -> Self {
         Self {
             provider: self.provider,
+            params: self.params,
             named_windows: Default::default(),
             specials: Default::default(),
             ctes: self.ctes.clone(),

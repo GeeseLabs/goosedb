@@ -135,10 +135,8 @@ jobs:
           typos
           hawkeye check
           cargo x policy
-      - if: ${{ needs.changes.outputs.code == 'true' }}
-        run: cargo x check
       - name: Check the fuzz targets build
-        if: ${{ needs.changes.outputs.fuzz == 'true' }}
+        if: ${{ needs.changes.outputs.code == 'true' || needs.changes.outputs.fuzz == 'true' }}
         run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
       - if: ${{ needs.changes.outputs.code == 'true' }}
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
@@ -226,24 +224,30 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
       RUSTFLAGS: -D warnings
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_STRIP: symbols
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free disk for Rust test binaries
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - name: Unit tests
-        id: unit
-        run: cargo x test --layer unit
-      - name: Behavior tests
-        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
-        run: cargo x test --layer behavior
-      - name: Integration tests
-        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
-        run: cargo x test --layer integration
+      - uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf # v2.87.2
+        with:
+          tool: cargo-nextest
+      - name: Workspace tests (unit, behavior, integration, fuzz_smoke, metamorphic)
+        id: nextest
+        run: cargo nextest run --workspace --lib --bins --tests --examples --locked --no-fail-fast
+      - name: Deterministic simulation smoke (16 seeds)
+        if: ${{ !cancelled() && steps.nextest.outcome != 'skipped' }}
+        env:
+          GOOSE_DST_SEEDS: "16"
+          GOOSE_DST_SEED: "0"
+        run: cargo run --locked -p goose-test-utils --bin goose-dst
       - name: Documentation tests
-        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
-        run: cargo test --workspace --doc
+        if: ${{ !cancelled() && steps.nextest.outcome != 'skipped' }}
+        run: cargo test --workspace --locked --doc
 
   # MSRV, macOS, Windows, arm64 allocator, and Alpine musl static packaging run on
   # pushes to main and manual dispatches so PRs get fast feedback without queue buildup.
@@ -255,6 +259,9 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.98.0"
       RUSTFLAGS: -D warnings
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_STRIP: symbols
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free disk for Rust test binaries

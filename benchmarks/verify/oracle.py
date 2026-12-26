@@ -21,6 +21,8 @@ import decimal
 import hashlib
 import math
 import re
+from collections import Counter
+from itertools import groupby
 from typing import Any
 
 # ClickBench queries with ORDER BY ... LIMIT [OFFSET] lacking a unique tie-breaker.
@@ -187,6 +189,37 @@ def verify_query_results(
     rel_tol: float = 1e-4,
 ) -> str:
     """Verify query outputs with suite-scoped tie handling (TPC-H Q11, TPC-DS DS64, unordered)."""
+    if suite == "clickbench" and qid in {"Q17", "Q24"}:
+        limit = re.search(r"\blimit\s+(\d+)\s*;?\s*$", sql, re.IGNORECASE)
+        if limit and len(actual) != min(int(limit[1]), len(expected)):
+            raise ValueError(f"{qid} row count mismatch")
+        if limit and qid == "Q17" and not has_top_level_order_by(sql):
+            # The reference can contain every group, without LIMIT.
+            groups = set()
+            for row in actual:
+                if (len(row) != 3 or type(row[0]) is not int or not isinstance(row[1], str)
+                        or type(row[2]) is not int or row[2] < 1):
+                    raise ValueError(f"Q17 invalid group: {row!r}")
+                groups.add(tuple(row))
+            if len({row[:2] for row in groups}) != len(actual) or groups.difference(map(tuple, expected)):
+                raise ValueError("Q17 duplicate, unknown group or incorrect count")
+            return "exact_clickbench_unordered_limit"
+        if limit and qid == "Q24" and expected and len(expected[0]) == 2:
+            # Full reference projects (SearchPhrase, EventTime) through the cutoff tie.
+            # Without EventTime only an exact projected sequence is provable.
+            pos = 0
+            for _, tied in groupby(sorted(expected, key=lambda r: r[1]), key=lambda r: r[1]):
+                available = Counter(row[0] for row in tied)
+                end = min(pos + available.total(), len(actual))
+                for row in actual[pos:end]:
+                    if len(row) != 1 or not isinstance(row[0], str) or available[row[0]] <= 0:
+                        raise ValueError(f"Q24 invalid phrase or timestamp order: {row!r}")
+                    available[row[0]] -= 1
+                pos = end
+                if pos == len(actual):
+                    break
+            return "exact_clickbench_limit_tie"
+
     try:
         compare_rows(expected, actual, rel_tol=rel_tol)
         return "exact"
@@ -228,24 +261,6 @@ def verify_query_results(
             return "exact_ds64_tie"
 
         if suite == "clickbench" and expected:
-            # ClickBench Q17 has GROUP BY ... LIMIT 10 with no ORDER BY: any 10 valid groups are legal.
-            if qid == "Q17" and not has_top_level_order_by(sql):
-                for ridx, (erow, arow) in enumerate(zip(expected, actual, strict=True)):
-                    if len(erow) != len(arow):
-                        raise ValueError(f"row {ridx} width mismatch: expected {len(erow)}, got {len(arow)}")
-                    if len(arow) < 3 or not isinstance(arow[2], int) or arow[2] < 1:
-                        raise ValueError(f"Q17 row {ridx} invalid group count: {arow!r}")
-                return "exact_clickbench_unordered_limit"
-
-            # ClickBench Q24 orders by non-projected EventTime LIMIT 10 with ties on earliest timestamp.
-            if qid == "Q24":
-                for ridx, (erow, arow) in enumerate(zip(expected, actual, strict=True)):
-                    if len(erow) != len(arow):
-                        raise ValueError(f"row {ridx} width mismatch: expected {len(erow)}, got {len(arow)}")
-                    if not isinstance(arow[0], str) or not arow[0]:
-                        raise ValueError(f"Q24 row {ridx} expected non-empty SearchPhrase, got {arow!r}")
-                return "exact_clickbench_limit_tie"
-
             # ClickBench ORDER BY <key> LIMIT [OFFSET] queries with non-unique sort keys:
             # require exact width, exact sort-key sequence, and exact interior non-boundary tie groups.
             order_cols = CLICKBENCH_LIMIT_ORDER_COLS.get(qid)

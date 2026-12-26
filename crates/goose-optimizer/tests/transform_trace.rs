@@ -40,6 +40,7 @@ use goose_optimizer::OptimizerRule;
 use goose_optimizer::TraceOptions;
 use goose_optimizer::VerifyStatus;
 use goose_optimizer::rules::PredicatePushdown;
+use goose_optimizer::rules::ProjectionPruning;
 use goose_optimizer::rules::SubqueryDecorrelation;
 use goose_optimizer::test_utils::trace::display_tree_with_facts;
 
@@ -2606,4 +2607,40 @@ fn negative_guard_literal_sensitive_date_add_blocks_const_substitution() {
         "negative_guard_literal_sensitive_date_add_blocks_const_substitution",
         rendered
     );
+}
+
+#[test]
+fn unused_sum_preserves_accumulation_errors() {
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("ProjectionPruning");
+    for (name, ty) in [
+        ("prune_float_sum", DataType::Float64),
+        ("retain_integer_sum", DataType::Int64),
+    ] {
+        let scan = bound_scan("t", &[(1, "x", ty.clone(), false)]);
+        let sum = goose_ir::sum(col_ref(scan.schema().field(0)));
+        let plan = LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Aggregate {
+                input: Box::new(scan),
+                group_exprs: vec![],
+                grouping_sets: vec![],
+                default_groups: vec![],
+                aggr_exprs: vec![sum],
+                schema: Schema::new(vec![Field::new("s", ty.clone(), true).with_id(ColumnId(2))]),
+            }),
+            exprs: vec![lit(1_i64)],
+            schema: Schema::new(vec![
+                Field::new("v", DataType::Int64, false).with_id(ColumnId(3)),
+            ]),
+        };
+        let result = Optimizer::with_rules(vec![Box::new(ProjectionPruning::new())], 1)
+            .optimize_with_trace_options(plan, None, &options)
+            .unwrap();
+        assert!(!result.has_verify_errors());
+        assert_eq!(result.trace.iter().any(|pass| pass.changed), ty.is_float());
+        insta::assert_snapshot!(name, result.render_trace(&options));
+    }
 }

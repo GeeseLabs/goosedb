@@ -858,17 +858,16 @@ fn bind_window_frame(
                 }
             })
         };
-    let parse_rows_offset = |e: &SqlExpr| match &e.kind {
-        ExprKind::Value(v) if matches!(&v.value, Value::Number(_)) => {
-            v.value.to_string().parse::<u64>().map_err(|_| {
-                exn::Exn::new(SqlError::invalid_sql(
-                    "Window offset requires an unsigned integer",
-                ))
-            })
+    let parse_rows_offset = |e: &SqlExpr| {
+        let invalid = || SqlError::invalid_sql("Window offset requires an unsigned integer");
+        let ExprKind::Value(v) = &e.kind else {
+            exn::bail!(invalid())
+        };
+        match &v.value {
+            Value::Placeholder(token) => binder.integer_parameter(token, e.span),
+            Value::Number(n) => n.parse().map_err(|_| invalid().into()),
+            _ => Err(invalid().into()),
         }
-        _ => Err(exn::Exn::new(SqlError::invalid_sql(
-            "Window offset requires an unsigned integer",
-        ))),
     };
     let frame = match frame.units {
         ast::WindowFrameUnits::Rows => WindowFrame::Rows {

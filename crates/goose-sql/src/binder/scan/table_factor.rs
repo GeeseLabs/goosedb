@@ -713,7 +713,7 @@ impl SqlBinder<'_> {
                         .with_span(version.expr().span)
                     );
                 }
-                let mut spec = bind_file_table_function(self.provider, &func_name, table_args)?;
+                let mut spec = bind_file_table_function(self, &func_name, table_args)?;
                 if let TableFunctionSpec::File {
                     time_travel: existing,
                     ..
@@ -801,11 +801,16 @@ impl SqlBinder<'_> {
                 .ok_or_else(|| {
                     SqlError::table_not_found(self.provider.missing_table_message(&table))
                 })?;
-            return self.bind_resolved_source_scan(
-                resolved,
-                alias.as_ref(),
-                name.0.last().map(declared_name).unwrap_or(table),
-            );
+            let folded = table != object_name_str(name);
+            if folded {
+                self.folded_relation.set(true);
+            }
+            let (plan, mut scope) =
+                self.bind_resolved_source_scan(resolved, alias.as_ref(), table)?;
+            if alias.is_none() {
+                scope.qualify_relation(&ident_parts(name), folded);
+            }
+            return Ok((plan, scope));
         }
         match factor {
             factor if join::is_unnest(factor) => {
@@ -837,7 +842,7 @@ impl SqlBinder<'_> {
                         sample::bind_sample_table_function(&func_name, table_args)?
                     }
                 } else {
-                    bind_file_table_function(self.provider, &func_name, table_args)?
+                    bind_file_table_function(self, &func_name, table_args)?
                 };
                 if let Some(hint) = insert_csv_hint {
                     apply_insert_csv_hint(&mut spec, &hint);
@@ -999,21 +1004,8 @@ impl SqlBinder<'_> {
                     alias.as_ref(),
                     resolved_name,
                 )?;
-                if alias.is_none() && parts.len() > 1 {
-                    let qualifiers = parts
-                        .iter()
-                        .map(|part| {
-                            if folded && !part.quoted {
-                                part.value.to_ascii_lowercase()
-                            } else {
-                                part.value.to_owned()
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    for col in &mut scope.cols {
-                        col.qualifier_parts.clone_from(&qualifiers);
-                        col.qualifier_suffixes = true;
-                    }
+                if alias.is_none() {
+                    scope.qualify_relation(&parts, folded);
                 }
                 Ok((plan, scope))
             }

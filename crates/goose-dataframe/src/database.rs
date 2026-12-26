@@ -33,12 +33,12 @@ use goose_io::caching::install_process_cache;
 use goose_io::workspace::CatalogSpec;
 use goose_io::workspace::TrustPosture;
 use goose_io::workspace::WorkspaceSpec;
-use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TenantTag;
+use goose_sql::SqlBinder;
 use goose_sql::SqlStatement;
 use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
@@ -923,17 +923,13 @@ impl Session {
                 false
             }
         };
+        let params = bind_params(params)?;
         let mut execute = |range: std::ops::Range<usize>, scoped| {
-            let bound = bind_params(&sql[range.clone()], params)
-                .map_err(|e| DataFrameError::remap_sql(e, sql, |s| s.offset(range.start)))?;
+            let statement = &sql[range.clone()];
             guard.ctx.config.query_hash =
-                flow_active.then(|| goose_exec::flow::hash_query_text(&bound.sql));
-            self.execute_one(guard.ctx, &state, &bound.sql, scoped)
-                .map_err(|e| {
-                    DataFrameError::remap_sql(e, sql, |s| {
-                        bound.original_span(s).offset(range.start)
-                    })
-                })
+                flow_active.then(|| goose_exec::flow::hash_query_text(statement));
+            self.execute_one(guard.ctx, &state, statement, &params, scoped)
+                .map_err(|e| DataFrameError::remap_sql(e, sql, |s| s.offset(range.start)))
         };
         for range in prior {
             let (mut stream, _, _) = execute(range, false)?;
@@ -965,6 +961,7 @@ impl Session {
         ctx: &mut SessionContext,
         state: &QueryState,
         sql: &str,
+        params: &HashMap<&str, &ScalarValue>,
         scoped: bool,
     ) -> exn::Result<(RecordBatchStream, Option<String>, bool), DataFrameError> {
         state.check_running()?;
@@ -1007,7 +1004,7 @@ impl Session {
                 ctx.query_pool = Some(goose_exec::MemoryPool::new(current));
             }
         }
-        let statement = ctx.bound_sql(sql)?;
+        let statement = ctx.bound_sql_with_params(sql, sql.contains('$').then_some(params))?;
         drop(shared);
         if scoped && !matches!(&statement, SqlStatement::Query(_)) {
             exn::bail!(DataFrameError::invalid_sql(
@@ -1142,9 +1139,8 @@ impl QueryState {
 }
 
 fn bind_params<'a>(
-    sql: &'a str,
-    params: &[(&str, ScalarValue)],
-) -> exn::Result<goose_sql::BoundSql<'a>, DataFrameError> {
+    params: &'a [(&str, ScalarValue)],
+) -> exn::Result<HashMap<&'a str, &'a ScalarValue>, DataFrameError> {
     let mut values = HashMap::with_capacity(params.len());
     for (name, value) in params {
         if name.is_empty() {
@@ -1156,65 +1152,7 @@ fn bind_params<'a>(
             )));
         }
     }
-    if !sql.contains(['$', ':']) {
-        return Ok(goose_sql::BoundSql::borrowed(sql));
-    }
-    goose_sql::bind_named_literals_mapped(sql, |name| {
-        let value = values.get(name).ok_or_else(|| {
-            goose_sql::SqlError::invalid_sql(format!("Missing parameter '{name}'"))
-        })?;
-        let ty = match value.data_type() {
-            DataType::Null => return Ok("NULL".into()),
-            DataType::Boolean => "BOOLEAN",
-            DataType::Int8 => "TINYINT",
-            DataType::Int16 => "SMALLINT",
-            DataType::Int32 => "INTEGER",
-            DataType::Int64 => "BIGINT",
-            DataType::UInt8 => "UINT8",
-            DataType::UInt16 => "UINT16",
-            DataType::UInt32 => "UINT32",
-            DataType::UInt64 => "UINT64",
-            DataType::Float32 => "REAL",
-            DataType::Float64 => "DOUBLE",
-            DataType::Date32 => "DATE",
-            DataType::TimestampMicros => "TIMESTAMP",
-            DataType::Utf8 => "VARCHAR",
-            DataType::Variant => "VARIANT",
-            DataType::Binary => "BINARY",
-            DataType::Decimal(p, s) => {
-                goose_ir::decimal::decimal_type(p.into(), s.into())
-                    .map_err(|e| goose_sql::SqlError::invalid_sql(e.to_string()))?;
-                &format!("DECIMAL({p},{s})")
-            }
-            other => {
-                return Err(goose_sql::SqlError::invalid_sql(format!(
-                    "Unsupported parameter type {other}"
-                ))
-                .into());
-            }
-        };
-        if matches!(value, ScalarValue::Null(_)) {
-            return Ok(format!("CAST(NULL AS {ty})"));
-        }
-        let text = value.to_string();
-        if matches!(value, ScalarValue::Binary(_)) {
-            return Ok(format!("unhex('{}')", &text[2..]));
-        }
-        if matches!(value, ScalarValue::Int64(n) if *n >= 0)
-            || matches!(value, ScalarValue::Boolean(_))
-        {
-            return Ok(text);
-        }
-        let literal = text.replace('\'', "''");
-        if matches!(value, ScalarValue::Utf8(_)) {
-            return Ok(format!("'{literal}'"));
-        }
-        if matches!(value, ScalarValue::Variant(_)) {
-            return Ok(format!("parse_json('{literal}')"));
-        }
-        Ok(format!("CAST('{literal}' AS {ty})"))
-    })
-    .map_err(DataFrameError::from_sql)
+    Ok(values)
 }
 
 pub struct QueryStream {
@@ -1613,5 +1551,12 @@ pub fn bind_params_for_test<'a>(
     sql: &'a str,
     params: &[(&str, ScalarValue)],
 ) -> exn::Result<std::borrow::Cow<'a, str>, DataFrameError> {
-    bind_params(sql, params).map(|bound| bound.sql)
+    let values = bind_params(params)?;
+    if sql.contains('$') {
+        SqlBinder::new(&SessionContext::new())
+            .with_params(&values)
+            .sql_to_statement(sql)
+            .map_err(DataFrameError::from_sql)?;
+    }
+    Ok(sql.into())
 }

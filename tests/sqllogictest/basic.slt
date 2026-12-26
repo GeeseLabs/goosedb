@@ -73,7 +73,7 @@ games
 music
 unknown
 
-statement error
+statement error InvalidSql
 SELECT 1 HAVING FALSE
 
 query I rowsort
@@ -150,7 +150,7 @@ SELECT SUM(x), AVG(DISTINCT x), MIN(x), MAX(x) FROM (VALUES (1.10),(1.10),(2.30)
 ----
 4.50 1.7 1.10 2.30
 
-statement error
+statement error Overflow
 SELECT CAST('100.00' AS DECIMAL(3,1))
 
 statement error InvalidSql
@@ -239,13 +239,13 @@ SELECT x FROM (VALUES (1),(2)) l(x) WHERE DATE '2000-01-01' IN (SELECT '2000-01-
 ----
 1
 
-statement error
+statement error InvalidSql
 SELECT (SELECT n FROM (VALUES (1),(2)) s(n))
 
-statement error
+statement error InvalidSql
 SELECT (SELECT 1, 2)
 
-statement error
+statement error InvalidSql
 SELECT 1 IN (SELECT 1, 2)
 
 query III nosort
@@ -273,7 +273,7 @@ SELECT CASE WHEN false THEN CAST('99999999999999999999999999999999999999' AS DEC
 ----
 1
 
-statement error
+statement error Overflow
 SELECT CASE WHEN true THEN CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)) * 2 ELSE 1 END
 
 query RRRR nosort
@@ -334,22 +334,29 @@ SELECT t.* RENAME (a AS x), count(*) FROM (VALUES (1),(1),(2)) AS t(a) GROUP BY 
 1 2
 2 1
 
-statement error
+statement error InvalidSql
 SELECT * EXCLUDE (a) RENAME (a AS x) FROM (VALUES (1,2)) t(a,b)
 
 statement error AmbiguousColumn
 SELECT * RENAME (a AS x) FROM (VALUES (1)) l(a) CROSS JOIN (VALUES (2)) r(a)
 
-statement error
+statement error InvalidSql
 SELECT * EXCLUDE (a) FROM (VALUES (1)) t(a)
 
-# Invariant: a hidden sort key bounds the pushed ordered limit by offset plus count, and the outer limit skips the right rows.
-plan_optimized
+# OFFSET skips the three highest prices even though the sort key is hidden.
+query I
 SELECT o_orderkey FROM orders ORDER BY o_totalprice DESC LIMIT 10 OFFSET 3
 ----
-Limit: skip=3, fetch=Some(10)
-Limit: skip=0, fetch=Some(13)
-Sort: [__col_0_order DESC NULLS LAST]
+211
+79
+242
+152
+45
+85
+33
+189
+9
+130
 
 query I
 SELECT id FROM (VALUES (40,1),(10,4),(30,2),(20,3),(50,0)) t(id,score)

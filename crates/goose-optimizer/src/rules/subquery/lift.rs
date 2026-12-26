@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_ir::AggFunc;
+use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -168,6 +169,17 @@ fn collect_shared_scalar_agg_sources<'a>(
         .into_iter()
         .filter_map(|(source, count)| (count >= 2).then_some(source))
         .collect()
+}
+
+// EXISTS and membership can still use semi/anti joins when neither
+// the probe nor the subquery can fail. Scalar cardinality is checked separately.
+fn infallible_conjunct(expr: &Expr) -> bool {
+    let subquery = match expr {
+        Expr::Exists { subquery, .. } => subquery,
+        Expr::InSubquery { expr, subquery, .. } if expr.is_infallible() => subquery,
+        _ => return expr.is_infallible(),
+    };
+    crate::algebra::plan_is_structurally_infallible(subquery, &mut HashMap::new())
 }
 
 fn expr_needs_guard(expr: &Expr, shared_sources: &HashSet<LogicalPlan>) -> bool {
@@ -501,11 +513,40 @@ impl Rewrite {
                 let original = input.schema();
                 let shared = collect_shared_scalar_agg_sources(std::iter::once(&*predicate));
                 self.with_shared_scalar_agg_sources(shared, |this| {
-                    let (with, plain): (Vec<_>, _) = split_conjunction(predicate.take())
-                        .into_iter()
-                        .partition(|e| e.any_expr(&mut is_subquery));
-                    let mut base = wrap_filter(input.take(), plain);
-                    for mut expr in with {
+                    let mut base = input.take();
+                    let mut conjuncts = split_conjunction(predicate.take());
+                    // Plain, infallible, definitely non-null leading conjuncts only evaluate to
+                    // TRUE or FALSE (never UNKNOWN), so filtering `base` up front preserves
+                    // left-to-right short-circuiting while keeping inner-join and window
+                    // decorrelation intact. Any remaining fallible subquery is still guarded
+                    // with `Some(lit(true))` so an empty filtered `base` never triggers a
+                    // build-side error.
+                    let prefix_len = conjuncts
+                        .iter()
+                        .take_while(|e| {
+                            !e.any_expr(&mut is_subquery)
+                                && e.is_infallible()
+                                && !e.nullable(&original)
+                        })
+                        .count();
+                    let rest = conjuncts.split_off(prefix_len);
+                    if !conjuncts.is_empty() {
+                        base = wrap_filter(base, conjuncts);
+                    }
+                    // A separate filter drops UNKNOWN rows and a lifted join can
+                    // evaluate its build side even when no probe rows survive.
+                    if rest.iter().skip(1).any(|e| !infallible_conjunct(e))
+                        || (prefix_len > 0 && rest.iter().any(|e| !infallible_conjunct(e)))
+                    {
+                        let guard = (prefix_len > 0).then(|| lit(true));
+                        let predicate = this.guarded_expr(
+                            combine_conjunction(rest).unwrap(),
+                            &mut base,
+                            guard.as_ref(),
+                        )?;
+                        return Ok(restore(wrap_filter(base, vec![predicate]), original));
+                    }
+                    for mut expr in rest {
                         match &mut expr {
                             Expr::Exists { subquery, negated } => {
                                 base = this
@@ -780,6 +821,37 @@ impl Rewrite {
             return Ok(e);
         }
         let mut node = simplify_case(e)?.data;
+        if let Expr::BinaryExpr {
+            left, op, right, ..
+        } = &mut node
+            && op.is_logical()
+            && expr_needs_guard(right, &self.shared_scalar_agg_sources)
+            && !infallible_conjunct(right)
+        {
+            let absorb = *op == BinaryOp::Or;
+            let mut value = self.guarded_expr(left.take(), input, guard)?;
+            if matches!(&value, Expr::Literal(ScalarValue::Boolean(b)) if *b == absorb) {
+                return Ok(value);
+            }
+            // Materialize the left operand once, only on active rows. UNKNOWN
+            // still needs the right operand for both AND and OR.
+            if let Some(mask) = guard {
+                value = conditional(
+                    mask.clone(),
+                    value,
+                    lit(ScalarValue::Null(DataType::Boolean)),
+                );
+            }
+            **left = self.guard_slot(input, value)?;
+            let active = conditional(left.as_ref().clone().eq(lit(absorb)), lit(false), lit(true));
+            let active = match guard {
+                Some(mask) => mask.clone().and(active),
+                None => active,
+            };
+            let mask = self.guard_slot(input, active)?;
+            **right = self.guarded_expr(right.take(), input, Some(&mask))?;
+            return Ok(node);
+        }
         if let Expr::Case {
             operand,
             when_then,
@@ -973,7 +1045,7 @@ impl Rewrite {
             _ => return Ok(node),
         };
         if kind == Kind::Scalar
-            && guard.is_none()
+            && (guard.is_none() || matches!(guard, Some(Expr::Literal(ScalarValue::Boolean(true)))))
             && let Some(value) = self.scalar_window(input, &inner)
         {
             return Ok(value);

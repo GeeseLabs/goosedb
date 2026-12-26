@@ -1055,7 +1055,8 @@ impl OptimizerRule for SharedCteFilters {
                 }
 
                 if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
-                    let orig_children: Vec<PlanId> = self.memo.child_ids_of(orig_id).to_vec();
+                    let (orig_children, body_orig) =
+                        crate::support::bindings::cte_children(self.memo, orig_id, ctes, body);
                     let mut changed = false;
                     let mut per_cte_uses = Vec::with_capacity(ctes.len());
                     let mut def_meta: Vec<(u64, PlanId, ScopeId)> = Vec::with_capacity(ctes.len());
@@ -1099,7 +1100,7 @@ impl OptimizerRule for SharedCteFilters {
                         .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
                         .collect();
                     let body_env = CteEnv::push_defs(env, all_defs);
-                    let body_orig = orig_children[ctes.len()];
+
                     let body_out = self.push_shared(
                         body.take(),
                         body_orig,

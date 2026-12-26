@@ -214,7 +214,7 @@ fn layout(format: &[u8]) -> Layout {
         "+s" => Layout::Struct,
         _ if format.starts_with("+w:") => Layout::FixedList,
         _ if format.starts_with("d:") => Layout::Fixed(16),
-        _ if format.len() >= 4 && format.starts_with("ts") && &format[3..4] == ":" => {
+        _ if format.starts_with("ts") && format.as_bytes().get(3) == Some(&b':') => {
             Layout::Fixed(8)
         }
         _ => match format.strip_prefix("w:").map(str::parse::<usize>) {

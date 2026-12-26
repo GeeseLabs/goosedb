@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 from decimal import Decimal
+import pickle
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,7 @@ from benchmarks.runners.distributed_flock import (
     inspect_worker_memory_budgets,
     run_cli_connect_smoke,
     run_flock_concurrency,
+    run_flock_rounds,
     run_remote_upload_smoke,
     submit_flock_query,
 )
@@ -79,6 +81,7 @@ from benchmarks.runners.flock_cluster import (
     validate_worker_memory_budgets,
 )
 from benchmarks.runners.single_node import (
+    _apply_verification,
     aggregate_cold_samples,
     build_local_goosefile,
     compute_flock_overhead_pct,
@@ -524,6 +527,64 @@ class TestPublicBenchmarks(unittest.TestCase):
             r_local = inspect_worker_memory_budgets("http://127.0.0.1:8080", tier="S-64")
             self.assertTrue(r_local["passed"])
 
+    def test_cancelled_jobs_never_count_toward_qps(self) -> None:
+        from pygoose._remote import RemoteJob
+
+        session = mock.MagicMock()
+        session.__enter__.return_value = session
+        session.submit.return_value = RemoteJob(session, {"job_id": "j", "state": "CANCELLED"})
+        for fetch in (True, False):
+            rec, rows = submit_flock_query(session, "SELECT 1", fetch_rows=fetch)
+            self.assertEqual(rec["status"], "error")
+            self.assertIn("CANCELLED", rec["error"])
+            self.assertIsNone(rows)
+        with (
+            mock.patch("benchmarks.runners.distributed_flock.open_remote_session", return_value=session),
+            mock.patch("benchmarks.runners.distributed_flock.time") as clock,
+        ):
+            clock.monotonic.side_effect = [0, 0, 0, 0, 2, 2]
+            rec = run_flock_concurrency("host", {"Q": "SELECT 1"}, levels=[1], duration_s=1)["1"]
+        self.assertEqual((rec["completed_queries"], rec["qps"], rec["errors"]), (0, 0, 1))
+
+    def test_flock_timing_and_verification_cover_every_round(self) -> None:
+        session = mock.Mock(spec=["submit"])
+        job = session.submit.return_value
+        job.state, job._record, job.wall_ms, job.bytes_scanned = "SUCCEEDED", {"profile": {"metrics": {}}}, 100, 0
+        fetch = job.result.return_value.fetchall
+        fetch.side_effect = [[[1]], [[1]], [[1]], [[2]], [[1]], [[1]], [[1]], []]
+
+        def run(expected):
+            with mock.patch("benchmarks.runners.distributed_flock.time.monotonic",
+                            side_effect=[0, 1, 11, 20, 23, 43]):
+                return run_flock_rounds(session, "Q", "SELECT 1", suite="tpch", rounds=2,
+                                        token=None, timeout_ms=1000, expected=expected)
+
+        good = run([[1]])
+        self.assertTrue(good["verified"])
+        self.assertEqual((good["wall_s"], good["fetch_s"], good["server_wall_ms"]), (2, 15, 100))
+        bad = run([[1]])
+        self.assertEqual(bad["status"], "mismatch")
+        self.assertFalse(bad["verified"])
+        self.assertEqual([r["verified"] for r in bad["rounds"]], [True, False])
+        counts = run({"rows": 1})
+        self.assertFalse(counts["verified"])
+        self.assertEqual(counts["verify_mode"], "oracle_row_count")
+        self.assertEqual(run({"rows": 1})["status"], "mismatch")
+        self.assertEqual(fetch.call_count, 8)
+
+    def test_embedded_verification_rejects_drift_in_either_engine(self) -> None:
+        for bad in ("goose", "duckdb"):
+            with tempfile.TemporaryDirectory() as tmp:
+                results = {eng: {"Q": {"status": "ok"}} for eng in ("goose", "duckdb")}
+                paths = {}
+                for eng in results:
+                    paths[eng] = [Path(tmp) / f"{eng}-{i}" for i in range(2)]
+                    paths[eng][0].write_bytes(pickle.dumps([[1]]))
+                    paths[eng][1].write_bytes(pickle.dumps([[2 if eng == bad else 1]]))
+                _apply_verification("tpch", {"Q": "SELECT 1"}, results, {"Q": paths}, {}, Path(tmp), Path(tmp))
+                self.assertEqual(results[bad]["Q"]["status"], "mismatch")
+                self.assertFalse(any(r["Q"]["verified"] for r in results.values()))
+
     def test_remote_session_client_upload_smoke_and_per_tenant_concurrency(self) -> None:
         created_tenants: list[str] = []
         uploaded_names: list[str] = []
@@ -539,6 +600,7 @@ class TestPublicBenchmarks(unittest.TestCase):
         class _FakeJob:
             def __init__(self, job_id: str, rows: list[list[object]]) -> None:
                 self.job_id = job_id
+                self.state = "SUCCEEDED"
                 self._rows = rows
                 self.wall_ms = 12
                 self.queue_ms = 1
@@ -734,20 +796,26 @@ class TestPublicBenchmarks(unittest.TestCase):
 
         # ClickBench Q17 unordered LIMIT and Q24 non-projected ORDER BY LIMIT.
         q17_sql = "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase LIMIT 2"
+        groups = [[1, "a", 3], [2, "b", 1], [3, "c", 2]]
         self.assertEqual(
-            verify_query_results("Q17", q17_sql, [[1, "a", 3], [2, "b", 1]], [[9, "z", 5], [8, "y", 2]], suite="clickbench"),
+            verify_query_results("Q17", q17_sql, groups, [groups[2], groups[1]], suite="clickbench"),
             "exact_clickbench_unordered_limit",
         )
-        with self.assertRaises(ValueError):
-            verify_query_results("Q17", q17_sql, [[1, "a", 3]], [[9, "z", 0]], suite="clickbench")
+        for row in ([9, "z", 5], [2, "b", 7], [2, "x", 1], groups[0], [2, "b", True]):
+            with self.assertRaises(ValueError):
+                verify_query_results("Q17", q17_sql, groups, [groups[0], row], suite="clickbench")
 
         q24_sql = "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime LIMIT 2"
+        phrases = [["a", 1], ["b", 2], ["c", 2], ["d", 3]]
         self.assertEqual(
-            verify_query_results("Q24", q24_sql, [["a"], ["b"]], [["x"], ["y"]], suite="clickbench"),
+            verify_query_results("Q24", q24_sql, phrases, [["a"], ["c"]], suite="clickbench"),
             "exact_clickbench_limit_tie",
         )
+        for rows in ([["a"], ["x"]], [["a"], ["d"]], [["b"], ["a"]], [["a"], ["a"]], [["a"]]):
+            with self.assertRaises(ValueError):
+                verify_query_results("Q24", q24_sql, phrases, rows, suite="clickbench")
         with self.assertRaises(ValueError):
-            verify_query_results("Q24", q24_sql, [["a"]], [[""]], suite="clickbench")
+            verify_query_results("Q24", q24_sql, [["a"]], [["fake"]], suite="clickbench")
 
         # P4 COPY TO .goose must omit unsupported TABLE option.
         executed_sql: list[str] = []

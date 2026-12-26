@@ -352,6 +352,12 @@ fn plan_is_infallible_memo_impl(
     memo: &mut PlanMemo,
     structural: bool,
 ) -> bool {
+    // Never read or populate facts under a mismatched plan ID.
+    if let LogicalPlan::WithCtes { ctes, .. } = plan
+        && memo.child_ids_of(id).len() != ctes.len() + 1
+    {
+        return false;
+    }
     let fact = if structural {
         FACT_STRUCT_INFALLIBLE
     } else {
@@ -362,7 +368,7 @@ fn plan_is_infallible_memo_impl(
     }
     let result = match plan {
         LogicalPlan::WithCtes { ctes, body } => {
-            let child_ids: Vec<PlanId> = memo.child_ids_of(id).to_vec();
+            let (child_ids, body_id) = crate::support::bindings::cte_children(memo, id, ctes, body);
             let mut cur_scope = scope;
             let mut safe = true;
             let mut def_meta: Vec<(u64, PlanId, ScopeId)> = Vec::with_capacity(ctes.len());
@@ -388,7 +394,6 @@ fn plan_is_infallible_memo_impl(
                 .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
                 .collect();
             let body_env = CteEnv::push_defs(env, all_defs);
-            let body_id = child_ids[ctes.len()];
             safe && plan_is_infallible_memo_impl(
                 body, body_id, cur_scope, &body_env, memo, structural,
             )
@@ -557,8 +562,9 @@ impl CteAnalysisWalker<'_> {
         if !features.intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER)) {
             return;
         }
-        let child_ids: Vec<PlanId> = self.memo.child_ids_of(id).to_vec();
         if let LogicalPlan::WithCtes { ctes, body } = plan {
+            let (child_ids, body_id) =
+                crate::support::bindings::cte_children(self.memo, id, ctes, body);
             let with_ptr = ctes.as_ptr() as usize;
             if in_subquery {
                 self.subquery_ctes.push(with_ptr);
@@ -581,7 +587,6 @@ impl CteAnalysisWalker<'_> {
                 .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
                 .collect();
             let body_env = CteEnv::push_defs(env, all_defs);
-            let body_id = child_ids[ctes.len()];
             self.mark(body, body_id, cur_scope, &body_env, in_subquery, blocked);
             for ((i, def), (cid, prev)) in ctes.iter().enumerate().zip(undo).rev() {
                 match prev {
@@ -615,6 +620,7 @@ impl CteAnalysisWalker<'_> {
             }
             return;
         }
+        let child_ids = self.memo.child_ids_of(id).to_vec();
         if features.intersects(PlanFeatures::HAS_SUBQUERY_OR_OUTER) {
             plan.visit_direct_subqueries(&mut |sub| {
                 let sub_id = self.memo.intern(sub);

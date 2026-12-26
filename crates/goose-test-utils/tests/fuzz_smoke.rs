@@ -58,6 +58,34 @@ fn goose_file_decoding_survives_mutations() {
 }
 
 #[test]
+fn wire_seeds_decode_and_cover_every_selector() {
+    let mut covered = [false; fuzz::wire::DECODERS as usize];
+    for seed in fuzz::wire::corpus() {
+        fuzz::wire::check_round_trip(&seed)
+            .unwrap_or_else(|err| panic!("wire selector {}: {err}", seed[0]));
+        covered[usize::from(seed[0])] = true;
+    }
+    assert!(covered.into_iter().all(|seen| seen), "{covered:?}");
+}
+
+#[test]
+fn sql_seeds_parse_and_bind_in_isolated_catalogs() {
+    for seed in fuzz::sql::corpus() {
+        let sql = std::str::from_utf8(&seed).unwrap();
+        let ranges = goose_sql::split_sql_statement_ranges(sql);
+        assert!(!ranges.is_empty(), "{sql}");
+        for range in ranges {
+            goose_sql::validate_sql_syntax(&sql[range])
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        fuzz::sql::bind_script(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+    for name in ["n", "w"] {
+        assert!(fuzz::sql::bind_script(&format!("SELECT * FROM {name}")).is_err());
+    }
+}
+
+#[test]
 fn wire_codecs_survive_mutations() {
     run(3, 1500, &fuzz::wire::corpus(), fuzz::wire::fuzz_once);
 }
@@ -65,6 +93,21 @@ fn wire_codecs_survive_mutations() {
 #[test]
 fn sql_front_end_survives_mutations() {
     run(4, 1000, &fuzz::sql::corpus(), fuzz::sql::fuzz_once);
+}
+
+#[test]
+fn arrow_ffi_multibyte_formats() {
+    // Input::text maps 0 to é and printable choices to space + choice.
+    for format in ["tsé", "té:", "éé"] {
+        let mut input = vec![1, 6, 1, 2, 4, 0, 2, 1, 0, 0, format.len() as u8];
+        input.extend(
+            format
+                .chars()
+                .map(|c| if c == 'é' { 0 } else { c as u8 - b' ' }),
+        );
+        input.push(1); // Keep the generated child format instead of a dictionary index.
+        fuzz::arrow_ffi::fuzz_once(&input);
+    }
 }
 
 #[test]

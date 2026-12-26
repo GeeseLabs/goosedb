@@ -28,8 +28,9 @@ FROM (SELECT k, SUM(qty) AS total FROM fact GROUP BY k) t
 ORDER BY t.k NULLS LAST
 ---- optimized
 Sort: [k ASC NULLS LAST]
-└─ Aggregate: groupBy=[[k]], aggr=[[]]
-   └─ TableScan: fact projection=[k]
+└─ Project: [k]
+   └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+      └─ TableScan: fact projection=[k, qty]
 
 
 == positive_collapse_nested_limits

@@ -324,7 +324,8 @@ where
         }
         let mark = self.arena.entries.len();
         if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
-            let orig_child_ids = orig_id.map(|id| self.memo.child_ids_of(id).to_vec());
+            let orig_child_ids =
+                orig_id.map(|id| crate::support::bindings::cte_children(self.memo, id, ctes, body));
             let with_ptr = ctes.as_ptr() as usize;
             let layer_map = Rc::new(std::cell::RefCell::new(ScopeLog::with_capacity(ctes.len())));
             let mut step = 0usize;
@@ -357,7 +358,7 @@ where
                     };
                     let cte_ineq = flags.allow_ineq && !self.analysis.is_blocked(with_ptr, def.id);
                     let def_scope_id = self.memo.mask_scope(cur_scope_id, def.id);
-                    let def_orig_id = orig_child_ids.as_ref().map(|ids| ids[idx]);
+                    let def_orig_id = orig_child_ids.as_ref().map(|(ids, _)| ids[idx]);
                     let def_flags = PropagateFlags {
                         defer: false,
                         keep_cache: false,
@@ -415,7 +416,7 @@ where
                     limit: step,
                     def_count: num_ctes,
                 });
-                let body_orig_id = orig_child_ids.as_ref().map(|ids| ids[num_ctes]);
+                let body_orig_id = orig_child_ids.as_ref().map(|(_, body)| *body);
                 let body_env = if env_defs.is_empty() {
                     None
                 } else {

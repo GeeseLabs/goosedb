@@ -66,14 +66,6 @@ struct DmlTargetScan {
     scope: BindScope,
 }
 
-fn align_dml_expr(expr: Expr, src_type: &DataType, target: &Field) -> Expr {
-    if *src_type != target.data_type {
-        cast(expr, target.data_type.clone())
-    } else {
-        expr
-    }
-}
-
 pub(super) enum InsertColumns<'a> {
     List(&'a [ObjectName]),
     ByName(&'static str),
@@ -149,23 +141,8 @@ impl SqlBinder<'_> {
             .unwrap_or_else(|| table_name.clone());
         let scan = LogicalPlan::TableScan(TableScanSpec::new(table_name.clone(), scan_schema));
         let mut scope = BindScope::from_scan_schema(Some(qualifier), &scan.schema(), visible_len);
-        if alias.is_none() && name.0.len() > 1 {
-            let folded = table_name != object_name_str(name);
-            let qualifiers = name
-                .0
-                .iter()
-                .map(|part| {
-                    if folded && part.quote_style.is_none() {
-                        part.value.to_ascii_lowercase()
-                    } else {
-                        part.value.clone()
-                    }
-                })
-                .collect::<Vec<_>>();
-            for col in &mut scope.cols[..visible_len] {
-                col.qualifier_parts.clone_from(&qualifiers);
-                col.qualifier_suffixes = true;
-            }
+        if alias.is_none() {
+            scope.qualify_relation(&ident_parts(name), table_name != object_name_str(name));
         }
         // Keep synthetic locator/lineage columns in `scope` so `scope.schema() == plan.schema()`
         // across all Join/Subquery/Decorrelate/Reorder passes while making them unresolvable by
@@ -379,11 +356,11 @@ impl SqlBinder<'_> {
                     .with_span(assign.value.span)
                 );
             }
-            let src_ty = bound.get_type();
             let coerced = if matches!(&bound, Expr::Literal(v) if v.is_null()) {
                 goose_ir::lit(ScalarValue::Null(target_field.data_type.clone()))
             } else {
-                align_dml_expr(bound, &src_ty, target_field)
+                align_expr_to_field(bound, target_field)
+                    .map_err(|err| SqlError::at_span(err, assign.value.span))?
             };
             assigned[col_idx] = Some(coerced);
         }
@@ -668,11 +645,11 @@ impl SqlBinder<'_> {
                                 .with_span(assign.value.span)
                             );
                         }
-                        let src_ty = bound.get_type();
                         let coerced = if matches!(&bound, Expr::Literal(v) if v.is_null()) {
                             goose_ir::lit(ScalarValue::Null(target_field.data_type.clone()))
                         } else {
-                            align_dml_expr(bound, &src_ty, target_field)
+                            align_expr_to_field(bound, target_field)
+                                .map_err(|err| SqlError::at_span(err, assign.value.span))?
                         };
                         assigned[col_idx] = Some(coerced);
                     }
@@ -722,11 +699,11 @@ impl SqlBinder<'_> {
                                     .with_span(val.span)
                                 );
                             }
-                            let src_ty = bound.get_type();
                             let coerced = if matches!(&bound, Expr::Literal(v) if v.is_null()) {
                                 goose_ir::lit(ScalarValue::Null(target_field.data_type.clone()))
                             } else {
-                                align_dml_expr(bound, &src_ty, target_field)
+                                align_expr_to_field(bound, target_field)
+                                    .map_err(|err| SqlError::at_span(err, val.span))?
                             };
                             assigned[idx] = Some(coerced);
                         }
@@ -781,11 +758,11 @@ impl SqlBinder<'_> {
                                     .with_span(val.span)
                                 );
                             }
-                            let src_ty = bound.get_type();
                             let coerced = if matches!(&bound, Expr::Literal(v) if v.is_null()) {
                                 goose_ir::lit(ScalarValue::Null(target_field.data_type.clone()))
                             } else {
-                                align_dml_expr(bound, &src_ty, target_field)
+                                align_expr_to_field(bound, target_field)
+                                    .map_err(|err| SqlError::at_span(err, val.span))?
                             };
                             assigned[col_idx] = Some(coerced);
                         }
@@ -1231,7 +1208,7 @@ fn align_insert_source(
         let expr = match pos {
             Some(pos) => {
                 let sf = &src_schema.fields[pos];
-                align_expr_to_field(goose_ir::col_ref(sf), &sf.data_type, tf)
+                align_expr_to_field(goose_ir::col_ref(sf), tf)?
             }
             None => goose_ir::lit(goose_ir::ScalarValue::Null(tf.data_type.clone())),
         };

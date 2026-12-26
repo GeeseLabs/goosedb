@@ -28,7 +28,6 @@ use super::supports_bool_file_option;
 use super::validate_sample_size;
 use super::validate_single_byte_option;
 use crate::binder::InsertCsvHint;
-use crate::binder::SchemaProvider;
 use crate::binder::SqlBinder;
 use crate::binder::expr::SelectAliases;
 use crate::binder::expr::bind_data_type;
@@ -159,16 +158,38 @@ impl SqlBinder<'_> {
     }
 }
 
-fn extract_table_fn_string_arg(expr: &SqlExpr, func_name: &str) -> exn::Result<String, SqlError> {
-    if let ExprKind::Value(v) = &expr.kind
-        && let Value::String(s) = &v.value
-    {
+fn string_literal<'a>(
+    binder: &'a SqlBinder<'_>,
+    expr: &'a SqlExpr,
+) -> exn::Result<Option<&'a str>, SqlError> {
+    let ExprKind::Value(v) = &expr.kind else {
+        return Ok(None);
+    };
+    Ok(match &v.value {
+        Value::String(s) => Some(s),
+        Value::Placeholder(token) => match binder
+            .parameter(token)
+            .map_err(|err| SqlError::at_span(err, expr.span))?
+        {
+            ScalarValue::Utf8(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn extract_table_fn_string_arg(
+    binder: &SqlBinder<'_>,
+    expr: &SqlExpr,
+    func_name: &str,
+) -> exn::Result<String, SqlError> {
+    if let Some(s) = string_literal(binder, expr)? {
         if s.trim().is_empty() {
             exn::bail!(SqlError::invalid_sql(format!(
                 "{func_name}() requires a non-empty path or URI string"
             )));
         }
-        return Ok(s.clone());
+        return Ok(s.to_owned());
     }
     Err(exn::Exn::new(SqlError::invalid_sql(format!(
         "{func_name}() expected a string literal path/URI"
@@ -176,12 +197,14 @@ fn extract_table_fn_string_arg(expr: &SqlExpr, func_name: &str) -> exn::Result<S
 }
 
 fn extract_table_fn_int_arg(
+    binder: &SqlBinder<'_>,
     expr: &SqlExpr,
     func_name: &str,
     arg_name: &str,
 ) -> exn::Result<i64, SqlError> {
     match &expr.kind {
         ExprKind::Value(v) => match &v.value {
+            Value::Placeholder(token) => binder.integer_parameter(token, expr.span),
             Value::Number(n) => n.parse::<i64>().map_err(|e| {
                 exn::Exn::new(SqlError::invalid_sql(format!(
                     "{func_name}() invalid integer for {arg_name}: '{n}' ({e})"
@@ -212,7 +235,7 @@ fn extract_table_fn_int_arg(
                     SqlError::new(code, message).into()
                 });
             }
-            extract_table_fn_int_arg(inner, func_name, arg_name)?
+            extract_table_fn_int_arg(binder, inner, func_name, arg_name)?
                 .checked_neg()
                 .ok_or_else(|| {
                     SqlError::overflow(format!("{func_name}() integer {arg_name} is out of range"))
@@ -225,10 +248,12 @@ fn extract_table_fn_int_arg(
     }
 }
 
-fn text_option_string<'a>(expr: &'a SqlExpr, key: &str) -> exn::Result<&'a str, SqlError> {
-    if let ExprKind::Value(v) = &expr.kind
-        && let Value::String(s) = &v.value
-    {
+fn text_option_string<'a>(
+    binder: &'a SqlBinder<'_>,
+    expr: &'a SqlExpr,
+    key: &str,
+) -> exn::Result<&'a str, SqlError> {
+    if let Some(s) = string_literal(binder, expr)? {
         return Ok(s);
     }
     exn::bail!(SqlError::invalid_sql(format!(
@@ -243,7 +268,7 @@ enum TableFnTarget<'a> {
 }
 
 pub(super) fn bind_file_table_function(
-    provider: &dyn SchemaProvider,
+    binder: &SqlBinder<'_>,
     func_name: &str,
     args: &[ast::FunctionArg],
 ) -> exn::Result<TableFunctionSpec, SqlError> {
@@ -260,7 +285,7 @@ pub(super) fn bind_file_table_function(
             let driver = other.strip_prefix("read_").filter(|driver| {
                 SinkFormat::from_str_or_custom(driver)
                     .is_ok_and(|format| format.custom_driver() == Some(*driver))
-                    && provider.has_custom_format(driver)
+                    && binder.provider.has_custom_format(driver)
             });
             let Some(driver) = driver else {
                 let suggestion = goose_parser::suggest_similar(
@@ -368,20 +393,30 @@ pub(super) fn bind_file_table_function(
             )));
         }
         if key == "uri" {
-            uri = Some(extract_table_fn_string_arg(expr, func_name)?);
+            uri = Some(extract_table_fn_string_arg(binder, expr, func_name)?);
             continue;
         }
         match &target {
             TableFnTarget::Custom(_) => {
-                custom_options.insert(key.to_owned(), text_option_string(expr, key)?.to_owned());
+                custom_options.insert(
+                    key.to_owned(),
+                    text_option_string(binder, expr, key)?.to_owned(),
+                );
             }
             TableFnTarget::IcebergDiff => match key {
                 "from_snapshot_id" | "to_snapshot_id" => {
-                    let parsed = if matches!(&expr.kind, ExprKind::Value(v) if matches!(v.value, Value::Null))
-                    {
+                    let null = match &expr.kind {
+                        ExprKind::Value(v) => match &v.value {
+                            Value::Null => true,
+                            Value::Placeholder(token) => binder.parameter(token)?.is_null(),
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    let parsed = if null {
                         None
                     } else {
-                        let id = extract_table_fn_int_arg(expr, func_name, key)?;
+                        let id = extract_table_fn_int_arg(binder, expr, func_name, key)?;
                         if id < 0 {
                             exn::bail!(SqlError::invalid_sql(format!(
                                 "{func_name}() option '{key}' must be >= 0 or NULL"
@@ -402,7 +437,7 @@ pub(super) fn bind_file_table_function(
             TableFnTarget::File(format) => match (*format, key) {
                 (ScanFileFormat::Goose, "table") => options.push((
                     key.to_owned(),
-                    extract_table_fn_string_arg(expr, func_name)?,
+                    extract_table_fn_string_arg(binder, expr, func_name)?,
                 )),
                 (ScanFileFormat::Iceberg, "snapshot_id") => {
                     if time_travel.is_some() {
@@ -410,7 +445,7 @@ pub(super) fn bind_file_table_function(
                             "{func_name}() cannot combine multiple Iceberg time-travel selectors"
                         )));
                     }
-                    let id = extract_table_fn_int_arg(expr, func_name, key)?;
+                    let id = extract_table_fn_int_arg(binder, expr, func_name, key)?;
                     if id < 0 {
                         exn::bail!(SqlError::invalid_sql(format!(
                             "{func_name}() option '{key}' must be non-negative"
@@ -424,7 +459,7 @@ pub(super) fn bind_file_table_function(
                             "{func_name}() cannot combine multiple Iceberg time-travel selectors"
                         )));
                     }
-                    let ref_name = extract_table_fn_string_arg(expr, func_name)?;
+                    let ref_name = extract_table_fn_string_arg(binder, expr, func_name)?;
                     if ref_name.trim().is_empty() {
                         exn::bail!(SqlError::invalid_sql(format!(
                             "{func_name}() option '{key}' must be non-empty"
@@ -437,18 +472,20 @@ pub(super) fn bind_file_table_function(
                     });
                 }
                 (fmt, "sample_size") if fmt.is_delimited() => {
-                    let count = extract_table_fn_int_arg(expr, func_name, key)?;
+                    let count = extract_table_fn_int_arg(binder, expr, func_name, key)?;
                     options.push((key.to_owned(), validate_sample_size(count)?));
                 }
                 (fmt, "quote" | "delimiter" | "escape") if fmt.is_delimited() => {
-                    let raw = text_option_string(expr, key)?;
+                    let raw = text_option_string(binder, expr, key)?;
                     options.push((key.to_owned(), validate_single_byte_option(key, raw)?));
                 }
                 (fmt, k) if supports_bool_file_option(fmt, k) => {
-                    let ExprKind::Value(v) = &expr.kind else {
+                    let ExprKind::Value(_) = &expr.kind else {
                         exn::bail!(SqlError::invalid_sql(format!("'{k}' requires a boolean")));
                     };
-                    let Value::Boolean(value) = &v.value else {
+                    let goose_ir::Expr::Literal(ScalarValue::Boolean(value)) =
+                        binder.bind_expr(expr, &BindScope::default())?
+                    else {
                         exn::bail!(SqlError::invalid_sql(format!("'{k}' requires a boolean")));
                     };
                     options.push((k.to_owned(), value.to_string()));
@@ -460,7 +497,10 @@ pub(super) fn bind_file_table_function(
                         _ => std::slice::from_ref(expr),
                     };
                     for value in values {
-                        options.push((key.to_owned(), text_option_string(value, key)?.to_owned()));
+                        options.push((
+                            key.to_owned(),
+                            text_option_string(binder, value, key)?.to_owned(),
+                        ));
                     }
                 }
                 (fmt, "columns") if fmt.is_delimited() => {
@@ -473,7 +513,7 @@ pub(super) fn bind_file_table_function(
                     for (col_expr, ty_expr) in entries {
                         let col_name = match &col_expr.kind {
                             ExprKind::Identifier(id) => id.value.as_str(),
-                            _ => text_option_string(col_expr, key)?,
+                            _ => text_option_string(binder, col_expr, key)?,
                         };
                         if col_name.is_empty() {
                             exn::bail!(SqlError::invalid_sql(
@@ -485,7 +525,7 @@ pub(super) fn bind_file_table_function(
                                 "Duplicate column override '{col_name}' in '{key}'"
                             )));
                         }
-                        let ty_raw = text_option_string(ty_expr, key)?;
+                        let ty_raw = text_option_string(binder, ty_expr, key)?;
                         let parsed = goose_parser::parse_data_type(ty_raw).map_err(|e| {
                             SqlError::invalid_sql(format!(
                                 "Invalid SQL type '{ty_raw}' for column '{col_name}': {e}"

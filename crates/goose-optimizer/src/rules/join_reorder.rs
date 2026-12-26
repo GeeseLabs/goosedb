@@ -768,6 +768,7 @@ pub(super) fn reorder_with_id(
     match &mut plan {
         LogicalPlan::WithCtes { ctes, body } => {
             let mut changed = false;
+            let orig_children = orig_children.filter(|ids| ids.len() == ctes.len() + 1);
             let mut scoped_plans = cte_plans.clone();
             let mut scoped_ests = cte_ests.clone();
             let mut cur_scope = cx.scope;
@@ -809,7 +810,7 @@ pub(super) fn reorder_with_id(
                 scope: cur_scope,
                 ..cx
             };
-            let body_orig_id = orig_children.as_ref().map(|ids| ids[num_ctes]);
+            let body_orig_id = orig_children.and_then(|mut ids| ids.pop());
             let (result, body_id) = reorder_with_id(
                 body.take(),
                 body_orig_id,

@@ -154,12 +154,13 @@ SELECT a.k, b.k, c.k FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k
 1 1 1
 1 1 1
 
-# A two-argument LIKE reaches the scan through an equijoin. An invalid ESCAPE
-# must be evaluated only for matching rows in the original evaluation domain.
-plan_optimized
-SELECT a.ltag FROM jl a JOIN jr b ON a.k1=b.k1 WHERE a.ltag LIKE '%1a%'
+# LIKE retains each matching pair, including the right row with a NULL second key.
+query TT rowsort
+SELECT a.ltag, b.rtag FROM jl a JOIN jr b ON a.k1=b.k1 WHERE a.ltag LIKE '%1a%'
 ----
-filters=[LIKE(ltag, '%1a%')]
+L1a R1a
+L1a R1b
+L1a R1n
 
 query T rowsort
 SELECT a.ltag FROM jl a JOIN jr b ON a.k1=b.k1 WHERE a.ltag LIKE '%1a%'
@@ -168,6 +169,7 @@ L1a
 L1a
 L1a
 
+# An invalid ESCAPE must only be evaluated for matching rows.
 query I nosort
 SELECT count(*) FROM jl a JOIN jr b ON a.k1=b.k1 + 100 WHERE a.ltag LIKE '%!' ESCAPE '!'
 ----
