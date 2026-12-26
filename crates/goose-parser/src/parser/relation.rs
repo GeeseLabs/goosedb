@@ -353,6 +353,15 @@ fn join(i: Grammar<'_>) -> Parsed<'_, Join> {
         },
     ))
 }
+pub(super) fn single(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
+    rule! {#relation}
+        .map(|relation| TableWithJoins {
+            relation,
+            joins: Vec::new(),
+        })
+        .parse(i)
+}
+
 pub(super) fn joined(i: Grammar<'_>) -> Parsed<'_, TableWithJoins> {
     rule! {#relation ~ (#asof | #join)*}
         .map(|(relation, joins)| TableWithJoins { relation, joins })

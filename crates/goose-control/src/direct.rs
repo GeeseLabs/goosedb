@@ -225,9 +225,9 @@ impl ControlPlane {
         self.validate_statement_output(&session, &stmt)?;
         let referenced_tables = match &stmt {
             SqlStatement::DescribeTable { table_name } => session.relation_sources(table_name),
-            SqlStatement::Delete { plan, .. } | SqlStatement::Update { plan, .. } => {
-                plan.referenced_tables()
-            }
+            SqlStatement::Delete { plan, .. }
+            | SqlStatement::Update { plan, .. }
+            | SqlStatement::Merge { plan, .. } => plan.referenced_tables(),
             SqlStatement::Context(command) => match command.as_ref() {
                 goose_sql::ContextStatement::Optimize {
                     target: Some(goose_sql::ContextTarget::Name(parts)),
@@ -250,7 +250,9 @@ impl ControlPlane {
                 };
                 (schema, batches, "Session context", workers_used, committed)
             }
-            dml @ (SqlStatement::Delete { .. } | SqlStatement::Update { .. }) => {
+            dml @ (SqlStatement::Delete { .. }
+            | SqlStatement::Update { .. }
+            | SqlStatement::Merge { .. }) => {
                 let (kind, label, table, file_col, pos_col, row_id_col, plan, explain) = match dml {
                     SqlStatement::Delete {
                         table,
@@ -285,7 +287,25 @@ impl ControlPlane {
                         plan,
                         explain,
                     ),
-                    _ => unreachable!("matched Delete or Update"),
+                    SqlStatement::Merge {
+                        table,
+                        file_col,
+                        pos_col,
+                        row_id_col,
+                        plan,
+                        explain,
+                        ..
+                    } => (
+                        goose_dataframe::context::DmlKind::Merge,
+                        "Merge",
+                        table,
+                        file_col,
+                        pos_col,
+                        Some(row_id_col),
+                        plan,
+                        explain,
+                    ),
+                    _ => unreachable!("matched Delete, Update, or Merge"),
                 };
                 let mut forked = self
                     .catalog

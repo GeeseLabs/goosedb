@@ -45,13 +45,17 @@ impl SessionContext {
             }
             | SqlStatement::Update {
                 explain: Some(_), ..
+            }
+            | SqlStatement::Merge {
+                explain: Some(_), ..
             } => Schema::new(vec![goose_ir::Field::new(
                 "plan",
                 goose_ir::DataType::Utf8,
                 false,
             )]),
             SqlStatement::Delete { explain: None, .. }
-            | SqlStatement::Update { explain: None, .. } => ddl_status_schema(),
+            | SqlStatement::Update { explain: None, .. }
+            | SqlStatement::Merge { explain: None, .. } => ddl_status_schema(),
             SqlStatement::DynamicPivot(_) => exn::bail!(DataFrameError::invalid_sql(
                 "The output columns of a dynamic PIVOT require execution"
             )),

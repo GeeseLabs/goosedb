@@ -1986,6 +1986,7 @@ impl SessionContext {
             | SqlStatement::RenameTable { .. }
             | SqlStatement::Delete { .. }
             | SqlStatement::Update { .. }
+            | SqlStatement::Merge { .. }
             | SqlStatement::NoOp { .. } => exn::bail!(DataFrameError::invalid_sql(
                 "DDL/DML requires statement execution"
             )),
@@ -2135,6 +2136,15 @@ impl SessionContext {
                 plan,
                 explain,
             } => self.execute_update(table, file_col, pos_col, row_id_col, plan, explain),
+            SqlStatement::Merge {
+                table,
+                file_col,
+                pos_col,
+                row_id_col,
+                plan,
+                explain,
+                ..
+            } => self.execute_merge(table, file_col, pos_col, row_id_col, plan, explain),
             SqlStatement::Explain {
                 plan,
                 sink,

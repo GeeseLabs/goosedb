@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 
+use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -41,6 +42,9 @@ use crate::binder::scope::IdentRef;
 use crate::binder::scope::ident_parts;
 use crate::error::SqlError;
 use crate::syntax::ast;
+use crate::syntax::ast::JoinConstraint;
+use crate::syntax::ast::MergeAction;
+use crate::syntax::ast::MergeClause;
 use crate::syntax::ast::ObjectName;
 use crate::syntax::ast::OptionAtom;
 use crate::syntax::ast::OptionValue;
@@ -453,6 +457,491 @@ impl SqlBinder<'_> {
             file_col: target.file_col,
             pos_col: target.pos_col,
             row_id_col,
+            plan,
+            explain: None,
+        })
+    }
+
+    fn validate_dml_scalar_expr(
+        &self,
+        expr: &Expr,
+        clause_name: &str,
+        span: Option<goose_parser::SourceSpan>,
+    ) -> exn::Result<(), SqlError> {
+        crate::binder::query::reject_unnest(expr, clause_name)?;
+        if self.contains_aggregate(expr) {
+            exn::bail!(
+                SqlError::invalid_sql(format!(
+                    "Aggregate functions are not allowed in {clause_name}"
+                ))
+                .with_span(span)
+            );
+        }
+        if self.contains_grouping(expr) {
+            exn::bail!(
+                SqlError::invalid_sql(format!("GROUPING is not allowed in {clause_name}"))
+                    .with_span(span)
+            );
+        }
+        if self.contains_window(expr) {
+            exn::bail!(
+                SqlError::invalid_sql(format!("Window functions are not allowed in {clause_name}"))
+                    .with_span(span)
+            );
+        }
+        Ok(())
+    }
+
+    pub(in crate::binder) fn bind_merge(
+        &mut self,
+        name: &ObjectName,
+        alias: Option<&ast::Ident>,
+        source: &TableWithJoins,
+        on: &ast::Expr,
+        clauses: &[MergeClause],
+    ) -> exn::Result<SqlStatement, SqlError> {
+        if clauses.is_empty() {
+            exn::bail!(SqlError::invalid_sql(
+                "MERGE requires at least one WHEN clause"
+            ));
+        }
+        let target = self.build_dml_target_scan(name, alias, "MERGE", true)?;
+        let base_len = target.base_schema.len();
+        let row_id_col = target
+            .row_id_col
+            .ok_or_else(|| SqlError::invalid_sql("Missing DML row_id column"))?;
+        let (src_plan, src_scope) = self.bind_table_with_joins(source)?;
+        let src_scope_len = src_scope.cols.len();
+        let has_not_matched = clauses.iter().any(|c| !c.matched);
+        let join_type = if has_not_matched {
+            JoinType::Left
+        } else {
+            JoinType::Inner
+        };
+        let (joined_plan, joined_scope) = self.apply_join(
+            src_plan,
+            src_scope,
+            target.scan,
+            target.scope,
+            join_type,
+            Some(&JoinConstraint::On(on.clone())),
+        )?;
+
+        let joined_schema = joined_plan.schema();
+        let file_field = joined_schema.field(src_scope_len + base_len).clone();
+        let pos_field = joined_schema.field(src_scope_len + base_len + 1).clone();
+        let row_id_field = joined_schema.field(src_scope_len + base_len + 2).clone();
+        let file_id = file_field
+            .id
+            .bound()
+            .ok_or_else(|| SqlError::invalid_sql("Missing locator file column ID"))?;
+        let pos_id = pos_field
+            .id
+            .bound()
+            .ok_or_else(|| SqlError::invalid_sql("Missing locator pos column ID"))?;
+        let row_id_id = row_id_field
+            .id
+            .bound()
+            .ok_or_else(|| SqlError::invalid_sql("Missing locator row_id column ID"))?;
+        let file_col_expr = Expr::Column {
+            id: file_id,
+            qualifier: None,
+            name: file_field.name.clone(),
+            data_type: DataType::Utf8,
+        };
+        let pos_col_expr = Expr::Column {
+            id: pos_id,
+            qualifier: None,
+            name: pos_field.name.clone(),
+            data_type: DataType::Int64,
+        };
+        let row_id_col_expr = Expr::Column {
+            id: row_id_id,
+            qualifier: None,
+            name: row_id_field.name.clone(),
+            data_type: DataType::Int64,
+        };
+
+        let src_only_scope = BindScope {
+            cols: joined_scope.cols[..src_scope_len].to_vec(),
+        };
+        let target_only_scope = BindScope {
+            cols: joined_scope.cols[src_scope_len..src_scope_len + base_len].to_vec(),
+        };
+        let target_cols = &target_only_scope.cols;
+
+        struct BoundMergeClause {
+            guard: Expr,
+            action_kind: i32,
+            col_exprs: Option<Vec<Expr>>,
+        }
+
+        let mut bound_clauses = Vec::with_capacity(clauses.len());
+        for clause in clauses {
+            let match_guard = if clause.matched {
+                Expr::IsNotNull(Box::new(file_col_expr.clone()))
+            } else {
+                Expr::IsNull(Box::new(file_col_expr.clone()))
+            };
+            let guard = if let Some(cond) = &clause.condition {
+                let scope = if clause.matched {
+                    &joined_scope
+                } else {
+                    &src_only_scope
+                };
+                let bound_cond = self
+                    .bind_expr(cond, scope)
+                    .map_err(|err| SqlError::at_span(err, cond.span))?;
+                self.validate_dml_scalar_expr(&bound_cond, "MERGE WHEN", cond.span)?;
+                crate::binder::query::require_boolean(&bound_cond, "MERGE WHEN")
+                    .map_err(|err| SqlError::at_span(err, cond.span))?;
+                let bool_cond = if bound_cond.get_type() == DataType::Boolean {
+                    bound_cond
+                } else {
+                    cast(bound_cond, DataType::Boolean)
+                };
+                Expr::Case {
+                    operand: None,
+                    when_then: vec![(match_guard, bool_cond)],
+                    else_expr: Some(Box::new(Expr::Literal(ScalarValue::Boolean(false)))),
+                    data_type: DataType::Boolean,
+                }
+            } else {
+                match_guard
+            };
+
+            match &clause.action {
+                MergeAction::Delete => {
+                    bound_clauses.push(BoundMergeClause {
+                        guard,
+                        action_kind: 1,
+                        col_exprs: None,
+                    });
+                }
+                MergeAction::Update(assignments) => {
+                    if assignments.is_empty() {
+                        exn::bail!(SqlError::invalid_sql(
+                            "MERGE UPDATE requires at least one SET assignment"
+                        ));
+                    }
+                    let mut assigned: Vec<Option<Expr>> = vec![None; base_len];
+                    for assign in assignments {
+                        let parts = ident_parts(&assign.column);
+                        let (qual, col_ref) = match parts.as_slice() {
+                            [leaf] => (None, *leaf),
+                            [prefix @ .., leaf] => (Some(prefix), *leaf),
+                            [] => {
+                                exn::bail!(SqlError::invalid_sql("Empty MERGE assignment target"))
+                            }
+                        };
+                        let resolved = target_only_scope
+                            .resolve(qual, col_ref)
+                            .map_err(|err| err.into_sql_error())?;
+                        let col_idx = target_cols
+                            .iter()
+                            .position(|c| c.id == resolved.id)
+                            .ok_or_else(|| {
+                                SqlError::invalid_sql(format!(
+                                    "MERGE target column '{}' not found",
+                                    col_ref.value
+                                ))
+                            })?;
+                        if assigned[col_idx].is_some() {
+                            exn::bail!(SqlError::invalid_sql(format!(
+                                "Duplicate MERGE UPDATE assignment to column '{}'",
+                                target.base_schema.field(col_idx).name
+                            )));
+                        }
+                        let bound = self
+                            .bind_expr(&assign.value, &joined_scope)
+                            .map_err(|err| SqlError::at_span(err, assign.value.span))?;
+                        self.validate_dml_scalar_expr(&bound, "MERGE SET", assign.value.span)?;
+                        let target_field = target.base_schema.field(col_idx);
+                        if !target_field.nullable
+                            && matches!(&bound, Expr::Literal(v) if v.is_null())
+                        {
+                            exn::bail!(
+                                SqlError::invalid_sql(format!(
+                                    "Cannot assign NULL to NOT NULL column '{}'",
+                                    target_field.name
+                                ))
+                                .with_span(assign.value.span)
+                            );
+                        }
+                        let src_ty = bound.get_type();
+                        let coerced = if matches!(&bound, Expr::Literal(v) if v.is_null()) {
+                            goose_ir::lit(ScalarValue::Null(target_field.data_type.clone()))
+                        } else {
+                            align_dml_expr(bound, &src_ty, target_field)
+                        };
+                        assigned[col_idx] = Some(coerced);
+                    }
+                    let row_exprs = (0..base_len)
+                        .map(|idx| match assigned[idx].take() {
+                            Some(e) => e,
+                            None => {
+                                let src = &target_cols[idx];
+                                Expr::Column {
+                                    id: src.id,
+                                    qualifier: None,
+                                    name: src.ir_name.clone(),
+                                    data_type: src.data_type.clone(),
+                                }
+                            }
+                        })
+                        .collect();
+                    bound_clauses.push(BoundMergeClause {
+                        guard,
+                        action_kind: 2,
+                        col_exprs: Some(row_exprs),
+                    });
+                }
+                MergeAction::Insert { columns, values } => {
+                    let mut assigned: Vec<Option<Expr>> = vec![None; base_len];
+                    if columns.is_empty() {
+                        if values.len() != base_len {
+                            exn::bail!(SqlError::invalid_sql(format!(
+                                "MERGE INSERT has {} values, expected {base_len} target columns",
+                                values.len()
+                            )));
+                        }
+                        for (idx, val) in values.iter().enumerate() {
+                            let bound = self
+                                .bind_expr(val, &src_only_scope)
+                                .map_err(|err| SqlError::at_span(err, val.span))?;
+                            self.validate_dml_scalar_expr(&bound, "MERGE INSERT", val.span)?;
+                            let target_field = target.base_schema.field(idx);
+                            if !target_field.nullable
+                                && matches!(&bound, Expr::Literal(v) if v.is_null())
+                            {
+                                exn::bail!(
+                                    SqlError::invalid_sql(format!(
+                                        "Cannot assign NULL to NOT NULL column '{}'",
+                                        target_field.name
+                                    ))
+                                    .with_span(val.span)
+                                );
+                            }
+                            let src_ty = bound.get_type();
+                            let coerced = if matches!(&bound, Expr::Literal(v) if v.is_null()) {
+                                goose_ir::lit(ScalarValue::Null(target_field.data_type.clone()))
+                            } else {
+                                align_dml_expr(bound, &src_ty, target_field)
+                            };
+                            assigned[idx] = Some(coerced);
+                        }
+                    } else {
+                        if columns.len() != values.len() {
+                            exn::bail!(SqlError::invalid_sql(format!(
+                                "MERGE INSERT has {} columns and {} values",
+                                columns.len(),
+                                values.len()
+                            )));
+                        }
+                        for (col, val) in columns.iter().zip(values.iter()) {
+                            let parts = ident_parts(col);
+                            let (qual, col_ref) = match parts.as_slice() {
+                                [leaf] => (None, *leaf),
+                                [prefix @ .., leaf] => (Some(prefix), *leaf),
+                                [] => {
+                                    exn::bail!(SqlError::invalid_sql("Empty MERGE INSERT column"))
+                                }
+                            };
+                            let resolved = target_only_scope
+                                .resolve(qual, col_ref)
+                                .map_err(|err| err.into_sql_error())?;
+                            let col_idx = target_cols
+                                .iter()
+                                .position(|c| c.id == resolved.id)
+                                .ok_or_else(|| {
+                                    SqlError::invalid_sql(format!(
+                                        "MERGE target column '{}' not found",
+                                        col_ref.value
+                                    ))
+                                })?;
+                            if assigned[col_idx].is_some() {
+                                exn::bail!(SqlError::invalid_sql(format!(
+                                    "Duplicate MERGE INSERT column '{}'",
+                                    target.base_schema.field(col_idx).name
+                                )));
+                            }
+                            let bound = self
+                                .bind_expr(val, &src_only_scope)
+                                .map_err(|err| SqlError::at_span(err, val.span))?;
+                            self.validate_dml_scalar_expr(&bound, "MERGE INSERT", val.span)?;
+                            let target_field = target.base_schema.field(col_idx);
+                            if !target_field.nullable
+                                && matches!(&bound, Expr::Literal(v) if v.is_null())
+                            {
+                                exn::bail!(
+                                    SqlError::invalid_sql(format!(
+                                        "Cannot assign NULL to NOT NULL column '{}'",
+                                        target_field.name
+                                    ))
+                                    .with_span(val.span)
+                                );
+                            }
+                            let src_ty = bound.get_type();
+                            let coerced = if matches!(&bound, Expr::Literal(v) if v.is_null()) {
+                                goose_ir::lit(ScalarValue::Null(target_field.data_type.clone()))
+                            } else {
+                                align_dml_expr(bound, &src_ty, target_field)
+                            };
+                            assigned[col_idx] = Some(coerced);
+                        }
+                    }
+                    let mut row_exprs = Vec::with_capacity(base_len);
+                    for (idx, tf) in target.base_schema.fields.iter().enumerate() {
+                        match assigned[idx].take() {
+                            Some(e) => row_exprs.push(e),
+                            None => {
+                                if !tf.nullable {
+                                    exn::bail!(SqlError::invalid_sql(format!(
+                                        "MERGE INSERT missing value for NOT NULL column '{}'",
+                                        tf.name
+                                    )));
+                                }
+                                row_exprs
+                                    .push(goose_ir::lit(ScalarValue::Null(tf.data_type.clone())));
+                            }
+                        }
+                    }
+                    bound_clauses.push(BoundMergeClause {
+                        guard,
+                        action_kind: 3,
+                        col_exprs: Some(row_exprs),
+                    });
+                }
+            }
+        }
+
+        // Stage 1: evaluate WHEN guards once per joined row into `__goose_merge_clause`.
+        let mut s1_exprs = Vec::with_capacity(joined_schema.len() + 1);
+        let mut s1_fields = Vec::with_capacity(joined_schema.len() + 1);
+        for f in &joined_schema.fields {
+            let cid =
+                f.id.bound()
+                    .ok_or_else(|| SqlError::invalid_sql("Missing joined column ID in MERGE"))?;
+            s1_exprs.push(Expr::Column {
+                id: cid,
+                qualifier: None,
+                name: f.name.clone(),
+                data_type: f.data_type.clone(),
+            });
+            s1_fields.push(f.clone());
+        }
+        let clause_col_id = goose_ir::next_column_id();
+        let clause_col_name = "__goose_merge_clause".to_owned();
+        let clause_case = Expr::Case {
+            operand: None,
+            when_then: bound_clauses
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    (
+                        c.guard.clone(),
+                        goose_ir::lit(ScalarValue::Int32((i + 1) as i32)),
+                    )
+                })
+                .collect(),
+            else_expr: Some(Box::new(goose_ir::lit(ScalarValue::Int32(0)))),
+            data_type: DataType::Int32,
+        };
+        s1_exprs.push(clause_case);
+        s1_fields.push(Field::new(&clause_col_name, DataType::Int32, false).with_id(clause_col_id));
+        let with_clause = LogicalPlan::Project {
+            input: Box::new(joined_plan),
+            exprs: s1_exprs,
+            schema: Schema::new(s1_fields),
+        };
+
+        // Stage 2: drop unmatched/no-op rows (`__goose_merge_clause != 0`).
+        let clause_ref = Expr::Column {
+            id: clause_col_id,
+            qualifier: None,
+            name: clause_col_name,
+            data_type: DataType::Int32,
+        };
+        let filtered = LogicalPlan::Filter {
+            input: Box::new(with_clause),
+            predicate: Expr::BinaryExpr {
+                left: Box::new(clause_ref.clone()),
+                op: BinaryOp::NotEq,
+                right: Box::new(goose_ir::lit(ScalarValue::Int32(0))),
+                data_type: DataType::Boolean,
+            },
+        };
+
+        // Stage 3: project `(file_col, pos_col, action_col, row_id_col, target_cols...)`.
+        let action_col = "__goose_dml_action".to_owned();
+        let action_field =
+            Field::new(&action_col, DataType::Int32, false).with_id(goose_ir::next_column_id());
+        let action_case = Expr::Case {
+            operand: Some(Box::new(clause_ref.clone())),
+            when_then: bound_clauses
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    (
+                        goose_ir::lit(ScalarValue::Int32((i + 1) as i32)),
+                        goose_ir::lit(ScalarValue::Int32(c.action_kind)),
+                    )
+                })
+                .collect(),
+            else_expr: Some(Box::new(goose_ir::lit(ScalarValue::Int32(0)))),
+            data_type: DataType::Int32,
+        };
+
+        let mut proj_exprs = Vec::with_capacity(4 + base_len);
+        let mut proj_fields = Vec::with_capacity(4 + base_len);
+        proj_exprs.push(file_col_expr);
+        proj_exprs.push(pos_col_expr);
+        proj_exprs.push(action_case);
+        proj_exprs.push(row_id_col_expr);
+        proj_fields.push(file_field);
+        proj_fields.push(pos_field);
+        proj_fields.push(action_field);
+        proj_fields.push(row_id_field);
+
+        for (col_idx, tf) in target.base_schema.fields.iter().enumerate() {
+            let mut branches = Vec::new();
+            for (i, c) in bound_clauses.iter().enumerate() {
+                if let Some(ref exprs) = c.col_exprs {
+                    branches.push((
+                        goose_ir::lit(ScalarValue::Int32((i + 1) as i32)),
+                        exprs[col_idx].clone(),
+                    ));
+                }
+            }
+            let expr = if branches.is_empty() {
+                goose_ir::lit(ScalarValue::Null(tf.data_type.clone()))
+            } else {
+                Expr::Case {
+                    operand: Some(Box::new(clause_ref.clone())),
+                    when_then: branches,
+                    else_expr: Some(Box::new(goose_ir::lit(ScalarValue::Null(
+                        tf.data_type.clone(),
+                    )))),
+                    data_type: tf.data_type.clone(),
+                }
+            };
+            let mut out_field = tf.clone().with_id(goose_ir::next_column_id());
+            out_field.nullable = true;
+            proj_exprs.push(expr);
+            proj_fields.push(out_field);
+        }
+
+        let plan = LogicalPlan::Project {
+            input: Box::new(filtered),
+            exprs: proj_exprs,
+            schema: Schema::new(proj_fields),
+        };
+        Ok(SqlStatement::Merge {
+            table: target.table_name,
+            file_col: target.file_col,
+            pos_col: target.pos_col,
+            row_id_col,
+            action_col,
             plan,
             explain: None,
         })

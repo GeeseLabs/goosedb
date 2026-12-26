@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Row-level SQL DML execution (`DELETE FROM`, `UPDATE`) over Apache Iceberg tables.
+//! Row-level SQL DML execution (`DELETE FROM`, `UPDATE`, `MERGE INTO`) over Apache Iceberg tables.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use goose_io::IcebergTableSource;
+use goose_io::IcebergTableWriter;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::CatalogTableTarget;
 use goose_io::iceberg::DmlStagingMetadata;
@@ -35,6 +36,8 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::SinkFormat;
 use goose_ir::Transformed;
+use goose_ir::plan::IcebergCatalogKind;
+use goose_ir::plan::IcebergCatalogWrite;
 use goose_ir::transform_expr_up_infallible;
 use goose_ir::transform_plan_exprs_infallible;
 use goose_ir::transform_plan_up_infallible;
@@ -42,6 +45,7 @@ use goose_sql::ExplainOptions;
 use goose_vector::DecodedRow;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use super::PlannedQuery;
@@ -58,6 +62,7 @@ pub struct DmlTarget {
     pub metadata_location: Option<String>,
     pub credentials: StorageCredentials,
     pub catalog: Option<CatalogTableTarget>,
+    pub catalog_write: Option<IcebergCatalogWrite>,
 }
 
 impl DmlTarget {
@@ -76,6 +81,7 @@ impl DmlTarget {
 pub enum DmlKind {
     Delete,
     Update,
+    Merge,
 }
 
 impl DmlKind {
@@ -83,6 +89,7 @@ impl DmlKind {
         match self {
             Self::Delete => "DELETE",
             Self::Update => "UPDATE",
+            Self::Merge => "MERGE",
         }
     }
 
@@ -90,6 +97,7 @@ impl DmlKind {
         match self {
             Self::Delete => "Deleted",
             Self::Update => "Updated",
+            Self::Merge => "Merged",
         }
     }
 }
@@ -258,6 +266,14 @@ fn read_i64_row(col: &Vector, row: usize) -> Option<i64> {
     }
 }
 
+fn read_i32_row(col: &Vector, row: usize) -> Option<i32> {
+    match col.decoded_row(row)? {
+        DecodedRow::Constant(ScalarValue::Int32(v)) => Some(*v),
+        DecodedRow::Flat(FlatVector::Int32 { values, .. }, i) => Some(values[i]),
+        _ => None,
+    }
+}
+
 impl SessionContext {
     fn next_temp_alias(&self, prefix: &str, exclude: Option<&str>) -> String {
         let mut suffix = 0usize;
@@ -363,15 +379,25 @@ impl SessionContext {
                         .check_write_path(&location)
                         .map_err(io)?;
                 }
+                let metadata_location = loaded.pointer.metadata_location;
+                let warehouse = catalog.warehouse().to_owned();
+                let catalog_write = IcebergCatalogWrite {
+                    kind: IcebergCatalogKind::S3Cas,
+                    warehouse: warehouse.clone(),
+                    namespace: id.namespace.clone(),
+                    name: id.name.clone(),
+                    base: Some((loaded.etag, metadata_location.clone())),
+                };
                 return Ok(Some(DmlTarget {
                     location,
-                    metadata_location: Some(loaded.pointer.metadata_location),
+                    metadata_location: Some(metadata_location),
                     credentials,
                     catalog: Some(CatalogTableTarget::S3Cas(S3CasTableTarget {
-                        warehouse: catalog.warehouse().to_owned(),
+                        warehouse,
                         namespace: id.namespace,
                         name: id.name,
                     })),
+                    catalog_write: Some(catalog_write),
                 }));
             }
             if matches!(mount.kind, MountKind::IcebergRest) {
@@ -383,6 +409,7 @@ impl SessionContext {
                 let Some(loaded) = rest.load().map_err(io)? else {
                     return Ok(None);
                 };
+                let catalog_write = rest.bind(Some(&loaded));
                 let location = loaded.metadata.location.trim_end_matches('/').to_owned();
                 let credentials = self
                     .rest_credentials(mount, &location, loaded.credentials)
@@ -401,6 +428,7 @@ impl SessionContext {
                     metadata_location: Some(loaded.metadata_location),
                     credentials,
                     catalog: Some(CatalogTableTarget::Rest(Box::new(rest))),
+                    catalog_write: Some(catalog_write),
                 }));
             }
         }
@@ -470,6 +498,7 @@ impl SessionContext {
             metadata_location: None,
             credentials,
             catalog: None,
+            catalog_write: None,
         }))
     }
 
@@ -503,6 +532,26 @@ impl SessionContext {
     ) -> exn::Result<SqlOutput, DataFrameError> {
         self.execute_dml(DmlExecutionRequest {
             kind: DmlKind::Update,
+            table,
+            file_col,
+            pos_col,
+            row_id_col: Some(row_id_col),
+            plan,
+            explain,
+        })
+    }
+
+    pub(super) fn execute_merge(
+        &mut self,
+        table: String,
+        file_col: String,
+        pos_col: String,
+        row_id_col: String,
+        plan: LogicalPlan,
+        explain: Option<ExplainOptions>,
+    ) -> exn::Result<SqlOutput, DataFrameError> {
+        self.execute_dml(DmlExecutionRequest {
+            kind: DmlKind::Merge,
             table,
             file_col,
             pos_col,
@@ -567,7 +616,7 @@ impl SessionContext {
         let base_snapshot_id = live_src.current_snapshot_id();
         let resolved_meta = live_src.metadata_location().map(str::to_owned);
 
-        if !is_explain && base_snapshot_id.is_none() {
+        if !is_explain && kind != DmlKind::Merge && base_snapshot_id.is_none() {
             return Ok(DmlOutcome {
                 output: ddl_status_output(&format!("{past} 0 rows"))?,
                 target,
@@ -576,7 +625,7 @@ impl SessionContext {
             });
         }
 
-        let staging_meta = if !is_explain && kind == DmlKind::Update {
+        let staging_meta = if !is_explain && matches!(kind, DmlKind::Update | DmlKind::Merge) {
             let meta = match target.catalog.clone() {
                 Some(catalog_target) => DmlStagingMetadata::load_catalog(
                     &target.location,
@@ -675,6 +724,17 @@ impl SessionContext {
         } else {
             None
         };
+        let empty_table_write_config = if base_snapshot_id.is_none() && kind == DmlKind::Merge {
+            Some((
+                live_src
+                    .writable_options()
+                    .map_err(DataFrameError::from_io)?
+                    .unwrap_or_default(),
+                live_src.partition_columns(),
+            ))
+        } else {
+            None
+        };
         let locator_src = match row_id_col.as_deref() {
             Some(rid) => live_src
                 .with_row_locator_and_lineage_columns(&file_col, &pos_col, rid)
@@ -740,11 +800,19 @@ impl SessionContext {
             ));
             Arc::new(goose_ir::Schema::new(fields))
         });
-        let data_offset = if row_id_col.is_some() { 3 } else { 2 };
+        let row_id_col_idx = if kind == DmlKind::Merge { 3 } else { 2 };
+        let data_offset = match kind {
+            DmlKind::Delete => 2,
+            DmlKind::Update => 3,
+            DmlKind::Merge => 4,
+        };
         let expected_cols = data_offset + staging_meta.as_ref().map_or(0, |m| m.schema().len());
         let mut deleted_positions: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        let mut seen_update_positions: HashMap<String, HashSet<u64>> = HashMap::new();
-        let mut update_batches: Vec<RowVector> = Vec::new();
+        let mut seen_matched_positions: HashMap<String, HashSet<u64>> = HashMap::new();
+        let mut staged_batches: Vec<RowVector> = Vec::new();
+        let mut merge_deleted = 0u64;
+        let mut merge_updated = 0u64;
+        let mut merge_inserted = 0u64;
         for raw_batch in batches {
             let batch = if raw_batch.selection.is_some() {
                 raw_batch.compact()
@@ -760,45 +828,77 @@ impl SessionContext {
                     batch.columns.len()
                 )));
             }
+            let mut staged_indices: Vec<u32> = Vec::new();
             for r in 0..batch.num_rows {
-                let path = borrow_utf8_row(&batch.columns[0], r).ok_or_else(|| {
-                    DataFrameError::internal(format!(
-                        "{op} locator file column returned non-string value"
-                    ))
-                })?;
-                let pos = read_i64_row(&batch.columns[1], r).ok_or_else(|| {
-                    DataFrameError::internal(format!(
-                        "{op} locator pos column returned non-integer value"
-                    ))
-                })?;
-                let pos = u64::try_from(pos).map_err(|_| {
-                    DataFrameError::internal(format!("{op} locator returned negative row position"))
-                })?;
-                if kind == DmlKind::Update {
-                    let is_new = if let Some(set) = seen_update_positions.get_mut(path) {
-                        set.insert(pos)
+                let action = if kind == DmlKind::Merge {
+                    read_i32_row(&batch.columns[2], r).ok_or_else(|| {
+                        DataFrameError::internal("MERGE action column returned non-integer value")
+                    })?
+                } else if kind == DmlKind::Update {
+                    2
+                } else {
+                    1
+                };
+                if action == 1 || action == 2 {
+                    let path = borrow_utf8_row(&batch.columns[0], r).ok_or_else(|| {
+                        DataFrameError::internal(format!(
+                            "{op} locator file column returned non-string value"
+                        ))
+                    })?;
+                    let pos = read_i64_row(&batch.columns[1], r).ok_or_else(|| {
+                        DataFrameError::internal(format!(
+                            "{op} locator pos column returned non-integer value"
+                        ))
+                    })?;
+                    let pos = u64::try_from(pos).map_err(|_| {
+                        DataFrameError::internal(format!(
+                            "{op} locator returned negative row position"
+                        ))
+                    })?;
+                    if matches!(kind, DmlKind::Update | DmlKind::Merge) {
+                        let is_new = if let Some(set) = seen_matched_positions.get_mut(path) {
+                            set.insert(pos)
+                        } else {
+                            let mut set = HashSet::new();
+                            set.insert(pos);
+                            seen_matched_positions.insert(path.to_owned(), set);
+                            true
+                        };
+                        if !is_new {
+                            exn::bail!(DataFrameError::invalid_sql(format!(
+                                "{op} matched multiple source rows for the same target row"
+                            )));
+                        }
+                    }
+                    if let Some(vec) = deleted_positions.get_mut(path) {
+                        vec.push(pos);
                     } else {
-                        let mut set = HashSet::new();
-                        set.insert(pos);
-                        seen_update_positions.insert(path.to_owned(), set);
-                        true
-                    };
-                    if !is_new {
-                        exn::bail!(DataFrameError::invalid_sql(
-                            "UPDATE matched multiple source rows for the same target row"
-                        ));
+                        deleted_positions.insert(path.to_owned(), vec![pos]);
                     }
                 }
-                if let Some(vec) = deleted_positions.get_mut(path) {
-                    vec.push(pos);
-                } else {
-                    deleted_positions.insert(path.to_owned(), vec![pos]);
+                match action {
+                    1 => merge_deleted += 1,
+                    2 => {
+                        merge_updated += 1;
+                        staged_indices.push(r as u32);
+                    }
+                    3 => {
+                        merge_inserted += 1;
+                        staged_indices.push(r as u32);
+                    }
+                    other => {
+                        exn::bail!(DataFrameError::internal(format!(
+                            "Unexpected MERGE action tag {other}"
+                        )));
+                    }
                 }
             }
-            if let (Some(meta), Some(schema_arc)) = (&staging_meta, &update_schema_arc) {
+            if let (Some(meta), Some(schema_arc)) = (&staging_meta, &update_schema_arc)
+                && !staged_indices.is_empty()
+            {
                 let data_cols = &batch.columns[data_offset..];
                 for (field, col) in meta.schema().fields.iter().zip(data_cols.iter()) {
-                    if !field.nullable && (0..batch.num_rows).any(|r| col.is_null(r)) {
+                    if !field.nullable && staged_indices.iter().any(|&r| col.is_null(r as usize)) {
                         exn::bail!(DataFrameError::invalid_sql(format!(
                             "Cannot assign NULL to NOT NULL column '{}'",
                             field.name
@@ -807,22 +907,24 @@ impl SessionContext {
                 }
                 let mut cols = Vec::with_capacity(data_cols.len() + 1);
                 cols.extend_from_slice(data_cols);
-                cols.push(batch.columns[2].clone());
+                cols.push(batch.columns[row_id_col_idx].clone());
                 let data_batch = RowVector::new(Arc::clone(schema_arc), cols)
                     .map_err(|e| DataFrameError::internal(e.to_string()))?;
-                update_batches.push(data_batch);
+                let dense_staged = if staged_indices.len() == batch.num_rows {
+                    data_batch
+                } else {
+                    data_batch
+                        .with_selection(SelectivityVector::from_sorted_u32_indices(
+                            batch.num_rows,
+                            &staged_indices,
+                        ))
+                        .compact()
+                };
+                staged_batches.push(dense_staged);
             }
         }
 
-        let Some(base_snapshot_id) = base_snapshot_id else {
-            return Ok(DmlOutcome {
-                output: ddl_status_output(&format!("{past} 0 rows"))?,
-                target,
-                affected_rows: 0,
-                committed: false,
-            });
-        };
-        if deleted_positions.is_empty() {
+        if deleted_positions.is_empty() && staged_batches.is_empty() {
             return Ok(DmlOutcome {
                 output: ddl_status_output(&format!("{past} 0 rows"))?,
                 target,
@@ -830,15 +932,57 @@ impl SessionContext {
                 committed: false,
             });
         }
+        let Some(base_snapshot_id) = base_snapshot_id else {
+            // Empty-table MERGE with pure WHEN NOT MATCHED THEN INSERT rows.
+            let Some(meta) = &staging_meta else {
+                return Ok(DmlOutcome {
+                    output: ddl_status_output(&format!("{past} 0 rows"))?,
+                    target,
+                    affected_rows: 0,
+                    committed: false,
+                });
+            };
+            let staged = stage_dml_batches_with_row_ids(
+                meta,
+                &staged_batches,
+                &target.location,
+                &target.credentials,
+            )
+            .map_err(DataFrameError::from_io)?;
+            let (files, _stage_guard) = staged.into_files_with_guard();
+            let (mut opts, partition_by) = empty_table_write_config.unwrap_or_default();
+            opts.write_origin = self.write_origin.clone();
+            opts.iceberg_expected_snapshot = goose_ir::IcebergSnapshotPrecondition::RequireEmpty;
+            opts.iceberg_catalog = target.catalog_write.clone().map(Box::new);
+            IcebergTableWriter::commit_parquet_files_location_with_options(
+                &target.location,
+                meta.schema(),
+                &partition_by,
+                &files,
+                goose_io::SinkWriteMode::Append,
+                &opts,
+                &target.credentials,
+            )
+            .map_err(DataFrameError::from_io)?;
+            let affected_rows = merge_inserted;
+            return Ok(DmlOutcome {
+                output: ddl_status_output(&format!("{past} {affected_rows} rows"))?,
+                target,
+                affected_rows,
+                committed: true,
+            });
+        };
         let mut req = IcebergDmlRequest::new(base_snapshot_id);
         req.base_spec_id = staging_meta.as_ref().map(DmlStagingMetadata::spec_id);
         req.deleted_positions = deleted_positions;
         req.write_origin = self.write_origin.clone();
 
-        let _stage_guard = if let Some(meta) = &staging_meta {
+        let _stage_guard = if let Some(meta) = &staging_meta
+            && !staged_batches.is_empty()
+        {
             let staged = stage_dml_batches_with_row_ids(
                 meta,
-                &update_batches,
+                &staged_batches,
                 &target.location,
                 &target.credentials,
             )
@@ -865,6 +1009,7 @@ impl SessionContext {
         let affected_rows = match kind {
             DmlKind::Delete => report.deleted_rows,
             DmlKind::Update => report.inserted_rows,
+            DmlKind::Merge => merge_deleted + merge_updated + merge_inserted,
         };
         Ok(DmlOutcome {
             output: ddl_status_output(&format!("{past} {affected_rows} rows"))?,
