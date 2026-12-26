@@ -562,16 +562,8 @@ pub enum TuiStartupMode {
     Prompt,
     /// Auto-preview a single bare data file and open `Modal::Inspector { tab: Results }` on
     /// arrival.
-    #[cfg_attr(
-        not(feature = "test-utils"),
-        expect(dead_code, reason = "wired by UX-2 bare-file ExploreTarget follow-up")
-    )]
     ExploreFile { path: PathBuf, preview_sql: String },
     /// Focus the Catalog sidebar on discovered local data files when launching on a bare directory.
-    #[cfg_attr(
-        not(feature = "test-utils"),
-        expect(dead_code, reason = "wired by UX-2 bare-dir ExploreTarget follow-up")
-    )]
     ExploreDir,
 }
 

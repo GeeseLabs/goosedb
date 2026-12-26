@@ -341,8 +341,7 @@ fn resolve_source_dry_run(
             args.no_header,
         ));
     }
-    let is_remote =
-        goose_io::is_remote_uri(&args.source) || goose_io::is_sample_uri(&args.source);
+    let is_remote = goose_io::is_remote_uri(&args.source) || goose_io::is_sample_uri(&args.source);
     let path = Path::new(&args.source);
     let exists_local = !is_remote && path.exists();
     if is_remote || exists_local || ConvertFormat::from_location(&args.source).is_some() {
@@ -382,8 +381,8 @@ pub(crate) async fn run(args: ConvertArgs) -> exn::Result<(), CliError> {
         ));
     }
 
-    let dst_is_remote = goose_io::is_remote_uri(&args.destination)
-        || goose_io::is_sample_uri(&args.destination);
+    let dst_is_remote =
+        goose_io::is_remote_uri(&args.destination) || goose_io::is_sample_uri(&args.destination);
     if !to_stdout && !dst_is_remote && !args.overwrite && Path::new(&args.destination).exists() {
         exn::bail!(CliError::invalid_arg(format!(
             "Destination '{}' already exists; pass --overwrite to replace it",

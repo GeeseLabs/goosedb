@@ -45,6 +45,7 @@ use self::copy_upload::stage;
 use self::copy_upload::stage_typed_csv_as_parquet;
 pub use self::local::LocalSql;
 use self::workbench::run_interactive_repl;
+use self::workbench::run_interactive_repl_with_startup;
 use crate::cli::ExploreTarget;
 use crate::cli::InputFormatArg;
 use crate::cli::SqlArgs;
@@ -449,6 +450,7 @@ async fn run_sql(
     let mut piped_sql_prefix: Option<Vec<u8>> = None;
     let mut stdin_hint: Option<String> = None;
     let mut warehouse = settings.catalog;
+    let mut tui_startup = crate::tui::TuiStartupMode::Prompt;
 
     if let Some(ExploreTarget::File(ref path)) = args.explore_target
         && script.is_none()
@@ -477,7 +479,19 @@ async fn run_sql(
                 Some(n) => format!("FROM {source_sql} LIMIT {n}"),
                 None => format!("FROM {source_sql}"),
             });
+        } else {
+            let preview_sql = match settings.max_rows {
+                Some(0) => format!("FROM {source_sql}"),
+                Some(n) => format!("FROM {source_sql} LIMIT {n}"),
+                None => format!("FROM {source_sql} LIMIT 100"),
+            };
+            tui_startup = crate::tui::TuiStartupMode::ExploreFile {
+                path: abs,
+                preview_sql,
+            };
         }
+    } else if matches!(args.explore_target, Some(ExploreTarget::Dir(_))) && script.is_none() {
+        tui_startup = crate::tui::TuiStartupMode::ExploreDir;
     } else if let Some(ref sql_text) = script {
         if args.input_format == Some(InputFormatArg::Sql) {
             exn::bail!(CliError::invalid_arg(
@@ -556,6 +570,7 @@ async fn run_sql(
         memory_limit: settings.memory_limit,
         cache: settings.cache,
         mode,
+        tui_startup,
     })
     .await
 }
@@ -647,6 +662,7 @@ struct LocalSqlConfig {
     memory_limit: Option<usize>,
     cache: goose_io::CacheSettings,
     mode: repl::ReplSettings,
+    tui_startup: crate::tui::TuiStartupMode,
 }
 
 async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
@@ -757,16 +773,29 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                 std::cell::RefCell::new(Connection::local(local, cfg.warehouse.as_deref()));
             let mut interrupt = repl::Interrupt::new()?;
             let reader = io::BufReader::new(io::Cursor::new(prefix).chain(io::stdin().lock()));
-            repl::run(reader, io::stdout(), cfg.mode, |text, mode, out| {
-                connection
-                    .borrow_mut()
-                    .execute(text, mode, out, &mut interrupt)
-            })
+            repl::run_with_ai_context(
+                reader,
+                io::stdout(),
+                cfg.mode,
+                || {
+                    let conn = connection.borrow();
+                    (
+                        crate::tui::ai::active_catalog_from_label(&conn.label()),
+                        conn.catalog(),
+                    )
+                },
+                |text, mode, out| {
+                    connection
+                        .borrow_mut()
+                        .execute(text, mode, out, &mut interrupt)
+                },
+            )
         } else {
-            run_interactive_repl(
+            run_interactive_repl_with_startup(
                 Connection::local(local, cfg.warehouse.as_deref()),
                 "local",
                 cfg.mode,
+                cfg.tui_startup,
             )
         }
     })
