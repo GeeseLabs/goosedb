@@ -150,6 +150,10 @@ jobs:
       - uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf
         with:
           tool: cargo-fuzz
+      - name: Generate seed corpora for all 6 fuzz targets
+        env:
+          GOOSE_FUZZ_CORPUS_DIR: ${{ github.workspace }}/fuzz/corpus
+        run: cargo test --locked -p goose-test-utils --test fuzz_smoke write_seed_corpora
       - name: Coverage-guided fuzz short run (all 6 targets)
         shell: bash
         working-directory: fuzz
@@ -157,7 +161,7 @@ jobs:
           set -euo pipefail
           for target in fuzz_variant fuzz_goose_v2 fuzz_wire_codec fuzz_http_parser fuzz_sql_parser fuzz_arrow_ffi; do
             echo "=== Fuzzing $target (30s) ==="
-            cargo +nightly fuzz run "$target" -- -max_total_time=30
+            cargo +nightly fuzz run "$target" "corpus/$target" -- -max_total_time=30
           done
       - name: Upload fuzz crash artifacts
         if: failure()

@@ -20,6 +20,7 @@
 mod allocator;
 mod approx_quantile;
 mod arrow_c_ffi;
+mod binder_and_typed_params;
 mod context;
 mod cooperative_scan;
 mod database;
@@ -30,9 +31,11 @@ mod ffi;
 mod format_spi;
 mod iceberg_cas_sql;
 mod iceberg_diff_sql;
+mod iceberg_lineage_fastpath;
 mod iceberg_metadata_tables;
 mod iceberg_time_travel;
 mod internals;
+mod optimizer_failure_differential;
 pub(crate) mod prelude {
     pub use goose_dataframe::internal::*;
     pub use goose_dataframe::*;

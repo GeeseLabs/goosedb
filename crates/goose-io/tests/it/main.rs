@@ -36,6 +36,7 @@ mod maintain_guard;
 mod object_store_io;
 mod object_tiered_spill;
 mod parquet_and_encoder_scan;
+mod parquet_delete_range_skip;
 mod parquet_hardening;
 mod remote_storage;
 mod scale_components;
