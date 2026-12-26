@@ -151,23 +151,35 @@ pub(super) fn try_build_native_window_column(
     }))
 }
 
+fn delete_span_cardinality(del_set: &roaring::RoaringTreemap, start: u64, len: usize) -> u64 {
+    if len == 0 || del_set.is_empty() {
+        return 0;
+    }
+    match start.checked_add(len as u64) {
+        Some(end) => del_set.range_cardinality(start..end),
+        None => del_set.range_cardinality(start..=u64::MAX),
+    }
+}
+
 pub(super) fn init_delete_active(morsel: &ParquetMorsel) -> ControlFlow<(), Option<Vec<u32>>> {
-    if let Some(del_set) = &morsel.delete_positions
-        && !del_set.is_empty()
-    {
-        let base = morsel.rg_file_row_offset + morsel.start_row_in_rg as u64;
-        if (0..morsel.num_rows).any(|i| del_set.contains(base + i as u64)) {
-            let kept: Vec<u32> = (0..morsel.num_rows)
-                .filter(|&i| !del_set.contains(base + i as u64))
-                .map(|i| i as u32)
-                .collect();
-            if kept.is_empty() {
-                return ControlFlow::Break(());
-            }
-            return ControlFlow::Continue(Some(kept));
+    let Some(del_set) = &morsel.delete_positions else {
+        return ControlFlow::Continue(None);
+    };
+    let base = morsel.rg_file_row_offset + morsel.start_row_in_rg as u64;
+    let deleted = delete_span_cardinality(del_set, base, morsel.num_rows);
+    if deleted == 0 {
+        return ControlFlow::Continue(None);
+    }
+    if deleted == morsel.num_rows as u64 {
+        return ControlFlow::Break(());
+    }
+    let mut kept = Vec::with_capacity(morsel.num_rows.saturating_sub(deleted as usize));
+    for i in 0..morsel.num_rows {
+        if !del_set.contains(base + i as u64) {
+            kept.push(i as u32);
         }
     }
-    ControlFlow::Continue(None)
+    ControlFlow::Continue(Some(kept))
 }
 
 pub(super) fn can_use_native_morsel(
