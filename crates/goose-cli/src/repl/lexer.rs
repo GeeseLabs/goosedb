@@ -237,7 +237,11 @@ pub fn is_complete(mut input: &str) -> bool {
         };
         input = &input[end..];
     }
-    if input.trim().is_empty() || registry::is_meta(input) || ends_with_expanded_terminator(input) {
+    if input.trim().is_empty()
+        || registry::is_meta(input)
+        || crate::tui::ai::is_ai_prompt(input)
+        || ends_with_expanded_terminator(input)
+    {
         return true;
     }
     let mut scanner = SqlScanner::new(input);

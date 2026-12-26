@@ -35,6 +35,26 @@ use crate::workspace;
 
 const CATALOG_CACHE_TTL_NS: u64 = 30_000_000_000;
 
+const READ_ONLY_SQL_VERBS: &[&str] = &[
+    "SELECT",
+    "FROM",
+    "WITH",
+    "VALUES",
+    "PIVOT",
+    "UNPIVOT",
+    "SHOW",
+    "DESCRIBE",
+    "DESC",
+    "EXPLAIN",
+    "SUMMARIZE",
+];
+
+pub(crate) fn is_read_only_sql_verb(word: &str) -> bool {
+    READ_ONLY_SQL_VERBS
+        .iter()
+        .any(|verb| word.eq_ignore_ascii_case(verb))
+}
+
 pub struct LocalSql {
     posture: WorkspacePosture,
     pub session: Session,
@@ -142,11 +162,7 @@ impl LocalSql {
         let (batches, profile) = stream
             .collect_with_profile()
             .map_err(CliError::from_dataframe)?;
-        if !["select", "show", "describe", "explain"]
-            .iter()
-            .any(|word| first_word.eq_ignore_ascii_case(word))
-            || profile.sink_summary.is_some()
-        {
+        if !is_read_only_sql_verb(first_word) || profile.sink_summary.is_some() {
             self.invalidate_catalog();
         }
         let wall_ms = clock.monotonic_ns().saturating_sub(started_ns) as f64 / 1e6;
