@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -41,6 +43,8 @@ use goose_vector::RowVector;
 use super::ScenarioError;
 use super::ensure;
 use super::fold;
+use crate::ResultPolicy;
+use crate::comparison::compare_rows;
 use crate::fixtures::plan_is_ordered;
 use crate::fixtures::row_batch;
 use crate::sql_fixture::SqlFixture;
@@ -57,6 +61,8 @@ pub enum Scenario {
     Morsels,
     /// SQL scans, aggregates and joins through the real pipeline scheduler.
     Sql,
+    /// Mutations of a temporary table checked against a keyed reference model.
+    StatefulSql,
     /// Reservations and SQL under injected memory pressure and cancellation.
     MemoryPressure,
     /// A day of timers and query deadlines in virtual time.
@@ -64,12 +70,19 @@ pub enum Scenario {
 }
 
 impl Scenario {
-    pub const ALL: [Self; 4] = [Self::Morsels, Self::Sql, Self::MemoryPressure, Self::Timers];
+    pub const ALL: [Self; 5] = [
+        Self::Morsels,
+        Self::Sql,
+        Self::StatefulSql,
+        Self::MemoryPressure,
+        Self::Timers,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Morsels => "morsels",
             Self::Sql => "sql",
+            Self::StatefulSql => "stateful_sql",
             Self::MemoryPressure => "memory_pressure",
             Self::Timers => "timers",
         }
@@ -93,6 +106,7 @@ impl Scenario {
         match self {
             Self::Morsels => morsels(runtime),
             Self::Sql => sql(runtime),
+            Self::StatefulSql => stateful_sql(runtime),
             Self::MemoryPressure => memory_pressure(runtime),
             Self::Timers => timers(runtime),
         }
@@ -178,17 +192,20 @@ fn fact_table(rows: &[(i64, Option<i64>)]) -> (Schema, Vec<RowVector>) {
     (schema, batches)
 }
 
+fn dimension_rows() -> impl Iterator<Item = (i64, String)> {
+    (0..13)
+        .filter(|k| k % 2 == 0)
+        .map(|k| (k, format!("n{k:02}")))
+}
+
 fn dimension_table() -> (Schema, Vec<RowVector>) {
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("name", DataType::Utf8, false),
     ]);
-    let keys: Vec<i64> = (0..13).filter(|k| k % 2 == 0).collect();
-    let k: Vec<_> = keys.iter().map(|k| ScalarValue::Int64(*k)).collect();
-    let name: Vec<_> = keys
-        .iter()
-        .map(|k| ScalarValue::Utf8(format!("n{k:02}")))
-        .collect();
+    let (k, name) = dimension_rows()
+        .map(|(k, name)| (ScalarValue::Int64(k), ScalarValue::Utf8(name)))
+        .unzip();
     let batch = row_batch(&schema, &[k, name]);
     (schema, vec![batch])
 }
@@ -380,39 +397,66 @@ const SQL_QUERIES: [&str; 4] = [
     "SELECT d.name, COUNT(*), SUM(t.v) FROM t JOIN d ON t.k = d.k WHERE t.v > 0 GROUP BY d.name",
 ];
 
-fn sql(runtime: &Arc<SimRuntime>) -> Result<u64, ScenarioError> {
-    let rows = workload(runtime, 1_200);
-    let key_counts = expected_key_counts(&rows);
+fn nullable_int(v: Option<i64>) -> ScalarValue {
+    v.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64)
+}
+
+fn expected_sql(rows: &[(i64, Option<i64>)]) -> [Vec<Vec<ScalarValue>>; SQL_QUERIES.len()] {
     let values = || rows.iter().filter_map(|(_, v)| *v);
-    let totals = [
+    let totals = vec![vec![
         ScalarValue::Int64(rows.len() as i64),
         ScalarValue::Int64(values().count() as i64),
-        values()
-            .min()
-            .map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64),
-        values()
-            .max()
-            .map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64),
-    ];
+        nullable_int(values().reduce(|a, b| a + b)),
+        nullable_int(values().min()),
+        nullable_int(values().max()),
+    ]];
+
+    let mut groups = BTreeMap::<i64, Vec<i64>>::new();
+    for &(k, v) in rows {
+        // All-null groups still produce a row, with a NULL sum and zero distinct values.
+        groups.entry(k).or_default().extend(v);
+    }
+    let grouped = groups
+        .iter()
+        .map(|(&k, values)| {
+            let distinct = values.iter().collect::<BTreeSet<_>>();
+            vec![
+                ScalarValue::Int64(k),
+                nullable_int(values.iter().copied().reduce(|a, b| a + b)),
+                ScalarValue::Int64(distinct.len() as i64),
+            ]
+        })
+        .collect();
+    let joined = dimension_rows()
+        .filter_map(|(k, name)| {
+            let positive = groups.get(&k)?.iter().copied().filter(|&v| v > 0);
+            let sum = positive.clone().reduce(|a, b| a + b)?;
+            Some(vec![
+                ScalarValue::Utf8(name),
+                ScalarValue::Int64(positive.count() as i64),
+                ScalarValue::Int64(sum),
+            ])
+        })
+        .collect();
+    [totals, expected_key_counts(rows), grouped, joined]
+}
+
+fn sql(runtime: &Arc<SimRuntime>) -> Result<u64, ScenarioError> {
+    let rows = workload(runtime, 1_200);
+    let expected = expected_sql(&rows);
     let mut reference: Vec<Option<QueryResult>> = SQL_QUERIES.iter().map(|_| None).collect();
     for drivers in DRIVER_COUNTS {
         let ctx = session(drivers, &rows, None);
         for (index, sql) in SQL_QUERIES.iter().enumerate() {
             let result = query(&ctx, sql)?;
-            match index {
-                // `COUNT(*), COUNT(v)` then `MIN(v), MAX(v)`, around `SUM(v)`.
-                0 => ensure(
-                    result.rows.len() == 1
-                        && result.rows[0].len() == 5
-                        && result.rows[0][..2] == totals[..2]
-                        && result.rows[0][3..] == totals[2..],
-                    || format!("{drivers} drivers returned {:?} for {sql}", result.rows),
-                )?,
-                1 => ensure(result.rows == key_counts, || {
-                    format!("{drivers} drivers grouped {:?} for {sql}", result.rows)
-                })?,
-                _ => {}
-            }
+            let policy = if index == 1 {
+                ResultPolicy::ordered()
+            } else {
+                ResultPolicy::unordered()
+            };
+            compare_rows(&expected[index], &result.rows, &policy).map_err(|err| {
+                ScenarioError::Invariant(format!("{drivers} drivers for {sql}: {err}"))
+            })?;
             match &reference[index] {
                 None => reference[index] = Some(result),
                 Some(expected) => ensure(expected.digest() == result.digest(), || {
@@ -428,6 +472,52 @@ fn sql(runtime: &Arc<SimRuntime>) -> Result<u64, ScenarioError> {
         .iter()
         .flatten()
         .fold(0, |digest, result| fold(digest, result.digest())))
+}
+
+fn stateful_sql(runtime: &Arc<SimRuntime>) -> Result<u64, ScenarioError> {
+    let rows: Vec<_> = workload(runtime, 256)
+        .into_iter()
+        .enumerate()
+        .map(|(id, (_, v))| (id as i64, v))
+        .collect();
+    let cutoff = 1 + runtime.below(EntropyDomain::Workload, 128) as i64;
+    let delta = 1 + runtime.below(EntropyDomain::Workload, 100) as i64;
+    let snapshot = |model: &BTreeMap<i64, Option<i64>>| {
+        model
+            .iter()
+            .map(|(&k, &v)| vec![ScalarValue::Int64(k), nullable_int(v)])
+            .collect::<Vec<_>>()
+    };
+    let mut model = BTreeMap::from_iter(rows.iter().copied());
+    let initial = snapshot(&model);
+    model.retain(|&k, _| k >= cutoff);
+    for v in model.values_mut().flatten() {
+        *v += delta;
+    }
+    // Row-level DELETE and UPDATE require Iceberg. Rewrite the temporary table
+    // from its previous contents to exercise both effects in memory.
+    let create =
+        "CREATE TEMP TABLE edits (k BIGINT, v BIGINT); INSERT INTO edits SELECT k, v FROM t";
+    let rewrite =
+        format!("INSERT OVERWRITE edits SELECT k, v + {delta} FROM edits WHERE k >= {cutoff}");
+    let steps = [(create, initial), (rewrite.as_str(), snapshot(&model))];
+    let mut digest = 0;
+    for drivers in DRIVER_COUNTS {
+        let mut ctx = session(drivers, &rows, None);
+        for (sql, expected) in &steps {
+            ctx.execute_etl_sql(sql)
+                .map_err(|err| ScenarioError::Query {
+                    code: err.code,
+                    message: format!("{drivers} drivers for {sql}: {err}"),
+                })?;
+            let result = query(&ctx, "SELECT k, v FROM edits ORDER BY k")?;
+            compare_rows(expected, &result.rows, &ResultPolicy::ordered()).map_err(|err| {
+                ScenarioError::Invariant(format!("{drivers} drivers after {sql}: {err}"))
+            })?;
+            digest = fold(digest, result.digest());
+        }
+    }
+    Ok(digest)
 }
 
 /// How the drivers of one `hold_memory` scope ended, and what a cancellation found
@@ -493,7 +583,8 @@ fn hold_memory(
                 return QuantumStep::Done;
             }
             for step in steps..32 {
-                if reservation.try_grow(1 << 12).is_err() {
+                if let Err(err) = reservation.try_grow(1 << 12) {
+                    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded, "{err}");
                     held.refused.fetch_add(1, Ordering::AcqRel);
                     release(&reservation);
                     return QuantumStep::Done;
