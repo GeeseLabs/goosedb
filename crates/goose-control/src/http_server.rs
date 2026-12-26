@@ -1388,24 +1388,18 @@ async fn route_authorized_request(
                     Ok(v) => v,
                     Err(resp) => return resp,
                 };
-                match control.cluster.heartbeat_with_cache_and_memory(
-                    &parsed.worker_id,
-                    Some(parsed.generation),
-                    parsed.active_tasks,
-                    parsed.cpu_cores,
-                    parsed.cache,
-                    parsed.memory_budget_bytes,
-                ) {
-                    Ok(entry) => {
-                        if let Some(reservoir) = parsed.shuffle_reservoir {
-                            control.cluster.set_worker_shuffle_reservoir(
-                                &parsed.worker_id,
-                                entry.generation,
-                                reservoir,
-                            );
-                        }
-                        HttpOut::json(200, &entry)
-                    }
+                match control
+                    .cluster
+                    .record_heartbeat(crate::cluster::WorkerHeartbeat {
+                        worker_id: &parsed.worker_id,
+                        generation: Some(parsed.generation),
+                        active_tasks: parsed.active_tasks,
+                        cpu_cores: parsed.cpu_cores,
+                        cache: parsed.cache,
+                        memory_budget_bytes: parsed.memory_budget_bytes,
+                        shuffle_reservoir: parsed.shuffle_reservoir,
+                    }) {
+                    Ok(entry) => HttpOut::json(200, &entry),
                     Err(e) => HttpOut::error(&e),
                 }
             }
@@ -1434,10 +1428,14 @@ async fn route_authorized_request(
                     };
                     if let (Some(generation), Some(active)) =
                         (request.generation, request.active_tasks)
-                        && let Err(e) =
-                            control
-                                .cluster
-                                .heartbeat_generation(id, Some(generation), active, None)
+                        && let Err(e) = control.cluster.record_heartbeat(
+                            crate::cluster::WorkerHeartbeat::basic(
+                                id,
+                                Some(generation),
+                                active,
+                                None,
+                            ),
+                        )
                     {
                         return HttpOut::error(&e);
                     }

@@ -644,10 +644,12 @@ fn memory_aware_admission_queues_heavy_queries_and_prevents_oversubscription() {
                     .acquire_with_demand(
                         &cluster_ref,
                         &format!("heavy_{idx}"),
-                        2,
-                        120 * MIB,
-                        &[],
-                        120 * MIB,
+                        goose_control::pool::PoolAcquireRequest {
+                            need: 2,
+                            bytes: 120 * MIB,
+                            affinity_keys: &[],
+                            estimated_memory_bytes: 120 * MIB,
+                        },
                         None,
                         |state| {
                             if state == JobState::Queued {
@@ -1252,10 +1254,12 @@ fn partial_grant_recalculates_memory_to_fixed_point_and_queues_on_worker_budget(
         .acquire_with_demand(
             &cluster,
             "hold_w2",
-            1,
-            10 * MIB,
-            &[],
-            45 * MIB,
+            goose_control::pool::PoolAcquireRequest {
+                need: 1,
+                bytes: 10 * MIB,
+                affinity_keys: &[],
+                estimated_memory_bytes: 45 * MIB,
+            },
             None,
             |_| Ok(()),
         )
@@ -1271,10 +1275,12 @@ fn partial_grant_recalculates_memory_to_fixed_point_and_queues_on_worker_budget(
         .acquire_with_demand(
             &cluster,
             "partial_q",
-            4,
-            180 * MIB,
-            &[],
-            180 * MIB,
+            goose_control::pool::PoolAcquireRequest {
+                need: 4,
+                bytes: 180 * MIB,
+                affinity_keys: &[],
+                estimated_memory_bytes: 180 * MIB,
+            },
             None,
             |_| Ok(()),
         )
@@ -1307,10 +1313,12 @@ fn partial_grant_recalculates_memory_to_fixed_point_and_queues_on_worker_budget(
         .acquire_with_demand(
             &cluster2,
             "m_active",
-            1,
-            100 * MIB,
-            &[],
-            80 * MIB,
+            goose_control::pool::PoolAcquireRequest {
+                need: 1,
+                bytes: 100 * MIB,
+                affinity_keys: &[],
+                estimated_memory_bytes: 80 * MIB,
+            },
             None,
             |_| Ok(()),
         )
@@ -1327,10 +1335,12 @@ fn partial_grant_recalculates_memory_to_fixed_point_and_queues_on_worker_budget(
             .acquire_with_demand(
                 &cluster2_bg,
                 "m_pending",
-                1,
-                100 * MIB,
-                &[],
-                80 * MIB,
+                goose_control::pool::PoolAcquireRequest {
+                    need: 1,
+                    bytes: 100 * MIB,
+                    affinity_keys: &[],
+                    estimated_memory_bytes: 80 * MIB,
+                },
                 None,
                 |_| Ok(()),
             )

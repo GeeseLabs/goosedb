@@ -1221,3 +1221,176 @@ mod simulated_ids {
         );
     }
 }
+
+#[test]
+fn cancel_all_marks_reserved_job_cancelled_and_rejects_preflight_and_wakes_sync_waiters() {
+    // 1. Reserved job cancelled via cancel_all transitions to Cancelled (never Failed/Internal).
+    let control = ControlPlane::new(Default::default());
+    let req = JobRequest::sql("SELECT 1");
+    let (record, reservation) = control
+        .jobs
+        .reserve_for_test(&control, &req, |_| Ok(()))
+        .unwrap();
+    let (guard, ()) = reservation.unwrap();
+    control.jobs.cancel_all();
+    let err = control
+        .jobs
+        .run_for_test(&control, &record.job_id, req, None, false)
+        .unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::Cancelled);
+    drop(guard);
+    let finished = control.jobs.store.get(&record.job_id).unwrap();
+    assert_eq!(finished.state, JobState::Cancelled);
+    assert_eq!(finished.error_code.as_deref(), Some("cancelled"));
+
+    // 2. cancel_all during preflight stops reserve() from publishing the job.
+    let req2 = JobRequest::sql("SELECT 2");
+    let err = control
+        .jobs
+        .reserve_for_test(&control, &req2, |_| {
+            control.jobs.cancel_all();
+            Ok(())
+        })
+        .err()
+        .expect("preflight cancellation must fail reservation");
+    assert_eq!(err.code, goose_ir::ErrorCode::Cancelled);
+    assert_eq!(control.jobs.active_job_count(), 0);
+
+    // 3. cancel_all wakes a sync execute() blocked on exec_pool without waiting for slot release.
+    let dir = tempfile::tempdir().unwrap();
+    let control = ControlPlane::new(goose_control::ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(64)),
+        JobOptions {
+            max_concurrent_jobs: Some(1),
+            max_queued_jobs: Some(4),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    control
+        .execute_sql(
+            &format!(
+                "CREATE TABLE blocker (id BIGINT) USING ICEBERG LOCATION '{}'",
+                dir.path().join("blocker").display()
+            ),
+            None,
+        )
+        .unwrap();
+
+    struct HoldOnce {
+        held: AtomicBool,
+        entered: Arc<std::sync::Barrier>,
+        release: Arc<std::sync::Barrier>,
+    }
+    impl goose_control::TableAuthorizer for HoldOnce {
+        fn authorize(
+            &self,
+            _principal: &goose_io::auth::Principal,
+            _access: goose_control::TableAccess,
+            resource: &goose_control::TableResource<'_>,
+        ) -> exn::Result<(), ControlError> {
+            if resource.table_name == "blocker" && !self.held.swap(true, Ordering::AcqRel) {
+                self.entered.wait();
+                self.release.wait();
+            }
+            Ok(())
+        }
+    }
+
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let held_control = control.clone().with_table_authorizer(Arc::new(HoldOnce {
+        held: AtomicBool::new(false),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    }));
+
+    let t1 = {
+        let c = held_control.clone();
+        std::thread::spawn(move || c.jobs.execute(&c, "SELECT id FROM blocker", None))
+    };
+    entered.wait();
+
+    let t2 = {
+        let c = control.clone();
+        std::thread::spawn(move || c.jobs.execute(&c, "SELECT 1", None))
+    };
+    while control.jobs.queued_job_count() == 0 {
+        std::thread::yield_now();
+    }
+    control.jobs.cancel_all();
+    // t2 MUST wake and exit BEFORE release.wait() unblocks t1.
+    let waiter_err = t2.join().unwrap().unwrap_err();
+    assert_eq!(waiter_err.code, goose_ir::ErrorCode::Cancelled);
+    release.wait();
+    let _ = t1.join().unwrap();
+}
+
+#[test]
+fn multi_statement_script_preserves_prelude_committed_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = ControlPlane::new(goose_control::ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    });
+    control
+        .execute_sql(
+            &format!(
+                "CREATE TABLE t (id BIGINT) USING ICEBERG LOCATION '{}'",
+                dir.path().join("t").display()
+            ),
+            None,
+        )
+        .unwrap();
+    let resp = control
+        .jobs
+        .execute(
+            &control,
+            "INSERT INTO t VALUES (1); SELECT id FROM t",
+            Some(10),
+        )
+        .unwrap();
+    assert!(resp.committed_for_test());
+    assert_eq!(resp.rows.len(), 1);
+}
+
+#[test]
+fn script_dry_run_honors_use_statement_across_subsequent_statements() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = ControlPlane::new(goose_control::ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    });
+    let workspace = format!(
+        "[catalogs.lake]\ntype = \"iceberg\"\nuri = \"{}\"\nread_only = false\n",
+        dir.path().display()
+    );
+    control
+        .reload_workspace(None, Some(&crate::common::workspace(&workspace)))
+        .unwrap();
+    let control = control.session_overlay();
+    control
+        .execute_sql("CREATE SCHEMA lake.analytics", None)
+        .unwrap();
+    control
+        .execute_sql(
+            "CREATE TABLE lake.analytics.orders (id BIGINT) USING ICEBERG",
+            None,
+        )
+        .unwrap();
+
+    // Without executing ContextStatement::Use during check_job_script, `SELECT id FROM
+    // analytics.orders` fails to resolve against the default `memory` catalog.
+    let read_only = control
+        .jobs
+        .dry_run_read_only_for_test(
+            &control,
+            JobRequest::sql("USE lake; SELECT id FROM analytics.orders"),
+        )
+        .unwrap();
+    assert!(read_only);
+}

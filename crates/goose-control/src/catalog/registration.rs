@@ -12,7 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::path::Path;
+
+use goose_io::ParquetTableSource;
+use goose_io::discover_parquet_files;
+use goose_io::iceberg::metadata::is_iceberg_table_dir;
+use goose_ir::Schema;
 use goose_sql::SinkTableTarget;
+use goose_vector::RowVector;
 
 use super::*;
 use crate::catalog_refresh::metadata_stamp;

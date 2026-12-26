@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use goose_io::StreamingParquetWriter;
 use goose_io::TableSource;
+use parking_lot::Mutex;
 
 use super::*;
 
@@ -62,52 +66,8 @@ impl Uploads {
     pub fn new(scratch_dir: Option<&Path>) -> exn::Result<Self, ControlError> {
         let mut uploads = Self::default();
         if let Some(root) = scratch_dir {
-            if root.as_os_str().is_empty() {
-                exn::bail!(ControlError::invalid_sql(
-                    "scratch directory must not be empty"
-                ));
-            }
-            let path = std::path::absolute(root.join("uploads")).map_err(|e| {
-                ControlError::internal(format!("Cannot resolve scratch directory: {e}"))
-            })?;
-            let io = |e: std::io::Error| {
-                ControlError::internal(format!("Cannot initialize scratch uploads: {e}"))
-            };
-            if path.symlink_metadata().is_ok_and(|meta| !meta.is_dir()) {
-                exn::bail!(ControlError::invalid_sql(
-                    "Scratch uploads must be a directory"
-                ));
-            }
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(&path).map_err(io)?;
-            let lock = goose_io::sink::open_lock_file(&path.join(".owner.lock")).map_err(io)?;
-            lock.try_lock().map_err(|e| {
-                ControlError::internal(format!("Cannot acquire scratch uploads directory: {e}"))
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                    .map_err(io)?;
-            }
-            for entry in std::fs::read_dir(&path).map_err(io)? {
-                let entry = entry.map_err(io)?;
-                if entry.file_name() == ".owner.lock" {
-                    continue;
-                }
-                if entry.file_type().map_err(io)?.is_dir() {
-                    std::fs::remove_dir_all(entry.path()).map_err(io)?;
-                } else {
-                    std::fs::remove_file(entry.path()).map_err(io)?;
-                }
-            }
-            uploads.directory_lock = Some(Arc::new(lock));
+            let (path, lock) = super::scratch::prepare_owned_scratch_dir(root, "uploads")?;
+            uploads.directory_lock = Some(lock);
             uploads.directory = Some(path);
         }
         Ok(uploads)

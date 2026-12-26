@@ -161,6 +161,7 @@ pub(crate) enum Encoder<W: Write> {
     Text {
         out: std::io::BufWriter<W>,
         format: Format,
+        json_wrapped: bool,
         delimiter: u8,
         keys: Vec<String>,
         first: bool,
@@ -181,7 +182,7 @@ impl<W: Write> Encoder<W> {
         }
         let mut out = std::io::BufWriter::with_capacity(32768, writer);
         let delimiter = if format == Format::Tsv { b'\t' } else { b',' };
-        if let Some(w) = window.filter(|_| format == Format::Json) {
+        let json_wrapped = if let Some(w) = window.filter(|_| format == Format::Json) {
             write!(
                 out,
                 "{{\"chunk_index\":{},\"chunk_count\":{},\"row_count\":{}",
@@ -205,7 +206,13 @@ impl<W: Write> Encoder<W> {
                     .map_err(io_error)?;
             }
             out.write_all(b",\"rows\":[").map_err(io_error)?;
-        }
+            true
+        } else {
+            if format == Format::Json {
+                out.write_all(b"[").map_err(io_error)?;
+            }
+            false
+        };
         if matches!(format, Format::Csv | Format::Tsv) {
             delimited(
                 &mut out,
@@ -222,6 +229,7 @@ impl<W: Write> Encoder<W> {
         Ok(Self::Text {
             out,
             format,
+            json_wrapped,
             delimiter,
             keys,
             first: true,
@@ -235,6 +243,7 @@ impl<W: Write> Encoder<W> {
             delimiter,
             keys,
             first,
+            ..
         } = self
         else {
             if let Self::Arrow(ipc) = self {
@@ -292,13 +301,32 @@ impl<W: Write> Encoder<W> {
         match self {
             Self::Arrow(ipc) => ipc.finish()?.flush().map_err(io_error),
             Self::Text {
-                mut out, format, ..
+                mut out,
+                format,
+                json_wrapped,
+                ..
             } => {
                 if format == Format::Json {
-                    out.write_all(b"]}").map_err(io_error)?;
+                    out.write_all(if json_wrapped { b"]}" } else { b"]" })
+                        .map_err(io_error)?;
                 }
                 out.flush().map_err(io_error)
             }
         }
     }
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn encode_json_unwrapped_for_test(
+    schema: &goose_ir::Schema,
+    batches: &[goose_vector::RowVector],
+) -> Result<Vec<u8>, PageError> {
+    let mut out = Vec::new();
+    let mut encoder = Encoder::new(&mut out, schema, Format::Json, None)?;
+    for batch in batches {
+        encoder.push(batch)?;
+    }
+    encoder.finish()?;
+    Ok(out)
 }

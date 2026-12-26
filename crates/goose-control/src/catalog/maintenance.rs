@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_io::ParquetTableSource;
+use goose_io::iceberg::metadata::IcebergTableMetadata;
+
 use super::*;
 
 #[derive(Default)]
