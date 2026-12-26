@@ -38,6 +38,7 @@ use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TenantTag;
+#[cfg(feature = "test-utils")]
 use goose_sql::SqlBinder;
 use goose_sql::SqlStatement;
 use goose_vector::RowVector;

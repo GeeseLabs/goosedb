@@ -213,7 +213,7 @@ fn push_not(inner: &mut Expr) -> Option<Expr> {
     Some(inner.take())
 }
 
-pub(super) fn fold_expr(
+pub(crate) fn fold_expr(
     expr: Expr,
     schema: &goose_ir::Schema,
 ) -> Result<Transformed<Expr>, goose_ir::IrError> {

@@ -419,3 +419,139 @@ fn semi_and_anti_joins_evaluate_subqueries_in_on() {
         assert_eq!(query(&mut ctx, &sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn multi_table_null_join_guard_respects_empty_and_unknown_semantics() {
+    let register = |ctx: &mut SessionContext, name: &str, cols: &[(&str, Vec<Option<i64>>)]| {
+        let fields: Vec<Field> = cols
+            .iter()
+            .map(|(c, _)| Field::new(*c, DataType::Int64, true))
+            .collect();
+        let schema = Schema::new(fields);
+        let len = cols.first().map_or(0, |(_, v)| v.len());
+        let batches = if len == 0 {
+            vec![]
+        } else {
+            let values: Vec<Vec<ScalarValue>> = cols
+                .iter()
+                .map(|(_, vals)| {
+                    vals.iter()
+                        .map(|v| v.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64))
+                        .collect()
+                })
+                .collect();
+            let slices: Vec<_> = values.iter().map(Vec::as_slice).collect();
+            vec![rows::rows_from_columns(&schema, &slices)]
+        };
+        ctx.register_memory(name, schema, batches);
+    };
+
+    let mut ctx = SessionContext::new();
+    register(&mut ctx, "t_null", &[("k", vec![None])]);
+    register(&mut ctx, "t_empty", &[("k", vec![])]);
+    register(&mut ctx, "t_one", &[("k", vec![Some(1)])]);
+    register(&mut ctx, "t_two", &[("k", vec![Some(2)])]);
+    register(&mut ctx, "t_dup", &[("k", vec![Some(1), Some(2)])]);
+    register(
+        &mut ctx,
+        "p_1_null",
+        &[("k1", vec![Some(1)]), ("k2", vec![None])],
+    );
+    register(
+        &mut ctx,
+        "p_2_null",
+        &[("k1", vec![Some(2)]), ("k2", vec![None])],
+    );
+    register(
+        &mut ctx,
+        "p_1_99",
+        &[("k1", vec![Some(1)]), ("k2", vec![Some(99)])],
+    );
+    register(
+        &mut ctx,
+        "p_null_null",
+        &[("k1", vec![None]), ("k2", vec![None])],
+    );
+    register(&mut ctx, "p_empty", &[("k1", vec![]), ("k2", vec![])]);
+
+    let mut run = |sql: &str, expect_err: bool| {
+        let bound = ctx.query_logical_plan(sql).unwrap();
+        let plan = ctx.optimize_logical(&bound).unwrap().display_tree();
+        assert!(
+            !plan.contains("Join (Cross)"),
+            "expected non-Cross guard plan for {sql}:\n{plan}"
+        );
+        let res = ctx.execute_etl_sql(sql);
+        assert_eq!(res.is_err(), expect_err, "{sql}: {res:?}\nplan:\n{plan}");
+    };
+
+    // 1. Left has NULL + right empty => 0 outer tuples => must NOT error.
+    run(
+        "SELECT l.k FROM t_null l, t_empty r
+         WHERE l.k = r.k AND l.k = (SELECT k FROM t_dup)",
+        false,
+    );
+    // 2. Left has NULL + right non-empty => UNKNOWN row => MUST error.
+    run(
+        "SELECT l.k FROM t_null l, t_two r
+         WHERE l.k = r.k AND l.k = (SELECT k FROM t_dup)",
+        true,
+    );
+    // 3. Left non-null + right non-null non-matching => FALSE => must NOT error.
+    run(
+        "SELECT l.k FROM t_one l, t_two r
+         WHERE l.k = r.k AND l.k = (SELECT k FROM t_dup)",
+        false,
+    );
+    // 4. Left has NULL + right has false single-table predicate => FALSE => must NOT error.
+    run(
+        "SELECT l.k FROM t_null l, t_two r
+         WHERE l.k = r.k AND r.k = 99 AND l.k = (SELECT k FROM t_dup)",
+        false,
+    );
+    // 5. 3-table chain: a(1) = b(2) is FALSE, b(2) = c(NULL) is UNKNOWN => FALSE => must NOT error.
+    run(
+        "SELECT a.k FROM t_one a, t_two b, t_null c
+         WHERE a.k = b.k AND b.k = c.k AND a.k = (SELECT k FROM t_dup)",
+        false,
+    );
+    // 6. 3-table chain: a(1) = b(1) is TRUE, b(1) = c(NULL) is UNKNOWN => UNKNOWN => MUST error.
+    run(
+        "SELECT a.k FROM t_one a, t_one b, t_null c
+         WHERE a.k = b.k AND b.k = c.k AND a.k = (SELECT k FROM t_dup)",
+        true,
+    );
+    // 7. 2-key join: (1, NULL) vs (2, NULL) => FALSE => must NOT error; (1, NULL) vs (1, 99) =>
+    //    UNKNOWN => MUST error.
+    run(
+        "SELECT a.k1 FROM p_1_null a, p_2_null b
+         WHERE a.k1 = b.k1 AND a.k2 = b.k2 AND a.k1 = (SELECT k FROM t_dup)",
+        false,
+    );
+    run(
+        "SELECT a.k1 FROM p_1_null a, p_1_99 b
+         WHERE a.k1 = b.k1 AND a.k2 = b.k2 AND a.k1 = (SELECT k FROM t_dup)",
+        true,
+    );
+    run(
+        "SELECT a.k1 FROM p_null_null a, p_empty b
+         WHERE a.k1 = b.k1 AND a.k2 = b.k2 AND a.k1 = (SELECT k FROM t_dup)",
+        false,
+    );
+    run(
+        "SELECT a.k1 FROM p_null_null a, p_1_99 b
+         WHERE a.k1 = b.k1 AND a.k2 = b.k2 AND a.k1 = (SELECT k FROM t_dup)",
+        true,
+    );
+    // 8. IN subquery containing a fallible scalar subquery (DS58 pattern).
+    run(
+        "SELECT l.k FROM t_null l, t_empty r
+         WHERE l.k = r.k AND l.k IN (SELECT k FROM t_one WHERE k = (SELECT k FROM t_dup))",
+        false,
+    );
+    run(
+        "SELECT l.k FROM t_null l, t_two r
+         WHERE l.k = r.k AND l.k IN (SELECT k FROM t_one WHERE k = (SELECT k FROM t_dup))",
+        true,
+    );
+}

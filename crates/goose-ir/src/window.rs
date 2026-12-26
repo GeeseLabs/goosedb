@@ -631,7 +631,7 @@ impl<O: std::fmt::Display> std::fmt::Display for FrameBound<O> {
 }
 impl std::fmt::Display for WindowExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.fmt_with_labels(f, &CteLabels::raw())
+        self.fmt_with_labels(f, &CteLabels::default())
     }
 }
 

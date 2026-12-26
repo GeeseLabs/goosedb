@@ -592,8 +592,26 @@ impl AggFunc {
     /// The caller checks argument, filter and ordering expressions separately.
     pub fn accumulation_is_infallible(self, output: &DataType, input: Option<DataType>) -> bool {
         match self {
-            Self::Count | Self::Min | Self::Max => true,
-            Self::Sum => *output == DataType::Float64,
+            Self::Count
+            | Self::Min
+            | Self::Max
+            | Self::AnyValue
+            | Self::BoolAnd
+            | Self::BoolOr
+            | Self::ArgMax
+            | Self::ArgMin
+            | Self::ArrayAgg
+            | Self::BitAndAgg
+            | Self::BitOrAgg
+            | Self::BitXorAgg => true,
+            Self::Sum => {
+                *output == DataType::Float64
+                    || matches!(
+                        (input, output),
+                        (Some(DataType::Decimal(p, in_s)), DataType::Decimal(38, out_s))
+                            if p <= 18 && in_s == *out_s
+                    )
+            }
             Self::Avg | Self::StddevSamp => matches!(
                 input,
                 Some(DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64)

@@ -196,9 +196,9 @@ fn optimization_toggle_and_fast_path_differential_matrix() {
 
     let local_1 = register_all(ExecutionConfig::default().with_num_drivers(1), &tables);
     let local_4 = register_all(ExecutionConfig::default().with_num_drivers(4), &tables);
-    let mut spill_cfg = ExecutionConfig::default().with_num_drivers(4);
-    spill_cfg.memory_limit_bytes = Some(384 << 10);
-    spill_cfg.batch_size = 512;
+    let mut spill_cfg = ExecutionConfig::default().with_num_drivers(2);
+    spill_cfg.memory_limit_bytes = Some(128 << 10);
+    spill_cfg.batch_size = 256;
     let local_tight = register_all(spill_cfg, &tables).with_spill_dir(dir.join("spill"));
 
     let mut no_aqe_cfg = ExecutionConfig::default().with_num_drivers(4);
