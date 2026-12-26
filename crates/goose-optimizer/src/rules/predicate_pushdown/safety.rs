@@ -127,6 +127,53 @@ pub(crate) fn predicate_bytes(predicate: &Expr) -> usize {
     bytes
 }
 
+type ExprReplacement<'a, 'b> = dyn Fn(&Expr) -> Option<&'a Expr> + 'b;
+
+/// Charges AST node complexity and serialized byte size for `e`.
+/// Plain literal elements inside `Expr::InList` compile to an O(1) hash set (`CompiledInSet`),
+/// so they contribute O(1) node complexity (just the `InList` node + `expr`) while still
+/// charging their full byte payload against `max_bytes`.
+#[stacksafe::stacksafe]
+fn charge_expr<'a, 'b>(
+    e: &Expr,
+    replacement: Option<&'b ExprReplacement<'a, 'b>>,
+    nodes: &mut usize,
+    bytes: &mut usize,
+    max_nodes: usize,
+    max_bytes: usize,
+) -> bool {
+    if let Some(replace) = replacement
+        && matches!(e, Expr::Column { .. })
+    {
+        let Some(expr) = replace(e) else {
+            return true;
+        };
+        return charge_expr(expr, None, nodes, bytes, max_nodes, max_bytes);
+    }
+    *nodes += 1;
+    *bytes = bytes.saturating_add(node_bytes(e));
+    if *nodes > max_nodes || *bytes > max_bytes {
+        return true;
+    }
+    if let Expr::InList { expr, list, .. } = e {
+        if charge_expr(expr, replacement, nodes, bytes, max_nodes, max_bytes) {
+            return true;
+        }
+        for item in list {
+            if matches!(item, Expr::Literal(_)) {
+                *bytes = bytes.saturating_add(node_bytes(item));
+                if *bytes > max_bytes {
+                    return true;
+                }
+            } else if charge_expr(item, replacement, nodes, bytes, max_nodes, max_bytes) {
+                return true;
+            }
+        }
+        return false;
+    }
+    e.any_child(|child| charge_expr(child, replacement, nodes, bytes, max_nodes, max_bytes))
+}
+
 // Charge each occurrence of a replacement before cloning any of them. Missing
 // bindings leave both budgets intact so an affine inverse can still be tried.
 pub(crate) fn substitute_columns<'a>(
@@ -137,21 +184,14 @@ pub(crate) fn substitute_columns<'a>(
 ) -> Option<Expr> {
     let mut nodes = usize::from(*budget < MAX_SUBSTITUTED_PREDICATE_NODES);
     let mut bytes = nodes * size_of::<Expr>();
-    let mut charge = |e: &Expr| {
-        nodes += 1;
-        bytes = bytes.saturating_add(node_bytes(e));
-        nodes > *budget || bytes > *max_bytes
-    };
-    let stopped = predicate.any_expr(&mut |e| {
-        if matches!(e, Expr::Column { .. }) {
-            let Some(expr) = replacement(e) else {
-                return true;
-            };
-            expr.any_expr(&mut charge)
-        } else {
-            charge(e)
-        }
-    });
+    let stopped = charge_expr(
+        predicate,
+        Some(&replacement),
+        &mut nodes,
+        &mut bytes,
+        *budget,
+        *max_bytes,
+    );
     if bytes > *max_bytes {
         *max_bytes = 0;
         return None;
@@ -187,10 +227,15 @@ pub(crate) fn existing_filter_nodes(mut plan: &LogicalPlan) -> usize {
                 if total > 0 {
                     total += 1;
                 }
-                predicate.any_expr(&mut |_| {
-                    total += 1;
-                    total >= MAX_SUBSTITUTED_PREDICATE_NODES
-                });
+                let mut bytes = 0usize;
+                charge_expr(
+                    predicate,
+                    None,
+                    &mut total,
+                    &mut bytes,
+                    MAX_SUBSTITUTED_PREDICATE_NODES,
+                    usize::MAX,
+                );
                 if total >= MAX_SUBSTITUTED_PREDICATE_NODES {
                     return MAX_SUBSTITUTED_PREDICATE_NODES;
                 }
@@ -218,10 +263,15 @@ pub(crate) fn existing_filter_nodes(mut plan: &LogicalPlan) -> usize {
                     if total > 0 {
                         total += 1;
                     }
-                    cond.any_expr(&mut |_| {
-                        total += 1;
-                        total >= MAX_SUBSTITUTED_PREDICATE_NODES
-                    });
+                    let mut bytes = 0usize;
+                    charge_expr(
+                        cond,
+                        None,
+                        &mut total,
+                        &mut bytes,
+                        MAX_SUBSTITUTED_PREDICATE_NODES,
+                        usize::MAX,
+                    );
                     if total >= MAX_SUBSTITUTED_PREDICATE_NODES {
                         return MAX_SUBSTITUTED_PREDICATE_NODES;
                     }
@@ -395,12 +445,8 @@ pub(super) fn split_mapped_conjuncts(
             && let Some(inv) = inverse(c)
         {
             let mut nodes = usize::from(budget < MAX_SUBSTITUTED_PREDICATE_NODES);
-            inv.any_expr(&mut |_| {
-                nodes += 1;
-                false
-            });
-            let cost = predicate_bytes(&inv);
-            if nodes <= budget && cost <= bytes {
+            let mut cost = 0usize;
+            if !charge_expr(&inv, None, &mut nodes, &mut cost, budget, bytes) {
                 budget -= nodes;
                 bytes -= cost;
                 *c = inv;

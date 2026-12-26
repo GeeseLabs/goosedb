@@ -48,6 +48,7 @@ mod unit {
     mod subquery_lift;
     mod subquery_window;
     mod topn_and_decorrelation;
+    mod wide_schema_and_cutoff_cliffs;
     mod window_and_join_reorder;
     mod window_topn;
 }

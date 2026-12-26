@@ -645,8 +645,10 @@ SELECT 123,COUNT(*) FROM q WHERE x<0 HAVING TRUE
 ----
 123 0
 
-statement error InvalidSql HAVING without GROUP BY
+query I nosort
 SELECT 73 FROM (VALUES (8),(11)) q(x) WHERE x<0 HAVING TRUE
+----
+73
 
 # Aggregate aliases ignore null arguments. Distinct keys make both selected labels deterministic.
 query TTTT nosort

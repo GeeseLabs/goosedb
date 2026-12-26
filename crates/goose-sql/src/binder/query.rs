@@ -436,12 +436,12 @@ impl SqlBinder<'_> {
             _ => None,
         };
 
-        let bound_having = select
+        let mut bound_having = select
             .having
             .as_ref()
             .map(|h| self.bind_expr_with_aliases(h, &from_scope, &aliases))
             .transpose()?;
-        let bound_qualify = select
+        let mut bound_qualify = select
             .qualify
             .as_ref()
             .map(|q| self.bind_expr_with_aliases(q, &from_scope, &aliases))
@@ -451,17 +451,15 @@ impl SqlBinder<'_> {
             select,
             &grouping,
             &proj_exprs,
-            &bound_having,
-            &bound_qualify,
+            &mut bound_having,
+            &mut bound_qualify,
             &self.specials.borrow(),
         )?;
 
         let has_agg = grouping.is_extended()
             || !grouping.exprs.is_empty()
+            || bound_having.is_some()
             || proj_exprs.iter().any(|p| self.contains_aggregate(&p.expr))
-            || bound_having
-                .as_ref()
-                .is_some_and(|e| self.contains_aggregate(e))
             || bound_qualify
                 .as_ref()
                 .is_some_and(|e| self.contains_aggregate(e));
@@ -482,14 +480,6 @@ impl SqlBinder<'_> {
             plan = next_plan;
             (projs, qualify)
         } else {
-            if bound_having.is_some() {
-                exn::bail!(
-                    SqlError::invalid_sql(
-                        "HAVING without GROUP BY or an aggregate is not supported"
-                    )
-                    .with_span(select.having.as_ref().and_then(|e| e.span))
-                );
-            }
             (proj_exprs, bound_qualify)
         };
 
@@ -666,9 +656,9 @@ impl SqlBinder<'_> {
         from_scope: &BindScope,
         aliases: &SelectAliases,
     ) -> exn::Result<LogicalPlan, SqlError> {
-        let pred = self.bind_expr_with_aliases(selection, from_scope, aliases)?;
+        let mut pred = self.bind_expr_with_aliases(selection, from_scope, aliases)?;
         reject_unnest(&pred, "WHERE")?;
-        require_boolean(&pred, "WHERE")?;
+        require_boolean(&mut pred, "WHERE")?;
         if self.contains_aggregate(&pred) {
             exn::bail!(SqlError::invalid_sql(
                 "Aggregate functions are not allowed in WHERE"
@@ -731,15 +721,15 @@ fn validate_select_clauses(
     select: &Select,
     grouping: &Grouping,
     proj_exprs: &[NamedExpr],
-    bound_having: &Option<Expr>,
-    bound_qualify: &Option<Expr>,
+    bound_having: &mut Option<Expr>,
+    bound_qualify: &mut Option<Expr>,
     specials: &super::expr::SelectSpecials,
 ) -> exn::Result<(), SqlError> {
     let having_span = select.having.as_ref().and_then(|e| e.span);
     let qualify_span = select.qualify.as_ref().and_then(|e| e.span);
     for (predicate, clause, span) in [
-        (bound_having, "HAVING", having_span),
-        (bound_qualify, "QUALIFY", qualify_span),
+        (bound_having.as_mut(), "HAVING", having_span),
+        (bound_qualify.as_mut(), "QUALIFY", qualify_span),
     ] {
         let Some(predicate) = predicate else { continue };
         if specials.contains_unnest(predicate) {

@@ -120,42 +120,100 @@ pub(super) fn build_ie_join_source(
     let ie_plan = plan.ie_join_plan().expect("verified IEJoin plan");
     let left_sort = ie_plan.left_sort_order();
     let right_sort = ie_plan.right_sort_order();
-    let (sorted_left, lp) =
-        crate::engine::execute_sort_node_with_spill_output(left, &left_sort, ctx, true)?;
     let (sorted_right, rp) =
         crate::engine::execute_sort_node_with_spill_output(right, &right_sort, ctx, true)?;
     let metrics = OperatorMetrics::new_join();
     ctx.register_flow_plan(plan, &metrics);
     let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
-    metrics.add_rows_in(
-        sorted_left
-            .num_rows()
-            .saturating_add(sorted_right.num_rows()) as u64,
-    );
-    metrics.add_batches_in(
-        sorted_left
-            .num_batches()
-            .saturating_add(sorted_right.num_batches()) as u64,
-    );
+    let left_schema = Arc::new(left.schema());
+    let right_schema = Arc::new(right.schema());
+    let output_schema = Arc::new(schema.clone());
 
-    let batches = crate::operators::ie_join::execute_ie_join(
-        crate::operators::ie_join::IeJoinExecSpec {
-            plan: ie_plan,
-            sorted_left,
-            sorted_right,
-            left_schema: Arc::new(left.schema()),
-            right_schema: Arc::new(right.schema()),
-            output_schema: Arc::new(schema.clone()),
-            output_projection: output_projection.clone(),
-            join_type: *join_type,
-            batch_size: ctx.config.batch_size,
-            drivers: ctx.config.num_drivers,
-            pool: ctx.memory_pool.clone(),
-            spill: ctx.spill_runtime.clone(),
-            metrics: Arc::clone(&metrics),
-        },
-        &|| ctx.check_cancelled(),
-    )?;
+    let (batches, lp) = if sorted_right.num_rows() == 0 {
+        let (left_stream, lp) = crate::engine::execute_node_stream(left, ctx, &mut None)?;
+        metrics.add_rows_in(left_stream.num_rows() as u64);
+        metrics.add_batches_in(left_stream.num_batches() as u64);
+        let batches = if matches!(
+            join_type,
+            goose_ir::JoinType::Left | goose_ir::JoinType::LeftAnti
+        ) {
+            let mut out = crate::spill_buffer::SpillableBatchBuffer::new(
+                ctx.memory_pool.clone(),
+                ctx.spill_runtime.clone(),
+                Arc::clone(&metrics),
+                "IEJoinEmptyRight",
+            )
+            .spill_output(true);
+            let mut emitter = crate::operators::join_emit::JoinPairEmitter::new(
+                crate::operators::join_emit::JoinEmitSpec {
+                    join_type: *join_type,
+                    left_schema: &left_schema,
+                    right_schema: &right_schema,
+                    output_schema: &output_schema,
+                    output_projection: output_projection.as_ref(),
+                    residual: None,
+                    batch_size: ctx.config.batch_size,
+                },
+                &mut out,
+            )?;
+            while let Some(batch) = left_stream.next_batch()? {
+                ctx.check_cancelled()?;
+                if batch.active_rows() == 0 {
+                    continue;
+                }
+                let dense = if batch.selection.is_some() {
+                    batch.into_compact()
+                } else {
+                    batch
+                };
+                emitter.emit_left_only_slice(&dense)?;
+            }
+            drop(emitter);
+            out.finish()?
+        } else {
+            while left_stream.next_batch()?.is_some() {
+                ctx.check_cancelled()?;
+            }
+            crate::spill_buffer::BatchStream::default()
+        };
+        (batches, lp)
+    } else {
+        let (sorted_left, lp) =
+            crate::engine::execute_sort_node_with_spill_output(left, &left_sort, ctx, true)?;
+        metrics.add_rows_in(
+            sorted_left
+                .num_rows()
+                .saturating_add(sorted_right.num_rows()) as u64,
+        );
+        metrics.add_batches_in(
+            sorted_left
+                .num_batches()
+                .saturating_add(sorted_right.num_batches()) as u64,
+        );
+        let batches = if sorted_left.num_rows() == 0 {
+            crate::spill_buffer::BatchStream::default()
+        } else {
+            crate::operators::ie_join::execute_ie_join(
+                crate::operators::ie_join::IeJoinExecSpec {
+                    plan: ie_plan,
+                    sorted_left,
+                    sorted_right,
+                    left_schema,
+                    right_schema,
+                    output_schema,
+                    output_projection: output_projection.clone(),
+                    join_type: *join_type,
+                    batch_size: ctx.config.batch_size,
+                    drivers: ctx.config.num_drivers,
+                    pool: ctx.memory_pool.clone(),
+                    spill: ctx.spill_runtime.clone(),
+                    metrics: Arc::clone(&metrics),
+                },
+                &|| ctx.check_cancelled(),
+            )?
+        };
+        (batches, lp)
+    };
     metrics.add_rows_out(batches.num_rows() as u64);
     metrics.add_batches_out(batches.num_batches() as u64);
     metrics.add_wall_ns(

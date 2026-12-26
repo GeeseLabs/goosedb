@@ -28,5 +28,7 @@ mod properties;
 mod stats;
 #[path = "unit/tests.rs"]
 mod tests;
+#[path = "unit/wide_schema_and_window_card.rs"]
+mod wide_schema_and_window_card;
 #[path = "unit/window.rs"]
 mod window;

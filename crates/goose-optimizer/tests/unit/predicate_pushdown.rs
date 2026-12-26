@@ -748,7 +748,9 @@ fn round4_guards_join_columns_single_join_budget_and_or_absorption() {
     );
     let big_in = Expr::InList {
         expr: Box::new(col("id")),
-        list: (0..300i64).map(lit).collect(),
+        list: (0..100i64)
+            .map(|i| scalar_fn(ScalarFunc::Coalesce, vec![col("id"), lit(i)]))
+            .collect(),
         negated: false,
     };
     let budget_out = push(filter(proj, big_in.and(col("pk").eq(lit(7i64)))));
@@ -768,7 +770,9 @@ fn round4_guards_join_columns_single_join_budget_and_or_absorption() {
         base,
         Expr::InList {
             expr: Box::new(col("a")),
-            list: (0..252i64).map(lit).collect(),
+            list: (0..84i64)
+                .map(|i| scalar_fn(ScalarFunc::Coalesce, vec![col("a"), lit(i)]))
+                .collect(),
             negated: false,
         },
     );
@@ -938,7 +942,10 @@ fn round4_guards_join_columns_single_join_budget_and_or_absorption() {
         win_base,
         Expr::InList {
             expr: Box::new(col("a")),
-            list: (0..253i64).map(lit).collect(),
+            list: (0..84i64)
+                .map(|i| scalar_fn(ScalarFunc::Coalesce, vec![col("a"), lit(i)]))
+                .chain(std::iter::once(col("a")))
+                .collect(),
             negated: false,
         },
     );
@@ -1218,7 +1225,10 @@ fn rollup_eliminates_only_rejected_defaults_and_alternatives() {
     // MAX_SUBSTITUTED_PREDICATE_NODES.
     let big_in = Expr::InList {
         expr: Box::new(col("p")),
-        list: (0..254i64).map(lit).collect(),
+        list: (0..84i64)
+            .map(|i| scalar_fn(ScalarFunc::Coalesce, vec![col("p"), lit(i)]))
+            .chain(std::iter::once(col("p")))
+            .collect(),
         negated: false,
     };
     let t_big = filter(scan("t_big", &["k", "p"]), big_in);

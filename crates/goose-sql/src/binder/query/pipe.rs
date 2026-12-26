@@ -712,7 +712,7 @@ impl SqlBinder<'_> {
             exprs: final_exprs,
             schema: final_schema,
         };
-        Ok((out_plan, BindScope { cols: out_cols }))
+        Ok((out_plan, BindScope::new(out_cols)))
     }
 
     fn bind_scope_distinct_on(
@@ -885,7 +885,7 @@ fn materialize_visible(plan: LogicalPlan, scope: BindScope) -> (LogicalPlan, Bin
         exprs,
         schema: Schema::new(fields),
     };
-    (projected, BindScope { cols: visible_cols })
+    (projected, BindScope::new(visible_cols))
 }
 
 fn attach_dropped_column_hint(

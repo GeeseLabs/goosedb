@@ -128,9 +128,27 @@ fn classify_expr_side(expr: &Expr, left_schema: &Schema, right_schema: &Schema) 
         return ExprSide::Mixed;
     }
     match (has_left, has_right) {
-        (false, false) => ExprSide::None,
-        (true, false) => ExprSide::Left,
-        (false, true) => ExprSide::Right,
+        (false, false) => {
+            if goose_function::expr_properties(expr, None).can_speculate() {
+                ExprSide::None
+            } else {
+                ExprSide::Mixed
+            }
+        }
+        (true, false) => {
+            if goose_function::expr_properties(expr, Some(left_schema)).can_speculate() {
+                ExprSide::Left
+            } else {
+                ExprSide::Mixed
+            }
+        }
+        (false, true) => {
+            if goose_function::expr_properties(expr, Some(right_schema)).can_speculate() {
+                ExprSide::Right
+            } else {
+                ExprSide::Mixed
+            }
+        }
         (true, true) => ExprSide::Mixed,
     }
 }
@@ -231,7 +249,9 @@ impl IeJoinPlan {
             if l_dt != r.get_type() || !is_supported_ie_type(&l_dt) {
                 return None;
             }
-            if !l.is_deterministic_scalar() || !r.is_deterministic_scalar() {
+            if !goose_function::expr_properties(l, Some(left_schema)).can_speculate()
+                || !goose_function::expr_properties(r, Some(right_schema)).can_speculate()
+            {
                 return None;
             }
         }
@@ -262,9 +282,15 @@ impl IeJoinPlan {
         let mut conjuncts = Vec::new();
         split_conjuncts(filter, &mut conjuncts);
 
+        let joined_schema = left_schema.merge(right_schema);
         let mut inequalities = Vec::new();
         let mut residuals = Vec::new();
+        let mut stop_extract = false;
         for c in conjuncts {
+            if stop_extract {
+                residuals.push(c.clone());
+                continue;
+            }
             match c {
                 Expr::BinaryExpr {
                     left, op, right, ..
@@ -283,6 +309,8 @@ impl IeJoinPlan {
                         inequalities.push(pred);
                         continue;
                     }
+                    stop_extract |=
+                        !goose_function::expr_properties(c, Some(&joined_schema)).can_speculate();
                     residuals.push(c.clone());
                 }
                 Expr::Between {
@@ -312,26 +340,48 @@ impl IeJoinPlan {
                         }
                         (Some(a), None) => {
                             inequalities.push(a);
-                            residuals.push(Expr::BinaryExpr {
+                            let rem = Expr::BinaryExpr {
                                 left: expr.clone(),
                                 op: BinaryOp::LtEq,
                                 right: high.clone(),
                                 data_type: DataType::Boolean,
-                            });
+                            };
+                            stop_extract |=
+                                !goose_function::expr_properties(&rem, Some(&joined_schema))
+                                    .can_speculate();
+                            residuals.push(rem);
                         }
                         (None, Some(b)) => {
-                            inequalities.push(b);
-                            residuals.push(Expr::BinaryExpr {
+                            let rem = Expr::BinaryExpr {
                                 left: expr.clone(),
                                 op: BinaryOp::GtEq,
                                 right: low.clone(),
                                 data_type: DataType::Boolean,
-                            });
+                            };
+                            if goose_function::expr_properties(&rem, Some(&joined_schema))
+                                .can_speculate()
+                            {
+                                inequalities.push(b);
+                            } else {
+                                stop_extract = true;
+                                residuals.push(c.clone());
+                                continue;
+                            }
+                            residuals.push(rem);
                         }
-                        (None, None) => residuals.push(c.clone()),
+                        (None, None) => {
+                            stop_extract |=
+                                !goose_function::expr_properties(c, Some(&joined_schema))
+                                    .can_speculate();
+                            residuals.push(c.clone());
+                        }
                     }
                 }
-                _ => residuals.push(c.clone()),
+                _ => {
+                    stop_extract |=
+                        !goose_function::expr_properties(c, Some(&joined_schema)).can_speculate();
+                    residuals.push(c.clone());
+                }
             }
         }
 

@@ -16,6 +16,7 @@
 use std::borrow::Borrow;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use goose_ir::BinaryOp;
@@ -204,6 +205,7 @@ pub(crate) fn is_positional_distinct_aggregate(plan: &LogicalPlan) -> bool {
     if group_exprs.len() != input_schema.len() || schema.len() != input_schema.len() {
         return false;
     }
+    let index = (input_schema.len() > 16).then(|| SchemaSlotIndex::new(&input_schema));
     group_exprs.iter().enumerate().all(|(i, expr)| {
         matches!(
             expr,
@@ -212,25 +214,45 @@ pub(crate) fn is_positional_distinct_aggregate(plan: &LogicalPlan) -> bool {
                 name,
                 qualifier,
                 ..
-            } if input_schema.resolve_column(*id, qualifier.as_deref(), name) == Some(i)
+            } if match &index {
+                Some(idx) => idx.resolve_column(*id, qualifier.as_deref(), name) == Some(i),
+                None => input_schema.resolve_column(*id, qualifier.as_deref(), name) == Some(i),
+            }
         )
     })
 }
 
 /// Returns `true` when every field in `schema` has a unique, bound [`ColumnId`].
 pub(crate) fn has_unique_bound_ids(schema: &Schema) -> bool {
+    if schema.len() <= 16 {
+        return schema.fields.iter().enumerate().all(|(i, f)| {
+            f.column_id().is_bound() && schema.index_of_id(f.column_id()) == Some(i)
+        });
+    }
+    let mut seen = HashSet::with_capacity(schema.len());
     schema
         .fields
         .iter()
-        .enumerate()
-        .all(|(i, f)| f.column_id().is_bound() && schema.index_of_id(f.column_id()) == Some(i))
+        .all(|f| f.column_id().is_bound() && seen.insert(f.column_id()))
 }
 
 /// Returns `true` when `left` and `right` share no bound [`ColumnId`].
 pub(crate) fn schemas_disjoint_bound_ids(left: &Schema, right: &Schema) -> bool {
+    if left.len() <= 16 || right.len() <= 16 {
+        return left
+            .fields
+            .iter()
+            .all(|f| !f.column_id().is_bound() || right.index_of_id(f.column_id()).is_none());
+    }
+    let right_ids: HashSet<ColumnId> = right
+        .fields
+        .iter()
+        .map(goose_ir::Field::column_id)
+        .filter(|id| id.is_bound())
+        .collect();
     left.fields
         .iter()
-        .all(|f| !f.column_id().is_bound() || right.index_of_id(f.column_id()).is_none())
+        .all(|f| !f.column_id().is_bound() || !right_ids.contains(&f.column_id()))
 }
 
 /// Returns `true` when the right side of a join with `kind` and `condition` is
@@ -271,9 +293,13 @@ pub(crate) fn peel_column_projects(mut plan: &LogicalPlan) -> Option<(&LogicalPl
             return None;
         }
         let source = input.schema_ref();
+        let index = (exprs.len() > 8 && source.len() > 16).then(|| SchemaSlotIndex::new(&source));
         let step = exprs
             .iter()
-            .map(|e| goose_ir::properties::column_slot(e, &source))
+            .map(|e| match &index {
+                Some(idx) => idx.unique_slot(e),
+                None => goose_ir::properties::column_slot(e, &source),
+            })
             .collect::<Option<Vec<_>>>()?;
         for i in &mut slots {
             *i = step[*i];
@@ -506,6 +532,18 @@ fn is_repr_sensitive(v: &ScalarValue) -> bool {
 pub(crate) fn canonical_expr(e: &Expr, s: &Schema) -> Option<Expr> {
     // Positional binding already rejects nested query scopes.
     let e = positional_key(e, s, 0)?;
+    canonicalize_positioned_expr(e)
+}
+
+fn canonical_expr_with_index(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<Expr> {
+    let e = map_columns(e, |c| {
+        count_slot_fields(1);
+        positional_column(index.schema(), index.unique_slot(c)?, 0)
+    })?;
+    canonicalize_positioned_expr(e)
+}
+
+fn canonicalize_positioned_expr(e: Expr) -> Option<Expr> {
     transform_expr_up_opt(e, &mut |mut e| match &mut e {
         Expr::Literal(v) if is_repr_sensitive(v) => None,
         Expr::ScalarFunction { func, .. } if !func.is_deterministic() => None,
@@ -517,7 +555,28 @@ pub(crate) fn canonical_expr(e: &Expr, s: &Schema) -> Option<Expr> {
 /// Ordering by all input fields makes truncation deterministic even with
 /// duplicates: equal ordering tuples have identical observable payloads.
 fn orders_full_rows(keys: &[SortExpr], input: &Schema) -> bool {
-    (0..input.len()).all(|i| keys.iter().any(|s| slot(&s.expr, input) == Some(i)))
+    if keys.len() < input.len() {
+        return false;
+    }
+    if input.is_empty() {
+        return true;
+    }
+    let index = SchemaSlotIndex::new(input);
+    let mut covered = vec![false; input.len()];
+    let mut remaining = input.len();
+    for key in keys {
+        count_slot_fields(1);
+        if let Some(i) = index.unique_slot(&key.expr)
+            && !covered[i]
+        {
+            covered[i] = true;
+            remaining -= 1;
+            if remaining == 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Scan filters bind to the full input before projection.
@@ -623,8 +682,9 @@ pub fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
             *e = canonical_expr(e, &input_schema)?;
         }
     } else {
+        let index = std::cell::LazyCell::new(|| SchemaSlotIndex::new(&input_schema));
         key = transform_plan_exprs_opt(key, &mut |e| {
-            canonical_expr(&e, &input_schema).map(Transformed::yes)
+            canonical_expr_with_index(&e, &index).map(Transformed::yes)
         })?
         .data;
     }
