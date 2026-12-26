@@ -306,7 +306,7 @@ fn merge_clause(i: Grammar<'_>) -> Parsed<'_, MergeClause> {
 fn merge(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let alias = opt_dml_alias("USING");
     let (rest, (_, _, table, alias, _, source, _, on, first_clause, mut more_clauses)) = rule! {
-        "MERGE" ~ "INTO"? ~ ^#name ~ #alias ~ ^"USING" ~ ^#relation::joined ~ ^"ON" ~ ^#expr ~ ^#merge_clause ~ #merge_clause* : "MERGE"
+        "MERGE" ~ "INTO"? ~ ^#name ~ #alias ~ ^"USING" ~ ^#relation::single ~ ^"ON" ~ ^#expr ~ ^#merge_clause ~ #merge_clause* : "MERGE"
     }
     .parse(i)?;
     let mut clauses = Vec::with_capacity(1 + more_clauses.len());

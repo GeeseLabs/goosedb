@@ -244,6 +244,25 @@ fn merge_rejects_duplicate_match_not_null_and_invalid_clauses() {
         .code,
         ErrorCode::InvalidSql
     );
+    // P1-1: non-boolean WHEN predicates rejected at bind time (including EXPLAIN).
+    assert_eq!(
+        ctx.execute_etl_sql(
+            "MERGE INTO t USING dups s ON t.id = s.id \
+             WHEN MATCHED AND 1 THEN DELETE"
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::TypeMismatch
+    );
+    assert_eq!(
+        ctx.execute_etl_sql(
+            "EXPLAIN MERGE INTO t USING dups s ON t.id = s.id \
+             WHEN MATCHED AND DATE '2026-01-01' THEN DELETE"
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::TypeMismatch
+    );
 
     // Table must remain untouched after all rejected MERGE statements.
     assert_eq!(
@@ -252,6 +271,56 @@ fn merge_rejects_duplicate_match_not_null_and_invalid_clauses() {
             vec![ScalarValue::Int64(1), ScalarValue::Int64(10)],
             vec![ScalarValue::Int64(2), ScalarValue::Int64(20)],
         ]
+    );
+
+    // P1-2: CASE guard short-circuits scalar subquery on unmatched source rows (no cardinality
+    // error when unmatched id=99 has 2 rows in lookup).
+    let lkp_loc = dir.path().join("lookup");
+    let src_sub_loc = dir.path().join("src_sub");
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE lookup (id BIGINT, v BIGINT) USING ICEBERG LOCATION '{}'",
+        lkp_loc.display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO lookup VALUES (1, 5), (99, 1), (99, 2)")
+        .unwrap();
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE src_sub (id BIGINT, val BIGINT) USING ICEBERG LOCATION '{}'",
+        src_sub_loc.display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO src_sub VALUES (1, 100), (99, 500)")
+        .unwrap();
+    assert_eq!(
+        status_msg(
+            &mut ctx,
+            "MERGE INTO t USING src_sub s ON t.id = s.id \
+             WHEN MATCHED AND s.val > (SELECT l.v FROM lookup l WHERE l.id = s.id) \
+             THEN UPDATE SET val = s.val"
+        ),
+        "Merged 1 rows"
+    );
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id, val FROM t ORDER BY id"),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(100)],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(20)],
+        ]
+    );
+
+    // P1-3: parenthesized USING (s1 CROSS JOIN s2) binds cleanly while bare CROSS JOIN cannot
+    // greedily steal MERGE's ON clause.
+    assert_eq!(
+        status_msg(
+            &mut ctx,
+            "MERGE INTO t USING (SELECT s.id, s.val FROM src_sub s CROSS JOIN (SELECT 1 AS k) u WHERE s.id = 1) AS s \
+             ON t.id = s.id WHEN MATCHED THEN UPDATE SET val = s.val + 1"
+        ),
+        "Merged 1 rows"
+    );
+    assert_eq!(
+        collect_rows(&mut ctx, "SELECT id, val FROM t WHERE id = 1"),
+        vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(101)]]
     );
 }
 

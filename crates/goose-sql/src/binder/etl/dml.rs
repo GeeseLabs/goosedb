@@ -593,15 +593,17 @@ impl SqlBinder<'_> {
                     .bind_expr(cond, scope)
                     .map_err(|err| SqlError::at_span(err, cond.span))?;
                 self.validate_dml_scalar_expr(&bound_cond, "MERGE WHEN", cond.span)?;
+                crate::binder::query::require_boolean(&bound_cond, "MERGE WHEN")
+                    .map_err(|err| SqlError::at_span(err, cond.span))?;
                 let bool_cond = if bound_cond.get_type() == DataType::Boolean {
                     bound_cond
                 } else {
                     cast(bound_cond, DataType::Boolean)
                 };
-                Expr::BinaryExpr {
-                    left: Box::new(match_guard),
-                    op: BinaryOp::And,
-                    right: Box::new(bool_cond),
+                Expr::Case {
+                    operand: None,
+                    when_then: vec![(match_guard, bool_cond)],
+                    else_expr: Some(Box::new(Expr::Literal(ScalarValue::Boolean(false)))),
                     data_type: DataType::Boolean,
                 }
             } else {
