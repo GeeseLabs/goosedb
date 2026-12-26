@@ -26,6 +26,8 @@ pub use command::ParsedExploratory;
 pub use command::SampleArgument;
 pub use command::SampleCall;
 pub use command::SampleProcedure;
+pub use command::SandboxSetting;
+pub use command::SandboxUpdate;
 pub use ddl::AlterAction;
 pub use ddl::ColumnAction;
 pub use ddl::ColumnOverride;

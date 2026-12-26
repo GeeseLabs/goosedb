@@ -158,6 +158,12 @@ impl RuntimeContext {
             policy.exclude_local_grant_roots(source.excluded_local_grant_roots());
         }
     }
+
+    pub(in crate::context) fn deny_local_access(&mut self) {
+        if let Some(bound) = self.bound.as_mut() {
+            Arc::make_mut(bound).policy.deny_local_access();
+        }
+    }
 }
 
 fn location(uri: &str, posture: &TrustPosture) -> exn::Result<String, IoError> {

@@ -33,6 +33,8 @@ pub use binder::ResolvedTableSource;
 pub use binder::SampleCatalogKind;
 pub use binder::SampleDestination;
 pub use binder::SampleLoadSpec;
+pub use binder::SandboxSetting;
+pub use binder::SandboxUpdate;
 pub use binder::ScanFileFormat;
 pub use binder::SchemaProvider;
 pub use binder::SinkResolution;

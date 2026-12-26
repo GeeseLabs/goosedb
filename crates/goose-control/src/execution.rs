@@ -243,19 +243,41 @@ impl ControlPlane {
         let _context = self.global.enter();
         let _tenant = self.enter_tenant();
         self.validate_stateless_sql(sql)?;
+        let (session_read_only, sandbox) = {
+            let session = self.catalog.read_session();
+            (session.is_read_only(), session.sandbox())
+        };
+        let read_only = goose_sql::validate_read_only_sql(sql).is_ok();
+        if session_read_only && !read_only {
+            exn::bail!(ControlError::access_denied(
+                "Session is read-only; only read-only queries are allowed"
+            ));
+        }
+        let max_scan_bytes = max_scan_bytes
+            .into_iter()
+            .chain(sandbox.max_scan_bytes)
+            .min();
+        let _sandbox_deadline = sandbox
+            .timeout_ms
+            .map(|ms| goose_vector::QueryDeadline::after_ms(Some(ms)).enter());
         let track_job = job_id.is_some();
         let job_id = job_id.unwrap_or(query_id);
         let scan_budget = goose_vector::ScanByteBudget::current_entered()
             .filter(|budget| {
                 budget.progress().is_some()
                     && (max_scan_bytes.is_none() || budget.remaining().is_some())
+                    && sandbox.max_scan_bytes.is_none()
             })
             .unwrap_or_else(|| {
-                goose_vector::ScanByteBudget::tracked_with_cancellation(
+                let budget = goose_vector::ScanByteBudget::tracked_with_cancellation(
                     max_scan_bytes,
                     cancel.clone(),
-                )
-                .with_ambient_limit()
+                );
+                if let Some(parent) = goose_vector::ScanByteBudget::current_entered() {
+                    budget.with_parent_limits(max_scan_bytes, &[&parent])
+                } else {
+                    budget.with_ambient_limit()
+                }
             });
         if scan_budget.read_limits().is_none() {
             scan_budget
@@ -269,7 +291,6 @@ impl ControlPlane {
         let phases = PlanningPhases::default();
 
         let mut chosen_route = RoutingMode::LocalScaleUp;
-        let read_only = goose_sql::validate_read_only_sql(sql).is_ok();
         let evicted_workers = std::cell::Cell::new(0);
         let checkpoint = scan_budget.checkpoint();
         let initial_spill = scan_budget.stage_progress().2;
@@ -434,7 +455,13 @@ impl ControlPlane {
             // Check the snapshot-keyed result cache completely lock-free before leasing any
             // workers.
             let mut prechecked_cache: Option<Option<crate::result_cache::ResultCacheKey>> = None;
+            let sandbox_bypasses_cache = self
+                .catalog
+                .read_session()
+                .sandbox()
+                .bypasses_result_cache();
             if read_only
+                && !sandbox_bypasses_cache
                 && live.is_none()
                 && self.result_cache.is_active()
                 && let PreparedStatement::Plan(plan) = &prepared.prepared
@@ -1172,7 +1199,13 @@ impl ControlPlane {
         let ambient_exceeded = goose_vector::ScanByteBudget::current()
             .remaining()
             .is_some_and(|rem| estimated_scan_bytes > rem);
+        let sandbox_bypasses_cache = self
+            .catalog
+            .read_session()
+            .sandbox()
+            .bypasses_result_cache();
         if self.result_cache.is_active()
+            && !sandbox_bypasses_cache
             && prepared.sink.is_none()
             && prepared.explain.is_none()
             && !ambient_exceeded

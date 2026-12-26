@@ -28,6 +28,8 @@ pub use ast::CreateConflict;
 pub use ast::ExplainFormat;
 pub use ast::ExplainOptions;
 pub use ast::OptimizeKind;
+pub use ast::SandboxSetting;
+pub use ast::SandboxUpdate;
 pub use diagnostic::did_you_mean;
 pub use diagnostic::edit_distance;
 pub use diagnostic::render_span_snippet;

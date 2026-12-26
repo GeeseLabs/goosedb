@@ -109,6 +109,10 @@ impl SessionContext {
         views_only: bool,
     ) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
         let mut registered = self.registered_catalog();
+        registered.retain(|name, source| {
+            self.check_registered_source_policy(name, source.as_ref())
+                .is_ok()
+        });
         if views_only {
             registered.clear();
         }
@@ -267,9 +271,13 @@ impl SessionContext {
         table_name: &str,
     ) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
         if let Some(schema) = self.workspace_view_schema(table_name) {
+            self.check_view_sources_policy(table_name)
+                .map_err(DataFrameError::from_io)?;
             return describe_fields_batch(schema, &[]);
         }
         if let Some(plan) = self.dynamic_view(table_name)? {
+            self.check_view_sources_policy(table_name)
+                .map_err(DataFrameError::from_io)?;
             return describe_fields_batch(&plan.schema(), &[]);
         }
         if let Some(output) = self.describe_goose_location(table_name)? {
@@ -279,7 +287,11 @@ impl SessionContext {
             .registered_source(table_name)
             .map(|s| (table_name.to_owned(), s));
         let (canonical, src) = match matched {
-            Some(pair) => pair,
+            Some((canonical, src)) => {
+                self.check_registered_source_policy(&canonical, src.as_ref())
+                    .map_err(DataFrameError::from_io)?;
+                (canonical, src)
+            }
             None => match self
                 .resolve_adhoc_uri_source_checked(table_name)
                 .map_err(DataFrameError::from_io)?
@@ -290,12 +302,18 @@ impl SessionContext {
                         && let Some(meta_kind) = goose_io::IcebergMetadataTable::parse(suffix)
                     {
                         let parent_src = match self.registered_source(parent) {
-                            Some(source) => Some(source),
+                            Some(source) => {
+                                self.check_registered_source_policy(parent, source.as_ref())
+                                    .map_err(DataFrameError::from_io)?;
+                                Some(source)
+                            }
                             None => self
                                 .mounted_table(parent)
                                 .map_err(DataFrameError::from_io)?,
                         };
                         if let Some(src) = parent_src {
+                            self.check_registered_source_policy(parent, src.as_ref())
+                                .map_err(DataFrameError::from_io)?;
                             if src
                                 .as_any()
                                 .downcast_ref::<goose_io::IcebergTableSource>()

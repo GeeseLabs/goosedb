@@ -148,9 +148,9 @@ impl Command {
             },
             ["SET", ..] => assignment(sql[first.len()..].trim_start())?,
             ["RESET", "ALL"] => Self::ResetAll,
-            ["RESET", name] => Self::Set {
+            ["RESET", name] if !is_sandbox_setting_name(name) => Self::Set {
                 local: false,
-                name: name.to_ascii_lowercase(),
+                name: identifier(name),
                 value: None,
             },
             ["SHOW", "TRANSACTION", "ISOLATION", "LEVEL"] => Self::Show("transaction_isolation"),
@@ -378,6 +378,11 @@ fn identifier(name: &str) -> String {
     }
 }
 
+fn is_sandbox_setting_name(name: &str) -> bool {
+    let ident = identifier(name);
+    ident.eq_ignore_ascii_case("sandbox") || ident.to_ascii_lowercase().starts_with("sandbox_")
+}
+
 /// Returns the last access mode, or `None` for text that is not a list of transaction modes.
 fn transaction_modes(words: &[&str]) -> Option<Option<bool>> {
     let mut read_only = None;
@@ -433,7 +438,7 @@ fn assignment(text: &str) -> Option<Command> {
             .or_else(|| keyword(rest, "TO"))?;
         (name.to_owned(), value)
     };
-    if name.is_empty() || value.is_empty() {
+    if name.is_empty() || value.is_empty() || is_sandbox_setting_name(&name) {
         return None;
     }
     if name.eq_ignore_ascii_case(TRANSACTION_READ_ONLY) {
@@ -515,10 +520,6 @@ impl Settings {
             .unwrap_or_default()
     }
 
-    pub fn names() -> impl Iterator<Item = &'static str> {
-        DEFINITIONS.iter().map(|d| d.name)
-    }
-
     pub fn reported(&self) -> impl Iterator<Item = (&'static str, &str)> {
         DEFINITIONS
             .iter()
@@ -533,6 +534,20 @@ impl Settings {
         name: &str,
         value: Option<&str>,
     ) -> Result<Option<&'static str>, PgError> {
+        self.set_with_sandbox(
+            name,
+            value,
+            &goose_dataframe::context::SessionSandbox::default(),
+        )
+    }
+
+    /// Changes a setting while enforcing a connection-level monotonic [`SessionSandbox`].
+    pub fn set_with_sandbox(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+        sandbox: &goose_dataframe::context::SessionSandbox,
+    ) -> Result<Option<&'static str>, PgError> {
         let Some(definition) = definition(name) else {
             return Ok(None);
         };
@@ -545,6 +560,7 @@ impl Settings {
                 format!("Unsupported value for parameter \"{name}\""),
             ))
         };
+        let denied = |msg: String| Err(PgError::new("42501", msg));
         if value.len() > MAX_SETTING_BYTES {
             return invalid();
         }
@@ -572,20 +588,54 @@ impl Settings {
             "bytea_output" if !value.eq_ignore_ascii_case("hex") => return invalid(),
             "default_transaction_read_only" => match switch(value) {
                 Some(on) => {
-                    self.read_only = on;
-                    stored = if on { "on" } else { "off" }.to_owned();
+                    if sandbox.locked && (!on || !sandbox.read_only) {
+                        return denied(
+                            "Sandbox is locked; cannot modify default_transaction_read_only".into(),
+                        );
+                    }
+                    if sandbox.read_only && !on {
+                        return denied(
+                            "Cannot relax read-only mode under active session sandbox".into(),
+                        );
+                    }
+                    self.read_only = on || sandbox.read_only;
+                    stored = if self.read_only { "on" } else { "off" }.to_owned();
                 }
                 None => return invalid(),
             },
             "max_recursion_depth" => match value.parse::<u64>() {
                 Ok(limit) => {
+                    if sandbox.locked {
+                        return denied(
+                            "Sandbox is locked; cannot modify max_recursion_depth".into(),
+                        );
+                    }
+                    if let Some(cap) = sandbox.max_recursion_depth
+                        && (is_reset || limit == 0 || limit > cap)
+                    {
+                        return denied(format!(
+                            "Cannot raise max_recursion_depth above sandbox ceiling {cap}"
+                        ));
+                    }
                     self.max_recursion_depth = (!is_reset).then_some(limit);
                     stored = limit.to_string();
                 }
                 Err(_) => return invalid(),
             },
             "statement_timeout" => match milliseconds(value) {
-                Some(ms) => self.timeout_ms = (ms > 0).then_some(ms),
+                Some(ms) => {
+                    if sandbox.locked {
+                        return denied("Sandbox is locked; cannot modify statement_timeout".into());
+                    }
+                    if let Some(cap) = sandbox.timeout_ms
+                        && (is_reset || ms == 0 || ms > cap)
+                    {
+                        return denied(format!(
+                            "Cannot raise statement_timeout above sandbox ceiling {cap}ms"
+                        ));
+                    }
+                    self.timeout_ms = (ms > 0).then_some(ms);
+                }
                 None => return invalid(),
             },
             TRANSACTION_READ_ONLY
@@ -609,6 +659,30 @@ impl Settings {
             self.changed.push((name, stored));
         }
         Ok((definition.reported && changed).then_some(name))
+    }
+
+    /// Re-applies monotonic sandbox restrictions so `ROLLBACK`, `RESET ALL`, and `DISCARD ALL`
+    /// can never relax connection-level sandbox bounds.
+    pub fn clamp_to_sandbox(&mut self, sandbox: &goose_dataframe::context::SessionSandbox) {
+        if sandbox.read_only {
+            self.read_only = true;
+            self.changed
+                .retain(|(n, _)| *n != "default_transaction_read_only");
+            self.changed
+                .push(("default_transaction_read_only", "on".to_owned()));
+        }
+        if let Some(cap) = sandbox.timeout_ms {
+            let eff = self.timeout_ms.map_or(cap, |v| v.min(cap));
+            self.timeout_ms = Some(eff);
+            self.changed.retain(|(n, _)| *n != "statement_timeout");
+            self.changed.push(("statement_timeout", format!("{eff}ms")));
+        }
+        if let Some(cap) = sandbox.max_recursion_depth {
+            let eff = self.max_recursion_depth.map_or(cap, |v| v.min(cap));
+            self.max_recursion_depth = Some(eff);
+            self.changed.retain(|(n, _)| *n != "max_recursion_depth");
+            self.changed.push(("max_recursion_depth", eff.to_string()));
+        }
     }
 }
 

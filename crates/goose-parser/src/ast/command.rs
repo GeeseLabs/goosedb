@@ -37,14 +37,53 @@ pub enum ContextTarget<Name = String> {
     Location(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxSetting {
+    ReadOnly,
+    DenyLocal,
+    MaxScanBytes,
+    MaxMemory,
+    TimeoutMs,
+    MaxRecursionDepth,
+    Lock,
+}
+
+impl SandboxSetting {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "sandbox_read_only",
+            Self::DenyLocal => "sandbox_deny_local",
+            Self::MaxScanBytes => "sandbox_max_scan_bytes",
+            Self::MaxMemory => "sandbox_max_memory",
+            Self::TimeoutMs => "sandbox_timeout_ms",
+            Self::MaxRecursionDepth => "sandbox_max_recursion_depth",
+            Self::Lock => "sandbox_lock",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxUpdate {
+    ReadOnly(bool),
+    DenyLocal(bool),
+    MaxScanBytes(u64),
+    MaxMemory(u64),
+    TimeoutMs(u64),
+    MaxRecursionDepth(u64),
+    Lock(bool),
+    Reset(SandboxSetting),
+}
+
 #[derive(Clone)]
-pub enum CatalogStatement<Options, Name = String, Depth = u64> {
+pub enum CatalogStatement<Options, Name = String, Depth = u64, Sandbox = SandboxUpdate> {
     Use {
         database: Name,
         namespace: Option<Name>,
     },
     SetRecursionDepth(Option<Depth>),
     ShowRecursionDepth,
+    SetSandbox(Sandbox),
+    ShowSandbox,
     ShowDatabases,
     ShowSchemas {
         database: Option<Name>,
@@ -68,15 +107,18 @@ pub enum CatalogStatement<Options, Name = String, Depth = u64> {
     },
 }
 
-pub type CatalogCommand = CatalogStatement<Vec<SqlOption>, Ident, String>;
+pub type CatalogCommand =
+    CatalogStatement<Vec<SqlOption>, Ident, String, (SandboxSetting, Option<String>)>;
 
-impl<T, N, D> CatalogStatement<T, N, D> {
+impl<T, N, D, S> CatalogStatement<T, N, D, S> {
     pub fn allowed_read_only(&self) -> bool {
         matches!(
             self,
             Self::Use { .. }
                 | Self::SetRecursionDepth(_)
                 | Self::ShowRecursionDepth
+                | Self::SetSandbox(_)
+                | Self::ShowSandbox
                 | Self::ShowDatabases
                 | Self::ShowSchemas { .. }
                 | Self::ShowTablesFrom { .. }
@@ -85,7 +127,7 @@ impl<T, N, D> CatalogStatement<T, N, D> {
     }
 }
 
-impl<T, N, D> fmt::Debug for CatalogStatement<T, N, D> {
+impl<T, N, D, S> fmt::Debug for CatalogStatement<T, N, D, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("CatalogStatement([redacted])")
     }

@@ -228,6 +228,14 @@ pub struct JobRequest {
     /// job_id`).
     pub inputs: BTreeMap<String, String>,
     pub read_only: bool,
+    /// Monotonic session sandbox inherited from stateful transports (e.g. PGWire).
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub sandbox: goose_dataframe::context::SessionSandbox,
+    /// Optional out-slot receiving the overlay session's monotonic sandbox after execution.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub sandbox_out: Option<Arc<parking_lot::Mutex<goose_dataframe::context::SessionSandbox>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -2647,9 +2655,19 @@ impl JobManager {
                 .min();
         }
         let quota = &control.principal.quota;
-        req.limits.timeout_ms = ceiling(req.limits.timeout_ms, quota.max_timeout_ms);
-        req.limits.max_scan_bytes = ceiling(req.limits.max_scan_bytes, quota.max_scan_bytes);
-        req.limits.memory_limit = ceiling(req.limits.memory_limit, quota.max_memory_bytes);
+        req.read_only |= req.sandbox.read_only;
+        req.limits.timeout_ms = ceiling(
+            ceiling(req.limits.timeout_ms, quota.max_timeout_ms),
+            req.sandbox.timeout_ms,
+        );
+        req.limits.max_scan_bytes = ceiling(
+            ceiling(req.limits.max_scan_bytes, quota.max_scan_bytes),
+            req.sandbox.max_scan_bytes,
+        );
+        req.limits.memory_limit = ceiling(
+            ceiling(req.limits.memory_limit, quota.max_memory_bytes),
+            req.sandbox.max_memory_bytes,
+        );
         let recursion_ceiling = quota
             .max_recursion_depth
             .filter(|&v| v > 0)
@@ -2662,6 +2680,7 @@ impl JobManager {
                     .filter(|&v| v > 0),
             )
             .chain(workspace_recursion_ceiling)
+            .chain(req.sandbox.max_recursion_depth.filter(|&v| v > 0))
             .min();
         let restricted = req.read_only
             || control.jobs.options.read_only
@@ -2704,6 +2723,9 @@ impl JobManager {
             }
             if let Some(memory) = req.limits.memory_limit {
                 session.clamp_memory_limit(usize::try_from(memory).unwrap_or(usize::MAX));
+            }
+            if req.sandbox != goose_dataframe::context::SessionSandbox::default() {
+                session.merge_sandbox(req.sandbox);
             }
         }
         self.bind_job_inputs(control, req)
@@ -3007,6 +3029,10 @@ impl JobManager {
             Ok::<_, exn::Exn<ControlError>>((q, uri, bytes))
         }))
         .unwrap_or_else(|_| Err(exn::Exn::new(ControlError::internal("Job worker panicked"))));
+        if let Some(out) = &req.sandbox_out {
+            let final_sandbox = control.catalog.read_session().sandbox();
+            out.lock().merge(final_sandbox);
+        }
         // Roll back already saved batches when cancellation wins publication or a store update
         // fails.
         struct Publication<'a> {

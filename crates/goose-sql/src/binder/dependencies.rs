@@ -299,6 +299,7 @@ impl SourceCollector<'_> {
                         rw.default_db_applied = false;
                     }
                 }
+                CatalogStatement::SetSandbox(_) | CatalogStatement::ShowSandbox => {}
                 _ => read_only = false,
             },
             Statement::Exploratory(p) => {

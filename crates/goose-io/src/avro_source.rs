@@ -1063,6 +1063,10 @@ impl AvroTableSource {
         Self::open_locations(name, locations, credentials, false)
     }
 
+    pub fn keys(&self) -> &[String] {
+        &self.locations
+    }
+
     fn read_blocks(
         &self,
         split: &AvroMorsel,

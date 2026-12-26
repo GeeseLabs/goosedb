@@ -492,6 +492,8 @@ impl QueryPreview {
                     ContextStatement::Use { .. } => "Use",
                     ContextStatement::SetRecursionDepth(_) => "SetRecursionDepth",
                     ContextStatement::ShowRecursionDepth => "ShowRecursionDepth",
+                    ContextStatement::SetSandbox(_) => "SetSandbox",
+                    ContextStatement::ShowSandbox => "ShowSandbox",
                     ContextStatement::ShowDatabases => "ShowDatabases",
                     ContextStatement::ShowSchemas { .. } => "ShowSchemas",
                     ContextStatement::ShowViewsFrom { .. } => "ShowViews",
@@ -1028,6 +1030,16 @@ impl ControlPlane {
                 exn::bail!(ControlError::timeout("Query planning timed out"));
             }
             self.validate_stateless_sql(sql)?;
+            if preview.session.is_read_only() && goose_sql::validate_read_only_sql(sql).is_err() {
+                exn::bail!(ControlError::in_script(
+                    ControlError::access_denied(
+                        "Session is read-only; only read-only queries are allowed",
+                    )
+                    .into(),
+                    bound,
+                    offset,
+                ));
+            }
             let provider = self.schema_provider(&preview, PivotDiscovery::Reject);
             let statement =
                 preview
@@ -1049,6 +1061,21 @@ impl ControlPlane {
                 result
                     .inspect(self, &preview, &statement)
                     .map_err(|e| ControlError::in_script(e, bound, offset))?;
+            }
+            if let SqlStatement::Context(cmd) = &statement
+                && matches!(
+                    cmd.as_ref(),
+                    goose_sql::ContextStatement::SetSandbox(_)
+                        | goose_sql::ContextStatement::SetRecursionDepth(_)
+                )
+            {
+                preview
+                    .session
+                    .execute_context_statement((**cmd).clone())
+                    .map_err(|e| {
+                        ControlError::in_script(ControlError::from_dataframe(e), bound, offset)
+                    })?;
+                continue;
             }
             // The preview has its own session. Only TEMP view DDL is safe here:
             // subsequent statements can bind it without publishing catalog changes.

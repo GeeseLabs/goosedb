@@ -708,7 +708,12 @@ impl SessionContext {
         let _context = self.enter_context();
         let mut metadata = crate::internal::CatalogMetadata::default();
         let mut registered = self.registered_catalog();
-        registered.retain(|name, _| self.visible_table(name));
+        registered.retain(|name, source| {
+            self.visible_table(name)
+                && self
+                    .check_registered_source_policy(name, source.as_ref())
+                    .is_ok()
+        });
         for mount in self
             .runtime
             .mounts
@@ -764,7 +769,9 @@ impl SessionContext {
         for (name, source) in registered {
             metadata.tables.insert(vec![name], source.schema().clone());
         }
-        for (name, schema) in self.views().filter(|(name, _)| self.visible_table(name)) {
+        for (name, schema) in self.views().filter(|(name, _)| {
+            self.visible_table(name) && self.check_view_sources_policy(name).is_ok()
+        }) {
             metadata.tables.insert(vec![name.clone()], schema.clone());
         }
         metadata
@@ -945,6 +952,7 @@ impl SessionContext {
                     self.config.max_recursion_iterations,
                 )]]
             }
+            ContextStatement::ShowSandbox => self.sandbox_rows(),
             ContextStatement::ShowDatabases => {
                 let mut rows: Vec<Vec<ScalarValue>> = self
                     .runtime
@@ -1131,10 +1139,19 @@ impl SessionContext {
         let schema = goose_sql::context_statement_result_schema(&statement);
         match statement {
             ContextStatement::SetRecursionDepth(limit) => {
+                self.sandbox.check_recursion_depth_change(
+                    limit,
+                    self.max_recursion_ceiling,
+                    goose_exec::config::DEFAULT_MAX_RECURSION_ITERATIONS,
+                )?;
                 self.set_max_recursion_depth(
                     limit.unwrap_or(goose_exec::config::DEFAULT_MAX_RECURSION_ITERATIONS),
                 );
                 self.read_context_statement(&ContextStatement::ShowRecursionDepth)
+            }
+            ContextStatement::SetSandbox(update) => {
+                self.apply_sandbox_update(update)?;
+                self.read_context_statement(&ContextStatement::ShowSandbox)
             }
             ContextStatement::Use {
                 database,

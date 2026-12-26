@@ -30,6 +30,8 @@ pub use catalog::ContextOptions;
 pub use catalog::ContextStatement;
 pub use catalog::ContextTarget;
 pub use catalog::OptimizeKind;
+pub use catalog::SandboxSetting;
+pub use catalog::SandboxUpdate;
 pub use catalog::context_statement_result_schema;
 pub use catalog::parse_context_sql;
 pub use dependencies::PreparedRemoteSql;

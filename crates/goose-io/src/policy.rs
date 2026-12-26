@@ -351,6 +351,26 @@ impl LocationPolicy {
         self.grants.as_deref().is_some_and(|g| g.enforce_remote)
     }
 
+    /// Confines local filesystem access to an empty allow-list and removes any local grants while
+    /// preserving existing remote grants and HTTP policy.
+    pub fn deny_local_access(&mut self) {
+        self.local = LocalPathPolicy::Confined { roots: Vec::new() };
+        if let Some(grants) = self.grants.as_deref_mut() {
+            grants
+                .entries
+                .retain(|g| !matches!(g.target, grant::GrantTarget::Local(_)));
+        }
+    }
+
+    /// Returns true when local filesystem reads and writes are completely disabled.
+    pub fn is_local_denied(&self) -> bool {
+        matches!(&self.local, LocalPathPolicy::Confined { roots } if roots.is_empty())
+            && !self
+                .grants()
+                .iter()
+                .any(|g| matches!(g.target, grant::GrantTarget::Local(_)))
+    }
+
     #[doc(hidden)]
     pub fn with_denied_local_roots(mut self, roots: Vec<PathBuf>) -> Self {
         if !roots.is_empty() {
