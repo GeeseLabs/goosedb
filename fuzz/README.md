@@ -27,7 +27,7 @@ without a fuzzing toolchain:
 
 ```sh
 cargo test -p goose-test-utils --test fuzz_smoke
-cargo test -p goose-control --lib fuzzing
+cargo test -p goose-control --test it fuzzing
 # A different mutation stream, or more cases per target:
 GOOSE_FUZZ_SMOKE_SEED=7 GOOSE_FUZZ_SMOKE_CASES=20000 cargo test --release -p goose-test-utils --test fuzz_smoke
 ```

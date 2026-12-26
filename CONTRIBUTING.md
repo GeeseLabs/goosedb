@@ -301,11 +301,11 @@ Choose the smallest layer that can expose the regression. Give each test one rea
 
 | Command | Scope | Where to add a case |
 | --- | --- | --- |
-| `cargo x test --layer unit` | Private invariants, state transitions and algorithms | Beside the implementation under `#[cfg(test)]`. This also runs binary and test-enabled example harnesses. |
+| `cargo x test --layer unit` | Private invariants, state transitions and algorithms | `tests/unit.rs` or `tests/unit/main.rs`. This also runs library, binary and test-enabled example harnesses. |
 | `cargo x test --layer behavior` | Public API results, error codes, SQL semantics and plans | `tests/behavior.rs`, `tests/behavior/main.rs`, a focused contract suite, or `tests/sqllogictest/*.slt` |
 | `cargo x test --layer integration` | Storage, worker coordination, spill, protocol and cross-mode interactions | `tests/it/main.rs` or a dedicated integration matrix |
 
-Put `--layer` first after `test`. Append a name filter or `-- --list` to narrow or inspect a run. The runner discovers targets from Cargo metadata. External suites named `it` and the standalone matrices in [external_test_layer](xtask/src/main.rs) run in integration. Other external suites run in behavior. Run `cargo x test` locally for all three layers and doctests. CI reports each layer in a separate step of the same OS and Rust version job and runs `cargo test --workspace --doc` for doctests. A failing layer leaves the other layers enabled so each reports its own failures.
+Put `--layer` first after `test`. Append a name filter or `-- --list` to narrow or inspect a run. The runner discovers targets from Cargo metadata. External suites named `unit` run in unit. Suites named `it` and the standalone matrices in [external_test_layer](xtask/src/main.rs) run in integration. Other external suites run in behavior. Run `cargo x test` locally for all three layers and doctests. CI reports each layer in a separate step of the same OS and Rust version job and runs `cargo test --workspace --doc` for doctests. A failing layer leaves the other layers enabled so each reports its own failures.
 
 Use a barrier, notification, or controlled clock for scheduling and latency. `cargo x policy` rejects new `thread::sleep` and `tokio::time::sleep` calls in `crates/*/tests/`; only a test of a real timeout or process lifecycle may raise its file's count in `TEST_WALL_CLOCK_SLEEP_ALLOWLIST` (`xtask/src/policy.rs`). Set timeouts to bound waits for progress. Verify cache hits, admission, cleanup and work saved with returned data, counters or observed state. Use benchmarks for throughput comparisons.
 
@@ -329,7 +329,8 @@ Float values follow SQL semantics by default: every `NaN` equals `NaN` and `-0.0
 
 ### Distributed layout property tests
 
-Run `cargo test --locked -p goose-exec --lib layout_property` for the fixed-seed suite.
+Run `cargo test --locked -p goose-exec --test unit layout_property` for the fixed-seed suite.
+Filtered CI jobs check the same arguments with `-- --list` first and fail if no tests match.
 Set `PROPTEST_CASES=10000` and `PROPTEST_RNG_SEED` to a recorded unsigned integer
 to replay a longer run. The nightly SQL correctness workflow logs its random seed and
 runs 10,000 cases per property, including the TCP adaptive join check. Proptest shrinks a failure and saves its seed in
