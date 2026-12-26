@@ -14,6 +14,7 @@
 
 //! Schema-checked vector programs with shared eager subexpressions and isolated guards.
 
+pub(crate) mod case;
 pub(crate) mod dag;
 pub(crate) mod eval;
 pub(crate) mod filter;
@@ -27,14 +28,9 @@ use dag::DagBlock;
 pub(crate) use eval::literal_vector;
 pub(crate) use eval::widen_column;
 use filter::CompiledFilter;
-use goose_ir::BinaryOp;
-use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -43,7 +39,6 @@ pub(crate) use prepare::active_safe_filter_expr;
 use prepare::collect_bound_slots;
 pub(crate) use prepare::expr_decimal_inputs_in_contract;
 use prepare::prepare_scalar_expr;
-use prepare::resolve_active;
 pub(crate) use prepare::simple_predicate;
 
 use crate::ExecError;

@@ -17,23 +17,32 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_function::BinaryOpEntry;
+use goose_function::FuncRegistry;
 use goose_function::ScalarFuncEntry;
 use goose_function::select_boolean;
+use goose_ir::BinaryOp;
+use goose_ir::DataType;
+use goose_ir::ScalarFunc;
+use goose_ir::ScalarValue;
+use goose_ir::UnaryOp;
 use goose_vector::AlignedBuffer;
-use goose_vector::Bitmap;
-use goose_vector::MutableBitmap;
-use goose_vector::MutableBuffer;
+use goose_vector::FlatVector;
 use goose_vector::QueryDeadline;
-use goose_vector::StringViewBuilder;
+use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
+use goose_vector::Vector;
 use goose_vector::eval_memory::EvalScratchGuard;
 
-use super::dag::Block;
+use super::case;
+use super::dag::DagBlock;
 use super::dag::DagNode;
 use super::dag::Op;
-use super::*;
+use super::dag::binary as lookup_binary;
+use super::prepare::resolve_active;
+use crate::ExecError;
 
 pub type Value = Vector;
-type Mask<'a> = Option<&'a SelectivityVector>;
+pub(super) type Mask<'a> = Option<&'a SelectivityVector>;
 
 #[derive(Clone, Copy)]
 pub struct Frame<'a> {
@@ -103,44 +112,6 @@ fn copy_try_rows(
         };
     }
     Ok(())
-}
-
-/// Admit the decoded concat peak before materializing any branch. Reordering
-/// shares its slabs and arena, so only their retained payload outlives concat.
-fn assemble_case(
-    target: &DataType,
-    parts: &[Vector],
-    order: &[u32],
-) -> exn::Result<Vector, ExecError> {
-    let mut scratch = EvalScratchGuard::default();
-    if goose_vector::eval_memory::is_active() {
-        scratch
-            .try_reserve_total(crate::operators::window::concat_workspace_bytes(parts))
-            .map_err(ExecError::from_vector)?;
-    }
-    let vectors: Vec<_> = parts.iter().collect();
-    let joined = Vector::concat(target, &vectors).map_err(ExecError::from_vector)?;
-    if joined.len() == order.len() && matches!(&joined, Vector::Constant(_)) {
-        scratch.transfer_to_scope();
-        return Ok(joined);
-    }
-    let out = joined
-        .gather_with_indices(order)
-        .map_err(ExecError::from_vector)?;
-    let retained = match &out {
-        Vector::Flat(FlatVector::Variant { arena, .. }) => arena.len(),
-        Vector::Flat(FlatVector::Utf8 { .. } | FlatVector::Binary { .. }) => parts
-            .iter()
-            .map(crate::operators::window::peeled_constant_payload_bytes)
-            .sum(),
-        _ => 0,
-    };
-    drop(joined);
-    scratch
-        .try_resize(retained)
-        .map_err(ExecError::from_vector)?;
-    scratch.transfer_to_scope();
-    Ok(out)
 }
 
 pub(crate) fn widen_column(input: &Value, ty: &DataType) -> exn::Result<Value, ExecError> {
@@ -233,17 +204,17 @@ pub fn scalar(
     if goose_vector::eval_memory::is_active()
         && !active.is_some_and(SelectivityVector::is_empty_selection)
     {
-        use ScalarFunc::*;
         let flatten = match entry.func {
-            Hex | Round => true,
-            Abs => !ty.is_unsigned_integer(),
-            ExtractYear => active.is_none() && refs[0].data_type() == DataType::Date32,
-            ParseJson | TryParseJson => {
+            ScalarFunc::Hex | ScalarFunc::Round => true,
+            ScalarFunc::Abs => !ty.is_unsigned_integer(),
+            ScalarFunc::ExtractYear => active.is_none() && refs[0].data_type() == DataType::Date32,
+            ScalarFunc::ParseJson | ScalarFunc::TryParseJson => {
                 refs[0].data_type() == DataType::Utf8 && refs[0].broadcast_value().is_none()
             }
-            VariantTypeof | ArrayLength | ObjectKeys | IsNullValue => {
-                refs[0].broadcast_value().is_none()
-            }
+            ScalarFunc::VariantTypeof
+            | ScalarFunc::ArrayLength
+            | ScalarFunc::ObjectKeys
+            | ScalarFunc::IsNullValue => refs[0].broadcast_value().is_none(),
             _ => false,
         };
         if flatten {
@@ -280,25 +251,25 @@ pub fn scalar(
     Ok(out)
 }
 
-struct RunRollback {
-    mark: usize,
-    armed: bool,
+pub(super) struct EvalRollback {
+    pub(super) mark: usize,
+    pub(super) armed: bool,
 }
 
-impl RunRollback {
-    fn enter() -> Self {
+impl EvalRollback {
+    pub(super) fn enter() -> Self {
         Self {
             mark: goose_vector::eval_memory::held_bytes(),
             armed: goose_vector::eval_memory::is_active(),
         }
     }
 
-    fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
-impl Drop for RunRollback {
+impl Drop for EvalRollback {
     fn drop(&mut self) {
         if self.armed {
             let now = goose_vector::eval_memory::held_bytes();
@@ -540,7 +511,7 @@ impl DagBlock {
     ) -> exn::Result<Vec<Value>, ExecError> {
         // Declared before `slots`/`args` so on any error return, `slots` and `args` drop
         // first and `rollback` releases all bytes reserved by this failed invocation.
-        let mut rollback = RunRollback::enter();
+        let mut rollback = EvalRollback::enter();
         let mut slots: Vec<Slot> = Vec::with_capacity(self.nodes.len());
         let mut args = Vec::new();
         // Leaf-only blocks whose every node feeds an output never retire an
@@ -1019,11 +990,26 @@ impl DagNode {
                     nulls: None,
                 })
             }
-            Op::Between { ge, le, and, not } => {
-                let lower = binary(ge, &args[0], &args[1], active, ty)?;
-                let upper = binary(le, &args[0], &args[2], active, ty)?;
-                let out = binary(and, &lower, &upper, active, ty)?;
-                if let Some(entry) = not {
+            Op::Between { negated } => {
+                let lower = binary(
+                    lookup_binary(BinaryOp::GtEq),
+                    &args[0],
+                    &args[1],
+                    active,
+                    ty,
+                )?;
+                let upper = binary(
+                    lookup_binary(BinaryOp::LtEq),
+                    &args[0],
+                    &args[2],
+                    active,
+                    ty,
+                )?;
+                let out = binary(lookup_binary(BinaryOp::And), &lower, &upper, active, ty)?;
+                if *negated {
+                    let entry = FuncRegistry::get()
+                        .unary(UnaryOp::Not)
+                        .expect("registered NOT");
                     (entry.eval)(entry.op, &out, active, ty).map_err(ExecError::from_function)?
                 } else {
                     out
@@ -1106,7 +1092,7 @@ impl DagNode {
                 }
                 // The logical kernel builds fresh result words, so no RHS
                 // storage survives the combination.
-                let _rhs_memory = RunRollback::enter();
+                let _rhs_memory = EvalRollback::enter();
                 let rhs = right.value(frame, Some(&remaining))?;
                 let mut decoded = EvalScratchGuard::default();
                 if !matches!((&args[0], &rhs), (Vector::Constant(_), Vector::Constant(_))) {
@@ -1120,7 +1106,7 @@ impl DagNode {
                 }
                 binary(entry, &args[0], &rhs, active, ty)?
             }
-            Op::Coalesce(entry, rest) => {
+            Op::Coalesce(rest) => {
                 let mut remaining = active.cloned().unwrap_or_else(|| SelectivityVector::all(n));
                 for arg in rest {
                     let Some(valid) = args.last().unwrap().null_bitmap() else {
@@ -1132,6 +1118,9 @@ impl DagNode {
                     }
                     args.push(arg.value(frame, Some(&remaining))?);
                 }
+                let entry = FuncRegistry::get()
+                    .scalar(ScalarFunc::Coalesce)
+                    .expect("registered COALESCE");
                 scalar(entry, args, active, ty, n, frame.preserve_dictionaries)?
             }
             Op::Try(block) => return block.try_eval(frame, active, ty),
@@ -1144,7 +1133,7 @@ impl DagNode {
                 if let Some(filter) = simple
                     && let Ok(selected) = filter.eval_frame(frame, active)
                 {
-                    return simple_case(
+                    return case::simple_case(
                         frame,
                         ty,
                         &branches[0].1,
@@ -1153,7 +1142,7 @@ impl DagNode {
                         selected,
                     );
                 }
-                return case(
+                return case::case(
                     frame,
                     ty,
                     operand.as_ref(),
@@ -1184,1011 +1173,4 @@ fn dynamic_in(args: &[Value], negated: bool, active: Mask<'_>, n: usize) -> Vect
         }
         result
     })
-}
-
-fn simple_case(
-    frame: Frame<'_>,
-    ty: &DataType,
-    then: &Block,
-    otherwise: Option<&Block>,
-    active: Mask<'_>,
-    selected: SelectivityVector,
-) -> exn::Result<Value, ExecError> {
-    let n = frame.batch.num_rows;
-    let mask = active.and_then(SelectivityVector::bitmap);
-    if selected.is_empty_selection() {
-        let other = match otherwise {
-            Some(b) => b.value(frame, active)?,
-            None => return Ok(Vector::new_null(ty.clone(), n)),
-        };
-        if mask.is_some_and(|m| m.any_set() && !m.all_set()) {
-            goose_vector::eval_memory::try_reserve_eval_bytes(other.cast_workspace(ty, true))
-                .map_err(ExecError::from_vector)?;
-        }
-        return other
-            .clone()
-            .with_active_rows(mask)
-            .map_err(ExecError::from_vector);
-    }
-    // Evaluate `then` strictly on `selected` rows rather than the full `active` set.
-    let value = then.value(frame, Some(&selected))?;
-    if selected.is_all_selected() {
-        return Ok(value);
-    }
-    let Some(other_block) = otherwise else {
-        let bytes = value.cast_workspace(ty, true);
-        goose_vector::eval_memory::try_reserve_eval_bytes(bytes).map_err(ExecError::from_vector)?;
-        return value
-            .clone()
-            .with_active_rows(selected.bitmap())
-            .map_err(ExecError::from_vector);
-    };
-    let other = other_block.value(frame, active)?;
-    if other.is_null(0) {
-        let bytes = value.cast_workspace(ty, true);
-        goose_vector::eval_memory::try_reserve_eval_bytes(bytes).map_err(ExecError::from_vector)?;
-        return value
-            .clone()
-            .with_active_rows(selected.bitmap())
-            .map_err(ExecError::from_vector);
-    }
-    let mask = selected.into_bitmap();
-    let active = active.and_then(SelectivityVector::bitmap);
-    let mut scratch = EvalScratchGuard::default();
-    let bits = bitmap_bytes(n);
-    let validity_bytes = if value.may_have_nulls() { bits } else { 0 };
-    let data = match ty {
-        DataType::Boolean => bits,
-        _ if ty.is_variable_width() => 0, // The view builder admits its own output.
-        _ => n.saturating_mul(ty.nominal_byte_width()),
-    };
-    goose_vector::eval_memory::try_reserve_eval_bytes(data.saturating_add(validity_bytes))
-        .map_err(ExecError::from_vector)?;
-    // Flattening and transient bitmap complements coexist with the output.
-    scratch
-        .try_reserve_total(
-            crate::operators::window::flatten_workspace_bytes(&value).saturating_add(
-                if validity_bytes != 0 || *ty == DataType::Boolean {
-                    bits
-                } else {
-                    0
-                },
-            ),
-        )
-        .map_err(ExecError::from_vector)?;
-    let mut result = value.try_to_flat_shared().map_err(ExecError::from_vector)?;
-    let validity = result.nulls().map(|n| n.bitwise_or(&mask.bitwise_not()));
-    let validity = goose_vector::bitmap::combine_nulls(validity.as_ref(), active);
-    let len = n;
-    let other = other.get_scalar(0);
-    macro_rules! select_values {
-        ($values:expr, $fallback:expr) => {{
-            let mut out = MutableBuffer::with_capacity(len);
-            for (r, &v) in $values.as_slice().iter().enumerate() {
-                out.push(if mask.is_set(r) { v } else { $fallback });
-            }
-            *$values = out.freeze();
-        }};
-    }
-    goose_vector::match_primitive_types!(|Kind, Prim|
-        match (&mut result, other) {
-            #((FlatVector::Kind { values, .. }, ScalarValue::Kind(v)) => select_values!(values, v),)*
-            (FlatVector::Decimal128 { values, .. }, ScalarValue::Decimal128(v, ..)) => {
-                select_values!(values, v)
-            }
-            (FlatVector::Boolean { values, .. }, ScalarValue::Boolean(v)) => {
-                *values = if v {
-                    values.bitwise_or(&mask.bitwise_not())
-                } else {
-                    values.bitwise_and(&mask)
-                };
-            }
-            (FlatVector::Utf8 { views, buffers, .. }, ScalarValue::Utf8(v)) => {
-                let mut out =
-                    StringViewBuilder::try_with_capacity(len).map_err(ExecError::from_vector)?;
-                for r in 0..len {
-                    if validity.as_ref().is_some_and(|n| !n.is_set(r)) {
-                        out.append_null();
-                    } else {
-                        out.try_append_str(if mask.is_set(r) {
-                            views[r].as_str(buffers)
-                        } else {
-                            &v
-                        })
-                        .map_err(ExecError::from_vector)?;
-                    }
-                }
-                return Ok(Vector::Flat(out.finish()));
-            }
-            (FlatVector::Binary { views, buffers, .. }, ScalarValue::Binary(v)) => {
-                let mut out = goose_vector::BinaryViewBuilder::try_with_capacity(len)
-                    .map_err(ExecError::from_vector)?;
-                for r in 0..len {
-                    if validity.as_ref().is_some_and(|n| !n.is_set(r)) {
-                        out.append_null();
-                    } else {
-                        out.try_append(if mask.is_set(r) {
-                            views[r].0.as_bytes(buffers)
-                        } else {
-                            &v
-                        })
-                        .map_err(ExecError::from_vector)?;
-                    }
-                }
-                return Ok(Vector::Flat(out.finish()));
-            }
-            _ => exn::bail!(ExecError::internal("Unexpected simple CASE branch type")),
-        }
-    );
-    Ok(Vector::Flat(result.with_validity(validity)))
-}
-
-/// Pre-allocated in-place target buffer for general `CASE WHEN`, eliminating per-branch
-/// `Vector::concat` and second `gather_with_indices` permutation copies.
-enum CaseTarget {
-    Boolean {
-        values: MutableBitmap,
-        valid: MutableBitmap,
-    },
-    Int8 {
-        values: MutableBuffer<i8>,
-        valid: MutableBitmap,
-    },
-    Int16 {
-        values: MutableBuffer<i16>,
-        valid: MutableBitmap,
-    },
-    Int32 {
-        values: MutableBuffer<i32>,
-        valid: MutableBitmap,
-    },
-    Int64 {
-        values: MutableBuffer<i64>,
-        valid: MutableBitmap,
-    },
-    UInt8 {
-        values: MutableBuffer<u8>,
-        valid: MutableBitmap,
-    },
-    UInt16 {
-        values: MutableBuffer<u16>,
-        valid: MutableBitmap,
-    },
-    UInt32 {
-        values: MutableBuffer<u32>,
-        valid: MutableBitmap,
-    },
-    UInt64 {
-        values: MutableBuffer<u64>,
-        valid: MutableBitmap,
-    },
-    Float32 {
-        values: MutableBuffer<f32>,
-        valid: MutableBitmap,
-    },
-    Float64 {
-        values: MutableBuffer<f64>,
-        valid: MutableBitmap,
-    },
-    Date32 {
-        values: MutableBuffer<i32>,
-        valid: MutableBitmap,
-    },
-    TimestampMicros {
-        values: MutableBuffer<i64>,
-        valid: MutableBitmap,
-    },
-    Decimal128 {
-        values: MutableBuffer<i128>,
-        valid: MutableBitmap,
-        precision: u8,
-        scale: i8,
-    },
-    Utf8 {
-        views: MutableBuffer<goose_vector::StringView>,
-        buffers: Vec<goose_vector::StringBuffer>,
-        valid: MutableBitmap,
-    },
-    Binary {
-        views: MutableBuffer<goose_vector::BinaryView>,
-        buffers: Vec<goose_vector::StringBuffer>,
-        valid: MutableBitmap,
-    },
-}
-
-impl CaseTarget {
-    fn supports(target: &DataType) -> bool {
-        matches!(
-            target,
-            DataType::Boolean
-                | DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-                | DataType::Float32
-                | DataType::Float64
-                | DataType::Date32
-                | DataType::TimestampMicros
-                | DataType::Decimal(..)
-                | DataType::Utf8
-                | DataType::Binary
-        )
-    }
-
-    fn try_new(target: &DataType, n: usize) -> exn::Result<Self, ExecError> {
-        let bits = bitmap_bytes(n);
-        let data_bytes = match target {
-            DataType::Boolean => bits,
-            DataType::Utf8 | DataType::Binary => {
-                n.saturating_mul(size_of::<goose_vector::StringView>())
-            }
-            _ => n.saturating_mul(target.nominal_byte_width()),
-        };
-        goose_vector::eval_memory::try_reserve_eval_bytes(data_bytes.saturating_add(bits))
-            .map_err(ExecError::from_vector)?;
-        let valid = MutableBitmap::new_all_unset(n);
-        Ok(match *target {
-            DataType::Boolean => Self::Boolean {
-                values: MutableBitmap::new_all_unset(n),
-                valid,
-            },
-            DataType::Int8 => Self::Int8 {
-                values: MutableBuffer::zeroed(n),
-                valid,
-            },
-            DataType::Int16 => Self::Int16 {
-                values: MutableBuffer::zeroed(n),
-                valid,
-            },
-            DataType::Int32 => Self::Int32 {
-                values: MutableBuffer::zeroed(n),
-                valid,
-            },
-            DataType::Int64 => Self::Int64 {
-                values: MutableBuffer::zeroed(n),
-                valid,
-            },
-            DataType::UInt8 => Self::UInt8 {
-                values: MutableBuffer::zeroed(n),
-                valid,
-            },
-            DataType::UInt16 => Self::UInt16 {
-                values: MutableBuffer::zeroed(n),
-                valid,
-            },
-            DataType::UInt32 => Self::UInt32 {
-                values: MutableBuffer::zeroed(n),
-                valid,
-            },
-            DataType::UInt64 => Self::UInt64 {
-                values: MutableBuffer::zeroed(n),
-                valid,
-            },
-            DataType::Float32 => Self::Float32 {
-                values: MutableBuffer::zeroed(n),
-                valid,
-            },
-            DataType::Float64 => Self::Float64 {
-                values: MutableBuffer::zeroed(n),
-                valid,
-            },
-            DataType::Date32 => Self::Date32 {
-                values: MutableBuffer::zeroed(n),
-                valid,
-            },
-            DataType::TimestampMicros => Self::TimestampMicros {
-                values: MutableBuffer::zeroed(n),
-                valid,
-            },
-            DataType::Decimal(precision, scale) => Self::Decimal128 {
-                values: MutableBuffer::zeroed(n),
-                valid,
-                precision,
-                scale,
-            },
-            DataType::Utf8 => Self::Utf8 {
-                views: MutableBuffer::zeroed(n),
-                buffers: Vec::new(),
-                valid,
-            },
-            DataType::Binary => Self::Binary {
-                views: MutableBuffer::zeroed(n),
-                buffers: Vec::new(),
-                valid,
-            },
-            _ => unreachable!("CaseTarget::supports checked"),
-        })
-    }
-
-    fn is_fixed_width(&self) -> bool {
-        !matches!(self, Self::Utf8 { .. } | Self::Binary { .. })
-    }
-
-    /// Scatters `src` (length `rows.len()`) directly into target positions `rows`.
-    fn scatter(&mut self, rows: &[u32], src: &Vector) -> exn::Result<(), ExecError> {
-        debug_assert_eq!(rows.len(), src.len());
-        macro_rules! scatter_prim {
-            ($dst:expr, $valid:expr, $kind:ident) => {{
-                let slice = $dst.as_mut_slice();
-                match src {
-                    Vector::Constant(c) => {
-                        if let ScalarValue::$kind(v) = *c.value() {
-                            for &r in rows {
-                                let idx = r as usize;
-                                slice[idx] = v;
-                                $valid.set(idx);
-                            }
-                        }
-                    }
-                    Vector::Flat(FlatVector::$kind { values, nulls }) => {
-                        let sv = values.as_slice();
-                        match nulls {
-                            None => {
-                                for (i, &r) in rows.iter().enumerate() {
-                                    let idx = r as usize;
-                                    slice[idx] = sv[i];
-                                    $valid.set(idx);
-                                }
-                            }
-                            Some(n) => {
-                                for (i, &r) in rows.iter().enumerate() {
-                                    if n.is_set(i) {
-                                        let idx = r as usize;
-                                        slice[idx] = sv[i];
-                                        $valid.set(idx);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Vector::Dictionary(d) => {
-                        let FlatVector::$kind { values, nulls: vn } = d.values.as_ref() else {
-                            exn::bail!(ExecError::internal("Mismatched CASE branch dictionary"));
-                        };
-                        let sv = values.as_slice();
-                        let codes = d.indices.as_slice();
-                        for (i, &r) in rows.iter().enumerate() {
-                            if d.nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                                continue;
-                            }
-                            let code = codes[i] as usize;
-                            if vn.as_ref().is_some_and(|n| !n.is_set(code)) {
-                                continue;
-                            }
-                            let idx = r as usize;
-                            slice[idx] = sv[code];
-                            $valid.set(idx);
-                        }
-                    }
-                    _ => exn::bail!(ExecError::internal("Mismatched CASE branch type")),
-                }
-            }};
-        }
-
-        match self {
-            Self::Boolean { values, valid } => match src {
-                Vector::Constant(c) => {
-                    if let ScalarValue::Boolean(b) = *c.value() {
-                        for &r in rows {
-                            let idx = r as usize;
-                            if b {
-                                values.set(idx);
-                            }
-                            valid.set(idx);
-                        }
-                    }
-                }
-                Vector::Flat(FlatVector::Boolean {
-                    values: sv, nulls, ..
-                }) => {
-                    for (i, &r) in rows.iter().enumerate() {
-                        if nulls.as_ref().is_none_or(|n| n.is_set(i)) {
-                            let idx = r as usize;
-                            if sv.is_set(i) {
-                                values.set(idx);
-                            }
-                            valid.set(idx);
-                        }
-                    }
-                }
-                Vector::Dictionary(d) => {
-                    let FlatVector::Boolean {
-                        values: sv,
-                        nulls: vn,
-                        ..
-                    } = d.values.as_ref()
-                    else {
-                        exn::bail!(ExecError::internal("Mismatched CASE Boolean dictionary"));
-                    };
-                    let codes = d.indices.as_slice();
-                    for (i, &r) in rows.iter().enumerate() {
-                        if d.nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                            continue;
-                        }
-                        let code = codes[i] as usize;
-                        if vn.as_ref().is_some_and(|n| !n.is_set(code)) {
-                            continue;
-                        }
-                        let idx = r as usize;
-                        if sv.is_set(code) {
-                            values.set(idx);
-                        }
-                        valid.set(idx);
-                    }
-                }
-                _ => exn::bail!(ExecError::internal("Mismatched CASE Boolean branch")),
-            },
-            Self::Int8 { values, valid } => scatter_prim!(values, valid, Int8),
-            Self::Int16 { values, valid } => scatter_prim!(values, valid, Int16),
-            Self::Int32 { values, valid } => scatter_prim!(values, valid, Int32),
-            Self::Int64 { values, valid } => scatter_prim!(values, valid, Int64),
-            Self::UInt8 { values, valid } => scatter_prim!(values, valid, UInt8),
-            Self::UInt16 { values, valid } => scatter_prim!(values, valid, UInt16),
-            Self::UInt32 { values, valid } => scatter_prim!(values, valid, UInt32),
-            Self::UInt64 { values, valid } => scatter_prim!(values, valid, UInt64),
-            Self::Float32 { values, valid } => scatter_prim!(values, valid, Float32),
-            Self::Float64 { values, valid } => scatter_prim!(values, valid, Float64),
-            Self::Date32 { values, valid } => scatter_prim!(values, valid, Date32),
-            Self::TimestampMicros { values, valid } => {
-                scatter_prim!(values, valid, TimestampMicros)
-            }
-            Self::Decimal128 { values, valid, .. } => {
-                let slice = values.as_mut_slice();
-                match src {
-                    Vector::Constant(c) => {
-                        if let ScalarValue::Decimal128(v, ..) = *c.value() {
-                            for &r in rows {
-                                let idx = r as usize;
-                                slice[idx] = v;
-                                valid.set(idx);
-                            }
-                        }
-                    }
-                    Vector::Flat(FlatVector::Decimal128 {
-                        values: sv, nulls, ..
-                    }) => {
-                        let s = sv.as_slice();
-                        for (i, &r) in rows.iter().enumerate() {
-                            if nulls.as_ref().is_none_or(|n| n.is_set(i)) {
-                                let idx = r as usize;
-                                slice[idx] = s[i];
-                                valid.set(idx);
-                            }
-                        }
-                    }
-                    Vector::Dictionary(d) => {
-                        let FlatVector::Decimal128 {
-                            values: sv,
-                            nulls: vn,
-                            ..
-                        } = d.values.as_ref()
-                        else {
-                            exn::bail!(ExecError::internal("Mismatched CASE Decimal dictionary"));
-                        };
-                        let s = sv.as_slice();
-                        let codes = d.indices.as_slice();
-                        for (i, &r) in rows.iter().enumerate() {
-                            if d.nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                                continue;
-                            }
-                            let code = codes[i] as usize;
-                            if vn.as_ref().is_some_and(|n| !n.is_set(code)) {
-                                continue;
-                            }
-                            let idx = r as usize;
-                            slice[idx] = s[code];
-                            valid.set(idx);
-                        }
-                    }
-                    _ => exn::bail!(ExecError::internal("Mismatched CASE Decimal branch")),
-                }
-            }
-            Self::Utf8 {
-                views,
-                buffers,
-                valid,
-            } => {
-                let dst = views.as_mut_slice();
-                match src {
-                    Vector::Constant(c) => {
-                        if let ScalarValue::Utf8(s) = c.value() {
-                            let bytes = s.as_bytes();
-                            let view = if bytes.len() <= goose_vector::StringView::INLINE_MAX {
-                                goose_vector::StringView::new_inline(bytes)
-                            } else {
-                                goose_vector::eval_memory::try_reserve_eval_bytes(bytes.len())
-                                    .map_err(ExecError::from_vector)?;
-                                let buf_idx = u32::try_from(buffers.len()).map_err(|_| {
-                                    ExecError::internal("CASE Utf8 buffer index overflow")
-                                })?;
-                                buffers.push(goose_vector::StringBuffer::from(bytes.to_vec()));
-                                goose_vector::StringView::new_out_of_line(bytes, buf_idx, 0)
-                            };
-                            for &r in rows {
-                                let idx = r as usize;
-                                dst[idx] = view;
-                                valid.set(idx);
-                            }
-                        }
-                    }
-                    Vector::Flat(FlatVector::Utf8 {
-                        views: sv,
-                        buffers: sb,
-                        nulls,
-                    }) => {
-                        let base_buf = u32::try_from(buffers.len())
-                            .map_err(|_| ExecError::internal("CASE Utf8 buffer index overflow"))?;
-                        let mut remap_needed = false;
-                        for (i, &r) in rows.iter().enumerate() {
-                            if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                                continue;
-                            }
-                            let mut v = sv[i];
-                            if !v.is_inline() {
-                                remap_needed = true;
-                                let (old_buf, _) = v.out_of_line_loc();
-                                v.set_buf_idx(base_buf + old_buf);
-                            }
-                            let idx = r as usize;
-                            dst[idx] = v;
-                            valid.set(idx);
-                        }
-                        if remap_needed {
-                            goose_vector::eval_memory::try_reserve_eval_bytes(
-                                sb.len()
-                                    .saturating_mul(size_of::<goose_vector::StringBuffer>()),
-                            )
-                            .map_err(ExecError::from_vector)?;
-                            buffers.extend(sb.iter().cloned());
-                        }
-                    }
-                    Vector::Dictionary(d) => {
-                        let FlatVector::Utf8 {
-                            views: sv,
-                            buffers: sb,
-                            nulls: vn,
-                        } = d.values.as_ref()
-                        else {
-                            exn::bail!(ExecError::internal("Mismatched CASE Utf8 dictionary"));
-                        };
-                        let base_buf = u32::try_from(buffers.len())
-                            .map_err(|_| ExecError::internal("CASE Utf8 buffer index overflow"))?;
-                        let mut remap_needed = false;
-                        let codes = d.indices.as_slice();
-                        for (i, &r) in rows.iter().enumerate() {
-                            if d.nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                                continue;
-                            }
-                            let code = codes[i] as usize;
-                            if vn.as_ref().is_some_and(|n| !n.is_set(code)) {
-                                continue;
-                            }
-                            let mut v = sv[code];
-                            if !v.is_inline() {
-                                remap_needed = true;
-                                let (old_buf, _) = v.out_of_line_loc();
-                                v.set_buf_idx(base_buf + old_buf);
-                            }
-                            let idx = r as usize;
-                            dst[idx] = v;
-                            valid.set(idx);
-                        }
-                        if remap_needed {
-                            goose_vector::eval_memory::try_reserve_eval_bytes(
-                                sb.len()
-                                    .saturating_mul(size_of::<goose_vector::StringBuffer>()),
-                            )
-                            .map_err(ExecError::from_vector)?;
-                            buffers.extend(sb.iter().cloned());
-                        }
-                    }
-                    _ => exn::bail!(ExecError::internal("Mismatched CASE Utf8 branch")),
-                }
-            }
-            Self::Binary {
-                views,
-                buffers,
-                valid,
-            } => {
-                let dst = views.as_mut_slice();
-                match src {
-                    Vector::Constant(c) => {
-                        if let ScalarValue::Binary(bytes) = c.value() {
-                            let view = if bytes.len() <= goose_vector::StringView::INLINE_MAX {
-                                goose_vector::BinaryView::from(
-                                    goose_vector::StringView::new_inline(bytes),
-                                )
-                            } else {
-                                goose_vector::eval_memory::try_reserve_eval_bytes(bytes.len())
-                                    .map_err(ExecError::from_vector)?;
-                                let buf_idx = u32::try_from(buffers.len()).map_err(|_| {
-                                    ExecError::internal("CASE Binary buffer index overflow")
-                                })?;
-                                buffers.push(goose_vector::StringBuffer::from(bytes.clone()));
-                                goose_vector::BinaryView::from(
-                                    goose_vector::StringView::new_out_of_line(bytes, buf_idx, 0),
-                                )
-                            };
-                            for &r in rows {
-                                let idx = r as usize;
-                                dst[idx] = view;
-                                valid.set(idx);
-                            }
-                        }
-                    }
-                    Vector::Flat(FlatVector::Binary {
-                        views: sv,
-                        buffers: sb,
-                        nulls,
-                    }) => {
-                        let base_buf = u32::try_from(buffers.len()).map_err(|_| {
-                            ExecError::internal("CASE Binary buffer index overflow")
-                        })?;
-                        let mut remap_needed = false;
-                        for (i, &r) in rows.iter().enumerate() {
-                            if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                                continue;
-                            }
-                            let mut v = sv[i].0;
-                            if !v.is_inline() {
-                                remap_needed = true;
-                                let (old_buf, _) = v.out_of_line_loc();
-                                v.set_buf_idx(base_buf + old_buf);
-                            }
-                            let idx = r as usize;
-                            dst[idx] = goose_vector::BinaryView::from(v);
-                            valid.set(idx);
-                        }
-                        if remap_needed {
-                            goose_vector::eval_memory::try_reserve_eval_bytes(
-                                sb.len()
-                                    .saturating_mul(size_of::<goose_vector::StringBuffer>()),
-                            )
-                            .map_err(ExecError::from_vector)?;
-                            buffers.extend(sb.iter().cloned());
-                        }
-                    }
-                    Vector::Dictionary(d) => {
-                        let FlatVector::Binary {
-                            views: sv,
-                            buffers: sb,
-                            nulls: vn,
-                        } = d.values.as_ref()
-                        else {
-                            exn::bail!(ExecError::internal("Mismatched CASE Binary dictionary"));
-                        };
-                        let base_buf = u32::try_from(buffers.len()).map_err(|_| {
-                            ExecError::internal("CASE Binary buffer index overflow")
-                        })?;
-                        let mut remap_needed = false;
-                        let codes = d.indices.as_slice();
-                        for (i, &r) in rows.iter().enumerate() {
-                            if d.nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
-                                continue;
-                            }
-                            let code = codes[i] as usize;
-                            if vn.as_ref().is_some_and(|n| !n.is_set(code)) {
-                                continue;
-                            }
-                            let mut v = sv[code].0;
-                            if !v.is_inline() {
-                                remap_needed = true;
-                                let (old_buf, _) = v.out_of_line_loc();
-                                v.set_buf_idx(base_buf + old_buf);
-                            }
-                            let idx = r as usize;
-                            dst[idx] = goose_vector::BinaryView::from(v);
-                            valid.set(idx);
-                        }
-                        if remap_needed {
-                            goose_vector::eval_memory::try_reserve_eval_bytes(
-                                sb.len()
-                                    .saturating_mul(size_of::<goose_vector::StringBuffer>()),
-                            )
-                            .map_err(ExecError::from_vector)?;
-                            buffers.extend(sb.iter().cloned());
-                        }
-                    }
-                    _ => exn::bail!(ExecError::internal("Mismatched CASE Binary branch")),
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Vector {
-        let finalize_nulls = |valid: MutableBitmap| {
-            let bm = valid.freeze();
-            if bm.all_set() { None } else { Some(bm) }
-        };
-        Vector::Flat(match self {
-            Self::Boolean { values, valid } => FlatVector::Boolean {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::Int8 { values, valid } => FlatVector::Int8 {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::Int16 { values, valid } => FlatVector::Int16 {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::Int32 { values, valid } => FlatVector::Int32 {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::Int64 { values, valid } => FlatVector::Int64 {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::UInt8 { values, valid } => FlatVector::UInt8 {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::UInt16 { values, valid } => FlatVector::UInt16 {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::UInt32 { values, valid } => FlatVector::UInt32 {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::UInt64 { values, valid } => FlatVector::UInt64 {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::Float32 { values, valid } => FlatVector::Float32 {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::Float64 { values, valid } => FlatVector::Float64 {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::Date32 { values, valid } => FlatVector::Date32 {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::TimestampMicros { values, valid } => FlatVector::TimestampMicros {
-                values: values.freeze(),
-                nulls: finalize_nulls(valid),
-            },
-            Self::Decimal128 {
-                values,
-                valid,
-                precision,
-                scale,
-            } => FlatVector::Decimal128 {
-                values: values.freeze(),
-                precision,
-                scale,
-                nulls: finalize_nulls(valid),
-            },
-            Self::Utf8 {
-                views,
-                buffers,
-                valid,
-            } => FlatVector::Utf8 {
-                views: views.freeze(),
-                buffers: Arc::new(buffers),
-                nulls: finalize_nulls(valid),
-            },
-            Self::Binary {
-                views,
-                buffers,
-                valid,
-            } => FlatVector::Binary {
-                views: views.freeze(),
-                buffers: Arc::new(buffers),
-                nulls: finalize_nulls(valid),
-            },
-        })
-    }
-}
-
-pub fn case(
-    frame: Frame<'_>,
-    target: &DataType,
-    operand: Option<&Block>,
-    branches: &[(Block, Block)],
-    otherwise: Option<&Block>,
-    active: Mask<'_>,
-) -> exn::Result<Value, ExecError> {
-    let n = frame.batch.num_rows;
-    let use_in_place = CaseTarget::supports(target);
-    let mut scratch = EvalScratchGuard::default();
-    let index_lists = if use_in_place { 2 } else { 3 } + usize::from(operand.is_some());
-    scratch
-        .try_reserve_total(
-            n.saturating_mul(index_lists * size_of::<u32>())
-                .saturating_add(bitmap_bytes(n).saturating_mul(4)),
-        )
-        .map_err(ExecError::from_vector)?;
-    let mut remaining = active
-        .cloned()
-        .map_or_else(|| Bitmap::new_all_set(n), SelectivityVector::into_bitmap);
-    let eval = |block: &Block, rows: &[u32]| block.on_rows(frame, rows);
-    let indices = |bits: &Bitmap| {
-        let mut rows = Vec::with_capacity(bits.count_ones());
-        rows.extend(bits.iter_set_bits().map(|r| r as u32));
-        rows
-    };
-    let operand_mark = goose_vector::eval_memory::held_bytes();
-    let mut base = match operand {
-        Some(e) if remaining.any_set() => Some(eval(e, &indices(&remaining))?),
-        _ => None,
-    };
-    let mut operand_bytes = goose_vector::eval_memory::held_bytes().saturating_sub(operand_mark);
-    let mut replacement_bytes = if matches!(base.as_ref(), Some(Vector::Flat(f)) if !f.data_type().is_variable_width())
-    {
-        std::mem::take(&mut operand_bytes)
-    } else {
-        0
-    };
-
-    // Fast path: in-place target buffer scatter (zero concat / zero second gather).
-    let mut writer: Option<CaseTarget> = None;
-    let mut single_full: Option<Vector> = None;
-    // Fallback path for Variant / nested types not handled by `CaseTarget`.
-    let mut order = if use_in_place {
-        Vec::new()
-    } else {
-        vec![u32::MAX; n]
-    };
-    let mut parts = Vec::new();
-    let mut written = 0u32;
-
-    let mut assign = |value: &Block, rows: &[u32]| -> exn::Result<(), ExecError> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        if use_in_place {
-            if writer.is_none() && rows.len() == n {
-                let v = eval(value, rows)?;
-                let v = if v.data_type() == *target {
-                    v
-                } else {
-                    goose_function::cast_vector(&v, target).map_err(ExecError::from_vector)?
-                };
-                single_full = Some(v);
-                written = n as u32;
-                return Ok(());
-            }
-            if writer.is_none() {
-                writer = Some(CaseTarget::try_new(target, n)?);
-            }
-            let target_buf = writer.as_mut().unwrap();
-            let mark = goose_vector::eval_memory::held_bytes();
-            let v = eval(value, rows)?;
-            let v = if v.data_type() == *target {
-                v
-            } else {
-                goose_function::cast_vector(&v, target).map_err(ExecError::from_vector)?
-            };
-            target_buf.scatter(rows, &v)?;
-            let fixed = target_buf.is_fixed_width();
-            drop(v);
-            if fixed {
-                goose_vector::eval_memory::release_eval_bytes(
-                    goose_vector::eval_memory::held_bytes().saturating_sub(mark),
-                );
-            }
-            written += rows.len() as u32;
-            return Ok(());
-        }
-        let v = eval(value, rows)?;
-        let v = if v.data_type() == *target {
-            v
-        } else {
-            goose_function::cast_vector(&v, target).map_err(ExecError::from_vector)?
-        };
-        for &r in rows {
-            order[r as usize] = written;
-            written += 1;
-        }
-        parts.push(v);
-        Ok(())
-    };
-
-    for (when, then) in branches {
-        if !remaining.any_set() {
-            break;
-        }
-        let pending = indices(&remaining);
-        let mark = goose_vector::eval_memory::held_bytes();
-        let value = eval(when, &pending)?;
-        let mut matched = Vec::with_capacity(pending.len());
-        let mut rest = MutableBitmap::new_all_unset(n);
-        let mut base_rest = Vec::with_capacity(if base.is_some() { pending.len() } else { 0 });
-        let comparison = base
-            .as_ref()
-            .and_then(|v| {
-                goose_function::eval_cmp_selection_with_active(
-                    v,
-                    goose_ir::BinaryOp::Eq,
-                    &value,
-                    None,
-                )
-                .ok()
-            })
-            .map(|s| s.into_bitmap());
-        let bools = if base.is_none() {
-            Some(value.to_flat())
-        } else {
-            None
-        };
-        for (i, &row) in pending.iter().enumerate() {
-            let yes = match (&comparison, &bools) {
-                (Some(mask), _) => mask.is_set(i),
-                (_, Some(FlatVector::Boolean { values, nulls, .. })) => {
-                    values.is_set(i) && nulls.as_ref().is_none_or(|n| n.is_set(i))
-                }
-                _ => base.as_ref().is_some_and(|v| {
-                    v.get_scalar(i)
-                        .sql_partial_cmp(&value.get_scalar(i))
-                        .is_some_and(|o| o.is_eq())
-                }),
-            };
-            if !yes {
-                rest.set(row as usize);
-            }
-            if yes {
-                matched.push(row);
-            } else if base.is_some() {
-                base_rest.push(i as u32);
-            }
-        }
-        drop((comparison, bools, value));
-        goose_vector::eval_memory::release_eval_bytes(
-            goose_vector::eval_memory::held_bytes().saturating_sub(mark),
-        );
-        assign(then, &matched)?;
-        remaining = rest.freeze();
-        if let Some(v) = &mut base
-            && !matched.is_empty()
-            && !base_rest.is_empty()
-        {
-            let mark = goose_vector::eval_memory::held_bytes();
-            *v = v
-                .gather_with_indices(&base_rest)
-                .map_err(ExecError::from_vector)?;
-            let bytes = goose_vector::eval_memory::held_bytes().saturating_sub(mark);
-            goose_vector::eval_memory::release_eval_bytes(replacement_bytes);
-            replacement_bytes = bytes;
-        }
-    }
-    drop(base);
-    goose_vector::eval_memory::release_eval_bytes(operand_bytes.saturating_add(replacement_bytes));
-    if let Some(value) = otherwise {
-        assign(value, &indices(&remaining))?;
-    }
-    if use_in_place {
-        if let Some(full) = single_full {
-            return Ok(full);
-        }
-        return Ok(match writer {
-            Some(w) => w.finish(),
-            None => Vector::new_null(target.clone(), n),
-        });
-    }
-    if parts.is_empty() {
-        return Ok(Vector::new_null(target.clone(), n));
-    }
-    if parts.len() == 1 && written as usize == n {
-        return Ok(parts.pop().unwrap());
-    }
-    if written as usize != n {
-        parts.push(Vector::new_null(target.clone(), 1));
-        for v in &mut order {
-            if *v == u32::MAX {
-                *v = written;
-            }
-        }
-    }
-    assemble_case(target, &parts, &order)
 }

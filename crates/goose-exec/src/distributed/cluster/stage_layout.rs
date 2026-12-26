@@ -294,15 +294,6 @@ impl Layouts {
                         }
                     }
                 }
-                P::SetOperation { inputs, .. } => {
-                    let requirements =
-                        crate::planner::properties::set_partitions(inputs, &children, workers);
-                    for (i, (input, part)) in inputs.iter_mut().zip(requirements).enumerate() {
-                        if !children[i].satisfies(&input.schema_ref(), &part, false) {
-                            enforce(&mut children, i, input, part, "Set operation", false)?;
-                        }
-                    }
-                }
                 P::HashJoin { .. } | P::AsofJoin { .. } => {
                     let (
                         left,

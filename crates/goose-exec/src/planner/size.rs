@@ -13,13 +13,30 @@
 // limitations under the License.
 
 //! Query-scoped estimates for deciding which side of a join can be replicated.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use goose_ir::BinaryOp;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::Partitioning;
+use goose_ir::Schema;
+use goose_ir::SortExpr;
 use goose_ir::StatisticsProvider;
+use goose_ir::TableScanSpec;
+use goose_ir::col_ref;
 use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::cardinality as rows;
+use goose_vector::TableSource;
 
-use super::cardinality::CatalogStatsOverlay;
-use super::*;
+use super::PhysicalCost;
+use super::PhysicalPlan;
+use super::cardinality;
+use crate::config::ExecutionConfig;
+use crate::operators::hash_agg::AggSpec;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PlanSizeEstimate {
@@ -242,73 +259,6 @@ pub enum Strategy {
     JoinKeyGrouping,
     GatherThenLimit,
     PartialThenGather,
-}
-
-/// Estimates only rank legal implementations. Network movement is the first
-/// objective of distributed choices, then processed bytes, then retained state.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Cost {
-    exchange_bytes: u64,
-    work_bytes: u64,
-    state_bytes: u64,
-}
-impl Cost {
-    pub(super) fn movement(exchange_bytes: u64, work_bytes: u64) -> Self {
-        Self {
-            exchange_bytes,
-            work_bytes,
-            state_bytes: 0,
-        }
-    }
-    pub(super) fn exchange(bytes: u64) -> Self {
-        Self::movement(bytes, 0)
-    }
-    /// Cost of broadcasting `build_bytes` to all `workers`: `exchange_cost`
-    /// captures wire fan-out plus build amplification, while `work_bytes` and
-    /// `state_bytes` expose the N-copy cluster hash-table footprint in EXPLAIN.
-    pub(super) fn broadcast(exchange_cost: u64, build_bytes: u64, workers: usize) -> Self {
-        let cluster_build = build_bytes.saturating_mul(workers.max(1) as u64);
-        Self {
-            exchange_bytes: exchange_cost,
-            work_bytes: cluster_build,
-            state_bytes: cluster_build,
-        }
-    }
-    /// Cost of hash-repartitioning a join whose build side occupies a single
-    /// partitioned `build_bytes` footprint across the cluster.
-    pub(super) fn repartition(exchange_cost: u64, build_bytes: u64) -> Self {
-        Self {
-            exchange_bytes: exchange_cost,
-            work_bytes: build_bytes,
-            state_bytes: build_bytes,
-        }
-    }
-    fn state(state_bytes: u64) -> Self {
-        Self {
-            state_bytes,
-            ..Self::default()
-        }
-    }
-    pub(super) const fn from_components(
-        exchange_bytes: u64,
-        work_bytes: u64,
-        state_bytes: u64,
-    ) -> Self {
-        Self {
-            exchange_bytes,
-            work_bytes,
-            state_bytes,
-        }
-    }
-    pub(super) const fn exchange_bytes(self) -> u64 {
-        self.exchange_bytes
-    }
-    pub(super) const fn work_bytes(self) -> u64 {
-        self.work_bytes
-    }
-    pub(super) const fn state_bytes(self) -> u64 {
-        self.state_bytes
-    }
 }
 
 pub struct PlanSizer<'a> {
@@ -561,7 +511,9 @@ impl<'a> PlanSizer<'a> {
         }) else {
             return false;
         };
-        let lookup = IntBoundLookup::new(self.overlay(), &self.cte_plans);
+        let overlay = self.overlay();
+        let root_ctes = self.cte_plan_refs();
+        let lookup = goose_ir::properties::BoundLookup::new(Some(&overlay), &root_ctes);
         [(left_expr, left, ls), (right_expr, right, rs)]
             .into_iter()
             .all(|(e, plan, schema)| {
@@ -814,12 +766,12 @@ impl<'a> PlanSizer<'a> {
     pub(super) fn choose_cost(
         &mut self,
         property: &str,
-        candidates: &[(Strategy, Option<Cost>)],
+        candidates: &[(Strategy, Option<PhysicalCost>)],
     ) -> Option<Strategy> {
         let best = candidates
             .iter()
             .filter_map(|&(s, c)| Some((s, c?)))
-            .min_by_key(|&(_, c)| c)?
+            .min_by_key(|&(_, c)| c.lex_key())?
             .0;
         if let Some(trace) = &mut self.trace {
             let costs = candidates
@@ -875,9 +827,15 @@ impl<'a> PlanSizer<'a> {
         self.choose_cost(
             "ordered LIMIT (retained bytes)",
             &[
-                (Strategy::OrderedLimit, ordered.then_some(Cost::state(0))),
-                (Strategy::ColumnarSort, sort.map(Cost::state)),
-                (Strategy::BoundedHeap, Some(Cost::state(heap as u64))),
+                (
+                    Strategy::OrderedLimit,
+                    ordered.then_some(PhysicalCost::state(0)),
+                ),
+                (Strategy::ColumnarSort, sort.map(PhysicalCost::state)),
+                (
+                    Strategy::BoundedHeap,
+                    Some(PhysicalCost::state(heap as u64)),
+                ),
             ],
         )
         .expect("bounded heap is always available")
@@ -1019,292 +977,6 @@ impl<'a> PlanSizer<'a> {
                     c.est_rows * p.schema_ref().nominal_row_bytes() as f64,
                 )
             }
-        }
-    }
-}
-
-type IntBound = (i128, i128);
-type IntBoundCache = std::cell::RefCell<HashMap<(usize, usize), Option<IntBound>>>;
-
-struct IntBoundLookup<'a> {
-    overlay: CatalogStatsOverlay<'a>,
-    root_ctes: HashMap<u64, &'a LogicalPlan>,
-    cache: IntBoundCache,
-}
-
-impl<'a> IntBoundLookup<'a> {
-    fn new(overlay: CatalogStatsOverlay<'a>, cte_plans: &'a HashMap<u64, LogicalPlan>) -> Self {
-        Self {
-            overlay,
-            root_ctes: cte_plans.iter().map(|(&id, p)| (id, p)).collect(),
-            cache: std::cell::RefCell::new(HashMap::new()),
-        }
-    }
-
-    fn column(
-        &self,
-        plan: &'a LogicalPlan,
-        slot: usize,
-    ) -> Option<goose_ir::properties::NumericBound> {
-        self.column_inner(plan, slot, &self.root_ctes)
-            .map(|(lo, hi)| goose_ir::properties::NumericBound::Integer(lo, hi))
-    }
-
-    fn expr_bound(
-        &self,
-        expr: &Expr,
-        input: &'a LogicalPlan,
-        ctes: &HashMap<u64, &'a LogicalPlan>,
-    ) -> Option<(i128, i128)> {
-        match goose_ir::properties::expr_numeric_bound(expr, &input.schema_ref(), false, &|slot| {
-            self.column_inner(input, slot, ctes)
-                .map(|(lo, hi)| goose_ir::properties::NumericBound::Integer(lo, hi))
-        })? {
-            goose_ir::properties::NumericBound::Integer(lo, hi) => Some((lo, hi)),
-            goose_ir::properties::NumericBound::Decimal(..) => None,
-        }
-    }
-
-    fn row_bound(&self, input: &LogicalPlan) -> Option<i128> {
-        let rows = goose_ir::stats::cardinality::estimate_with_evidence(
-            input,
-            Some(&self.overlay),
-            &HashMap::new(),
-            |_| None,
-        );
-        let limit = rows.output.upper_bound()?;
-        (0.0..(1_u64 << 53) as f64)
-            .contains(&limit)
-            .then_some(limit.ceil() as i128)
-    }
-
-    #[stacksafe::stacksafe]
-    fn column_inner(
-        &self,
-        plan: &'a LogicalPlan,
-        slot: usize,
-        ctes: &HashMap<u64, &'a LogicalPlan>,
-    ) -> Option<(i128, i128)> {
-        let key = (std::ptr::from_ref(plan) as usize, slot);
-        if let Some(&cached) = self.cache.borrow().get(&key) {
-            return cached;
-        }
-        // Break potential CTE cycles before recursing.
-        self.cache.borrow_mut().insert(key, None);
-        let result = self.compute(plan, slot, ctes).filter(|(lo, hi)| lo <= hi);
-        self.cache.borrow_mut().insert(key, result);
-        result
-    }
-
-    fn compute(
-        &self,
-        plan: &'a LogicalPlan,
-        slot: usize,
-        ctes: &HashMap<u64, &'a LogicalPlan>,
-    ) -> Option<(i128, i128)> {
-        let intersect = |a: Option<(i128, i128)>, b: Option<(i128, i128)>| match (a, b) {
-            (Some((a, b)), Some((c, d))) => Some((a.max(c), b.min(d))),
-            (a, b) => a.or(b),
-        };
-        match plan {
-            LogicalPlan::Values { rows, schema } => {
-                let ty = &schema.fields.get(slot)?.data_type;
-                let mut range: Option<(i128, i128)> = None;
-                for row in rows {
-                    let value = row.get(slot)?;
-                    if value.is_null() {
-                        continue;
-                    }
-                    if value.data_type() != *ty {
-                        return None;
-                    }
-                    let n = value.as_integer()?;
-                    range = Some(range.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))));
-                }
-                range
-            }
-            LogicalPlan::TableScan(spec) => {
-                let i = match &spec.projection {
-                    Some(indices) => *indices.get(slot)?,
-                    None => slot,
-                };
-                let field = spec.schema.fields.get(i)?;
-                if spec
-                    .schema
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .any(|(j, f)| i != j && f.name == field.name)
-                {
-                    return None;
-                }
-                self.overlay.integer_bounds(&spec.table_name, &field.name)
-            }
-            LogicalPlan::Filter { input, predicate } => {
-                let input_schema = input.schema_ref();
-                let mut restriction: Option<(i128, i128)> = None;
-                let mut stack = vec![predicate];
-                while let Some(e) = stack.pop() {
-                    match e {
-                        Expr::BinaryExpr {
-                            left,
-                            op: BinaryOp::And,
-                            right,
-                            ..
-                        } => {
-                            stack.push(right);
-                            stack.push(left);
-                        }
-                        term => {
-                            if let Some((col_slot, domain)) =
-                                goose_ir::domain::ProvenDomain::from_predicate(term, &input_schema)
-                                && col_slot == slot
-                                && let Some(goose_ir::properties::NumericBound::Integer(lo, hi)) =
-                                    domain.to_numeric_bound()
-                            {
-                                restriction = intersect(restriction, Some((lo, hi)));
-                            }
-                        }
-                    }
-                }
-                intersect(self.column_inner(input, slot, ctes), restriction)
-            }
-            LogicalPlan::Project { input, exprs, .. } => {
-                let expr = exprs.get(slot)?;
-                let input_schema = input.schema_ref();
-                if matches!(expr, Expr::Column { .. })
-                    && let Some(i) =
-                        goose_ir::properties::SchemaSlotIndex::new(&input_schema).unique_slot(expr)
-                {
-                    self.column_inner(input, i, ctes)
-                } else {
-                    self.expr_bound(expr, input, ctes)
-                }
-            }
-            LogicalPlan::Aggregate {
-                input,
-                group_exprs,
-                grouping_sets,
-                aggr_exprs,
-                default_groups,
-                ..
-            } if default_groups.is_empty() && grouping_sets.is_empty() => {
-                if let Some(expr) = group_exprs.get(slot) {
-                    return self.expr_bound(expr, input, ctes);
-                }
-                let Expr::Aggregate { func, args, .. } =
-                    aggr_exprs.get(slot - group_exprs.len())?
-                else {
-                    return None;
-                };
-                match (func, args.as_slice()) {
-                    (goose_ir::AggFunc::Min | goose_ir::AggFunc::Max, [arg]) => {
-                        self.expr_bound(arg, input, ctes)
-                    }
-                    (goose_ir::AggFunc::Count, _) => Some((0, self.row_bound(input)?)),
-                    _ => None,
-                }
-            }
-            LogicalPlan::Window {
-                input,
-                window_exprs,
-                partition_limit,
-                ..
-            } => {
-                let inputs = input.schema_ref().len();
-                if slot < inputs {
-                    return self.column_inner(input, slot, ctes);
-                }
-                let func = window_exprs.get(slot - inputs)?.func;
-                if func.is_rank() {
-                    let limit = partition_limit.filter(|_| {
-                        goose_ir::WindowExpr::prefix_function(window_exprs) == Some(func)
-                    });
-                    let upper = limit.map(|n| n as i128).or_else(|| self.row_bound(input))?;
-                    Some((1, upper))
-                } else if func == goose_ir::WindowFunc::Count {
-                    Some((0, self.row_bound(input)?))
-                } else {
-                    None
-                }
-            }
-            LogicalPlan::Sort { input, .. } | LogicalPlan::Limit { input, .. } => {
-                self.column_inner(input, slot, ctes)
-            }
-            LogicalPlan::Join {
-                left,
-                right,
-                kind,
-                condition,
-                ..
-            } => {
-                let join_type = kind.non_asof_join_type()?;
-                let (input, src_slot) = if join_type == JoinType::RightSemi {
-                    (right.as_ref(), slot)
-                } else {
-                    let width = left.schema_ref().len();
-                    if slot < width {
-                        (left.as_ref(), slot)
-                    } else if matches!(
-                        join_type,
-                        JoinType::LeftSemi
-                            | JoinType::LeftAnti
-                            | JoinType::LeftMark
-                            | JoinType::LeftMarkIn
-                    ) {
-                        return None;
-                    } else {
-                        (right.as_ref(), slot - width)
-                    }
-                };
-                let mut bound = self.column_inner(input, src_slot, ctes);
-                if join_type == JoinType::LeftSemi
-                    && let Some(expr) = condition
-                {
-                    let (ls, rs) = (left.schema_ref(), right.schema_ref());
-                    for term in goose_ir::split_conjunction(expr.clone()) {
-                        if let Expr::BinaryExpr {
-                            left: l,
-                            op: BinaryOp::IsNotDistinctFrom,
-                            right: r,
-                            ..
-                        } = &term
-                            && let Some((l_idx, r_idx)) =
-                                goose_ir::properties::equal_slots(l, r, &ls, &rs)
-                                    .or_else(|| goose_ir::properties::equal_slots(r, l, &ls, &rs))
-                            && l_idx == src_slot
-                        {
-                            bound = intersect(bound, self.column_inner(right, r_idx, ctes));
-                        }
-                    }
-                }
-                bound
-            }
-            LogicalPlan::Union { inputs, .. } => {
-                let mut inputs = inputs.iter();
-                let first = self.column_inner(inputs.next()?, slot, ctes)?;
-                inputs.try_fold(first, |(lo, hi), branch| {
-                    let (a, b) = self.column_inner(branch, slot, ctes)?;
-                    Some((lo.min(a), hi.max(b)))
-                })
-            }
-            LogicalPlan::WithCtes { ctes: defs, body } => {
-                let mut local = ctes.clone();
-                for def in defs {
-                    if local.insert(def.id, &def.plan).is_some() {
-                        return None;
-                    }
-                }
-                self.column_inner(body, slot, &local)
-            }
-            LogicalPlan::CteRef { id, schema } => {
-                let def = *ctes.get(id)?;
-                let producer_schema = def.schema_ref();
-                let replay = goose_ir::properties::cte_replay_slots(&producer_schema, schema);
-                let src_slot = (*replay.get(slot)?)?;
-                self.column_inner(def, src_slot, ctes)
-            }
-            _ => None,
         }
     }
 }

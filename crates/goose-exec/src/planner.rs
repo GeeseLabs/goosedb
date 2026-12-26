@@ -15,11 +15,11 @@
 pub(crate) mod aggregate;
 pub mod cost_profile;
 mod cte;
-pub mod demand;
+pub(crate) mod demand;
 mod display;
 pub use cost_profile::CostProfile;
-pub use demand::ColumnDemand;
 mod join;
+mod join_keys;
 mod order;
 mod physical;
 pub(crate) mod prune;
@@ -35,34 +35,22 @@ pub use physical::PhysicalPlan;
 pub(crate) use prune::prune_join_outputs;
 pub(crate) mod build_side;
 pub(crate) mod eager;
+mod eager_dual_split;
 pub use build_side::BuildSide;
 pub use build_side::LeftBuild;
 pub use build_side::WitnessSpec;
-pub mod prop_model;
+pub(crate) mod prop_model;
 pub(crate) mod properties;
-pub mod search;
-pub mod trace;
-pub use prop_model::CanonicalExpr;
-pub use prop_model::DeliveredDist;
-pub use prop_model::DeliveredProps;
-pub use prop_model::DistributionReq;
+pub(crate) mod search;
+pub(crate) mod trace;
+pub(crate) use prop_model::DeliveredDist;
+pub(crate) use prop_model::DistributionReq;
 pub use prop_model::EnforceAction;
-pub use prop_model::OrderKeyProp;
-pub use prop_model::OrderReq;
 pub use prop_model::PhysicalCost;
-pub use prop_model::PropKey;
-pub use prop_model::RequiredProps;
-use properties::Delivered;
+pub(crate) use prop_model::PropKey;
+pub(crate) use prop_model::RequiredProps;
 use properties::Required;
 pub(crate) use properties::hash_partitioning;
-pub use search::CteBinding;
-pub use search::CteEnvId;
-pub use search::MAX_SEARCH_STATES;
-pub use search::PhysSearchKey;
-pub use search::PhysWinner;
-pub use search::PhysicalSearchEngine;
-pub use search::ReqPropsId;
-pub use search::SearchStats;
 pub use trace::CandidateStatus;
 pub use trace::PhysicalCandidateTrace;
 pub use trace::PhysicalPlannerTrace;
@@ -77,8 +65,6 @@ use std::collections::HashSet;
 use std::fmt::Display;
 use std::sync::Arc;
 
-use goose_ir::AsofJoinType;
-use goose_ir::AsofMatchOp;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -89,14 +75,9 @@ use goose_ir::Partitioning;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
-use goose_ir::SinkSpec;
-use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
-use goose_ir::col;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
-use goose_ir::next_column_id;
-use goose_ir::properties::OrderKey;
 use goose_ir::split_conjunction;
 use goose_vector::TableSource;
 pub use scan_work::estimate_joined_scan_work;
@@ -106,7 +87,6 @@ pub use verify::VerifyErrorKind;
 
 use crate::config::ExecutionConfig;
 use crate::error::ExecError;
-use crate::operators::hash_agg::AggSpec;
 use crate::operators::hash_agg::HashAggMode;
 
 fn join_display<T: Display>(items: &[T]) -> String {
@@ -178,6 +158,8 @@ impl<'a> PhysicalPlanner<'a> {
     }
 
     /// Explain the alternatives considered by the same search used for execution.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
     pub fn explain_for_workers(
         &self,
         logical: &LogicalPlan,
@@ -244,6 +226,8 @@ impl<'a> PhysicalPlanner<'a> {
     }
 
     /// Plan the query and capture the structured, human-readable [`PhysicalPlannerTrace`].
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
     pub fn plan_with_trace(
         &self,
         logical: &LogicalPlan,
@@ -254,6 +238,8 @@ impl<'a> PhysicalPlanner<'a> {
     }
 
     /// Plan the query with a caller-supplied `PlanMemo` and return the [`PhysicalPlannerTrace`].
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
     pub fn plan_with_memo_and_trace(
         &self,
         logical: &LogicalPlan,
@@ -277,7 +263,7 @@ impl<'a> PhysicalPlanner<'a> {
     }
 
     /// Plan a query or top-level sink statement and optionally retain the physical search trace.
-    pub fn plan_optional_sink_with_choices(
+    fn plan_optional_sink_with_choices(
         &self,
         logical: &LogicalPlan,
         sink: Option<&goose_ir::SinkSpec>,
@@ -380,18 +366,22 @@ impl<'a> PhysicalPlanner<'a> {
                 aggr_exprs,
                 schema,
             } => self.plan_aggregate_winner(
-                logical,
-                input,
-                group_exprs,
-                grouping_sets,
-                aggr_exprs,
-                default_groups,
-                schema,
-                num_workers,
+                aggregate::AggNode {
+                    logical,
+                    input,
+                    group_exprs,
+                    grouping_sets,
+                    aggr_exprs,
+                    default_groups,
+                    schema,
+                },
                 engine,
-                scope,
-                cte_env,
-                preferred,
+                search::SearchCtx {
+                    workers: num_workers,
+                    scope,
+                    cte_env,
+                    preferred,
+                },
                 &lprops,
             ),
             LogicalPlan::Join {
@@ -405,49 +395,53 @@ impl<'a> PhysicalPlanner<'a> {
                     engine
                         .sizer_mut()
                         .split_join_condition(condition.as_ref(), left, right);
+                let ctx = search::SearchCtx {
+                    workers: num_workers,
+                    scope,
+                    cte_env,
+                    preferred,
+                };
                 match kind {
                     goose_ir::JoinKind::Regular(join_type) => self.plan_join_winner(
-                        logical,
-                        left,
-                        right,
-                        *join_type,
-                        &on,
-                        &filter,
-                        schema,
-                        num_workers,
+                        join::JoinNode {
+                            logical,
+                            left,
+                            right,
+                            join_type: *join_type,
+                            on: &on,
+                            filter: &filter,
+                            schema,
+                        },
                         engine,
-                        scope,
-                        cte_env,
-                        preferred,
+                        ctx,
                     ),
                     goose_ir::JoinKind::MarkIn(spec) => {
                         on.push((spec.left_expr.clone(), spec.right_expr.clone()));
                         self.plan_join_winner(
-                            logical,
-                            left,
-                            right,
-                            JoinType::LeftMarkIn,
-                            &on,
-                            &filter,
-                            schema,
-                            num_workers,
+                            join::JoinNode {
+                                logical,
+                                left,
+                                right,
+                                join_type: JoinType::LeftMarkIn,
+                                on: &on,
+                                filter: &filter,
+                                schema,
+                            },
                             engine,
-                            scope,
-                            cte_env,
-                            preferred,
+                            ctx,
                         )
                     }
                     goose_ir::JoinKind::Asof(asof) => {
                         let (plan, cost) = self.plan_asof_join(
-                            left,
-                            right,
-                            asof,
-                            &on,
-                            schema,
-                            num_workers,
+                            join::AsofJoinNode {
+                                left,
+                                right,
+                                asof,
+                                on: &on,
+                                schema,
+                            },
                             engine,
-                            scope,
-                            cte_env,
+                            ctx,
                         )?;
                         let delivered = prop_model::derive_delivered(
                             &plan,
@@ -637,11 +631,23 @@ impl<'a> PhysicalPlanner<'a> {
                 let inp = (*winner.plan).clone();
                 // A single stream, or a hash on any subset of the partition
                 // columns, already gives every partition value one writer.
-                let part = Partitioning::Hash(keys.clone(), num_workers);
-                if properties::delivered_distribution(&inp).colocates(&inp.schema(), &part, true) {
+                let schema = inp.schema_ref();
+                let dist_req = DistributionReq::HashSubset {
+                    keys: keys
+                        .iter()
+                        .map(|e| PropKey::from_expr(e, &schema))
+                        .collect(),
+                    workers: num_workers,
+                };
+                if num_workers <= 1
+                    || winner
+                        .delivered
+                        .dist
+                        .satisfies(&dist_req, num_workers, &schema, None)
+                {
                     inp
                 } else {
-                    Required::partition(part, num_workers, true).enforce(inp)
+                    properties::exchange(inp, Partitioning::Hash(keys.clone(), num_workers))
                 }
             }
             None => {
@@ -787,40 +793,19 @@ impl PhysicalPlanner<'_> {
     /// pass the remapped prefix window into `plan_aggregate_with_window_prune` so
     /// complete lower rollup levels prune in-place without a `SharedCte` or full
     /// `RollupOutput` materialization.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Window rollup input optimization carries window stage context and active memo search engine"
-    )]
     pub(super) fn try_plan_window_rollup_input(
         &self,
         input: &LogicalPlan,
         window_exprs: &[goose_ir::WindowExpr],
         partition_limit: Option<usize>,
-        num_workers: usize,
         engine: &mut search::PhysicalSearchEngine<'_, '_>,
-        scope: goose_ir::memo::ScopeId,
-        cte_env: search::CteEnvId,
+        ctx: search::SearchCtx<'_>,
     ) -> exn::Result<Option<(PhysicalPlan, PhysicalCost)>, ExecError> {
-        if num_workers <= 1 {
+        if ctx.workers <= 1 {
             return Ok(None);
         }
-        let Some(limit) = partition_limit.filter(|&k| k > 0) else {
-            return Ok(None);
-        };
-        let Some(first) = window_exprs.first() else {
-            return Ok(None);
-        };
-        if first.order_by.is_empty()
-            || !window_exprs.iter().all(|w| {
-                w.func.is_rank()
-                    && w.filter.is_none()
-                    && w.partition_by == first.partition_by
-                    && w.order_by == first.order_by
-            })
-        {
-            return Ok(None);
-        }
-        let Some(prefix_func) = goose_ir::WindowExpr::prefix_function(window_exprs) else {
+        let Some((first, prefix_func, limit)) = ranking_prefix_spec(window_exprs, partition_limit)
+        else {
             return Ok(None);
         };
 
@@ -922,18 +907,20 @@ impl PhysicalPlanner<'_> {
         };
         let hint = aggregate::RollupWindowHint { local_win, limit };
         let (agg_plan, agg_cost) = self.plan_aggregate_with_window_prune(
-            cur,
-            agg_input,
-            group_exprs,
-            grouping_sets,
-            aggr_exprs,
-            default_groups,
-            agg_schema,
-            num_workers,
+            aggregate::AggNode {
+                logical: cur,
+                input: agg_input,
+                group_exprs,
+                grouping_sets,
+                aggr_exprs,
+                default_groups,
+                schema: agg_schema,
+            },
             engine,
-            scope,
-            cte_env,
-            &part_exprs,
+            search::SearchCtx {
+                preferred: &part_exprs,
+                ..ctx
+            },
             Some(&hint),
         )?;
         let (wrapped, total_cost) = match project_wrap {
@@ -951,6 +938,26 @@ impl PhysicalPlanner<'_> {
     }
 }
 
+fn ranking_prefix_spec(
+    window_exprs: &[goose_ir::WindowExpr],
+    partition_limit: Option<usize>,
+) -> Option<(&goose_ir::WindowExpr, goose_ir::WindowFunc, usize)> {
+    let limit = partition_limit.filter(|&k| k > 0)?;
+    let first = window_exprs.first()?;
+    if first.order_by.is_empty()
+        || !window_exprs.iter().all(|w| {
+            w.func.is_rank()
+                && w.filter.is_none()
+                && w.partition_by == first.partition_by
+                && w.order_by == first.order_by
+        })
+    {
+        return None;
+    }
+    let prefix_func = goose_ir::WindowExpr::prefix_function(window_exprs)?;
+    Some((first, prefix_func, limit))
+}
+
 /// Before shuffling rows into a partitioned or gathered ranking `Window` with a
 /// `partition_limit`, prune each worker shard locally with the stage's inclusive
 /// prefix ranking function (`DenseRank > Rank > RowNumber`) and project away the
@@ -963,23 +970,8 @@ fn push_local_window_prefix(
     window_exprs: &[goose_ir::WindowExpr],
     partition_limit: Option<usize>,
 ) -> exn::Result<PhysicalPlan, ExecError> {
-    let Some(limit) = partition_limit.filter(|&k| k > 0) else {
-        return Ok(child);
-    };
-    let Some(first) = window_exprs.first() else {
-        return Ok(child);
-    };
-    if first.order_by.is_empty()
-        || !window_exprs.iter().all(|w| {
-            w.func.is_rank()
-                && w.filter.is_none()
-                && w.partition_by == first.partition_by
-                && w.order_by == first.order_by
-        })
-    {
-        return Ok(child);
-    }
-    let Some(prefix_func) = goose_ir::WindowExpr::prefix_function(window_exprs) else {
+    let Some((first, prefix_func, limit)) = ranking_prefix_spec(window_exprs, partition_limit)
+    else {
         return Ok(child);
     };
     let local_schema = child.schema();
@@ -1090,15 +1082,7 @@ pub fn estimate_scan_work_with_stats(
     stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> u64 {
     let mut spec = spec.clone();
-    if let Some(cols) = &mut spec.projection {
-        let mut refs = HashSet::new();
-        for f in &spec.filters {
-            f.referenced_columns(&mut refs);
-        }
-        cols.extend(refs.iter().filter_map(|name| spec.schema.index_of(name)));
-        cols.sort_unstable();
-        cols.dedup();
-    }
+    spec.projection = physical::extend_projection_with_filters(&spec);
     let output_work = size::PlanSizer::new_with_stats(catalog, stats)
         .scan(&spec, &spec.filters)
         .est_bytes;

@@ -13,371 +13,32 @@
 // limitations under the License.
 
 //! Required and delivered physical properties for one implementation of a logical group.
-use PhysicalPlan as P;
+
+use goose_ir::ColumnId;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::Partitioning;
+use goose_ir::Schema;
+use goose_ir::SortExpr;
+use goose_ir::col;
+use goose_ir::col_ref;
 use goose_ir::properties::LogicalProperties;
+use goose_ir::properties::OrderKey;
 use goose_ir::properties::UniqueKeySet;
 use goose_ir::properties::column_slot as column_index;
 use goose_ir::properties::column_slot;
 
-use super::*;
-
-pub(crate) fn join_input_slots(
-    slot: usize,
-    left_width: usize,
-    projection: Option<&(Vec<usize>, Vec<usize>)>,
-) -> (Option<usize>, Option<usize>) {
-    let left_width = projection.map_or(left_width, |(left, _)| left.len());
-    if let Some(right_slot) = slot.checked_sub(left_width) {
-        (
-            None,
-            projection.map_or(Some(right_slot), |(_, right)| {
-                right.get(right_slot).copied()
-            }),
-        )
-    } else {
-        (Some(projection.map_or(slot, |(left, _)| left[slot])), None)
-    }
-}
-
-pub(crate) fn join_exprs_are_infallible(
-    on: &[(Expr, Expr)],
-    filter: Option<&Expr>,
-    left: &Schema,
-    right: &Schema,
-) -> bool {
-    on.iter().all(|(l, r)| {
-        goose_function::expr_is_infallible(l, Some(left))
-            && goose_function::expr_is_infallible(r, Some(right))
-    }) && filter.is_none_or(|e| goose_function::expr_is_infallible(e, Some(&left.merge(right))))
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum ProbeScope {
-    Group,
-    Sharded,
-}
-
-impl ProbeScope {
-    /// Group filtering crosses only direct, equal-typed inner keys. An
-    /// independently sharded probe additionally needs a complete broadcast
-    /// build so every probe row has a single owner.
-    pub(crate) fn safe(self, plan: &PhysicalPlan) -> bool {
-        use PhysicalPlan::*;
-        let total = |e: &Expr, s: &Schema| match self {
-            Self::Group => e.is_infallible(),
-            Self::Sharded => goose_function::expr_is_infallible(e, Some(s)),
-        };
-        match plan {
-            Scan { spec } => {
-                spec.limit.is_none() && spec.filters.iter().all(|e| total(e, &spec.schema))
-            }
-            Filter { input, predicate } => total(predicate, &input.schema()) && self.safe(input),
-            Project { input, exprs, .. } => {
-                let schema = input.schema();
-                exprs.iter().all(|e| total(e, &schema)) && self.safe(input)
-            }
-            HashJoin {
-                left,
-                right,
-                join_type: JoinType::Inner,
-                on,
-                filter,
-                ..
-            } => {
-                let (ls, rs) = (left.schema(), right.schema());
-                let allowed = match self {
-                    Self::Group => {
-                        !on.is_empty()
-                            && on.iter().all(|(l, r)| {
-                                goose_ir::properties::equal_slots(l, r, &ls, &rs).is_some()
-                            })
-                            && filter.as_ref().is_none_or(Expr::is_infallible)
-                    }
-                    Self::Sharded => {
-                        matches!(right.as_ref(),Exchange{input,partitioning:Partitioning::Broadcast}
-                        if join_exprs_are_infallible(on,filter.as_ref(),&ls,&rs) && self.safe(input))
-                    }
-                };
-                allowed && self.safe(left)
-            }
-            _ => false,
-        }
-    }
-}
-
-/// Estimates may follow a preserved probe through an expression that can fail.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LineageUse {
-    Estimate,
-    ExchangeSource,
-    Published { cross_joins: bool },
-    Filter,
-}
-
-enum LineageStep {
-    Origin(usize),
-    Unary(usize),
-    Join(Option<usize>, Option<usize>),
-}
-
-impl LineageUse {
-    fn prunes(self) -> bool {
-        matches!(self, Self::Filter | Self::Published { .. })
-    }
-
-    pub(crate) fn field(self, schema: &Schema, slot: usize) -> Option<&Field> {
-        let field = schema.fields.get(slot)?;
-        (!self.prunes()
-            || schema
-                .fields
-                .iter()
-                .filter(|f| f.name == field.name)
-                .count()
-                == 1)
-            .then_some(field)
-    }
-
-    pub(crate) fn scan_slot(self, spec: &TableScanSpec, slot: usize) -> Option<usize> {
-        if spec.limit.is_some()
-            || self.prunes()
-                && !spec
-                    .filters
-                    .iter()
-                    .all(|e| goose_function::expr_is_infallible(e, Some(&spec.schema)))
-        {
-            return None;
-        }
-        let raw = spec
-            .projection
-            .as_ref()
-            .map_or(Some(slot), |p| p.get(slot).copied())?;
-        self.field(&spec.schema, raw).map(|_| raw)
-    }
-
-    pub(crate) fn project_slot(
-        self,
-        source: &Schema,
-        exprs: &[Expr],
-        output: &Schema,
-        slot: usize,
-    ) -> Option<usize> {
-        if self.prunes()
-            && !exprs
-                .iter()
-                .all(|e| goose_function::expr_is_infallible(e, Some(source)))
-        {
-            return None;
-        }
-        let raw = goose_ir::properties::column_slot(exprs.get(slot)?, source)?;
-        (output.fields.get(slot)?.data_type == source.field(raw).data_type).then_some(raw)
-    }
-
-    /// Bind a physical output column to its origin or to its next input slots.
-    /// Only a published equality domain may branch into both sides of an inner join.
-    fn step(self, plan: &PhysicalPlan, slot: usize) -> Option<LineageStep> {
-        use LineageStep::*;
-        use PhysicalPlan::*;
-        match plan {
-            Scan { spec } => Some(Origin(self.scan_slot(spec, slot)?)),
-            Union { schema, .. } if !matches!(self, Self::Published { .. }) => {
-                self.field(schema, slot).map(|_| Origin(slot))
-            }
-            ExchangeSource { schema, .. } if self == Self::ExchangeSource => {
-                schema.fields.get(slot).map(|_| Origin(slot))
-            }
-            Filter { input, predicate }
-                if !self.prunes()
-                    || goose_function::expr_is_infallible(predicate, Some(&input.schema_ref())) =>
-            {
-                Some(Unary(slot))
-            }
-            Project {
-                input,
-                exprs,
-                schema,
-            } => Some(Unary(self.project_slot(
-                &input.schema_ref(),
-                exprs,
-                schema,
-                slot,
-            )?)),
-            Sort { .. } | Distinct { .. } if self == Self::ExchangeSource => Some(Unary(slot)),
-            HashAgg {
-                input,
-                group_exprs,
-                default_groups,
-                schema,
-                mode: HashAggMode::Single | HashAggMode::Partial | HashAggMode::Final,
-                ..
-            } if self == Self::ExchangeSource && default_groups.is_empty() => Some(Unary(
-                self.project_slot(&input.schema_ref(), group_exprs, schema, slot)?,
-            )),
-            Exchange { partitioning, .. }
-                if matches!(self, Self::Published { .. })
-                    && !matches!(partitioning, Partitioning::Hash(keys, _) if !keys.iter().all(Expr::is_infallible)) =>
-            {
-                Some(Unary(slot))
-            }
-            HashJoin {
-                left,
-                right,
-                join_type,
-                on,
-                filter,
-                null_equals_null,
-                output_projection,
-                ..
-            } => {
-                let both = match self {
-                    Self::Published { cross_joins: true } if *join_type == JoinType::Inner => true,
-                    Self::Published { .. } => return None,
-                    Self::ExchangeSource if !join_type.appends_subquery_value() => true,
-                    _ if matches!(
-                        join_type,
-                        JoinType::Inner | JoinType::LeftSemi | JoinType::Left | JoinType::LeftAnti
-                    ) =>
-                    {
-                        false
-                    }
-                    _ => return None,
-                };
-                let ls = left.schema_ref();
-                let (mut l, mut r) = join_input_slots(slot, ls.len(), output_projection.as_ref());
-                if self.prunes() {
-                    let rs = right.schema_ref();
-                    if !join_exprs_are_infallible(on, filter.as_ref(), &ls, &rs) {
-                        return None;
-                    }
-                    if both
-                        && let Some((x, y)) =
-                            goose_ir::properties::equal_key_slots(on, null_equals_null, &ls, &rs)
-                                .find(|&(x, y)| l == Some(x) || r == Some(y))
-                    {
-                        (l, r) = (Some(x), Some(y));
-                    }
-                }
-                Some(Join(l, r.filter(|_| both)))
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Preserve the identity of the originating occurrence, including UNION inputs.
-pub(crate) fn filter_origin(
-    mut plan: &PhysicalPlan,
-    mut slot: usize,
-    usage: LineageUse,
-) -> Option<(&PhysicalPlan, &Field)> {
-    loop {
-        match usage.step(plan, slot)? {
-            LineageStep::Origin(i) => {
-                let schema = match plan {
-                    PhysicalPlan::Scan { spec } => &spec.schema,
-                    PhysicalPlan::Union { schema, .. }
-                    | PhysicalPlan::ExchangeSource { schema, .. } => schema,
-                    _ => return None,
-                };
-                return Some((plan, schema.fields.get(i)?));
-            }
-            LineageStep::Unary(i) => {
-                plan = plan.unary_input()?;
-                slot = i;
-            }
-            LineageStep::Join(l, r) => {
-                let PhysicalPlan::HashJoin { left, right, .. } = plan else {
-                    return None;
-                };
-                (plan, slot) = match l {
-                    Some(i) => (left, i),
-                    None => (right, r?),
-                };
-            }
-        }
-    }
-}
-
-/// Earlier-stage consumers restrict publication to scans behind an exchange.
-pub fn probe_columns<'a>(
-    plan: &'a mut PhysicalPlan,
-    slot: usize,
-    cross_joins: bool,
-    seek_exchange: bool,
-    catalog: &HashMap<String, Arc<dyn TableSource>>,
-) -> Vec<(&'a mut TableScanSpec, usize)> {
-    fn trace<'a>(
-        plan: &'a mut PhysicalPlan,
-        slot: usize,
-        usage: LineageUse,
-        seek_exchange: bool,
-        catalog: &HashMap<String, Arc<dyn TableSource>>,
-        targets: &mut Vec<(&'a mut TableScanSpec, usize)>,
-    ) {
-        let mut source = &*plan;
-        while let PhysicalPlan::Project { input, .. } = source {
-            source = input;
-        }
-        if matches!(
-            source,
-            PhysicalPlan::HashAgg {
-                mode: HashAggMode::Final,
-                ..
-            }
-        ) {
-            // The proof crosses a hash exchange and checks final/partial state,
-            // including error bounds for scalar projections above the merge.
-            if let Some((spec, columns)) =
-                super::filter_lineage::partial_group_targets(plan, catalog)
-                && let Some(&Some(raw)) = columns.get(slot)
-            {
-                targets.push((spec, raw));
-            }
-            return;
-        }
-        if matches!(plan, PhysicalPlan::HashAgg { .. }) {
-            if let Some(i) = super::filter_lineage::published_group_key(plan, slot, catalog) {
-                let input = plan.unary_input_mut().expect("HashAgg input");
-                trace(input, i, usage, seek_exchange, catalog, targets);
-            }
-            return;
-        }
-        match usage.step(plan, slot) {
-            Some(LineageStep::Origin(raw)) if !seek_exchange => {
-                if let PhysicalPlan::Scan { spec } = plan {
-                    targets.push((spec, raw));
-                }
-            }
-            Some(LineageStep::Unary(i)) => {
-                let seek = seek_exchange && !matches!(plan, PhysicalPlan::Exchange { .. });
-                if let Some(input) = plan.unary_input_mut() {
-                    trace(input, i, usage, seek, catalog, targets);
-                }
-            }
-            Some(LineageStep::Join(l, r)) => {
-                let PhysicalPlan::HashJoin { left, right, .. } = plan else {
-                    return;
-                };
-                if let Some(i) = l {
-                    trace(left, i, usage, seek_exchange, catalog, targets);
-                }
-                if let Some(i) = r {
-                    trace(right, i, usage, seek_exchange, catalog, targets);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut targets = Vec::new();
-    trace(
-        plan,
-        slot,
-        LineageUse::Published { cross_joins },
-        seek_exchange,
-        catalog,
-        &mut targets,
-    );
-    targets
-}
+use super::PhysicalCost;
+use super::PhysicalPlan as P;
+use super::PhysicalPlan;
+use super::filter_lineage::LineageUse;
+use super::filter_lineage::filter_origin;
+pub(crate) use super::filter_lineage::join_input_slots;
+use super::hash_or_single_partitioning;
+use super::size;
+use crate::operators::hash_agg::HashAggMode;
 
 type TypedKeys = Vec<(Expr, DataType)>;
 
@@ -756,7 +417,7 @@ pub(crate) fn distribution_from_children(
                 schema,
             )
         }
-        P::Union { inputs, schema } | P::SetOperation { inputs, schema, .. } => {
+        P::Union { inputs, schema } => {
             let mut branches = inputs.iter().enumerate().map(|(i, p)| {
                 let source = p.schema();
                 remap(child(i, p), |k| column_index(k, &source), schema)
@@ -1010,22 +671,21 @@ impl JoinAlignment {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Compares greedy single-join alignment against two-step parent-preferred lookahead"
-    )]
     pub fn with_lookahead(
         left: &P,
         right: &P,
         on: &[(Expr, Expr)],
         n: usize,
-        lbytes: u64,
-        rbytes: u64,
-        preferred_indices: &[usize],
-        allow_preferred_repartition: bool,
-        parent_exchange_bytes: u64,
+        lookahead: LookaheadSpec<'_>,
         sizes: &mut size::PlanSizer,
     ) -> Self {
+        let LookaheadSpec {
+            lbytes,
+            rbytes,
+            preferred_indices,
+            allow_preferred_repartition,
+            parent_exchange_bytes,
+        } = lookahead;
         if preferred_indices.is_empty() || on.is_empty() {
             return Self::new(left, right, on, n, lbytes, rbytes);
         }
@@ -1098,22 +758,22 @@ impl JoinAlignment {
             [
                 (
                     size::Strategy::PreferredLookahead,
-                    Some(size::Cost::movement(best_pref_step1, best_pref_step1)),
+                    Some(PhysicalCost::movement(best_pref_step1, best_pref_step1)),
                 ),
                 (
                     size::Strategy::KeepAlignment,
-                    Some(size::Cost::movement(greedy_total, greedy_step1)),
+                    Some(PhysicalCost::movement(greedy_total, greedy_step1)),
                 ),
             ]
         } else {
             [
                 (
                     size::Strategy::KeepAlignment,
-                    Some(size::Cost::movement(greedy_total, greedy_step1)),
+                    Some(PhysicalCost::movement(greedy_total, greedy_step1)),
                 ),
                 (
                     size::Strategy::PreferredLookahead,
-                    Some(size::Cost::movement(best_pref_step1, best_pref_step1)),
+                    Some(PhysicalCost::movement(best_pref_step1, best_pref_step1)),
                 ),
             ]
         };
@@ -1144,92 +804,36 @@ impl JoinAlignment {
     }
 }
 
-#[cfg(feature = "test-utils")]
-pub fn align_set(inputs: Vec<P>, n: usize) -> Vec<P> {
-    let layouts = inputs
-        .iter()
-        .map(delivered_distribution)
-        .collect::<Vec<_>>();
-    let requirements = set_partitions(&inputs, &layouts, n);
-    inputs
-        .into_iter()
-        .zip(requirements)
-        .map(|(p, part)| Required::partition(part, n, false).enforce(p))
-        .collect()
-}
-
-pub(crate) fn set_partitions(
-    inputs: &[P],
-    layouts: &[Distribution],
-    n: usize,
-) -> Vec<Partitioning> {
-    let schemas: Vec<_> = inputs.iter().map(P::schema_ref).collect();
-    // Duplicate output names can make a later position inaccessible by name.
-    // Only use positions that resolve identically on every branch.
-    let common: Vec<_> = schemas
-        .first()
-        .into_iter()
-        .flat_map(|s| s.fields.iter().enumerate())
-        .filter(|(i, f)| {
-            schemas.iter().all(|s| {
-                s.fields
-                    .get(*i)
-                    .is_some_and(|g| g.data_type == f.data_type && s.index_of(&g.name) == Some(*i))
-            })
-        })
-        .map(|(i, _)| i)
-        .collect();
-    let cols = layouts
-        .iter()
-        .zip(&schemas)
-        .find_map(|(layout, s)| {
-            let Distribution::Hash(keys, w) = layout else {
-                return None;
-            };
-            if *w != n {
-                return None;
-            }
-            keys.iter()
-                .map(|class| {
-                    class
-                        .iter()
-                        .filter_map(|(e, _)| column_index(e, s))
-                        .find(|i| common.contains(i))
-                })
-                .collect::<Option<Vec<_>>>()
-        })
-        .unwrap_or(common);
-    schemas
-        .into_iter()
-        .map(|s| {
-            if cols.is_empty() {
-                Partitioning::Single
-            } else {
-                Partitioning::Hash(cols.iter().map(|&i| col(&s.field(i).name)).collect(), n)
-            }
-        })
-        .collect()
+/// Cost inputs for [`JoinAlignment::with_lookahead`].
+#[derive(Clone, Copy)]
+pub struct LookaheadSpec<'a> {
+    pub lbytes: u64,
+    pub rbytes: u64,
+    pub preferred_indices: &'a [usize],
+    pub allow_preferred_repartition: bool,
+    pub parent_exchange_bytes: u64,
 }
 
 /// Uniqueness of rows already materialized by one physical partition. Multiple
 /// partitions may still publish the same group. Streaming partial aggregates
 /// may flush a key more than once, even within a single worker.
 pub(super) fn partition_keys_of(plan: &PhysicalPlan) -> UniqueKeySet {
-    use PhysicalPlan::*;
     match plan {
-        HashAgg {
+        P::HashAgg {
             group_exprs,
             default_groups,
             mode: HashAggMode::Single | HashAggMode::Final,
             ..
         } if default_groups.is_empty() => UniqueKeySet::one((0..group_exprs.len()).collect()),
-        Distinct { input, .. } => UniqueKeySet::one((0..input.schema().len()).collect()),
-        Values { rows, .. } if rows.len() <= 1 => UniqueKeySet::one(Vec::new()),
-        Limit {
+        P::Distinct { input, .. } => UniqueKeySet::one((0..input.schema().len()).collect()),
+        P::Values { rows, .. } if rows.len() <= 1 => UniqueKeySet::one(Vec::new()),
+        P::Limit {
             fetch: Some(0 | 1), ..
         } => UniqueKeySet::one(Vec::new()),
-        Filter { input, .. } | Sort { input, .. } | Limit { input, .. } => partition_keys_of(input),
-        Project {
+        P::Filter { input, .. } | P::Sort { input, .. } | P::Limit { input, .. } => {
+            partition_keys_of(input)
+        }
+        P::Project {
             input,
             exprs,
             schema,
@@ -1246,32 +850,31 @@ pub(super) fn partition_keys_of(plan: &PhysicalPlan) -> UniqueKeySet {
 // Logical keys describe a completed relation. A join may consume replicated
 // copies as its build, but rows owned by a replicated probe are still copies.
 pub fn complete_rows(plan: &PhysicalPlan, workers: usize) -> bool {
-    use PhysicalPlan::*;
     let colocated = |input: &PhysicalPlan, keys: &Partitioning, subset| {
         workers == 1 || delivered_distribution(input).colocates(&input.schema(), keys, subset)
     };
     let mut stack = vec![plan];
     while let Some(p) = stack.pop() {
         match p {
-            HashAgg {
+            P::HashAgg {
                 mode:
                     HashAggMode::Partial
                     | HashAggMode::RollupPartial(_)
                     | HashAggMode::RollupPrunedPartial(_),
                 ..
             }
-            | Distinct { partial: true, .. }
-            | Window { partial: true, .. }
-            | Exchange {
+            | P::Distinct { partial: true, .. }
+            | P::Window { partial: true, .. }
+            | P::Exchange {
                 partitioning: Partitioning::Broadcast,
                 ..
             }
-            | CteRef {
+            | P::CteRef {
                 partitioning: Some(Partitioning::Broadcast),
                 ..
             }
-            | ExchangeSource { .. } => return false,
-            HashAgg {
+            | P::ExchangeSource { .. } => return false,
+            P::HashAgg {
                 input,
                 group_exprs,
                 default_groups,
@@ -1285,25 +888,20 @@ pub fn complete_rows(plan: &PhysicalPlan, workers: usize) -> bool {
                     return false;
                 }
             }
-            Distinct { input, .. } => {
+            P::Distinct { input, .. } => {
                 if !colocated(input, &row_partitioning(&input.schema(), workers), true) {
                     return false;
                 }
             }
-            Limit { input, .. } | TopN { input, .. }
+            P::Limit { input, .. } | P::TopN { input, .. }
                 if workers > 1 && delivered_distribution(input) != Distribution::Single =>
             {
                 return false;
             }
-            SetOperation { schema, .. }
-                if !colocated(p, &row_partitioning(schema, workers), true) =>
-            {
-                return false;
-            }
-            HashJoin { left, right, .. } | AsofJoin { left, right, .. } => {
+            P::HashJoin { left, right, .. } | P::AsofJoin { left, right, .. } => {
                 let right_owner = matches!(
                     p,
-                    HashJoin {
+                    P::HashJoin {
                         join_type: JoinType::Right | JoinType::RightSemi,
                         ..
                     }
@@ -1315,12 +913,12 @@ pub fn complete_rows(plan: &PhysicalPlan, workers: usize) -> bool {
                 };
                 stack.push(owner);
                 match build.as_ref() {
-                    Exchange {
+                    P::Exchange {
                         input,
                         partitioning: Partitioning::Broadcast,
                     } if !matches!(
                         p,
-                        HashJoin {
+                        P::HashJoin {
                             join_type: JoinType::Full,
                             ..
                         }
@@ -1487,6 +1085,7 @@ pub fn rows_already_distinct(mut plan: &P, workers: usize, mut allow_replica: bo
 }
 
 impl Required {
+    #[cfg(feature = "test-utils")]
     pub fn ordered(keys: &[SortExpr], workers: usize) -> Self {
         Self {
             order: keys.to_vec(),

@@ -14,27 +14,45 @@
 
 //! Ordered limit alternatives.
 
-use super::*;
+use goose_ir::LogicalPlan;
+use goose_ir::Partitioning;
+use goose_ir::SortExpr;
+use goose_ir::col_ref;
+use goose_ir::properties::column_slot;
+
+use super::DeliveredDist;
+use super::DistributionReq;
+use super::PhysicalCost;
+use super::PhysicalPlan;
+use super::PhysicalPlanner;
+use super::properties;
+use super::size;
+use crate::config::ExecutionConfig;
+
+#[derive(Clone, Copy)]
+pub(super) struct OrderedLimitSpec<'a> {
+    pub(super) keys: &'a [SortExpr],
+    pub(super) fetch: usize,
+    pub(super) workers: usize,
+}
 
 impl PhysicalPlanner<'_> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Ordered LIMIT alternatives share the input cost, required properties and memo search budget"
-    )]
     pub(super) fn plan_ordered_limit(
         &self,
         child: PhysicalPlan,
+        child_dist: &DeliveredDist,
         input: &LogicalPlan,
-        required: &Required,
-        fetch: usize,
-        workers: usize,
+        spec: OrderedLimitSpec<'_>,
         sizes: &mut size::PlanSizer,
-        search: bool,
     ) -> PhysicalPlan {
-        use size::Strategy;
-        let keys = &required.order;
-        let gather = required.needs_exchange(&child);
-        let partial = if gather && search {
+        let OrderedLimitSpec {
+            keys,
+            fetch,
+            workers,
+        } = spec;
+        let gather = workers > 1
+            && !child_dist.satisfies(&DistributionReq::Single, workers, &child.schema_ref(), None);
+        let partial = if gather {
             let estimate = sizes.size(input);
             // Local K bounds transmitted rows without assuming any particular key distribution.
             // Estimates rank implementations but cannot admit an unbounded in-memory sort.
@@ -53,21 +71,21 @@ impl PhysicalPlanner<'_> {
                 "global ordered LIMIT",
                 &[
                     (
-                        Strategy::GatherThenLimit,
-                        gather_safe.then_some(size::Cost::movement(
+                        size::Strategy::GatherThenLimit,
+                        gather_safe.then_some(PhysicalCost::movement(
                             estimate.est_bytes,
                             estimate.est_bytes,
                         )),
                     ),
                     (
-                        Strategy::PartialThenGather,
-                        Some(size::Cost::movement(
+                        size::Strategy::PartialThenGather,
+                        Some(PhysicalCost::movement(
                             partial_bytes,
                             estimate.est_bytes.saturating_add(partial_bytes),
                         )),
                     ),
                 ],
-            ) == Some(Strategy::PartialThenGather)
+            ) == Some(size::Strategy::PartialThenGather)
         } else {
             gather
         };
@@ -81,12 +99,12 @@ impl PhysicalPlanner<'_> {
                 child.ordered_on(keys),
             );
             match strategy {
-                Strategy::OrderedLimit => PhysicalPlan::Limit {
+                size::Strategy::OrderedLimit => PhysicalPlan::Limit {
                     input: Box::new(child),
                     skip: 0,
                     fetch: Some(fetch),
                 },
-                Strategy::ColumnarSort => PhysicalPlan::Limit {
+                size::Strategy::ColumnarSort => PhysicalPlan::Limit {
                     input: Box::new(child.require_order(keys)),
                     skip: 0,
                     fetch: Some(fetch),
@@ -97,7 +115,7 @@ impl PhysicalPlanner<'_> {
                     } else {
                         child
                     }),
-                    exprs: keys.clone(),
+                    exprs: keys.to_vec(),
                     fetch,
                 },
             }
@@ -107,7 +125,12 @@ impl PhysicalPlanner<'_> {
         } else {
             child
         };
-        bounded(required.enforce_distribution(input), sizes)
+        let gathered = if gather {
+            properties::exchange(input, Partitioning::Single)
+        } else {
+            input
+        };
+        bounded(gathered, sizes)
     }
 }
 
@@ -121,7 +144,6 @@ fn trim_union(
     config: &ExecutionConfig,
     sizes: &mut size::PlanSizer,
 ) -> PhysicalPlan {
-    use goose_ir::properties::column_slot;
     // This local fallback budgets concurrent heaps against a finite pool.
     // Logical branch bounds already participate in distributed planning,
     // including the worker-local heap and gather required by each branch.

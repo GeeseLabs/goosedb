@@ -28,7 +28,7 @@ version.workspace = true
 workspace = true
 
 [features]
-test-utils = []
+test-utils = ["goose-ir/test-utils"]
 
 # Pure IR + function constant-folding optimizer (no tokio, serde, arrow, parquet, or cache2).
 [dependencies]

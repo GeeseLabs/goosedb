@@ -775,7 +775,7 @@ fn collect_summary(plan: &PhysicalPlan, out: &mut PlanSummary) {
         | PhysicalPlan::Limit { input, .. }
         | PhysicalPlan::OrderedProducer { input }
         | PhysicalPlan::Sink { input, .. } => collect_summary(input, out),
-        PhysicalPlan::Union { inputs, .. } | PhysicalPlan::SetOperation { inputs, .. } => {
+        PhysicalPlan::Union { inputs, .. } => {
             for input in inputs {
                 collect_summary(input, out);
             }

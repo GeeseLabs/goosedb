@@ -1,0 +1,1241 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Standalone 64-lane `FilterOp` / `ProjectOp` evaluators and shared lane materialization
+//! utilities reused by [`crate::primitives::fused_filter_project`].
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use goose_ir::ColumnId;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_vector::Bitmap;
+use goose_vector::FlatVector;
+use goose_vector::MutableBuffer;
+use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
+use goose_vector::Vector;
+use goose_vector::eval_memory::EvalScratchGuard;
+
+use super::LaneLowerer;
+use super::LaneProgram;
+use super::Reg;
+use super::TILE_LANES;
+use super::TileRegisterFile;
+use super::TileSlice;
+use super::eval_tile;
+use super::eval_tile_masked;
+use super::tile_mask_for_len;
+use crate::error::ExecError;
+use crate::expr_compile::CompiledProgram;
+use crate::expr_compile::ExprCompiler;
+use crate::primitives::span::HostBatchView;
+use crate::primitives::span::Wide128;
+
+const MAX_REUSED_INDICES_CAP: usize = 65_536;
+
+thread_local! {
+    static LANE_REGS_SCRATCH: RefCell<TileRegisterFile> = const {
+        RefCell::new(TileRegisterFile {
+            lo: Vec::new(),
+            hi: Vec::new(),
+            valid: Vec::new(),
+        })
+    };
+    static LANE_INDICES_SCRATCH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+pub(crate) fn with_lane_regs<R>(num_regs: usize, f: impl FnOnce(&mut TileRegisterFile) -> R) -> R {
+    let mut f = Some(f);
+    let reused = LANE_REGS_SCRATCH.try_with(|cell| {
+        cell.try_borrow_mut().ok().map(|mut regs| {
+            regs.ensure_regs(num_regs);
+            (f.take().unwrap())(&mut regs)
+        })
+    });
+    if let Ok(Some(result)) = reused {
+        return result;
+    }
+    let mut fallback = TileRegisterFile {
+        lo: vec![[0u64; TILE_LANES]; num_regs.max(1)],
+        hi: vec![[0i64; TILE_LANES]; num_regs.max(1)],
+        valid: vec![0u64; num_regs.max(1)],
+    };
+    (f.take().unwrap())(&mut fallback)
+}
+
+#[inline]
+fn with_filter_out_indices<R>(len: usize, f: impl FnOnce(&mut [u32]) -> R) -> R {
+    if len <= MAX_REUSED_INDICES_CAP {
+        let mut f = Some(f);
+        let reused = LANE_INDICES_SCRATCH.try_with(|cell| {
+            cell.try_borrow_mut().ok().map(|mut buf| {
+                if buf.len() < len {
+                    buf.resize(len, 0);
+                }
+                (f.take().unwrap())(&mut buf[..len])
+            })
+        });
+        if let Ok(Some(result)) = reused {
+            return result;
+        }
+        let mut fallback = vec![0u32; len];
+        return (f.take().unwrap())(&mut fallback);
+    }
+    let mut fallback = vec![0u32; len];
+    f(&mut fallback)
+}
+
+/// Panic-safe, re-entrancy-safe TLS scratch buffer for compacted row indices.
+pub(crate) struct KeptIndicesBuf(pub(crate) Vec<u32>);
+
+impl KeptIndicesBuf {
+    #[inline]
+    pub(crate) fn take_sized(min_len: usize) -> Self {
+        let mut v = LANE_INDICES_SCRATCH
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut s| std::mem::take(&mut *s))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if v.len() < min_len {
+            v.resize(min_len, 0);
+        }
+        Self(v)
+    }
+}
+
+impl Drop for KeptIndicesBuf {
+    fn drop(&mut self) {
+        if self.0.capacity() == 0 || self.0.capacity() > MAX_REUSED_INDICES_CAP {
+            return;
+        }
+        let v = std::mem::take(&mut self.0);
+        let _ = LANE_INDICES_SCRATCH.try_with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut()
+                && s.capacity() < v.capacity()
+            {
+                *s = v;
+            }
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UsedFieldSpec {
+    pub(crate) index: usize,
+    id: ColumnId,
+    name: String,
+    data_type: DataType,
+}
+
+pub(crate) fn collect_used_field_specs(schema: &Schema, used_cols: &[bool]) -> Vec<UsedFieldSpec> {
+    used_cols
+        .iter()
+        .enumerate()
+        .filter(|&(_, &used)| used)
+        .map(|(index, _)| {
+            let f = schema.field(index);
+            UsedFieldSpec {
+                index,
+                id: f.id,
+                name: f.name.clone(),
+                data_type: f.data_type.clone(),
+            }
+        })
+        .collect()
+}
+
+#[inline]
+pub(crate) fn matches_used_fields(
+    input_schema: &Arc<Schema>,
+    used_fields: &[UsedFieldSpec],
+    batch: &RowVector,
+) -> bool {
+    if Arc::ptr_eq(input_schema, &batch.schema) {
+        return true;
+    }
+    if batch.schema.len() != input_schema.len() {
+        return false;
+    }
+    used_fields.iter().all(|spec| {
+        let f = batch.schema.field(spec.index);
+        f.id == spec.id && f.name == spec.name && f.data_type == spec.data_type
+    })
+}
+
+pub(crate) fn supports_lane_materialization(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Date32
+            | DataType::TimestampMicros
+            | DataType::Decimal(1..=38, _)
+    )
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LaneOutSpec {
+    pub(crate) reg: Reg,
+    pub(crate) data_type: DataType,
+}
+
+#[inline]
+pub(crate) fn lane_output_est_bytes(specs: &[LaneOutSpec], max_rows: usize) -> usize {
+    let max_words = max_rows.div_ceil(64);
+    let mut est = 0usize;
+    for spec in specs {
+        let val_bytes = match spec.data_type {
+            DataType::Boolean => max_words.saturating_mul(size_of::<u64>()),
+            DataType::Int8 | DataType::UInt8 => max_rows,
+            DataType::Int16 | DataType::UInt16 => max_rows.saturating_mul(2),
+            DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => {
+                max_rows.saturating_mul(4)
+            }
+            DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::TimestampMicros => {
+                max_rows.saturating_mul(8)
+            }
+            DataType::Decimal(..) => max_rows.saturating_mul(16),
+            _ => 0,
+        };
+        est = est
+            .saturating_add(val_bytes)
+            .saturating_add(max_words.saturating_mul(size_of::<u64>()));
+    }
+    est
+}
+
+#[inline]
+pub(crate) fn initial_lane_cap(first_tile_cnt: usize, max_kept: usize) -> usize {
+    let target = if first_tile_cnt <= 8 {
+        (max_kept / 8).max(64)
+    } else if first_tile_cnt <= 16 {
+        (max_kept / 4).max(64)
+    } else {
+        max_kept
+    };
+    target.max(first_tile_cnt).min(max_kept)
+}
+
+#[inline(always)]
+fn write_lanes<T: Copy + Default + Send + Sync + 'static>(
+    vals: &mut MutableBuffer<T>,
+    lanes: &[u8],
+    f: impl Fn(usize) -> T,
+) {
+    let cnt = lanes.len();
+    vals.reserve(cnt);
+    let old_len = vals.len();
+    let spare = &mut vals.spare_capacity_mut()[..cnt];
+    for (dst, &lane) in spare.iter_mut().zip(lanes.iter()) {
+        dst.write(f(lane as usize));
+    }
+    // SAFETY: `cnt` elements starting at `old_len` were just initialized above.
+    unsafe { vals.set_len(old_len + cnt) };
+}
+
+enum LaneOutBuf {
+    Boolean(MutableBuffer<u64>),
+    Int8(MutableBuffer<i8>),
+    Int16(MutableBuffer<i16>),
+    Int32(MutableBuffer<i32>),
+    Int64(MutableBuffer<i64>),
+    UInt8(MutableBuffer<u8>),
+    UInt16(MutableBuffer<u16>),
+    UInt32(MutableBuffer<u32>),
+    UInt64(MutableBuffer<u64>),
+    Float32(MutableBuffer<f32>),
+    Float64(MutableBuffer<f64>),
+    Date32(MutableBuffer<i32>),
+    TimestampMicros(MutableBuffer<i64>),
+    Decimal128 {
+        values: MutableBuffer<i128>,
+        precision: u8,
+        scale: i8,
+    },
+}
+
+/// Unified typed output buffer supporting dense full-batch projection, sparse scatter projection,
+/// and compacted surviving-lane append for fused `Filter+ -> Project`.
+pub(crate) struct LaneMaterializer {
+    buf: LaneOutBuf,
+    /// Lazily allocated only when at least one active lane produces NULL.
+    valid: Option<MutableBuffer<u64>>,
+    max_words: usize,
+}
+
+impl LaneMaterializer {
+    pub(crate) fn new_dense(dt: &DataType, num_rows: usize) -> Self {
+        let max_words = num_rows.div_ceil(64);
+        let buf = match *dt {
+            DataType::Boolean => LaneOutBuf::Boolean(MutableBuffer::<u64>::zeroed(max_words)),
+            DataType::Int8 => LaneOutBuf::Int8(MutableBuffer::<i8>::zeroed(num_rows)),
+            DataType::Int16 => LaneOutBuf::Int16(MutableBuffer::<i16>::zeroed(num_rows)),
+            DataType::Int32 => LaneOutBuf::Int32(MutableBuffer::<i32>::zeroed(num_rows)),
+            DataType::Int64 => LaneOutBuf::Int64(MutableBuffer::<i64>::zeroed(num_rows)),
+            DataType::UInt8 => LaneOutBuf::UInt8(MutableBuffer::<u8>::zeroed(num_rows)),
+            DataType::UInt16 => LaneOutBuf::UInt16(MutableBuffer::<u16>::zeroed(num_rows)),
+            DataType::UInt32 => LaneOutBuf::UInt32(MutableBuffer::<u32>::zeroed(num_rows)),
+            DataType::UInt64 => LaneOutBuf::UInt64(MutableBuffer::<u64>::zeroed(num_rows)),
+            DataType::Float32 => LaneOutBuf::Float32(MutableBuffer::<f32>::zeroed(num_rows)),
+            DataType::Float64 => LaneOutBuf::Float64(MutableBuffer::<f64>::zeroed(num_rows)),
+            DataType::Date32 => LaneOutBuf::Date32(MutableBuffer::<i32>::zeroed(num_rows)),
+            DataType::TimestampMicros => {
+                LaneOutBuf::TimestampMicros(MutableBuffer::<i64>::zeroed(num_rows))
+            }
+            DataType::Decimal(precision, scale) => LaneOutBuf::Decimal128 {
+                values: MutableBuffer::<i128>::zeroed(num_rows),
+                precision,
+                scale,
+            },
+            _ => unreachable!("checked by supports_lane_materialization"),
+        };
+        Self {
+            buf,
+            valid: None,
+            max_words,
+        }
+    }
+
+    pub(crate) fn with_compact_capacity(dt: &DataType, cap: usize, max_words: usize) -> Self {
+        let buf = match *dt {
+            DataType::Boolean => LaneOutBuf::Boolean(MutableBuffer::<u64>::zeroed(max_words)),
+            DataType::Int8 => LaneOutBuf::Int8(MutableBuffer::<i8>::with_capacity(cap)),
+            DataType::Int16 => LaneOutBuf::Int16(MutableBuffer::<i16>::with_capacity(cap)),
+            DataType::Int32 => LaneOutBuf::Int32(MutableBuffer::<i32>::with_capacity(cap)),
+            DataType::Int64 => LaneOutBuf::Int64(MutableBuffer::<i64>::with_capacity(cap)),
+            DataType::UInt8 => LaneOutBuf::UInt8(MutableBuffer::<u8>::with_capacity(cap)),
+            DataType::UInt16 => LaneOutBuf::UInt16(MutableBuffer::<u16>::with_capacity(cap)),
+            DataType::UInt32 => LaneOutBuf::UInt32(MutableBuffer::<u32>::with_capacity(cap)),
+            DataType::UInt64 => LaneOutBuf::UInt64(MutableBuffer::<u64>::with_capacity(cap)),
+            DataType::Float32 => LaneOutBuf::Float32(MutableBuffer::<f32>::with_capacity(cap)),
+            DataType::Float64 => LaneOutBuf::Float64(MutableBuffer::<f64>::with_capacity(cap)),
+            DataType::Date32 => LaneOutBuf::Date32(MutableBuffer::<i32>::with_capacity(cap)),
+            DataType::TimestampMicros => {
+                LaneOutBuf::TimestampMicros(MutableBuffer::<i64>::with_capacity(cap))
+            }
+            DataType::Decimal(precision, scale) => LaneOutBuf::Decimal128 {
+                values: MutableBuffer::<i128>::with_capacity(cap),
+                precision,
+                scale,
+            },
+            _ => unreachable!("checked by supports_lane_materialization"),
+        };
+        Self {
+            buf,
+            valid: None,
+            max_words,
+        }
+    }
+
+    /// Appends only the lanes marked in `mask` (non-zero) densely starting at `out_pos`.
+    /// When `lanes` is `None`, all 64 lanes are active (`full_64`).
+    #[inline]
+    pub(crate) fn append_compact_tile(
+        &mut self,
+        out_pos: usize,
+        mask: u64,
+        lanes: Option<&[u8]>,
+        regs: &TileRegisterFile,
+        reg: usize,
+    ) {
+        let src_lo = &regs.lo[reg];
+        let src_hi = &regs.hi[reg];
+        let vmask = regs.valid[reg] & mask;
+        let full_64 = lanes.is_none();
+
+        if self.valid.is_some() || vmask != mask {
+            let valid = self.valid.get_or_insert_with(|| {
+                let mut buf = MutableBuffer::<u64>::zeroed(self.max_words);
+                let slice = buf.as_mut_slice();
+                let full_words = out_pos >> 6;
+                let rem_bits = out_pos & 63;
+                slice[..full_words].fill(u64::MAX);
+                if rem_bits != 0 {
+                    slice[full_words] = (1u64 << rem_bits) - 1;
+                }
+                buf
+            });
+            let valid_slice = valid.as_mut_slice();
+            if full_64 && (out_pos & 63) == 0 {
+                valid_slice[out_pos >> 6] = vmask;
+            } else if let Some(active_lanes) = lanes {
+                for (dst_i, &lane) in (out_pos..).zip(active_lanes.iter()) {
+                    if (vmask >> lane) & 1 != 0 {
+                        valid_slice[dst_i >> 6] |= 1u64 << (dst_i & 63);
+                    }
+                }
+            } else {
+                for (dst_i, lane) in (out_pos..).zip(0..TILE_LANES) {
+                    if (vmask >> lane) & 1 != 0 {
+                        valid_slice[dst_i >> 6] |= 1u64 << (dst_i & 63);
+                    }
+                }
+            }
+        }
+
+        match &mut self.buf {
+            LaneOutBuf::Boolean(words) => {
+                let bmask = src_lo[0] & vmask;
+                let dst_words = words.as_mut_slice();
+                if full_64 && (out_pos & 63) == 0 {
+                    dst_words[out_pos >> 6] = bmask;
+                } else if let Some(active_lanes) = lanes {
+                    for (dst_i, &lane) in (out_pos..).zip(active_lanes.iter()) {
+                        if (bmask >> lane) & 1 != 0 {
+                            dst_words[dst_i >> 6] |= 1u64 << (dst_i & 63);
+                        }
+                    }
+                } else {
+                    for (dst_i, lane) in (out_pos..).zip(0..TILE_LANES) {
+                        if (bmask >> lane) & 1 != 0 {
+                            dst_words[dst_i >> 6] |= 1u64 << (dst_i & 63);
+                        }
+                    }
+                }
+            }
+            LaneOutBuf::Int8(vals) => match lanes {
+                None => vals.extend_exact(src_lo.iter().map(|&v| v as i8)),
+                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as i8),
+            },
+            LaneOutBuf::Int16(vals) => match lanes {
+                None => vals.extend_exact(src_lo.iter().map(|&v| v as i16)),
+                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as i16),
+            },
+            LaneOutBuf::Int32(vals) | LaneOutBuf::Date32(vals) => match lanes {
+                None => vals.extend_exact(src_lo.iter().map(|&v| v as i32)),
+                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as i32),
+            },
+            LaneOutBuf::Int64(vals) | LaneOutBuf::TimestampMicros(vals) => match lanes {
+                None => vals.extend_exact(src_lo.iter().map(|&v| v as i64)),
+                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as i64),
+            },
+            LaneOutBuf::UInt8(vals) => match lanes {
+                None => vals.extend_exact(src_lo.iter().map(|&v| v as u8)),
+                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as u8),
+            },
+            LaneOutBuf::UInt16(vals) => match lanes {
+                None => vals.extend_exact(src_lo.iter().map(|&v| v as u16)),
+                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as u16),
+            },
+            LaneOutBuf::UInt32(vals) => match lanes {
+                None => vals.extend_exact(src_lo.iter().map(|&v| v as u32)),
+                Some(ls) => write_lanes(vals, ls, |i| src_lo[i] as u32),
+            },
+            LaneOutBuf::UInt64(vals) => match lanes {
+                None => vals.extend_from_slice(src_lo),
+                Some(ls) => write_lanes(vals, ls, |i| src_lo[i]),
+            },
+            LaneOutBuf::Float32(vals) => match lanes {
+                None => vals.extend_exact(src_lo.iter().map(|&v| f64::from_bits(v) as f32)),
+                Some(ls) => write_lanes(vals, ls, |i| f64::from_bits(src_lo[i]) as f32),
+            },
+            LaneOutBuf::Float64(vals) => match lanes {
+                None => vals.extend_exact(src_lo.iter().map(|&v| f64::from_bits(v))),
+                Some(ls) => write_lanes(vals, ls, |i| f64::from_bits(src_lo[i])),
+            },
+            LaneOutBuf::Decimal128 { values, .. } => match lanes {
+                None => values.extend_exact(
+                    src_lo
+                        .iter()
+                        .zip(src_hi.iter())
+                        .map(|(&lo, &hi)| Wide128 { lo, hi }.to_i128()),
+                ),
+                Some(ls) => write_lanes(values, ls, |i| {
+                    Wide128 {
+                        lo: src_lo[i],
+                        hi: src_hi[i],
+                    }
+                    .to_i128()
+                }),
+            },
+        }
+    }
+
+    #[inline]
+    fn write_dense_tile(
+        &mut self,
+        base: usize,
+        word_idx: usize,
+        tile_len: usize,
+        active_mask: u64,
+        regs: &TileRegisterFile,
+        reg: usize,
+    ) {
+        let src_lo = &regs.lo[reg];
+        let src_hi = &regs.hi[reg];
+        let masked_valid = regs.valid[reg] & active_mask;
+        if let Some(valid) = &mut self.valid {
+            valid[word_idx] = masked_valid;
+        } else if masked_valid != active_mask {
+            let mut valid = MutableBuffer::<u64>::zeroed(self.max_words);
+            valid.as_mut_slice()[..word_idx].fill(u64::MAX);
+            valid[word_idx] = masked_valid;
+            self.valid = Some(valid);
+        }
+        match &mut self.buf {
+            LaneOutBuf::Boolean(words) => {
+                words[word_idx] = src_lo[0] & masked_valid;
+            }
+            LaneOutBuf::Int8(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = src_lo[i] as i8;
+                }
+            }
+            LaneOutBuf::Int16(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = src_lo[i] as i16;
+                }
+            }
+            LaneOutBuf::Int32(vals) | LaneOutBuf::Date32(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = src_lo[i] as i32;
+                }
+            }
+            LaneOutBuf::Int64(vals) | LaneOutBuf::TimestampMicros(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                // SAFETY: `u64` and `i64` have identical size and alignment; `dst` has `tile_len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_lo.as_ptr() as *const i64,
+                        dst.as_mut_ptr(),
+                        tile_len,
+                    );
+                }
+            }
+            LaneOutBuf::UInt8(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = src_lo[i] as u8;
+                }
+            }
+            LaneOutBuf::UInt16(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = src_lo[i] as u16;
+                }
+            }
+            LaneOutBuf::UInt32(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = src_lo[i] as u32;
+                }
+            }
+            LaneOutBuf::UInt64(vals) => {
+                vals.as_mut_slice()[base..base + tile_len].copy_from_slice(&src_lo[..tile_len]);
+            }
+            LaneOutBuf::Float32(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = f64::from_bits(src_lo[i]) as f32;
+                }
+            }
+            LaneOutBuf::Float64(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                // SAFETY: `u64` and `f64` have identical size and alignment; `dst` has `tile_len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_lo.as_ptr() as *const f64,
+                        dst.as_mut_ptr(),
+                        tile_len,
+                    );
+                }
+            }
+            LaneOutBuf::Decimal128 { values, .. } => {
+                let dst = &mut values.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = Wide128 {
+                        lo: src_lo[i],
+                        hi: src_hi[i],
+                    }
+                    .to_i128();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn write_sparse_tile(
+        &mut self,
+        sel_indices: &[u32],
+        base: usize,
+        tile_len: usize,
+        full_mask: u64,
+        regs: &TileRegisterFile,
+        reg: usize,
+    ) {
+        let src_lo = &regs.lo[reg];
+        let src_hi = &regs.hi[reg];
+        let masked_valid = regs.valid[reg] & full_mask;
+        if self.valid.is_some() || masked_valid != full_mask {
+            let valid = self.valid.get_or_insert_with(|| {
+                let mut buf = MutableBuffer::<u64>::zeroed(self.max_words);
+                let s = buf.as_mut_slice();
+                for &prev_row in &sel_indices[..base] {
+                    let row = prev_row as usize;
+                    s[row >> 6] |= 1u64 << (row & 63);
+                }
+                buf
+            });
+            let valid_slice = valid.as_mut_slice();
+            let mut m = masked_valid;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                let row = sel_indices[base + tz] as usize;
+                valid_slice[row >> 6] |= 1u64 << (row & 63);
+                m &= m - 1;
+            }
+        }
+        match &mut self.buf {
+            LaneOutBuf::Boolean(words) => {
+                let mut m = src_lo[0] & masked_valid;
+                let dst = words.as_mut_slice();
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    let row = sel_indices[base + tz] as usize;
+                    dst[row >> 6] |= 1u64 << (row & 63);
+                    m &= m - 1;
+                }
+            }
+            LaneOutBuf::Int8(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as i8;
+                }
+            }
+            LaneOutBuf::Int16(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as i16;
+                }
+            }
+            LaneOutBuf::Int32(vals) | LaneOutBuf::Date32(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as i32;
+                }
+            }
+            LaneOutBuf::Int64(vals) | LaneOutBuf::TimestampMicros(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as i64;
+                }
+            }
+            LaneOutBuf::UInt8(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as u8;
+                }
+            }
+            LaneOutBuf::UInt16(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as u16;
+                }
+            }
+            LaneOutBuf::UInt32(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as u32;
+                }
+            }
+            LaneOutBuf::UInt64(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i];
+                }
+            }
+            LaneOutBuf::Float32(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = f64::from_bits(src_lo[i]) as f32;
+                }
+            }
+            LaneOutBuf::Float64(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = f64::from_bits(src_lo[i]);
+                }
+            }
+            LaneOutBuf::Decimal128 { values, .. } => {
+                let dst = values.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = Wide128 {
+                        lo: src_lo[i],
+                        hi: src_hi[i],
+                    }
+                    .to_i128();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn into_vector(self, len: usize) -> Vector {
+        let words_needed = len.div_ceil(64);
+        let nulls = self.valid.map(|mut v| {
+            v.resize(words_needed, 0);
+            Bitmap::from_raw_words(v.freeze(), len)
+        });
+        match self.buf {
+            LaneOutBuf::Boolean(mut words) => {
+                words.resize(words_needed, 0);
+                Vector::Flat(FlatVector::Boolean {
+                    values: Bitmap::from_raw_words(words.freeze(), len),
+                    nulls,
+                })
+            }
+            LaneOutBuf::Int8(values) => Vector::Flat(FlatVector::Int8 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Int16(values) => Vector::Flat(FlatVector::Int16 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Int32(values) => Vector::Flat(FlatVector::Int32 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Int64(values) => Vector::Flat(FlatVector::Int64 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::UInt8(values) => Vector::Flat(FlatVector::UInt8 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::UInt16(values) => Vector::Flat(FlatVector::UInt16 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::UInt32(values) => Vector::Flat(FlatVector::UInt32 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::UInt64(values) => Vector::Flat(FlatVector::UInt64 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Float32(values) => Vector::Flat(FlatVector::Float32 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Float64(values) => Vector::Flat(FlatVector::Float64 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Date32(values) => Vector::Flat(FlatVector::Date32 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::TimestampMicros(values) => Vector::Flat(FlatVector::TimestampMicros {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Decimal128 {
+                values,
+                precision,
+                scale,
+            } => Vector::Flat(FlatVector::Decimal128 {
+                values: values.freeze(),
+                precision,
+                scale,
+                nulls,
+            }),
+        }
+    }
+}
+
+/// Compiled 64-lane register-tile evaluator for standalone [`crate::operators::filter::FilterOp`].
+#[derive(Clone, Debug)]
+pub(crate) struct LaneFilterEval {
+    input_schema: Arc<Schema>,
+    used_fields: Vec<UsedFieldSpec>,
+    used_col_indices: Vec<usize>,
+    program: LaneProgram,
+    /// Single-column simple comparisons keep `CompiledFilter`'s `O(dict_size)` fast path when
+    /// the column is dictionary-encoded.
+    simple_single_col: bool,
+}
+
+impl LaneFilterEval {
+    pub(crate) fn try_compile(predicate: &Expr, input_schema: Arc<Schema>) -> Option<Self> {
+        let mut lowerer = LaneLowerer::new(&input_schema);
+        lowerer.lower_filter(predicate, &input_schema)?;
+        let program = lowerer.finish();
+        if program.insts.is_empty() {
+            return None;
+        }
+        let used_fields = collect_used_field_specs(&input_schema, &program.used_cols);
+        let used_col_indices: Vec<usize> = used_fields.iter().map(|f| f.index).collect();
+        let simple_single_col = used_col_indices.len() == 1 && program.insts.len() <= 5;
+        Some(Self {
+            input_schema,
+            used_fields,
+            used_col_indices,
+            program,
+            simple_single_col,
+        })
+    }
+
+    pub(crate) fn try_eval(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> Option<exn::Result<SelectivityVector, ExecError>> {
+        if !crate::primitives::pipeline::primitives_enabled() {
+            return None;
+        }
+        if !matches_used_fields(&self.input_schema, &self.used_fields, batch) {
+            return None;
+        }
+        if self.simple_single_col
+            && matches!(
+                batch.columns[self.used_col_indices[0]],
+                Vector::Dictionary(_)
+            )
+        {
+            return None;
+        }
+        if active.is_some_and(SelectivityVector::is_empty_selection) {
+            return Some(Ok(SelectivityVector::empty(batch.num_rows)));
+        }
+
+        let n = batch.num_rows;
+        let num_regs = self.program.num_regs();
+        let dense_active_bm = active.and_then(|sel| {
+            if sel.active_count().saturating_mul(4) >= n {
+                sel.bitmap()
+            } else {
+                None
+            }
+        });
+        let view = HostBatchView::with_selection(
+            batch,
+            Some(&self.program.used_cols),
+            active.filter(|_| dense_active_bm.is_none()),
+        )?;
+
+        if let Some(sel_indices) = view.sel_slice() {
+            let active_n = sel_indices.len();
+            let mut scratch = EvalScratchGuard::default();
+            if let Err(err) = scratch.try_reserve_total(active_n.saturating_mul(size_of::<u32>())) {
+                return Some(Err(ExecError::from_vector(err)));
+            }
+            with_filter_out_indices(active_n, |out_indices| {
+                let mut out_pos = 0usize;
+                let had_error = with_lane_regs(num_regs, |regs| {
+                    let mut base = 0usize;
+                    while base < active_n {
+                        let tile_len = (active_n - base).min(TILE_LANES);
+                        // SAFETY: `view` borrows live column and selection slices for
+                        // `0..active_n`.
+                        let out = unsafe {
+                            eval_tile(
+                                &self.program,
+                                view.cols_slice(),
+                                &mut [],
+                                Some(sel_indices),
+                                base,
+                                tile_len,
+                                regs,
+                            )
+                        };
+                        if out.error_mask != 0 {
+                            return true;
+                        }
+                        let mask = out.active_mask;
+                        if mask == u64::MAX && tile_len == TILE_LANES {
+                            out_indices[out_pos..out_pos + TILE_LANES]
+                                .copy_from_slice(&sel_indices[base..base + TILE_LANES]);
+                            out_pos += TILE_LANES;
+                        } else if mask != 0 {
+                            let mut m = mask;
+                            while m != 0 {
+                                let tz = m.trailing_zeros() as usize;
+                                out_indices[out_pos] = sel_indices[base + tz];
+                                out_pos += 1;
+                                m &= m - 1;
+                            }
+                        }
+                        base += tile_len;
+                    }
+                    false
+                });
+                if had_error {
+                    return None;
+                }
+                Some(Ok(SelectivityVector::from_sorted_u32_indices(
+                    n,
+                    &out_indices[..out_pos],
+                )))
+            })
+        } else {
+            let num_words = n.div_ceil(64);
+            let mut scratch = EvalScratchGuard::default();
+            if let Err(err) = scratch.try_reserve_total(num_words.saturating_mul(size_of::<u64>()))
+            {
+                return Some(Err(ExecError::from_vector(err)));
+            }
+            let mut words = MutableBuffer::<u64>::zeroed(num_words);
+            let had_error = with_lane_regs(num_regs, |regs| {
+                let mut base = 0usize;
+                let mut word_idx = 0usize;
+                while base < n {
+                    let tile_len = (n - base).min(TILE_LANES);
+                    let init_mask = match dense_active_bm {
+                        Some(bm) => bm.get_word(word_idx) & tile_mask_for_len(tile_len),
+                        None => tile_mask_for_len(tile_len),
+                    };
+                    if init_mask != 0 {
+                        // SAFETY: `view` borrows live dense column slices for `0..n`.
+                        let out = unsafe {
+                            eval_tile_masked(
+                                &self.program,
+                                view.cols_slice(),
+                                &mut [],
+                                TileSlice {
+                                    sel: None,
+                                    base_idx: base,
+                                    tile_len,
+                                    active_mask: init_mask,
+                                },
+                                regs,
+                            )
+                        };
+                        if out.error_mask != 0 {
+                            return true;
+                        }
+                        words[word_idx] = out.active_mask;
+                    }
+                    base += tile_len;
+                    word_idx += 1;
+                }
+                false
+            });
+            if had_error {
+                return None;
+            }
+            let bm = Bitmap::from_raw_words(words.freeze(), n);
+            Some(Ok(SelectivityVector::from_bitmap(bm)))
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ProjectSlot {
+    PassThrough(usize),
+    Constant(ScalarValue),
+    LaneOut(usize),
+    Fallback(usize),
+}
+
+/// Compiled 64-lane register-tile evaluator for standalone
+/// [`crate::operators::project::ProjectOp`], combining zero-copy pass-through columns, constant
+/// literals, fused cross-column CSE `LaneProgram` evaluation, and seamless `CompiledProgram`
+/// fallback for unsupported expressions.
+#[derive(Clone, Debug)]
+pub(crate) struct LaneProjectEval {
+    input_schema: Arc<Schema>,
+    used_fields: Vec<UsedFieldSpec>,
+    used_col_indices: Vec<usize>,
+    program: LaneProgram,
+    lane_outputs: Vec<LaneOutSpec>,
+    slots: Vec<ProjectSlot>,
+    fallback_program: Option<CompiledProgram>,
+    simple_single_dict_arith: bool,
+}
+
+impl LaneProjectEval {
+    pub(crate) fn try_compile(
+        exprs: &[Expr],
+        input_schema: Arc<Schema>,
+        output_schema: &Schema,
+    ) -> Option<Self> {
+        if exprs.len() != output_schema.fields.len() {
+            return None;
+        }
+        let mut lowerer = LaneLowerer::new(&input_schema);
+        let mut slots = Vec::with_capacity(exprs.len());
+        let mut lane_outputs = Vec::new();
+        let mut fallback_exprs = Vec::new();
+        let mut checked_cols = vec![false; input_schema.len()];
+
+        for (i, expr) in exprs.iter().enumerate() {
+            let out_dt = &output_schema.field(i).data_type;
+            if let Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } = expr
+                && let Some(col_idx) = input_schema.resolve_column(*id, qualifier.as_deref(), name)
+                && input_schema.field(col_idx).data_type == *out_dt
+            {
+                checked_cols[col_idx] = true;
+                slots.push(ProjectSlot::PassThrough(col_idx));
+                continue;
+            }
+            if let Expr::Literal(sv) = expr {
+                if sv.is_null() {
+                    slots.push(ProjectSlot::Constant(ScalarValue::Null(out_dt.clone())));
+                    continue;
+                }
+                if sv.data_type() == *out_dt {
+                    slots.push(ProjectSlot::Constant(sv.clone()));
+                    continue;
+                }
+            }
+            let checkpoint = lowerer.clone();
+            if supports_lane_materialization(out_dt)
+                && let Some(val) = lowerer.lower_expr(expr, &input_schema)
+                && val.data_type == *out_dt
+            {
+                let idx = lane_outputs.len();
+                lane_outputs.push(LaneOutSpec {
+                    reg: val.reg,
+                    data_type: out_dt.clone(),
+                });
+                slots.push(ProjectSlot::LaneOut(idx));
+            } else {
+                lowerer = checkpoint;
+                let fb_idx = fallback_exprs.len();
+                fallback_exprs.push(expr.clone());
+                slots.push(ProjectSlot::Fallback(fb_idx));
+            }
+        }
+        if lane_outputs.is_empty() {
+            return None;
+        }
+        let program = lowerer.finish();
+        for (idx, &used) in program.used_cols.iter().enumerate() {
+            if used {
+                checked_cols[idx] = true;
+            }
+        }
+        let fallback_program = if fallback_exprs.is_empty() {
+            None
+        } else {
+            checked_cols.fill(true);
+            Some(ExprCompiler::compile_arc(&fallback_exprs, Arc::clone(&input_schema), None).ok()?)
+        };
+        let used_fields = collect_used_field_specs(&input_schema, &checked_cols);
+        let used_col_indices: Vec<usize> = program
+            .used_cols
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &u)| u.then_some(idx))
+            .collect();
+        let simple_single_dict_arith = lane_outputs.len() == 1 && program.insts.len() <= 5;
+        Some(Self {
+            input_schema,
+            used_fields,
+            used_col_indices,
+            program,
+            lane_outputs,
+            slots,
+            fallback_program,
+            simple_single_dict_arith,
+        })
+    }
+
+    pub(crate) fn try_eval(
+        &self,
+        batch: &RowVector,
+    ) -> Option<exn::Result<Vec<Vector>, ExecError>> {
+        if !crate::primitives::pipeline::primitives_enabled() {
+            return None;
+        }
+        if !matches_used_fields(&self.input_schema, &self.used_fields, batch) {
+            return None;
+        }
+        if self.simple_single_dict_arith
+            && self
+                .used_col_indices
+                .iter()
+                .any(|&c| matches!(batch.columns[c], Vector::Dictionary(_)))
+        {
+            return None;
+        }
+
+        let num_rows = batch.num_rows;
+        let num_regs = self.program.num_regs();
+        let dense_sel_bm = batch.selection.as_ref().and_then(|sel| {
+            if sel.active_count().saturating_mul(4) >= num_rows {
+                sel.bitmap()
+            } else {
+                None
+            }
+        });
+        let view = HostBatchView::with_selection(
+            batch,
+            Some(&self.program.used_cols),
+            batch.selection.as_ref().filter(|_| dense_sel_bm.is_none()),
+        )?;
+
+        let est_bytes = lane_output_est_bytes(&self.lane_outputs, num_rows);
+        let mut scratch = EvalScratchGuard::default();
+        if let Err(err) = scratch.try_reserve_total(est_bytes) {
+            return Some(Err(ExecError::from_vector(err)));
+        }
+
+        let mut mats: Vec<LaneMaterializer> = self
+            .lane_outputs
+            .iter()
+            .map(|spec| LaneMaterializer::new_dense(&spec.data_type, num_rows))
+            .collect();
+
+        let had_error = with_lane_regs(num_regs, |regs| {
+            if let Some(sel_indices) = view.sel_slice() {
+                let active_n = sel_indices.len();
+                let mut base = 0usize;
+                while base < active_n {
+                    let tile_len = (active_n - base).min(TILE_LANES);
+                    let full_mask = tile_mask_for_len(tile_len);
+                    // SAFETY: `view` borrows live column and selection slices for `0..active_n`.
+                    let out = unsafe {
+                        eval_tile(
+                            &self.program,
+                            view.cols_slice(),
+                            &mut [],
+                            Some(sel_indices),
+                            base,
+                            tile_len,
+                            regs,
+                        )
+                    };
+                    if out.error_mask != 0 {
+                        return true;
+                    }
+                    for (spec, mat) in self.lane_outputs.iter().zip(mats.iter_mut()) {
+                        mat.write_sparse_tile(
+                            sel_indices,
+                            base,
+                            tile_len,
+                            full_mask,
+                            regs,
+                            spec.reg.0 as usize,
+                        );
+                    }
+                    base += tile_len;
+                }
+            } else {
+                let mut base = 0usize;
+                let mut word_idx = 0usize;
+                while base < num_rows {
+                    let tile_len = (num_rows - base).min(TILE_LANES);
+                    let full_mask = tile_mask_for_len(tile_len);
+                    let init_mask = match dense_sel_bm {
+                        Some(bm) => bm.get_word(word_idx) & full_mask,
+                        None => full_mask,
+                    };
+                    if init_mask != 0 {
+                        // SAFETY: `view` borrows live dense column slices for `0..num_rows`.
+                        let out = unsafe {
+                            eval_tile_masked(
+                                &self.program,
+                                view.cols_slice(),
+                                &mut [],
+                                TileSlice {
+                                    sel: None,
+                                    base_idx: base,
+                                    tile_len,
+                                    active_mask: init_mask,
+                                },
+                                regs,
+                            )
+                        };
+                        if out.error_mask != 0 {
+                            return true;
+                        }
+                        for (spec, mat) in self.lane_outputs.iter().zip(mats.iter_mut()) {
+                            mat.write_dense_tile(
+                                base,
+                                word_idx,
+                                tile_len,
+                                init_mask,
+                                regs,
+                                spec.reg.0 as usize,
+                            );
+                        }
+                    }
+                    base += tile_len;
+                    word_idx += 1;
+                }
+            }
+            false
+        });
+        if had_error {
+            return None;
+        }
+
+        let mut fb_cols: Vec<Option<Vector>> = if let Some(fb) = &self.fallback_program {
+            match fb.eval_checked_active(batch, batch.selection.as_ref()) {
+                Ok(cols) => cols.into_iter().map(Some).collect(),
+                Err(err)
+                    if batch.selection.is_some()
+                        && !fb.is_infallible()
+                        && !matches!(
+                            err.code,
+                            goose_ir::ErrorCode::Cancelled
+                                | goose_ir::ErrorCode::MemoryLimitExceeded
+                        ) =>
+                {
+                    return None;
+                }
+                Err(err) => return Some(Err(err)),
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut lane_vecs: Vec<Option<Vector>> = mats
+            .into_iter()
+            .map(|m| Some(m.into_vector(num_rows)))
+            .collect();
+
+        let mut cols = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            match slot {
+                ProjectSlot::PassThrough(col_idx) => cols.push(batch.columns[*col_idx].clone()),
+                ProjectSlot::Constant(sv) => cols.push(Vector::new_constant(sv.clone(), num_rows)),
+                ProjectSlot::LaneOut(idx) => {
+                    cols.push(lane_vecs[*idx].take().expect("lane output slot used once"));
+                }
+                ProjectSlot::Fallback(idx) => {
+                    cols.push(fb_cols[*idx].take().expect("fallback slot used once"));
+                }
+            }
+        }
+        Some(Ok(cols))
+    }
+}

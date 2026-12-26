@@ -740,7 +740,6 @@ fn positional_set_operations_spill_and_preserve_multiplicities() {
     use goose_exec::PhysicalPlan;
     use goose_exec::execute_physical_plan;
     use goose_exec::execute_physical_plan_stream;
-    use goose_ir::SetOp;
     use goose_ir::TableScanSpec;
     use goose_vector::MemoryTableSource;
     use goose_vector::TableSource;
@@ -749,10 +748,16 @@ fn positional_set_operations_spill_and_preserve_multiplicities() {
         Field::new("k", DataType::Int64, false),
         Field::new("k", DataType::Int64, false),
     ]);
+    let sql_schema = Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("k", DataType::Int64, false),
+    ]);
     let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    let mut sql_tables: Vec<(&str, Vec<RowVector>)> = Vec::new();
     let mut plans = vec![];
     for (name, n, repeat) in [("left", 4096, 3), ("right", 3072, 2), ("last", 2048, 1)] {
         let mut bs = Vec::new();
+        let mut sql_bs = Vec::new();
         for start in (0..n * repeat).step_by(64) {
             let ids = (start..(start + 64).min(n * repeat))
                 .map(|i| (i % n) as i64)
@@ -766,12 +771,14 @@ fn positional_set_operations_spill_and_preserve_multiplicities() {
                 )
                 .unwrap()
             });
-            bs.push(RowVector::new(Arc::new(schema.clone()), cols.into()).unwrap());
+            bs.push(RowVector::new(Arc::new(schema.clone()), cols.clone().into()).unwrap());
+            sql_bs.push(RowVector::new(Arc::new(sql_schema.clone()), cols.into()).unwrap());
         }
         catalog.insert(
             name.into(),
             Arc::new(MemoryTableSource::new(name, schema.clone(), bs)),
         );
+        sql_tables.push((name, sql_bs));
         plans.push(PhysicalPlan::Scan {
             spec: TableScanSpec::new(name, schema.clone()),
         });
@@ -779,43 +786,46 @@ fn positional_set_operations_spill_and_preserve_multiplicities() {
     let cfg = ExecutionConfig::default()
         .with_batch_size(64)
         .with_num_drivers(1);
-    for op in [SetOp::Intersect, SetOp::Except] {
-        for all in [true, false] {
-            let plan = PhysicalPlan::SetOperation {
-                inputs: plans.clone(),
-                schema: schema.clone(),
-                op,
-                all,
-            };
-            let pool = MemoryPool::new(128 * 1024);
-            let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(pool.clone());
-            assert_eq!(
-                execute_physical_plan(&plan, &ctx).unwrap_err().code,
-                goose_ir::ErrorCode::MemoryLimitExceeded
+    for (label, kw, all, is_intersect) in [
+        ("INTERSECT ALL", "INTERSECT ALL", true, true),
+        ("INTERSECT", "INTERSECT", false, true),
+        ("EXCEPT ALL", "EXCEPT ALL", true, false),
+        ("EXCEPT", "EXCEPT", false, false),
+    ] {
+        let sql = format!(
+            r#"SELECT a, k FROM "left" {kw} SELECT a, k FROM "right" {kw} SELECT a, k FROM "last""#
+        );
+        let mem_cfg = cfg.clone().with_memory_limit_bytes(Some(256 * 1024));
+        let mut ctx = SessionContext::with_config(mem_cfg).with_spill_dir(dir.path());
+        for (name, batches) in &sql_tables {
+            ctx.register_table(
+                *name,
+                Arc::new(MemoryTableSource::new(
+                    *name,
+                    sql_schema.clone(),
+                    batches.clone(),
+                )),
             );
-            let ctx = ctx.with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(dir.path())));
-            let mut out = execute_physical_plan_stream(&plan, &ctx).unwrap();
-            let mut counts = vec![0; 4096];
-            for batch in out.by_ref() {
-                let b = batch.unwrap();
-                for i in 0..b.num_rows {
-                    let [ScalarValue::Int64(a), ScalarValue::Int64(k)] = b.get_row(i)[..] else {
-                        panic!("unexpected row")
-                    };
-                    assert_eq!(a, k / 16);
-                    counts[k as usize] += 1;
-                }
-            }
-            assert!(out.profile().unwrap().spilled_bytes > 0);
-            for (k, n) in counts.iter().enumerate() {
-                let expected = match (op, all) {
-                    (SetOp::Intersect, _) => usize::from(k < 2048),
-                    (SetOp::Except, false) => usize::from(k >= 3072),
-                    (SetOp::Except, true) => 3 - 2 * usize::from(k < 3072) - usize::from(k < 2048),
+        }
+        let stream = ctx.fixture_query(&sql).unwrap().execute_stream().unwrap();
+        let mut counts = vec![0; 4096];
+        for batch in stream {
+            let b = batch.unwrap().compact();
+            for i in 0..b.num_rows {
+                let [ScalarValue::Int64(a), ScalarValue::Int64(k)] = b.get_row(i)[..] else {
+                    panic!("unexpected row")
                 };
-                assert_eq!(*n, expected);
+                assert_eq!(a, k / 16);
+                counts[k as usize] += 1;
             }
-            assert_eq!(pool.reserved_bytes(), 0);
+        }
+        for (k, n) in counts.iter().enumerate() {
+            let expected = match (is_intersect, all) {
+                (true, _) => usize::from(k < 2048),
+                (false, false) => usize::from(k >= 3072),
+                (false, true) => 3 - 2 * usize::from(k < 3072) - usize::from(k < 2048),
+            };
+            assert_eq!(*n, expected, "{label} mismatch at k={k}");
         }
     }
     let spill_context = || {

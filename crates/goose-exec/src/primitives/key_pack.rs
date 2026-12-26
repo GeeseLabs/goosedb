@@ -19,8 +19,6 @@
 //! equality matches SQL `GROUP BY` equivalence (`NULL == NULL`, canonicalized floats).
 
 use goose_ir::DataType;
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
@@ -36,6 +34,56 @@ pub enum PackedKeyWidth {
     U64,
     /// Fits in a `Wide128` (`(lo: u64, hi: i64)`) word.
     W128,
+}
+
+/// Representation chosen for a packed group-key tuple.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackedKeyKind {
+    /// Single full 64-bit value (`Int64`, `UInt64`, `Float64`, `TimestampMicros`, narrow
+    /// `Decimal(1..=18)`) stored directly in `u64`, with SQL NULL tracked via
+    /// `OpenAddrTable64::null_group` when nullable.
+    Direct64,
+    /// Single full 128-bit value (`Decimal128`) stored directly in `Wide128`, with SQL NULL
+    /// tracked via `OpenAddrTable128::null_group` when nullable.
+    Direct128,
+    /// One or more key columns bit-packed into a `U64` or `W128` word.
+    BitPacked(PackedKeyWidth),
+}
+
+impl PackedKeyKind {
+    #[inline(always)]
+    pub const fn width(self) -> PackedKeyWidth {
+        match self {
+            Self::Direct64 => PackedKeyWidth::U64,
+            Self::Direct128 => PackedKeyWidth::W128,
+            Self::BitPacked(w) => w,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_direct(self) -> bool {
+        matches!(self, Self::Direct64 | Self::Direct128)
+    }
+}
+
+/// Trait implemented by packed open-addressing key words (`u64`, [`Wide128`]) to unify
+/// grouped emission and table merging across widths.
+pub(crate) trait PackedKey: Copy + Eq + Default + Send + Sync + 'static {
+    fn unpack_keys(layout: &KeyPackLayout, keys: &[Self], null_group: Option<u32>) -> Vec<Vector>;
+}
+
+impl PackedKey for u64 {
+    #[inline]
+    fn unpack_keys(layout: &KeyPackLayout, keys: &[Self], null_group: Option<u32>) -> Vec<Vector> {
+        layout.unpack_u64_keys(keys, null_group)
+    }
+}
+
+impl PackedKey for Wide128 {
+    #[inline]
+    fn unpack_keys(layout: &KeyPackLayout, keys: &[Self], null_group: Option<u32>) -> Vec<Vector> {
+        layout.unpack_w128_keys(keys, null_group)
+    }
 }
 
 /// Bit-level packing specification for one group-key column.
@@ -67,18 +115,16 @@ impl PackedKeyField {
 /// back into GooseDB `Vector`s.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyPackLayout {
-    pub width: PackedKeyWidth,
+    pub kind: PackedKeyKind,
     pub fields: Vec<PackedKeyField>,
-    /// True when the single key is a full 64-bit value (e.g. `Int64`, `UInt64`, `Float64`,
-    /// `TimestampMicros`, narrow `Decimal(1..=18)`) stored directly in `u64` (with SQL NULL
-    /// tracked separately via `OpenAddrTable64::null_group` when nullable).
-    pub direct_single_64: bool,
-    /// True when the single key is a full 128-bit value (`Decimal128`) stored directly in
-    /// `Wide128` (with SQL NULL tracked separately via `OpenAddrTable128::null_group`).
-    pub direct_single_128: bool,
 }
 
 impl KeyPackLayout {
+    #[inline(always)]
+    pub const fn width(&self) -> PackedKeyWidth {
+        self.kind.width()
+    }
+
     /// Attempts to build a packed key layout for `key_types` with optional per-key
     /// `non_null` proofs. Returns `None` if the tuple cannot be packed into 128 bits.
     pub fn plan(key_types: &[DataType], non_null: &[bool]) -> Option<Self> {
@@ -96,7 +142,7 @@ impl KeyPackLayout {
                 | DataType::TimestampMicros
                 | DataType::Decimal(1..=18, _) => {
                     return Some(Self {
-                        width: PackedKeyWidth::U64,
+                        kind: PackedKeyKind::Direct64,
                         fields: vec![PackedKeyField {
                             data_type: key_types[0].clone(),
                             bit_offset: 0,
@@ -104,13 +150,11 @@ impl KeyPackLayout {
                             has_null_bit: !is_non_null,
                             inline_str_max_bytes: 0,
                         }],
-                        direct_single_64: true,
-                        direct_single_128: false,
                     });
                 }
                 DataType::Decimal(19..=38, _) => {
                     return Some(Self {
-                        width: PackedKeyWidth::W128,
+                        kind: PackedKeyKind::Direct128,
                         fields: vec![PackedKeyField {
                             data_type: key_types[0].clone(),
                             bit_offset: 0,
@@ -118,8 +162,6 @@ impl KeyPackLayout {
                             has_null_bit: !is_non_null,
                             inline_str_max_bytes: 0,
                         }],
-                        direct_single_64: false,
-                        direct_single_128: true,
                     });
                 }
                 _ => {}
@@ -151,16 +193,14 @@ impl KeyPackLayout {
                     | DataType::TimestampMicros
                     | DataType::Float64
                     | DataType::Decimal(1..=18, _) => (64, 0, false),
-                    DataType::Utf8 if utf8_max == 3 => (26, 3, true), /* 24B data + 2b len + 1b */
-                    // null = 27b
-                    DataType::Utf8 if utf8_max == 7 => (59, 7, true), /* 56B data + 3b len + 1b */
-                    // null = 60b
+                    DataType::Utf8 if utf8_max == 3 => (26, 3, true),
+                    DataType::Utf8 if utf8_max == 7 => (59, 7, true),
                     _ => return None,
                 };
                 let has_null_bit = force_null_bit || !is_non_null;
                 let width = payload_bits.checked_add(u8::from(has_null_bit))?;
                 // Align single 64-bit field after a header bit to bit 64 when in 128-bit mode so
-                // lo/hi extraction never crosses the 64-bit word boundary!
+                // lo/hi extraction never crosses the 64-bit word boundary.
                 if offset < 64 && offset.checked_add(width)? > 64 {
                     offset = 64;
                 }
@@ -182,20 +222,16 @@ impl KeyPackLayout {
         // Prefer U64 layout (smallest key, single register).
         if let Some(fields) = try_pack(3, 64) {
             return Some(Self {
-                width: PackedKeyWidth::U64,
+                kind: PackedKeyKind::BitPacked(PackedKeyWidth::U64),
                 fields,
-                direct_single_64: false,
-                direct_single_128: false,
             });
         }
         // Fallback to W128 layout (supports nullable Int64, two 32/64-bit keys, or 7-byte inline
         // strings).
         if let Some(fields) = try_pack(7, 128) {
             return Some(Self {
-                width: PackedKeyWidth::W128,
+                kind: PackedKeyKind::BitPacked(PackedKeyWidth::W128),
                 fields,
-                direct_single_64: false,
-                direct_single_128: false,
             });
         }
         None
@@ -223,40 +259,12 @@ impl KeyPackLayout {
         }
     }
 
-    /// Encodes a single scalar field value (already normalized to 64-bit bits) with its null bit.
-    #[inline(always)]
-    pub fn encode_field_bits(field: &PackedKeyField, raw_bits: u64, is_valid: bool) -> u64 {
-        if !is_valid {
-            return 0;
-        }
-        if field.inline_str_max_bytes > 0 {
-            // `raw_bits` already carries inline payload + len + non-null tag from `LoadStrPack64`.
-            return raw_bits;
-        }
-        let canonical = match field.data_type {
-            DataType::Float32 => u64::from(canonical_f32_bits(f32::from_bits(raw_bits as u32))),
-            DataType::Float64 => canonical_f64_bits(f64::from_bits(raw_bits)),
-            _ => raw_bits,
-        };
-        let pbits = field.payload_bits();
-        let masked = if pbits >= 64 {
-            canonical
-        } else {
-            canonical & ((1u64 << pbits) - 1)
-        };
-        if field.has_null_bit {
-            masked | (1u64 << pbits)
-        } else {
-            masked
-        }
-    }
-
     /// Unpacks a slice of `u64` packed keys (plus optional dedicated `null_group` index for
-    /// `direct_single_64`) into GooseDB `Vector`s matching `self.fields`.
+    /// `Direct64`) into GooseDB `Vector`s matching `self.fields`.
     pub fn unpack_u64_keys(&self, keys: &[u64], null_group: Option<u32>) -> Vec<Vector> {
-        debug_assert_eq!(self.width, PackedKeyWidth::U64);
+        debug_assert_eq!(self.width(), PackedKeyWidth::U64);
         let len = keys.len();
-        if self.direct_single_64 {
+        if self.kind == PackedKeyKind::Direct64 {
             return vec![unpack_direct_single_64(
                 &self.fields[0].data_type,
                 keys,
@@ -280,13 +288,13 @@ impl KeyPackLayout {
     }
 
     /// Unpacks a slice of `Wide128` packed keys (plus optional dedicated `null_group` index for
-    /// `direct_single_128`) into GooseDB `Vector`s matching `self.fields`.
+    /// `Direct128`) into GooseDB `Vector`s matching `self.fields`.
     pub fn unpack_w128_keys(&self, keys: &[Wide128], null_group: Option<u32>) -> Vec<Vector> {
-        debug_assert_eq!(self.width, PackedKeyWidth::W128);
+        debug_assert_eq!(self.width(), PackedKeyWidth::W128);
         let len = keys.len();
-        if self.direct_single_128 {
+        if self.kind == PackedKeyKind::Direct128 {
             let DataType::Decimal(p, s) = self.fields[0].data_type else {
-                unreachable!("direct_single_128 is only constructed for Decimal128");
+                unreachable!("Direct128 is only constructed for Decimal128");
             };
             let mut vals = MutableBuffer::<i128>::with_capacity(len);
             for k in keys {
@@ -328,6 +336,17 @@ impl KeyPackLayout {
     }
 }
 
+fn collect_flat<T: Copy + Default + Send + Sync + 'static>(
+    len: usize,
+    mut f: impl FnMut(usize) -> T,
+) -> goose_vector::AlignedBuffer<T> {
+    let mut buf = MutableBuffer::<T>::with_capacity(len);
+    for i in 0..len {
+        buf.push(f(i));
+    }
+    buf.freeze()
+}
+
 fn unpack_direct_single_64(dt: &DataType, keys: &[u64], null_group: Option<u32>) -> Vector {
     let len = keys.len();
     let nulls = null_group.and_then(|g| {
@@ -338,16 +357,10 @@ fn unpack_direct_single_64(dt: &DataType, keys: &[u64], null_group: Option<u32>)
         })
     });
     match dt {
-        DataType::Int64 => {
-            let mut buf = MutableBuffer::<i64>::with_capacity(len);
-            for &k in keys {
-                buf.push(k as i64);
-            }
-            Vector::Flat(FlatVector::Int64 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
+        DataType::Int64 => Vector::Flat(FlatVector::Int64 {
+            values: collect_flat(len, |i| keys[i] as i64),
+            nulls,
+        }),
         DataType::UInt64 => {
             let mut buf = MutableBuffer::<u64>::with_capacity(len);
             buf.extend_from_slice(keys);
@@ -356,39 +369,21 @@ fn unpack_direct_single_64(dt: &DataType, keys: &[u64], null_group: Option<u32>)
                 nulls,
             })
         }
-        DataType::Float64 => {
-            let mut buf = MutableBuffer::<f64>::with_capacity(len);
-            for &k in keys {
-                buf.push(f64::from_bits(k));
-            }
-            Vector::Flat(FlatVector::Float64 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::TimestampMicros => {
-            let mut buf = MutableBuffer::<i64>::with_capacity(len);
-            for &k in keys {
-                buf.push(k as i64);
-            }
-            Vector::Flat(FlatVector::TimestampMicros {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::Decimal(p, s) if *p <= 18 => {
-            let mut buf = MutableBuffer::<i128>::with_capacity(len);
-            for &k in keys {
-                buf.push(i128::from(k as i64));
-            }
-            Vector::Flat(FlatVector::Decimal128 {
-                values: buf.freeze(),
-                precision: *p,
-                scale: *s,
-                nulls,
-            })
-        }
-        _ => unreachable!("direct_single_64 only supports 64-bit key types"),
+        DataType::Float64 => Vector::Flat(FlatVector::Float64 {
+            values: collect_flat(len, |i| f64::from_bits(keys[i])),
+            nulls,
+        }),
+        DataType::TimestampMicros => Vector::Flat(FlatVector::TimestampMicros {
+            values: collect_flat(len, |i| keys[i] as i64),
+            nulls,
+        }),
+        DataType::Decimal(p, s) if *p <= 18 => Vector::Flat(FlatVector::Decimal128 {
+            values: collect_flat(len, |i| i128::from(keys[i] as i64)),
+            precision: *p,
+            scale: *s,
+            nulls,
+        }),
+        _ => unreachable!("Direct64 only supports 64-bit key types"),
     }
 }
 
@@ -405,33 +400,12 @@ fn unpack_field(field: &PackedKeyField, len: usize, extract: impl Fn(usize) -> u
         (1u64 << pbits) - 1
     };
 
-    let build_nulls = |extract: &dyn Fn(usize) -> u64| -> Option<goose_vector::Bitmap> {
-        if !field.has_null_bit {
-            return None;
-        }
-        let mut any_null = false;
-        let mut bm = MutableBitmap::with_capacity(len);
-        for i in 0..len {
-            let valid = (extract(i) & null_mask) != 0;
-            if !valid {
-                any_null = true;
-            }
-            bm.push(valid);
-        }
-        any_null.then(|| bm.freeze())
-    };
-
     if field.inline_str_max_bytes > 0 {
         let mut builder = StringViewBuilder::with_capacity(len);
-        let len_shift = if field.inline_str_max_bytes == 3 {
-            24u32
+        let (len_shift, len_mask) = if field.inline_str_max_bytes == 3 {
+            (24u32, 0x3u64)
         } else {
-            56u32
-        };
-        let len_mask = if field.inline_str_max_bytes == 3 {
-            0x3u64
-        } else {
-            0x7u64
+            (56u32, 0x7u64)
         };
         for i in 0..len {
             let bits = extract(i);
@@ -447,7 +421,30 @@ fn unpack_field(field: &PackedKeyField, len: usize, extract: impl Fn(usize) -> u
         return Vector::Flat(builder.finish());
     }
 
-    let nulls = build_nulls(&extract);
+    let nulls = if !field.has_null_bit {
+        None
+    } else {
+        let mut any_null = false;
+        let mut bm = MutableBitmap::with_capacity(len);
+        for i in 0..len {
+            let valid = (extract(i) & null_mask) != 0;
+            if !valid {
+                any_null = true;
+            }
+            bm.push(valid);
+        }
+        any_null.then(|| bm.freeze())
+    };
+
+    macro_rules! unpack_prim {
+        ($variant:ident, $conv:expr) => {
+            Vector::Flat(FlatVector::$variant {
+                values: collect_flat(len, |i| $conv(extract(i) & payload_mask)),
+                nulls,
+            })
+        };
+    }
+
     match field.data_type {
         DataType::Boolean => {
             let mut bm = MutableBitmap::with_capacity(len);
@@ -459,138 +456,24 @@ fn unpack_field(field: &PackedKeyField, len: usize, extract: impl Fn(usize) -> u
                 nulls,
             })
         }
-        DataType::Int8 => {
-            let mut buf = MutableBuffer::<i8>::with_capacity(len);
-            for i in 0..len {
-                buf.push((extract(i) & payload_mask) as i8);
-            }
-            Vector::Flat(FlatVector::Int8 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::Int16 => {
-            let mut buf = MutableBuffer::<i16>::with_capacity(len);
-            for i in 0..len {
-                buf.push((extract(i) & payload_mask) as i16);
-            }
-            Vector::Flat(FlatVector::Int16 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::Int32 => {
-            let mut buf = MutableBuffer::<i32>::with_capacity(len);
-            for i in 0..len {
-                buf.push((extract(i) & payload_mask) as i32);
-            }
-            Vector::Flat(FlatVector::Int32 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::Int64 => {
-            let mut buf = MutableBuffer::<i64>::with_capacity(len);
-            for i in 0..len {
-                buf.push((extract(i) & payload_mask) as i64);
-            }
-            Vector::Flat(FlatVector::Int64 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::UInt8 => {
-            let mut buf = MutableBuffer::<u8>::with_capacity(len);
-            for i in 0..len {
-                buf.push((extract(i) & payload_mask) as u8);
-            }
-            Vector::Flat(FlatVector::UInt8 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::UInt16 => {
-            let mut buf = MutableBuffer::<u16>::with_capacity(len);
-            for i in 0..len {
-                buf.push((extract(i) & payload_mask) as u16);
-            }
-            Vector::Flat(FlatVector::UInt16 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::UInt32 => {
-            let mut buf = MutableBuffer::<u32>::with_capacity(len);
-            for i in 0..len {
-                buf.push((extract(i) & payload_mask) as u32);
-            }
-            Vector::Flat(FlatVector::UInt32 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::UInt64 => {
-            let mut buf = MutableBuffer::<u64>::with_capacity(len);
-            for i in 0..len {
-                buf.push(extract(i) & payload_mask);
-            }
-            Vector::Flat(FlatVector::UInt64 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::Float32 => {
-            let mut buf = MutableBuffer::<f32>::with_capacity(len);
-            for i in 0..len {
-                buf.push(f32::from_bits((extract(i) & payload_mask) as u32));
-            }
-            Vector::Flat(FlatVector::Float32 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::Float64 => {
-            let mut buf = MutableBuffer::<f64>::with_capacity(len);
-            for i in 0..len {
-                buf.push(f64::from_bits(extract(i) & payload_mask));
-            }
-            Vector::Flat(FlatVector::Float64 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::Date32 => {
-            let mut buf = MutableBuffer::<i32>::with_capacity(len);
-            for i in 0..len {
-                buf.push((extract(i) & payload_mask) as i32);
-            }
-            Vector::Flat(FlatVector::Date32 {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::TimestampMicros => {
-            let mut buf = MutableBuffer::<i64>::with_capacity(len);
-            for i in 0..len {
-                buf.push((extract(i) & payload_mask) as i64);
-            }
-            Vector::Flat(FlatVector::TimestampMicros {
-                values: buf.freeze(),
-                nulls,
-            })
-        }
-        DataType::Decimal(p, s) if p <= 18 => {
-            let mut buf = MutableBuffer::<i128>::with_capacity(len);
-            for i in 0..len {
-                buf.push(i128::from((extract(i) & payload_mask) as i64));
-            }
-            Vector::Flat(FlatVector::Decimal128 {
-                values: buf.freeze(),
-                precision: p,
-                scale: s,
-                nulls,
-            })
-        }
+        DataType::Int8 => unpack_prim!(Int8, |v| v as i8),
+        DataType::Int16 => unpack_prim!(Int16, |v| v as i16),
+        DataType::Int32 => unpack_prim!(Int32, |v| v as i32),
+        DataType::Int64 => unpack_prim!(Int64, |v| v as i64),
+        DataType::UInt8 => unpack_prim!(UInt8, |v| v as u8),
+        DataType::UInt16 => unpack_prim!(UInt16, |v| v as u16),
+        DataType::UInt32 => unpack_prim!(UInt32, |v| v as u32),
+        DataType::UInt64 => unpack_prim!(UInt64, |v| v),
+        DataType::Float32 => unpack_prim!(Float32, |v| f32::from_bits(v as u32)),
+        DataType::Float64 => unpack_prim!(Float64, f64::from_bits),
+        DataType::Date32 => unpack_prim!(Date32, |v| v as i32),
+        DataType::TimestampMicros => unpack_prim!(TimestampMicros, |v| v as i64),
+        DataType::Decimal(p, s) if p <= 18 => Vector::Flat(FlatVector::Decimal128 {
+            values: collect_flat(len, |i| i128::from((extract(i) & payload_mask) as i64)),
+            precision: p,
+            scale: s,
+            nulls,
+        }),
         _ => unreachable!("KeyPackLayout only accepts packable fixed-width/inline types"),
     }
 }

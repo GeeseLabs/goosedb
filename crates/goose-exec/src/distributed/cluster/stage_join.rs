@@ -25,7 +25,7 @@ use super::join_filter;
 use crate::distributed::protocol::KeyRange;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan as P;
-use crate::planner::properties::probe_columns;
+use crate::planner::filter_lineage::probe_columns;
 
 /// Compile-time identity of a scan occurrence. The compiler cuts each boxed
 /// fragment in place before moving it into a stage. It converts these temporary
@@ -925,11 +925,7 @@ pub(super) fn child_keep(node: &P, keep: bool) -> bool {
             ..
         } => keep,
         P::TopN { .. } | P::Sort { .. } | P::Limit { .. } | P::Sink { .. } => false,
-        P::AsofJoin { .. }
-        | P::SetOperation { .. }
-        | P::HashAgg { .. }
-        | P::Distinct { .. }
-        | P::Window { .. } => true,
+        P::AsofJoin { .. } | P::HashAgg { .. } | P::Distinct { .. } | P::Window { .. } => true,
         _ => keep,
     }
 }

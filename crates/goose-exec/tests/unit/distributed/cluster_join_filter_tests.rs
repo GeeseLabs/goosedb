@@ -778,7 +778,7 @@ fn typed_range_bound_cross_width_preserves_boundary_rows() {
 
 #[test]
 fn cap_extended_scan_blooms_enforces_entry_and_word_wire_limits() {
-    use goose_exec::config::StageScanBloom;
+    use goose_exec::distributed::dispatch::StageScanBloom;
 
     // 1. Entry count > 16 and duplicate `(table, col_slots)` deduplication.
     let mut blooms = Vec::new();

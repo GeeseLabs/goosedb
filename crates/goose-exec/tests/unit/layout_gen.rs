@@ -18,7 +18,6 @@ use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::Partitioning;
 use goose_ir::Schema;
-use goose_ir::SetOp;
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 use proptest::test_runner::RngSeed;
@@ -123,7 +122,6 @@ pub(crate) enum Operator {
     Join(JoinType),
     Asof,
     Union,
-    Set(SetOp, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -157,20 +155,12 @@ pub(crate) fn arb_case() -> impl Strategy<Value = Case> {
         .prop_map(Operator::Join),
         Just(Operator::Asof),
         Just(Operator::Union),
-        (any::<bool>(), any::<bool>()).prop_map(|(intersect, all)| Operator::Set(
-            if intersect {
-                SetOp::Intersect
-            } else {
-                SetOp::Except
-            },
-            all
-        ))
     ];
     (arb_schema(), workers, op).prop_flat_map(|(schema, workers, op)| {
         let width = schema.len();
         let inputs = match op {
             Operator::Join(_) | Operator::Asof => 2..=2,
-            Operator::Union | Operator::Set(..) => 2..=4,
+            Operator::Union => 2..=4,
             _ => 1..=1,
         };
         (

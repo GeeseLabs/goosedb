@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::fmt;
+use std::sync::Arc;
 
 use goose_function::BinaryOpEntry;
 use goose_function::CompiledLikeMatcher;
@@ -20,12 +21,20 @@ use goose_function::CompiledRegexMatcher;
 use goose_function::FuncRegistry;
 use goose_function::ScalarFuncEntry;
 use goose_function::UnaryOpEntry;
+use goose_ir::BinaryOp;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::ScalarFunc;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_ir::hash::TableMap;
 
+use super::filter::CompiledFilter;
 use super::matchers::CompiledInSet;
 use super::matchers::CompiledShortPrefix;
-use super::*;
+use super::prepare;
+use crate::ExecError;
 
 pub(super) type NodeId = usize;
 pub(super) type Block = Arc<DagBlock>;
@@ -98,10 +107,7 @@ pub enum Op {
     IsNull(bool),
     NullIfValidity(bool),
     Between {
-        ge: Binary,
-        le: Binary,
-        and: Binary,
-        not: Option<Unary>,
+        negated: bool,
     },
     ScalarFn(Scalar),
     VariantFieldPath(Vec<String>, bool),
@@ -112,7 +118,7 @@ pub enum Op {
     CompiledLike(CompiledLikeMatcher),
     CompiledRegex(CompiledRegexMatcher),
     Guard(Binary, Block),
-    Coalesce(Scalar, Vec<Block>),
+    Coalesce(Vec<Block>),
     Try(Block),
     Case {
         operand: Option<Block>,
@@ -232,7 +238,7 @@ impl DagBlock {
                         + path.iter().map(String::capacity).sum::<usize>()
                 }
                 Op::Guard(_, b) | Op::Try(b) => b.approx_memory_bytes(seen),
-                Op::Coalesce(_, rest) => {
+                Op::Coalesce(rest) => {
                     rest.capacity() * size_of::<Block>()
                         + rest
                             .iter()
@@ -270,7 +276,7 @@ impl DagBlock {
             | Op::CompiledLike(_)
             | Op::CompiledRegex(_) => true,
             Op::Guard(_, b) | Op::Try(b) => b.has_matchers(),
-            Op::Coalesce(_, rest) => rest.iter().any(|b| b.has_matchers()),
+            Op::Coalesce(rest) => rest.iter().any(|b| b.has_matchers()),
             Op::Case {
                 operand,
                 branches,
@@ -413,7 +419,7 @@ impl DagBlock {
                 Op::Column(slot) => used_slots.push(*slot),
                 Op::AdjustedDecimalProduct(a) => used_slots.push(a.slot),
                 Op::ShortPrefixIn(_, b) | Op::Guard(_, b) | Op::Try(b) => include(b),
-                Op::Coalesce(_, rest) => rest.iter().for_each(include),
+                Op::Coalesce(rest) => rest.iter().for_each(include),
                 Op::Case {
                     operand,
                     branches,
@@ -570,7 +576,7 @@ impl Builder<'_, '_> {
         let nested_size = |b: &Block| b.nodes[b.outputs[0]].node_count;
         let nested = match op.as_ref() {
             Op::Guard(_, rhs) | Op::Try(rhs) => nested_size(rhs),
-            Op::Coalesce(_, args) => args.iter().map(nested_size).sum(),
+            Op::Coalesce(args) => args.iter().map(nested_size).sum(),
             Op::Case {
                 operand,
                 branches,
@@ -668,12 +674,7 @@ impl Builder<'_, '_> {
             } => (
                 Kind::Between(*negated),
                 vec![self.lower(expr)?, self.lower(low)?, self.lower(high)?],
-                Op::Between {
-                    ge: binary(BinaryOp::GtEq),
-                    le: binary(BinaryOp::LtEq),
-                    and: binary(BinaryOp::And),
-                    not: negated.then(|| reg.unary(UnaryOp::Not).expect("registered NOT")),
-                },
+                Op::Between { negated: *negated },
             ),
             Expr::InList {
                 expr,
@@ -724,7 +725,6 @@ impl Builder<'_, '_> {
                         Op::VariantFieldPath(fields, as_text),
                     ));
                 }
-                let entry = reg.scalar(*func).expect("checked scalar function");
                 if *func == ScalarFunc::Coalesce && args.iter().skip(1).any(|a| !a.is_infallible())
                 {
                     let first = self.lower(&args[0])?;
@@ -732,8 +732,9 @@ impl Builder<'_, '_> {
                         .iter()
                         .map(|a| self.nested(a))
                         .collect::<exn::Result<_, ExecError>>()?;
-                    return Ok(self.insert(e, vec![first], None, Op::Coalesce(entry, rest)));
+                    return Ok(self.insert(e, vec![first], None, Op::Coalesce(rest)));
                 }
+                let entry = reg.scalar(*func).expect("checked scalar function");
                 if self.options.allow_specializations()
                     && matches!(
                         func,

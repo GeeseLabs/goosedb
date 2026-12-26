@@ -13,12 +13,22 @@
 // limitations under the License.
 
 //! Physical estimates shared by join planning, aggregation and exchange filtering.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use goose_ir::Expr;
+use goose_ir::JoinType;
+use goose_ir::Partitioning;
 use goose_ir::StatisticsProvider;
+use goose_ir::TableScanSpec;
 use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::cardinality::DEFAULT_BASE_ROWS;
 use goose_ir::stats::literal_domain;
+use goose_vector::TableSource;
 
-use super::*;
+use super::PhysicalPlan;
+use crate::operators::hash_agg::HashAggMode;
 
 pub type Catalog = HashMap<String, Arc<dyn TableSource>>;
 
@@ -142,9 +152,7 @@ pub(crate) fn plan_has_filter_or_reduction(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::Sort { input, .. }
         | PhysicalPlan::Exchange { input, .. }
         | PhysicalPlan::Project { input, .. } => plan_has_filter_or_reduction(input),
-        PhysicalPlan::SetOperation { inputs, .. } | PhysicalPlan::Union { inputs, .. } => {
-            inputs.iter().any(plan_has_filter_or_reduction)
-        }
+        PhysicalPlan::Union { inputs, .. } => inputs.iter().any(plan_has_filter_or_reduction),
         _ => true,
     }
 }
@@ -213,22 +221,21 @@ fn filter_input(mut plan: &PhysicalPlan) -> (&PhysicalPlan, f64) {
 }
 
 pub fn filter_rows(p: &PhysicalPlan, catalog: &Catalog, ctes: &HashMap<u64, f64>) -> Option<f64> {
-    use PhysicalPlan::*;
     let (node, factor) = filter_input(p);
     let rows = match node {
-        Scan { spec } => estimated_scan_rows(spec, catalog)?,
-        CteRef { id, .. } => *ctes.get(id)?,
-        Limit { input, skip, fetch } => goose_ir::stats::cardinality::limited_rows(
+        PhysicalPlan::Scan { spec } => estimated_scan_rows(spec, catalog)?,
+        PhysicalPlan::CteRef { id, .. } => *ctes.get(id)?,
+        PhysicalPlan::Limit { input, skip, fetch } => goose_ir::stats::cardinality::limited_rows(
             filter_rows(input, catalog, ctes)?,
             *skip,
             *fetch,
         ),
-        TopN { input, fetch, .. } => goose_ir::stats::cardinality::limited_rows(
+        PhysicalPlan::TopN { input, fetch, .. } => goose_ir::stats::cardinality::limited_rows(
             filter_rows(input, catalog, ctes)?,
             0,
             Some(*fetch),
         ),
-        HashAgg {
+        PhysicalPlan::HashAgg {
             mode: HashAggMode::Final | HashAggMode::Single,
             group_exprs,
             input,
@@ -244,16 +251,16 @@ pub fn filter_rows(p: &PhysicalPlan, catalog: &Catalog, ctes: &HashMap<u64, f64>
                 )
             }
         }
-        HashJoin {
+        PhysicalPlan::HashJoin {
             left, join_type, ..
         } if join_type.appends_subquery_value() => filter_rows(left, catalog, ctes)?,
         // A right semi join keeps a subset of its build rows.
-        HashJoin {
+        PhysicalPlan::HashJoin {
             right,
             join_type: JoinType::RightSemi,
             ..
         } => filter_rows(right, catalog, ctes)? * 0.25,
-        HashJoin {
+        PhysicalPlan::HashJoin {
             left,
             right,
             join_type,
@@ -376,11 +383,9 @@ fn base_rows(plan: &PhysicalPlan, catalog: &Catalog, fact: bool) -> Option<u64> 
         PhysicalPlan::EmptyRelation {
             produce_one_row, ..
         } => Some(u64::from(*produce_one_row)),
-        PhysicalPlan::SetOperation { inputs, .. } | PhysicalPlan::Union { inputs, .. } => {
-            inputs.iter().try_fold(0u64, |n, i| {
-                Some(n.saturating_add(plan_base_rows(i, catalog)?))
-            })
-        }
+        PhysicalPlan::Union { inputs, .. } => inputs.iter().try_fold(0u64, |n, i| {
+            Some(n.saturating_add(plan_base_rows(i, catalog)?))
+        }),
         PhysicalPlan::ExchangeSource {
             estimated_base_rows,
             ..

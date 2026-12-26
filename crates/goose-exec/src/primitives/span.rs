@@ -70,16 +70,6 @@ impl Wide128 {
         ((self.hi as i128) << 64) | (self.lo as i128)
     }
 
-    #[inline(always)]
-    pub const fn is_zero(self) -> bool {
-        self.lo == 0 && self.hi == 0
-    }
-
-    #[inline(always)]
-    pub const fn is_negative(self) -> bool {
-        self.hi < 0
-    }
-
     /// Wrapping two-word signed addition (`add` + `adc`).
     #[inline(always)]
     pub const fn wrapping_add(self, rhs: Self) -> Self {
@@ -99,14 +89,6 @@ impl Wide128 {
         } else {
             Some(Self { lo, hi })
         }
-    }
-
-    /// Wrapping two-word signed subtraction (`sub` + `sbb`).
-    #[inline(always)]
-    pub const fn wrapping_sub(self, rhs: Self) -> Self {
-        let (lo, borrow) = self.lo.overflowing_sub(rhs.lo);
-        let hi = self.hi.wrapping_sub(rhs.hi).wrapping_sub(borrow as i64);
-        Self { lo, hi }
     }
 
     /// Checked two-word signed subtraction.
@@ -134,6 +116,7 @@ impl Wide128 {
     }
 
     /// Checked signed multiplication.
+    #[cfg(feature = "test-utils")]
     #[inline(always)]
     pub const fn checked_mul(self, rhs: Self) -> Option<Self> {
         match self.to_i128().checked_mul(rhs.to_i128()) {
@@ -255,18 +238,6 @@ impl Wide192 {
         let low128 = (((self.mid as u128) << 64) | (self.lo as u128)) as i128;
         (self.hi == (low128 >> 127) as i64).then_some(low128)
     }
-
-    #[inline]
-    pub fn coefficient_f64(self) -> f64 {
-        if let Some(v) = self.narrow_i128() {
-            return v as f64;
-        }
-        let negative = self.hi < 0;
-        let mag = if negative { self.negated() } else { self };
-        let low128 = ((mag.mid as u128) << 64) | (mag.lo as u128);
-        let value = (mag.hi as u64 as f64) * 2f64.powi(128) + (low128 as f64);
-        if negative { -value } else { value }
-    }
 }
 
 /// Physical element layout encoded inside [`ColumnSpan::kind`] and [`MutColumnSpan::kind`].
@@ -356,6 +327,7 @@ impl StringSpanView {
     ///
     /// # Safety
     /// Caller must ensure `row < self.len as usize` and pointers are valid for the lifetime.
+    #[cfg(feature = "test-utils")]
     #[inline(always)]
     pub unsafe fn bytes_unchecked(&self, row: usize) -> &[u8] {
         // SAFETY: Caller guarantees `row < self.len` and backing pointers remain live.
@@ -466,23 +438,6 @@ pub struct MutColumnSpan {
     pub _pad: [u8; 2],
 }
 
-impl MutColumnSpan {
-    #[inline(always)]
-    pub const fn empty() -> Self {
-        Self {
-            data: ptr::null_mut(),
-            valid_bits: ptr::null_mut(),
-            len: 0,
-            elem_stride: 0,
-            kind: ColumnKind::Int64 as u8,
-            flags: 0,
-            precision: 0,
-            scale: 0,
-            _pad: [0; 2],
-        }
-    }
-}
-
 /// `#[repr(C)]` POD batch descriptor passed across the kernel boundary.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -520,11 +475,13 @@ const _: () = {
 
 /// Host-owned 64-byte-aligned error bitmap buffer that exports a POD [`ErrorBitmap`]
 /// into kernels and checks active error lanes after kernel completion.
+#[cfg(feature = "test-utils")]
 pub struct ErrorBitmapBuf {
     words: MutableBuffer<u64>,
     len: usize,
 }
 
+#[cfg(feature = "test-utils")]
 impl ErrorBitmapBuf {
     pub fn with_capacity(num_lanes: usize) -> Self {
         let num_words = num_lanes.div_ceil(64).max(1);
@@ -542,16 +499,6 @@ impl ErrorBitmapBuf {
         }
         self.words.as_mut_slice()[..needed].fill(0);
         self.len = num_lanes;
-    }
-
-    #[inline]
-    pub fn as_pod(&mut self) -> ErrorBitmap {
-        let num_words = self.len.div_ceil(64);
-        ErrorBitmap {
-            words: self.words.as_mut_slice().as_mut_ptr(),
-            num_words: num_words as u32,
-            len: self.len as u32,
-        }
     }
 
     #[inline]
@@ -802,39 +749,11 @@ impl HostBatchView {
     }
 
     #[inline]
-    pub fn num_rows(&self) -> u32 {
-        self.num_rows
-    }
-
-    #[inline]
     pub fn active_len(&self) -> u32 {
         if self.has_sel {
             self.sel.len() as u32
         } else {
             self.num_rows
-        }
-    }
-
-    #[inline]
-    pub fn as_batch_span(&self) -> BatchSpan {
-        if self.has_sel {
-            BatchSpan {
-                cols: self.spans.as_ptr(),
-                num_cols: self.spans.len() as u32,
-                num_rows: self.num_rows,
-                sel: self.sel.as_ptr(),
-                sel_len: self.sel.len() as u32,
-                _pad: 0,
-            }
-        } else {
-            BatchSpan {
-                cols: self.spans.as_ptr(),
-                num_cols: self.spans.len() as u32,
-                num_rows: self.num_rows,
-                sel: ptr::null(),
-                sel_len: self.num_rows,
-                _pad: 0,
-            }
         }
     }
 }
@@ -855,7 +774,72 @@ type FlatSpanParts = (
     Option<AlignedBuffer<u64>>,
 );
 
+fn flat_fixed_parts<'a>(
+    flat: &'a FlatVector,
+    schema_dt: &DataType,
+) -> Option<(*const u8, ColumnKind, u8, i8, Option<&'a Bitmap>)> {
+    macro_rules! fixed {
+        ($values:expr, $nulls:expr, $kind:ident) => {
+            Some((
+                $values.as_slice().as_ptr() as *const u8,
+                ColumnKind::$kind,
+                0,
+                0,
+                $nulls.as_ref(),
+            ))
+        };
+    }
+    match flat {
+        FlatVector::Int8 { values, nulls } => fixed!(values, nulls, Int8),
+        FlatVector::Int16 { values, nulls } => fixed!(values, nulls, Int16),
+        FlatVector::Int32 { values, nulls } => fixed!(values, nulls, Int32),
+        FlatVector::Int64 { values, nulls } => {
+            let (kind, precision, scale) = match schema_dt {
+                DataType::Decimal(p, s) if *p <= 18 => (ColumnKind::Decimal64, *p, *s),
+                _ => (ColumnKind::Int64, 0, 0),
+            };
+            Some((
+                values.as_slice().as_ptr() as *const u8,
+                kind,
+                precision,
+                scale,
+                nulls.as_ref(),
+            ))
+        }
+        FlatVector::UInt8 { values, nulls } => fixed!(values, nulls, UInt8),
+        FlatVector::UInt16 { values, nulls } => fixed!(values, nulls, UInt16),
+        FlatVector::UInt32 { values, nulls } => fixed!(values, nulls, UInt32),
+        FlatVector::UInt64 { values, nulls } => fixed!(values, nulls, UInt64),
+        FlatVector::Float32 { values, nulls } => fixed!(values, nulls, Float32),
+        FlatVector::Float64 { values, nulls } => fixed!(values, nulls, Float64),
+        FlatVector::Date32 { values, nulls } => fixed!(values, nulls, Date32),
+        FlatVector::TimestampMicros { values, nulls } => fixed!(values, nulls, TimestampMicros),
+        FlatVector::Decimal128 {
+            values,
+            precision,
+            scale,
+            nulls,
+        } => Some((
+            values.as_slice().as_ptr() as *const u8,
+            ColumnKind::Decimal128,
+            *precision,
+            *scale,
+            nulls.as_ref(),
+        )),
+        _ => None,
+    }
+}
+
 fn build_flat_span(flat: &FlatVector, schema_dt: &DataType, len: u32) -> Option<FlatSpanParts> {
+    if let Some((data, kind, precision, scale, nulls)) = flat_fixed_parts(flat, schema_dt) {
+        let (valid_bits, valid_buf) = align_bitmap(nulls);
+        return Some((
+            make_fixed_span(data, valid_bits, len, kind, precision, scale),
+            None,
+            valid_buf,
+            None,
+        ));
+    }
     match flat {
         FlatVector::Boolean { values, nulls, .. } => {
             let val_words = values.to_aligned_words();
@@ -874,223 +858,6 @@ fn build_flat_span(flat: &FlatVector, schema_dt: &DataType, len: u32) -> Option<
                 _pad: [0; 2],
             };
             Some((span, None, valid_buf, Some(val_words)))
-        }
-        FlatVector::Int8 { values, nulls } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr() as *const u8,
-                    valid_bits,
-                    len,
-                    ColumnKind::Int8,
-                    0,
-                    0,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
-        }
-        FlatVector::Int16 { values, nulls } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr() as *const u8,
-                    valid_bits,
-                    len,
-                    ColumnKind::Int16,
-                    0,
-                    0,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
-        }
-        FlatVector::Int32 { values, nulls } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr() as *const u8,
-                    valid_bits,
-                    len,
-                    ColumnKind::Int32,
-                    0,
-                    0,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
-        }
-        FlatVector::Int64 { values, nulls } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            let (kind, precision, scale) = match schema_dt {
-                DataType::Decimal(p, s) if *p <= 18 => (ColumnKind::Decimal64, *p, *s),
-                _ => (ColumnKind::Int64, 0, 0),
-            };
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr() as *const u8,
-                    valid_bits,
-                    len,
-                    kind,
-                    precision,
-                    scale,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
-        }
-        FlatVector::UInt8 { values, nulls } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr(),
-                    valid_bits,
-                    len,
-                    ColumnKind::UInt8,
-                    0,
-                    0,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
-        }
-        FlatVector::UInt16 { values, nulls } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr() as *const u8,
-                    valid_bits,
-                    len,
-                    ColumnKind::UInt16,
-                    0,
-                    0,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
-        }
-        FlatVector::UInt32 { values, nulls } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr() as *const u8,
-                    valid_bits,
-                    len,
-                    ColumnKind::UInt32,
-                    0,
-                    0,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
-        }
-        FlatVector::UInt64 { values, nulls } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr() as *const u8,
-                    valid_bits,
-                    len,
-                    ColumnKind::UInt64,
-                    0,
-                    0,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
-        }
-        FlatVector::Float32 { values, nulls } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr() as *const u8,
-                    valid_bits,
-                    len,
-                    ColumnKind::Float32,
-                    0,
-                    0,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
-        }
-        FlatVector::Float64 { values, nulls } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr() as *const u8,
-                    valid_bits,
-                    len,
-                    ColumnKind::Float64,
-                    0,
-                    0,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
-        }
-        FlatVector::Date32 { values, nulls } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr() as *const u8,
-                    valid_bits,
-                    len,
-                    ColumnKind::Date32,
-                    0,
-                    0,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
-        }
-        FlatVector::TimestampMicros { values, nulls } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr() as *const u8,
-                    valid_bits,
-                    len,
-                    ColumnKind::TimestampMicros,
-                    0,
-                    0,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
-        }
-        FlatVector::Decimal128 {
-            values,
-            precision,
-            scale,
-            nulls,
-        } => {
-            let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
-            Some((
-                make_fixed_span(
-                    values.as_slice().as_ptr() as *const u8,
-                    valid_bits,
-                    len,
-                    ColumnKind::Decimal128,
-                    *precision,
-                    *scale,
-                ),
-                None,
-                valid_buf,
-                None,
-            ))
         }
         FlatVector::Utf8 {
             views,
@@ -1137,7 +904,7 @@ fn build_flat_span(flat: &FlatVector, schema_dt: &DataType, len: u32) -> Option<
                 Some((span, Some(slab), valid_buf, None))
             }
         }
-        FlatVector::Binary { .. } | FlatVector::Variant { .. } => None,
+        _ => None,
     }
 }
 
@@ -1195,98 +962,17 @@ fn build_column_span(
                 if codes_in_bounds && let Ok(aux_len) = u32::try_from(dict_len) {
                     let (valid_bits, valid_buf) = align_bitmap(dict.nulls.as_ref());
                     let dict_parts: Option<(*const u8, ColumnKind, u8, i8)> =
-                        match dict.values.as_ref() {
-                            FlatVector::Int8 { values, .. } => Some((
-                                values.as_slice().as_ptr() as *const u8,
-                                ColumnKind::Int8,
-                                0,
-                                0,
-                            )),
-                            FlatVector::Int16 { values, .. } => Some((
-                                values.as_slice().as_ptr() as *const u8,
-                                ColumnKind::Int16,
-                                0,
-                                0,
-                            )),
-                            FlatVector::Int32 { values, .. } => Some((
-                                values.as_slice().as_ptr() as *const u8,
-                                ColumnKind::Int32,
-                                0,
-                                0,
-                            )),
-                            FlatVector::Int64 { values, .. } => {
-                                let (kind, p, s) = match schema_dt {
-                                    DataType::Decimal(p, s) if *p <= 18 => {
-                                        (ColumnKind::Decimal64, *p, *s)
-                                    }
-                                    _ => (ColumnKind::Int64, 0, 0),
-                                };
-                                Some((values.as_slice().as_ptr() as *const u8, kind, p, s))
-                            }
-                            FlatVector::UInt8 { values, .. } => {
-                                Some((values.as_slice().as_ptr(), ColumnKind::UInt8, 0, 0))
-                            }
-                            FlatVector::UInt16 { values, .. } => Some((
-                                values.as_slice().as_ptr() as *const u8,
-                                ColumnKind::UInt16,
-                                0,
-                                0,
-                            )),
-                            FlatVector::UInt32 { values, .. } => Some((
-                                values.as_slice().as_ptr() as *const u8,
-                                ColumnKind::UInt32,
-                                0,
-                                0,
-                            )),
-                            FlatVector::UInt64 { values, .. } => Some((
-                                values.as_slice().as_ptr() as *const u8,
-                                ColumnKind::UInt64,
-                                0,
-                                0,
-                            )),
-                            FlatVector::Float32 { values, .. } => Some((
-                                values.as_slice().as_ptr() as *const u8,
-                                ColumnKind::Float32,
-                                0,
-                                0,
-                            )),
-                            FlatVector::Float64 { values, .. } => Some((
-                                values.as_slice().as_ptr() as *const u8,
-                                ColumnKind::Float64,
-                                0,
-                                0,
-                            )),
-                            FlatVector::Date32 { values, .. } => Some((
-                                values.as_slice().as_ptr() as *const u8,
-                                ColumnKind::Date32,
-                                0,
-                                0,
-                            )),
-                            FlatVector::TimestampMicros { values, .. } => Some((
-                                values.as_slice().as_ptr() as *const u8,
-                                ColumnKind::TimestampMicros,
-                                0,
-                                0,
-                            )),
-                            FlatVector::Decimal128 {
-                                values,
-                                precision,
-                                scale,
-                                ..
-                            } => Some((
-                                values.as_slice().as_ptr() as *const u8,
-                                ColumnKind::Decimal128,
-                                *precision,
-                                *scale,
-                            )),
-                            FlatVector::Utf8 { views, .. } => Some((
-                                views.as_slice().as_ptr() as *const u8,
-                                ColumnKind::StringView,
-                                0,
-                                0,
-                            )),
-                            _ => None,
-                        };
+                        flat_fixed_parts(dict.values.as_ref(), schema_dt)
+                            .map(|(ptr, kind, p, s, _)| (ptr, kind, p, s))
+                            .or_else(|| match dict.values.as_ref() {
+                                FlatVector::Utf8 { views, .. } => Some((
+                                    views.as_slice().as_ptr() as *const u8,
+                                    ColumnKind::StringView,
+                                    0,
+                                    0,
+                                )),
+                                _ => None,
+                            });
                     if let Some((aux, kind, precision, scale)) = dict_parts {
                         let span = ColumnSpan {
                             data: indices.as_ptr() as *const u8,

@@ -1900,7 +1900,6 @@ fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_
     let s1 = schema("l_name", "l_id");
     let s2 = schema("r_name", "r_id");
     let s3 = schema("w_name", "w_id");
-    let out1 = schema("l_name", "l_id");
 
     let mk_rows = |rows: &[(&str, i64)]| -> Vec<Vec<ScalarValue>> {
         rows.iter()
@@ -1947,7 +1946,6 @@ fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_
         let mut joins = 0usize;
         let mut distincts = 0usize;
         let mut aggs = 0usize;
-        let mut setops = 0usize;
         plan.visit(&mut |node| match node {
             PhysicalPlan::HashJoin {
                 join_type,
@@ -1960,13 +1958,8 @@ fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_
             }
             PhysicalPlan::Distinct { .. } => distincts += 1,
             PhysicalPlan::HashAgg { aggr_exprs, .. } if aggr_exprs.is_empty() => aggs += 1,
-            PhysicalPlan::SetOperation { .. } => setops += 1,
             _ => {}
         });
-        assert_eq!(
-            setops, 0,
-            "desugared {expected_join:?} must not use SetOperation"
-        );
         assert_eq!(
             joins, 2,
             "3-way {expected_join:?} should produce 2 parallel joins"
@@ -1992,28 +1985,6 @@ fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_
         }
     });
     assert_eq!(distinct_aggs, 1);
-
-    // 3. PhysicalPlan::SetOperation (all=true) continues to preserve exact bag multiplicity.
-    for (op, expected_rows) in [(SetOp::Except, 2usize), (SetOp::Intersect, 1usize)] {
-        let plan = PhysicalPlan::SetOperation {
-            inputs: vec![
-                PhysicalPlan::Values {
-                    schema: s1.clone(),
-                    rows: mk_rows(&[("a", 1), ("a", 1), ("b", 2)]),
-                },
-                PhysicalPlan::Values {
-                    schema: s2.clone(),
-                    rows: mk_rows(&[("a", 1)]),
-                },
-            ],
-            op,
-            all: true,
-            schema: out1.clone(),
-        };
-        let (batches, _) = Coordinator::execute(&plan, &cfg, &catalog).unwrap();
-        let total: usize = batches.iter().map(RowVector::active_rows).sum();
-        assert_eq!(total, expected_rows, "{op:?} ALL bag count mismatch");
-    }
 }
 
 #[test]

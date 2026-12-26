@@ -28,13 +28,15 @@
 //! - `pipeline`: single-pipeline integration into `goose-exec` with `MemoryPool` accounting and
 //!   seamless fallback to general `HashAggExec`.
 
-pub mod compact;
+pub(crate) mod compact;
 pub(crate) mod fused_filter_project;
-pub mod hash;
-pub mod key_pack;
-pub mod lane_ir;
-pub mod open_addr;
+pub(crate) mod hash;
+pub(crate) mod key_pack;
+pub(crate) mod lane_ir;
+pub(crate) mod open_addr;
 pub(crate) mod pipeline;
-pub mod radix_scatter;
-pub mod scatter_agg;
-pub mod span;
+mod pipeline_finalize;
+pub(crate) mod radix_scatter;
+pub(crate) mod scatter_agg;
+mod scatter_agg_acc;
+pub(crate) mod span;

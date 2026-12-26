@@ -28,8 +28,8 @@ use super::join_filter::CompositeScanDomain;
 use super::join_filter::FilterKind;
 use super::join_filter::ScanDomain;
 use super::stage_join::FilterKeySpec;
-use crate::config::StageScanBloom;
 use crate::distributed::DistributedError;
+use crate::distributed::dispatch::StageScanBloom;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::spawn_rpc;
 use crate::metrics::tails::MAX_STAGES;
@@ -131,7 +131,7 @@ pub struct StageMemoryEstimate {
     /// Estimated total output bytes emitted across all workers, if statically known.
     pub output_bytes: Option<u64>,
     /// Whether this fragment holds significant operator state (`HashJoin`, grouped `HashAgg`,
-    /// `Sort`, large `TopN`, `Distinct`, `Window`, `SetOperation`).
+    /// `Sort`, large `TopN`, `Distinct`, `Window`).
     pub has_stateful_op: bool,
     /// Whether output cardinality has low static confidence (missing table stats, join output,
     /// or post-aggregate/post-join filter).
@@ -413,29 +413,6 @@ pub fn estimate_plan_memory(
                 output_rows: total_rows,
                 output_bytes: rows_to_bytes(total_rows, row_bytes),
                 has_stateful_op: has_stateful,
-                low_confidence: low_conf,
-            }
-        }
-        PhysicalPlan::SetOperation { inputs, .. } => {
-            let mut total_rows = Some(0.0f64);
-            let mut total_bytes = 0u64;
-            let mut stateful = 0u64;
-            let mut low_conf = inputs.is_empty();
-            for child in inputs {
-                let c = estimate_plan_memory(child, stage_workers, catalog, exchange_info);
-                stateful = stateful.saturating_add(c.stateful_bytes_per_worker);
-                total_bytes = total_bytes.saturating_add(c.output_bytes.unwrap_or(0));
-                low_conf |= c.low_confidence;
-                total_rows = match (total_rows, c.output_rows) {
-                    (Some(a), Some(b)) => Some(a + b),
-                    _ => None,
-                };
-            }
-            StageMemoryEstimate {
-                stateful_bytes_per_worker: stateful.saturating_add(total_bytes.div_ceil(w)),
-                output_rows: total_rows,
-                output_bytes: rows_to_bytes(total_rows, row_bytes),
-                has_stateful_op: true,
                 low_confidence: low_conf,
             }
         }

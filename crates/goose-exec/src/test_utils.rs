@@ -68,6 +68,10 @@ pub mod config {
 
     pub trait ExecutionConfigTestExt {
         fn target_morsel_bytes(&self) -> usize;
+        fn stage_split_policy(
+            &self,
+            num_participants: usize,
+        ) -> crate::distributed::dispatch::StageSplitPolicy;
         fn effective_morsel_size(
             &self,
             schema: &Schema,
@@ -79,6 +83,13 @@ pub mod config {
     impl ExecutionConfigTestExt for ExecutionConfig {
         fn target_morsel_bytes(&self) -> usize {
             self.target_morsel_bytes()
+        }
+
+        fn stage_split_policy(
+            &self,
+            num_participants: usize,
+        ) -> crate::distributed::dispatch::StageSplitPolicy {
+            self.stage_split_policy(num_participants)
         }
 
         fn effective_morsel_size(
@@ -539,9 +550,6 @@ pub mod metrics {
             }
         }
     }
-    pub mod tails_critical_path {
-        pub use crate::metrics::tails_critical_path::*;
-    }
 }
 
 pub mod morsel {
@@ -854,6 +862,33 @@ pub mod pool {
         fn simulates(&self, runtime: &Arc<goose_ir::runtime::SimRuntime>) -> bool {
             self.simulates(runtime)
         }
+    }
+}
+
+pub mod primitives {
+    pub mod compact {
+        pub use crate::primitives::compact::*;
+    }
+    pub mod hash {
+        pub use crate::primitives::hash::*;
+    }
+    pub mod key_pack {
+        pub use crate::primitives::key_pack::*;
+    }
+    pub mod lane_ir {
+        pub use crate::primitives::lane_ir::*;
+    }
+    pub mod open_addr {
+        pub use crate::primitives::open_addr::*;
+    }
+    pub mod radix_scatter {
+        pub use crate::primitives::radix_scatter::*;
+    }
+    pub mod scatter_agg {
+        pub use crate::primitives::scatter_agg::*;
+    }
+    pub mod span {
+        pub use crate::primitives::span::*;
     }
 }
 

@@ -56,10 +56,10 @@ use super::worker_stage_sample;
 use crate::config::ExecutionConfig;
 use crate::config::ExecutionMode;
 use crate::config::StageExecutionMode;
-use crate::config::StageScanBloom;
-use crate::config::WorkLeaseSpec;
-use crate::config::WorkLeaseUnitKind;
 use crate::distributed::DistributedError;
+use crate::distributed::dispatch::StageScanBloom;
+use crate::distributed::dispatch::WorkLeaseSpec;
+use crate::distributed::dispatch::WorkLeaseUnitKind;
 use crate::distributed::partition_store::ExchangeDirectory;
 use crate::distributed::protocol::BucketStat;
 use crate::distributed::protocol::ChunkPayload;
@@ -3359,7 +3359,7 @@ fn maybe_build_stage_work_lease(
     stage_plan: &PhysicalPlan,
     stage_id: u64,
     active_workers: usize,
-    split_policy: &crate::config::StageSplitPolicy,
+    split_policy: &crate::distributed::dispatch::StageSplitPolicy,
     env: &TcpExecEnv<'_>,
 ) -> Option<ActiveStageWorkLease> {
     let server = env.lease_server?;

@@ -14,12 +14,24 @@
 
 //! Physical EXPLAIN output.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use goose_ir::Expr;
+use goose_ir::JoinType;
+use goose_ir::SinkFormat;
 use goose_ir::display::CteLabels;
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
+use goose_vector::TableSource;
 use goose_vector::source::PlannedFilePruning;
 
-use super::*;
+use super::BuildSide;
+use super::LeftBuild;
+use super::PhysicalPlan;
+use super::join_display;
+use crate::error::ExecError;
+use crate::operators::hash_agg::HashAggMode;
 
 /// Metadata captured once for the selected physical scans, before execution.
 #[derive(Default)]
@@ -214,9 +226,6 @@ impl PhysicalPlan {
                 .attr("skip", skip)
                 .optional("fetch", *fetch),
             Self::Distinct { .. } => ExplainNode::new("DistinctExec"),
-            Self::SetOperation { op, all, .. } => {
-                ExplainNode::new(format!("{op:?}Exec")).attr("all", all)
-            }
             Self::Union { .. } => ExplainNode::new("UnionExec"),
             Self::Exchange { partitioning, .. } => {
                 ExplainNode::new("ShuffleExchangeExec").attr("partitioning", partitioning)

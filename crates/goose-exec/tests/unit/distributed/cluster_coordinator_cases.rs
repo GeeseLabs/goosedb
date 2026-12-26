@@ -267,18 +267,9 @@ pub(super) fn operation(case: &Case, inputs: Vec<P>, distributed: bool) -> P {
                 },
             }
         }
-        Operator::Union | Operator::Set(..) => {
+        Operator::Union => {
             let inputs = std::iter::once(first).chain(it).collect();
-            if let Operator::Set(op, all) = case.op {
-                P::SetOperation {
-                    inputs,
-                    op,
-                    all,
-                    schema,
-                }
-            } else {
-                P::Union { inputs, schema }
-            }
+            P::Union { inputs, schema }
         }
     }
 }

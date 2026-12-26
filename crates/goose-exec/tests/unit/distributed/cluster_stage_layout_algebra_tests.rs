@@ -107,14 +107,6 @@ fn fragment(case: &Case, mut inputs: Vec<P>) -> P {
                 schema: schema.clone(),
             };
         }
-        Operator::Set(op, all) => {
-            return P::SetOperation {
-                inputs,
-                op,
-                all,
-                schema: schema.clone(),
-            };
-        }
         _ => {}
     }
     let input = Box::new(inputs.remove(0));

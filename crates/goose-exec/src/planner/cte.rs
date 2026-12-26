@@ -35,7 +35,6 @@ use goose_ir::Partitioning;
 use goose_ir::Schema;
 use goose_ir::col_ref;
 use goose_ir::memo::ScopeId;
-use goose_ir::properties::LogicalProperties;
 
 use super::PhysicalCteDef;
 use super::PhysicalPlan;
@@ -50,8 +49,10 @@ use super::prop_model::derive_delivered;
 use super::properties;
 use super::search::CteBinding;
 use super::search::CteEnvId;
+use super::search::NodeSearchReq;
 use super::search::PhysWinner;
 use super::search::PhysicalSearchEngine;
+use super::search::RawCandidate;
 use super::size;
 use super::trace::CandidateStatus;
 use super::trace::PhysicalCandidateTrace;
@@ -128,11 +129,14 @@ pub(super) fn build_cte_binding(
     }
 }
 
+#[derive(Clone, Copy)]
+struct CteTrialCtx<'a> {
+    next_scope: ScopeId,
+    base_env: CteEnvId,
+    body_req: &'a RequiredProps,
+}
+
 impl PhysicalSearchEngine<'_, '_> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Unified CTE coordinate search mirrors search_node arguments"
-    )]
     #[stacksafe::stacksafe]
     pub(super) fn search_with_ctes_unified(
         &mut self,
@@ -140,12 +144,15 @@ impl PhysicalSearchEngine<'_, '_> {
         ctes: &[goose_ir::CteDef],
         body: &LogicalPlan,
         schema: &Schema,
-        scope: ScopeId,
-        req: &RequiredProps,
-        cte_env: CteEnvId,
-        lprops: &LogicalProperties,
-        upper_bound: PhysicalCost,
+        node_req: NodeSearchReq<'_>,
     ) -> exn::Result<Option<PhysWinner>, ExecError> {
+        let NodeSearchReq {
+            scope,
+            req,
+            cte_env,
+            upper_bound,
+            ..
+        } = node_req;
         let mut active_scope = scope;
         let mut active_env = cte_env;
         let mut phys_ctes = Vec::with_capacity(ctes.len());
@@ -369,14 +376,15 @@ impl PhysicalSearchEngine<'_, '_> {
                     candidates.into_iter().next().expect("Natural candidate")
                 } else {
                     self.pick_best_cte_candidate(
-                        cte.id,
-                        &cte_schema,
+                        (cte.id, &cte_schema),
                         candidates,
                         &ctes[idx + 1..],
                         body,
-                        next_scope,
-                        active_env,
-                        req,
+                        CteTrialCtx {
+                            next_scope,
+                            base_env: active_env,
+                            body_req: req,
+                        },
                     )?
                 };
 
@@ -406,14 +414,14 @@ impl PhysicalSearchEngine<'_, '_> {
             let cost = total_def_cost.saturating_add(body_winner.cost);
             self.finish_single_candidate(
                 "WithCtes",
-                raw,
-                body_winner.delivered,
-                cost,
+                RawCandidate {
+                    plan: raw,
+                    delivered: body_winner.delivered,
+                    base_cost: cost,
+                },
                 logical,
                 schema,
-                req,
-                lprops,
-                upper_bound,
+                node_req,
             )
         })();
 
@@ -422,21 +430,20 @@ impl PhysicalSearchEngine<'_, '_> {
         result
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Coordinate evaluation scores one CTE's candidates against remaining CTEs and body"
-    )]
     fn pick_best_cte_candidate(
         &mut self,
-        cte_id: u64,
-        cte_schema: &Schema,
+        cte: (u64, &Schema),
         candidates: Vec<BuiltCteCandidate>,
         remaining_ctes: &[goose_ir::CteDef],
         body: &LogicalPlan,
-        next_scope: ScopeId,
-        base_env: CteEnvId,
-        body_req: &RequiredProps,
+        trial: CteTrialCtx<'_>,
     ) -> exn::Result<BuiltCteCandidate, ExecError> {
+        let (cte_id, cte_schema) = cte;
+        let CteTrialCtx {
+            next_scope,
+            base_env,
+            body_req,
+        } = trial;
         let mut evaluated = Vec::with_capacity(candidates.len());
 
         // Suppress per-trial trace subtrees so `PhysicalPlannerTrace` stays clean and

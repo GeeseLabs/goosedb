@@ -19,33 +19,34 @@ use std::sync::Arc;
 use goose_dataframe::SessionContext;
 use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
-use goose_exec::primitives::hash::DEFAULT_HASH_SEED;
-use goose_exec::primitives::hash::hash_mix64;
-use goose_exec::primitives::key_pack::KeyPackLayout;
-use goose_exec::primitives::lane_ir::KernelErrorKind;
-use goose_exec::primitives::lane_ir::LaneLowerer;
-use goose_exec::primitives::lane_ir::Reg;
-use goose_exec::primitives::lane_ir::TILE_LANES;
-use goose_exec::primitives::lane_ir::TileRegisterFile;
-use goose_exec::primitives::lane_ir::run_program_batch;
-use goose_exec::primitives::open_addr::OpenAddrTable64;
-use goose_exec::primitives::open_addr::OpenAddrTable128;
-use goose_exec::primitives::scatter_agg::PrimitiveAccSpec;
-use goose_exec::primitives::scatter_agg::PrimitiveAccTable;
-use goose_exec::primitives::scatter_agg::SegmentedRun64;
-use goose_exec::primitives::scatter_agg::ingest_tile_grouped_64;
-use goose_exec::primitives::scatter_agg::segmented_reduce_64;
-use goose_exec::primitives::span::AlignedStringSlab;
-use goose_exec::primitives::span::BatchSpan;
-use goose_exec::primitives::span::ColumnKind;
-use goose_exec::primitives::span::ColumnSpan;
-use goose_exec::primitives::span::ErrorBitmap;
-use goose_exec::primitives::span::ErrorBitmapBuf;
-use goose_exec::primitives::span::HostBatchView;
-use goose_exec::primitives::span::MutColumnSpan;
-use goose_exec::primitives::span::StringSpanView;
-use goose_exec::primitives::span::Wide128;
-use goose_exec::primitives::span::Wide192;
+use goose_exec::test_utils::primitives::hash::DEFAULT_HASH_SEED;
+use goose_exec::test_utils::primitives::hash::hash_mix64;
+use goose_exec::test_utils::primitives::key_pack::KeyPackLayout;
+use goose_exec::test_utils::primitives::lane_ir::KernelErrorKind;
+use goose_exec::test_utils::primitives::lane_ir::LaneLowerer;
+use goose_exec::test_utils::primitives::lane_ir::Reg;
+use goose_exec::test_utils::primitives::lane_ir::TILE_LANES;
+use goose_exec::test_utils::primitives::lane_ir::TileRegisterFile;
+use goose_exec::test_utils::primitives::lane_ir::run_program_batch;
+use goose_exec::test_utils::primitives::open_addr::OpenAddrTable64;
+use goose_exec::test_utils::primitives::open_addr::OpenAddrTable128;
+use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccSpec;
+use goose_exec::test_utils::primitives::scatter_agg::PrimitiveAccTable;
+use goose_exec::test_utils::primitives::scatter_agg::SegmentedRun64;
+use goose_exec::test_utils::primitives::scatter_agg::TileGroupInput;
+use goose_exec::test_utils::primitives::scatter_agg::ingest_tile_grouped_64;
+use goose_exec::test_utils::primitives::scatter_agg::segmented_reduce_64;
+use goose_exec::test_utils::primitives::span::AlignedStringSlab;
+use goose_exec::test_utils::primitives::span::BatchSpan;
+use goose_exec::test_utils::primitives::span::ColumnKind;
+use goose_exec::test_utils::primitives::span::ColumnSpan;
+use goose_exec::test_utils::primitives::span::ErrorBitmap;
+use goose_exec::test_utils::primitives::span::ErrorBitmapBuf;
+use goose_exec::test_utils::primitives::span::HostBatchView;
+use goose_exec::test_utils::primitives::span::MutColumnSpan;
+use goose_exec::test_utils::primitives::span::StringSpanView;
+use goose_exec::test_utils::primitives::span::Wide128;
+use goose_exec::test_utils::primitives::span::Wide192;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -184,7 +185,7 @@ fn dead_lane_div_by_zero_does_not_trigger_error_bitmap() {
     lowerer.lower_filter(&pred, &schema).unwrap();
     let val = lowerer.lower_expr(&div_expr, &schema).unwrap();
     lowerer.emit_store(0, val.reg, val.lane_ty);
-    let program = lowerer.finish(1);
+    let program = lowerer.finish();
 
     let batch = RowVector::new(
         Arc::clone(&schema),
@@ -240,7 +241,7 @@ fn dead_lane_div_by_zero_does_not_trigger_error_bitmap() {
     let mut unguarded = LaneLowerer::new(&schema);
     let uval = unguarded.lower_expr(&div_expr, &schema).unwrap();
     unguarded.emit_store(0, uval.reg, uval.lane_ty);
-    let uprog = unguarded.finish(1);
+    let uprog = unguarded.finish();
     err_buf.reset(4);
     let mut regs2 = TileRegisterFile::for_program(&uprog);
     // SAFETY: `view` and `outs` cover 4 rows.
@@ -338,13 +339,15 @@ fn relational_primitives_open_addr_and_segmented_reduce() {
     ingest_tile_grouped_64::<()>(
         &mut seg_tbl,
         &mut accs,
-        &[Some(Reg(2)), None],
-        &regs,
-        Reg(0),
-        Reg(1),
-        u64::MAX,
-        TILE_LANES,
-        false,
+        TileGroupInput {
+            arg_regs: &[Some(Reg(2)), None],
+            regs: &regs,
+            key_reg: Reg(0),
+            hash_reg: Reg(1),
+            active_mask: u64::MAX,
+            tile_len: TILE_LANES,
+            nullable_direct_key: false,
+        },
         true,
         |_, _| Ok(()),
     )
@@ -504,7 +507,7 @@ fn case_and_or_dead_branch_errors_are_masked() {
     let mut lowerer = LaneLowerer::new(&schema);
     let cval = lowerer.lower_expr(&case_expr, &schema).unwrap();
     lowerer.emit_store(0, cval.reg, cval.lane_ty);
-    let cprog = lowerer.finish(1);
+    let cprog = lowerer.finish();
 
     let batch = RowVector::new(
         Arc::clone(&schema),
@@ -583,7 +586,7 @@ fn float32_keys_const_str_lane0_float_div_zero_and_utf8_alias_swap() {
     lowerer.lower_filter(&pred, &schema).unwrap();
     let skey = lowerer.lower_str_key(&col(&schema, 1), &schema, 3).unwrap();
     lowerer.emit_store(0, skey.reg, skey.lane_ty);
-    let prog = lowerer.finish(1);
+    let prog = lowerer.finish();
 
     let batch = RowVector::new(
         Arc::clone(&schema),

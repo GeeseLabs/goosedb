@@ -14,7 +14,47 @@
 
 //! Physical operators and their ordered child traversal.
 
-use super::*;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use goose_ir::AsofJoinType;
+use goose_ir::AsofMatchOp;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::JoinType;
+use goose_ir::Partitioning;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_ir::SinkSpec;
+use goose_ir::SortExpr;
+use goose_ir::TableScanSpec;
+use goose_ir::properties::OrderKey;
+use goose_vector::TableSource;
+
+use super::BuildSide;
+use crate::operators::hash_agg::HashAggMode;
+
+/// Extend an explicit scan projection with any columns referenced by pushed filters.
+pub(crate) fn extend_projection_with_filters(spec: &TableScanSpec) -> Option<Vec<usize>> {
+    let mut projection = spec.projection.clone()?;
+    let mut names = HashSet::new();
+    for predicate in &spec.filters {
+        predicate.referenced_columns(&mut names);
+    }
+    projection.extend(names.iter().filter_map(|name| spec.schema.index_of(name)));
+    projection.sort_unstable();
+    projection.dedup();
+    Some(projection)
+}
+
+struct MergeJoinOrder {
+    ordered_l: Vec<Expr>,
+    ordered_r: Vec<Expr>,
+    key_orders: Vec<crate::operators::merge_join::MergeKeyOrder>,
+    l_order: Vec<OrderKey>,
+}
 
 /// A single physical CTE definition stored once in [`PhysicalPlan::WithCtes`].
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -174,13 +214,6 @@ pub enum PhysicalPlan {
         #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
     },
-    SetOperation {
-        #[rkyv(omit_bounds)]
-        inputs: Vec<PhysicalPlan>,
-        op: goose_ir::SetOp,
-        all: bool,
-        schema: Schema,
-    },
     Union {
         #[rkyv(omit_bounds)]
         inputs: Vec<PhysicalPlan>,
@@ -245,7 +278,7 @@ macro_rules! physical_inputs {
                 | Self::Exchange { input, .. }
                 | Self::Sink { input, .. } => Some(input),
                 Self::WithCtes { .. } | Self::HashJoin { .. } | Self::AsofJoin { .. }
-                | Self::SetOperation { .. } | Self::Union { .. } | Self::CteRef { .. }
+                | Self::Union { .. } | Self::CteRef { .. }
                 | Self::Scan { .. } | Self::ExchangeSource { .. } | Self::Values { .. }
                 | Self::EmptyRelation { .. } | Self::RecursiveUnion { .. } => None,
             }
@@ -258,7 +291,7 @@ macro_rules! physical_inputs {
                     visit(body);
                 }
                 Self::HashJoin{left,right,..} | Self::AsofJoin{left,right,..}=>{visit(left);visit(right);}
-                Self::SetOperation{inputs,..} | Self::Union{inputs,..}=>{for p in inputs {visit(p);}}
+                Self::Union{inputs,..}=>{for p in inputs {visit(p);}}
                 Self::RecursiveUnion{base,step,..}=>{visit(base);visit(step);}
                 p=>{if let Some(c)=p.$unary(){visit(c);}}
             }
@@ -312,16 +345,7 @@ impl PhysicalPlan {
             let bytes = if scans.len() > 1 {
                 scans.iter().try_fold(0u64, |sum, spec| {
                     let source = catalog.get(&spec.table_name)?;
-                    let mut projection = spec.projection.clone();
-                    if let Some(columns) = &mut projection {
-                        let mut names = HashSet::new();
-                        for predicate in &spec.filters {
-                            predicate.referenced_columns(&mut names);
-                        }
-                        columns.extend(names.iter().filter_map(|name| spec.schema.index_of(name)));
-                        columns.sort_unstable();
-                        columns.dedup();
-                    }
+                    let projection = extend_projection_with_filters(spec);
                     sum.checked_add(
                         source.estimated_scan_input_bytes(projection.as_deref(), &spec.filters)?,
                     )
@@ -443,7 +467,12 @@ impl PhysicalPlan {
         ) {
             return Vec::new();
         }
-        let Some((_, _, key_orders, l_order)) = self.compatible_merge_join_order_with_left() else {
+        let Some(MergeJoinOrder {
+            key_orders,
+            l_order,
+            ..
+        }) = self.compatible_merge_join_order_with_left()
+        else {
             return Vec::new();
         };
         // For `Inner` and `Left`, multi-batch right-group replay and residual-filter splitting
@@ -680,25 +709,19 @@ impl PhysicalPlan {
         Vec<Expr>,
         Vec<crate::operators::merge_join::MergeKeyOrder>,
     )> {
-        let (ordered_l, ordered_r, key_orders, _) = self.compatible_merge_join_order_with_left()?;
+        let MergeJoinOrder {
+            ordered_l,
+            ordered_r,
+            key_orders,
+            ..
+        } = self.compatible_merge_join_order_with_left()?;
         Some((ordered_l, ordered_r, key_orders))
     }
 
     /// Same as [`Self::compatible_merge_join_order`], also returning `left`'s delivered ordering
     /// computed once so callers never re-traverse the left subtree exponentially.
     #[stacksafe::stacksafe]
-    #[expect(
-        clippy::type_complexity,
-        reason = "Internal helper returns aligned key expressions, key orders, and left ordering"
-    )]
-    fn compatible_merge_join_order_with_left(
-        &self,
-    ) -> Option<(
-        Vec<Expr>,
-        Vec<Expr>,
-        Vec<crate::operators::merge_join::MergeKeyOrder>,
-        Vec<OrderKey>,
-    )> {
+    fn compatible_merge_join_order_with_left(&self) -> Option<MergeJoinOrder> {
         let Self::HashJoin {
             build_side,
             left,
@@ -792,7 +815,12 @@ impl PhysicalPlan {
                 null_equals_null: null_equals_null.get(orig_idx).copied().unwrap_or(false),
             });
         }
-        Some((ordered_l, ordered_r, key_orders, l_order))
+        Some(MergeJoinOrder {
+            ordered_l,
+            ordered_r,
+            key_orders,
+            l_order,
+        })
     }
 
     pub(crate) fn require_order(self, keys: &[SortExpr]) -> Self {
@@ -806,8 +834,7 @@ impl PhysicalPlan {
         }
     }
 
-    pub fn schema_ref(&self) -> std::borrow::Cow<'_, Schema> {
-        use std::borrow::Cow;
+    pub fn schema_ref(&self) -> Cow<'_, Schema> {
         let mut cur = self;
         loop {
             match cur {
@@ -827,7 +854,6 @@ impl PhysicalPlan {
                 | PhysicalPlan::AsofJoin { schema, .. }
                 | PhysicalPlan::Expand { schema, .. }
                 | PhysicalPlan::Window { schema, .. }
-                | PhysicalPlan::SetOperation { schema, .. }
                 | PhysicalPlan::Union { schema, .. }
                 | PhysicalPlan::RecursiveUnion { schema, .. }
                 | PhysicalPlan::ExchangeSource { schema, .. } => return Cow::Borrowed(schema),

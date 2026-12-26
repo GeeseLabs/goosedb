@@ -21,7 +21,6 @@ use super::*;
 
 #[test]
 fn window_distinct_and_set_require_colocated_rows() {
-    use goose_ir::SetOp;
     use goose_ir::WindowExpr;
     use goose_ir::WindowFunc;
     let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
@@ -51,18 +50,7 @@ fn window_distinct_and_set_require_colocated_rows() {
         input: Box::new(source.clone()),
         partial: false,
     };
-    let set = |op| P::SetOperation {
-        inputs: vec![source.clone(), source.clone()],
-        op,
-        all: true,
-        schema: schema.clone(),
-    };
-    for (mut plan, operator) in [
-        (window, "Window"),
-        (distinct, "Distinct"),
-        (set(SetOp::Intersect), "Set operation"),
-        (set(SetOp::Except), "Set operation"),
-    ] {
+    for (mut plan, operator) in [(window, "Window"), (distinct, "Distinct")] {
         let layouts = Layouts::new(None, 0);
         let catalog = HashMap::new();
         let state = StageExchanges::new(&catalog, None);

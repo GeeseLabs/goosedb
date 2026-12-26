@@ -39,7 +39,6 @@ use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::SetOp;
 use goose_ir::SinkSpec;
 use goose_ir::SortExpr;
 use goose_ir::WindowExpr;
@@ -81,8 +80,6 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfile;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
-use crate::operators::distinct::SetOperation;
-use crate::operators::distinct::SetResources;
 use crate::operators::exchange::CompiledPartitioning;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::rollup;
@@ -253,7 +250,11 @@ pub struct ExecutionContext<'a> {
     /// Every worker derives this from the common stage plan, before a join can spill.
     pub(crate) stage_can_subdivide_scan_ranges: bool,
     /// Shared split enumeration policy for distributed scans.
-    pub stage_split_policy: Option<crate::config::StageSplitPolicy>,
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub stage_split_policy: Option<crate::distributed::dispatch::StageSplitPolicy>,
+    #[cfg(not(feature = "test-utils"))]
+    pub(crate) stage_split_policy: Option<crate::distributed::dispatch::StageSplitPolicy>,
     /// Pre-materialized exchange inputs keyed by an explicit identifier if provided by a
     /// distributed worker.
     pub exchange_override: Option<ExchangeOverride>,
@@ -2010,73 +2011,6 @@ fn execute_distinct(
     Ok((rows, profile))
 }
 
-fn execute_set_operation(
-    plan: &PhysicalPlan,
-    inputs: &[PhysicalPlan],
-    op: SetOp,
-    all: bool,
-    schema: &Schema,
-    ctx: &ExecutionContext<'_>,
-) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
-    if inputs.len() < 2 {
-        return Err(exn::Exn::new(ExecError::internal(
-            "Set operation needs at least two inputs",
-        )));
-    }
-    let t0 = Instant::now();
-    let metrics = OperatorMetrics::new_arc();
-    ctx.register_flow_plan(plan, &metrics);
-    let resources = SetResources {
-        pool: ctx.memory_pool.clone(),
-        spill: ctx.spill_runtime.clone(),
-        metrics: metrics.clone(),
-    };
-    let operation = SetOperation {
-        resources,
-        schema: Arc::new(schema.clone()),
-        op,
-        all,
-        cancelled: ctx.effective_cancelled(),
-        parent_cancelled: ctx.parent_cancelled,
-        batch_size: ctx.config.batch_size,
-    };
-    let mut children = Vec::with_capacity(inputs.len());
-    let mut accumulated = None;
-    for input in inputs {
-        let pipe = run_streaming_pipeline(
-            input,
-            PipelineSinkKind::SetInput(operation.resources.clone(), None),
-            ctx,
-        )?;
-        metrics.add_rows_in(pipe.profile.metrics.rows_out);
-        children.push(pipe.profile);
-        let GlobalSinkResult::SetInput(current) = pipe.sink_result else {
-            unreachable!()
-        };
-        accumulated = Some(match accumulated {
-            None => current,
-            Some(left) => operation.evaluate(left, current, 0)?,
-        });
-    }
-    let batches = accumulated.expect("nonempty inputs");
-    metrics.add_rows_out(batches.num_rows() as u64);
-    metrics.add_batches_out(batches.num_batches() as u64);
-    metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
-    Ok((
-        batches,
-        ExecutionProfileNode {
-            kind: match op {
-                SetOp::Intersect => Kind::Intersect,
-                SetOp::Except => Kind::Except,
-            },
-            rf_meta: Default::default(),
-            operator: format!("{op:?}Exec"),
-            metrics: metrics.snapshot(),
-            children,
-        },
-    ))
-}
-
 /// A terminal sorted result can leave its final merge paused between batches. Interior
 /// operators can require replay or retain memory and keep their spillable output.
 struct RootBatches {
@@ -2700,12 +2634,6 @@ fn execute_node_stream(
         } => execute_ordered_topn(plan, input, exprs, *fetch, 0, ctx),
         PhysicalPlan::Sort { input, exprs } => execute_sort_node(plan, input, exprs, ctx),
         PhysicalPlan::Distinct { input, partial } => execute_distinct(plan, input, *partial, ctx),
-        PhysicalPlan::SetOperation {
-            inputs,
-            op,
-            all,
-            schema,
-        } => execute_set_operation(plan, inputs, *op, *all, schema, ctx),
         PhysicalPlan::Union { inputs, schema } => {
             pipeline::execute_filtered_union(inputs, schema, &[], ctx, sink_summary)
         }

@@ -76,6 +76,7 @@ impl WideDecimal {
             .ok_or_else(|| exn::Exn::new(ExecError::overflow("Decimal SUM overflow")))
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn coefficient(self) -> f64 {
         if let Some(v) = self.narrow() {
             return v as f64;

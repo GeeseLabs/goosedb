@@ -24,10 +24,10 @@ use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_exec::PhysicalPlan;
 use goose_exec::PhysicalPlanner;
-use goose_exec::planner::PhysicalSearchEngine;
-use goose_exec::planner::RequiredProps;
-use goose_exec::planner::prop_model::DeliveredDist;
-use goose_exec::planner::prop_model::derive_delivered;
+use goose_exec::test_utils::planner::PhysicalSearchEngine;
+use goose_exec::test_utils::planner::RequiredProps;
+use goose_exec::test_utils::planner::prop_model::DeliveredDist;
+use goose_exec::test_utils::planner::prop_model::derive_delivered;
 use goose_io::MemoryTableSource;
 use goose_io::TableSource;
 use goose_ir::BinaryOp;
@@ -818,7 +818,7 @@ fn column_demand_prunes_wide_join_widths_and_merges_multi_ref_ctes() {
     };
 
     let mut memo = PlanMemo::new();
-    let demand = goose_exec::planner::ColumnDemand::analyze(&proj, &mut memo);
+    let demand = goose_exec::test_utils::planner::ColumnDemand::analyze(&proj, &mut memo);
     let join_id = memo.intern(&join_node);
     let full_bytes = j_schema.nominal_row_bytes();
     let demanded_bytes = demand
@@ -871,7 +871,8 @@ fn column_demand_prunes_wide_join_widths_and_merges_multi_ref_ctes() {
         }),
     };
     let mut cte_memo = PlanMemo::new();
-    let cte_demand = goose_exec::planner::ColumnDemand::analyze(&with_ctes, &mut cte_memo);
+    let cte_demand =
+        goose_exec::test_utils::planner::ColumnDemand::analyze(&with_ctes, &mut cte_memo);
     let cte_def_id = cte_memo.intern(&cte_scan);
     assert_eq!(
         cte_demand.demanded_slots(cte_def_id, goose_ir::memo::ScopeId::EMPTY),

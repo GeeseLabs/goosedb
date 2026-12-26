@@ -14,7 +14,22 @@
 
 //! Column demand and output layout after physical join selection.
 
-use super::*;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use goose_ir::ColumnId;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::JoinType;
+use goose_ir::Partitioning;
+use goose_ir::Schema;
+use goose_ir::col_ref;
+use goose_vector::TableSource;
+
+use super::PhysicalPlan;
+use super::all_field_keys;
+use crate::operators::hash_agg::HashAggMode;
 
 /// Substitute an output column only when its binding picks one projection slot.
 pub(super) fn inline_projection(expr: Expr, schema: &Schema, columns: &[Expr]) -> Option<Expr> {
@@ -631,11 +646,18 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
                 project_layout(branch, local);
             }
         }
-        PhysicalPlan::SetOperation { inputs, .. } => {
-            for inp in inputs {
-                prune_all(inp);
-            }
+        PhysicalPlan::HashJoin { .. } | PhysicalPlan::AsofJoin { .. } => {
+            prune_join_node_outputs(plan, required, state);
         }
+    }
+}
+
+fn prune_join_node_outputs(
+    join: &mut PhysicalPlan,
+    required: &HashSet<ColumnId>,
+    state: &mut Pruning<'_>,
+) {
+    let (left, right, join_type, on, filter, times, schema, output_projection) = match join {
         PhysicalPlan::HashJoin {
             left,
             right,
@@ -645,17 +667,15 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
             schema,
             output_projection,
             ..
-        } => prune_join_node_outputs(
-            left,
-            right,
+        } => (
+            left.as_mut(),
+            right.as_mut(),
             *join_type,
-            on,
+            on.as_slice(),
             filter.as_ref(),
             None,
             schema,
             output_projection,
-            required,
-            state,
         ),
         PhysicalPlan::AsofJoin {
             left,
@@ -667,37 +687,18 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
             schema,
             output_projection,
             ..
-        } => prune_join_node_outputs(
-            left,
-            right,
+        } => (
+            left.as_mut(),
+            right.as_mut(),
             JoinType::from(*join_type),
-            on,
+            on.as_slice(),
             None,
-            Some((left_time, right_time)),
+            Some((&*left_time, &*right_time)),
             schema,
             output_projection,
-            required,
-            state,
         ),
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Mutates a join node’s output schema and projection in place"
-)]
-fn prune_join_node_outputs(
-    left: &mut PhysicalPlan,
-    right: &mut PhysicalPlan,
-    join_type: JoinType,
-    on: &[(Expr, Expr)],
-    filter: Option<&Expr>,
-    times: Option<(&Expr, &Expr)>,
-    schema: &mut Schema,
-    output_projection: &mut Option<(Vec<usize>, Vec<usize>)>,
-    required: &HashSet<ColumnId>,
-    state: &mut Pruning<'_>,
-) {
+        _ => return,
+    };
     // The dedicated subquery probe appends to the complete probe row and
     // Single reads build slot zero. It does not consume output_projection.
     if join_type.appends_subquery_value() {

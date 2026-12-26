@@ -152,11 +152,12 @@ fn grouped_decimal_sum_uses_scan_bound_through_total_filters_and_projections() {
     );
     assert!(sibling_column(&grouped, 1, &catalog).is_none());
     let published =
-        crate::planner::properties::probe_columns(&mut renamed, 0, true, false, &catalog);
+        crate::planner::filter_lineage::probe_columns(&mut renamed, 0, true, false, &catalog);
     assert_eq!(published.len(), 1);
     assert_eq!((&*published[0].0.table_name, published[0].1), ("fact", 0));
     assert!(
-        crate::planner::properties::probe_columns(&mut renamed, 0, true, true, &catalog).is_empty()
+        crate::planner::filter_lineage::probe_columns(&mut renamed, 0, true, true, &catalog)
+            .is_empty()
     );
 
     let proven = agg(project(measure.clone())).unwrap();

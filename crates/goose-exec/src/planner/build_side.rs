@@ -12,12 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::BinaryOp;
-use goose_ir::properties::column_slot;
+use std::collections::HashMap;
+use std::sync::Arc;
 
+use goose_ir::BinaryOp;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::JoinType;
+use goose_ir::Partitioning;
+use goose_ir::col_ref;
+use goose_ir::properties::column_slot;
+use goose_vector::TableSource;
+
+use super::PhysicalPlan;
 use super::cardinality;
 use super::filter_lineage;
-use super::*;
+use crate::error::ExecError;
+use crate::operators::hash_agg::HashAggMode;
 
 #[derive(Debug, Clone, Default)]
 pub enum BuildSide {
