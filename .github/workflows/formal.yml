@@ -19,6 +19,7 @@ on:
     paths:
       - "formal/memory-protocol/**"
       - "crates/goose-vector/src/spill_workspace.rs"
+      - "crates/goose-vector/src/spill_workspace/**"
       - "crates/goose-vector/src/container_memory.rs"
       - "crates/goose-vector/tests/lean_trace_export.rs"
       - "crates/goose-vector/tests/execution/spill_workspace.rs"
@@ -40,6 +41,7 @@ on:
     paths:
       - "formal/memory-protocol/**"
       - "crates/goose-vector/src/spill_workspace.rs"
+      - "crates/goose-vector/src/spill_workspace/**"
       - "crates/goose-vector/src/container_memory.rs"
       - "crates/goose-vector/tests/lean_trace_export.rs"
       - "crates/goose-vector/tests/execution/spill_workspace.rs"
@@ -154,11 +156,18 @@ jobs:
             [[ "$output" == OK:*zero\ leak ]]
             valid_count=$((valid_count + 1))
           done
-          test "$valid_count" -ge 5
+          test "$valid_count" -ge 7
 
-          for neg in "$TRACE_DIR"/invalid/*.jsonl; do
-            status=0
-            neg_output="$("$VERIFIER" "$neg" 2>&1)" || status=$?
-            printf '%s (exit %d) -> %s\n' "$(basename "$neg")" "$status" "$neg_output"
+          check_neg() {
+            local file="$1"
+            local expected="$2"
+            local status=0
+            local neg_output
+            neg_output="$("$VERIFIER" "$TRACE_DIR/invalid/$file" 2>&1)" || status=$?
+            printf '%s (exit %d) -> %s\n' "$file" "$status" "$neg_output"
             test "$status" -ne 0
-          done
+            [[ "$neg_output" == *"$expected"* ]]
+          }
+          check_neg "01_mem_overflow.jsonl" "bounded_pools_never_overflow"
+          check_neg "02_premature_gate_close.jsonl" "dual_watermark_no_oscillation"
+          check_neg "03_tunnel_on_local_blocks.jsonl" "roster_reachability_and_hybrid_cut"
