@@ -105,6 +105,31 @@ class Reports(unittest.TestCase):
                 self.assertEqual(result.evidence.count("stack backtrace:"), 1)
                 self.assertEqual(result.area, "exec")
 
+    def test_nextest_failures_and_summary(self):
+        job = dict(JOB, steps=[{"name": "Workspace tests (unit, behavior)", "conclusion": "failure"}])
+        first = "       FAIL [ 0.2s] (   1/5213) goose-io::unit unit::reader\n"
+        second = "    TIMEOUT [60.0s] (  32/5213) goose-exec::it join::sample\n"
+        log = " Nextest run ID 42\n" + first + "    thread 'unit::reader' panicked at src/a.rs:2:\n    oops\n"
+        a, b = ci.failures(job, log + second + "Summary\n" + first + second)
+        self.assertEqual((a.area, b.area), ("io", "exec"))
+        self.assertIn("oops", a.evidence)
+        self.assertIn("TIMEOUT", b.evidence)
+        self.assertIn("cargo nextest run", a.command)
+        self.assertTrue(a.command.endswith("-- unit::reader"))
+
+    def test_concurrent_sweep_and_rotating_soak(self):
+        log = """goose-sweep[joins] optimizer_shapes direction=joins start=1 cases=12500
+goose-sweep[fallible] optimizer_shapes direction=fallible start=1 cases=12500
+goose-sweep[joins] test result: ok. 2 passed
+goose-sweep[fallible] thread 'case' panicked at test.rs:1:
+goose-sweep[fallible] error at seed 3
+goose-sweep[fallible] test case ... FAILED"""
+        (failure,) = ci.failures(JOB, log)
+        self.assertIn("GOOSE_SQL_DIRECTION=fallible", failure.command)
+        self.assertIn("error at seed 3", failure.evidence)
+        replay = ci.replay(JOB, "sql_metamorphic_fuzzer base=25001 seeds=2500", "")
+        self.assertIn("GOOSE_OPT_FUZZ_SEED_BASE=25001 GOOSE_OPT_FUZZ_SEEDS=2500", replay)
+
     def test_diagnostics_and_log_boundaries(self):
         for msg in (
             "ld: write() failed, errno=28",

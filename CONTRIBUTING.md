@@ -50,8 +50,9 @@ and reads job logs as data.
 
 Reports include the commit, job links, a bounded diagnostic excerpt and a replay
 command. Rust panics can include a backtrace, seed and minimized input when the
-harness recorded them. A time-limited search may reach different queries on a
-different host. Check the linked job for the full output.
+harness recorded them. The SQL sweep prefixes output with the direction so
+parallel tests retain the correct seed interval. A time-limited search may
+reach different queries on a different host. Check the linked job for the full output.
 
 Keep the `ci-failure` label and the hidden markers when editing a report. The
 reporter groups matching Rust test names, simulation scenarios or build diagnostics,

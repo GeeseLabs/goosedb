@@ -121,8 +121,11 @@ jobs:
               dir="$1"
               binary=optimizer_shapes
               if [[ "$dir" == seeded_sql ]]; then binary=seeded_sql; fi
-              echo "$binary direction=$dir start=$GOOSE_SQL_TEST_SEED cases=$GOOSE_SQL_TEST_CASES"
-              GOOSE_SQL_DIRECTION="$dir" "./$binary" --nocapture
+              # Preserve the source of each line across concurrent runs.
+              {
+                echo "$binary direction=$dir start=$GOOSE_SQL_TEST_SEED cases=$GOOSE_SQL_TEST_CASES"
+                GOOSE_SQL_DIRECTION="$dir" "./$binary" --nocapture
+              } 2>&1 | sed -u "s/^/goose-sweep[$dir] /"
             ' _ {}
       - name: Run rotating 2,500-seed metamorphic optimizer soak
         if: matrix.shard == 0

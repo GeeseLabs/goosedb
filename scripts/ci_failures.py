@@ -93,6 +93,13 @@ def replay(job, log, test):
             f"GOOSE_DST_SEED={dst[1]} GOOSE_DST_SCENARIO={dst[2]} "
             "cargo run --locked --release -p goose-test-utils --bin goose-dst"
         )
+    soak = re.search(r"^sql_metamorphic_fuzzer base=(\d+) seeds=(\d+)$", log, re.MULTILINE)
+    if soak:
+        return (
+            f"GOOSE_OPT_FUZZ_SEED_BASE={soak[1]} GOOSE_OPT_FUZZ_SEEDS={soak[2]} "
+            "cargo test --locked --release -p goose-test-utils --test sql_metamorphic_fuzzer "
+            "sql_metamorphic_differential_gate -- --nocapture"
+        )
     seed = re.search(r"^ +GOOSE_SQL_TEST_SEED: (\d+)$", log, re.MULTILINE)
     cpu = re.search(r"^ +GOOSE_SQL_SEARCH_CPU_MS: (\d+)$", log, re.MULTILINE)
     if seed and cpu:
@@ -115,6 +122,9 @@ def replay(job, log, test):
     for step in job["steps"]:
         if step["conclusion"] == "failure":
             name = step["name"]
+            if name.startswith("Workspace tests ("):
+                command = "cargo nextest run --workspace --tests --examples --locked --no-fail-fast"
+                return command + " -- " + test if re.fullmatch(r"[\w:]+", test) else command
             if name in (
                 "Unit tests",
                 "Unit tests on Windows MSVC",
@@ -150,9 +160,67 @@ class Failure:
 
 def failures(job, log):
     log = clean(log)
+    # A sweep shard interleaves seven directions. Keep each seed range next to
+    # its own failure, including when multiple directions fail in one shard.
+    streams = {}
+    for direction, line in re.findall(r"^goose-sweep\[(\w+)\] (.*)$", log, re.MULTILINE):
+        streams.setdefault(direction, []).append(line)
+    if streams:
+        for direction, lines in streams.items():
+            stream = "\n".join(lines)
+            if "test result: ok." in stream and "test result: FAILED." not in stream:
+                continue
+            for failure in diagnostics(job, stream):
+                failure.key += ":" + direction
+                failure.title += " (" + direction + ")"
+                yield failure
+        return
+    yield from diagnostics(job, log)
+
+
+def excerpt(output):
+    # Proptest prints each shrinking attempt before the minimized input.
+    detail = re.split(r"\n(?: *thread '|failures:|##\[)", output[:6000], maxsplit=1)[0]
+    minimal = output.find("minimal failing input:")
+    if minimal >= 0 and "minimal failing input:" not in detail:
+        detail += "\n" + output[minimal : minimal + 3500].split("successes:")[0]
+    return detail
+
+
+def diagnostics(job, log):
     steps = [s["name"] for s in job["steps"] if s["conclusion"] == "failure"]
     if not steps:
         return
+    # Nextest indents libtest output and repeats failures in its summary.
+    # Separate its test blocks so a timeout or process exit also has a name.
+    if "Nextest run ID" in log:
+        header = re.compile(
+            r"^ *(?:FAIL|TIMEOUT|SIG[A-Z]+|ABORT|EXEC FAIL) +\[[^\n]+?\] +\( *\d+/ *\d+\) +(\S+) +([^\n]+)$",
+            re.MULTILINE,
+        )
+        matches = list(header.finditer(log))
+        seen = set()
+        for i, match in enumerate(matches):
+            binary, test = match.groups()
+            if (binary, test) in seen:
+                continue
+            seen.add((binary, test))
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(log)
+            output = log[match.start() : end]
+            if INFRA.search(output):
+                continue
+            area = AREA.search("crates/" + binary.split("::")[0] + "/")
+            start = output.find("thread '")
+            detail = output[start:] if start >= 0 else output[len(match[0]) :]
+            yield Failure(
+                "rust:" + test,
+                test,
+                area[1] if area else "ci",
+                match[0] + "\n" + excerpt(detail),
+                replay(job, log, test),
+            )
+        if matches:
+            return
     failed = dict.fromkeys(FAILED.findall(log))
     panics = {}
     for match in PANIC.finditer(log):
@@ -168,16 +236,12 @@ def failures(job, log):
         if start < 0:
             detail = f"test {test} ... FAILED"
         else:
-            # Proptest prints each shrinking attempt before the minimized input.
             end = log.find("\n---- ", start + 1)
             output = log[start : end if end >= 0 else None]
             # Linkers can emit many warnings before the actual disk error.
             if INFRA.search(output):
                 continue
-            detail = re.split(r"\n(?:thread '|failures:|##\[)", output[:6000], maxsplit=1)[0]
-            minimal = output.find("minimal failing input:")
-            if minimal >= 0 and "minimal failing input:" not in detail:
-                detail += "\n" + output[minimal : minimal + 3500].split("successes:")[0]
+            detail = excerpt(output)
         area = AREA.search(detail.replace("\\", "/"))
         yield Failure(
             "rust:" + test,
