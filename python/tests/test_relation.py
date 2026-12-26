@@ -475,6 +475,8 @@ class RelationExecutionTest(unittest.TestCase):
             self.assertEqual(rel.to_arrow().to_pydict(), rel.to_pydict())
         if pl is not None:
             pl_df = pl.from_arrow(rel)
+            if isinstance(pl_df, pl.Series):
+                pl_df = pl_df.struct.unnest()
             self.assertEqual(pl_df.to_dict(as_series=False), rel.to_pydict())
             self.assertEqual(rel.to_polars().to_dict(as_series=False), rel.to_pydict())
         if pd is not None and pa is not None:
