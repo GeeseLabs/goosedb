@@ -469,3 +469,93 @@ fn sharded_lookup_matches_serial_probe_for_unique_and_duplicate_keys() {
         }
     }
 }
+
+#[test]
+fn cross_width_integer_keys_use_direct_hash_probe_without_fallback() {
+    let build_i64 = FlatVector::Int64 {
+        values: AlignedBuffer::from_slice(&[-128, -1, 0, 42, 127, 255, 32_767, 65_535, 100_000]),
+        nulls: None,
+    };
+    let mut index = Lookup::build(vec![build_i64], 9, 1).unwrap();
+    // Prove every i64-embeddable integer probe width is directly compatible and can drop raw keys.
+    assert!(index.release_redundant_keys(&[DataType::Int8]));
+    let mut scratch = KeyScratch::default();
+
+    let cases: Vec<(FlatVector, Vec<Vec<u32>>)> = vec![
+        (
+            FlatVector::Int8 {
+                values: AlignedBuffer::from_slice(&[i8::MIN, -1, 0, 42, i8::MAX, 13]),
+                nulls: None,
+            },
+            vec![vec![0], vec![1], vec![2], vec![3], vec![4], vec![]],
+        ),
+        (
+            FlatVector::Int16 {
+                values: AlignedBuffer::from_slice(&[-128, 42, i16::MAX, 999]),
+                nulls: None,
+            },
+            vec![vec![0], vec![3], vec![6], vec![]],
+        ),
+        (
+            FlatVector::UInt8 {
+                values: AlignedBuffer::from_slice(&[0, 42, u8::MAX, 7]),
+                nulls: None,
+            },
+            vec![vec![2], vec![3], vec![5], vec![]],
+        ),
+        (
+            FlatVector::UInt16 {
+                values: AlignedBuffer::from_slice(&[42, u16::MAX, 1234]),
+                nulls: None,
+            },
+            vec![vec![3], vec![7], vec![]],
+        ),
+        (
+            FlatVector::UInt32 {
+                values: AlignedBuffer::from_slice(&[0, 100_000, u32::MAX]),
+                nulls: None,
+            },
+            vec![vec![2], vec![8], vec![]],
+        ),
+    ];
+    for (probe_col, expected) in cases {
+        let len = probe_col.len();
+        let keys = [probe_col];
+        let probe = index.probe(&keys, len, scratch.buffers());
+        for (row, want) in expected.iter().enumerate() {
+            let mut got = Vec::new();
+            probe.visit(row, |id| {
+                got.push(id);
+                true
+            });
+            assert_eq!(&got, want, "row={row}");
+        }
+    }
+
+    // Narrow build (Int8) probed by wider Int16/Int32/Int64/UInt8 must also match cleanly.
+    let build_i8 = FlatVector::Int8 {
+        values: AlignedBuffer::from_slice(&[-100, 0, 42, 127]),
+        nulls: None,
+    };
+    let mut narrow_index = Lookup::build(vec![build_i8], 4, 1).unwrap();
+    assert!(narrow_index.release_redundant_keys(&[DataType::Int16]));
+    let probe_i16 = [FlatVector::Int16 {
+        values: AlignedBuffer::from_slice(&[-1000, -100, 0, 42, 127, 200]),
+        nulls: None,
+    }];
+    let probe = narrow_index.probe(&probe_i16, 6, scratch.buffers());
+    let hits: Vec<Vec<u32>> = (0..6)
+        .map(|row| {
+            let mut got = Vec::new();
+            probe.visit(row, |id| {
+                got.push(id);
+                true
+            });
+            got
+        })
+        .collect();
+    assert_eq!(
+        hits,
+        vec![vec![], vec![0], vec![1], vec![2], vec![3], vec![]]
+    );
+}

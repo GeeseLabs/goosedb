@@ -199,6 +199,7 @@ impl<'a> KeyColReader<'a> {
                 views,
                 buffers,
                 nulls,
+                ..
             } => Self::Utf8 {
                 views: views.as_slice(),
                 buffers,
@@ -615,6 +616,7 @@ impl StoredKeyCol {
                         views: AlignedBuffer::from_slice(slice),
                         buffers,
                         nulls,
+                        is_ascii: false,
                     })
                 }
             }

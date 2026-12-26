@@ -307,7 +307,7 @@ mod merge_budget_tests {
             vec![Vector::from_scalars(&DataType::Utf8, &values).unwrap()],
         )
         .unwrap();
-        let prefix = |n: i64| scalar_fn(ScalarFunc::Left, vec![col("s"), lit(n)]);
+        let prefix = |n: i64| scalar_fn(ScalarFunc::Concat, vec![col("s"), lit(format!("{n}"))]);
         let mut keys = Vec::new();
         for (func, needle) in [(ScalarFunc::StartsWith, "a"), (ScalarFunc::EndsWith, "z")] {
             for n in 1000..1016 {

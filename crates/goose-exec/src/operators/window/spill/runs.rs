@@ -104,6 +104,7 @@ pub fn materialize_rows(slice: &RowVector, indices: &[u32]) -> exn::Result<RowVe
                 views,
                 buffers,
                 nulls,
+                ..
             }) = column
             {
                 let valid = |row: usize| nulls.as_ref().is_none_or(|mask| mask.is_set(row));

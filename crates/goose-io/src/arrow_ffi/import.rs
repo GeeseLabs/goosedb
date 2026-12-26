@@ -343,6 +343,7 @@ pub(super) unsafe fn import_arrow_column(
                     views,
                     buffers,
                     nulls,
+                    is_ascii: false,
                 }
             };
             imported.repack_sparse_slabs_opt().unwrap_or(imported)

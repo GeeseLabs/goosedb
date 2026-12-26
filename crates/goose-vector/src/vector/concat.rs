@@ -445,6 +445,21 @@ impl Vector {
             DataType::Date32 => concat_prim!(Date32, i32),
             DataType::TimestampMicros => concat_prim!(TimestampMicros, i64),
             DataType::Utf8 => {
+                let mut all_ascii = true;
+                for v in vectors {
+                    all_ascii &= match *v {
+                        Vector::Flat(FlatVector::Utf8 { is_ascii, .. }) => *is_ascii,
+                        Vector::Dictionary(d) => {
+                            matches!(d.values.as_ref(), FlatVector::Utf8 { is_ascii: true, .. })
+                        }
+                        Vector::Constant(c) => match c.value() {
+                            ScalarValue::Utf8(s) => s.is_ascii(),
+                            ScalarValue::Null(_) => true,
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                }
                 let (views, buffers, nulls) = concat_byte_views(
                     vectors,
                     total_len,
@@ -455,6 +470,7 @@ impl Vector {
                             views,
                             buffers,
                             nulls,
+                            ..
                         } => Some((views, buffers, nulls)),
                         _ => None,
                     },
@@ -464,6 +480,7 @@ impl Vector {
                     views,
                     buffers,
                     nulls,
+                    is_ascii: all_ascii,
                 }
             }
             DataType::Binary => {

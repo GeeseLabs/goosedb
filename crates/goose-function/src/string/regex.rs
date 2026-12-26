@@ -379,6 +379,7 @@ impl<'a> TextOp<'a> {
             views,
             buffers,
             nulls: None,
+            ..
         }) = source
             && mask.is_none()
         {

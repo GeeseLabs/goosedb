@@ -1135,6 +1135,7 @@ pub struct Utf8FlatView<'a> {
     pub views: &'a [StringView],
     pub buffers: &'a [StringBuffer],
     pub nulls: Option<&'a Bitmap>,
+    pub is_ascii: bool,
 }
 
 pub struct Utf8Builder(StringViewBuilder);
@@ -1149,7 +1150,44 @@ impl_unit_meta_type!(
 );
 
 impl_view_datum!(Utf8, Utf8Type, String, &'a str, as_str);
-impl_view_flat_view!(Utf8, Utf8Type, Utf8FlatView, views, buffers);
+
+impl<'a> ConcreteFlatView<'a> for Utf8FlatView<'a> {
+    type Type = Utf8Type;
+    #[inline]
+    fn meta(self) {}
+    #[inline]
+    fn len(self) -> usize {
+        self.views.len()
+    }
+    #[inline]
+    fn is_null(self, i: usize) -> bool {
+        self.nulls.is_some_and(|n| !n.is_set(i))
+    }
+    #[inline]
+    fn nulls(self) -> Option<&'a Bitmap> {
+        self.nulls
+    }
+    #[inline]
+    fn get(self, i: usize) -> Option<&'a str> {
+        (!self.is_null(i)).then(|| self.value(i))
+    }
+    fn borrow(value: &'a FlatVector) -> Option<Self> {
+        match value {
+            FlatVector::Utf8 {
+                views,
+                buffers,
+                nulls,
+                is_ascii,
+            } => Some(Self {
+                views: views.as_slice(),
+                buffers: buffers.as_slice(),
+                nulls: nulls.as_ref(),
+                is_ascii: *is_ascii,
+            }),
+            _ => None,
+        }
+    }
+}
 
 impl<'a> Utf8FlatView<'a> {
     #[inline]

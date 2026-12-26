@@ -629,7 +629,7 @@ async fn sparse_holes_singleflight_admission_and_warm_recovery() {
     let path = dir.join("data");
     let key = path.to_string_lossy().into_owned();
     let block = settings.cache_block_bytes;
-    let mut bytes = vec![0; block * 48];
+    let mut bytes = vec![0; block * 144];
     for (i, c) in bytes.chunks_mut(block).enumerate() {
         c.fill(i as u8)
     }
@@ -680,23 +680,25 @@ async fn sparse_holes_singleflight_admission_and_warm_recovery() {
         .get_with_hint(&key, 8, 19, CacheHint::HotMetadata)
         .await
         .unwrap();
-    assert_eq!(
-        cache
-            .get_range(&key, (8 * block) as u64, 32 * block)
-            .await
-            .unwrap()
-            .as_ref(),
-        &bytes[8 * block..40 * block]
-    );
-    cache.wait_for_scan_refills().await;
-    // Sequentially publish more than L1 capacity, then reread those scan
-    // blocks. The second pass must actually hit disk while the footer stays hot.
-    for i in 8..40 {
+    for start in [8, 40, 72, 104] {
+        assert_eq!(
+            cache
+                .get_range(&key, (start * block) as u64, 32 * block)
+                .await
+                .unwrap()
+                .as_ref(),
+            &bytes[start * block..(start + 32) * block]
+        );
+        cache.wait_for_scan_refills().await;
+    }
+    // Sequentially publish well above L1 capacity across every L1 shard, then reread
+    // those scan blocks. The second pass must actually hit disk while the footer stays hot.
+    for i in 8..136 {
         cache.get_range(&key, (i * block) as u64, 11).await.unwrap();
     }
     cache.wait_for_scan_refills().await;
     let primed = cache.stats().unwrap();
-    for i in 8..40 {
+    for i in 8..136 {
         cache.get_range(&key, (i * block) as u64, 11).await.unwrap();
     }
     let before = cache.stats().unwrap();

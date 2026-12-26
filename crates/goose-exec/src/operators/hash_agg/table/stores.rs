@@ -484,6 +484,7 @@ impl GroupKeyStore for Utf8KeyStore {
             views: AlignedBuffer::from_slice(&self.views[start..start + len]),
             buffers: Arc::clone(backing),
             nulls,
+            is_ascii: false,
         })])
     }
 }
@@ -596,6 +597,7 @@ impl Utf8AggTable {
             views,
             buffers,
             nulls,
+            ..
         } = flat
         else {
             unreachable!()

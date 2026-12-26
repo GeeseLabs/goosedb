@@ -735,6 +735,49 @@ impl Builder<'_, '_> {
                     return Ok(self.insert(e, vec![first], None, Op::Coalesce(rest)));
                 }
                 let entry = reg.scalar(*func).expect("checked scalar function");
+                // Flatten left-associative `a || b || c || ...` chains into a single N-ary
+                // ConcatStrict evaluation (never crossing `Expr::Try` or right-nested groups),
+                // preserving exact left-to-right overflow-before-later-NULL semantics while
+                // eliminating intermediate vectors and scratch copies.
+                if self.options.allow_specializations()
+                    && *func == ScalarFunc::ConcatStrict
+                    && args.len() == 2
+                    && matches!(
+                        &args[0],
+                        Expr::ScalarFunction {
+                            func: ScalarFunc::ConcatStrict,
+                            args: inner,
+                            ..
+                        } if inner.len() == 2
+                    )
+                {
+                    let mut flat_args = Vec::new();
+                    fn collect_concat_strict<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+                        if let Expr::ScalarFunction {
+                            func: ScalarFunc::ConcatStrict,
+                            args,
+                            ..
+                        } = expr
+                            && args.len() == 2
+                        {
+                            collect_concat_strict(&args[0], out);
+                            out.push(&args[1]);
+                        } else {
+                            out.push(expr);
+                        }
+                    }
+                    collect_concat_strict(e, &mut flat_args);
+                    let inputs = flat_args
+                        .into_iter()
+                        .map(|arg| self.lower(arg))
+                        .collect::<exn::Result<Vec<_>, ExecError>>()?;
+                    return Ok(self.insert(
+                        e,
+                        inputs,
+                        Some(Kind::ScalarFn(*func)),
+                        Op::ScalarFn(entry),
+                    ));
+                }
                 if self.options.allow_specializations()
                     && matches!(
                         func,

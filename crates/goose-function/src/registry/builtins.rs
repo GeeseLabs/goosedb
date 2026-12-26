@@ -1052,7 +1052,7 @@ impl FuncRegistry {
             scalar_entry!(
                 string ConcatStrict,
                 ScalarArguments::StringConcat,
-                (2, Some(2)),
+                (2, None),
                 true
             ),
             scalar_entry!(

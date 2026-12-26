@@ -652,7 +652,19 @@ impl ControlPlane {
                 _ if initial.len() == 1 => 1,
                 _ => usize::MAX,
             };
-            let raw_output = if ctx.track_job
+            let is_explain_analyze =
+                matches!(explain_mode, Some(ExplainOptions { analyze: true, .. }));
+            let analyze_row_counter =
+                (is_explain_analyze && temp_sink.is_none() && staged_commit.is_none())
+                    .then(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+            let raw_output = if let Some(counter) = &analyze_row_counter {
+                let counter_ref = Arc::clone(counter);
+                Some(Arc::new(move |batch: RowVector| {
+                    counter_ref
+                        .fetch_add(batch.active_rows(), std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }) as goose_exec::engine::RootOutput)
+            } else if ctx.track_job
                 && explain_mode.is_none()
                 && temp_sink.is_none()
                 && staged_commit.is_none()
@@ -663,8 +675,9 @@ impl ControlPlane {
             };
             type CacheTee = Arc<parking_lot::Mutex<Option<(Vec<RowVector>, usize)>>>;
             let max_entry_bytes = self.result_cache.max_entry_bytes();
-            let cache_tee: Option<CacheTee> = (cache_key.is_some() && raw_output.is_some())
-                .then(|| Arc::new(parking_lot::Mutex::new(Some((Vec::new(), 64usize)))));
+            let cache_tee: Option<CacheTee> =
+                (cache_key.is_some() && analyze_row_counter.is_none() && raw_output.is_some())
+                    .then(|| Arc::new(parking_lot::Mutex::new(Some((Vec::new(), 64usize)))));
             let output: Option<goose_exec::engine::RootOutput> = match (raw_output, &cache_tee) {
                 (Some(inner), Some(tee)) => {
                     let tee_ref = Arc::clone(tee);
@@ -724,12 +737,12 @@ impl ControlPlane {
                 .map_err(|err| self.map_worker_exec_error(err, initial, ctx.evicted_workers))?;
             profile.query_timing.get_or_insert_default().planning_ns = planning_ns;
             let captured = cache_tee.and_then(|tee| tee.lock().take().map(|(b, _)| b));
-            (
-                batches,
-                profile,
-                output.and_then(|_| self.jobs.emitted_rows(ctx.query_id)),
-                captured,
-            )
+            let emitted = if let Some(counter) = analyze_row_counter {
+                Some(counter.load(std::sync::atomic::Ordering::Relaxed))
+            } else {
+                output.and_then(|_| self.jobs.emitted_rows(ctx.query_id))
+            };
+            (batches, profile, emitted, captured)
         };
         let post_exec_t0_ns = monotonic_now_ns();
         if let Some(commit) = &staged_commit
@@ -790,7 +803,8 @@ impl ControlPlane {
             format,
         }) = explain_mode
         {
-            let output_rows = batches.iter().map(|b| b.active_rows()).sum::<usize>();
+            let output_rows =
+                emitted_rows.unwrap_or(0) + batches.iter().map(|b| b.active_rows()).sum::<usize>();
             response.explain_text = Some(format_explain_analyze(ExplainAnalyzeInput {
                 verbose,
                 format,

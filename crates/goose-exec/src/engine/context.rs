@@ -124,6 +124,35 @@ pub(crate) struct CteResults {
 }
 
 impl CteResults {
+    /// Creates a scoped CTE cache inheriting outer definitions and shared `OnceLock` result cells
+    /// from `parent`, excluding any `excluded` IDs (such as a recursive CTE's own working table or
+    /// iteration-dependent local CTEs). Evaluating a shared upstream CTE in a child scope writes
+    /// into the parent's `OnceLock`, guaranteeing each shared dependency materializes strictly
+    /// once.
+    pub(super) fn scoped_from(parent: Option<&Self>, excluded: &HashSet<u64>) -> Self {
+        let Some(parent) = parent else {
+            return Self::default();
+        };
+        let defs = parent
+            .defs
+            .lock()
+            .iter()
+            .filter(|(id, _)| !excluded.contains(id))
+            .map(|(&id, def)| (id, Arc::clone(def)))
+            .collect();
+        let results = parent
+            .results
+            .lock()
+            .iter()
+            .filter(|(id, _)| !excluded.contains(id))
+            .map(|(&id, cell)| (id, Arc::clone(cell)))
+            .collect();
+        Self {
+            defs: Mutex::new(defs),
+            results: Mutex::new(results),
+        }
+    }
+
     /// Starts an iteration of recursive CTE `id` over `rows`, forgetting the results in `stale`.
     pub(super) fn begin_iteration(&self, id: u64, rows: ReplayableBatches, stale: &HashSet<u64>) {
         let mut results = self.results.lock();
@@ -145,6 +174,7 @@ impl CteResults {
     ) -> &'a PhysicalPlan {
         if matches!(plan, PhysicalPlan::WithCtes { .. }) {
             let mut defs = self.defs.lock();
+            let mut results = self.results.lock();
             while let PhysicalPlan::WithCtes { ctes, body } = plan {
                 for cte in ctes {
                     let cloned = Arc::new(cte.plan.clone());
@@ -152,6 +182,9 @@ impl CteResults {
                         reg.register_cloned_subtree(&cte.plan, &cloned);
                     }
                     defs.insert(cte.id, cloned);
+                    // Pre-create a shared cell so child scopes (e.g. RecursiveUnion base/step)
+                    // populate and reuse the exact same OnceLock upon first demand.
+                    results.insert(cte.id, Arc::default());
                 }
                 plan = body;
             }

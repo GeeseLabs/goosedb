@@ -199,6 +199,7 @@ impl EmitKeyColumn for Utf8KeyStore {
                 views: AlignedBuffer::from_slice(&[]),
                 buffers: Arc::clone(backing),
                 nulls: None,
+                is_ascii: true,
             }));
         }
         let null_g = self.null_group();
@@ -220,6 +221,7 @@ impl EmitKeyColumn for Utf8KeyStore {
             views: out.freeze(),
             buffers: Arc::clone(backing),
             nulls,
+            is_ascii: false,
         }))
     }
 }

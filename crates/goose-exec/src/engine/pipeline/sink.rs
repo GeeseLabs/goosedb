@@ -76,7 +76,8 @@ pub fn build_driver_sink<'a>(
                 "Result collection",
             )
             .split_budget(effective_drivers)
-            .spill_output(matches!(sink_kind, PipelineSinkKind::SpillBoundary)),
+            .spill_output(matches!(sink_kind, PipelineSinkKind::SpillBoundary))
+            .coalesce(ctx.config.batch_size),
         )),
         PipelineSinkKind::WindowInput(metrics, prefix) => Ok(DriverSink::WindowInput(
             SpillableBatchBuffer::new(
@@ -85,7 +86,8 @@ pub fn build_driver_sink<'a>(
                 Arc::clone(metrics),
                 "WindowExec input",
             )
-            .split_budget(effective_drivers),
+            .split_budget(effective_drivers)
+            .coalesce(ctx.config.batch_size),
             Arc::clone(metrics),
             prefix
                 .as_ref()

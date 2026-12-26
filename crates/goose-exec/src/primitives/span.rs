@@ -829,6 +829,7 @@ fn build_flat_span(flat: &FlatVector, schema_dt: &DataType, len: u32) -> Option<
             views,
             buffers,
             nulls,
+            ..
         } => {
             let (valid_bits, valid_buf) = align_bitmap(nulls.as_ref());
             if buffers.len() <= 1 {

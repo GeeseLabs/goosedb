@@ -147,22 +147,39 @@ pub fn alloc_unmatched_flags(len: usize, workers: usize) -> Vec<AtomicBool> {
 }
 
 pub(super) enum DirectIntKey<'a> {
+    I8(&'a [i8], Option<&'a Bitmap>),
+    I16(&'a [i16], Option<&'a Bitmap>),
     I32(&'a [i32], Option<&'a Bitmap>),
     I64(&'a [i64], Option<&'a Bitmap>),
+    U8(&'a [u8], Option<&'a Bitmap>),
+    U16(&'a [u16], Option<&'a Bitmap>),
+    U32(&'a [u32], Option<&'a Bitmap>),
 }
 
 impl<'a> DirectIntKey<'a> {
     pub fn from_flat(flat: &'a FlatVector, build_dt: &DataType) -> Option<Self> {
-        match (flat, build_dt) {
-            (FlatVector::Int32 { values, nulls }, DataType::Int32)
-            | (FlatVector::Date32 { values, nulls }, DataType::Date32)
-            | (FlatVector::Int32 { values, nulls }, DataType::Int64) => {
+        if !lookup_pack::i64_domain_compatible(&flat.data_type(), build_dt) {
+            return None;
+        }
+        match flat {
+            FlatVector::Int8 { values, nulls } => Some(Self::I8(values.as_slice(), nulls.as_ref())),
+            FlatVector::Int16 { values, nulls } => {
+                Some(Self::I16(values.as_slice(), nulls.as_ref()))
+            }
+            FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
                 Some(Self::I32(values.as_slice(), nulls.as_ref()))
             }
-            (FlatVector::Int64 { values, nulls }, DataType::Int64)
-            | (FlatVector::TimestampMicros { values, nulls }, DataType::TimestampMicros)
-            | (FlatVector::Int64 { values, nulls }, DataType::Int32) => {
+            FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
                 Some(Self::I64(values.as_slice(), nulls.as_ref()))
+            }
+            FlatVector::UInt8 { values, nulls } => {
+                Some(Self::U8(values.as_slice(), nulls.as_ref()))
+            }
+            FlatVector::UInt16 { values, nulls } => {
+                Some(Self::U16(values.as_slice(), nulls.as_ref()))
+            }
+            FlatVector::UInt32 { values, nulls } => {
+                Some(Self::U32(values.as_slice(), nulls.as_ref()))
             }
             _ => None,
         }

@@ -417,10 +417,10 @@ pub fn join_keys(
     ))
 }
 
-/// Widen only strictly lossless equijoin key pairs (`Int32 <-> Int64` and `Float32 <-> Float64`).
-/// Never casts `Int64 -> Float64` (precision loss above `2^53`), `Decimal` precision/scale
-/// (handled losslessly by normalized hashing + exact decimal compare in `Lookup`), or `Utf8 ->
-/// Date32`.
+/// Widen only strictly lossless equijoin key pairs (all lossless integer widths via
+/// `lossless_common_join_key_type` and `Float32 <-> Float64`). Never casts `Int64 -> Float64`
+/// (precision loss above `2^53`), `Int* <-> UInt64`, `Decimal` precision/scale (handled
+/// losslessly by normalized hashing + exact decimal compare in `Lookup`), or `Utf8 -> Date32`.
 fn coerce_join_key(
     left: &Expr,
     left_schema: &Schema,
@@ -432,12 +432,10 @@ fn coerce_join_key(
     let (Ok(l_dt), Ok(r_dt)) = (left.data_type(left_schema), right.data_type(right_schema)) else {
         return Ok((left.clone(), right.clone()));
     };
-    let common_dt = match (&l_dt, &r_dt) {
-        (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32) => DataType::Int64,
-        (DataType::Float32, DataType::Float64) | (DataType::Float64, DataType::Float32) => {
-            DataType::Float64
-        }
-        _ => return Ok((left.clone(), right.clone())),
+    let Some(common_dt) =
+        crate::operators::hash_join::lookup_pack::lossless_common_join_key_type(&l_dt, &r_dt)
+    else {
+        return Ok((left.clone(), right.clone()));
     };
     // The narrower side retains one additional boxed expression.
     if l_dt != common_dt { probe } else { build }.try_grow(size_of::<Expr>())?;

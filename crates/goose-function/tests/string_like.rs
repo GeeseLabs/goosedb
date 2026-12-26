@@ -598,6 +598,7 @@ fn bulk_literal_like_handles_gaps_inline_slabs_reordering_and_nulls() {
         views: views_buf.as_slice(),
         buffers: &buffers_vec,
         nulls: Some(&nulls),
+        is_ascii: false,
     };
     for pat in [
         "%aa%",
@@ -1039,4 +1040,233 @@ fn compiled_like_matcher_accounts_for_multi_literal_memory() {
     let out = three.eval(&input, None).unwrap();
     assert_eq!(out.get_scalar(0), ScalarValue::Boolean(true));
     assert_eq!(out.get_scalar(1), ScalarValue::Boolean(false));
+}
+
+#[test]
+fn substring_left_right_trim_share_buffers_zero_copy_and_propagate_is_ascii() {
+    let reg = FuncRegistry::get();
+    let ascii_in = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("  0123456789abcdefghijklmno  ".into()),
+            ScalarValue::Utf8("short".into()),
+            ScalarValue::Null(DataType::Utf8),
+        ],
+    )
+    .unwrap();
+    let Vector::Flat(FlatVector::Utf8 {
+        buffers: ascii_bufs,
+        is_ascii: ascii_flag,
+        ..
+    }) = &ascii_in
+    else {
+        panic!("expected FlatVector::Utf8");
+    };
+    assert!(*ascii_flag);
+
+    // Out-of-line SUBSTRING shares the exact input Arc<Vec<StringBuffer>> with zero payload copy.
+    let sub_ool = reg
+        .eval_scalar(
+            ScalarFunc::Substring,
+            &[
+                &ascii_in,
+                &Vector::new_constant(ScalarValue::Int64(3), 3),
+                &Vector::new_constant(ScalarValue::Int64(20), 3),
+            ],
+            None,
+            &DataType::Utf8,
+            3,
+        )
+        .unwrap();
+    let Vector::Flat(FlatVector::Utf8 {
+        buffers: sub_bufs,
+        is_ascii: sub_ascii,
+        ..
+    }) = &sub_ool
+    else {
+        panic!("expected FlatVector::Utf8");
+    };
+    assert!(Arc::ptr_eq(ascii_bufs, sub_bufs));
+    assert!(*sub_ascii);
+    assert_eq!(
+        sub_ool.get_scalar(0),
+        ScalarValue::Utf8("0123456789abcdefghij".into())
+    );
+    assert_eq!(sub_ool.get_scalar(1), ScalarValue::Utf8("ort".into()));
+    assert!(sub_ool.is_null(2));
+
+    // All-inline SUBSTRING drops parent buffer references completely.
+    let sub_inline = reg
+        .eval_scalar(
+            ScalarFunc::Substring,
+            &[
+                &ascii_in,
+                &Vector::new_constant(ScalarValue::Int64(3), 3),
+                &Vector::new_constant(ScalarValue::Int64(5), 3),
+            ],
+            None,
+            &DataType::Utf8,
+            3,
+        )
+        .unwrap();
+    let Vector::Flat(FlatVector::Utf8 {
+        buffers: inline_bufs,
+        is_ascii: inline_ascii,
+        ..
+    }) = &sub_inline
+    else {
+        panic!("expected FlatVector::Utf8");
+    };
+    assert!(inline_bufs.is_empty());
+    assert!(*inline_ascii);
+    assert_eq!(sub_inline.get_scalar(0), ScalarValue::Utf8("01234".into()));
+
+    // Out-of-line LEFT, RIGHT, and TRIM also share parent buffers zero-copy.
+    for (func, args, expected0) in [
+        (
+            ScalarFunc::Left,
+            vec![&ascii_in, &Vector::new_constant(ScalarValue::Int64(18), 3)],
+            "  0123456789abcdef",
+        ),
+        (
+            ScalarFunc::Right,
+            vec![&ascii_in, &Vector::new_constant(ScalarValue::Int64(18), 3)],
+            "9abcdefghijklmno  ",
+        ),
+        (
+            ScalarFunc::Trim,
+            vec![&ascii_in],
+            "0123456789abcdefghijklmno",
+        ),
+    ] {
+        let out = reg
+            .eval_scalar(func, &args, None, &DataType::Utf8, 3)
+            .unwrap();
+        let Vector::Flat(FlatVector::Utf8 {
+            buffers, is_ascii, ..
+        }) = &out
+        else {
+            panic!("expected FlatVector::Utf8");
+        };
+        assert!(
+            Arc::ptr_eq(ascii_bufs, buffers),
+            "{func:?} should share buffers"
+        );
+        assert!(*is_ascii);
+        assert_eq!(out.get_scalar(0), ScalarValue::Utf8(expected0.into()));
+    }
+
+    // Multi-byte UTF-8 input sets is_ascii = false, still shares buffers zero-copy, and slices by
+    // Unicode scalar values rather than bytes.
+    let unicode_in = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("αβγδεζηθικλμνξοπ".into()),
+            ScalarValue::Utf8("plain_ascii_string_over_12".into()),
+        ],
+    )
+    .unwrap();
+    let Vector::Flat(FlatVector::Utf8 {
+        buffers: uni_bufs,
+        is_ascii: uni_flag,
+        ..
+    }) = &unicode_in
+    else {
+        panic!("expected FlatVector::Utf8");
+    };
+    assert!(!*uni_flag);
+    let uni_sub = reg
+        .eval_scalar(
+            ScalarFunc::Substring,
+            &[
+                &unicode_in,
+                &Vector::new_constant(ScalarValue::Int64(2), 2),
+                &Vector::new_constant(ScalarValue::Int64(10), 2),
+            ],
+            None,
+            &DataType::Utf8,
+            2,
+        )
+        .unwrap();
+    let Vector::Flat(FlatVector::Utf8 {
+        buffers: uni_sub_bufs,
+        is_ascii: uni_sub_flag,
+        ..
+    }) = &uni_sub
+    else {
+        panic!("expected FlatVector::Utf8");
+    };
+    assert!(Arc::ptr_eq(uni_bufs, uni_sub_bufs));
+    assert!(!*uni_sub_flag);
+    assert_eq!(
+        uni_sub.get_scalar(0),
+        ScalarValue::Utf8("βγδεζηθικλ".into())
+    );
+    assert_eq!(
+        uni_sub.get_scalar(1),
+        ScalarValue::Utf8("lain_ascii".into())
+    );
+
+    // LENGTH / UPPER / LOWER / STRPOS match across ASCII fast path and Unicode path.
+    let ascii_len = reg
+        .eval_scalar(ScalarFunc::Length, &[&ascii_in], None, &DataType::Int32, 3)
+        .unwrap();
+    assert_eq!(ascii_len.get_scalar(0), ScalarValue::Int32(29));
+    assert_eq!(ascii_len.get_scalar(1), ScalarValue::Int32(5));
+    assert!(ascii_len.is_null(2));
+
+    let uni_len = reg
+        .eval_scalar(
+            ScalarFunc::Length,
+            &[&unicode_in],
+            None,
+            &DataType::Int32,
+            2,
+        )
+        .unwrap();
+    assert_eq!(uni_len.get_scalar(0), ScalarValue::Int32(16));
+    assert_eq!(uni_len.get_scalar(1), ScalarValue::Int32(26));
+
+    let upper_ascii = reg
+        .eval_scalar(ScalarFunc::Upper, &[&ascii_in], None, &DataType::Utf8, 3)
+        .unwrap();
+    assert_eq!(
+        upper_ascii.get_scalar(0),
+        ScalarValue::Utf8("  0123456789ABCDEFGHIJKLMNO  ".into())
+    );
+    assert_eq!(upper_ascii.get_scalar(1), ScalarValue::Utf8("SHORT".into()));
+
+    // Direct-write N-ary ConcatStrict across 4 operands (ASCII + NULL + out-of-line).
+    let p0 = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("alpha_".into()),
+            ScalarValue::Utf8("x".into()),
+        ],
+    )
+    .unwrap();
+    let p1 = Vector::new_constant(ScalarValue::Utf8("beta_".into()), 2);
+    let p2 = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("gamma_".into()),
+            ScalarValue::Null(DataType::Utf8),
+        ],
+    )
+    .unwrap();
+    let p3 = Vector::new_constant(ScalarValue::Utf8("delta".into()), 2);
+    let joined = reg
+        .eval_scalar(
+            ScalarFunc::ConcatStrict,
+            &[&p0, &p1, &p2, &p3],
+            None,
+            &DataType::Utf8,
+            2,
+        )
+        .unwrap();
+    assert_eq!(
+        joined.get_scalar(0),
+        ScalarValue::Utf8("alpha_beta_gamma_delta".into())
+    );
+    assert!(joined.is_null(1));
 }

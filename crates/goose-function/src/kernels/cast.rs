@@ -747,6 +747,7 @@ fn cast_flat_to_variant(flat: &FlatVector) -> exn::Result<Vector, VectorError> {
             views,
             buffers,
             nulls,
+            ..
         } => {
             encode_slice!(
                 views.as_slice(),

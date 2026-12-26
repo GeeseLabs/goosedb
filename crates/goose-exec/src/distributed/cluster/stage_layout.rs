@@ -54,6 +54,15 @@ impl Layouts {
         }
     }
 
+    /// Strict layout validator that always rejects missing exchanges regardless of
+    /// build profile (`debug` vs `release`).
+    pub fn strict(observer: Option<crate::config::DispatchObserver>, execution: u64) -> Self {
+        Self {
+            reject: true,
+            ..Self::new(observer, execution)
+        }
+    }
+
     pub fn promoted(&self, id: u64) {
         self.sources
             .lock()
@@ -415,8 +424,7 @@ pub fn verify_plan_layouts(
 ) -> Result<(), DistributedError> {
     let mut cloned = plan.clone();
     let state = StageExchanges::with_workers(catalog, None, workers);
-    let mut layouts = Layouts::new(None, 0);
-    layouts.reject = true;
+    let layouts = Layouts::strict(None, 0);
     super::stage_dag::StageDag::resolve(
         &mut cloned,
         workers,

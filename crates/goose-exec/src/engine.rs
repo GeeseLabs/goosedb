@@ -408,7 +408,8 @@ fn execute_cte_ref(
                 ctx.spill_runtime.clone(),
                 metrics.clone(),
                 "MaterializeCte",
-            );
+            )
+            .coalesce(ctx.config.batch_size);
             let batches = stream
                 .into_replayable(buffer, &|| ctx.check_cancelled())
                 .map_err(|error| (*error).clone())?;

@@ -143,7 +143,7 @@ fn exposed_single_after_graph_compilation_is_examined_and_repaired() {
     let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
     let row = vec![ScalarValue::Int32(7)];
     with_workers(4, &ExecutionConfig::default(), true, |local, _| {
-        let mut layouts = Layouts::new(None, 1);
+        let mut layouts = Layouts::strict(None, 1);
         let single = install(
             local,
             &layouts,

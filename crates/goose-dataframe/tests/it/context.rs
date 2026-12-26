@@ -462,3 +462,148 @@ fn session_and_fork_use_their_configured_sql_clock() {
         }
     }
 }
+
+#[test]
+fn mixed_integer_width_equijoins_match_all_signed_and_unsigned_domains() {
+    let mut ctx = SessionContext::new();
+    let l_schema = Schema::new(vec![
+        Field::new("i8k", DataType::Int8, false),
+        Field::new("i16k", DataType::Int16, false),
+        Field::new("u8k", DataType::UInt8, false),
+        Field::new("u16k", DataType::UInt16, false),
+        Field::new("u32k", DataType::UInt32, false),
+    ]);
+    let l_batch = RowVector::new(
+        Arc::new(l_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int8,
+                &[-128, -1, 0, 42, 127].map(ScalarValue::Int8),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int16,
+                &[-128, -1, 0, 42, 30000].map(ScalarValue::Int16),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::UInt8,
+                &[0, 1, 42, 127, 255].map(ScalarValue::UInt8),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::UInt16,
+                &[0, 42, 255, 30000, 65535].map(ScalarValue::UInt16),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::UInt32,
+                &[0, 42, 65535, 100000, u32::MAX].map(ScalarValue::UInt32),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let r_schema = Schema::new(vec![
+        Field::new("i64k", DataType::Int64, false),
+        Field::new("i32k", DataType::Int32, false),
+    ]);
+    let r_batch = RowVector::new(
+        Arc::new(r_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[-128, 0, 42, 255, 30000, 65535, 100000].map(ScalarValue::Int64),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[-128, 0, 42, 255, 30000, 65535, 100000].map(ScalarValue::Int32),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    ctx.register_memory("narrow_l", l_schema, vec![l_batch]);
+    ctx.register_memory("wide_r", r_schema, vec![r_batch]);
+
+    for (sql, expected) in [
+        (
+            "SELECT COUNT(*) FROM narrow_l l JOIN wide_r r ON l.i8k = r.i64k",
+            3i64,
+        ),
+        (
+            "SELECT COUNT(*) FROM narrow_l l JOIN wide_r r ON l.i16k = r.i32k",
+            4i64,
+        ),
+        (
+            "SELECT COUNT(*) FROM narrow_l l JOIN wide_r r ON l.u8k = r.i64k",
+            3i64,
+        ),
+        (
+            "SELECT COUNT(*) FROM narrow_l l JOIN wide_r r ON l.u16k = r.i32k",
+            5i64,
+        ),
+        (
+            "SELECT COUNT(*) FROM narrow_l l JOIN wide_r r ON l.u32k = r.i64k",
+            4i64,
+        ),
+    ] {
+        let rows = ctx.fixture_query(sql).unwrap().collect().unwrap();
+        assert_eq!(
+            rows[0].column(0).get_scalar(0),
+            ScalarValue::Int64(expected),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn explain_analyze_counts_output_rows_without_retaining_batches() {
+    // Each batch produces 1,024 rows x 256-byte string = ~256 KiB; 16 batches = ~4 MiB total
+    // output, well above the 2 MiB query memory limit. Retaining all batches would OOM, while
+    // the zero-retention counting sink completes and reports the exact `output_rows`.
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]);
+    let pad = "x".repeat(256);
+    let mut batches = Vec::with_capacity(16);
+    for b in 0..16i64 {
+        let ids: Vec<_> = (0..1024i64)
+            .map(|i| ScalarValue::Int64(b * 1024 + i))
+            .collect();
+        let strs: Vec<_> = (0..1024)
+            .map(|i| ScalarValue::Utf8(format!("{b:02}-{i:04}-{pad}")))
+            .collect();
+        batches.push(
+            RowVector::new(
+                Arc::new(schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &strs).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let config = goose_exec::ExecutionConfig {
+        num_drivers: 1,
+        batch_size: 1024,
+        memory_limit_bytes: Some(2 * 1024 * 1024),
+        ..goose_exec::ExecutionConfig::default()
+    };
+    let mut ctx = SessionContext::with_config(config);
+    ctx.register_memory("wide_stream", schema, batches);
+
+    let SqlOutput::Explain(text) = ctx
+        .fixture_output("EXPLAIN ANALYZE SELECT id, payload || '!' AS p FROM wide_stream")
+        .unwrap()
+    else {
+        panic!("expected EXPLAIN ANALYZE output");
+    };
+    assert!(
+        text.contains("Output rows: 16384"),
+        "expected exact Output rows: 16384 without retaining batches:\n{text}"
+    );
+}

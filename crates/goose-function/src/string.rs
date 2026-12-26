@@ -19,6 +19,7 @@ mod regex;
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
@@ -32,7 +33,10 @@ use goose_vector::InfallibleFlatVectorBuilder;
 use goose_vector::Int32Type;
 use goose_vector::Int64Type;
 use goose_vector::MutableBitmap;
+use goose_vector::MutableBuffer;
 use goose_vector::SelectivityVector;
+use goose_vector::StringBuffer;
+use goose_vector::StringView;
 use goose_vector::StringViewBuilder;
 use goose_vector::Utf8Type;
 use goose_vector::Vector;
@@ -280,6 +284,124 @@ fn skip_chars(text: &str, count: usize) -> &str {
             .nth(count)
             .map_or("", |(at, _)| &text[at..])
     }
+}
+
+#[inline]
+fn subslice_range(text: &str, sub: &str) -> (usize, usize) {
+    if sub.is_empty() {
+        (0, 0)
+    } else {
+        let start = sub.as_ptr() as usize - text.as_ptr() as usize;
+        debug_assert!(start + sub.len() <= text.len());
+        (start, sub.len())
+    }
+}
+
+#[inline]
+fn edge_ascii_range(byte_len: usize, count: i64, left: bool) -> (usize, usize) {
+    let n = usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX);
+    let boundary = if left == (count >= 0) {
+        n.min(byte_len)
+    } else {
+        byte_len.saturating_sub(n)
+    };
+    if left {
+        (0, boundary)
+    } else {
+        (boundary, byte_len - boundary)
+    }
+}
+
+#[inline]
+fn substring_ascii_range(byte_len: usize, offset: i64, length: Option<i64>) -> (usize, usize) {
+    let len128 = byte_len as i128;
+    let start = if offset < 0 {
+        len128 + i128::from(offset)
+    } else {
+        i128::from(offset) - 1
+    };
+    let clamp = |index: i128| index.clamp(0, len128) as usize;
+    let Some(length) = length else {
+        let lo = clamp(start);
+        return (lo, byte_len - lo);
+    };
+    let other = start + i128::from(length);
+    let lo = clamp(start.min(other));
+    let hi = clamp(start.max(other));
+    (lo, hi - lo)
+}
+
+/// Zero-copy `StringView` slicer over a `FlatVector::Utf8`.
+///
+/// For each active non-null row, `compute_slice` returns `Some((byte_start, byte_len))` within
+/// the row's UTF-8 bytes (or `None` to emit NULL).
+/// - Results `<= 12` bytes become inline `StringView`s with zero buffer references.
+/// - Results `> 12` bytes share `Arc::clone(buffers)` with adjusted byte offset and recomputed
+///   4-byte prefix, copying zero payload bytes.
+/// - When no row emits an out-of-line slice, `buffers` is empty so the parent slab is released.
+fn slice_flat_utf8_views(
+    views: &[StringView],
+    buffers: &Arc<Vec<StringBuffer>>,
+    input_nulls: Option<&Bitmap>,
+    is_ascii: bool,
+    active: Option<&SelectivityVector>,
+    mut compute_slice: impl FnMut(usize, StringView, &[u8]) -> Option<(usize, usize)>,
+) -> exn::Result<Vector, FunctionError> {
+    let len = views.len();
+    if goose_vector::eval_memory::is_active() {
+        let desc = len
+            .saturating_mul(std::mem::size_of::<StringView>())
+            .saturating_add(len.div_ceil(8));
+        goose_vector::eval_memory::try_reserve_eval_bytes(desc)
+            .map_err(FunctionError::from_vector)?;
+    }
+    let mut out_views = MutableBuffer::<StringView>::with_capacity(len);
+    let mut out_nulls = MutableBitmap::with_capacity(len);
+    let mut has_nulls = false;
+    let mut used_ool = false;
+    for (row, &view) in views.iter().enumerate() {
+        if active.is_some_and(|m| !m.is_selected(row))
+            || input_nulls.is_some_and(|n| !n.is_set(row))
+        {
+            out_views.push(StringView::default());
+            out_nulls.push(false);
+            has_nulls = true;
+            continue;
+        }
+        let bytes = view.as_bytes(buffers);
+        match compute_slice(row, view, bytes) {
+            Some((byte_start, byte_len)) => {
+                debug_assert!(byte_start + byte_len <= bytes.len());
+                let sub = &bytes[byte_start..byte_start + byte_len];
+                if byte_len <= StringView::INLINE_MAX {
+                    out_views.push(StringView::new_inline(sub));
+                } else {
+                    debug_assert!(!view.is_inline());
+                    let (buf_idx, orig_offset) = view.out_of_line_loc();
+                    let new_offset = orig_offset + byte_start as u32;
+                    out_views.push(StringView::new_out_of_line(sub, buf_idx, new_offset));
+                    used_ool = true;
+                }
+                out_nulls.push(true);
+            }
+            None => {
+                out_views.push(StringView::default());
+                out_nulls.push(false);
+                has_nulls = true;
+            }
+        }
+    }
+    let out_buffers = if used_ool {
+        Arc::clone(buffers)
+    } else {
+        Arc::new(Vec::new())
+    };
+    Ok(Vector::Flat(FlatVector::Utf8 {
+        views: out_views.freeze(),
+        buffers: out_buffers,
+        nulls: has_nulls.then(|| out_nulls.freeze()),
+        is_ascii,
+    }))
 }
 
 fn edge_slice(text: &str, count: i64, left: bool) -> &str {
@@ -687,16 +809,61 @@ fn eval_transform(
         ScalarFunc::Left | ScalarFunc::Right => {
             let count_vec = cast_number(args[1], constant, active)?;
             let count = count_vec.view::<Int64Type>().expect("checked Int64");
-            batch.map(|row, s, _, _| {
-                Ok(count
-                    .get(row)
-                    .map(|n| edge_slice(s, n.0, func == ScalarFunc::Left)))
-            })
+            let is_left = func == ScalarFunc::Left;
+            if !constant
+                && let Vector::Flat(FlatVector::Utf8 {
+                    views,
+                    buffers,
+                    nulls,
+                    is_ascii,
+                }) = args[0]
+            {
+                return slice_flat_utf8_views(
+                    views.as_slice(),
+                    buffers,
+                    nulls.as_ref(),
+                    *is_ascii,
+                    active,
+                    |row, view, bytes| {
+                        let n = count.get(row)?.0;
+                        if *is_ascii {
+                            Some(edge_ascii_range(view.len as usize, n, is_left))
+                        } else {
+                            let s = std::str::from_utf8(bytes)
+                                .expect("StringView bytes must be valid UTF-8");
+                            Some(subslice_range(s, edge_slice(s, n, is_left)))
+                        }
+                    },
+                );
+            }
+            batch.map(|row, s, _, _| Ok(count.get(row).map(|n| edge_slice(s, n.0, is_left))))
         }
         ScalarFunc::SplitPart => {
             let delimiter = text(args[1])?;
             let index_vec = cast_number(args[2], constant, active)?;
             let index = index_vec.view::<Int64Type>().expect("checked Int64");
+            if !constant
+                && let Vector::Flat(FlatVector::Utf8 {
+                    views,
+                    buffers,
+                    nulls,
+                    is_ascii,
+                }) = args[0]
+            {
+                return slice_flat_utf8_views(
+                    views.as_slice(),
+                    buffers,
+                    nulls.as_ref(),
+                    *is_ascii,
+                    active,
+                    |row, _, bytes| {
+                        let (d, i) = delimiter.get(row).zip(index.get(row))?;
+                        let s = std::str::from_utf8(bytes)
+                            .expect("StringView bytes must be valid UTF-8");
+                        Some(subslice_range(s, split_part(s, d, i.0)))
+                    },
+                );
+            }
             batch.map(|row, s, _, _| {
                 Ok(delimiter
                     .get(row)
@@ -930,30 +1097,41 @@ fn eval_typed_text(
         ScalarFunc::Concat | ScalarFunc::ConcatStrict => {
             let mut output =
                 StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
-            let mut scratch = String::new();
-            let mut scratch_guard = EvalScratchGuard::default();
+            let mut slices: Vec<&str> = Vec::with_capacity(inputs.len());
+            let strict = func == ScalarFunc::ConcatStrict;
             for row in 0..len {
                 if !in_scope(row) {
                     output.append_null();
                     continue;
                 }
-                scratch.clear();
-                let (left, right) = (inputs[0].get(row), inputs[1].get(row));
-                if func == ScalarFunc::ConcatStrict && (left.is_none() || right.is_none()) {
+                slices.clear();
+                let mut total_bytes = 0usize;
+                let mut row_is_null = false;
+                for input in inputs {
+                    match input.get(row) {
+                        Some(part) => {
+                            total_bytes = total_bytes.saturating_add(part.len());
+                            if total_bytes > MAX_STRING_BYTES {
+                                exn::bail!(string_overflow());
+                            }
+                            if !part.is_empty() {
+                                slices.push(part);
+                            }
+                        }
+                        None if strict => {
+                            row_is_null = true;
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+                if row_is_null {
                     output.append_null();
-                    continue;
+                } else {
+                    output
+                        .try_append_concat_slices(&slices, total_bytes)
+                        .map_err(FunctionError::from_vector)?;
                 }
-                let (left, right) = (left.unwrap_or_default(), right.unwrap_or_default());
-                let bytes = left.len().saturating_add(right.len());
-                if bytes > MAX_STRING_BYTES {
-                    exn::bail!(string_overflow());
-                }
-                reserve_guarded(&mut scratch, bytes, &mut scratch_guard)?;
-                scratch.push_str(left);
-                scratch.push_str(right);
-                output
-                    .try_append_str(&scratch)
-                    .map_err(FunctionError::from_vector)?;
             }
             Ok(Vector::Flat(output.finish()))
         }
@@ -982,11 +1160,41 @@ fn eval_typed_text(
 }
 
 fn eval_substring(
+    raw_text: &Vector,
     text: VectorView<'_, Utf8Type>,
     start: VectorView<'_, Int64Type>,
     length: Option<VectorView<'_, Int64Type>>,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {
+    if let Vector::Flat(FlatVector::Utf8 {
+        views,
+        buffers,
+        nulls,
+        is_ascii,
+    }) = raw_text
+    {
+        return slice_flat_utf8_views(
+            views.as_slice(),
+            buffers,
+            nulls.as_ref(),
+            *is_ascii,
+            active,
+            |row, view, bytes| {
+                let start_val = start.get(row)?.0;
+                let len_val = match length {
+                    Some(v) => Some(v.get(row)?.0),
+                    None => None,
+                };
+                if *is_ascii {
+                    Some(substring_ascii_range(view.len as usize, start_val, len_val))
+                } else {
+                    let s =
+                        std::str::from_utf8(bytes).expect("StringView bytes must be valid UTF-8");
+                    Some(subslice_range(s, substring_slice(s, start_val, len_val)))
+                }
+            },
+        );
+    }
     let mut out =
         StringViewBuilder::try_with_capacity(text.len()).map_err(FunctionError::from_vector)?;
     for row in 0..text.len() {
@@ -1039,15 +1247,27 @@ pub(crate) fn eval_generic_string_func(
             v.view::<Utf8Type>()
                 .ok_or_else(|| FunctionError::type_mismatch("Expected text"))
         }
+        let haystack_ascii = match args[0] {
+            Vector::Flat(FlatVector::Utf8 { is_ascii, .. }) => *is_ascii,
+            Vector::Dictionary(d) => {
+                matches!(d.values.as_ref(), FlatVector::Utf8 { is_ascii: true, .. })
+            }
+            Vector::Constant(c) => matches!(c.value(), ScalarValue::Utf8(s) if s.is_ascii()),
+            _ => false,
+        };
         return Ok(vectorize_2::<Utf8Type, Utf8Type, Int64Type, _>(
             text(args[0])?,
             text(args[1])?,
             active,
             (),
             |s, search| {
-                goose_vector::Int64(
-                    find_literal(s, search).map_or(0, |at| s[..at].chars().count() as i64 + 1),
-                )
+                goose_vector::Int64(find_literal(s, search).map_or(0, |at| {
+                    if haystack_ascii {
+                        at as i64 + 1
+                    } else {
+                        s[..at].chars().count() as i64 + 1
+                    }
+                }))
             },
         ));
     }
@@ -1064,29 +1284,57 @@ pub(crate) fn eval_generic_string_func(
             args[1].view::<Int64Type>(),
             length,
         ) {
-            return eval_substring(text, start, length, active);
+            return eval_substring(args[0], text, start, length, active);
+        }
+    }
+    if matches!(
+        func,
+        ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim
+    ) && (1..=2).contains(&args.len())
+        && let Vector::Flat(FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+            is_ascii,
+        }) = args[0]
+    {
+        let trim_view = match args.get(1) {
+            None => Some(None),
+            Some(arg) if arg.data_type() == DataType::Null => Some(Some(VectorView::Const {
+                value: None,
+                len,
+                meta: (),
+            })),
+            Some(arg) => arg.view::<Utf8Type>().map(Some),
+        };
+        if let Some(trim_view) = trim_view {
+            return slice_flat_utf8_views(
+                views.as_slice(),
+                buffers,
+                nulls.as_ref(),
+                *is_ascii,
+                active,
+                |row, _, bytes| {
+                    let trim_chars = match trim_view {
+                        Some(v) => Some(v.get(row)?),
+                        None => None,
+                    };
+                    let s =
+                        std::str::from_utf8(bytes).expect("StringView bytes must be valid UTF-8");
+                    Some(subslice_range(s, trim_text(s, trim_chars, func)))
+                },
+            );
         }
     }
     let typed_arity = match func {
-        ScalarFunc::StartsWith
-        | ScalarFunc::EndsWith
-        | ScalarFunc::Contains
-        | ScalarFunc::ConcatStrict => args.len() == 2,
+        ScalarFunc::StartsWith | ScalarFunc::EndsWith | ScalarFunc::Contains => args.len() == 2,
+        ScalarFunc::ConcatStrict => args.len() >= 2,
         ScalarFunc::Like => (2..=3).contains(&args.len()),
         ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => (1..=2).contains(&args.len()),
-        ScalarFunc::Concat | ScalarFunc::ConcatWs => true,
+        ScalarFunc::Concat => true,
+        ScalarFunc::ConcatWs => false,
         _ => false,
     };
-    // Keep broadcasts borrowed, including all-constant and dictionary calls.
-    if matches!(
-        func,
-        ScalarFunc::Concat | ScalarFunc::ConcatWs | ScalarFunc::ConcatStrict
-    ) && (args.len() != 2
-        || func == ScalarFunc::ConcatWs
-        || args.iter().any(|arg| !matches!(arg, Vector::Flat(_))))
-    {
-        return eval_mixed_concat(func, args, active, len);
-    }
     if typed_arity && args.iter().any(|arg| !matches!(arg, Vector::Constant(_))) {
         let inputs: Option<Vec<_>> = args
             .iter()
@@ -1266,9 +1514,47 @@ fn eval_mixed_concat(
             continue;
         }
         let separator = if ws { args[0].decoded_row(row) } else { None };
-        if (ws && separator.is_none())
-            || (func == ScalarFunc::ConcatStrict && values.iter().any(|v| v.is_null(row)))
-        {
+        if ws && separator.is_none() {
+            if constant {
+                return Ok(Vector::new_null(DataType::Utf8, len));
+            }
+            output.append_null();
+            continue;
+        }
+        // Check the complete row before admitting scratch. TRY must see a
+        // recoverable overflow even if the first item alone exceeds the pool.
+        // For left-flattened ConcatStrict, walk left-to-right so an earlier prefix overflow
+        // still fires before encountering a later NULL operand.
+        let sep_len = separator.map_or(0, concat_arg_len);
+        let mut needed = 0usize;
+        let mut strict_null = false;
+        if func == ScalarFunc::ConcatStrict {
+            for value in values {
+                match value.decoded_row(row) {
+                    Some(item) => {
+                        needed = needed.saturating_add(concat_arg_len(item));
+                        if needed > MAX_STRING_BYTES {
+                            exn::bail!(string_overflow());
+                        }
+                    }
+                    None => {
+                        strict_null = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (index, item) in values.iter().filter_map(|v| v.decoded_row(row)).enumerate() {
+                if index != 0 {
+                    needed = needed.saturating_add(sep_len);
+                }
+                needed = needed.saturating_add(concat_arg_len(item));
+                if needed > MAX_STRING_BYTES {
+                    exn::bail!(string_overflow());
+                }
+            }
+        }
+        if strict_null {
             if constant {
                 return Ok(Vector::new_null(DataType::Utf8, len));
             }
@@ -1276,19 +1562,6 @@ fn eval_mixed_concat(
             continue;
         }
         let items = || values.iter().filter_map(|v| v.decoded_row(row));
-        // Check the complete row before admitting scratch. TRY must see a
-        // recoverable overflow even if the first item alone exceeds the pool.
-        let sep_len = separator.map_or(0, concat_arg_len);
-        let mut needed = 0usize;
-        for (index, item) in items().enumerate() {
-            if index != 0 {
-                needed = needed.saturating_add(sep_len);
-            }
-            needed = needed.saturating_add(concat_arg_len(item));
-            if needed > MAX_STRING_BYTES {
-                exn::bail!(string_overflow());
-            }
-        }
         scratch.clear();
         reserve_guarded(&mut scratch, needed, &mut scratch_guard)?;
         for (index, item) in items().enumerate() {

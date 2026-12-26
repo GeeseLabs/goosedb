@@ -691,3 +691,38 @@ fn sixteen_drivers_pop_and_churn_reservations_within_the_pool_limit() {
     assert_eq!(pool.reserved_bytes(), 0);
     assert!(pool.peak_bytes() <= LIMIT);
 }
+
+#[test]
+fn batch_coalescer_merges_tiny_batches_under_memory_pool_and_spill() {
+    let pool = MemoryPool::new(512 << 10);
+    let metrics = OperatorMetrics::new_arc();
+    let mut buffer = SpillableBatchBuffer::new(
+        Some(Arc::clone(&pool)),
+        None,
+        Arc::clone(&metrics),
+        "CoalescedStream",
+    )
+    .coalesce(64);
+    for i in 0..500i64 {
+        buffer.push(batch(i, 1)).unwrap();
+    }
+    let stream = buffer.finish().unwrap();
+    assert_eq!(stream.num_rows(), 500);
+    assert!(
+        stream.num_batches() <= 9,
+        "expected coalesced dense batches, got {}",
+        stream.num_batches()
+    );
+    let mut values = Vec::new();
+    while let Some(b) = stream.next_batch().unwrap() {
+        for r in 0..b.num_rows {
+            let ScalarValue::Int64(v) = b.column(0).get_scalar(r) else {
+                panic!("expected Int64");
+            };
+            values.push(v);
+        }
+    }
+    assert_eq!(values, (0..500i64).collect::<Vec<_>>());
+    drop(stream);
+    assert_eq!(pool.reserved_bytes(), 0);
+}

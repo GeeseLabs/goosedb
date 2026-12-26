@@ -109,11 +109,26 @@ fn visit_int_flat(
         }};
     }
     match flat {
+        FlatVector::Int8 { values, nulls } => {
+            scan!(values.as_slice(), nulls, |v| Some(i64::from(v)))
+        }
+        FlatVector::Int16 { values, nulls } => {
+            scan!(values.as_slice(), nulls, |v| Some(i64::from(v)))
+        }
         FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
             scan!(values.as_slice(), nulls, |v| Some(i64::from(v)))
         }
         FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
             scan!(values.as_slice(), nulls, Some)
+        }
+        FlatVector::UInt8 { values, nulls } => {
+            scan!(values.as_slice(), nulls, |v| Some(i64::from(v)))
+        }
+        FlatVector::UInt16 { values, nulls } => {
+            scan!(values.as_slice(), nulls, |v| Some(i64::from(v)))
+        }
+        FlatVector::UInt32 { values, nulls } => {
+            scan!(values.as_slice(), nulls, |v| Some(i64::from(v)))
         }
         FlatVector::Decimal128 { values, nulls, .. } => {
             scan!(values.as_slice(), nulls, |v| i64::try_from(v).ok())
@@ -127,8 +142,13 @@ fn scalar_as_int(value: &ScalarValue) -> Option<Option<i64>> {
         return Some(None);
     }
     let v = match value {
+        ScalarValue::Int8(x) => i64::from(*x),
+        ScalarValue::Int16(x) => i64::from(*x),
         ScalarValue::Int32(x) | ScalarValue::Date32(x) => i64::from(*x),
         ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => *x,
+        ScalarValue::UInt8(x) => i64::from(*x),
+        ScalarValue::UInt16(x) => i64::from(*x),
+        ScalarValue::UInt32(x) => i64::from(*x),
         ScalarValue::Decimal128(x, ..) => i64::try_from(*x).ok()?,
         _ => return None,
     };
@@ -617,6 +637,7 @@ impl HashJoinTable {
                 views,
                 buffers,
                 nulls,
+                ..
             },
         ) = (target, key)
         {

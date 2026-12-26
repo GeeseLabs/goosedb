@@ -150,7 +150,7 @@ impl SetOperation<'_> {
                     .saturating_add(counts.capacity() * std::mem::size_of::<usize>()),
             )
         })?;
-        let mut out = self.resources.collector(1);
+        let mut out = self.resources.collector(1).coalesce(self.batch_size);
         self.visit(left, |b, h| {
             let mut selected = Vec::new();
             if b.columns.len() == 1
@@ -329,7 +329,7 @@ impl SetOperation<'_> {
         }
         let lhs = self.partition_consuming(left, depth)?;
         let rhs = self.partition_consuming(right, depth)?;
-        let mut out = self.resources.collector(1);
+        let mut out = self.resources.collector(1).coalesce(self.batch_size);
         for (l, r) in lhs.into_iter().zip(rhs) {
             self.evaluate(l, r, depth + 1)?
                 .visit_batches(None, |b| out.push(b))?;

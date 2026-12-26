@@ -539,6 +539,7 @@ macro_rules! define_case_target {
                                 views: sv,
                                 buffers: sb,
                                 nulls,
+                                ..
                             }) => ByteViewsSrc::Flat {
                                 views: sv.as_slice(),
                                 buffers: sb.as_slice(),
@@ -549,6 +550,7 @@ macro_rules! define_case_target {
                                     views: sv,
                                     buffers: sb,
                                     nulls: vn,
+                                    ..
                                 } = d.values.as_ref()
                                 else {
                                     exn::bail!(ExecError::internal("Mismatched CASE Utf8 dictionary"));
@@ -668,6 +670,7 @@ macro_rules! define_case_target {
                         views: views.freeze(),
                         buffers: Arc::new(buffers),
                         nulls: finalize_nulls(valid),
+                        is_ascii: false,
                     },
                     Self::Binary {
                         views,

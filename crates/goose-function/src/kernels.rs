@@ -326,6 +326,24 @@ pub(crate) fn eval_string_upper_lower_with_active(
         exn::bail!(VectorError::type_mismatch("Expected Utf8"));
     }
     let mut builder = StringViewBuilder::try_with_capacity(len)?;
+    if let Vector::Flat(FlatVector::Utf8 {
+        views,
+        buffers,
+        nulls,
+        is_ascii: true,
+    }) = vec
+    {
+        let views = views.as_slice();
+        let valid = combine_nulls(nulls.as_ref(), active);
+        for (row, &view) in views.iter().enumerate() {
+            if valid.as_ref().is_some_and(|m| !m.is_set(row)) {
+                builder.append_null();
+            } else {
+                builder.try_append_ascii_case(view.as_bytes(buffers), upper)?;
+            }
+        }
+        return Ok(Vector::Flat(builder.finish()));
+    }
     let mut scratch = String::new();
     let mut scratch_guard = EvalScratchGuard::default();
     for row in 0..len {
@@ -338,7 +356,19 @@ pub(crate) fn eval_string_upper_lower_with_active(
                 builder.append_null();
                 continue;
             }
-            Some(goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i)) => {
+            Some(goose_vector::DecodedRow::Flat(
+                FlatVector::Utf8 {
+                    views,
+                    buffers,
+                    is_ascii,
+                    ..
+                },
+                i,
+            )) => {
+                if *is_ascii {
+                    builder.try_append_ascii_case(views[i].as_bytes(buffers), upper)?;
+                    continue;
+                }
                 if builder.append_inline_ascii_case(views[i], upper) {
                     continue;
                 }
@@ -347,6 +377,10 @@ pub(crate) fn eval_string_upper_lower_with_active(
             Some(goose_vector::DecodedRow::Constant(ScalarValue::Utf8(text))) => text,
             _ => unreachable!("decoded UTF-8 row"),
         };
+        if text.is_ascii() {
+            builder.try_append_ascii_case(text.as_bytes(), upper)?;
+            continue;
+        }
         write_string_case_guarded(text, upper, &mut scratch, &mut scratch_guard)?;
         builder.try_append_str(&scratch)?;
     }
@@ -412,6 +446,37 @@ fn eval_byte_length(
         if vec.data_type() != DataType::Utf8 && !(octets && vec.data_type() == DataType::Binary) {
             return Err(expected().into());
         }
+        if let Vector::Dictionary(dict) = vec
+            && let FlatVector::Utf8 {
+                views,
+                nulls: dict_nulls,
+                is_ascii,
+                ..
+            } = dict.values.as_ref()
+            && (octets || *is_ascii)
+        {
+            let views = views.as_slice();
+            let indices = dict.indices.as_slice();
+            let outer_nulls = combine_nulls(dict.nulls.as_ref(), active);
+            let mut out = MutableBuffer::zeroed(len);
+            let mut valid = None;
+            for (row, dst) in out.iter_mut().enumerate() {
+                if outer_nulls.as_ref().is_none_or(|mask| mask.is_set(row)) {
+                    let code = indices[row] as usize;
+                    if dict_nulls.as_ref().is_none_or(|m| m.is_set(code)) {
+                        *dst = i32::try_from(views[code].len).map_err(|_| overflow())?;
+                        continue;
+                    }
+                }
+                valid
+                    .get_or_insert_with(|| MutableBitmap::new_all_set(len))
+                    .unset(row);
+            }
+            return Ok(Vector::Flat(FlatVector::Int32 {
+                values: out.freeze(),
+                nulls: valid.map(MutableBitmap::freeze),
+            }));
+        }
         let mut out = MutableBuffer::zeroed(len);
         let mut valid = None;
         for (row, dst) in out.iter_mut().enumerate() {
@@ -449,7 +514,9 @@ fn eval_byte_length(
         };
     }
     match flat {
-        FlatVector::Utf8 { views, .. } if octets => write_lengths!(views, |view| view.len),
+        FlatVector::Utf8 {
+            views, is_ascii, ..
+        } if octets || *is_ascii => write_lengths!(views, |view| view.len),
         FlatVector::Binary { views, .. } if octets => write_lengths!(views, |view| view.0.len),
         FlatVector::Utf8 { views, buffers, .. } => {
             write_lengths!(views, |view| char_count(view.as_bytes(buffers)))

@@ -322,55 +322,65 @@ impl<V: From<StringView> + Copy + Default + Send + Sync + 'static> ByteViewBuild
         }
     }
 
+    /// Ensures `current_buf` can append `bytes_len` bytes (`> StringView::INLINE_MAX`), rolling
+    /// over into `buffers` and reserving eval memory as needed, and returns `(buf_idx, offset)`.
+    fn reserve_chunk_for(&mut self, bytes_len: usize) -> exn::Result<(u32, u32), VectorError> {
+        let len = checked_vector_u32(bytes_len, "Byte view value")?;
+        let offset = checked_vector_u32(self.current_buf.len(), "Byte view chunk")?;
+        if !self.current_buf.is_empty()
+            && (offset.checked_add(len).is_none()
+                || self.current_buf.len().saturating_add(bytes_len)
+                    > self.chunk_size.max(self.current_buf.capacity()))
+        {
+            let finished = std::mem::take(&mut self.current_buf);
+            self.buffers.push(StringBuffer::from(finished));
+        }
+        let buf_idx = checked_vector_u32(self.buffers.len(), "Byte view buffer index")?;
+        let offset = checked_vector_u32(self.current_buf.len(), "Byte view chunk")?;
+        if offset.checked_add(len).is_none() {
+            exn::bail!(VectorError::overflow("Invalid out-of-line UTF-8 view"));
+        }
+        if crate::eval_memory::is_active() {
+            let prev_cap = self.current_buf.capacity();
+            let min_cap = self.current_buf.len().saturating_add(bytes_len);
+            if min_cap > prev_cap {
+                let target_cap = if prev_cap == 0 {
+                    bytes_len.max(4096.min(self.chunk_size))
+                } else {
+                    prev_cap.saturating_mul(2).min(self.chunk_size).max(min_cap)
+                };
+                let preferred_delta = target_cap.saturating_sub(prev_cap);
+                let chosen_cap =
+                    if crate::eval_memory::try_reserve_eval_bytes(preferred_delta).is_ok() {
+                        target_cap
+                    } else {
+                        let min_delta = min_cap.saturating_sub(prev_cap);
+                        crate::eval_memory::try_reserve_eval_bytes(min_delta)?;
+                        min_cap
+                    };
+                self.current_buf
+                    .try_reserve_exact(chosen_cap.saturating_sub(self.current_buf.len()))
+                    .map_err(|_| VectorError::overflow("Could not reserve byte view chunk"))?;
+            }
+        } else {
+            let allocation = if self.current_buf.capacity() < bytes_len {
+                self.chunk_size.max(bytes_len)
+            } else {
+                bytes_len
+            };
+            self.current_buf
+                .try_reserve(allocation)
+                .map_err(|_| VectorError::overflow("Could not reserve byte view chunk"))?;
+        }
+        Ok((buf_idx, offset))
+    }
+
     fn try_append_bytes(&mut self, bytes: &[u8]) -> exn::Result<(), VectorError> {
         if bytes.len() <= StringView::INLINE_MAX {
             self.views.push(StringView::new_inline(bytes).into());
         } else {
-            let len = checked_vector_u32(bytes.len(), "Byte view value")?;
-            let offset = checked_vector_u32(self.current_buf.len(), "Byte view chunk")?;
-            if !self.current_buf.is_empty()
-                && (offset.checked_add(len).is_none()
-                    || self.current_buf.len().saturating_add(bytes.len())
-                        > self.chunk_size.max(self.current_buf.capacity()))
-            {
-                let finished = std::mem::take(&mut self.current_buf);
-                self.buffers.push(StringBuffer::from(finished));
-            }
-            let buf_idx = checked_vector_u32(self.buffers.len(), "Byte view buffer index")?;
-            let offset = checked_vector_u32(self.current_buf.len(), "Byte view chunk")?;
+            let (buf_idx, offset) = self.reserve_chunk_for(bytes.len())?;
             let view = StringView::try_new_out_of_line(bytes, buf_idx, offset)?;
-            if crate::eval_memory::is_active() {
-                let prev_cap = self.current_buf.capacity();
-                let min_cap = self.current_buf.len().saturating_add(bytes.len());
-                if min_cap > prev_cap {
-                    let target_cap = if prev_cap == 0 {
-                        bytes.len().max(4096.min(self.chunk_size))
-                    } else {
-                        prev_cap.saturating_mul(2).min(self.chunk_size).max(min_cap)
-                    };
-                    let preferred_delta = target_cap.saturating_sub(prev_cap);
-                    let chosen_cap =
-                        if crate::eval_memory::try_reserve_eval_bytes(preferred_delta).is_ok() {
-                            target_cap
-                        } else {
-                            let min_delta = min_cap.saturating_sub(prev_cap);
-                            crate::eval_memory::try_reserve_eval_bytes(min_delta)?;
-                            min_cap
-                        };
-                    self.current_buf
-                        .try_reserve_exact(chosen_cap.saturating_sub(self.current_buf.len()))
-                        .map_err(|_| VectorError::overflow("Could not reserve byte view chunk"))?;
-                }
-            } else {
-                let allocation = if self.current_buf.capacity() < bytes.len() {
-                    self.chunk_size.max(bytes.len())
-                } else {
-                    bytes.len()
-                };
-                self.current_buf
-                    .try_reserve(allocation)
-                    .map_err(|_| VectorError::overflow("Could not reserve byte view chunk"))?;
-            }
             self.current_buf.extend_from_slice(bytes);
             self.views.push(view.into());
         }
@@ -431,23 +441,35 @@ impl<V: From<StringView> + Copy + Default + Send + Sync + 'static> ByteViewBuild
 }
 
 /// Arena builder for `StringView` and out-of-line string buffers.
-pub struct StringViewBuilder(ByteViewBuilder<StringView>);
+pub struct StringViewBuilder {
+    inner: ByteViewBuilder<StringView>,
+    all_ascii: bool,
+}
 
 impl StringViewBuilder {
     pub fn allocated_bytes(&self) -> usize {
-        self.0.allocated_bytes()
+        self.inner.allocated_bytes()
     }
 
     pub fn with_capacity(rows: usize) -> Self {
-        Self(ByteViewBuilder::with_capacity(rows))
+        Self {
+            inner: ByteViewBuilder::with_capacity(rows),
+            all_ascii: true,
+        }
     }
 
     pub fn try_with_capacity(rows: usize) -> exn::Result<Self, VectorError> {
-        ByteViewBuilder::try_with_capacity(rows).map(Self)
+        Ok(Self {
+            inner: ByteViewBuilder::try_with_capacity(rows)?,
+            all_ascii: true,
+        })
     }
 
     pub fn with_capacity_and_bytes(rows: usize, bytes: usize) -> Self {
-        Self(ByteViewBuilder::with_capacity_and_bytes(rows, bytes))
+        Self {
+            inner: ByteViewBuilder::with_capacity_and_bytes(rows, bytes),
+            all_ascii: true,
+        }
     }
 
     pub fn append_str(&mut self, s: &str) {
@@ -455,7 +477,81 @@ impl StringViewBuilder {
     }
 
     pub fn try_append_str(&mut self, s: &str) -> exn::Result<(), VectorError> {
-        self.0.try_append_bytes(s.as_bytes())
+        if self.all_ascii && !s.is_ascii() {
+            self.all_ascii = false;
+        }
+        self.inner.try_append_bytes(s.as_bytes())
+    }
+
+    /// Concatenates `slices` (whose combined length equals `total_len`) directly into an inline
+    /// `StringView` or directly into the active arena chunk without an intermediate scratch copy.
+    pub fn try_append_concat_slices(
+        &mut self,
+        slices: &[&str],
+        total_len: usize,
+    ) -> exn::Result<(), VectorError> {
+        debug_assert_eq!(slices.iter().map(|s| s.len()).sum::<usize>(), total_len);
+        if self.all_ascii && slices.iter().any(|s| !s.is_ascii()) {
+            self.all_ascii = false;
+        }
+        if total_len <= StringView::INLINE_MAX {
+            let mut inline = [0u8; StringView::INLINE_MAX];
+            let mut pos = 0;
+            for &s in slices {
+                let bytes = s.as_bytes();
+                inline[pos..pos + bytes.len()].copy_from_slice(bytes);
+                pos += bytes.len();
+            }
+            self.inner
+                .views
+                .push(StringView::new_inline(&inline[..total_len]));
+        } else {
+            let (buf_idx, offset) = self.inner.reserve_chunk_for(total_len)?;
+            let start = offset as usize;
+            for &s in slices {
+                self.inner.current_buf.extend_from_slice(s.as_bytes());
+            }
+            let written = &self.inner.current_buf[start..start + total_len];
+            let view = StringView::try_new_out_of_line(written, buf_idx, offset)?;
+            self.inner.views.push(view);
+        }
+        self.inner.nulls.push(true);
+        Ok(())
+    }
+
+    /// Appends ASCII `bytes` converted to upper/lower case directly into an inline view or the
+    /// active arena chunk in place, avoiding any scratch string or Unicode decoding.
+    ///
+    /// Caller must guarantee `bytes.is_ascii()`.
+    pub fn try_append_ascii_case(
+        &mut self,
+        bytes: &[u8],
+        upper: bool,
+    ) -> exn::Result<(), VectorError> {
+        debug_assert!(bytes.is_ascii());
+        if bytes.len() <= StringView::INLINE_MAX {
+            let mut view = StringView::new_inline(bytes);
+            if upper {
+                view.inline.make_ascii_uppercase();
+            } else {
+                view.inline.make_ascii_lowercase();
+            }
+            self.inner.views.push(view);
+        } else {
+            let (buf_idx, offset) = self.inner.reserve_chunk_for(bytes.len())?;
+            let start = offset as usize;
+            self.inner.current_buf.extend_from_slice(bytes);
+            let written = &mut self.inner.current_buf[start..start + bytes.len()];
+            if upper {
+                written.make_ascii_uppercase();
+            } else {
+                written.make_ascii_lowercase();
+            }
+            let view = StringView::try_new_out_of_line(written, buf_idx, offset)?;
+            self.inner.views.push(view);
+        }
+        self.inner.nulls.push(true);
+        Ok(())
     }
 
     /// Map the entire zero-padded payload in place on a copy of the view.
@@ -470,25 +566,26 @@ impl StringViewBuilder {
         } else {
             view.inline.make_ascii_lowercase();
         }
-        self.0.views.push(view);
-        self.0.nulls.push(true);
+        self.inner.views.push(view);
+        self.inner.nulls.push(true);
         true
     }
 
     pub fn append_null(&mut self) {
-        self.0.append_null();
+        self.inner.append_null();
     }
 
     pub fn truncate(&mut self, len: usize) {
-        self.0.truncate(len, |v| v);
+        self.inner.truncate(len, |v| v);
     }
 
     pub fn finish(self) -> FlatVector {
-        let (views, buffers, nulls) = self.0.finish_parts();
+        let (views, buffers, nulls) = self.inner.finish_parts();
         FlatVector::Utf8 {
             views,
             buffers,
             nulls,
+            is_ascii: self.all_ascii,
         }
     }
 }

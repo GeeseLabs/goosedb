@@ -328,6 +328,7 @@ fn bare_column_probe_succeeds_with_zero_pool_headroom() {
                 .collect(),
         ),
         nulls: None,
+        is_ascii: true,
     });
     {
         let _scope = pool.enter_eval_memory_scope();

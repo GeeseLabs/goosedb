@@ -496,6 +496,9 @@ fn parse_plain_bytes_header(body: &[u8], num_rows: usize) -> Result<(usize, u8, 
 /// Validates UTF-8 (once on the whole buffer via SWAR `is_ascii()` / `from_utf8` when non-null)
 /// and builds `V` (`StringView` or `BinaryView`) directly pointing at `slab_base + pos` without
 /// per-row or secondary buffer copies. Returns `(views, data_start, used_out_of_line_slab)`.
+type DecodedPlainBytes<V> = (AlignedBuffer<V>, usize, bool, bool);
+type DecodedSelectedBytes<V> = (AlignedBuffer<V>, Arc<Vec<StringBuffer>>, bool);
+
 fn build_plain_byte_views<V: Copy + Default + From<StringView> + Send + Sync + 'static>(
     body: &[u8],
     slab_base: usize,
@@ -503,7 +506,7 @@ fn build_plain_byte_views<V: Copy + Default + From<StringView> + Send + Sync + '
     nulls: Option<&Bitmap>,
     is_utf8: bool,
     tmp: &mut Vec<u64>,
-) -> Result<(AlignedBuffer<V>, usize, bool), IoError> {
+) -> Result<DecodedPlainBytes<V>, IoError> {
     let (min_l, bw, data_start) = parse_plain_bytes_header(body, num_rows)?;
     let data = &body[data_start..];
     // UTF-8 validation mode:
@@ -634,7 +637,12 @@ fn build_plain_byte_views<V: Copy + Default + From<StringView> + Send + Sync + '
             }
         }
     }
-    Ok((views.freeze(), data_start, used_slab))
+    Ok((
+        views.freeze(),
+        data_start,
+        used_slab,
+        is_utf8 && utf8_mode == 0,
+    ))
 }
 
 pub(super) fn decode_plain_bytes_to_vector(
@@ -654,15 +662,16 @@ pub(super) fn decode_plain_bytes_to_vector(
         }
     };
     if is_utf8 {
-        let (views, data_start, used_slab) =
+        let (views, data_start, used_slab, is_ascii) =
             build_plain_byte_views::<StringView>(body, 0, num_rows, nulls.as_ref(), true, tmp)?;
         Ok(Vector::Flat(FlatVector::Utf8 {
             views,
             buffers: buffers_for(used_slab, data_start),
             nulls,
+            is_ascii,
         }))
     } else {
-        let (views, data_start, used_slab) =
+        let (views, data_start, used_slab, _) =
             build_plain_byte_views::<BinaryView>(body, 0, num_rows, nulls.as_ref(), false, tmp)?;
         Ok(Vector::Flat(FlatVector::Binary {
             views,
@@ -698,7 +707,7 @@ pub fn decode_plain_bytes_owned(
     let (_, _, data_start) = parse_plain_bytes_header(body, num_rows)?;
     let slab_base = body_start + data_start;
     if is_utf8 {
-        let (views, _, used_slab) = build_plain_byte_views::<StringView>(
+        let (views, _, used_slab, is_ascii) = build_plain_byte_views::<StringView>(
             body,
             slab_base,
             num_rows,
@@ -715,9 +724,10 @@ pub fn decode_plain_bytes_owned(
             views,
             buffers,
             nulls,
+            is_ascii,
         }))
     } else {
-        let (views, _, used_slab) = build_plain_byte_views::<BinaryView>(
+        let (views, _, used_slab, _) = build_plain_byte_views::<BinaryView>(
             body,
             slab_base,
             num_rows,
@@ -745,7 +755,7 @@ fn build_plain_byte_views_selected<V: Copy + Default + From<StringView> + Send +
     active_rows: &[u32],
     is_utf8: bool,
     tmp: &mut Vec<u64>,
-) -> Result<(AlignedBuffer<V>, Arc<Vec<StringBuffer>>), IoError> {
+) -> Result<DecodedSelectedBytes<V>, IoError> {
     let (min_l, bw, data_start) = parse_plain_bytes_header(body, num_rows)?;
     let data = &body[data_start..];
     let whole_ascii = !is_utf8 || data.is_ascii();
@@ -814,7 +824,7 @@ fn build_plain_byte_views_selected<V: Copy + Default + From<StringView> + Send +
     } else {
         Arc::new(vec![StringBuffer::Owned(Arc::new(slab))])
     };
-    Ok((views.freeze(), buffers))
+    Ok((views.freeze(), buffers, is_utf8 && whole_ascii))
 }
 
 /// Selective decoder for `PageEncoding::Plain` Utf8/Binary pages: skips UTF-8 validation and
@@ -828,7 +838,7 @@ pub(super) fn decode_plain_bytes_selected_to_vector(
     tmp: &mut Vec<u64>,
 ) -> Result<Vector, IoError> {
     if is_utf8 {
-        let (views, buffers) = build_plain_byte_views_selected::<StringView>(
+        let (views, buffers, is_ascii) = build_plain_byte_views_selected::<StringView>(
             body,
             num_rows,
             nulls.as_ref(),
@@ -840,9 +850,10 @@ pub(super) fn decode_plain_bytes_selected_to_vector(
             views,
             buffers,
             nulls,
+            is_ascii,
         }))
     } else {
-        let (views, buffers) = build_plain_byte_views_selected::<BinaryView>(
+        let (views, buffers, _) = build_plain_byte_views_selected::<BinaryView>(
             body,
             num_rows,
             nulls.as_ref(),

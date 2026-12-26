@@ -538,6 +538,7 @@ pub(super) fn gather_stored_key_col(
                     views: out.freeze(),
                     buffers,
                     nulls: out_nulls,
+                    is_ascii: false,
                 })
             }
         }
