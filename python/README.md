@@ -143,6 +143,11 @@ Exports (`dir(pygoose) == sorted(pygoose.__all__)`): `Database`, `Flock`, `Goose
 | `QueryResult` | `.schema` (`SchemaField(name, format, nullable, metadata)`), `.columns`, `repr()`, `.format_table()`, `.show()`, `._repr_html_()`, `.__arrow_c_stream__()`, `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.fetchone()`, `.fetchmany()`, `.fetchall()`, `.to_pylist()`, `.to_pydict()` |
 | `GooseError` | `DatabaseError` / `RuntimeError` subclass raised on engine, stream, closed-handle, HTTP (`status`, `code`, `retryable`), or library errors |
 
+Closing an embedded session cancels its most recent query, including a result still
+being streamed. Consume that result before leaving the session context. Earlier
+streams and independent sessions keep their own query handles. A one-shot
+`pygoose.sql()` result remains readable after the call returns.
+
 ## Testing & License
 
 ```sh
