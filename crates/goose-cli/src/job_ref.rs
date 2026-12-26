@@ -406,13 +406,7 @@ impl ResultCache {
         .map_err(CliError::from_io)
         .and_then(|_| {
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&staged, fs::Permissions::from_mode(0o600))
-                    .map_err(CliError::from_output)?;
-            }
-            fs::File::open(&staged)
-                .and_then(|f| f.sync_all())
+            crate::platform::set_private_result_permissions(&staged)
                 .map_err(CliError::from_output)?;
             fs::rename(&staged, &dest).map_err(CliError::from_output)?;
             Ok(())

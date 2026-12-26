@@ -228,16 +228,22 @@ fn result_cache_publishes_atomically_and_evicts_least_recently_used() {
     let mut scoped = job("job_1", None, None);
     scoped.state_id = Some("state-a".into());
     assert_eq!(cache.get(&scoped).as_deref(), Some(first.as_path()));
-    std::thread::sleep(std::time::Duration::from_millis(20));
     let second = cache.put("state-a", "job_2", &schema, &batches).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    // Give the entries a known order independent of filesystem timestamp resolution.
+    for (path, secs) in [(&first, 1_000_000_000), (&second, 1_000_000_010)] {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
     // Reading job_1 makes job_2 the eviction candidate.
     let unscoped = RecentJob {
         job_id: "job_1".into(),
         ..Default::default()
     };
     assert!(cache.get(&unscoped).is_some());
-    std::thread::sleep(std::time::Duration::from_millis(20));
     let third = cache.put("coord-b", "job_3", &schema, &batches).unwrap();
     assert!(first.is_file() && third.is_file());
     assert!(!second.exists());

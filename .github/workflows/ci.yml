@@ -361,7 +361,7 @@ jobs:
           & "$env:RUNNER_TEMP\venv\Scripts\python.exe" -c "import pygoose; assert pygoose.sql('SELECT 42 AS answer').fetchall() == [(42,)], 'unexpected result'; print('pygoose ok:', pygoose.version())"
       - name: Unit tests on Windows MSVC
         shell: pwsh
-        run: cargo x test --layer unit
+        run: cargo x test --layer unit --no-fail-fast
 
   clients:
     needs: changes

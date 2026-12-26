@@ -506,7 +506,7 @@ impl LocalFsCasStore {
         } else {
             return Ok(ConditionalWrite::PreconditionFailed);
         };
-        File::open(parent)?.sync_all()?;
+        crate::local_io::sync_parent_dir(&path)?;
         Ok(ConditionalWrite::Written { etag: tag })
     }
 }

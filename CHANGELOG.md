@@ -112,6 +112,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### CLI, Profiling, Security & Web Console
 
+- On Windows, the CLI can publish cached job results and drilldown files without trying to flush a read-only handle.
 - `goose serve` handles SIGTERM gracefully even when it arrives immediately after the server announces its listening address.
 - `.read` reports SQL errors and continues with the next statement in the file.
 

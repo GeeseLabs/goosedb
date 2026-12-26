@@ -2164,7 +2164,6 @@ const TEST_WALL_CLOCK_SLEEP_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-cli/tests/it/flock_ops_cli.rs", 2),
     ("crates/goose-cli/tests/it/idle_exit_cli.rs", 1),
     ("crates/goose-cli/tests/it/job_workflow.rs", 6),
-    ("crates/goose-cli/tests/unit/job_ref.rs", 3),
     ("crates/goose-cli/tests/workspace_reload_cli.rs", 2),
     ("crates/goose-control/tests/it/authn_authz_e2e.rs", 1),
     ("crates/goose-control/tests/it/common/mock_s3.rs", 1),

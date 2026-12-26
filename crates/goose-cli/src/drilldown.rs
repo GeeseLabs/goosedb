@@ -286,11 +286,7 @@ pub(crate) fn save(dir: &Path, result: &QueryOutput) -> io::Result<()> {
     )
     .map_err(|_| io::Error::other("Cannot write scratch result"))?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
-    }
-    fs::File::open(&file)?.sync_all()?;
+    crate::platform::set_private_result_permissions(&file)?;
     fs::hard_link(&file, dest)?;
     Ok(())
 }
