@@ -33,6 +33,8 @@ _borrowed = {}
 
 
 def _release_borrowed(ptr):
+    if not ptr:
+        return
     node = ptr.contents
     node.release = type(node.release)()
     _borrowed.pop(node.private_data, None)
@@ -67,13 +69,19 @@ class ArrayReader(Reader):
         return self.result().__arrow_c_stream__()
 
     def get_schema(self, out):
+        if self.schema_capsule is None or self.schema_ptr is None or not self.schema_ptr.contents.release:
+            raise GooseError("Arrow array reader was already closed")
         field = _borrow_node(self.schema_ptr, self.schema_capsule, None if self.struct else b"value")
         node = field if self.struct else _export(ArrowSchema(format=b"+s"), [field])
         _copy_out(out, node)
 
     def next_batch(self, out):
+        if self.array_capsule is None or self.array_ptr is None:
+            raise GooseError("Arrow array reader was already closed")
         if self.sent:
             return
+        if not self.array_ptr.contents.release:
+            raise GooseError("Arrow array reader was already closed")
         self.sent = True
         field = _borrow_node(self.array_ptr, self.array_capsule)
         node = field if self.struct else _export(
@@ -81,6 +89,8 @@ class ArrayReader(Reader):
         _copy_out(out, node)
 
     def close(self):
+        self.sent = True
+        self.schema_ptr = self.array_ptr = None
         self.schema_capsule = self.array_capsule = None
 
     interrupt = close
@@ -168,6 +178,8 @@ class TableBinding:
             while True:
                 batch = ArrowArray()
                 if ptr.contents.get_next(ptr, C.byref(batch)):
+                    if batch.release:
+                        batch.release(C.byref(batch))
                     raise _stream_error(ptr.contents, "Could not read bound table batch")
                 if not batch.release:
                     break
@@ -180,7 +192,8 @@ class TableBinding:
             self.close()
             raise
         finally:
-            ptr.contents.release(ptr)
+            if ptr.contents.release:
+                ptr.contents.release(ptr)
 
     def close(self):
         for node in self.batches:

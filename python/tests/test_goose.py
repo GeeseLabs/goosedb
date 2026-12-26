@@ -956,3 +956,209 @@ class DatabaseTest(unittest.TestCase):
             self.assertIn("unconsumed", repr(result))
             actual = pl.DataFrame(result)
             self.assertEqual(actual.to_dict(as_series=False), {"k": [1, 2, 3], "doubled": [40, None, 20]})
+
+    def test_arrow_stream_and_reader_lifecycle_and_callback_errors(self):
+        from collections import deque
+        import errno
+        from pygoose import _frames, _ipc
+
+        capsule_new = _stream._capsule_new
+
+        def make_array_owner():
+            released = {"schema": 0, "array": 0}
+            schema = _ffi.ArrowSchema(format=b"l", name=b"v")
+            bufs = (C.c_void_p * 2)(None, None)
+            array = _ffi.ArrowArray(length=0, null_count=0, offset=0, n_buffers=2, buffers=bufs)
+
+            @_ipc._callback(_ffi.ArrowSchema, "release")
+            def release_schema(ptr):
+                ptr.contents.release = _ipc._callback(_ffi.ArrowSchema, "release")()
+                released["schema"] += 1
+
+            @_ipc._callback(_ffi.ArrowArray, "release")
+            def release_array(ptr):
+                ptr.contents.release = _ipc._callback(_ffi.ArrowArray, "release")()
+                released["array"] += 1
+
+            schema.release = release_schema
+            array.release = release_array
+
+            @C.CFUNCTYPE(None, C.c_void_p)
+            def schema_destructor(cap, s=schema, byref=C.byref):
+                if s.release:
+                    s.release(byref(s))
+
+            @C.CFUNCTYPE(None, C.c_void_p)
+            def array_destructor(cap, a=array, byref=C.byref):
+                if a.release:
+                    a.release(byref(a))
+
+            keep = (schema, array, bufs, release_schema, release_array, schema_destructor, array_destructor)
+            schema_cap = capsule_new(C.addressof(schema), b"arrow_schema", schema_destructor)
+            array_cap = capsule_new(C.addressof(array), b"arrow_array", array_destructor)
+
+            class Obj:
+                def __arrow_c_array__(self):
+                    return schema_cap, array_cap
+
+            return Obj(), keep, released
+
+        # 1. Closed ArrayReader rejects get_schema and next_batch cleanly without UAF.
+        obj, keep, released = make_array_owner()
+        reader = _frames.ArrayReader(obj)
+        del obj
+        reader.close()
+        gc.collect()
+        self.assertEqual(released, {"schema": 1, "array": 1})
+        self.assertIsNone(reader.schema_ptr)
+        self.assertIsNone(reader.array_ptr)
+        self.assertTrue(reader.sent)
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            reader.get_schema(C.byref(_ffi.ArrowSchema()))
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            reader.next_batch(C.byref(_ffi.ArrowArray()))
+
+        # Normal ArrayReader stream lifecycle, then callback after release returns non-zero EINVAL.
+        obj2, keep2, released2 = make_array_owner()
+        stream = _frames.ArrayReader(obj2).stream()
+        del obj2
+        out_schema = _ffi.ArrowSchema()
+        self.assertEqual(stream.get_schema(C.byref(stream), C.byref(out_schema)), 0)
+        self.assertTrue(bool(out_schema.release))
+        out_schema.release(C.byref(out_schema))
+        out_batch = _ffi.ArrowArray()
+        self.assertEqual(stream.get_next(C.byref(stream), C.byref(out_batch)), 0)
+        self.assertTrue(bool(out_batch.release))
+        out_batch.release(C.byref(out_batch))
+        eof_batch = _ffi.ArrowArray()
+        self.assertEqual(stream.get_next(C.byref(stream), C.byref(eof_batch)), 0)
+        self.assertFalse(bool(eof_batch.release))
+        stream.release(C.byref(stream))
+        gc.collect()
+        self.assertEqual(released2, {"schema": 1, "array": 1})
+
+        # Calling stream callbacks after release (missing from _owners) must not escape KeyError or return 0.
+        stale_schema = _ffi.ArrowSchema(format=b"l")
+        stale_batch = _ffi.ArrowArray(length=7)
+        self.assertEqual(_ipc._get_schema(C.byref(stream), C.byref(stale_schema)), errno.EINVAL)
+        self.assertIsNone(stale_schema.format)
+        self.assertFalse(bool(stale_schema.release))
+        self.assertEqual(_ipc._get_next(C.byref(stream), C.byref(stale_batch)), errno.EINVAL)
+        self.assertEqual(stale_batch.length, 0)
+        self.assertFalse(bool(stale_batch.release))
+        self.assertIsNone(_ipc._last_error(C.byref(stream)))
+        self.assertIsNone(stream.get_last_error(C.byref(stream)))
+
+        # 2. PrefixedReader handles NULL batch.release in close() and rejects closed/released source.
+        calls = {"schema": 0, "next": 0, "release": 0, "batch_release": 0}
+
+        @_ipc._callback(_ffi.ArrowArrayStream, "get_schema")
+        def src_schema(ptr, out):
+            calls["schema"] += 1
+            return 0
+
+        @_ipc._callback(_ffi.ArrowArrayStream, "get_next")
+        def src_next(ptr, out):
+            calls["next"] += 1
+            return 0
+
+        @_ipc._callback(_ffi.ArrowArrayStream, "release")
+        def src_release(ptr):
+            calls["release"] += 1
+            ptr.contents.release = _ipc._callback(_ffi.ArrowArrayStream, "release")()
+
+        @_ipc._callback(_ffi.ArrowArray, "release")
+        def batch_rel(ptr):
+            calls["batch_release"] += 1
+            ptr.contents.release = _ipc._callback(_ffi.ArrowArray, "release")()
+
+        src_stream = _ffi.ArrowArrayStream(get_schema=src_schema, get_next=src_next, release=src_release)
+        live_batch = _ffi.ArrowArray(length=1, release=batch_rel)
+        empty_batch = _ffi.ArrowArray(length=0)  # release is NULL
+        prefixed = _ipc.PrefixedReader(src_stream, deque([empty_batch, live_batch]))
+        prefixed.close()
+        prefixed.close()
+        self.assertEqual(calls["batch_release"], 1)
+        self.assertEqual(calls["release"], 1)
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            prefixed.get_schema(C.byref(_ffi.ArrowSchema()))
+        with self.assertRaisesRegex(goose.GooseError, "closed"):
+            prefixed.next_batch(C.byref(_ffi.ArrowArray()))
+        self.assertEqual((calls["schema"], calls["next"]), (0, 0))
+
+        # 3. TableBinding.__init__ handles a stream whose release callback clears itself before finally.
+        @_ipc._callback(_ffi.ArrowSchema, "release")
+        def tb_schema_release(ptr):
+            ptr.contents.release = _ipc._callback(_ffi.ArrowSchema, "release")()
+
+        @_ipc._callback(_ffi.ArrowArrayStream, "get_schema")
+        def tb_get_schema(ptr, out):
+            out.contents.format = b"+s"
+            out.contents.release = tb_schema_release
+            return 0
+
+        @_ipc._callback(_ffi.ArrowArrayStream, "get_next")
+        def tb_get_next_self_release(ptr, out):
+            ptr.contents.release = _ipc._callback(_ffi.ArrowArrayStream, "release")()
+            return 0
+
+        @_ipc._callback(_ffi.ArrowArrayStream, "release")
+        def tb_noop_release(ptr):
+            ptr.contents.release = _ipc._callback(_ffi.ArrowArrayStream, "release")()
+
+        self_releasing = _ffi.ArrowArrayStream(
+            get_schema=tb_get_schema,
+            get_next=tb_get_next_self_release,
+            release=tb_noop_release,
+        )
+        tb_cap = capsule_new(C.addressof(self_releasing), b"arrow_array_stream", None)
+
+        class SelfReleasingProducer:
+            def __arrow_c_stream__(self):
+                return tb_cap
+
+        binding = _frames.TableBinding(SelfReleasingProducer(), remaining=None)
+        binding.close()
+        self.assertEqual(binding.batches, [])
+
+        # 4. BaseException (KeyboardInterrupt / SystemExit) in _get_schema and _get_next must zero out and return non-zero.
+        class FailingReader(_ipc.Reader):
+            def __init__(self, exc):
+                self.exc = exc
+                self.interrupted = False
+                self.closed = False
+                self.message = C.create_string_buffer(b"initial")
+
+            def get_schema(self, out):
+                out.contents.format = b"+s"
+                raise self.exc
+
+            def next_batch(self, out):
+                out.contents.length = 42
+                raise self.exc
+
+            def interrupt(self):
+                self.interrupted = True
+
+            def close(self):
+                self.closed = True
+
+        for exc, expect_interrupt in ((KeyboardInterrupt("ctrl-c"), True), (SystemExit(2), False)):
+            failing = FailingReader(exc)
+            f_stream = failing.stream()
+            out_s = _ffi.ArrowSchema(format=b"i")
+            rc_s = f_stream.get_schema(C.byref(f_stream), C.byref(out_s))
+            self.assertEqual(rc_s, errno.EIO)
+            self.assertIsNone(out_s.format)
+            self.assertFalse(bool(out_s.release))
+            self.assertEqual(failing.interrupted, expect_interrupt)
+            self.assertTrue(failing.closed)
+
+            out_a = _ffi.ArrowArray(length=99)
+            rc_a = f_stream.get_next(C.byref(f_stream), C.byref(out_a))
+            self.assertEqual(rc_a, errno.EIO)
+            self.assertEqual(out_a.length, 0)
+            self.assertFalse(bool(out_a.release))
+            f_stream.release(C.byref(f_stream))
+
+        del keep, keep2

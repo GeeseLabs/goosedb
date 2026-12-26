@@ -57,6 +57,30 @@ fn hash_opt_i64(h: &mut blake3::Hasher, value: Option<i64>) {
     }
 }
 
+fn hash_opt_u64(h: &mut blake3::Hasher, value: Option<u64>) {
+    match value {
+        Some(v) => {
+            h.update(&[1]);
+            h.update(&v.to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+}
+
+fn hash_opt_digest(h: &mut blake3::Hasher, value: Option<[u8; 32]>) {
+    match value {
+        Some(digest) => {
+            h.update(&[1]);
+            h.update(&digest);
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+}
+
 pub(super) fn hash_stamp(h: &mut blake3::Hasher, stamp: &FileStamp) {
     hash_str(h, &stamp.0);
     h.update(&stamp.1.to_le_bytes());
@@ -161,6 +185,16 @@ impl<'a> PlanNormalizer<'a> {
         })
     }
 
+    fn normalize_qualifier(&mut self, qualifier: &mut Option<String>) {
+        if let Some(raw) = qualifier
+            .as_deref()
+            .and_then(|q| q.strip_prefix("\u{1}recursive:"))
+            .and_then(|id| id.parse::<u64>().ok())
+        {
+            *qualifier = Some(format!("\u{1}recursive:{}", self.map_cte(raw)));
+        }
+    }
+
     fn normalize_schema(&mut self, schema: &mut Schema) {
         let fields = schema
             .fields()
@@ -168,6 +202,7 @@ impl<'a> PlanNormalizer<'a> {
             .map(|f| {
                 let mut cloned = f.clone();
                 cloned.id = self.map_col(cloned.id);
+                self.normalize_qualifier(&mut cloned.qualifier);
                 cloned
             })
             .collect();
@@ -185,8 +220,9 @@ impl<'a> PlanNormalizer<'a> {
 
     fn normalize_expr(&mut self, expr: &mut Expr) {
         match expr {
-            Expr::OuterColumn { id, .. } | Expr::Column { id, .. } => {
+            Expr::OuterColumn { id, qualifier, .. } | Expr::Column { id, qualifier, .. } => {
                 *id = self.map_col(*id);
+                self.normalize_qualifier(qualifier);
             }
             Expr::Literal(value) => self.hash_literal(value),
             Expr::ScalarSubquery(sub) | Expr::Exists { subquery: sub, .. } => {
@@ -375,6 +411,7 @@ impl<'a> PlanNormalizer<'a> {
                 }
                 for f in fields {
                     f.id = self.map_col(f.id);
+                    self.normalize_qualifier(&mut f.qualifier);
                 }
             }
             LogicalPlan::WithCtes { ctes, body } => {
@@ -513,7 +550,7 @@ impl CacheProbe {
         for role in &self.principal_roles {
             hash_str(&mut hasher, role);
         }
-        hash_opt_str(&mut hasher, self.caller_debug.as_deref());
+        hash_opt_digest(&mut hasher, self.caller_fingerprint);
         hash_location_policy(&mut hasher, &self.location_policy);
         hash_access_policy(&mut hasher, self.access_policy.as_deref());
         // 2. Current catalog / schema & session execution context
@@ -521,6 +558,8 @@ impl CacheProbe {
         hash_opt_str(&mut hasher, self.namespace.as_deref());
         hash_opt_str(&mut hasher, self.workspace_digest.as_deref());
         hash_str(&mut hasher, &self.stage_execution_mode);
+        hasher.update(&self.max_recursion_iterations.to_le_bytes());
+        hash_opt_u64(&mut hasher, self.memory_limit_bytes.map(|n| n as u64));
         // 3. Normalized output schema & alpha-normalized logical plan fingerprint
         hash_schema_semantic(&mut hasher, &self.out_schema);
         let mut normalized_plan = self.plan;

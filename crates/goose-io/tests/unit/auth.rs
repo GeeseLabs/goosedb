@@ -126,3 +126,16 @@ fn invalid_static_credentials_and_policy_are_rejected_without_echo() {
     };
     assert!(JwtVerifier::hmac(invalid, &[0; 32]).is_err());
 }
+
+#[test]
+fn caller_identity_fingerprint_distinguishes_tokens_and_keeps_debug_redacted() {
+    let a = goose_io::test_utils::auth::caller_identity("ann", "jwt-token-a", 4_000_000_000);
+    let a_same = goose_io::test_utils::auth::caller_identity("ann", "jwt-token-a", 4_000_000_000);
+    let b = goose_io::test_utils::auth::caller_identity("ann", "jwt-token-b", 4_000_000_000);
+    let a_exp = goose_io::test_utils::auth::caller_identity("ann", "jwt-token-a", 4_000_000_060);
+
+    assert_eq!(format!("{a:?}"), "CallerIdentity([redacted])");
+    assert_eq!(a.cache_fingerprint(), a_same.cache_fingerprint());
+    assert_ne!(a.cache_fingerprint(), b.cache_fingerprint());
+    assert_ne!(a.cache_fingerprint(), a_exp.cache_fingerprint());
+}
