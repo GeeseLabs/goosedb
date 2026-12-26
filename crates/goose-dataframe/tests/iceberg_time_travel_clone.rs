@@ -25,6 +25,11 @@ use goose_io::credentials::StorageCredentials;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 
+fn table_root() -> tempfile::TempDir {
+    // Confined roots are compared with resolved paths. On macOS, /var aliases /private/var.
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
 fn collect_rows(ctx: &mut SessionContext, sql: &str) -> Vec<Vec<ScalarValue>> {
     let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(sql).unwrap() else {
         panic!("expected rows from {sql}");
@@ -98,7 +103,7 @@ fn attach_refs_and_separate_timestamps(
 
 #[test]
 fn sql_time_travel_at_syntax_branch_tag_and_zero_copy_clone() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = table_root();
     let src_dir = tmp.path().join("src_tbl");
     let clone_cur_dir = tmp.path().join("clone_cur");
     let clone_branch_dir = tmp.path().join("clone_branch");
@@ -324,7 +329,7 @@ fn sql_time_travel_at_syntax_branch_tag_and_zero_copy_clone() {
 
 #[test]
 fn sql_clone_and_time_travel_reject_invalid_forms_and_guardrails() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = table_root();
     let src_dir = tmp.path().join("src_tbl");
     let dst_dir = tmp.path().join("dst_tbl");
 
