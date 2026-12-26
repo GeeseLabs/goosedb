@@ -13,13 +13,24 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::pin::Pin;
+use std::task::Context;
+use std::task::Poll;
 use std::time::Duration;
 
+use aws_lc_rs::digest;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use reqwest::Method;
 use reqwest::Url;
+use reqwest::header::CONNECTION;
 use reqwest::header::HeaderName;
 use reqwest::header::HeaderValue;
+use reqwest::header::UPGRADE;
 use serde::Serialize;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
+use tokio::io::ReadBuf;
 
 use crate::IoError;
 use crate::object_store::before_deadline;
@@ -248,4 +259,141 @@ pub(crate) fn validate_http_url(url: &str) -> exn::Result<Url, IoError> {
         )));
     }
     crate::HttpUrlPolicy::default().validate_http_url(parsed.as_str())
+}
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// Upgraded HTTP/1.1 byte stream returned by [`upgrade_websocket_transport`].
+///
+/// Wrapping `reqwest::Upgraded` keeps `reqwest` out of downstream crate APIs.
+pub struct UpgradedStream(reqwest::Upgraded);
+
+impl AsyncRead for UpgradedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for UpgradedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Computes the RFC 6455 `Sec-WebSocket-Accept` response header for a client key.
+pub fn websocket_accept_key(client_key: &str) -> String {
+    let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(client_key.trim().as_bytes());
+    ctx.update(WS_GUID.as_bytes());
+    BASE64.encode(ctx.finish().as_ref())
+}
+
+/// Generates a random 4-byte RFC 6455 client masking key.
+pub fn random_websocket_mask() -> exn::Result<[u8; 4], IoError> {
+    let mut mask = [0u8; 4];
+    aws_lc_rs::rand::fill(&mut mask)
+        .map_err(|_| IoError::transport("Failed to generate WebSocket frame mask"))?;
+    Ok(mask)
+}
+
+fn random_websocket_key() -> exn::Result<String, IoError> {
+    let mut raw = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut raw)
+        .map_err(|_| IoError::transport("Failed to generate WebSocket handshake key"))?;
+    Ok(BASE64.encode(raw))
+}
+
+/// Performs an HTTP/HTTPS `101 Switching Protocols` RFC 6455 WebSocket upgrade using `reqwest`
+/// (rustls, HTTP/1.1) and returns the raw upgraded byte stream.
+pub async fn upgrade_websocket_transport(
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    connect_timeout: Duration,
+) -> exn::Result<UpgradedStream, IoError> {
+    let http_url = if let Some(rest) = url.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = url.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        url.to_owned()
+    };
+    let key = random_websocket_key()?;
+    let expected_accept = websocket_accept_key(&key);
+
+    let client = crate::build_http_client(|| {
+        reqwest::Client::builder()
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .connect_timeout(connect_timeout)
+            .timeout(connect_timeout)
+    })
+    .map_err(|e| IoError::transport(format!("WebSocket HTTP client error: {e}")))?;
+
+    let mut req = client
+        .get(&http_url)
+        .header(CONNECTION, "Upgrade")
+        .header(UPGRADE, "websocket")
+        .header("Sec-WebSocket-Key", &key)
+        .header("Sec-WebSocket-Version", "13");
+    for (name, value) in extra_headers {
+        let header_name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| IoError::invalid_sql(format!("Invalid WebSocket header name: {e}")))?;
+        let header_val = HeaderValue::from_str(value)
+            .map_err(|e| IoError::invalid_sql(format!("Invalid WebSocket header value: {e}")))?;
+        req = req.header(header_name, header_val);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| IoError::transport(format!("WebSocket handshake failed: {e}")))?;
+    if resp.status().as_u16() != 101 {
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let detail = body.trim();
+        let msg = if detail.is_empty() {
+            format!("WebSocket upgrade rejected with HTTP {status}")
+        } else {
+            format!("WebSocket upgrade rejected with HTTP {status}: {detail}")
+        };
+        if status == 401 {
+            exn::bail!(IoError::auth_required(msg));
+        }
+        if status == 403 {
+            exn::bail!(IoError::access_denied(msg));
+        }
+        exn::bail!(IoError::transport(msg));
+    }
+    let accept = resp
+        .headers()
+        .get("sec-websocket-accept")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    if accept != Some(expected_accept.as_str()) {
+        exn::bail!(IoError::transport(
+            "WebSocket server returned invalid Sec-WebSocket-Accept header"
+        ));
+    }
+    let upgraded = resp
+        .upgrade()
+        .await
+        .map_err(|e| IoError::transport(format!("WebSocket connection upgrade failed: {e}")))?;
+    Ok(UpgradedStream(upgraded))
 }

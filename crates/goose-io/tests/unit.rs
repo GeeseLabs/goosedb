@@ -57,7 +57,6 @@ mod unit {
     mod uring;
     mod windows_file;
     mod workspace;
-    mod ws;
 }
 
 pub(crate) fn replace_with_matching_times(path: &std::path::Path, replacement: &std::path::Path) {

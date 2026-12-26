@@ -16,16 +16,15 @@
 //! TPC-H dataset fixtures for verifying SQL and execution parity, and single-seed
 //! deterministic simulation scenarios (`goose-dst`).
 
-pub mod comparison;
 pub mod data_gen;
 pub mod dst;
 pub mod error;
 pub mod fault;
 pub mod fixtures;
+#[cfg(feature = "fuzz")]
 pub mod fuzz;
 pub mod oracle;
 pub mod slt;
-pub mod sql_fixture;
 
 pub use comparison::Comparison;
 pub use comparison::ResultPolicy;
@@ -34,10 +33,15 @@ pub use data_gen::lineitem_schema;
 pub use data_gen::register_tpch_memory;
 pub use data_gen::write_tpch_parquet_and_iceberg;
 pub use error::TestUtilError;
+#[cfg(feature = "test-utils")]
 pub use fault::FailAfterNBytes;
 pub use fault::TruncatingReader;
+#[cfg(feature = "test-utils")]
 pub use fault::tight_memory_pool;
 pub use fixtures::TestDir;
+#[cfg(feature = "test-utils")]
+pub use goose_dataframe::sql_fixture;
+pub use goose_test_kit::comparison;
 pub use oracle::eval_oracle;
 pub use oracle::eval_oracle_expr;
 pub use slt::run_slt_str;

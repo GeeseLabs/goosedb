@@ -15,13 +15,18 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+#[cfg(feature = "workspace-schema")]
 use schemars::Schema;
+#[cfg(feature = "workspace-schema")]
 use schemars::SchemaGenerator;
+#[cfg(feature = "workspace-schema")]
 use schemars::json_schema;
 use serde_json::Value;
 use serde_json::json;
 
+#[cfg(feature = "workspace-schema")]
 use super::SampleDataset;
+#[cfg(feature = "workspace-schema")]
 use super::TableFormatSpec;
 use super::WorkspaceSpec;
 
@@ -140,24 +145,29 @@ pub fn diff(old: &WorkspaceSpec, new: &WorkspaceSpec) -> WorkspaceDiff {
     WorkspaceDiff { changes }
 }
 
+#[cfg(feature = "workspace-schema")]
 pub(super) fn dataset_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type":"string","enum":SampleDataset::ALL})
 }
 
+#[cfg(feature = "workspace-schema")]
 pub(super) fn format_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf":[generator.subschema_for::<TableFormatSpec>(),{"enum":["auto","parquet","csv","tsv","jsonl","avro","iceberg","goose"]}]})
 }
 
+#[cfg(feature = "workspace-schema")]
 pub(super) fn byte_size_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf":[{"type":"integer","minimum":1,"maximum":u64::MAX},{"type":"string","pattern":r"^\s*[0-9]+(?:\.[0-9]+)?\s*(?:[bB]|[kKmMgGtTpPeE](?:[iI]?[bB])?)?\s*$"},{"type":"null"}]})
 }
 
+#[cfg(feature = "workspace-schema")]
 pub(super) fn duration_ms_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf":[{"type":"string","pattern":r"^\s*[0-9]+\s*(?:[mM][sS]|[mM][sS][eE][cC][sS]?|[sS]|[sS][eE][cC][sS]?|[mM]|[mM][iI][nN][sS]?|[hH]|[hH][rR][sS]?|[dD]|[dD][aA][yY][sS]?)\s*$"},{"type":"null"}]})
 }
 
 /// Derive the editor schema from the wire types. Profile entries use the same
 /// properties with no required fields because the base supplies missing fields.
+#[cfg(feature = "workspace-schema")]
 pub fn json_schema() -> Value {
     let mut schema = schemars::schema_for!(WorkspaceSpec).to_value();
     let defs = &mut schema["$defs"];

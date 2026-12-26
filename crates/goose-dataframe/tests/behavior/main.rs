@@ -24,4 +24,4 @@ mod real_stats_plans;
 #[path = "../common/rows.rs"]
 mod rows;
 mod scan_filter_elision;
-pub use goose_test_utils::sql_fixture;
+pub use goose_dataframe::sql_fixture;

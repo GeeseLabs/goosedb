@@ -29,7 +29,6 @@ use std::fmt;
 use std::path::PathBuf;
 
 use goose_sample::SampleDataset;
-use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -47,18 +46,20 @@ pub use self::tooling::Change;
 pub use self::tooling::ChangeKind;
 pub use self::tooling::WorkspaceDiff;
 pub use self::tooling::diff;
+#[cfg(feature = "workspace-schema")]
 pub use self::tooling::json_schema;
 pub use self::validate::LintWarning;
 pub use self::validate::TrustPosture;
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSpec {
     #[serde(
         default = "codec::default_version",
         deserialize_with = "codec::version"
     )]
-    #[schemars(extend("const" = 1))]
+    #[cfg_attr(feature = "workspace-schema", schemars(extend("const" = 1)))]
     pub version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<PathBuf>,
@@ -113,25 +114,30 @@ impl Default for WorkspaceSpec {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceDefaults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog: Option<String>,
-    #[schemars(skip)]
+    #[cfg_attr(feature = "workspace-schema", schemars(skip))]
     #[serde(
         skip_serializing_if = "Option::is_none",
         deserialize_with = "codec::reject_timezone"
     )]
     pub timezone: Option<String>,
-    #[schemars(extend("enum"=["auto","interactive","batch",null]))]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(extend("enum"=["auto","interactive","batch",null]))
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage_execution_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceLimits {
     #[serde(
@@ -139,29 +145,39 @@ pub struct WorkspaceLimits {
         deserialize_with = "codec::duration_ms",
         serialize_with = "codec::serialize_duration_ms"
     )]
-    #[schemars(schema_with = "tooling::duration_ms_schema")]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(schema_with = "tooling::duration_ms_schema")
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(rename = "max_scan", deserialize_with = "codec::byte_size")]
-    #[schemars(schema_with = "tooling::byte_size_schema")]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(schema_with = "tooling::byte_size_schema")
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_scan_bytes: Option<u64>,
-    #[schemars(range(min = 1))]
+    #[cfg_attr(feature = "workspace-schema", schemars(range(min = 1)))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_inflight_reads: Option<u32>,
-    #[schemars(range(min = 1))]
+    #[cfg_attr(feature = "workspace-schema", schemars(range(min = 1)))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_cell_input_rows: Option<usize>,
     #[serde(rename = "max_cell_input", deserialize_with = "codec::byte_size_usize")]
-    #[schemars(schema_with = "tooling::byte_size_schema")]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(schema_with = "tooling::byte_size_schema")
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_cell_input_bytes: Option<usize>,
-    #[schemars(range(min = 1))]
+    #[cfg_attr(feature = "workspace-schema", schemars(range(min = 1)))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_recursion_depth: Option<u64>,
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SecretValue {
     Env(String),
@@ -179,7 +195,8 @@ impl fmt::Debug for SecretValue {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuthSpec {
     S3 {
@@ -272,7 +289,8 @@ fn hive_partitioning_default() -> bool {
     true
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CatalogSpec {
     IcebergRest {
@@ -324,9 +342,12 @@ pub enum CatalogSpec {
     Sample {
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
-        #[schemars(schema_with = "tooling::dataset_schema")]
+        #[cfg_attr(
+            feature = "workspace-schema",
+            schemars(schema_with = "tooling::dataset_schema")
+        )]
         dataset: SampleDataset,
-        #[schemars(range(min = 0, max = 1000))]
+        #[cfg_attr(feature = "workspace-schema", schemars(range(min = 0, max = 1000)))]
         #[serde(skip_serializing_if = "Option::is_none")]
         sf: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -390,11 +411,12 @@ impl CatalogSpec {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum OneOrMany<T> {
     One(T),
-    Many(#[schemars(length(min = 1))] Vec<T>),
+    Many(#[cfg_attr(feature = "workspace-schema", schemars(length(min = 1)))] Vec<T>),
 }
 
 impl<T> AsRef<[T]> for OneOrMany<T> {
@@ -406,12 +428,16 @@ impl<T> AsRef<[T]> for OneOrMany<T> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TableSpec {
     pub uri: OneOrMany<String>,
     #[serde(default, deserialize_with = "codec::table_format")]
-    #[schemars(schema_with = "tooling::format_schema")]
+    #[cfg_attr(
+        feature = "workspace-schema",
+        schemars(schema_with = "tooling::format_schema")
+    )]
     pub format: TableFormatSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<String>,
@@ -423,7 +449,8 @@ pub struct TableSpec {
     pub description: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TableFormatSpec {
     #[default]
@@ -463,7 +490,8 @@ pub enum TableFormatSpec {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "workspace-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ViewSpec {
     pub sql: String,

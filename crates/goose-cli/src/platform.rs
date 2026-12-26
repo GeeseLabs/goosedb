@@ -290,7 +290,7 @@ pub(crate) fn prepare_local_warehouse(
     let Some(location) = warehouse.filter(|location| {
         *location != ":memory:"
             && !goose_io::is_remote_uri(location)
-            && !goose_sample::is_sample_uri(location)
+            && !goose_io::is_sample_uri(location)
     }) else {
         return Ok(None);
     };

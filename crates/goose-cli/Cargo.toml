@@ -38,17 +38,14 @@ path = "src/main.rs"
 [dependencies]
 annotate-snippets = { workspace = true }
 asyncband = { workspace = true }
-bsize = { workspace = true }
 clap = { workspace = true }
 crossterm = { workspace = true }
 exn = { workspace = true }
 goose-control = { workspace = true }
 goose-dataframe = { workspace = true }
 goose-exec = { workspace = true }
-goose-io = { workspace = true }
+goose-io = { workspace = true, features = ["workspace-schema"] }
 goose-ir = { workspace = true }
-goose-parser = { workspace = true }
-goose-sample = { workspace = true }
 goose-vector = { workspace = true }
 log = { workspace = true }
 logforth = { workspace = true }
@@ -58,7 +55,7 @@ reqwest = { workspace = true, features = ["stream"] }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 tempfile = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 toml = { workspace = true }
 unicode-width = { workspace = true }
 

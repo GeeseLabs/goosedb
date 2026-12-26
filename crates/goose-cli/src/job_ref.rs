@@ -271,37 +271,7 @@ pub(crate) fn lookup(raw: &str) -> exn::Result<RecentJob, CliError> {
     resolve(&spec, &history)
 }
 
-/// Finds `job('<ref>')` calls outside strings and comments, returning their byte
-/// ranges and unquoted references. Scripts that do not tokenize are left to the parser.
-pub fn job_function_calls(sql: &str) -> Vec<(std::ops::Range<usize>, String)> {
-    use goose_parser::Kind;
-    let Ok(tokens) = goose_parser::lex(sql) else {
-        return Vec::new();
-    };
-    let tokens: Vec<_> = tokens
-        .into_iter()
-        .filter(|t| t.kind != Kind::Trivia)
-        .collect();
-    tokens
-        .windows(4)
-        .enumerate()
-        .filter_map(|(idx, w)| {
-            let [name, open, arg, close] = w else {
-                return None;
-            };
-            if idx > 0 && tokens[idx - 1].text == "." {
-                return None;
-            }
-            let call = name.kind == Kind::Word
-                && name.text.eq_ignore_ascii_case("job")
-                && open.text == "("
-                && arg.kind == Kind::String
-                && close.text == ")";
-            let inner = arg.text.strip_prefix('\'')?.strip_suffix('\'')?;
-            call.then(|| (name.span.start..close.span.end, inner.replace("''", "'")))
-        })
-        .collect()
-}
+pub use goose_control::job_function_calls;
 
 /// Client-side cache of retained remote results as `.goose` files.
 #[derive(Clone, Debug)]

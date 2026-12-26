@@ -16,13 +16,10 @@
 
 use std::time::Duration;
 
-use aws_lc_rs::digest;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use reqwest::header::CONNECTION;
-use reqwest::header::HeaderName;
-use reqwest::header::HeaderValue;
-use reqwest::header::UPGRADE;
+pub use goose_io::http_client::UpgradedStream;
+use goose_io::http_client::random_websocket_mask;
+use goose_io::http_client::upgrade_websocket_transport;
+pub use goose_io::http_client::websocket_accept_key;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
@@ -30,9 +27,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::io::ReadHalf;
 use tokio::io::WriteHalf;
 
-use crate::IoError;
+use crate::ControlError;
 
-const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_CONTROL_PAYLOAD: usize = 125;
 const OPCODE_CONTINUATION: u8 = 0x0;
 const OPCODE_BINARY: u8 = 0x2;
@@ -40,28 +36,18 @@ const OPCODE_CLOSE: u8 = 0x8;
 const OPCODE_PING: u8 = 0x9;
 const OPCODE_PONG: u8 = 0xA;
 
-async fn ws_timeout<T>(
+async fn frame_timeout<T>(
     timeout: Duration,
     label: &'static str,
-    future: impl std::future::Future<Output = exn::Result<T, IoError>>,
-) -> exn::Result<T, IoError> {
-    let ms = if timeout.is_zero() {
-        0
-    } else {
-        u64::try_from(timeout.as_millis().max(1)).unwrap_or(u64::MAX)
-    };
-    let deadline = goose_vector::QueryDeadline::after_ms(Some(ms));
-    crate::object_store::before_deadline(deadline, future)
-        .await
-        .map_err(|err| {
-            if err.code == goose_ir::ErrorCode::Cancelled
-                && err.message == "Storage deadline expired"
-            {
-                exn::Exn::new(IoError::new(goose_ir::ErrorCode::Timeout, label))
-            } else {
-                err
-            }
-        })
+    future: impl std::future::Future<Output = exn::Result<T, ControlError>>,
+) -> exn::Result<T, ControlError> {
+    if timeout.is_zero() {
+        exn::bail!(ControlError::timeout(label));
+    }
+    match super::queue::ws_timeout(timeout, future).await {
+        Ok(result) => result,
+        Err(_) => exn::bail!(ControlError::timeout(label)),
+    }
 }
 
 /// Endpoint role determining RFC 6455 masking requirements.
@@ -80,110 +66,21 @@ pub enum WsMessage {
     Close,
 }
 
-/// Computes the RFC 6455 `Sec-WebSocket-Accept` response header for a client key.
-pub fn websocket_accept_key(client_key: &str) -> String {
-    let mut ctx = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
-    ctx.update(client_key.trim().as_bytes());
-    ctx.update(WS_GUID.as_bytes());
-    BASE64.encode(ctx.finish().as_ref())
-}
-
-/// Generates a random 16-byte base64-encoded `Sec-WebSocket-Key`.
-fn random_websocket_key() -> exn::Result<String, IoError> {
-    let mut raw = [0u8; 16];
-    aws_lc_rs::rand::fill(&mut raw)
-        .map_err(|_| IoError::transport("Failed to generate WebSocket handshake key"))?;
-    Ok(BASE64.encode(raw))
-}
-
-fn random_mask_key() -> exn::Result<[u8; 4], IoError> {
-    let mut mask = [0u8; 4];
-    aws_lc_rs::rand::fill(&mut mask)
-        .map_err(|_| IoError::transport("Failed to generate WebSocket frame mask"))?;
-    Ok(mask)
-}
-
 fn apply_mask(bytes: &mut [u8], mask: [u8; 4]) {
     for (i, b) in bytes.iter_mut().enumerate() {
         *b ^= mask[i & 3];
     }
 }
 
-/// Connects to an HTTP/HTTPS WebSocket endpoint using `reqwest` (rustls, HTTP/1.1 upgrade).
+/// Connects to an HTTP/HTTPS WebSocket endpoint using `goose_io::http_client` HTTP/1.1 upgrade.
 pub async fn connect_websocket(
     url: &str,
     extra_headers: &[(&str, &str)],
     connect_timeout: Duration,
-) -> exn::Result<WsStream<reqwest::Upgraded>, IoError> {
-    let http_url = if let Some(rest) = url.strip_prefix("wss://") {
-        format!("https://{rest}")
-    } else if let Some(rest) = url.strip_prefix("ws://") {
-        format!("http://{rest}")
-    } else {
-        url.to_owned()
-    };
-    let key = random_websocket_key()?;
-    let expected_accept = websocket_accept_key(&key);
-
-    let client = crate::build_http_client(|| {
-        reqwest::Client::builder()
-            .http1_only()
-            .redirect(reqwest::redirect::Policy::none())
-            .tcp_keepalive(Some(Duration::from_secs(15)))
-            .connect_timeout(connect_timeout)
-            .timeout(connect_timeout)
-    })
-    .map_err(|e| IoError::transport(format!("WebSocket HTTP client error: {e}")))?;
-
-    let mut req = client
-        .get(&http_url)
-        .header(CONNECTION, "Upgrade")
-        .header(UPGRADE, "websocket")
-        .header("Sec-WebSocket-Key", &key)
-        .header("Sec-WebSocket-Version", "13");
-    for (name, value) in extra_headers {
-        let header_name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|e| IoError::invalid_sql(format!("Invalid WebSocket header name: {e}")))?;
-        let header_val = HeaderValue::from_str(value)
-            .map_err(|e| IoError::invalid_sql(format!("Invalid WebSocket header value: {e}")))?;
-        req = req.header(header_name, header_val);
-    }
-
-    let resp = req
-        .send()
+) -> exn::Result<WsStream<UpgradedStream>, ControlError> {
+    let upgraded = upgrade_websocket_transport(url, extra_headers, connect_timeout)
         .await
-        .map_err(|e| IoError::transport(format!("WebSocket handshake failed: {e}")))?;
-    if resp.status().as_u16() != 101 {
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        let detail = body.trim();
-        let msg = if detail.is_empty() {
-            format!("WebSocket upgrade rejected with HTTP {status}")
-        } else {
-            format!("WebSocket upgrade rejected with HTTP {status}: {detail}")
-        };
-        if status == 401 {
-            exn::bail!(IoError::auth_required(msg));
-        }
-        if status == 403 {
-            exn::bail!(IoError::access_denied(msg));
-        }
-        exn::bail!(IoError::transport(msg));
-    }
-    let accept = resp
-        .headers()
-        .get("sec-websocket-accept")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    if accept != Some(expected_accept.as_str()) {
-        exn::bail!(IoError::transport(
-            "WebSocket server returned invalid Sec-WebSocket-Accept header"
-        ));
-    }
-    let upgraded = resp
-        .upgrade()
-        .await
-        .map_err(|e| IoError::transport(format!("WebSocket connection upgrade failed: {e}")))?;
+        .map_err(ControlError::from_io)?;
     Ok(WsStream::new(upgraded, WsRole::Client, Vec::new()))
 }
 
@@ -206,7 +103,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         (self.reader, self.writer)
     }
 
-    pub async fn read_message(&mut self, max_bytes: usize) -> exn::Result<WsMessage, IoError> {
+    pub async fn read_message(&mut self, max_bytes: usize) -> exn::Result<WsMessage, ControlError> {
         self.reader.read_message(max_bytes).await
     }
 
@@ -214,11 +111,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         &mut self,
         max_bytes: usize,
         timeout: Duration,
-    ) -> exn::Result<WsMessage, IoError> {
+    ) -> exn::Result<WsMessage, ControlError> {
         self.reader.read_message_timeout(max_bytes, timeout).await
     }
 
-    pub async fn write_binary(&mut self, payload: &[u8]) -> exn::Result<(), IoError> {
+    pub async fn write_binary(&mut self, payload: &[u8]) -> exn::Result<(), ControlError> {
         self.writer.write_binary(payload).await
     }
 
@@ -226,19 +123,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         &mut self,
         payload: &[u8],
         timeout: Duration,
-    ) -> exn::Result<(), IoError> {
+    ) -> exn::Result<(), ControlError> {
         self.writer.write_binary_timeout(payload, timeout).await
     }
 
-    pub async fn write_ping(&mut self, payload: &[u8]) -> exn::Result<(), IoError> {
+    pub async fn write_ping(&mut self, payload: &[u8]) -> exn::Result<(), ControlError> {
         self.writer.write_ping(payload).await
     }
 
-    pub async fn write_pong(&mut self, payload: &[u8]) -> exn::Result<(), IoError> {
+    pub async fn write_pong(&mut self, payload: &[u8]) -> exn::Result<(), ControlError> {
         self.writer.write_pong(payload).await
     }
 
-    pub async fn write_close(&mut self) -> exn::Result<(), IoError> {
+    pub async fn write_close(&mut self) -> exn::Result<(), ControlError> {
         self.writer.write_close().await
     }
 }
@@ -263,7 +160,7 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
         }
     }
 
-    async fn read_exact_bytes(&mut self, out: &mut [u8]) -> exn::Result<bool, IoError> {
+    async fn read_exact_bytes(&mut self, out: &mut [u8]) -> exn::Result<bool, ControlError> {
         let mut filled = 0;
         if self.leftover_pos < self.leftover.len() {
             let avail = self.leftover.len() - self.leftover_pos;
@@ -282,12 +179,14 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
                 .inner
                 .read(&mut out[filled..])
                 .await
-                .map_err(|e| IoError::transport(format!("WebSocket read error: {e}")))?;
+                .map_err(|e| ControlError::transport(format!("WebSocket read error: {e}")))?;
             if n == 0 {
                 if filled == 0 {
                     return Ok(false);
                 }
-                exn::bail!(IoError::transport("Unexpected EOF inside WebSocket frame"));
+                exn::bail!(ControlError::transport(
+                    "Unexpected EOF inside WebSocket frame"
+                ));
             }
             filled += n;
         }
@@ -302,8 +201,8 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
         &mut self,
         max_bytes: usize,
         timeout: Duration,
-    ) -> exn::Result<WsMessage, IoError> {
-        ws_timeout(
+    ) -> exn::Result<WsMessage, ControlError> {
+        frame_timeout(
             timeout,
             "WebSocket read timed out",
             self.read_message(max_bytes),
@@ -312,7 +211,7 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
     }
 
     /// Reads the next complete binary message or control frame, bounded by `max_bytes`.
-    pub async fn read_message(&mut self, max_bytes: usize) -> exn::Result<WsMessage, IoError> {
+    pub async fn read_message(&mut self, max_bytes: usize) -> exn::Result<WsMessage, ControlError> {
         loop {
             let mut head = [0u8; 2];
             if !self.read_exact_bytes(&mut head).await? {
@@ -321,16 +220,18 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
             let fin = head[0] & 0x80 != 0;
             let rsv = head[0] & 0x70;
             if rsv != 0 {
-                exn::bail!(IoError::transport("Unsupported WebSocket RSV bits"));
+                exn::bail!(ControlError::transport("Unsupported WebSocket RSV bits"));
             }
             let opcode = head[0] & 0x0f;
             let masked = head[1] & 0x80 != 0;
             match self.role {
                 WsRole::Server if !masked => {
-                    exn::bail!(IoError::transport("Client WebSocket frames must be masked"));
+                    exn::bail!(ControlError::transport(
+                        "Client WebSocket frames must be masked"
+                    ));
                 }
                 WsRole::Client if masked => {
-                    exn::bail!(IoError::transport(
+                    exn::bail!(ControlError::transport(
                         "Server WebSocket frames must not be masked"
                     ));
                 }
@@ -343,7 +244,7 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
                 126 => {
                     let mut ext = [0u8; 2];
                     if !self.read_exact_bytes(&mut ext).await? {
-                        exn::bail!(IoError::transport(
+                        exn::bail!(ControlError::transport(
                             "Unexpected EOF reading WebSocket length"
                         ));
                     }
@@ -352,16 +253,18 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
                 127 => {
                     let mut ext = [0u8; 8];
                     if !self.read_exact_bytes(&mut ext).await? {
-                        exn::bail!(IoError::transport(
+                        exn::bail!(ControlError::transport(
                             "Unexpected EOF reading WebSocket length"
                         ));
                     }
                     let raw = u64::from_be_bytes(ext);
                     if raw & (1u64 << 63) != 0 {
-                        exn::bail!(IoError::transport("Invalid 64-bit WebSocket frame length"));
+                        exn::bail!(ControlError::transport(
+                            "Invalid 64-bit WebSocket frame length"
+                        ));
                     }
                     usize::try_from(raw)
-                        .map_err(|_| IoError::transport("WebSocket frame length overflow"))?
+                        .map_err(|_| ControlError::transport("WebSocket frame length overflow"))?
                 }
                 _ => unreachable!(),
             };
@@ -369,12 +272,12 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
             let is_control = opcode & 0x08 != 0;
             if is_control {
                 if !fin || payload_len > MAX_CONTROL_PAYLOAD {
-                    exn::bail!(IoError::transport("Invalid WebSocket control frame"));
+                    exn::bail!(ControlError::transport("Invalid WebSocket control frame"));
                 }
             } else {
                 let existing = self.fragmented.as_ref().map_or(0, Vec::len);
                 if existing.saturating_add(payload_len) > max_bytes {
-                    exn::bail!(IoError::transport(format!(
+                    exn::bail!(ControlError::transport(format!(
                         "WebSocket message exceeds maximum size ({max_bytes} bytes)"
                     )));
                 }
@@ -383,7 +286,9 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
             let mask = if masked {
                 let mut key = [0u8; 4];
                 if !self.read_exact_bytes(&mut key).await? {
-                    exn::bail!(IoError::transport("Unexpected EOF reading WebSocket mask"));
+                    exn::bail!(ControlError::transport(
+                        "Unexpected EOF reading WebSocket mask"
+                    ));
                 }
                 Some(key)
             } else {
@@ -392,7 +297,7 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
 
             let mut payload = vec![0u8; payload_len];
             if payload_len > 0 && !self.read_exact_bytes(&mut payload).await? {
-                exn::bail!(IoError::transport(
+                exn::bail!(ControlError::transport(
                     "Unexpected EOF reading WebSocket payload"
                 ));
             }
@@ -406,7 +311,7 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
                 OPCODE_PONG => return Ok(WsMessage::Pong(payload)),
                 OPCODE_BINARY => {
                     if self.fragmented.is_some() {
-                        exn::bail!(IoError::transport(
+                        exn::bail!(ControlError::transport(
                             "Unexpected binary frame during fragmented WebSocket message"
                         ));
                     }
@@ -417,7 +322,7 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
                 }
                 OPCODE_CONTINUATION => {
                     let Some(mut buf) = self.fragmented.take() else {
-                        exn::bail!(IoError::transport(
+                        exn::bail!(ControlError::transport(
                             "Unexpected WebSocket continuation frame"
                         ));
                     };
@@ -428,7 +333,7 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
                     self.fragmented = Some(buf);
                 }
                 other => {
-                    exn::bail!(IoError::transport(format!(
+                    exn::bail!(ControlError::transport(format!(
                         "Unsupported WebSocket opcode 0x{other:x}"
                     )));
                 }
@@ -448,7 +353,7 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
         Self { inner, role }
     }
 
-    pub async fn write_binary(&mut self, payload: &[u8]) -> exn::Result<(), IoError> {
+    pub async fn write_binary(&mut self, payload: &[u8]) -> exn::Result<(), ControlError> {
         self.write_frame(OPCODE_BINARY, payload).await
     }
 
@@ -456,8 +361,8 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
         &mut self,
         payload: &[u8],
         timeout: Duration,
-    ) -> exn::Result<(), IoError> {
-        ws_timeout(
+    ) -> exn::Result<(), ControlError> {
+        frame_timeout(
             timeout,
             "WebSocket write timed out",
             self.write_binary(payload),
@@ -465,7 +370,7 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
         .await
     }
 
-    pub async fn write_ping(&mut self, payload: &[u8]) -> exn::Result<(), IoError> {
+    pub async fn write_ping(&mut self, payload: &[u8]) -> exn::Result<(), ControlError> {
         let len = payload.len().min(MAX_CONTROL_PAYLOAD);
         self.write_frame(OPCODE_PING, &payload[..len]).await
     }
@@ -474,8 +379,8 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
         &mut self,
         payload: &[u8],
         timeout: Duration,
-    ) -> exn::Result<(), IoError> {
-        ws_timeout(
+    ) -> exn::Result<(), ControlError> {
+        frame_timeout(
             timeout,
             "WebSocket ping write timed out",
             self.write_ping(payload),
@@ -483,7 +388,7 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
         .await
     }
 
-    pub async fn write_pong(&mut self, payload: &[u8]) -> exn::Result<(), IoError> {
+    pub async fn write_pong(&mut self, payload: &[u8]) -> exn::Result<(), ControlError> {
         let len = payload.len().min(MAX_CONTROL_PAYLOAD);
         self.write_frame(OPCODE_PONG, &payload[..len]).await
     }
@@ -492,8 +397,8 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
         &mut self,
         payload: &[u8],
         timeout: Duration,
-    ) -> exn::Result<(), IoError> {
-        ws_timeout(
+    ) -> exn::Result<(), ControlError> {
+        frame_timeout(
             timeout,
             "WebSocket pong write timed out",
             self.write_pong(payload),
@@ -501,12 +406,15 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
         .await
     }
 
-    pub async fn write_close(&mut self) -> exn::Result<(), IoError> {
+    pub async fn write_close(&mut self) -> exn::Result<(), ControlError> {
         self.write_frame(OPCODE_CLOSE, &[]).await
     }
 
-    pub async fn write_close_timeout(&mut self, timeout: Duration) -> exn::Result<(), IoError> {
-        ws_timeout(
+    pub async fn write_close_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> exn::Result<(), ControlError> {
+        frame_timeout(
             timeout,
             "WebSocket close write timed out",
             self.write_close(),
@@ -514,7 +422,7 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
         .await
     }
 
-    async fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> exn::Result<(), IoError> {
+    async fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> exn::Result<(), ControlError> {
         let mut header = [0u8; 14];
         header[0] = 0x80 | (opcode & 0x0f);
         let mask_bit = match self.role {
@@ -539,16 +447,15 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
                 self.inner
                     .write_all(&header[..pos])
                     .await
-                    .map_err(|e| IoError::transport(format!("WebSocket write error: {e}")))?;
+                    .map_err(|e| ControlError::transport(format!("WebSocket write error: {e}")))?;
                 if !payload.is_empty() {
-                    self.inner
-                        .write_all(payload)
-                        .await
-                        .map_err(|e| IoError::transport(format!("WebSocket write error: {e}")))?;
+                    self.inner.write_all(payload).await.map_err(|e| {
+                        ControlError::transport(format!("WebSocket write error: {e}"))
+                    })?;
                 }
             }
             WsRole::Client => {
-                let mask = random_mask_key()?;
+                let mask = random_websocket_mask().map_err(ControlError::from_io)?;
                 header[pos..pos + 4].copy_from_slice(&mask);
                 pos += 4;
                 let mut masked = payload.to_vec();
@@ -556,19 +463,18 @@ impl<W: AsyncWrite + Unpin> WsWriter<W> {
                 self.inner
                     .write_all(&header[..pos])
                     .await
-                    .map_err(|e| IoError::transport(format!("WebSocket write error: {e}")))?;
+                    .map_err(|e| ControlError::transport(format!("WebSocket write error: {e}")))?;
                 if !masked.is_empty() {
-                    self.inner
-                        .write_all(&masked)
-                        .await
-                        .map_err(|e| IoError::transport(format!("WebSocket write error: {e}")))?;
+                    self.inner.write_all(&masked).await.map_err(|e| {
+                        ControlError::transport(format!("WebSocket write error: {e}"))
+                    })?;
                 }
             }
         }
         self.inner
             .flush()
             .await
-            .map_err(|e| IoError::transport(format!("WebSocket flush error: {e}")))?;
+            .map_err(|e| ControlError::transport(format!("WebSocket flush error: {e}")))?;
         Ok(())
     }
 }

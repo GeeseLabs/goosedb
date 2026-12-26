@@ -36,7 +36,6 @@ mod iceberg_metadata_tables;
 mod iceberg_time_travel;
 mod internals;
 mod layer7_regressions;
-mod optimizer_failure_differential;
 pub(crate) mod prelude {
     pub use goose_dataframe::internal::*;
     pub use goose_dataframe::*;
@@ -44,8 +43,8 @@ pub(crate) mod prelude {
     pub use goose_io::credentials::StorageCredentials;
     pub use goose_ir::SinkFormat;
 }
-pub use goose_test_utils::fixtures as test_dir;
-pub use goose_test_utils::sql_fixture;
+pub use goose_dataframe::sql_fixture;
+pub use goose_test_kit::fixtures as test_dir;
 
 mod parquet_extrema;
 mod parquet_fixture;

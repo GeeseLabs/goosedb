@@ -22,18 +22,19 @@
 mod client;
 mod queue;
 mod server;
+pub mod ws;
 
 use std::time::Duration;
 
 use goose_exec::distributed::transport::TUNNEL_FRAME_CONTROL;
 use goose_exec::distributed::transport::encode_tunnel_frame;
-use goose_io::websocket::websocket_accept_key;
 use serde::Deserialize;
 use serde::Serialize;
 
 pub use self::client::WorkerChannelClient;
 pub(crate) use self::server::accept_worker_channel;
 pub use self::server::accept_worker_channel_with_timeouts;
+use self::ws::websocket_accept_key;
 use crate::ControlError;
 use crate::http_protocol::ParsedHttpRequest;
 

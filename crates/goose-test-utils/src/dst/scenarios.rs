@@ -47,10 +47,10 @@ use crate::ResultPolicy;
 use crate::comparison::RowOrder;
 use crate::comparison::compare_rows;
 use crate::fixtures::QueryRows;
+use crate::fixtures::SessionQuery;
 use crate::fixtures::batches_to_rows;
 use crate::fixtures::plan_is_ordered;
 use crate::fixtures::row_batch;
-use crate::sql_fixture::SqlFixture;
 
 /// Logical driver counts every scenario exercises on one host thread.
 const DRIVER_COUNTS: [usize; 4] = [1, 2, 4, 16];
@@ -242,9 +242,7 @@ fn query(ctx: &SessionContext, sql: &str) -> Result<QueryRows, ScenarioError> {
         code,
         message: format!("{sql}: {message}"),
     };
-    let query = ctx
-        .fixture_query(sql)
-        .map_err(|error| failed(error.code, &error.message))?;
+    let query = SessionQuery::new(ctx, sql).map_err(|error| failed(error.code, &error.message))?;
     let batches = query
         .collect()
         .map_err(|error| failed(error.code, &error.message))?;

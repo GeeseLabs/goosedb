@@ -155,7 +155,7 @@ impl Connection {
             return Ok(Self::remote(remote));
         }
         if token.is_some()
-            || (target.contains("://") && !goose_sample::is_sample_uri(target))
+            || (target.contains("://") && !goose_io::is_sample_uri(target))
             || target.is_empty()
         {
             exn::bail!(CliError::invalid_arg(

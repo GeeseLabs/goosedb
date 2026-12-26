@@ -12,196 +12,84 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ops::Deref;
-use std::path::Path;
 use std::sync::Arc;
 
+use goose_dataframe::DataFrameError;
+use goose_dataframe::Database;
+use goose_dataframe::QueryStream;
 use goose_dataframe::SessionContext;
+use goose_dataframe::context::StatementPlan;
+use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
+use goose_exec::PhysicalPlan;
 use goose_exec::WorkerNode;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::runtime::SplitMix64;
-use goose_vector::FlatVector;
-use goose_vector::MutableBuffer;
+pub use goose_test_kit::fixtures::*;
 use goose_vector::RowVector;
-use goose_vector::StringViewBuilder;
-use goose_vector::Vector;
-use goose_vector::VectorError;
 use goose_vector::WorkerStorageProvider;
 
 use crate::comparison::ColumnPolicy;
 use crate::comparison::ResultPolicy;
 use crate::comparison::RowOrder;
-use crate::comparison::canonical_text;
 use crate::comparison::compare_rows;
 use crate::comparison::compare_schemas;
-use crate::sql_fixture::SqlFixture;
 
-/// Uniquely named directory under the system temporary directory. Dropping it removes the
-/// directory and its contents, including when a test panics.
-pub struct TestDir(tempfile::TempDir);
+/// Internal query handle over public `goose-dataframe` APIs so `goose-test-utils` does not
+/// require `goose-dataframe/test-utils` in default normal builds.
+pub(crate) struct SessionQuery<'a> {
+    ctx: &'a SessionContext,
+    sql: String,
+    plan: StatementPlan<LogicalPlan>,
+}
 
-impl TestDir {
-    /// Creates `goose-{label}-XXXXXX`; the random suffix keeps concurrent tests apart.
-    pub fn new(label: &str) -> Self {
-        Self(
-            tempfile::Builder::new()
-                .prefix(&format!("goose-{label}-"))
-                .tempdir()
-                .unwrap(),
-        )
+impl<'a> SessionQuery<'a> {
+    pub(crate) fn new(ctx: &'a SessionContext, sql: &str) -> exn::Result<Self, DataFrameError> {
+        Ok(Self {
+            ctx,
+            sql: sql.to_owned(),
+            plan: ctx.query_logical_plan(sql)?,
+        })
     }
 
-    pub fn path(&self) -> &Path {
-        self.0.path()
-    }
-}
-
-impl AsRef<Path> for TestDir {
-    fn as_ref(&self) -> &Path {
-        self.path()
-    }
-}
-
-impl Deref for TestDir {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        self.path()
-    }
-}
-
-/// Deterministic SplitMix64 PRNG shared across test generators and benchmark drivers.
-pub struct SplitMixRng(SplitMix64);
-
-impl SplitMixRng {
-    pub fn new(seed: u64) -> Self {
-        let mut rng = SplitMix64::new(seed);
-        let _ = rng.next_u64();
-        Self(rng)
+    pub(crate) fn logical_plan(&self) -> &LogicalPlan {
+        &self.plan
     }
 
-    pub fn from_raw_seed(seed: u64) -> Self {
-        Self(SplitMix64::new(seed))
+    pub(crate) fn schema(&self) -> Schema {
+        self.plan.schema()
     }
 
-    #[inline]
-    pub fn next_u64(&mut self) -> u64 {
-        self.0.next_u64()
+    pub(crate) fn optimized_plan(&self) -> exn::Result<StatementPlan<LogicalPlan>, DataFrameError> {
+        self.ctx.optimize_logical(&self.plan)
     }
 
-    #[inline]
-    pub fn gen_range(&mut self, lo: u64, hi: u64) -> u64 {
-        lo + (self.next_u64() % (hi - lo))
+    pub(crate) fn physical_plan(&self) -> exn::Result<StatementPlan<PhysicalPlan>, DataFrameError> {
+        self.ctx.physical_query_plan(&self.plan)
     }
-}
 
-pub fn i32_col(buf: MutableBuffer<i32>) -> Vector {
-    Vector::Flat(FlatVector::Int32 {
-        values: buf.freeze(),
-        nulls: None,
-    })
-}
-
-pub fn i64_col(buf: MutableBuffer<i64>) -> Vector {
-    Vector::Flat(FlatVector::Int64 {
-        values: buf.freeze(),
-        nulls: None,
-    })
-}
-
-pub fn f64_col(buf: MutableBuffer<f64>) -> Vector {
-    Vector::Flat(FlatVector::Float64 {
-        values: buf.freeze(),
-        nulls: None,
-    })
-}
-
-pub fn date32_col(buf: MutableBuffer<i32>) -> Vector {
-    Vector::Flat(FlatVector::Date32 {
-        values: buf.freeze(),
-        nulls: None,
-    })
-}
-
-pub fn str_col(builder: StringViewBuilder) -> Vector {
-    Vector::Flat(builder.finish())
-}
-
-pub fn row_batch(schema: &Schema, cols: &[Vec<ScalarValue>]) -> RowVector {
-    assert_eq!(schema.fields.len(), cols.len());
-    let vectors = schema
-        .fields
-        .iter()
-        .zip(cols)
-        .map(|(f, vals)| Vector::from_scalars(&f.data_type, vals).unwrap())
-        .collect();
-    RowVector::new(Arc::new(schema.clone()), vectors).unwrap()
-}
-
-/// Extracts active rows from `batches` without concatenating or repacking columns.
-pub fn batches_to_rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
-    let total: usize = batches.iter().map(RowVector::active_rows).sum();
-    let mut rows = Vec::with_capacity(total);
-    for batch in batches {
-        rows.extend(batch.active_indices().map(|row| batch.get_row(row)));
-    }
-    rows
-}
-
-pub fn concat_batches_to_rows(
-    schema: Arc<Schema>,
-    batches: &[RowVector],
-) -> exn::Result<Vec<Vec<ScalarValue>>, VectorError> {
-    for batch in batches {
-        if batch.active_rows() == 0 {
-            continue;
-        }
-        if batch.columns.len() != schema.len() {
-            exn::bail!(VectorError::type_mismatch(format!(
-                "Cannot extract rows from a batch with {} columns into a schema with {} columns",
-                batch.columns.len(),
-                schema.len(),
-            )));
+    pub(crate) fn explain_analyze(&self) -> exn::Result<String, DataFrameError> {
+        let output = Database::from_context(self.ctx.fork())
+            .session(Default::default())?
+            .query(&format!("EXPLAIN ANALYZE {}", self.sql), &[])?
+            .into_sql_output()?;
+        match output {
+            SqlOutput::Explain(s) => Ok(s),
+            SqlOutput::Rows { .. } => {
+                exn::bail!(DataFrameError::internal("Expected EXPLAIN output"))
+            }
         }
     }
-    Ok(batches_to_rows(batches))
-}
 
-/// Lossless canonical text of each value (see [`canonical_text`]). Equal text means equal
-/// SQL values of the same column, so callers may compare it exactly; it is never rounded.
-pub fn format_rows(rows: Vec<Vec<ScalarValue>>) -> Vec<Vec<String>> {
-    rows.iter()
-        .map(|r| r.iter().map(canonical_text).collect())
-        .collect()
-}
-
-pub fn plan_is_ordered(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Sort { .. } => true,
-        LogicalPlan::WithCtes { body, .. } => plan_is_ordered(body),
-        LogicalPlan::Limit { input, .. } | LogicalPlan::Project { input, .. } => {
-            plan_is_ordered(input)
-        }
-        _ => false,
+    pub(crate) fn execute_stream(&self) -> exn::Result<QueryStream, DataFrameError> {
+        Database::from_context(self.ctx.fork())
+            .session(Default::default())?
+            .query(&self.sql, &[])
     }
-}
 
-pub fn normalize_rows(rows: Vec<Vec<ScalarValue>>) -> Vec<Vec<String>> {
-    let mut formatted = format_rows(rows);
-    formatted.sort();
-    formatted
-}
-
-pub fn normalize_for_plan(
-    plan: &goose_ir::LogicalPlan,
-    rows: Vec<Vec<ScalarValue>>,
-) -> Vec<Vec<String>> {
-    if plan_is_ordered(plan) {
-        format_rows(rows)
-    } else {
-        normalize_rows(rows)
+    pub(crate) fn collect(&self) -> exn::Result<Vec<RowVector>, DataFrameError> {
+        Ok(self.execute_stream()?.collect_with_profile()?.0)
     }
 }
 
@@ -246,9 +134,7 @@ pub fn collect_rows(ctx: &SessionContext, sql: &str) -> QueryRows {
 }
 
 fn query_rows(ctx: &SessionContext, sql: &str) -> exn::Result<QueryRows, crate::TestUtilError> {
-    let df = ctx
-        .fixture_query(sql)
-        .map_err(crate::TestUtilError::from_dataframe)?;
+    let df = SessionQuery::new(ctx, sql).map_err(crate::TestUtilError::from_dataframe)?;
     let stream = df
         .execute_stream()
         .map_err(crate::TestUtilError::from_dataframe)?;
@@ -306,9 +192,7 @@ pub fn compare_with_oracle_under(
     sql: &str,
     columns: &[ColumnPolicy],
 ) -> exn::Result<(), crate::TestUtilError> {
-    let query = reference
-        .fixture_query(sql)
-        .map_err(crate::TestUtilError::from_dataframe)?;
+    let query = SessionQuery::new(reference, sql).map_err(crate::TestUtilError::from_dataframe)?;
     let plan = query.logical_plan();
     let schema = plan.schema();
     let expected = crate::eval_oracle(plan, reference)?;

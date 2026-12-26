@@ -519,17 +519,7 @@ pub(super) fn table_format<'de, D: Deserializer<'de>>(de: D) -> Result<TableForm
 fn parse_bsize_value(value: Value) -> Option<u64> {
     match value {
         Value::Number(n) => n.as_u64(),
-        Value::String(text) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() || trimmed.starts_with('-') {
-                None
-            } else {
-                trimmed
-                    .parse::<bsize::BSize64>()
-                    .ok()
-                    .map(bsize::BSize64::bytes)
-            }
-        }
+        Value::String(text) => goose_ir::parse_byte_size(&text).ok(),
         _ => None,
     }
 }

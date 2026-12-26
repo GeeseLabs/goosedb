@@ -884,6 +884,75 @@ pub mod spill_buffer {
     pub use crate::spill_buffer::*;
 }
 
+pub mod fault {
+    use std::sync::Arc;
+
+    use crate::MemoryPool;
+    use crate::MemoryReservation;
+
+    /// Tight memory-budget harness backed by a bounded [`MemoryPool`].
+    ///
+    /// Admits up to `budget_bytes` of live reservations and rejects growth past that
+    /// ceiling with `ErrorCode::MemoryLimitExceeded`. Call [`Self::assert_clean`] at
+    /// teardown to verify every reservation rolled back to zero.
+    #[derive(Debug)]
+    pub struct FailAfterNBytes {
+        pool: Arc<MemoryPool>,
+    }
+
+    impl FailAfterNBytes {
+        /// Creates a tight-budget harness capped at `budget_bytes`.
+        pub fn new(budget_bytes: usize) -> Self {
+            Self {
+                pool: tight_memory_pool(budget_bytes),
+            }
+        }
+
+        /// Returns a shared handle to the bounded [`MemoryPool`].
+        pub fn pool(&self) -> Arc<MemoryPool> {
+            Arc::clone(&self.pool)
+        }
+
+        /// Creates a [`MemoryReservation`] charged against this tight budget.
+        pub fn reservation(&self, label: &'static str) -> MemoryReservation {
+            MemoryReservation::new(Some(self.pool()), label)
+        }
+
+        pub fn budget_bytes(&self) -> usize {
+            self.pool.limit_bytes()
+        }
+
+        pub fn reserved_bytes(&self) -> usize {
+            self.pool.reserved_bytes()
+        }
+
+        pub fn peak_bytes(&self) -> usize {
+            self.pool.peak_bytes()
+        }
+
+        /// Asserts that all reservations against this budget have been released.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `reserved_bytes() != 0`.
+        pub fn assert_clean(&self) {
+            let reserved = self.reserved_bytes();
+            assert_eq!(
+                reserved,
+                0,
+                "tight memory budget leaked {reserved} reserved bytes (budget={}, peak={})",
+                self.budget_bytes(),
+                self.peak_bytes()
+            );
+        }
+    }
+
+    /// Constructs a bounded [`MemoryPool`] limited to `budget_bytes`.
+    pub fn tight_memory_pool(budget_bytes: usize) -> Arc<MemoryPool> {
+        MemoryPool::new(budget_bytes)
+    }
+}
+
 pub mod distributed;
 
 pub mod engine;

@@ -62,3 +62,4 @@ goose-io = { workspace = true, features = ["test-utils"] }
 goose-test-utils = { workspace = true }
 s1 = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

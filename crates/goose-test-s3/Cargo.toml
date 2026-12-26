@@ -33,4 +33,4 @@ opendal-http-transport-reqwest = { workspace = true }
 reqwest = { workspace = true }
 s1 = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true }

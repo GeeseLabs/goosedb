@@ -34,11 +34,11 @@ use goose_control::http_protocol::HttpOut;
 use goose_control::http_request;
 use goose_control::worker_channel::WorkerChannelClientMsg;
 use goose_control::worker_channel::WorkerChannelServerMsg;
+use goose_control::worker_channel::ws::WsMessage;
+use goose_control::worker_channel::ws::connect_websocket;
 use goose_exec::distributed::transport::TUNNEL_FRAME_CONTROL;
 use goose_exec::distributed::transport::decode_tunnel_frame;
 use goose_exec::distributed::transport::encode_tunnel_frame;
-use goose_io::websocket::WsMessage;
-use goose_io::websocket::connect_websocket;
 use serde_json::Value;
 use serde_json::json;
 

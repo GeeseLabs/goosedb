@@ -434,10 +434,7 @@ impl Server {
                 format!("SELECT * FROM {table} LIMIT {sample_rows}")
             }
             Tool::ExplainQuery { sql } => {
-                if !matches!(
-                    goose_parser::parse(&sql),
-                    Ok(goose_parser::ast::Statement::Query(_))
-                ) {
+                if !goose_control::is_plain_query_sql(&sql) {
                     exn::bail!(CliError::invalid_arg(
                         "Expected one query without EXPLAIN or ANALYZE"
                     ));

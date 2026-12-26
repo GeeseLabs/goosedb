@@ -29,8 +29,6 @@ use goose_exec::distributed::transport::decode_tunnel_frame;
 use goose_exec::distributed::transport::register_worker_tunnel;
 use goose_exec::distributed::transport::tunnel_coordinator_addr;
 use goose_exec::distributed::transport::unregister_worker_tunnel;
-use goose_io::websocket::WsMessage;
-use goose_io::websocket::connect_websocket;
 use parking_lot::Mutex;
 
 use super::MAX_TUNNEL_MESSAGE_BYTES;
@@ -45,6 +43,8 @@ use super::queue::WsWriterContext;
 use super::queue::bounded_tunnel_sender;
 use super::queue::spawn_ws_writer_loop;
 use super::queue::ws_timeout;
+use super::ws::WsMessage;
+use super::ws::connect_websocket;
 use crate::ControlError;
 
 type HeartbeatAckTx = mpsc::BoundedSender<Result<(), ControlError>>;
@@ -147,9 +147,7 @@ impl WorkerChannelClient {
         if let Some(auth) = auth_header.as_deref() {
             headers.push(("Authorization", auth));
         }
-        let ws = connect_websocket(&channel_url, &headers, timeouts.hello_timeout)
-            .await
-            .map_err(ControlError::from_io)?;
+        let ws = connect_websocket(&channel_url, &headers, timeouts.hello_timeout).await?;
         let (mut reader, mut writer) = ws.into_split();
 
         let hello = encode_control_frame(&WorkerChannelClientMsg::Hello {
@@ -165,8 +163,7 @@ impl WorkerChannelClient {
         })?;
         writer
             .write_binary_timeout(&hello, timeouts.write_timeout)
-            .await
-            .map_err(ControlError::from_io)?;
+            .await?;
 
         let ack = reader
             .read_message_timeout(64 * 1024, timeouts.hello_timeout)
@@ -175,7 +172,7 @@ impl WorkerChannelClient {
                 if e.code == goose_ir::ErrorCode::Timeout {
                     ControlError::transport("Timed out waiting for coordinator registration").into()
                 } else {
-                    ControlError::from_io(e)
+                    e
                 }
             })?;
         let WsMessage::Binary(ack_frame) = ack else {

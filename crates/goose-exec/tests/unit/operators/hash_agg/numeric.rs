@@ -878,7 +878,7 @@ fn fused_merge_charges_the_merged_tables() {
                 let catalog = std::collections::HashMap::new();
                 let dir = tempfile::tempdir().unwrap();
                 let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
-                let budget = goose_test_utils::fault::FailAfterNBytes::new(limit);
+                let budget = goose_exec::test_utils::fault::FailAfterNBytes::new(limit);
                 let mut ctx = goose_exec::ExecutionContext::local(&config, &catalog)
                     .with_memory_pool(budget.pool());
                 if spill {

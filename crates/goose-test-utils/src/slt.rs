@@ -26,7 +26,7 @@ use crate::comparison::Comparison;
 use crate::comparison::FloatIdentity;
 use crate::comparison::canonical_text;
 use crate::comparison::compare_values;
-use crate::sql_fixture::SqlFixture;
+use crate::fixtures::SessionQuery;
 
 /// Runs declarative `.slt` SQL logic test scripts supporting:
 /// - `statement ok` (including `CREATE TABLE name AS <query>`)
@@ -175,7 +175,7 @@ pub fn run_slt_str(
                     i += 1;
                 }
                 let sql = sql_lines.join("\n");
-                let df = ctx.fixture_query(&sql).map_err(|e| {
+                let df = SessionQuery::new(ctx, &sql).map_err(|e| {
                     let msg = format!("{label}:{start_line}: SQL bind error: {e}\nSQL: {sql}");
                     e.raise(TestUtilError::invalid_sql(msg))
                 })?;
@@ -395,9 +395,7 @@ fn exec_slt_statement(ctx: &mut SessionContext, sql: &str) -> exn::Result<(), Te
                 && after_name[2..].starts_with(char::is_whitespace)
             {
                 let after_as = after_name[2..].trim_start();
-                let df = ctx
-                    .fixture_query(after_as)
-                    .map_err(TestUtilError::from_dataframe)?;
+                let df = SessionQuery::new(ctx, after_as).map_err(TestUtilError::from_dataframe)?;
                 let schema = df.schema();
                 let batches = df.collect().map_err(TestUtilError::from_dataframe)?;
                 ctx.register_memory(table_name, schema, batches);

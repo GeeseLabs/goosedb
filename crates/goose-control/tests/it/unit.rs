@@ -37,3 +37,4 @@ mod pool;
 mod routing;
 mod shuffle;
 mod worker_bootstrap;
+mod ws;

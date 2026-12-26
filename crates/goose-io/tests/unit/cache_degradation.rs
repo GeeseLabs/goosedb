@@ -29,9 +29,6 @@ use goose_io::caching::CacheHint;
 use goose_io::caching::CachingObjectStore;
 use goose_io::caching::close_process_cache;
 use goose_io::caching::install_process_cache;
-use goose_io::websocket::WsRole;
-use goose_io::websocket::WsStream;
-use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use tempfile::TempDir;
 
@@ -264,15 +261,4 @@ async fn cache_spill_space_reclaimer_suspends_and_resumes_fills() {
         close_process_cache().await.unwrap();
     })
     .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn ws_read_message_timeout_detects_silent_half_open_peer() {
-    let (_peer, local) = tokio::io::duplex(1024);
-    let mut ws = WsStream::new(local, WsRole::Client, Vec::new());
-    let err = ws
-        .read_message_timeout(64 * 1024, Duration::from_secs(30))
-        .await
-        .expect_err("silent peer must trigger WebSocket read timeout");
-    assert_eq!(err.code, ErrorCode::Timeout);
 }

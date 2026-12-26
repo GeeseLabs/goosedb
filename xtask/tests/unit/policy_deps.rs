@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use x::policy::deps::check_dev_dep_cycles;
 use x::policy::deps::check_inheritance;
 use x::policy::deps::check_normal_dependencies;
+use x::policy::deps::check_shipping_features;
 use x::policy::deps::check_workspace_manifest_sources;
 use x::policy::deps::expected_normal_dependencies;
 use x::workspace::Dependency;
@@ -67,6 +68,7 @@ fn exact_normal_dependency_pinning_covers_all_crates_and_rejects_drift() {
         "goose-parquet",
         "goose-io",
         "goose-cli",
+        "goose-test-kit",
         "goose-test-utils",
         "goose-bench",
         "goose-test-s3",
@@ -179,4 +181,59 @@ used-build = "1"
     let chrono_root = "[workspace.dependencies]\nchrono = '0.4'\n";
     let err = check_workspace_manifest_sources(chrono_root, &[]).unwrap_err();
     assert!(err.contains("chrono is forbidden"), "{err}");
+}
+
+#[test]
+fn shipping_crates_forbid_test_and_bench_features_in_normal_deps() {
+    for feature in ["test-utils", "bench-internals", "credential-test-fixtures"] {
+        for crate_name in ["goose-io", "goose-dataframe", "goose-control", "goose-cli"] {
+            let manifest = format!(
+                "[dependencies]\ngoose-exec = {{ workspace = true, features = [\"{feature}\"] }}\n"
+            );
+            let err = check_shipping_features(crate_name, &manifest).unwrap_err();
+            assert!(
+                err.contains(crate_name) && err.contains(feature),
+                "{crate_name} / {feature}: {err}"
+            );
+
+            let target_manifest = format!(
+                "[target.'cfg(unix)'.dependencies]\ngoose-io = {{ workspace = true, features = [\"{feature}\"] }}\n"
+            );
+            let err = check_shipping_features(crate_name, &target_manifest).unwrap_err();
+            assert!(
+                err.contains(crate_name) && err.contains(feature),
+                "target {crate_name} / {feature}: {err}"
+            );
+
+            let default_manifest = format!("[features]\ndefault = [\"goose-io/{feature}\"]\n");
+            let err = check_shipping_features(crate_name, &default_manifest).unwrap_err();
+            assert!(
+                err.contains(crate_name) && err.contains(feature),
+                "default {crate_name} / {feature}: {err}"
+            );
+        }
+    }
+
+    // Opt-in features, [dev-dependencies], and non-shipping crates remain permitted.
+    let dev_and_opt_in = r#"
+[features]
+workspace-schema = ["dep:schemars"]
+test-utils = ["goose-vector/test-utils"]
+
+[dependencies]
+goose-io = { workspace = true, features = ["workspace-schema"] }
+
+[dev-dependencies]
+goose-exec = { workspace = true, features = ["test-utils"] }
+goose-io = { workspace = true, features = ["credential-test-fixtures", "test-utils"] }
+"#;
+    check_shipping_features("goose-cli", dev_and_opt_in).unwrap();
+    check_shipping_features("goose-io", dev_and_opt_in).unwrap();
+
+    let non_shipping = r#"
+[dependencies]
+goose-io = { workspace = true, features = ["test-utils"] }
+"#;
+    check_shipping_features("goose-bench", non_shipping).unwrap();
+    check_shipping_features("goose-test-utils", non_shipping).unwrap();
 }

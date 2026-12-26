@@ -44,14 +44,17 @@ use goose_vector::Vector;
 use serde::Deserialize;
 use serde::Serialize;
 
+#[cfg(feature = "bench-internals")]
 use crate::adaptive::ComponentBench;
 use crate::adaptive::MIB;
+#[cfg(feature = "bench-internals")]
 use crate::adaptive::POOLS;
 use crate::adaptive::PoolRegime;
 use crate::adaptive::PoolRegime::Ample;
 use crate::adaptive::PoolRegime::Medium;
 use crate::adaptive::PoolRegime::Tight;
 use crate::adaptive::PoolRegime::Unbounded;
+#[cfg(feature = "bench-internals")]
 use crate::adaptive::Utf8AggPageBench;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,6 +408,7 @@ impl RecursiveCteFixpointBench {
     }
 }
 
+#[cfg(feature = "bench-internals")]
 pub fn utf8_snapshots() -> Vec<ExecPrimitiveSnapshot> {
     let _host = GlobalContext::isolated().parallelism(1).build().enter();
     let mut out = Vec::new();

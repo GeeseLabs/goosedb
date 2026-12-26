@@ -58,10 +58,11 @@ tikv-jemalloc-sys = { workspace = true }
 
 [dev-dependencies]
 goose-dataframe = { workspace = true, features = ["test-utils"] }
+goose-exec = { workspace = true, features = ["test-utils"] }
 goose-io = { workspace = true, features = [
   "credential-test-fixtures",
   "test-utils",
 ] }
-goose-test-utils = { workspace = true }
+goose-test-kit = { workspace = true }
 insta.workspace = true
 tempfile = { workspace = true }

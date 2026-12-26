@@ -34,6 +34,7 @@ members = [
   "crates/goosedb",
   "crates/goose-control",
   "crates/goose-cli",
+  "crates/goose-test-kit",
   "crates/goose-test-utils",
   "crates/goose-bench",
   "crates/goose-test-s3",
@@ -78,6 +79,7 @@ goose-parquet = { path = "crates/goose-parquet", version = "0.1.0" }
 goose-parser = { path = "crates/goose-parser", version = "0.1.0" }
 goose-sample = { path = "crates/goose-sample", version = "0.1.0" }
 goose-sql = { path = "crates/goose-sql", version = "0.1.0" }
+goose-test-kit = { path = "crates/goose-test-kit", version = "0.1.0" }
 goose-test-utils = { path = "crates/goose-test-utils", version = "0.1.0" }
 goose-types = { path = "crates/goose-types", version = "0.1.0" }
 goose-value = { path = "crates/goose-value", version = "0.1.0" }
@@ -104,7 +106,6 @@ aws-lc-rs = { version = "1", default-features = false, features = [
 ] }
 base64 = "0.23"
 blake3 = "1"
-bsize = { version = "0.3", features = ["serde"] }
 bytes = "1"
 cache2 = "=0.6.2"
 clap = { version = "4", features = ["derive"] }
@@ -185,7 +186,6 @@ tokio = { version = "1", features = [
   "fs",
   "net",
   "io-util",
-  "signal",
 ] }
 toml = "1"
 tpchgen = "4"

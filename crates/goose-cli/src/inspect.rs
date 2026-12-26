@@ -306,8 +306,7 @@ fn uri_reader(uri: &str) -> Option<&'static str> {
 }
 
 pub(crate) async fn run(args: Inspect) -> exn::Result<(), CliError> {
-    let is_remote =
-        goose_io::is_remote_uri(&args.target) || goose_sample::is_sample_uri(&args.target);
+    let is_remote = goose_io::is_remote_uri(&args.target) || goose_io::is_sample_uri(&args.target);
     let glob_target = if is_remote {
         args.target.split('?').next().unwrap_or(&args.target)
     } else {

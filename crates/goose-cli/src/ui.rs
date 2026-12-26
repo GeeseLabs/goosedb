@@ -110,7 +110,7 @@ fn resolve_ui_mount(
     if let Some(catalog) = raw_catalog {
         if catalog == ":memory:"
             || goose_io::is_remote_uri(&catalog)
-            || goose_sample::is_sample_uri(&catalog)
+            || goose_io::is_sample_uri(&catalog)
         {
             let cwd = std::env::current_dir().map_err(|e| {
                 CliError::invalid_arg(format!("Cannot read current directory: {e}"))
