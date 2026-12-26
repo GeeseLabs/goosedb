@@ -31,8 +31,8 @@ use super::schema::evolve_overwrite_schema;
 use super::schema::ir_schema_to_iceberg;
 use super::schema::validate_inherited_schema;
 use super::schema::validate_type_versions;
+use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::map_manifest_files;
@@ -73,6 +73,8 @@ impl SnapshotTotals {
 /// current manifests and totals; an overwrite starts from an evolved schema and spec.
 pub(super) struct PreparedCommitState {
     pub(super) metadata: IcebergTableMetadata,
+    pub(super) mode: IcebergCommitMode,
+    pub(super) now_ms: i64,
     pub(super) effective_format_version: u8,
     pub(super) next_version: u64,
     pub(super) next_snapshot_id: i64,
@@ -84,6 +86,23 @@ pub(super) struct PreparedCommitState {
     pub(super) prior_manifests: Vec<ManifestListEntry>,
     pub(super) prior_meta_log_entry: Option<(i64, String)>,
     pub(super) prior_totals: SnapshotTotals,
+}
+
+/// Target storage location for [`prepare_commit_state`].
+pub(super) struct CommitStorageTarget<'a> {
+    pub(super) store: Option<&'a Arc<dyn ObjectStore>>,
+    pub(super) table_dir: &'a Path,
+    pub(super) table_uri: &'a str,
+    pub(super) force_file_uri_location: bool,
+}
+
+/// Write schema, partitioning, mode, options, and timestamp for [`prepare_commit_state`].
+pub(super) struct CommitWriteSpec<'a> {
+    pub(super) schema: &'a Schema,
+    pub(super) partition_by: &'a [String],
+    pub(super) mode: IcebergCommitMode,
+    pub(super) options: &'a SinkOptions,
+    pub(super) now_ms: i64,
 }
 
 impl PreparedCommitState {
@@ -184,11 +203,12 @@ pub(super) fn check_write_origin(
 }
 
 pub(crate) fn new_table_uuid() -> String {
-    use std::hash::BuildHasher;
-    use std::hash::RandomState;
-    let random = RandomState::new();
-    let high = (random.hash_one(0u8) & !0xf000) | 0x4000;
-    let low = (random.hash_one(1u8) & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
+    let mut bytes = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut bytes).expect("OS cryptographic RNG unavailable");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let high = u64::from_be_bytes(bytes[..8].try_into().expect("8 bytes"));
+    let low = u64::from_be_bytes(bytes[8..].try_into().expect("8 bytes"));
     format!(
         "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
         high >> 32,
@@ -455,8 +475,7 @@ pub(crate) fn preflight_existing_overwrite(
 ) -> exn::Result<bool, IoError> {
     let remote = crate::is_remote_uri(location);
     let existing = if let Some(target) = options.iceberg_catalog.as_deref() {
-        crate::iceberg::catalog_commit::CatalogCommit::open(target, location, credentials)?
-            .existing()?
+        crate::iceberg::catalog::CatalogCommit::open(target, location, credentials)?.existing()?
     } else if remote {
         let store = crate::OpenDalObjectStore::from_uri(location, credentials.clone())?;
         find_latest_metadata_location_in_store(&store, location)?
@@ -476,15 +495,19 @@ pub(crate) fn preflight_existing_overwrite(
     let state = prepare_commit_state(
         existing,
         None,
-        None,
-        Path::new(location),
-        location,
-        false,
-        schema,
-        partition_by,
-        IcebergCommitMode::Overwrite,
-        options,
-        super::current_timestamp_ms(),
+        CommitStorageTarget {
+            store: None,
+            table_dir: Path::new(location),
+            table_uri: location,
+            force_file_uri_location: false,
+        },
+        CommitWriteSpec {
+            schema,
+            partition_by,
+            mode: IcebergCommitMode::Overwrite,
+            options,
+            now_ms: super::current_timestamp_ms(),
+        },
     )?;
     let rows = i64::try_from(expected_rows)
         .map_err(|_| IoError::overflow("Iceberg added row count overflow"))?;
@@ -561,7 +584,7 @@ pub(crate) fn preflight_expected_snapshot_id(
     }
     let existing = match options.iceberg_catalog.as_deref() {
         Some(target) => {
-            crate::iceberg::catalog_commit::CatalogCommit::open(target, location, credentials)?
+            crate::iceberg::catalog::CatalogCommit::open(target, location, credentials)?
                 .existing()?
         }
         None => find_latest_metadata_location_in_store(store, location)?,
@@ -572,23 +595,25 @@ pub(crate) fn preflight_expected_snapshot_id(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Unified commit state preparation takes explicit store/location and schema arguments"
-)]
 pub(super) fn prepare_commit_state(
     existing: Option<(u64, String, IcebergTableMetadata)>,
     retry_id: Option<i64>,
-    store: Option<&Arc<dyn ObjectStore>>,
-    table_dir: &Path,
-    table_uri: &str,
-    force_file_uri_location: bool,
-    schema: &Schema,
-    partition_by: &[String],
-    mode: IcebergCommitMode,
-    options: &SinkOptions,
-    now_ms: i64,
+    target: CommitStorageTarget<'_>,
+    write: CommitWriteSpec<'_>,
 ) -> exn::Result<PreparedCommitState, IoError> {
+    let CommitStorageTarget {
+        store,
+        table_dir,
+        table_uri,
+        force_file_uri_location,
+    } = target;
+    let CommitWriteSpec {
+        schema,
+        partition_by,
+        mode,
+        options,
+        now_ms,
+    } = write;
     check_write_origin(
         existing.as_ref().map(|(_, _, meta)| meta),
         table_uri,
@@ -624,6 +649,8 @@ pub(super) fn prepare_commit_state(
         metadata.apply_requested_data_format(options)?;
         return Ok(PreparedCommitState {
             metadata,
+            mode,
+            now_ms,
             effective_format_version: requested_format_version,
             next_version: 1,
             next_snapshot_id,
@@ -725,6 +752,8 @@ pub(super) fn prepare_commit_state(
 
     Ok(PreparedCommitState {
         metadata: updated,
+        mode,
+        now_ms,
         effective_format_version: eff_ver,
         next_version: next_ver,
         next_snapshot_id,

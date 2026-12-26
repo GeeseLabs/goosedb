@@ -13,7 +13,6 @@
 // limitations under the License.
 
 //! Storage adapters and Iceberg schema evolution for nested Parquet scans.
-pub(crate) mod iceberg_evolution;
 
 use std::sync::Arc;
 
@@ -22,32 +21,26 @@ use goose_ir::VariantBuilder;
 use goose_parquet::variant;
 use goose_vector::RowVector;
 use parquet::file::metadata::ParquetMetaData;
-pub use variant::arrow_array_to_variant_vector;
 pub(crate) use variant::has_nested_parquet_fields;
-pub(crate) use variant::ipc_array_to_vector;
 pub(crate) use variant::root_leaf_ranges;
 pub(crate) use variant::top_level_parquet_schema_lenient;
 
 use crate::IoError;
+use crate::iceberg::reader::variant_evolution;
+use crate::iceberg::reader::variant_evolution::EvolvedField;
 use crate::table_source::ParquetMorsel;
 
 pub(crate) mod test_internal {
-    use super::*;
-
     #[derive(Debug, Default, Clone)]
     pub struct ArrowScanCache {
-        pub inner: variant::ArrowScanCache,
-        pub(super) iceberg_fields: std::collections::HashMap<usize, Arc<EvolvedField>>,
+        pub inner: goose_parquet::variant::ArrowScanCache,
+        pub(super) iceberg_fields: std::collections::HashMap<
+            usize,
+            std::sync::Arc<crate::iceberg::reader::variant_evolution::EvolvedField>,
+        >,
     }
 }
 pub(crate) use test_internal::ArrowScanCache;
-
-#[derive(Debug)]
-struct EvolvedField {
-    logical: crate::iceberg::metadata::IcebergField,
-    names: Option<Arc<std::collections::HashMap<String, i32>>>,
-    leaf_start: usize,
-}
 
 impl ArrowScanCache {
     pub fn select_iceberg_children(
@@ -80,7 +73,7 @@ impl ArrowScanCache {
             let source = self.iceberg_fields.get(root)?;
             let mut field = source.logical.clone();
             let paths = paths.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            iceberg_evolution::project_struct(&mut field.field_type, &paths);
+            variant_evolution::project_struct(&mut field.field_type, &paths);
             cache
                 .select_iceberg_children(
                     meta,
@@ -222,7 +215,7 @@ pub(crate) fn read_arrow_rows(
 }
 
 /// Converts a `serde_json::Value` directly into a Goose binary [`goose_ir::VariantValue`].
-pub fn serde_json_to_variant_value(
+pub(crate) fn serde_json_to_variant_value(
     v: &serde_json::Value,
 ) -> exn::Result<goose_ir::VariantValue, IoError> {
     let mut vb = VariantBuilder::new();

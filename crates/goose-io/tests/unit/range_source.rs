@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_io::range_source::*;
+use goose_io::test_utils::range_source::*;
 use goose_vector::TableSource;
 
 #[test]

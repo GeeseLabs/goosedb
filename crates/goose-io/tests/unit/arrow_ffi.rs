@@ -412,7 +412,7 @@ fn import_columns(
     fields: Vec<SchemaNode>,
     columns: Vec<ArrayNode>,
     rows: i64,
-) -> exn::Result<RowVector, goose_io::error::IoError> {
+) -> exn::Result<RowVector, goose_io::IoError> {
     let schema = field_node("+s", "", fields, None);
     let array = array_node(rows, 0, vec![ptr::null()], columns);
     // SAFETY: Every descriptor and buffer is owned by this frame or the caller for the call.

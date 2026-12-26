@@ -109,7 +109,7 @@ impl SigV4Scope {
     }
 }
 
-fn is_scope_name(value: &str) -> bool {
+pub(crate) fn is_scope_name(value: &str) -> bool {
     (1..=64).contains(&value.len())
         && value
             .bytes()

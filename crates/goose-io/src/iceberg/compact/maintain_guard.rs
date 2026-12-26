@@ -36,8 +36,8 @@ use goose_vector::RowVector;
 
 use super::CompactBackend;
 use super::FileRefKey;
+use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::reader::IcebergTableSource;

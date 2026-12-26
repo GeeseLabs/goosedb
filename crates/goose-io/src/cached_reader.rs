@@ -264,7 +264,7 @@ impl CachedObjectReader {
         self.read_range_with_hint_sync(start, len, self.default_hint)
     }
 
-    pub fn read_range_with_hint(
+    fn read_range_with_hint(
         &self,
         start: u64,
         len: usize,
@@ -319,7 +319,7 @@ impl CachedObjectReader {
         )
     }
 
-    pub fn read_ranges_with_hint_sync(
+    fn read_ranges_with_hint_sync(
         &self,
         ranges: &[ByteRange],
         hint: CacheHint,
@@ -353,7 +353,7 @@ impl CachedObjectReader {
         scope_io(deadline, self.read_all_inner(hint, deadline, budget))
     }
 
-    pub fn read_all_with_hint_sync(&self, hint: CacheHint) -> exn::Result<Bytes, IoError> {
+    fn read_all_with_hint_sync(&self, hint: CacheHint) -> exn::Result<Bytes, IoError> {
         let deadline = io_deadline();
         let budget = self.budget();
         let reader = self.clone();

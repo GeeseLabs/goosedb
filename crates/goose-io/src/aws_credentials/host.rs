@@ -27,6 +27,8 @@ use reqsign_core::Error;
 use reqsign_core::FileRead;
 use reqsign_core::HttpSend;
 
+use super::chain::Source;
+
 const LIMIT: usize = 1024 * 1024;
 
 pub(super) struct HostFiles(pub(super) Arc<GlobalContext>);
@@ -257,7 +259,6 @@ pub(super) fn context(
     target: Target,
     sources: &[super::chain::Source],
 ) -> reqsign_core::Result<Context> {
-    use super::chain::Source;
     let mut keys = Vec::new();
     let mut files = false;
     match target {

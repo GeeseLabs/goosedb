@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -194,26 +195,15 @@ impl std::fmt::Debug for RestCatalogAuth {
     }
 }
 
-/// Mutable OAuth2 / bearer token session state shared across clones of [`IcebergRestClient`].
-pub struct CatalogSession {
+/// Cached OAuth2 bearer token state shared across clones of [`IcebergRestClient`].
+#[derive(Default)]
+struct OAuthTokenState {
     bearer_token: Option<String>,
     expires_at: Option<Instant>,
-    oauth: Option<OAuthClientCredentials>,
 }
 
-impl CatalogSession {
-    fn new_empty() -> Self {
-        Self {
-            bearer_token: None,
-            expires_at: None,
-            oauth: None,
-        }
-    }
-
+impl OAuthTokenState {
     fn needs_refresh(&self, now: Instant) -> bool {
-        if self.oauth.is_none() {
-            return false;
-        }
         match (&self.bearer_token, self.expires_at) {
             (None, _) => true,
             (Some(_), Some(exp)) => now >= exp,
@@ -234,7 +224,7 @@ pub struct IcebergRestClient {
     prefix: Option<String>,
     warehouse: Option<String>,
     discovered_prefix: Arc<AsyncMutex<Option<String>>>,
-    session: Arc<AsyncMutex<CatalogSession>>,
+    oauth_token: Arc<AsyncMutex<OAuthTokenState>>,
 }
 
 impl std::fmt::Debug for IcebergRestClient {
@@ -257,17 +247,13 @@ impl IcebergRestClient {
             prefix: None,
             warehouse: None,
             discovered_prefix: Arc::new(AsyncMutex::new(None)),
-            session: Arc::new(AsyncMutex::new(CatalogSession::new_empty())),
+            oauth_token: Arc::new(AsyncMutex::new(OAuthTokenState::default())),
         }
     }
 
     pub fn with_auth(mut self, auth: RestCatalogAuth) -> Self {
-        let mut session = CatalogSession::new_empty();
-        if let RestCatalogAuth::OAuth2(creds) = &auth {
-            session.oauth = Some(creds.clone());
-        }
         self.auth = Arc::new(auth);
-        self.session = Arc::new(AsyncMutex::new(session));
+        self.oauth_token = Arc::new(AsyncMutex::new(OAuthTokenState::default()));
         self.discovered_prefix = Arc::new(AsyncMutex::new(None));
         self
     }
@@ -290,17 +276,13 @@ impl IcebergRestClient {
         client_secret: impl Into<String>,
         scope: Option<String>,
     ) -> Self {
-        self.with_oauth_credentials(OAuthClientCredentials {
+        self.with_auth(RestCatalogAuth::OAuth2(OAuthClientCredentials {
             client_id: client_id.into(),
             client_secret: client_secret.into(),
             scope,
             token_endpoint: None,
             audience: None,
-        })
-    }
-
-    pub fn with_oauth_credentials(self, creds: OAuthClientCredentials) -> Self {
-        self.with_auth(RestCatalogAuth::OAuth2(creds))
+        }))
     }
 
     pub fn with_http_policy(mut self, policy: crate::HttpUrlPolicy) -> Self {
@@ -347,26 +329,23 @@ impl IcebergRestClient {
         &self,
         failed_token: Option<&str>,
     ) -> exn::Result<(Option<String>, bool), IoError> {
-        match self.auth.as_ref() {
+        let creds = match self.auth.as_ref() {
             RestCatalogAuth::Bearer(token) => return Ok((Some(token.clone()), false)),
             RestCatalogAuth::BearerFile(path) => return Ok((Some(read_bearer_file(path)?), false)),
-            RestCatalogAuth::OAuth2(_) => {}
+            RestCatalogAuth::OAuth2(creds) => creds,
             RestCatalogAuth::None | RestCatalogAuth::SigV4(_) => return Ok((None, false)),
-        }
+        };
         const MAX_OAUTH_TTL_SECS: u64 = 365 * 24 * 3600;
-        let mut session = self.session.lock().await;
-        let has_oauth = session.oauth.is_some();
+        let mut session = self.oauth_token.lock().await;
         let now = Instant::now();
         // Only force-refresh on 401 if no concurrent caller already rotated the token while we
         // waited on the session mutex (prevents N-way 401 refresh stampedes).
         let force_refresh =
             failed_token.is_some() && session.bearer_token.as_deref() == failed_token;
         if force_refresh || session.needs_refresh(now) {
-            let Some(creds) = session.oauth.clone() else {
-                return Ok((session.bearer_token.clone(), false));
-            };
             let endpoint = creds
                 .token_endpoint
+                .clone()
                 .unwrap_or_else(|| format!("{}/v1/oauth/tokens", self.base_url));
             let mut form = format!(
                 "grant_type=client_credentials&client_id={}&client_secret={}",
@@ -421,7 +400,7 @@ impl IcebergRestClient {
             session.expires_at = expires_at;
             return Ok((Some(parsed.access_token), true));
         }
-        Ok((session.bearer_token.clone(), has_oauth))
+        Ok((session.bearer_token.clone(), true))
     }
 
     async fn get_json<T: for<'de> Deserialize<'de>>(
@@ -1114,7 +1093,6 @@ fn percent_encode_form(s: &str) -> String {
 }
 
 fn read_bearer_file(path: &std::path::Path) -> exn::Result<String, IoError> {
-    use std::io::Read;
     let file = std::fs::File::open(path)
         .map_err(|_| IoError::auth_required("Cannot open catalog token file"))?;
     let mut token = String::new();

@@ -22,11 +22,13 @@ use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
 
-use goose_io::error::IoError;
+use goose_io::IoError;
+use goose_io::load_parquet_metadata_from_store;
 use goose_io::object_store::*;
 use goose_io::test_utils::global::IoGlobalContextTestExt;
 use goose_io::test_utils::object_store::AsyncTokenBucket;
 use goose_io::test_utils::object_store::*;
+use goose_io::test_utils::parquet_reader::load_parquet_metadata_from_store_with_len;
 use goose_ir::ErrorCode;
 use goose_parquet::metadata::PARQUET_FOOTER_PREFETCH_BYTES;
 use parquet::file::metadata::ParquetMetaData;

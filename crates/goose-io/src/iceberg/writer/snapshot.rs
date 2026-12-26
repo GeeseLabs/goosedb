@@ -28,8 +28,8 @@ use super::prepare::PreparedCommitState;
 use super::prepare::SnapshotTotals;
 use super::stats::ParquetFooterStats;
 use super::stats::is_nan_scalar;
+use crate::IoError;
 use crate::child_uri;
-use crate::error::IoError;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
@@ -54,25 +54,19 @@ pub(super) struct PreparedStagedEntry<'a> {
     pub(super) footer_stats: ParquetFooterStats,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Data file manifest entries carry distinct Iceberg stats fields"
-)]
+/// Location, format, size, and partition values for a data file manifest entry.
+pub(super) struct DataFileDescriptor {
+    pub(super) file_path: String,
+    pub(super) file_format: IcebergDataFormat,
+    pub(super) partition: HashMap<String, Option<ScalarValue>>,
+    pub(super) file_size_in_bytes: i64,
+}
+
 pub(super) fn build_data_manifest_entry(
     snapshot_id: i64,
     sequence_number: i64,
-    file_path: String,
-    file_format: IcebergDataFormat,
-    partition: HashMap<String, Option<ScalarValue>>,
-    record_count: i64,
-    file_size_in_bytes: i64,
-    column_sizes: HashMap<i32, i64>,
-    value_counts: HashMap<i32, i64>,
-    null_value_counts: HashMap<i32, i64>,
-    nan_value_counts: HashMap<i32, i64>,
-    lower_bounds: HashMap<i32, Vec<u8>>,
-    upper_bounds: HashMap<i32, Vec<u8>>,
-    split_offsets: Vec<i64>,
+    desc: DataFileDescriptor,
+    stats: ParquetFooterStats,
 ) -> ManifestEntry {
     ManifestEntry {
         status: 1,
@@ -82,18 +76,18 @@ pub(super) fn build_data_manifest_entry(
         first_row_id: None,
         data_file: DataFileEntry {
             content: 0,
-            file_path,
-            file_format: file_format.manifest_name().to_owned(),
-            partition,
-            record_count,
-            file_size_in_bytes,
-            column_sizes,
-            value_counts,
-            null_value_counts,
-            nan_value_counts,
-            lower_bounds,
-            upper_bounds,
-            split_offsets,
+            file_path: desc.file_path,
+            file_format: desc.file_format.manifest_name().to_owned(),
+            partition: desc.partition,
+            record_count: stats.record_count,
+            file_size_in_bytes: desc.file_size_in_bytes,
+            column_sizes: stats.column_sizes,
+            value_counts: stats.value_counts,
+            null_value_counts: stats.null_value_counts,
+            nan_value_counts: stats.nan_value_counts,
+            lower_bounds: stats.lower_bounds,
+            upper_bounds: stats.upper_bounds,
+            split_offsets: stats.split_offsets,
             equality_ids: Vec::new(),
             referenced_data_file: None,
             content_offset: None,
@@ -146,40 +140,18 @@ pub(super) fn build_commit_summary(
     Ok(summary)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Snapshot mutation records all Iceberg v2/v3 metadata fields"
-)]
 pub(super) fn apply_snapshot_to_metadata(
     metadata: &mut IcebergTableMetadata,
-    snapshot_id: i64,
-    parent_snapshot_id: Option<i64>,
-    sequence_number: i64,
-    timestamp_ms: i64,
-    manifest_list: String,
-    schema_id: i32,
-    summary: HashMap<String, String>,
-    first_row_id: Option<i64>,
-    added_rows: Option<i64>,
+    snapshot: IcebergSnapshot,
     next_row_id: Option<i64>,
 ) {
-    metadata.last_sequence_number = sequence_number;
-    metadata.last_updated_ms = timestamp_ms;
-    metadata.current_snapshot_id = Some(snapshot_id);
+    metadata.last_sequence_number = snapshot.sequence_number;
+    metadata.last_updated_ms = snapshot.timestamp_ms;
+    metadata.current_snapshot_id = Some(snapshot.snapshot_id);
     if let Some(next_id) = next_row_id {
         metadata.next_row_id = Some(next_id);
     }
-    metadata.snapshots.push(IcebergSnapshot {
-        snapshot_id,
-        parent_snapshot_id,
-        sequence_number,
-        timestamp_ms,
-        manifest_list,
-        schema_id: Some(schema_id),
-        summary,
-        first_row_id,
-        added_rows,
-    });
+    metadata.snapshots.push(snapshot);
 }
 
 /// Validates every staged file's partition map against the active spec and footer stats before
@@ -316,14 +288,8 @@ pub(crate) fn validate_staged_partition_map_with_lookup(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Snapshot assembly takes commit state, staged files, custom summary properties, and blob writer"
-)]
 pub(super) fn build_snapshot_artifacts(
     mut state: PreparedCommitState,
-    mode: IcebergCommitMode,
-    now_ms: i64,
     commit_id: &str,
     staged: Vec<PreparedStagedEntry<'_>>,
     committed_files: Vec<PathBuf>,
@@ -355,18 +321,13 @@ pub(super) fn build_snapshot_artifacts(
         manifest_entries.push(build_data_manifest_entry(
             state.next_snapshot_id,
             state.next_seq,
-            item.data_uri,
-            file_format,
-            item.partition_values.clone(),
-            stats.record_count,
-            item.file_len,
-            stats.column_sizes,
-            stats.value_counts,
-            stats.null_value_counts,
-            stats.nan_value_counts,
-            stats.lower_bounds,
-            stats.upper_bounds,
-            stats.split_offsets,
+            DataFileDescriptor {
+                file_path: item.data_uri,
+                file_format,
+                partition: item.partition_values.clone(),
+                file_size_in_bytes: item.file_len,
+            },
+            stats,
         ));
     }
 
@@ -471,7 +432,7 @@ pub(super) fn build_snapshot_artifacts(
         ..state.prior_totals
     };
     let summary = build_commit_summary(
-        mode,
+        state.mode,
         added_files,
         total_added_rows,
         total_added_bytes,
@@ -480,15 +441,17 @@ pub(super) fn build_snapshot_artifacts(
     )?;
     apply_snapshot_to_metadata(
         &mut state.metadata,
-        state.next_snapshot_id,
-        state.parent_snapshot_id,
-        state.next_seq,
-        now_ms,
-        ml_uri,
-        state.active_schema.schema_id,
-        summary,
-        snapshot_first_row_id,
-        is_v3.then_some(assigned_rows),
+        IcebergSnapshot {
+            snapshot_id: state.next_snapshot_id,
+            parent_snapshot_id: state.parent_snapshot_id,
+            sequence_number: state.next_seq,
+            timestamp_ms: state.now_ms,
+            manifest_list: ml_uri,
+            schema_id: Some(state.active_schema.schema_id),
+            summary,
+            first_row_id: snapshot_first_row_id,
+            added_rows: is_v3.then_some(assigned_rows),
+        },
         new_next_row_id,
     );
 

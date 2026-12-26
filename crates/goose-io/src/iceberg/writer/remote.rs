@@ -30,6 +30,8 @@ use super::IcebergTableWriter;
 use super::commit::validate_claimed_row_count;
 use super::commit::validate_distinct_staged_files;
 use super::commit::validate_format_version;
+use super::prepare::CommitStorageTarget;
+use super::prepare::CommitWriteSpec;
 use super::prepare::prepare_commit_state;
 use super::publish::RemoteMetadataPublish;
 use super::publish::current_timestamp_ms;
@@ -40,10 +42,10 @@ use super::snapshot::PreparedStagedEntry;
 use super::snapshot::build_snapshot_artifacts;
 use super::stats::compute_data_file_stats;
 use super::stats::validate_precomputed_footer_stats;
+use crate::IoError;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
-use crate::iceberg::catalog_commit::CatalogCommit;
+use crate::iceberg::catalog::CatalogCommit;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::rest_table::MAX_COMMIT_ATTEMPTS;
@@ -104,7 +106,6 @@ impl IcebergTableWriter {
         credentials: &StorageCredentials,
     ) -> exn::Result<IcebergCommitResult, IoError> {
         if !is_remote_uri(location) {
-            let (mode, error_if_exists) = commit_mode(write_mode);
             let table_dir = local_path_from_location(location)?;
             let _lock = lock_sink_target(&table_dir)?;
             return Self::commit_parquet_files_locked(
@@ -112,8 +113,7 @@ impl IcebergTableWriter {
                 schema,
                 partition_by,
                 staged_files,
-                mode,
-                error_if_exists,
+                write_mode,
                 options,
                 credentials,
             );
@@ -265,15 +265,19 @@ impl IcebergTableWriter {
             let state = prepare_commit_state(
                 existing,
                 retry_id,
-                Some(&obj_store),
-                Path::new(""),
-                &base_uri,
-                false,
-                schema,
-                partition_by,
-                mode,
-                options,
-                now_ms,
+                CommitStorageTarget {
+                    store: Some(&obj_store),
+                    table_dir: Path::new(""),
+                    table_uri: &base_uri,
+                    force_file_uri_location: false,
+                },
+                CommitWriteSpec {
+                    schema,
+                    partition_by,
+                    mode,
+                    options,
+                    now_ms,
+                },
             )
             .inspect_err(|_| {
                 if options.iceberg_expected_snapshot.is_checked() {
@@ -306,8 +310,6 @@ impl IcebergTableWriter {
             let meta_loc = state.metadata.location.clone();
             let (metadata, result) = build_snapshot_artifacts(
                 state,
-                mode,
-                now_ms,
                 &attempt_id,
                 prepared,
                 committed_files.clone(),

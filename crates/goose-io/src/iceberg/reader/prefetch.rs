@@ -16,8 +16,6 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 
 use goose_ir::Expr;
 
@@ -26,17 +24,17 @@ use super::IcebergTableSource;
 use super::ParsedManifest;
 use super::TrackedFile;
 use super::goose_file::GooseDataFile;
-use crate::error::IoError;
+use crate::IoError;
 use crate::iceberg::manifest::fetch_snapshot_manifest_bytes_async;
 use crate::iceberg::manifest::parse_snapshot_manifest_bytes_with_schemas;
 use crate::iceberg::metadata::IcebergDataFormat;
-use crate::object_store::PARQUET_FOOTER_PREFETCH_BYTES;
-use crate::object_store::RawParquetFooter;
-use crate::object_store::decode_parquet_footer_metadata;
-use crate::object_store::fetch_parquet_footer_bytes;
 use crate::object_store::meta_pipeline::metadata_decode_threads;
 use crate::object_store::meta_pipeline::run_staged_interleaved_pipeline;
-use crate::prefetch::ObjectStoreScanMode;
+use crate::parquet_reader::metadata::PARQUET_FOOTER_PREFETCH_BYTES;
+use crate::parquet_reader::metadata::RawParquetFooter;
+use crate::parquet_reader::metadata::decode_parquet_footer_metadata;
+use crate::parquet_reader::metadata::fetch_parquet_footer_bytes;
+use crate::parquet_reader::prefetch::ObjectStoreScanMode;
 
 impl IcebergTableSource {
     /// Runs zero-barrier staged async fetch + parallel CPU decoding across
@@ -382,52 +380,14 @@ impl IcebergTableSource {
         }
 
         // Local filesystem path: parallelize manifest parsing and footer opens across CPU threads.
-        let host = goose_ir::GlobalContext::current();
-        let tenant = goose_ir::TenantTag::current();
-        let deadline = crate::object_store::io_deadline();
-
         if uncached_data_manifests.len() >= 4 {
-            let next = AtomicUsize::new(0);
-            let failed = std::sync::atomic::AtomicBool::new(false);
-            let first_err: parking_lot::Mutex<Option<exn::Exn<IoError>>> =
-                parking_lot::Mutex::new(None);
             let workers = metadata_decode_threads(uncached_data_manifests.len());
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    let next = &next;
-                    let failed = &failed;
-                    let first_err = &first_err;
-                    let items = &uncached_data_manifests;
-                    let host = host.clone();
-                    let tenant = tenant.clone();
-                    scope.spawn(move || {
-                        let _host = host.enter();
-                        let _tenant = tenant.enter();
-                        let _deadline = deadline.replace();
-                        loop {
-                            if failed.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let pos = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(m_idx, _, expected)) = items.get(pos) else {
-                                break;
-                            };
-                            if let Err(err) = self.load_manifest(m_idx, expected) {
-                                let mut slot = first_err.lock();
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
-                                drop(slot);
-                                failed.store(true, Ordering::Release);
-                                break;
-                            }
-                        }
-                    });
-                }
-            });
-            if let Some(err) = first_err.into_inner() {
-                return Err(err);
-            }
+            crate::parquet_reader::metadata::try_map(
+                &uncached_data_manifests,
+                workers,
+                || (),
+                |&(m_idx, _, expected), _| self.load_manifest(m_idx, expected).map(|_| ()),
+            )?;
         }
 
         if include_footers {
@@ -448,58 +408,134 @@ impl IcebergTableSource {
             drop(guard);
 
             if local_footers.len() >= 8 {
-                let next = AtomicUsize::new(0);
-                let failed = std::sync::atomic::AtomicBool::new(false);
-                let first_err: parking_lot::Mutex<Option<exn::Exn<IoError>>> =
-                    parking_lot::Mutex::new(None);
                 let workers = metadata_decode_threads(local_footers.len());
-                let goose_files = &goose_files;
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let next = &next;
-                        let failed = &failed;
-                        let first_err = &first_err;
-                        let items = &local_footers;
-                        let host = host.clone();
-                        let tenant = tenant.clone();
-                        scope.spawn(move || {
-                            let _host = host.enter();
-                            let _tenant = tenant.enter();
-                            let _deadline = deadline.replace();
-                            loop {
-                                if failed.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                let pos = next.fetch_add(1, Ordering::Relaxed);
-                                let Some((resolved_key, known_len, is_goose)) = items.get(pos)
-                                else {
-                                    break;
-                                };
-                                let loaded = if *is_goose {
-                                    self.load_goose_cached(resolved_key, *known_len)
-                                        .map(|file| goose_files.lock().push(file))
-                                } else {
-                                    self.load_footer_cached(resolved_key, None).map(|_| ())
-                                };
-                                if let Err(err) = loaded {
-                                    let mut slot = first_err.lock();
-                                    if slot.is_none() {
-                                        *slot = Some(err);
-                                    }
-                                    drop(slot);
-                                    failed.store(true, Ordering::Release);
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                });
-                if let Some(err) = first_err.into_inner() {
-                    return Err(err);
-                }
+                let loaded = crate::parquet_reader::metadata::try_map(
+                    &local_footers,
+                    workers,
+                    || (),
+                    |(resolved_key, known_len, is_goose), _| {
+                        if *is_goose {
+                            self.load_goose_cached(resolved_key, *known_len).map(Some)
+                        } else {
+                            self.load_footer_cached(resolved_key, None).map(|_| None)
+                        }
+                    },
+                )?;
+                goose_files.lock().extend(loaded.into_iter().flatten());
             }
         }
 
         Ok(goose_files.into_inner())
+    }
+}
+
+/// A scan driver's `io_uring` reads of an Iceberg table's local data files. Parquet splits and
+/// the stored split of every `.goose` split, adapted or not, read through the driver's ring.
+/// Parquet splits that adapt an evolved schema read through the table source.
+pub(super) struct IcebergLocalPrefetcher {
+    pub(super) driver: crate::local_scan::LocalUringDriver,
+}
+
+impl goose_vector::LocalScanPrefetcher for IcebergLocalPrefetcher {
+    fn prefetch(
+        &mut self,
+        morsel: &crate::table_source::IoMorsel,
+        budget_bytes: usize,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        if let Some(goose) = morsel.downcast_custom::<super::goose_file::IcebergGooseMorsel>() {
+            return crate::goose_db::prefetch_goose_morsel(
+                &self.driver,
+                &goose.inner,
+                budget_bytes,
+            );
+        }
+        if morsel
+            .downcast_custom::<super::IcebergAdaptedMorsel>()
+            .is_some()
+        {
+            return None;
+        }
+        crate::parquet_reader::prefetch_parquet_morsel(&self.driver, morsel, budget_bytes)
+    }
+
+    fn open_morsel_cursor(
+        &mut self,
+        _source: &dyn crate::table_source::TableSource,
+        morsel: &crate::table_source::IoMorsel,
+        handle: &mut Option<Box<dyn std::any::Any + Send>>,
+        batch_size: usize,
+        max_window_bytes: usize,
+    ) -> exn::Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
+        if let Some(goose) = morsel.downcast_custom::<super::goose_file::IcebergGooseMorsel>() {
+            let inner = crate::goose_db::open_goose_morsel_cursor_with_driver(
+                &self.driver,
+                &goose.inner,
+                handle,
+                batch_size,
+                max_window_bytes,
+            )?;
+            return Ok(super::goose_file::wrap_adapted_goose_cursor(goose, inner));
+        }
+        if let Some(adapted) = morsel.downcast_custom::<super::IcebergAdaptedMorsel>() {
+            return Ok(Some(Box::new(super::morsel::AdaptedIcebergCursor::new(
+                adapted,
+                batch_size,
+                max_window_bytes,
+            ))));
+        }
+        crate::parquet_reader::open_parquet_morsel_cursor(
+            &self.driver,
+            morsel,
+            handle,
+            batch_size,
+            max_window_bytes,
+        )
+    }
+
+    fn read_morsel_streaming(
+        &mut self,
+        source: &dyn crate::table_source::TableSource,
+        morsel: &crate::table_source::IoMorsel,
+        handle: Option<Box<dyn std::any::Any + Send>>,
+        batch_size: usize,
+        max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(goose_vector::RowVector) -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError> {
+        let mut handle = handle;
+        let result = if let Some(goose) =
+            morsel.downcast_custom::<super::goose_file::IcebergGooseMorsel>()
+        {
+            super::goose_file::stream_goose_morsel_with_driver(
+                &self.driver,
+                goose,
+                &mut handle,
+                batch_size,
+                max_window_bytes,
+                on_batch,
+            )
+        } else if morsel
+            .downcast_custom::<super::IcebergAdaptedMorsel>()
+            .is_some()
+        {
+            source.read_morsel_streaming(morsel, batch_size, max_window_bytes, on_batch)
+        } else {
+            crate::parquet_reader::read_parquet_morsel_streaming(
+                &self.driver,
+                morsel,
+                handle.take(),
+                batch_size,
+                max_window_bytes,
+                on_batch,
+            )
+        };
+        // A split that reads nothing leaves its prefetched ranges unconsumed.
+        if let Some(handle) = handle {
+            self.driver.discard_handle(handle);
+        }
+        result
+    }
+
+    fn discard(&mut self, handle: Box<dyn std::any::Any + Send>) {
+        self.driver.discard_handle(handle);
     }
 }

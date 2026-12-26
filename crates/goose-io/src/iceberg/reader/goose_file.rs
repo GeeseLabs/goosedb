@@ -31,12 +31,11 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::Weak;
 
-use goose_ir::DataType;
+use goose_function::stats::ColumnStats;
+use goose_function::stats::can_prune_with_filters;
 use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::ConstantVector;
@@ -45,18 +44,24 @@ use goose_vector::MorselBatchCursor;
 use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::RuntimeFilter;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 use roaring::RoaringTreemap;
 
 use super::IcebergTableSource;
 use super::TrackedFile;
+use super::cache::BoundedWeakCache;
 use super::deletes::BoundEqualityDelete;
 use super::deletes::EqualityDeleteSet;
+use super::evolution::ColumnMappingContext;
 use super::evolution::FileColumnSource;
 use super::evolution::build_goose_column_mapping;
 use super::evolution::planned_leaves;
 use super::evolution::promote_vector;
 use super::evolution::widen_scalar_stat;
-use crate::error::IoError;
+use super::morsel::RowFilterMode;
+use super::morsel::eval_lineage_column;
+use crate::IoError;
 use crate::goose_db::GooseFile;
 use crate::goose_db::GooseTableSource;
 use crate::goose_db::read_goose_morsel_streaming_with_driver;
@@ -65,13 +70,9 @@ use crate::object_store::ObjectStore;
 use crate::parquet_decoder::EarlyPredicate;
 use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_reader::collect_table_early_predicates;
-use crate::prefetch::MorselPrefetchHub;
-use crate::prefetch::ObjectStoreScanOptions;
-use crate::prefetch::RgPrefetchPlan;
-use crate::runtime_filter::RuntimeFilter;
-use crate::runtime_filter::RuntimeFilterKind;
-use crate::stats::ColumnStats;
-use crate::stats::can_prune_with_filters;
+use crate::parquet_reader::prefetch::MorselPrefetchHub;
+use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
+use crate::parquet_reader::prefetch::RgPrefetchPlan;
 use crate::table_source::AdaptiveFilterFeedback;
 use crate::table_source::IoMorsel;
 use crate::table_source::ScanPlanStats;
@@ -121,39 +122,28 @@ const RESIDENT_GOOSE_FILES: usize = 256;
 
 /// The opened `.goose` data files of one table source, bounded to
 /// [`RESIDENT_GOOSE_FILES`] resident files.
-#[derive(Default)]
-pub(super) struct GooseFileCache {
-    files: HashMap<String, Weak<GooseDataFile>>,
-    resident: VecDeque<Arc<GooseDataFile>>,
+pub(super) struct GooseFileCache(BoundedWeakCache<String, GooseDataFile>);
+
+impl Default for GooseFileCache {
+    fn default() -> Self {
+        Self(BoundedWeakCache::new(RESIDENT_GOOSE_FILES, usize::MAX))
+    }
 }
 
 impl GooseFileCache {
     pub(super) fn get(&self, key: &str) -> Option<Arc<GooseDataFile>> {
-        self.files.get(key)?.upgrade()
+        self.0.get(key)
     }
 
     /// Every file still reachable, with its key.
     pub(super) fn live(&self) -> impl Iterator<Item = (&String, Arc<GooseDataFile>)> {
-        self.files
-            .iter()
-            .filter_map(|(key, file)| Some((key, file.upgrade()?)))
+        self.0.live()
     }
 
     /// Caches `file` unless `key` is already open. Returns the cached file and whether
     /// `file` was inserted.
     fn insert(&mut self, key: String, file: Arc<GooseDataFile>) -> (Arc<GooseDataFile>, bool) {
-        if let Some(existing) = self.get(&key) {
-            return (existing, false);
-        }
-        if self.files.len() >= 2 * RESIDENT_GOOSE_FILES {
-            self.files.retain(|_, file| file.strong_count() > 0);
-        }
-        self.files.insert(key, Arc::downgrade(&file));
-        self.resident.push_back(Arc::clone(&file));
-        if self.resident.len() > RESIDENT_GOOSE_FILES {
-            self.resident.pop_front();
-        }
-        (file, true)
+        self.0.insert(key, file, 0)
     }
 }
 
@@ -165,8 +155,7 @@ pub struct GooseAdaptPlan {
     column_sources: Vec<FileColumnSource>,
     /// Stored column read into position `i` of each batch.
     file_columns: Vec<usize>,
-    delete_positions: Option<Arc<RoaringTreemap>>,
-    keep_positions: Option<Arc<RoaringTreemap>>,
+    row_filter: RowFilterMode,
     eq_deletes: Vec<BoundEqualityDelete>,
     predicates: Vec<(usize, Vec<EarlyPredicate>)>,
     runtime_filters: Arc<Vec<RuntimeFilter>>,
@@ -356,6 +345,33 @@ pub(super) struct GooseScanRequest<'a> {
     pub(super) drivers: usize,
 }
 
+/// Per-file inputs for planning one `.goose` data file in a table scan.
+pub(super) struct GooseFilePlanInput<'a> {
+    pub(super) resolved_key: &'a str,
+    pub(super) tracked: &'a TrackedFile,
+    pub(super) lineage: (Option<i64>, i64),
+    pub(super) delete_positions: Option<Arc<RoaringTreemap>>,
+    pub(super) raw_eq_deletes: Option<&'a Arc<Vec<Arc<EqualityDeleteSet>>>>,
+}
+
+/// Shared scan inputs for planning `.goose` data files in an incremental diff scan.
+pub(super) struct GooseDiffScanRequest<'a> {
+    pub(super) diff_schema: &'a Schema,
+    pub(super) proj_indices: &'a [usize],
+    pub(super) filters: &'a [Expr],
+    pub(super) runtime_filters: &'a [RuntimeFilter],
+    pub(super) rf_arc: &'a Arc<Vec<RuntimeFilter>>,
+}
+
+/// Per-file inputs for planning one `.goose` data file in an incremental diff scan.
+pub(super) struct GooseDiffFileInput<'a> {
+    pub(super) resolved_key: &'a str,
+    pub(super) tracked: &'a TrackedFile,
+    pub(super) lineage: (Option<i64>, i64),
+    pub(super) weight: i64,
+    pub(super) row_filter: RowFilterMode,
+}
+
 /// Number of positions in `[start, start + len)` that `deleted` holds.
 pub(super) fn deleted_in_range(deleted: &RoaringTreemap, start: u64, len: u64) -> u64 {
     if len == 0 {
@@ -436,21 +452,20 @@ impl IcebergTableSource {
     }
 
     /// Plans the splits of one surviving `.goose` data file into `planner`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "carries the per-file manifest, delete and lineage inputs of the scan"
-    )]
     pub(super) fn plan_goose_data_file(
         &self,
         request: &GooseScanRequest<'_>,
-        resolved_key: &str,
-        tracked: &TrackedFile,
-        lineage: (Option<i64>, i64),
-        delete_positions: Option<Arc<RoaringTreemap>>,
-        raw_eq_deletes: Option<&Arc<Vec<Arc<EqualityDeleteSet>>>>,
+        input: GooseFilePlanInput<'_>,
         planner: &mut GooseScanPlanner,
         stats: &mut ScanPlanStats,
     ) -> exn::Result<(), IoError> {
+        let GooseFilePlanInput {
+            resolved_key,
+            tracked,
+            lineage,
+            delete_positions,
+            raw_eq_deletes,
+        } = input;
         let df = &tracked.file;
         let known_len = (df.file_size_in_bytes > 0).then_some(df.file_size_in_bytes as u64);
         let file = self.load_goose_cached(resolved_key, known_len)?;
@@ -460,12 +475,14 @@ impl IcebergTableSource {
         let (column_sources, is_identity) = build_goose_column_mapping(
             file_schema,
             file.field_ids.as_deref(),
-            &target_schema,
-            &target_fields,
-            self.name_mapping.as_deref(),
-            df,
-            self.partition_specs.get(&tracked.spec_id),
-            lineage,
+            &ColumnMappingContext {
+                table_schema: &target_schema,
+                ice_fields: &target_fields,
+                name_mapping: self.name_mapping.as_deref(),
+                df,
+                part_spec: self.partition_specs.get(&tracked.spec_id),
+                lineage,
+            },
         )?;
         let delete_positions = delete_positions.filter(|d| !d.is_empty());
 
@@ -496,14 +513,18 @@ impl IcebergTableSource {
             let source = view.as_ref().unwrap_or(&file.source);
             let deleted = delete_positions.as_deref();
             let (inner, inner_stats) = source.plan_morsels_with_shared_state(
-                request.projection,
-                request.filters,
-                request.runtime_filters,
-                request.drivers,
-                planner.filter_feedback.as_ref(),
-                &mut planner.prefetch_plans,
-                &mut |_, first_row, rows| {
-                    Ok(deleted.is_some_and(|d| deleted_in_range(d, first_row, rows) >= rows))
+                crate::goose_db::scan::GooseScanPlanInput {
+                    projection: request.projection,
+                    filters: request.filters,
+                    runtime_filters: request.runtime_filters,
+                    drivers: request.drivers,
+                },
+                crate::goose_db::scan::StripePlanContext {
+                    filter_feedback: planner.filter_feedback.as_ref(),
+                    prefetch_plans: &mut planner.prefetch_plans,
+                    skip_stripe: &mut |_, first_row, rows| {
+                        Ok(deleted.is_some_and(|d| deleted_in_range(d, first_row, rows) >= rows))
+                    },
                 },
             )?;
             add_stats(&inner_stats);
@@ -582,8 +603,7 @@ impl IcebergTableSource {
             output_schema,
             column_sources,
             file_columns,
-            delete_positions,
-            keep_positions: None,
+            row_filter: RowFilterMode::Exclude(delete_positions),
             eq_deletes,
             predicates,
             runtime_filters: Arc::clone(request.rf_arc),
@@ -594,11 +614,7 @@ impl IcebergTableSource {
         // every stored row's file position is known.
         let mut skip =
             |stripe_idx: usize, first_row: u64, rows: u64| -> exn::Result<bool, IoError> {
-                let all_deleted = plan
-                    .delete_positions
-                    .as_deref()
-                    .is_some_and(|deleted| deleted_in_range(deleted, first_row, rows) >= rows);
-                if rows == 0 || all_deleted {
+                if plan.row_filter.skips_range(first_row, rows) {
                     return Ok(true);
                 }
                 if request.zone_filters.is_empty() {
@@ -614,13 +630,17 @@ impl IcebergTableSource {
                 ))
             };
         let (inner, inner_stats) = file.source.plan_morsels_with_shared_state(
-            Some(&plan.file_columns),
-            &file_filters,
-            &file_runtime_filters,
-            if positional { 1 } else { request.drivers },
-            None,
-            &mut planner.prefetch_plans,
-            &mut skip,
+            crate::goose_db::scan::GooseScanPlanInput {
+                projection: Some(&plan.file_columns),
+                filters: &file_filters,
+                runtime_filters: &file_runtime_filters,
+                drivers: if positional { 1 } else { request.drivers },
+            },
+            crate::goose_db::scan::StripePlanContext {
+                filter_feedback: None,
+                prefetch_plans: &mut planner.prefetch_plans,
+                skip_stripe: &mut skip,
+            },
         )?;
         add_stats(&inner_stats);
         planner.pending.reserve(inner.len());
@@ -652,26 +672,27 @@ impl IcebergTableSource {
 
     /// Plans an adapted `.goose` split for an incremental diff scan (always positional so `_pos`,
     /// `delete_positions`, and `keep_positions` resolve against exact 0-based file row positions).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "diff scan passes virtual column sources, row filter mode, and planner state"
-    )]
     pub(super) fn plan_goose_diff_file(
         &self,
-        resolved_key: &str,
-        tracked: &TrackedFile,
-        lineage: (Option<i64>, i64),
-        diff_schema: &Schema,
-        proj_indices: &[usize],
-        filters: &[Expr],
-        runtime_filters: &[RuntimeFilter],
-        rf_arc: &Arc<Vec<RuntimeFilter>>,
-        weight: i64,
-        delete_positions: Option<Arc<RoaringTreemap>>,
-        keep_positions: Option<Arc<RoaringTreemap>>,
+        scan: &GooseDiffScanRequest<'_>,
+        input: GooseDiffFileInput<'_>,
         planner: &mut GooseScanPlanner,
         stats: &mut ScanPlanStats,
     ) -> exn::Result<(), IoError> {
+        let GooseDiffScanRequest {
+            diff_schema,
+            proj_indices,
+            filters,
+            runtime_filters,
+            rf_arc,
+        } = *scan;
+        let GooseDiffFileInput {
+            resolved_key,
+            tracked,
+            lineage,
+            weight,
+            row_filter,
+        } = input;
         let df = &tracked.file;
         let known_len = (df.file_size_in_bytes > 0).then_some(df.file_size_in_bytes as u64);
         let file = self.load_goose_cached(resolved_key, known_len)?;
@@ -679,12 +700,14 @@ impl IcebergTableSource {
         let (mut column_sources, _) = build_goose_column_mapping(
             file_schema,
             file.field_ids.as_deref(),
-            &self.schema,
-            &self.ice_fields,
-            self.name_mapping.as_deref(),
-            df,
-            self.partition_specs.get(&tracked.spec_id),
-            lineage,
+            &ColumnMappingContext {
+                table_schema: &self.schema,
+                ice_fields: &self.ice_fields,
+                name_mapping: self.name_mapping.as_deref(),
+                df,
+                part_spec: self.partition_specs.get(&tracked.spec_id),
+                lineage,
+            },
         )?;
         column_sources.push(FileColumnSource::Constant(goose_ir::ScalarValue::Utf8(
             df.file_path.clone(),
@@ -698,7 +721,10 @@ impl IcebergTableSource {
             weight,
         )));
 
-        let delete_positions = delete_positions.filter(|d| !d.is_empty());
+        let row_filter = match row_filter {
+            RowFilterMode::Exclude(d) => RowFilterMode::Exclude(d.filter(|b| !b.is_empty())),
+            inc => inc,
+        };
         let predicates = collect_table_early_predicates(diff_schema, runtime_filters, filters);
         let mut file_columns = planned_leaves(
             &column_sources,
@@ -723,8 +749,7 @@ impl IcebergTableSource {
             output_schema,
             column_sources,
             file_columns,
-            delete_positions,
-            keep_positions,
+            row_filter,
             eq_deletes: Vec::new(),
             predicates,
             runtime_filters: Arc::clone(rf_arc),
@@ -733,27 +758,20 @@ impl IcebergTableSource {
 
         let mut skip =
             |_stripe_idx: usize, first_row: u64, rows: u64| -> exn::Result<bool, IoError> {
-                if rows == 0 {
-                    return Ok(true);
-                }
-                if let Some(keep) = plan.keep_positions.as_deref() {
-                    return Ok(deleted_in_range(keep, first_row, rows) == 0);
-                }
-                if let Some(deleted) = plan.delete_positions.as_deref()
-                    && deleted_in_range(deleted, first_row, rows) >= rows
-                {
-                    return Ok(true);
-                }
-                Ok(false)
+                Ok(plan.row_filter.skips_range(first_row, rows))
             };
         let (inner, inner_stats) = file.source.plan_morsels_with_shared_state(
-            Some(&plan.file_columns),
-            &[],
-            &[],
-            1,
-            None,
-            &mut planner.prefetch_plans,
-            &mut skip,
+            crate::goose_db::scan::GooseScanPlanInput {
+                projection: Some(&plan.file_columns),
+                filters: &[],
+                runtime_filters: &[],
+                drivers: 1,
+            },
+            crate::goose_db::scan::StripePlanContext {
+                filter_feedback: None,
+                prefetch_plans: &mut planner.prefetch_plans,
+                skip_stripe: &mut skip,
+            },
         )?;
         stats.total_row_groups += inner_stats.total_row_groups;
         stats.pruned_row_groups += inner_stats.pruned_row_groups;
@@ -987,15 +1005,7 @@ fn adapt_goose_batch(
         return Ok(None);
     }
     // 1. Position deletes / deletion vectors or diff keep-set.
-    let mut sel = if let Some(keep) = plan.keep_positions.as_deref() {
-        Some(crate::parquet_reader::morsel::build_include_selectivity(
-            rows, start, keep,
-        ))
-    } else {
-        plan.delete_positions.as_deref().and_then(|deleted| {
-            crate::parquet_reader::morsel::build_delete_selectivity(rows, start, deleted)
-        })
-    };
+    let mut sel = plan.row_filter.build_selectivity(rows, start);
     if sel.as_ref().is_some_and(|s| s.active_count() == 0) {
         return Ok(None);
     }
@@ -1076,27 +1086,7 @@ fn table_column(
             add_position,
         } => {
             let stored = file_col_idx.map(stored).transpose()?;
-            let mut values = Vec::with_capacity(rows);
-            for r in 0..rows {
-                let value = stored.map(|v| v.get_scalar(r)).filter(|v| !v.is_null());
-                values.push(match (value, fallback) {
-                    (Some(value), _) => value,
-                    (None, Some(base)) => {
-                        let offset = if *add_position {
-                            i64::try_from(start + r as u64)
-                                .map_err(|_| IoError::overflow("Iceberg row position overflow"))?
-                        } else {
-                            0
-                        };
-                        goose_ir::ScalarValue::Int64(
-                            base.checked_add(offset)
-                                .ok_or_else(|| IoError::overflow("Iceberg row ID overflow"))?,
-                        )
-                    }
-                    (None, None) => goose_ir::ScalarValue::Null(DataType::Int64),
-                });
-            }
-            Vector::from_scalars(&DataType::Int64, &values).map_err(IoError::from_vector)?
+            eval_lineage_column(start, rows, stored, *fallback, *add_position, None)?
         }
         FileColumnSource::Nested { .. } => {
             exn::bail!(IoError::internal(

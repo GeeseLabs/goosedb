@@ -17,29 +17,37 @@ use std::fmt;
 use std::sync::Arc;
 
 use goose_ir::Expr;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 pub use goose_vector::CustomMorsel;
 pub use goose_vector::IoMorsel;
+use goose_vector::IoSignalWaker;
+use goose_vector::IoWakeSignal;
 pub use goose_vector::MemoryMorsel;
+use goose_vector::MorselBatchCursor;
+use goose_vector::MorselPoll;
+use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 pub use goose_vector::ScanPlanRequest;
 pub use goose_vector::ScanPlanStats;
+use goose_vector::SelectivityVector;
 pub use goose_vector::SinkCommitInfo;
 pub use goose_vector::SinkDriverWriter;
 pub use goose_vector::SinkRuntime;
 pub use goose_vector::TableSource;
 pub use goose_vector::WireGrantEntry;
 pub use goose_vector::WorkerStorageProvider;
+use goose_vector::runtime_filter::RuntimeFilter;
+use parquet::basic::SortOrder;
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::reader::SerializedFileReader;
+use parquet::file::statistics::Statistics;
 use roaring::RoaringTreemap;
 
 use crate::IoError;
 use crate::object_store::ObjectStore;
+use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
+use crate::parquet_reader::prefetch::PrefetchMorselTicket;
 use crate::pread::PreadFile;
-use crate::prefetch::ObjectStoreScanOptions;
-use crate::prefetch::PrefetchMorselTicket;
-use crate::runtime_filter::RuntimeFilter;
 
 pub(crate) fn collect_morsel(
     source: &dyn TableSource,
@@ -71,7 +79,6 @@ pub(crate) fn emit_window(
 }
 
 pub use goose_parquet::filter::AdaptiveFilterFeedback;
-pub use goose_parquet::filter::ColumnFilterFeedback;
 
 /// Bytes of a UUID decoded to its hyphenated text form.
 const UUID_TEXT_BYTES: usize = 36;
@@ -100,7 +107,6 @@ pub struct ParquetMorsel {
     pub struct_leaf_paths: Option<Arc<std::collections::HashMap<usize, Vec<Vec<String>>>>>,
     pub full_schema: Arc<Schema>,
     pub delete_positions: Option<Arc<RoaringTreemap>>,
-    pub cached_reader: Option<Arc<SerializedFileReader<PreadFile>>>,
     pub cached_metadata: Option<Arc<ParquetMetaData>>,
     /// Original footer flags. Decoded integer statistics do not preserve explicit false flags.
     pub exactness: Option<Arc<goose_parquet::endpoints::FooterExactness>>,
@@ -109,6 +115,7 @@ pub struct ParquetMorsel {
     pub scan_filters: Arc<Vec<Expr>>,
     pub filter_feedback: Option<Arc<AdaptiveFilterFeedback>>,
     pub object_store: Option<Box<ObjectStoreMorselContext>>,
+    pub(crate) plan: Option<Box<crate::parquet_reader::ParquetMorselPlan>>,
 }
 
 impl fmt::Debug for ParquetMorsel {
@@ -120,7 +127,6 @@ impl fmt::Debug for ParquetMorsel {
             .field("num_rows", &self.num_rows)
             .field("rg_file_row_offset", &self.rg_file_row_offset)
             .field("projection", &self.projection)
-            .field("has_cached_reader", &self.cached_reader.is_some())
             .field("has_cached_metadata", &self.cached_metadata.is_some())
             .field("has_object_store", &self.object_store.is_some())
             .field(
@@ -132,11 +138,27 @@ impl fmt::Debug for ParquetMorsel {
             )
             .field("num_runtime_filters", &self.runtime_filters.len())
             .field("num_scan_filters", &self.scan_filters.len())
+            .field("has_plan", &self.plan.is_some())
             .finish()
     }
 }
 
 impl ParquetMorsel {
+    /// Returns the output column indices projected by this split against the table schema,
+    /// accounting for Hive/schema alignment and residual batch filters.
+    pub fn output_projection(&self) -> Option<&[usize]> {
+        let plan = self.plan.as_deref();
+        let base = plan
+            .and_then(|p| p.alignment.as_deref())
+            .map(|a| a.full_projection.as_slice())
+            .or(self.projection.as_deref());
+        if let Some(filters) = plan.and_then(|p| p.filters.as_deref()) {
+            let len = filters.output.len();
+            return base.map(|cols| &cols[..len.min(cols.len())]);
+        }
+        base
+    }
+
     pub(crate) fn set_variant_paths(
         &mut self,
         fields: &[(usize, Arc<[Vec<String>]>)],
@@ -182,10 +204,7 @@ impl ParquetMorsel {
     }
 
     pub(crate) fn local_metadata(&self) -> Option<&ParquetMetaData> {
-        use parquet::file::reader::FileReader;
-        self.cached_metadata
-            .as_deref()
-            .or_else(|| self.cached_reader.as_ref().map(|r| r.metadata()))
+        self.cached_metadata.as_deref()
     }
 
     /// Conservative bounds of one output column over every stored row of this row group,
@@ -201,7 +220,6 @@ impl ParquetMorsel {
         output: usize,
         reserve: &mut dyn FnMut(usize) -> bool,
     ) -> Option<goose_vector::SplitSortBounds> {
-        use goose_ir::ScalarValue;
         let root = match &self.projection {
             Some(cols) => *cols.get(output)?,
             None => output,
@@ -290,8 +308,6 @@ impl ParquetMorsel {
     }
 
     pub(crate) fn integer_bounds(&self, output: usize) -> Option<(i64, i64)> {
-        use parquet::basic::SortOrder;
-        use parquet::file::statistics::Statistics;
         if !self.runtime_filters.is_empty() || !self.scan_filters.is_empty() {
             return None;
         }
@@ -340,10 +356,31 @@ impl CustomMorsel for ParquetMorsel {
         aggs: &[goose_vector::ScanAggSpec],
         partial_schema: Arc<Schema>,
     ) -> Option<Arc<dyn CustomMorsel>> {
+        if self
+            .plan
+            .as_deref()
+            .is_some_and(|p| p.alignment.is_some() || p.pages.is_some() || p.filters.is_some())
+        {
+            return None;
+        }
         self.footer_aggregate(aggs, partial_schema)
     }
 
     fn project_variant_paths(&mut self, fields: &[(usize, Arc<[Vec<String>]>)]) {
+        if let Some(alignment) = self
+            .plan
+            .as_deref()
+            .and_then(|p| p.alignment.as_ref())
+            .cloned()
+        {
+            self.set_variant_paths(fields, alignment.full_projection.len(), |output| {
+                alignment
+                    .phys_col_to_inner_pos
+                    .get(alignment.full_projection.get(output)?)
+                    .copied()
+            });
+            return;
+        }
         let outputs = self
             .projection
             .as_deref()
@@ -354,10 +391,12 @@ impl CustomMorsel for ParquetMorsel {
     fn io_state(&self) -> goose_vector::MorselIoState {
         if self.object_store.is_none()
             || self.num_rows == 0
-            || self
-                .runtime_filters
-                .iter()
-                .any(|filter| matches!(filter.kind, crate::RuntimeFilterKind::Empty))
+            || self.runtime_filters.iter().any(|filter| {
+                matches!(
+                    filter.kind,
+                    goose_vector::runtime_filter::RuntimeFilterKind::Empty
+                )
+            })
         {
             return goose_vector::MorselIoState::Ready;
         }
@@ -461,4 +500,201 @@ pub fn source_partition_columns(source: &dyn TableSource) -> Vec<String> {
     } else {
         Vec::new()
     }
+}
+
+/// Accumulates [`goose_vector::TableSource::estimated_key_spread`] over storage units.
+#[derive(Default)]
+pub(crate) struct KeySpread {
+    domain: Option<(i128, i128)>,
+    rows: f64,
+    weighted_span: f64,
+}
+
+impl KeySpread {
+    /// Returns `None` when a unit with non-null keys has no integer bounds.
+    pub(crate) fn add(
+        &mut self,
+        rows: u64,
+        stats: &goose_function::stats::ColumnStats,
+    ) -> Option<()> {
+        if rows == 0 || stats.null_count == Some(rows) {
+            return Some(());
+        }
+        let (lo, hi) = (
+            stats.min.as_ref()?.as_integer()?,
+            stats.max.as_ref()?.as_integer()?,
+        );
+        let (min, max) = self.domain.unwrap_or((lo, hi));
+        self.domain = Some((min.min(lo), max.max(hi)));
+        self.rows += rows as f64;
+        self.weighted_span +=
+            rows as f64 * goose_function::stats::integer_domain_span(lo, hi)? as f64;
+        Some(())
+    }
+
+    pub(crate) fn finish(self) -> Option<f64> {
+        let (min, max) = self.domain?;
+        Some(
+            self.weighted_span
+                / self.rows
+                / goose_function::stats::integer_domain_span(min, max)? as f64,
+        )
+    }
+}
+
+/// Deterministic 128-bit FNV-1a fingerprint used to derive zero-I/O table statistics versions
+/// from resident metadata.
+pub(crate) struct StatsFingerprint {
+    lo: u64,
+    hi: u64,
+}
+
+impl StatsFingerprint {
+    pub(crate) fn new(tag: &str) -> Self {
+        let mut fp = Self {
+            lo: 0xcbf2_9ce4_8422_2325,
+            hi: 0xaf63_dc4c_8601_ec8c,
+        };
+        fp.str(tag);
+        fp
+    }
+
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
+        self.u64(bytes.len() as u64);
+        for &b in bytes {
+            self.lo = (self.lo ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            self.hi = (self.hi ^ u64::from(b.wrapping_add(0x9e))).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    pub(crate) fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+
+    pub(crate) fn u64(&mut self, n: u64) {
+        for b in n.to_le_bytes() {
+            self.lo = (self.lo ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            self.hi = (self.hi ^ u64::from(b.wrapping_add(0x37))).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    pub(crate) fn opt_u64(&mut self, n: Option<u64>) {
+        match n {
+            Some(v) => {
+                self.u64(1);
+                self.u64(v);
+            }
+            None => self.u64(0),
+        }
+    }
+
+    pub(crate) fn opt_i64(&mut self, n: Option<i64>) {
+        match n {
+            Some(v) => {
+                self.u64(1);
+                self.u64(v as u64);
+            }
+            None => self.u64(0),
+        }
+    }
+
+    pub(crate) fn finish(self, prefix: &str) -> String {
+        format!("{prefix}:{:016x}{:016x}", self.lo, self.hi)
+    }
+}
+
+/// Trivial cursor that yields zero batches.
+pub(crate) struct EmptyCursor;
+
+impl MorselBatchCursor for EmptyCursor {
+    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
+        Ok(MorselPoll::Done)
+    }
+}
+
+/// Parks a thread reading a split outside the executor until its pending read completes or
+/// the active I/O deadline expires.
+#[derive(Default)]
+struct IoWaiter {
+    woken: parking_lot::Mutex<bool>,
+    changed: parking_lot::Condvar,
+}
+
+impl IoSignalWaker for IoWaiter {
+    fn wake(&self) {
+        *self.woken.lock() = true;
+        self.changed.notify_all();
+    }
+}
+
+pub(crate) fn wait_for_io(
+    signal: &Arc<dyn IoWakeSignal>,
+    observed: u64,
+) -> exn::Result<(), IoError> {
+    let waiter = Arc::new(IoWaiter::default());
+    if !signal.subscribe(Arc::clone(&waiter) as Arc<dyn IoSignalWaker>, observed) {
+        return Ok(());
+    }
+    let deadline = crate::object_store::io_deadline();
+    let mut woken = waiter.woken.lock();
+    while !*woken {
+        match deadline.remaining_ms() {
+            Some(0) => exn::bail!(IoError::new(
+                goose_ir::ErrorCode::Cancelled,
+                "Scan read deadline expired"
+            )),
+            Some(ms) => {
+                waiter
+                    .changed
+                    .wait_for(&mut woken, std::time::Duration::from_millis(ms));
+            }
+            None => waiter.changed.wait(&mut woken),
+        }
+    }
+    Ok(())
+}
+
+/// Drives any [`MorselBatchCursor`] synchronously to completion (or early stop),
+/// parking on the cursor's [`IoWakeSignal`] with deadline enforcement whenever I/O is pending.
+pub(crate) fn drive_cursor_blocking(
+    mut cursor: Box<dyn MorselBatchCursor>,
+    on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+) -> exn::Result<(), IoError> {
+    loop {
+        match cursor.poll_next_batch()? {
+            MorselPoll::Batch(batch) => {
+                if !on_batch(batch)? {
+                    return Ok(());
+                }
+            }
+            MorselPoll::Done => return Ok(()),
+            MorselPoll::PendingIo { signal, observed } => wait_for_io(&signal, observed)?,
+        }
+    }
+}
+
+/// Builds a selectivity vector excluding deleted row positions in
+/// `[file_row_start, file_row_start + num_rows)`. Returns `None` when no row in the span is
+/// deleted, using O(log n) `range_cardinality` to avoid bitmap construction on untouched spans.
+pub(crate) fn build_delete_selectivity(
+    num_rows: usize,
+    file_row_start: u64,
+    deletes: &RoaringTreemap,
+) -> Option<SelectivityVector> {
+    if num_rows == 0 || deletes.is_empty() {
+        return None;
+    }
+    let file_row_end = file_row_start.saturating_add(num_rows as u64);
+    let deleted_in_span = deletes.range_cardinality(file_row_start..file_row_end);
+    if deleted_in_span == 0 {
+        return None;
+    }
+    if deleted_in_span == num_rows as u64 {
+        return Some(SelectivityVector::empty(num_rows));
+    }
+    let mut bits = MutableBitmap::with_capacity(num_rows);
+    for r in 0..num_rows {
+        bits.push(!deletes.contains(file_row_start + r as u64));
+    }
+    Some(SelectivityVector::from_bitmap(bits.freeze()))
 }

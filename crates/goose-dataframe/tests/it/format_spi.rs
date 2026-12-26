@@ -106,7 +106,7 @@ impl crate::sql_fixture::FixtureQuery<'_> {
             }
         };
         self.copy_sql(
-            config.custom_driver.as_deref().unwrap(),
+            config.custom_driver().unwrap(),
             &config.target_location(),
             overwrite,
             Some(config.max_file_size_bytes),
@@ -244,8 +244,8 @@ fn dataframe_custom_writer_round_trip_and_write_policy() {
     assert!(!location.exists());
 
     let outcome = df.copy_to("bcol", &location, BTreeMap::new()).unwrap();
-    assert_eq!(outcome.format, SinkFormat::Custom);
-    assert_eq!(outcome.custom_driver.as_deref(), Some("bcol"));
+    assert_eq!(outcome.format, SinkFormat::Custom("bcol".into()));
+    assert_eq!(outcome.custom_driver(), Some("bcol"));
     assert_eq!(outcome.rows_written, 96);
     assert_eq!(outcome.files_written, 1);
     assert_eq!(outcome.output_files, vec![location.clone()]);
@@ -339,7 +339,7 @@ fn distributed_custom_stage_scans_two_stateless_workers() {
         .unwrap()
         .copy_with_config(sink_cfg)
         .unwrap();
-    assert_eq!(outcome.custom_driver.as_deref(), Some("bcol"));
+    assert_eq!(outcome.custom_driver(), Some("bcol"));
     assert_eq!(outcome.rows_written, 2048);
     assert!(outcome.files_written > 1);
     assert_eq!(coordinator.writes.load(Ordering::Relaxed), 0);

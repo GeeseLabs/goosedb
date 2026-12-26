@@ -18,38 +18,41 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use goose_function::stats::can_prune_with_stats;
 use goose_ir::Expr;
 use goose_ir::Schema;
+use goose_parquet::pruning::bloom::ADAPTIVE_BAILOUT_PROBES;
+use goose_vector::runtime_filter::RuntimeFilter;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 use parquet::file::metadata::RowGroupMetaData;
 
 use super::CachedParquetFile;
-use super::MemoryBytesStore;
 use super::ParquetAlignment;
+use super::ParquetMorselPlan;
 use super::ParquetTableSource;
-use super::PlannedParquetMorsel;
-use super::bloom;
 use super::filter::SparseRowGroups;
 use super::filter::collect_early_stages;
 use super::filter::collect_table_early_predicates;
 use super::filter::expr_only_uses_schema;
 use super::filter::select_prefetch_columns;
 use super::morsel;
+use super::page_index::BloomProbeState;
 use super::page_index::IndexFile;
 use super::page_index::PageIndexProbeState;
+use super::page_index::PagePlanRequest;
+use super::page_index::bloom_excludes_leaves;
 use super::parallel_row_group_threshold;
 use super::requested_columns;
 use super::row_group_stride;
-use super::wrap_planned_morsel;
-use crate::error::IoError;
+use crate::IoError;
 use crate::object_store::ObjectStore;
+use crate::object_store::memory::MemoryBytesStore;
 use crate::object_store::meta_pipeline::local_metadata_threads;
-use crate::prefetch::MorselPrefetchHub;
-use crate::prefetch::ObjectStoreScanMode;
-use crate::prefetch::ObjectStoreScanOptions;
-use crate::prefetch::RgPrefetchPlan;
-use crate::runtime_filter::RuntimeFilter;
-use crate::runtime_filter::RuntimeFilterKind;
-use crate::stats::can_prune_with_stats;
+use crate::parquet_decoder::EarlyPredicate;
+use crate::parquet_reader::prefetch::MorselPrefetchHub;
+use crate::parquet_reader::prefetch::ObjectStoreScanMode;
+use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
+use crate::parquet_reader::prefetch::RgPrefetchPlan;
 use crate::table_source::AdaptiveFilterFeedback;
 use crate::table_source::IoMorsel;
 use crate::table_source::ObjectStoreMorselContext;
@@ -93,7 +96,7 @@ impl ParquetTableSource {
         } else {
             self.pre_pruned_files
         };
-        if self.files.is_empty() && self.lazy_files.is_empty() {
+        if self.files.is_empty() {
             return Ok((
                 Vec::new(),
                 ScanPlanStats {
@@ -104,8 +107,12 @@ impl ParquetTableSource {
             ));
         }
         let physical = &self.physical_schema;
-        if !self.lazy_files.is_empty()
-            || self.files.iter().any(|file| !file.is_identity(physical))
+        if self.files.is_lazy()
+            || self
+                .files
+                .eager_slice()
+                .iter()
+                .any(|file| !file.is_identity(physical))
             || self.schema().len() != physical.len()
             || projection.is_some_and(|cols| cols.iter().any(|&i| i >= physical.len()))
             || filters.iter().any(|e| !expr_only_uses_schema(e, physical))
@@ -127,6 +134,7 @@ impl ParquetTableSource {
         let mut pending = Vec::new();
         let files: Vec<&CachedParquetFile> = self
             .files
+            .eager_slice()
             .iter()
             .enumerate()
             .filter(|&(idx, _)| owned.is_none_or(|owned| owned[idx]))
@@ -195,7 +203,7 @@ impl ParquetTableSource {
         let requested = requested_columns(physical, &proj_indices, filters, runtime_filters);
         let page_predicates = collect_table_early_predicates(physical, runtime_filters, filters);
         let planned_columns = scan_chunk_columns(&proj_indices, &page_predicates);
-        let bloom_state = bloom::BloomProbeState::for_columns(physical.len());
+        let bloom_state = BloomProbeState::for_columns(physical.len());
         let parallel_workers =
             if self.object_store.is_none() && files.len() >= LOCAL_PARALLEL_PLAN_MIN_FILES {
                 local_metadata_threads(files.len())
@@ -203,18 +211,6 @@ impl ParquetTableSource {
                 1
             };
         if parallel_workers > 1 {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let failed = std::sync::atomic::AtomicBool::new(false);
-            let first_error: parking_lot::Mutex<Option<exn::Exn<IoError>>> =
-                parking_lot::Mutex::new(None);
-            type PlannedFileSlot =
-                std::sync::OnceLock<(ScanPlanStats, Vec<(PlannedParquetMorsel, Option<usize>)>)>;
-            let slots: Vec<PlannedFileSlot> = (0..files.len())
-                .map(|_| std::sync::OnceLock::new())
-                .collect();
-            let host = goose_ir::GlobalContext::current();
-            let tenant = goose_ir::TenantTag::current();
-            let deadline = crate::object_store::io_deadline();
             let base_plan = FileRowGroupPlan {
                 file_schema: &self.physical_schema,
                 full_schema: &full_schema_arc,
@@ -230,73 +226,32 @@ impl ParquetTableSource {
                 whole_groups,
                 file_prefetch: false,
             };
-            let work = || {
-                let mut unused_page_state = PageIndexProbeState::default();
-                let mut unused_rg_plans = Vec::new();
-                loop {
-                    if failed.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= files.len() {
-                        break;
-                    }
-                    let cf = files[idx];
+            let planned = super::metadata::try_map(
+                &files,
+                parallel_workers,
+                || (PageIndexProbeState::default(), Vec::new()),
+                |&cf, (unused_page_state, unused_rg_plans)| {
                     let mut file_stats = ScanPlanStats::default();
                     let mut file_pending = Vec::new();
-                    let result = cf.validate_selected(physical, &requested).and_then(|()| {
-                        self.plan_cached_file_row_groups(
-                            cf,
-                            &base_plan,
-                            |rg_idx| has_empty_rf || excludes(cf, rg_idx),
-                            &bloom_state,
-                            &mut unused_page_state,
-                            &mut file_stats,
-                            &mut unused_rg_plans,
-                            &mut file_pending,
-                        )
-                    });
-                    match result {
-                        Ok(()) => {
-                            let _ = slots[idx].set((file_stats, file_pending));
-                        }
-                        Err(err) => {
-                            let mut guard = first_error.lock();
-                            if guard.is_none() {
-                                *guard = Some(err);
-                            }
-                            drop(guard);
-                            failed.store(true, std::sync::atomic::Ordering::Release);
-                            break;
-                        }
-                    }
-                }
-            };
-            std::thread::scope(|scope| {
-                for _ in 1..parallel_workers {
-                    let work = &work;
-                    let host = host.clone();
-                    let tenant = tenant.clone();
-                    scope.spawn(move || {
-                        let _host = host.enter();
-                        let _tenant = tenant.enter();
-                        let _deadline = deadline.replace();
-                        work();
-                    });
-                }
-                work();
-            });
-            if let Some(err) = first_error.into_inner() {
-                return Err(err);
-            }
-            let total_morsels: usize = slots
-                .iter()
-                .map(|slot| slot.get().expect("planned local parquet file").1.len())
-                .sum();
+                    cf.validate_selected(physical, &requested)?;
+                    self.plan_cached_file_row_groups(
+                        cf,
+                        &base_plan,
+                        |rg_idx| has_empty_rf || excludes(cf, rg_idx),
+                        &mut RowGroupPlanAcc {
+                            bloom_state: &bloom_state,
+                            page_state: unused_page_state,
+                            stats: &mut file_stats,
+                            rg_plans: unused_rg_plans,
+                            pending: &mut file_pending,
+                        },
+                    )?;
+                    Ok((file_stats, file_pending))
+                },
+            )?;
+            let total_morsels: usize = planned.iter().map(|(_, p)| p.len()).sum();
             pending.reserve(total_morsels);
-            for slot in slots {
-                let (file_stats, mut file_pending) =
-                    slot.into_inner().expect("planned local parquet file");
+            for (file_stats, mut file_pending) in planned {
                 stats.pruned_files += file_stats.pruned_files;
                 stats.total_row_groups += file_stats.total_row_groups;
                 stats.pruned_row_groups += file_stats.pruned_row_groups;
@@ -327,11 +282,13 @@ impl ParquetTableSource {
                             && !crate::parquet_variant::has_nested_parquet_fields(&cf.metadata),
                     },
                     |rg_idx| has_empty_rf || excludes(cf, rg_idx),
-                    &bloom_state,
-                    &mut page_state,
-                    &mut stats,
-                    &mut rg_plans,
-                    &mut pending,
+                    &mut RowGroupPlanAcc {
+                        bloom_state: &bloom_state,
+                        page_state: &mut page_state,
+                        stats: &mut stats,
+                        rg_plans: &mut rg_plans,
+                        pending: &mut pending,
+                    },
                 )?;
             }
         }
@@ -349,11 +306,7 @@ impl ParquetTableSource {
         owned: Option<&[bool]>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let m_size = morsel_size.max(1);
-        let num_files = if !self.lazy_files.is_empty() {
-            self.lazy_files.len()
-        } else {
-            self.files.len()
-        };
+        let num_files = self.files.len();
         let (listed_files, pre_pruned) = match owned {
             Some(owned) => (owned.iter().filter(|&&own| own).count(), 0),
             None => (num_files, self.pre_pruned_files),
@@ -430,19 +383,18 @@ impl ParquetTableSource {
             surviving_indices.push(file_idx);
         }
 
-        if !self.lazy_files.is_empty() {
+        if self.files.is_lazy() {
             self.prefetch_lazy_files(&surviving_indices)?;
         }
 
-        let shared_bloom_state = bloom::BloomProbeState::for_columns(phys_len);
+        let shared_bloom_state = BloomProbeState::for_columns(phys_len);
         let mut shared_page_state = PageIndexProbeState::default();
         let shared_feedback = (!phys_filters.is_empty() || !phys_rfs.is_empty())
             .then(|| AdaptiveFilterFeedback::new(self.physical_schema.len()));
         for file_idx in surviving_indices {
-            let cf = if !self.lazy_files.is_empty() {
-                self.ensure_lazy_file(file_idx)?
-            } else {
-                &self.files[file_idx]
+            let cf = match &self.files {
+                super::ParquetFiles::Lazy(_) => self.ensure_lazy_file(file_idx)?,
+                super::ParquetFiles::Eager(files) => &files[file_idx],
             };
             cf.validate_selected(&self.physical_schema, &requested)?;
             if missing_rejects.iter().any(|(col, predicates)| {
@@ -560,7 +512,7 @@ impl ParquetTableSource {
                         .unwrap_or_default(),
                 })
             });
-            let local_bloom_state = bloom::BloomProbeState::for_columns(cf.file_schema.len());
+            let local_bloom_state = BloomProbeState::for_columns(cf.file_schema.len());
             let mut local_page_state = PageIndexProbeState::default();
             let (bloom_state, page_state) = if is_identity {
                 (&shared_bloom_state, &mut shared_page_state)
@@ -610,32 +562,31 @@ impl ParquetTableSource {
                             || !runtime_filters.is_empty()),
                 },
                 excludes,
-                bloom_state,
-                page_state,
-                &mut stats,
-                &mut rg_plans,
-                &mut pending,
+                &mut RowGroupPlanAcc {
+                    bloom_state,
+                    page_state,
+                    stats: &mut stats,
+                    rg_plans: &mut rg_plans,
+                    pending: &mut pending,
+                },
             )?;
         }
 
         Ok((self.finish_morsels(pending, rg_plans), stats))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Row-group planning threads file metadata, shared Bloom and page-index state, stats, and prefetch accumulators"
-    )]
     fn plan_cached_file_row_groups(
         &self,
         cf: &CachedParquetFile,
         plan: &FileRowGroupPlan<'_>,
         skip_rg: impl Fn(usize) -> bool,
-        bloom_state: &bloom::BloomProbeState,
-        page_state: &mut PageIndexProbeState,
-        stats: &mut ScanPlanStats,
-        rg_plans: &mut Vec<RgPrefetchPlan>,
-        pending: &mut Vec<(PlannedParquetMorsel, Option<usize>)>,
+        acc: &mut RowGroupPlanAcc<'_>,
     ) -> exn::Result<(), IoError> {
+        let bloom_state = acc.bloom_state;
+        let page_state = &mut *acc.page_state;
+        let stats = &mut *acc.stats;
+        let rg_plans = &mut *acc.rg_plans;
+        let pending = &mut *acc.pending;
         let meta = cf.metadata.as_ref();
         let file_key: Arc<str> = Arc::from(cf.key.as_str());
         let mut file_row_offset = 0u64;
@@ -688,7 +639,7 @@ impl ParquetTableSource {
                 skip_rg(rg_idx)
             };
             if skip
-                || bloom::excludes_leaves(
+                || bloom_excludes_leaves(
                     &index,
                     &cf.root_leaf_ranges,
                     rg_idx,
@@ -712,17 +663,17 @@ impl ParquetTableSource {
                         && rg_meta.column(col).column_index_range().is_some()
                 });
             let pages = if has_page_index {
+                let predicates =
+                    cf.page_predicates_for_group(rg_idx, plan.file_schema, plan.page_predicates);
                 cf.index_cache.plan_probed(
                     &index,
-                    rg_idx,
-                    plan.planned_columns,
-                    Some(&cf.page_predicates_for_group(
+                    &PagePlanRequest {
                         rg_idx,
-                        plan.file_schema,
-                        plan.page_predicates,
-                    )),
-                    self.object_store.as_ref(),
-                    self.object_store_opts.coalesce,
+                        projection: plan.planned_columns,
+                        predicates: Some(&predicates),
+                        store: self.object_store.as_ref(),
+                        coalesce: self.object_store_opts.coalesce,
+                    },
                     self.object_store.is_some().then_some(&mut *page_state),
                 )?
             } else {
@@ -747,11 +698,13 @@ impl ParquetTableSource {
                     rg_meta,
                     rg_rows,
                     num_morsels_in_rg,
-                    plan.projection,
-                    plan.runtime_filters,
-                    plan.scan_filters,
-                    plan.filter_feedback,
-                    self.object_store_opts.coalesce,
+                    &RgPrefetchSpec {
+                        proj_indices: plan.projection,
+                        runtime_filters: plan.runtime_filters,
+                        scan_filters: plan.scan_filters,
+                        filter_feedback: plan.filter_feedback,
+                        coalesce: self.object_store_opts.coalesce,
+                    },
                 )?;
                 let sid = rg_plans.len();
                 rg_plans.push(rg_plan);
@@ -775,7 +728,7 @@ impl ParquetTableSource {
                         ));
                     }
                     let count = (range.end - start).min(stride);
-                    let inner = ParquetMorsel {
+                    let morsel = ParquetMorsel {
                         file_key: Arc::clone(&file_key),
                         row_group_idx: rg_idx,
                         start_row_in_rg: start,
@@ -787,7 +740,6 @@ impl ParquetTableSource {
                         struct_leaf_paths: None,
                         full_schema: Arc::clone(plan.full_schema),
                         delete_positions: None,
-                        cached_reader: cf.reader.as_ref().map(Arc::clone),
                         cached_metadata: Some(Arc::clone(&cf.metadata)),
                         exactness: cf.exactness.clone(),
                         pread_file: cf.pread.clone(),
@@ -799,16 +751,15 @@ impl ParquetTableSource {
                             self.object_store.as_ref(),
                             &self.object_store_opts,
                         ),
-                    };
-                    pending.push((
-                        PlannedParquetMorsel {
-                            inner,
+                        plan: ParquetMorselPlan {
                             alignment: plan.alignment.cloned(),
                             pages: pages.clone(),
                             arrow_cache: cf.arrow_cache.clone(),
-                        },
-                        slot_id_opt,
-                    ));
+                            filters: None,
+                        }
+                        .into_opt(),
+                    };
+                    pending.push((morsel, slot_id_opt));
                 }
             }
         }
@@ -820,7 +771,7 @@ impl ParquetTableSource {
 
     fn finish_morsels(
         &self,
-        pending: Vec<(PlannedParquetMorsel, Option<usize>)>,
+        pending: Vec<(ParquetMorsel, Option<usize>)>,
         rg_plans: Vec<RgPrefetchPlan>,
     ) -> Vec<IoMorsel> {
         let hub = (!rg_plans.is_empty()).then(|| {
@@ -836,16 +787,30 @@ impl ParquetTableSource {
         });
         pending
             .into_iter()
-            .map(|(mut planned, slot)| {
-                if let (Some(ctx), Some(hub), Some(slot)) =
-                    (&mut planned.inner.object_store, &hub, slot)
-                {
+            .map(|(mut morsel, slot)| {
+                if let (Some(ctx), Some(hub), Some(slot)) = (&mut morsel.object_store, &hub, slot) {
                     ctx.prefetch_ticket = Some(hub.new_ticket(slot));
                 }
-                wrap_planned_morsel(planned)
+                IoMorsel::custom(morsel)
             })
             .collect()
     }
+}
+
+struct RowGroupPlanAcc<'a> {
+    bloom_state: &'a BloomProbeState,
+    page_state: &'a mut PageIndexProbeState,
+    stats: &'a mut ScanPlanStats,
+    rg_plans: &'a mut Vec<RgPrefetchPlan>,
+    pending: &'a mut Vec<(ParquetMorsel, Option<usize>)>,
+}
+
+pub(crate) struct RgPrefetchSpec<'a> {
+    pub(crate) proj_indices: &'a [usize],
+    pub(crate) runtime_filters: &'a [RuntimeFilter],
+    pub(crate) scan_filters: &'a [Expr],
+    pub(crate) filter_feedback: Option<&'a Arc<AdaptiveFilterFeedback>>,
+    pub(crate) coalesce: crate::object_store::CoalesceOptions,
 }
 
 // Charge each planned chunk once, including a column used solely inside an exact filter.
@@ -861,28 +826,21 @@ fn scan_chunk_columns(
 }
 
 impl IndexFile<'_> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Prefetch planning computes stage selectivity across row-group metadata and projection"
-    )]
     pub(crate) fn build_rg_prefetch_plan(
         &self,
         rg_meta: &RowGroupMetaData,
         rg_rows: usize,
         num_morsels_in_rg: usize,
-        proj_indices: &[usize],
-        runtime_filters: &[RuntimeFilter],
-        scan_filters: &[Expr],
-        filter_feedback: Option<&Arc<AdaptiveFilterFeedback>>,
-        coalesce: crate::object_store::CoalesceOptions,
+        spec: &RgPrefetchSpec<'_>,
     ) -> exn::Result<RgPrefetchPlan, IoError> {
+        let proj_indices = spec.proj_indices;
         let stages = collect_early_stages(
             proj_indices,
             self.file_schema,
             rg_meta,
             Some(self.metadata.file_metadata()),
-            runtime_filters,
-            scan_filters,
+            spec.runtime_filters,
+            spec.scan_filters,
         );
         let prefetch_col_idxs = select_prefetch_columns(proj_indices, &stages, rg_rows);
         // A filter column whose dictionary is probed first is read only after that probe.
@@ -892,7 +850,7 @@ impl IndexFile<'_> {
                     rg_meta.column(column),
                     &self.file_schema.field(column).data_type,
                     self.file_size,
-                    coalesce,
+                    spec.coalesce,
                 )
                 .is_some()
         };
@@ -915,7 +873,7 @@ impl IndexFile<'_> {
             .iter()
             .map(|stage| stage.est_selectivity)
             .product::<f64>()
-            < crate::prefetch::SPARSE_PASS_RATE;
+            < crate::parquet_reader::prefetch::SPARSE_PASS_RATE;
         let (sparse_deferred_cols, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|&col| {
             sparse
                 && !stages.iter().any(|stage| stage.col_idx == col)
@@ -934,7 +892,7 @@ impl IndexFile<'_> {
             cols,
             num_morsels_in_rg,
         )?;
-        if let Some(feedback) = filter_feedback {
+        if let Some(feedback) = spec.filter_feedback {
             plan.sparse_deferred_cols =
                 RgPrefetchPlan::column_ranges(rg_meta, sparse_deferred_cols)?;
             plan.deferred_cols = RgPrefetchPlan::column_ranges(rg_meta, deferred_cols)?;
@@ -981,13 +939,10 @@ fn collect_index_ranges(
     group: &RowGroupMetaData,
     predicates: &[(usize, Vec<crate::parquet_decoder::EarlyPredicate>)],
     projection: &[usize],
-    bloom: &bloom::BloomProbeState,
+    bloom: &BloomProbeState,
     pages: Option<&PageIndexProbeState>,
     ranges: &mut Vec<crate::ByteRange>,
 ) {
-    use goose_parquet::pruning::bloom::ADAPTIVE_BAILOUT_PROBES;
-
-    use crate::parquet_decoder::EarlyPredicate;
     let mut need_offsets = false;
     for (col, tests) in predicates {
         let column = group.column(*col);

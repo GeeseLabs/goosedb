@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use goose_vector::Vector;
@@ -35,7 +36,6 @@ impl Key {
         hash.update(&len.to_le_bytes());
         // Encode the decoding parameters (type, ordinal, codec) separately
         // from the bytes, so identical pages with different meanings never mix.
-        use std::hash::Hasher;
         let mut params = std::hash::DefaultHasher::new();
         context.hash(&mut params);
         hash.update(&params.finish().to_le_bytes());

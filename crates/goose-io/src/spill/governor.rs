@@ -21,515 +21,30 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use parking_lot::Mutex;
 
-use crate::error::IoError;
+use super::account::GUARDED_PCT;
+use super::account::OVERFLOW_PCT;
+pub use super::account::QuerySpillAccount;
+pub use super::account::QuerySpillState;
+use super::account::RECLAIM_PCT;
+use super::account::RESUME_PCT;
+pub use super::account::ReclaimOutcome;
+pub use super::account::ShedOutcome;
+pub use super::account::ShedVictim;
+pub use super::account::SpillCapacityPolicy;
+#[cfg(feature = "test-utils")]
+pub use super::account::SpillFaultHook;
+pub use super::account::SpillPressureState;
+pub use super::account::SpillSpaceReclaimer;
+pub use super::account::SpillTier;
+use crate::IoError;
 use crate::spill::volume::OsVolumeProbe;
 use crate::spill::volume::SpillVolumeProbe;
 use crate::spill::volume::SpillVolumeSnapshot;
-
-/// Default protected headroom floor on a dedicated scratch volume (`8 GiB`).
-const DEFAULT_DEDICATED_RESERVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-/// Default protected headroom floor when spill shares `/` (`16 GiB`).
-const DEFAULT_ROOT_RESERVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-/// Default protected headroom percentage on dedicated scratch volumes (`5%`).
-const DEFAULT_DEDICATED_RESERVE_PCT: u64 = 5;
-/// Default protected headroom percentage when spill shares `/` (`10%`).
-const DEFAULT_ROOT_RESERVE_PCT: u64 = 10;
-/// Floor for adaptive reserve clamping on constrained development/CI volumes (`64 MiB`).
-const ADAPTIVE_MIN_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
-/// Default minimum free inodes kept available before rejecting new spill files.
-const DEFAULT_MIN_FREE_INODES: u64 = 64;
-/// Default interval between cached `fstatfs` volume refreshes.
-const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Pressure watermark percentages against usable device headroom.
-const GUARDED_PCT: u64 = 75;
-const RECLAIM_PCT: u64 = 85;
-const OVERFLOW_PCT: u64 = 90;
-const RESUME_PCT: u64 = 65;
-
-/// Hysteresis pressure level for a physical spill device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpillPressureState {
-    Normal,
-    Guarded,
-    Reclaim,
-    Overflow,
-    Critical,
-}
-
-/// Physical bytes released by a [`SpillSpaceReclaimer`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ReclaimOutcome {
-    pub reclaimed_bytes: u64,
-    pub still_pinned_bytes: u64,
-}
-
-/// Hook implemented by disposable local caches (such as scan-cache tiers) so spill
-/// pressure can suspend fills and reclaim local storage before rejecting spill extents.
-pub trait SpillSpaceReclaimer: Send + Sync {
-    fn suspend_fills(&self, device_id: u64);
-    fn reclaim(&self, device_id: u64, target_bytes: u64) -> exn::Result<ReclaimOutcome, IoError>;
-    fn resume_fills(&self, device_id: u64);
-    /// Returns `false` once a weak reclaimer's backing cache has been dropped so the governor
-    /// can prune stale entries when new caches register.
-    fn is_alive(&self) -> bool {
-        true
-    }
-}
-
-/// Deterministic I/O fault injection hooks compiled only under tests or `test-utils`.
-#[cfg(feature = "test-utils")]
-#[doc(hidden)]
-pub trait SpillFaultHook: Send + Sync {
-    /// Called before writing `len` bytes at `offset` in `path`.
-    /// Return `Ok(None)` to allow the full write, `Ok(Some(n))` to cap this syscall to `n`
-    /// bytes (then invoke `before_write` again at `offset + n`), or `Err(io_err)` to inject
-    /// a write failure.
-    fn before_write(
-        &self,
-        _path: &Path,
-        _offset: u64,
-        _len: usize,
-    ) -> std::io::Result<Option<usize>> {
-        Ok(None)
-    }
-
-    fn before_flush(&self, _path: &Path) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    fn before_unlink(&self, _path: &Path) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Capacity policy enforced by [`SpillGovernor`] on each physical filesystem device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpillCapacityPolicy {
-    /// Optional explicit upper bound on spill bytes accounted on a single device.
-    pub max_bytes: Option<u64>,
-    /// Minimum free bytes protected on dedicated scratch volumes.
-    pub dedicated_reserve_bytes: u64,
-    /// Minimum free bytes protected when spill shares the root filesystem (`/`).
-    pub root_reserve_bytes: u64,
-    /// Percentage (`0..=100`) of total volume capacity kept in reserve on dedicated volumes.
-    pub dedicated_reserve_pct: u64,
-    /// Percentage (`0..=100`) of total volume capacity kept in reserve on root-shared volumes.
-    pub root_reserve_pct: u64,
-    /// When true (default ambient policy), clamps the fixed byte reserve floor to at most
-    /// `total_bytes / 4` so small container tmpfs or CI volumes remain usable.
-    pub adaptive_small_volume: bool,
-    /// Minimum free inodes reserved before rejecting new spill file creation.
-    pub min_free_inodes: u64,
-    /// Cache TTL for periodic `fstatfs` volume refreshes.
-    pub probe_interval: Duration,
-}
-
-impl Default for SpillCapacityPolicy {
-    fn default() -> Self {
-        Self {
-            max_bytes: None,
-            dedicated_reserve_bytes: DEFAULT_DEDICATED_RESERVE_BYTES,
-            root_reserve_bytes: DEFAULT_ROOT_RESERVE_BYTES,
-            dedicated_reserve_pct: DEFAULT_DEDICATED_RESERVE_PCT,
-            root_reserve_pct: DEFAULT_ROOT_RESERVE_PCT,
-            adaptive_small_volume: true,
-            min_free_inodes: DEFAULT_MIN_FREE_INODES,
-            probe_interval: DEFAULT_PROBE_INTERVAL,
-        }
-    }
-}
-
-impl SpillCapacityPolicy {
-    /// Builds an exact policy with no small-volume floor clamping and immediate volume probing.
-    pub fn explicit(max_bytes: Option<u64>, reserve_bytes: u64) -> Self {
-        Self {
-            max_bytes,
-            dedicated_reserve_bytes: reserve_bytes,
-            root_reserve_bytes: reserve_bytes,
-            dedicated_reserve_pct: 0,
-            root_reserve_pct: 0,
-            adaptive_small_volume: false,
-            min_free_inodes: DEFAULT_MIN_FREE_INODES,
-            probe_interval: Duration::ZERO,
-        }
-    }
-
-    pub fn with_max_bytes(mut self, max_bytes: Option<u64>) -> Self {
-        self.max_bytes = max_bytes;
-        self
-    }
-
-    pub fn with_probe_interval(mut self, interval: Duration) -> Self {
-        self.probe_interval = interval;
-        self
-    }
-
-    /// Computes the protected headroom reserve for a probed filesystem volume.
-    ///
-    /// When `adaptive_small_volume` is enabled (ambient default policy) and `baseline_available`
-    /// is provided (captured once when a device is first observed), constrained containers or CI
-    /// runners whose initial free space is below `2 × target_reserve` cap their fixed reserve to
-    /// `max(64 MiB, baseline_available / 4)` (and at most `baseline_available / 2`) so they keep
-    /// a fixed non-shrinking safety buffer without spuriously rejecting small spills.
-    pub fn reserve_headroom_for_baseline(
-        &self,
-        snap: &SpillVolumeSnapshot,
-        baseline_available: Option<u64>,
-    ) -> u64 {
-        let (floor, pct) = if snap.shares_root {
-            (self.root_reserve_bytes, self.root_reserve_pct)
-        } else {
-            (self.dedicated_reserve_bytes, self.dedicated_reserve_pct)
-        };
-        let ratio_bytes = if pct == 0 || snap.total_bytes == 0 {
-            0
-        } else {
-            let num = u128::from(snap.total_bytes).saturating_mul(u128::from(pct.min(100)));
-            u64::try_from(num.div_ceil(100)).unwrap_or(u64::MAX)
-        };
-        let target = floor.max(ratio_bytes);
-        if self.adaptive_small_volume {
-            let baseline = baseline_available.unwrap_or(snap.available_bytes);
-            if baseline < target.saturating_mul(2) {
-                let adaptive = (baseline / 4)
-                    .max(ADAPTIVE_MIN_RESERVE_BYTES)
-                    .min(baseline / 2);
-                return target.min(adaptive);
-            }
-        }
-        target
-    }
-
-    /// Computes the protected headroom reserve for a standalone volume snapshot.
-    pub fn reserve_headroom(&self, snap: &SpillVolumeSnapshot) -> u64 {
-        self.reserve_headroom_for_baseline(snap, None)
-    }
-}
-
-/// Storage tier targeted during deterministic Tier 4 spill victim selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpillTier {
-    Local,
-    Remote,
-}
-
-/// Execution lifecycle state of a query spill account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuerySpillState {
-    Running,
-    Shedding,
-    Finished,
-}
-
-const QUERY_STATE_RUNNING: u8 = 0;
-const QUERY_STATE_SHEDDING: u8 = 1;
-const QUERY_STATE_FINISHED: u8 = 2;
-
-/// Details of the single victim query selected by [`SpillGovernor::shed_heaviest_victim`].
-#[derive(Debug, Clone)]
-pub struct ShedVictim {
-    pub query_id: String,
-    pub generation: u64,
-    pub reclaimable_bytes: u64,
-    pub error: IoError,
-}
-
-/// Outcome of a deterministic Tier 4 victim-selection request.
-#[derive(Debug, Clone)]
-pub enum ShedOutcome {
-    /// Atomically transitioned one query from `Running` to `Shedding`, cancelled it, and
-    /// latched its terminal spill error.
-    Shed(ShedVictim),
-    /// Another victim is already draining; wait for capacity reconciliation before shedding more.
-    AlreadyShedding { query_id: String, generation: u64 },
-    /// No active `Running` query holds reclaimable spill bytes on the constrained tier.
-    NoEligibleVictim,
-}
-
-/// Shared per-query spill ledger spanning local and remote runtimes for one query.
-#[derive(Debug)]
-pub struct QuerySpillAccount {
-    query_id: String,
-    generation: u64,
-    quota_bytes: Option<u64>,
-    state: AtomicU8,
-    cancelled: Arc<AtomicBool>,
-    terminal_error: Mutex<Option<IoError>>,
-    local_live_bytes: AtomicU64,
-    remote_live_bytes: AtomicU64,
-    pending_bytes: AtomicU64,
-    cleanup_pending_bytes: AtomicU64,
-    bytes_spilled: AtomicU64,
-}
-
-impl QuerySpillAccount {
-    pub fn new(query_id: impl Into<String>, quota_bytes: Option<u64>) -> Arc<Self> {
-        Self::new_scoped(query_id, 0, quota_bytes, Arc::new(AtomicBool::new(false)))
-    }
-
-    pub fn new_scoped(
-        query_id: impl Into<String>,
-        generation: u64,
-        quota_bytes: Option<u64>,
-        cancelled: Arc<AtomicBool>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            query_id: query_id.into(),
-            generation,
-            quota_bytes,
-            state: AtomicU8::new(QUERY_STATE_RUNNING),
-            cancelled,
-            terminal_error: Mutex::new(None),
-            local_live_bytes: AtomicU64::new(0),
-            remote_live_bytes: AtomicU64::new(0),
-            pending_bytes: AtomicU64::new(0),
-            cleanup_pending_bytes: AtomicU64::new(0),
-            bytes_spilled: AtomicU64::new(0),
-        })
-    }
-
-    pub fn anonymous() -> Arc<Self> {
-        Self::new("anonymous", None)
-    }
-
-    pub fn query_id(&self) -> &str {
-        &self.query_id
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub fn state(&self) -> QuerySpillState {
-        match self.state.load(Ordering::Acquire) {
-            QUERY_STATE_RUNNING => QuerySpillState::Running,
-            QUERY_STATE_SHEDDING => QuerySpillState::Shedding,
-            _ => QuerySpillState::Finished,
-        }
-    }
-
-    pub fn cancelled_flag(&self) -> &Arc<AtomicBool> {
-        &self.cancelled
-    }
-
-    pub fn terminal_error(&self) -> Option<IoError> {
-        self.terminal_error.lock().clone()
-    }
-
-    pub fn mark_finished(&self) {
-        self.state.store(QUERY_STATE_FINISHED, Ordering::Release);
-    }
-
-    /// Generation-fenced liveness check preventing late spill publications after cancellation
-    /// or replacement of a query generation.
-    pub fn check_active(&self, expected_generation: u64) -> exn::Result<(), IoError> {
-        if self.generation != expected_generation {
-            exn::bail!(IoError::new(
-                ErrorCode::Cancelled,
-                format!(
-                    "Spill publication rejected for query '{}': generation {} replaced by {}",
-                    self.query_id, expected_generation, self.generation
-                ),
-            ));
-        }
-        if let Some(err) = self.terminal_error() {
-            return Err(exn::Exn::new(err));
-        }
-        if self.state() != QuerySpillState::Running || self.cancelled.load(Ordering::Acquire) {
-            exn::bail!(IoError::new(
-                ErrorCode::Cancelled,
-                format!("Query '{}' is no longer active for spill", self.query_id),
-            ));
-        }
-        Ok(())
-    }
-
-    fn try_begin_shedding(&self, error: IoError) -> bool {
-        if self
-            .state
-            .compare_exchange(
-                QUERY_STATE_RUNNING,
-                QUERY_STATE_SHEDDING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return false;
-        }
-        *self.terminal_error.lock() = Some(error);
-        self.cancelled.store(true, Ordering::Release);
-        true
-    }
-
-    pub fn tier_live_bytes(&self, tier: SpillTier) -> u64 {
-        match tier {
-            SpillTier::Local => self.local_live_bytes(),
-            SpillTier::Remote => self.remote_live_bytes(),
-        }
-    }
-
-    pub fn quota_bytes(&self) -> Option<u64> {
-        self.quota_bytes
-    }
-
-    pub fn local_live_bytes(&self) -> u64 {
-        self.local_live_bytes.load(Ordering::Relaxed)
-    }
-
-    pub fn remote_live_bytes(&self) -> u64 {
-        self.remote_live_bytes.load(Ordering::Relaxed)
-    }
-
-    pub fn pending_bytes(&self) -> u64 {
-        self.pending_bytes.load(Ordering::Relaxed)
-    }
-
-    pub fn cleanup_pending_bytes(&self) -> u64 {
-        self.cleanup_pending_bytes.load(Ordering::Relaxed)
-    }
-
-    pub fn bytes_spilled(&self) -> u64 {
-        self.bytes_spilled.load(Ordering::Relaxed)
-    }
-
-    pub fn total_accounted_bytes(&self) -> u64 {
-        self.local_live_bytes()
-            .saturating_add(self.remote_live_bytes())
-            .saturating_add(self.pending_bytes())
-            .saturating_add(self.cleanup_pending_bytes())
-    }
-
-    fn try_reserve_quota(&self, bytes: u64) -> exn::Result<(), IoError> {
-        if self.state() == QuerySpillState::Shedding {
-            let err = self.terminal_error().unwrap_or_else(|| {
-                IoError::new(
-                    ErrorCode::QuotaExceeded,
-                    format!(
-                        "Query '{}' was shed due to spill capacity exhaustion",
-                        self.query_id
-                    ),
-                )
-            });
-            return Err(exn::Exn::new(err));
-        }
-        let Some(quota) = self.quota_bytes else {
-            self.pending_bytes.fetch_add(bytes, Ordering::Relaxed);
-            return Ok(());
-        };
-        loop {
-            let pending = self.pending_bytes.load(Ordering::Acquire);
-            let live = self
-                .local_live_bytes
-                .load(Ordering::Acquire)
-                .saturating_add(self.remote_live_bytes.load(Ordering::Acquire))
-                .saturating_add(self.cleanup_pending_bytes.load(Ordering::Acquire));
-            let total = live.saturating_add(pending).saturating_add(bytes);
-            if total > quota {
-                exn::bail!(IoError::new(
-                    ErrorCode::QuotaExceeded,
-                    format!(
-                        "Spill quota exceeded for query '{}': requested {bytes} bytes, accounted {} / {quota} bytes",
-                        self.query_id,
-                        live.saturating_add(pending)
-                    ),
-                ));
-            }
-            if self
-                .pending_bytes
-                .compare_exchange_weak(
-                    pending,
-                    pending.saturating_add(bytes),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                return Ok(());
-            }
-        }
-    }
-
-    fn release_pending(&self, bytes: u64) {
-        if bytes != 0 {
-            sub_saturating(&self.pending_bytes, bytes);
-        }
-    }
-
-    fn commit_local(&self, reserved: u64, written: u64) {
-        if reserved != 0 {
-            sub_saturating(&self.pending_bytes, reserved);
-        }
-        if written != 0 {
-            self.local_live_bytes.fetch_add(written, Ordering::Relaxed);
-            self.bytes_spilled.fetch_add(written, Ordering::Relaxed);
-        }
-    }
-
-    fn release_local_live(&self, bytes: u64, defer_to_cleanup: bool) {
-        if bytes == 0 {
-            return;
-        }
-        sub_saturating(&self.local_live_bytes, bytes);
-        if defer_to_cleanup {
-            self.cleanup_pending_bytes
-                .fetch_add(bytes, Ordering::Relaxed);
-        }
-    }
-
-    fn clear_cleanup_pending(&self, bytes: u64) {
-        if bytes != 0 {
-            sub_saturating(&self.cleanup_pending_bytes, bytes);
-        }
-    }
-
-    pub(crate) fn reserve_remote(&self, bytes: u64) -> exn::Result<(), IoError> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        self.try_reserve_quota(bytes)
-    }
-
-    pub(crate) fn release_remote_pending(&self, bytes: u64) {
-        self.release_pending(bytes);
-    }
-
-    pub(crate) fn commit_remote(&self, reserved: u64, written: u64) {
-        if reserved != 0 {
-            sub_saturating(&self.pending_bytes, reserved);
-        }
-        if written != 0 {
-            self.remote_live_bytes.fetch_add(written, Ordering::Relaxed);
-            self.bytes_spilled.fetch_add(written, Ordering::Relaxed);
-        }
-    }
-
-    pub(crate) fn release_remote_live(&self, bytes: u64, defer_to_cleanup: bool) {
-        if bytes == 0 {
-            return;
-        }
-        sub_saturating(&self.remote_live_bytes, bytes);
-        if defer_to_cleanup {
-            self.cleanup_pending_bytes
-                .fetch_add(bytes, Ordering::Relaxed);
-        }
-    }
-
-    pub(crate) fn clear_remote_cleanup_pending(&self, bytes: u64) {
-        self.clear_cleanup_pending(bytes);
-    }
-}
 
 /// Point-in-time snapshot of a physical device's spill ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -789,6 +304,44 @@ impl SpillGovernor {
         self.fault_hook.lock().clone()
     }
 
+    fn record_device_snapshot(&self, snap: SpillVolumeSnapshot) -> (bool, u64) {
+        let mut state = self.state.lock();
+        let ledger = state.devices.entry(snap.device_id).or_default();
+        let baseline = *ledger
+            .baseline_available
+            .get_or_insert(snap.available_bytes);
+        ledger.last_volume = Some(snap);
+        ledger.last_probe_ns = Some(GlobalContext::current().monotonic_ns());
+        ledger.committed_since_probe = 0;
+        (
+            snap.shares_root && state.warned_root_devices.insert(snap.device_id),
+            self.policy
+                .reserve_headroom_for_baseline(&snap, Some(baseline)),
+        )
+    }
+
+    fn effective_budget_for(
+        &self,
+        snap: &SpillVolumeSnapshot,
+        baseline: Option<u64>,
+        committed_and_pending: u64,
+        reflects_committed: bool,
+    ) -> (u64, u64) {
+        let reserve = self.policy.reserve_headroom_for_baseline(snap, baseline);
+        let total_usable = if reflects_committed {
+            snap.available_bytes
+                .saturating_add(committed_and_pending)
+                .saturating_sub(reserve)
+        } else {
+            snap.available_bytes.saturating_sub(reserve)
+        };
+        let effective_budget = self
+            .policy
+            .max_bytes
+            .map_or(total_usable, |cap| cap.min(total_usable));
+        (reserve, effective_budget)
+    }
+
     /// Probes a spill root once on startup/orphan-recovery, registers its physical device,
     /// and logs a clear warning if the spill root shares `/`.
     pub fn initialize_root(
@@ -798,21 +351,7 @@ impl SpillGovernor {
         let Some(snap) = self.probe.snapshot(root)? else {
             return Ok(None);
         };
-        let (should_warn, reserve) = {
-            let mut state = self.state.lock();
-            let ledger = state.devices.entry(snap.device_id).or_default();
-            let baseline = *ledger
-                .baseline_available
-                .get_or_insert(snap.available_bytes);
-            ledger.last_volume = Some(snap);
-            ledger.last_probe_ns = Some(GlobalContext::current().monotonic_ns());
-            ledger.committed_since_probe = 0;
-            (
-                snap.shares_root && state.warned_root_devices.insert(snap.device_id),
-                self.policy
-                    .reserve_headroom_for_baseline(&snap, Some(baseline)),
-            )
-        };
+        let (should_warn, reserve) = self.record_device_snapshot(snap);
         if should_warn {
             log::warn!(
                 "Spill root '{}' shares the root filesystem (device {}, available {} bytes, reserve {} bytes); configure a dedicated scratch volume for heavy external spill",
@@ -843,21 +382,7 @@ impl SpillGovernor {
                 ),
             ));
         }
-        let (should_warn, reserve) = {
-            let mut state = self.state.lock();
-            let ledger = state.devices.entry(snap.device_id).or_default();
-            let baseline = *ledger
-                .baseline_available
-                .get_or_insert(snap.available_bytes);
-            ledger.last_volume = Some(snap);
-            ledger.last_probe_ns = Some(GlobalContext::current().monotonic_ns());
-            ledger.committed_since_probe = 0;
-            (
-                snap.shares_root && state.warned_root_devices.insert(snap.device_id),
-                self.policy
-                    .reserve_headroom_for_baseline(&snap, Some(baseline)),
-            )
-        };
+        let (should_warn, reserve) = self.record_device_snapshot(snap);
         if should_warn {
             log::warn!(
                 "Spill directory '{}' shares the root filesystem (device {}, available {} bytes, reserve {} bytes)",
@@ -989,25 +514,18 @@ impl SpillGovernor {
                         ledger.total_accounted()
                     ))
                 } else if let Some(snap) = ledger.last_volume {
-                    let reserve = self
-                        .policy
-                        .reserve_headroom_for_baseline(&snap, ledger.baseline_available);
+                    let committed_and_pending = ledger
+                        .committed_live_bytes
+                        .saturating_add(ledger.cleanup_pending_bytes);
+                    let (reserve, effective_budget) = self.effective_budget_for(
+                        &snap,
+                        ledger.baseline_available,
+                        committed_and_pending,
+                        reflects_committed,
+                    );
                     let usable_now = snap.available_bytes.saturating_sub(reserve);
                     let unreflected = ledger.unreflected_bytes(reflects_committed);
                     let needed = unreflected.saturating_add(requested);
-
-                    let total_usable_budget = if reflects_committed {
-                        snap.available_bytes
-                            .saturating_add(ledger.committed_live_bytes)
-                            .saturating_add(ledger.cleanup_pending_bytes)
-                            .saturating_sub(reserve)
-                    } else {
-                        usable_now
-                    };
-                    let effective_budget = self
-                        .policy
-                        .max_bytes
-                        .map_or(total_usable_budget, |cap| cap.min(total_usable_budget));
 
                     if needed > usable_now {
                         if !reclaimed_once
@@ -1376,18 +894,8 @@ impl SpillGovernor {
             ),
             None => (0, None, 0),
         };
-        let reserve = self.policy.reserve_headroom_for_baseline(&snap, baseline);
-        let total_usable = if reflects_committed {
-            snap.available_bytes
-                .saturating_add(committed_and_pending)
-                .saturating_sub(reserve)
-        } else {
-            snap.available_bytes.saturating_sub(reserve)
-        };
-        let effective_budget = self
-            .policy
-            .max_bytes
-            .map_or(total_usable, |cap| cap.min(total_usable));
+        let (_, effective_budget) =
+            self.effective_budget_for(&snap, baseline, committed_and_pending, reflects_committed);
         Some((used, effective_budget))
     }
 
@@ -1411,22 +919,14 @@ impl SpillGovernor {
         let Some(snap) = ledger.last_volume else {
             return Vec::new();
         };
-        let reserve = self
-            .policy
-            .reserve_headroom_for_baseline(&snap, ledger.baseline_available);
-        let reflects_committed = self.probe.reflects_committed_writes();
-        let total_usable = if reflects_committed {
-            snap.available_bytes
-                .saturating_add(ledger.committed_live_bytes)
-                .saturating_add(ledger.cleanup_pending_bytes)
-                .saturating_sub(reserve)
-        } else {
-            snap.available_bytes.saturating_sub(reserve)
-        };
-        let effective_budget = self
-            .policy
-            .max_bytes
-            .map_or(total_usable, |cap| cap.min(total_usable));
+        let (_, effective_budget) = self.effective_budget_for(
+            &snap,
+            ledger.baseline_available,
+            ledger
+                .committed_live_bytes
+                .saturating_add(ledger.cleanup_pending_bytes),
+            self.probe.reflects_committed_writes(),
+        );
         if effective_budget == 0 {
             return Vec::new();
         }
@@ -1507,10 +1007,4 @@ impl Drop for SpillExtentReservation {
                 .cancel_reservation(self.device_id, &self.account, reserved);
         }
     }
-}
-
-fn sub_saturating(counter: &AtomicU64, delta: u64) {
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-        Some(cur.saturating_sub(delta))
-    });
 }

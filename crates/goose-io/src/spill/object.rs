@@ -36,9 +36,9 @@ use goose_vector::WireChunkSpan;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
+use crate::IoError;
 use crate::ObjectStore;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::spill::codec;
 use crate::spill::codec::BatchIndex;
@@ -47,10 +47,6 @@ use crate::spill::governor::QuerySpillAccount;
 
 /// Default multipart upload part size (`8 MiB`).
 pub const DEFAULT_REMOTE_SPILL_PART_BYTES: usize = 8 * 1024 * 1024;
-/// Reference worker concurrency for a fixed upload policy.
-pub const DEFAULT_MAX_WORKER_SPILL_UPLOADS: usize = 4;
-/// Reference query concurrency for a fixed upload policy.
-pub const DEFAULT_MAX_QUERY_SPILL_UPLOADS: usize = 2;
 /// Fallback upload workspace when host memory capacity is unknown.
 pub const DEFAULT_MAX_REMOTE_SPILL_WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
 /// Default bounded retry count for transient part-write transport failures.
@@ -153,6 +149,12 @@ impl RemoteSpillUpload for OpenDalSpillUpload {
     }
 
     fn abort(mut self: Box<Self>) {
+        self.abort_in_flight();
+    }
+}
+
+impl OpenDalSpillUpload {
+    fn abort_in_flight(&mut self) {
         let Some(mut writer) = self.writer.take() else {
             return;
         };
@@ -176,23 +178,7 @@ impl RemoteSpillUpload for OpenDalSpillUpload {
 
 impl Drop for OpenDalSpillUpload {
     fn drop(&mut self) {
-        if let Some(mut writer) = self.writer.take() {
-            let abort_fut = async move {
-                let deadline = QueryDeadline::after_ms(Some(ABORT_DEADLINE_MS));
-                let _ = crate::object_store::before_deadline(deadline, async {
-                    writer
-                        .abort()
-                        .await
-                        .map_err(|e| exn::Exn::new(IoError::transport(e.to_string())))
-                })
-                .await;
-            };
-            if crate::global::is_io_runtime_thread() {
-                drop(crate::object_store::spawn_io(abort_fut));
-            } else {
-                crate::run_io(abort_fut);
-            }
-        }
+        self.abort_in_flight();
     }
 }
 
@@ -967,22 +953,10 @@ impl ObjectSpillFileWriter {
             && self.staging.len().saturating_add(total_len) <= self.shared.budget.policy.part_bytes
         {
             let seg_idx = self.segments.len();
-            let mut chunks = Vec::with_capacity(blocks.len());
-            for (bytes, uncompressed_len, crc32) in blocks {
-                let offset = self.staging.len() as u64;
-                let comp_len = u32::try_from(bytes.len()).map_err(|_| {
-                    self.shared.account.release_remote_pending(total_len_u64);
-                    self.shared.budget.release_workspace(total_len);
-                    IoError::overflow("Spill block exceeds u32::MAX")
-                })?;
-                self.staging.extend_from_slice(&bytes);
-                chunks.push(ChunkIndex {
-                    file_offset: offset,
-                    compressed_len: comp_len,
-                    uncompressed_len,
-                    crc32,
-                });
-            }
+            let chunks = append_staged_blocks(&mut self.staging, blocks).inspect_err(|_| {
+                self.shared.account.release_remote_pending(total_len_u64);
+                self.shared.budget.release_workspace(total_len);
+            })?;
             self.staging_reserved_workspace =
                 self.staging_reserved_workspace.saturating_add(total_len);
             self.staging_reserved_quota = self.staging_reserved_quota.saturating_add(total_len_u64);
@@ -1015,22 +989,10 @@ impl ObjectSpillFileWriter {
                 .try_reserve_staging(total_len, open_writers)
         {
             let seg_idx = self.segments.len();
-            let mut chunks = Vec::with_capacity(blocks.len());
-            for (bytes, uncompressed_len, crc32) in blocks {
-                let offset = self.staging.len() as u64;
-                let comp_len = u32::try_from(bytes.len()).map_err(|_| {
-                    self.shared.account.release_remote_pending(total_len_u64);
-                    self.shared.budget.release_workspace(total_len);
-                    IoError::overflow("Spill block exceeds u32::MAX")
-                })?;
-                self.staging.extend_from_slice(&bytes);
-                chunks.push(ChunkIndex {
-                    file_offset: offset,
-                    compressed_len: comp_len,
-                    uncompressed_len,
-                    crc32,
-                });
-            }
+            let chunks = append_staged_blocks(&mut self.staging, blocks).inspect_err(|_| {
+                self.shared.account.release_remote_pending(total_len_u64);
+                self.shared.budget.release_workspace(total_len);
+            })?;
             self.staging_reserved_workspace = total_len;
             self.staging_reserved_quota = total_len_u64;
             return Ok((seg_idx, chunks));
@@ -1038,21 +1000,9 @@ impl ObjectSpillFileWriter {
 
         // Upload directly as a dedicated immutable segment (supports multi-part streaming!).
         let mut payload = Vec::with_capacity(total_len);
-        let mut chunks = Vec::with_capacity(blocks.len());
-        for (bytes, uncompressed_len, crc32) in blocks {
-            let offset = payload.len() as u64;
-            let comp_len = u32::try_from(bytes.len()).map_err(|_| {
-                self.shared.account.release_remote_pending(total_len_u64);
-                IoError::overflow("Spill block exceeds u32::MAX")
-            })?;
-            payload.extend_from_slice(&bytes);
-            chunks.push(ChunkIndex {
-                file_offset: offset,
-                compressed_len: comp_len,
-                uncompressed_len,
-                crc32,
-            });
-        }
+        let chunks = append_staged_blocks(&mut payload, blocks).inspect_err(|_| {
+            self.shared.account.release_remote_pending(total_len_u64);
+        })?;
         let seg_idx = self.upload_bytes_as_segment(payload, total_len_u64)?;
         Ok((seg_idx, chunks))
     }
@@ -1081,12 +1031,14 @@ impl ObjectSpillFileWriter {
             let mut finish_batch = |rows: usize,
                                     total_uncompressed: usize,
                                     chunks: Vec<ChunkIndex>,
-                                    _compressed: u64| {
+                                    _compressed: u64,
+                                    _is_lz4: bool| {
                 batch_spans.push((rows, total_uncompressed, chunks.len()));
             };
             codec::encode_row_batch_with_workspace(
                 batch,
                 streaming,
+                codec::CompressionMode::ForceLz4,
                 &mut frame_scratch,
                 self.spill_workspace.as_ref(),
                 &mut emit_block,
@@ -1288,50 +1240,18 @@ impl SpillFileReader for ObjectSpillFileReader {
             items.push((entry.segment_idx, block));
         }
 
-        let mut out = Vec::new();
-        let mut pos = 0usize;
-        while pos < items.len() {
-            let (seg_idx, first) = items[pos];
-            let segment = self
-                .segments
-                .get(seg_idx)
-                .ok_or_else(|| IoError::data_corruption("Missing remote spill segment"))?;
-            let span_start = first.file_offset;
-            let mut span_end = first
-                .file_offset
-                .saturating_add(u64::from(first.compressed_len));
-            let mut end = pos + 1;
-            while end < items.len() {
-                let (next_seg, next) = items[end];
-                if next_seg != seg_idx {
-                    break;
-                }
-                let next_end = next
-                    .file_offset
-                    .saturating_add(u64::from(next.compressed_len));
-                if next.file_offset < span_end
-                    || next.file_offset - span_end > REMOTE_COALESCE_MAX_GAP_BYTES
-                    || next_end.saturating_sub(span_start) > REMOTE_COALESCE_MAX_SPAN_BYTES
-                {
-                    break;
-                }
-                span_end = next_end;
-                end += 1;
-            }
-            let span_len = usize::try_from(span_end - span_start)
-                .map_err(|_| IoError::overflow("Coalesced remote spill span overflow"))?;
-            let buf = Self::read_exact_range(segment, span_start, span_len)?.to_vec();
-            let mut ranges = Vec::with_capacity(end - pos);
-            for &(_, block) in &items[pos..end] {
-                let rel = (block.file_offset - span_start) as usize;
-                let len = block.uncompressed_len as usize;
-                codec::verify_wire_chunk(&buf[rel..rel + len], block.crc32)?;
-                ranges.push(rel..rel + len);
-            }
-            out.push(WireChunkSpan { bytes: buf, ranges });
-            pos = end;
-        }
-        Ok(out)
+        codec::read_coalesced_wire_chunks(
+            &items,
+            REMOTE_COALESCE_MAX_GAP_BYTES,
+            REMOTE_COALESCE_MAX_SPAN_BYTES,
+            |seg_idx, span_start, span_len| {
+                let segment = self
+                    .segments
+                    .get(seg_idx)
+                    .ok_or_else(|| IoError::data_corruption("Missing remote spill segment"))?;
+                Ok(Self::read_exact_range(segment, span_start, span_len)?.to_vec())
+            },
+        )
     }
 
     fn read_batch(&self, idx: usize) -> exn::Result<RowVector, IoError> {
@@ -1364,6 +1284,26 @@ impl SpillFileReader for ObjectSpillFileReader {
             },
         )
     }
+}
+
+fn append_staged_blocks(
+    dst: &mut Vec<u8>,
+    blocks: Vec<(Vec<u8>, u32, u32)>,
+) -> exn::Result<Vec<ChunkIndex>, IoError> {
+    let mut chunks = Vec::with_capacity(blocks.len());
+    for (bytes, uncompressed_len, crc32) in blocks {
+        let offset = dst.len() as u64;
+        let comp_len = u32::try_from(bytes.len())
+            .map_err(|_| IoError::overflow("Spill block exceeds u32::MAX"))?;
+        dst.extend_from_slice(&bytes);
+        chunks.push(ChunkIndex {
+            file_offset: offset,
+            compressed_len: comp_len,
+            uncompressed_len,
+            crc32,
+        });
+    }
+    Ok(chunks)
 }
 
 fn is_cancelled(cancelled: Option<&Arc<AtomicBool>>) -> bool {

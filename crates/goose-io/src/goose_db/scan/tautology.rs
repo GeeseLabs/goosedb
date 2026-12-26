@@ -19,11 +19,11 @@ use goose_function::stats::ColumnStats;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 
 use crate::goose_db::fsst::literal_like_prefix;
 use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::page_pruned_by_predicates;
-use crate::runtime_filter::RuntimeFilterKind;
 
 // =============================================================================
 // 1. Stripe-Level & Page-Level Always-True Predicate Certificates

@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use crate::error::IoError;
+use crate::IoError;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
 use crate::uring::ColumnRangeReq;

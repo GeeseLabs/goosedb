@@ -15,11 +15,12 @@
 use std::sync::Arc;
 
 use goose_io::ParquetTableSource;
+use goose_io::TableSource;
+use goose_io::iceberg::IcebergTableSource;
 use goose_io::iceberg::manifest::read_manifest_file;
 use goose_io::iceberg::manifest::write_manifest_file;
 use goose_io::iceberg::manifest::write_manifest_list_with_meta;
 use goose_io::iceberg::metadata::resolve_iceberg_path;
-use goose_io::iceberg::reader::IcebergTableSource;
 use goose_io::iceberg::writer::IcebergTableWriter;
 use goose_io::iceberg::writer::PartitionConfig;
 use goose_io::iceberg::writer::PartitionTransform;
@@ -29,7 +30,6 @@ use goose_io::sink::SinkFormat;
 use goose_io::sink::SinkWriteMode;
 use goose_io::sink::commit_sink;
 use goose_io::sink::staging_dir_for;
-use goose_io::table_source::TableSource;
 use goose_io::test_utils::iceberg::reader::IcebergAdaptedMorselTestExt;
 use goose_io::test_utils::iceberg::reader::IcebergTableSourceTestExt;
 use goose_io::test_utils::prefetch::PrefetchMorselTicketTestExt;
@@ -894,7 +894,7 @@ fn parquet_replay_follows_storage_and_column_statistics() {
 
 #[test]
 fn parquet_tail_preserves_unread_rows_bounds_and_deletes() {
-    use goose_io::table_source::IoMorsel;
+    use goose_io::IoMorsel;
     use goose_io::test_utils::iceberg::reader::deletes::EqualityDeleteSet;
     use goose_io::test_utils::iceberg::reader::deletes::bind_equality_deletes;
     use parquet::data_type::Int32Type;
@@ -1593,7 +1593,7 @@ fn staged_interleaved_iceberg_planning_overlaps_manifests_footers_and_reuses_tai
 
     use asyncband::event::ManualResetEvent;
     use bytes::Bytes;
-    use goose_io::error::IoError;
+    use goose_io::IoError;
     use goose_io::iceberg::metadata::resolve_iceberg_location;
     use goose_io::object_store::BoxFuture;
     use goose_io::object_store::ObjectStore;
@@ -1791,15 +1791,17 @@ fn repeated_text_key_deletes_filter_parquet_and_goose_morsels() {
     };
     for format in [IcebergDataFormat::Parquet, IcebergDataFormat::Goose] {
         let dir = std::env::temp_dir().join(goose_io::new_run_id());
-        IcebergTableWriter::write_table_with_data_format(
+        IcebergTableWriter::write_table_with_options(
             &dir,
             &schema,
             &[batch(&(0..200).map(value).collect::<Vec<_>>())],
-            None,
-            200,
-            &[],
-            2,
-            format,
+            goose_io::iceberg::BatchTableWriteOptions {
+                partition: None,
+                max_row_group_size: 200,
+                positional_deletes: &[],
+                format_version: 2,
+                data_format: format,
+            },
         )
         .unwrap();
         let source = IcebergTableSource::open("t", &dir, None).unwrap();
@@ -1810,7 +1812,7 @@ fn repeated_text_key_deletes_filter_parquet_and_goose_morsels() {
         };
         for i in (0..200).step_by(2) {
             let path = dir.join(format!("delete-{i}.parquet"));
-            goose_io::parquet_writer::write_parquet_file_with_field_ids(
+            goose_io::write_parquet_file_with_field_ids(
                 &path,
                 &schema,
                 &[1],

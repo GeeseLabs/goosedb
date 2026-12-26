@@ -16,11 +16,13 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs::File;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
 
-use crate::error::IoError;
+use crate::IoError;
 
 /// Observed physical volume properties for a spill directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,8 +56,6 @@ impl SpillVolumeProbe for OsVolumeProbe {
     fn snapshot(&self, path: &Path) -> exn::Result<Option<SpillVolumeSnapshot>, IoError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            use std::os::unix::fs::MetadataExt;
-
             let Some(existing) = nearest_existing_dir(path) else {
                 return Ok(None);
             };
@@ -71,7 +71,7 @@ impl SpillVolumeProbe for OsVolumeProbe {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(exn::Exn::new(crate::local_access_error(&existing, e))),
             };
-            let Some(fs) = crate::memory::statfs_file(&file)
+            let Some(fs) = crate::local_io::statfs_file(&file)
                 .map_err(|e| exn::Exn::new(crate::local_access_error(&existing, e)))?
             else {
                 return Ok(None);

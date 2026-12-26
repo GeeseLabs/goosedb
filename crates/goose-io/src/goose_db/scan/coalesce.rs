@@ -86,6 +86,7 @@ pub struct CoalescedReadPlan {
     physical: Vec<ByteRange>,
     refs: Vec<Option<SpanRef>>,
     total_physical: u64,
+    #[cfg(feature = "test-utils")]
     total_useful: u64,
 }
 
@@ -107,6 +108,7 @@ impl CoalescedReadPlan {
                 physical: Vec::new(),
                 refs,
                 total_physical: 0,
+                #[cfg(feature = "test-utils")]
                 total_useful: 0,
             });
         }
@@ -141,6 +143,7 @@ impl CoalescedReadPlan {
             });
         }
 
+        #[cfg(feature = "test-utils")]
         let total_useful: u64 = segs.iter().map(|seg| seg.end - seg.start).sum();
 
         // Step 2: Greedily bridge gaps across disjoint useful segments under `policy`.
@@ -193,6 +196,7 @@ impl CoalescedReadPlan {
             physical,
             refs,
             total_physical,
+            #[cfg(feature = "test-utils")]
             total_useful,
         })
     }
@@ -207,10 +211,7 @@ impl CoalescedReadPlan {
         self.total_physical
     }
 
-    #[cfg_attr(
-        not(feature = "test-utils"),
-        expect(dead_code, reason = "inspected by coalescing tests and diagnostics")
-    )]
+    #[cfg(feature = "test-utils")]
     #[inline]
     pub fn total_useful_bytes(&self) -> u64 {
         self.total_useful

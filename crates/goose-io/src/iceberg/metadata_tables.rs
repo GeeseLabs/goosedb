@@ -35,8 +35,8 @@ use goose_vector::ScanPlanStats;
 use goose_vector::TableSource;
 use goose_vector::Vector;
 
+use crate::IoError;
 use crate::ObjectStore;
-use crate::error::IoError;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::read_manifest_list_at;

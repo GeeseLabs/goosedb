@@ -28,8 +28,7 @@ pub fn transform_value(
     transform: PartitionTransform,
     value: ScalarValue,
 ) -> exn::Result<ScalarValue, IoError> {
-    use PartitionTransform::*;
-    if transform == Identity {
+    if transform == PartitionTransform::Identity {
         return Ok(value);
     }
     if let ScalarValue::Null(dt) = value {
@@ -45,25 +44,25 @@ pub fn transform_value(
     let overflow =
         || IoError::overflow(format!("Iceberg partition transform {transform} overflow"));
     Ok(match transform {
-        Identity => value,
-        Year | Month | Day => {
+        PartitionTransform::Identity => value,
+        PartitionTransform::Year | PartitionTransform::Month | PartitionTransform::Day => {
             let days = match value {
                 ScalarValue::Date32(d) => d,
                 ScalarValue::TimestampMicros(us) => us.div_euclid(MICROS_PER_DAY) as i32,
                 _ => return Err(invalid().into()),
             };
-            if transform == Day {
+            if transform == PartitionTransform::Day {
                 return Ok(ScalarValue::Date32(days));
             }
             let (year, month, _) = civil_from_days(days);
             let years = year - 1970;
-            ScalarValue::Int32(if transform == Year {
+            ScalarValue::Int32(if transform == PartitionTransform::Year {
                 years
             } else {
                 years * 12 + month as i32 - 1
             })
         }
-        Hour => {
+        PartitionTransform::Hour => {
             let ScalarValue::TimestampMicros(us) = value else {
                 return Err(invalid().into());
             };
@@ -71,11 +70,11 @@ pub fn transform_value(
                 i32::try_from(us.div_euclid(MICROS_PER_HOUR)).map_err(|_| overflow())?,
             )
         }
-        Bucket(n) if n > 0 => {
+        PartitionTransform::Bucket(n) if n > 0 => {
             let hash = partition_hash(&value).ok_or_else(invalid)?;
             ScalarValue::Int32(((hash & 0x7fff_ffff) % n) as i32)
         }
-        Truncate(width) if width > 0 => {
+        PartitionTransform::Truncate(width) if width > 0 => {
             let floor = |n: i128| {
                 n.checked_sub(n.rem_euclid(i128::from(width)))
                     .ok_or_else(overflow)
@@ -108,19 +107,18 @@ pub fn transform_value(
 }
 
 pub(crate) fn partition_hash(value: &ScalarValue) -> Option<u32> {
-    use goose_iceberg_spec::transform::murmur3;
     let hash = match value {
         ScalarValue::Int32(value) | ScalarValue::Date32(value) => {
-            murmur3(&i64::from(*value).to_le_bytes())
+            goose_iceberg_spec::transform::murmur3(&i64::from(*value).to_le_bytes())
         }
         ScalarValue::Int64(value) | ScalarValue::TimestampMicros(value) => {
-            murmur3(&value.to_le_bytes())
+            goose_iceberg_spec::transform::murmur3(&value.to_le_bytes())
         }
         ScalarValue::Decimal128(value, _, _) => {
-            murmur3(&goose_ir::decimal::minimal_be_bytes(*value))
+            goose_iceberg_spec::transform::murmur3(&goose_ir::decimal::minimal_be_bytes(*value))
         }
-        ScalarValue::Utf8(value) => murmur3(value.as_bytes()),
-        ScalarValue::Binary(value) => murmur3(value),
+        ScalarValue::Utf8(value) => goose_iceberg_spec::transform::murmur3(value.as_bytes()),
+        ScalarValue::Binary(value) => goose_iceberg_spec::transform::murmur3(value),
         _ => return None,
     };
     Some(hash)
@@ -128,14 +126,8 @@ pub(crate) fn partition_hash(value: &ScalarValue) -> Option<u32> {
 
 /// Keep partition fields typed in the sink and use Iceberg transform names on the wire.
 pub(crate) mod serde_fields {
-    use goose_ir::PartitionConfig;
-    use goose_ir::PartitionTransform;
-    use serde::Deserialize;
-    use serde::Deserializer;
-    use serde::Serializer;
-
-    pub(crate) fn serialize<S: Serializer>(
-        fields: &[PartitionConfig],
+    pub(crate) fn serialize<S: serde::Serializer>(
+        fields: &[goose_ir::PartitionConfig],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(fields.iter().map(|field| {
@@ -147,18 +139,18 @@ pub(crate) mod serde_fields {
         }))
     }
 
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Vec<PartitionConfig>, D::Error> {
-        Vec::<(String, String, String)>::deserialize(deserializer)?
+    ) -> Result<Vec<goose_ir::PartitionConfig>, D::Error> {
+        <Vec<(String, String, String)> as serde::Deserialize>::deserialize(deserializer)?
             .into_iter()
             .map(|(source_col, partition_field_name, transform)| {
-                Ok(PartitionConfig {
+                Ok(goose_ir::PartitionConfig {
                     source_col,
                     partition_field_name,
-                    transform: PartitionTransform::parse(&transform).ok_or_else(|| {
-                        serde::de::Error::custom("Invalid Iceberg partition transform")
-                    })?,
+                    transform: goose_ir::PartitionTransform::parse(&transform).ok_or_else(
+                        || serde::de::Error::custom("Invalid Iceberg partition transform"),
+                    )?,
                 })
             })
             .collect()

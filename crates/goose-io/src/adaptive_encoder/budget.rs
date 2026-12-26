@@ -18,8 +18,8 @@ use goose_vector::RowVector;
 use goose_vector::SinkMemoryReservation;
 use goose_vector::SinkMemoryReservations;
 
-use super::ActiveAdaptiveArrowWriter;
 use super::AdaptiveParquetWriter;
+use super::WriterState;
 use crate::IoError;
 
 /// Charge shared by the query and container pools, independently held by each part through
@@ -77,7 +77,7 @@ impl ParquetMemory {
             let (groups, pending, output) = state(writer);
             if self.group_work.saturating_add(work) > self.target_work {
                 if pending > 0 {
-                    if writer.writer.is_none() {
+                    if matches!(writer.state, WriterState::Buffering { .. }) {
                         self.drain_sample(writer)?;
                     } else {
                         self.flush(writer)?;
@@ -100,7 +100,7 @@ impl ParquetMemory {
                     return Err(error);
                 }
                 if pending > 0 {
-                    if writer.writer.is_none() {
+                    if matches!(writer.state, WriterState::Buffering { .. }) {
                         self.drain_sample(writer)?;
                     } else {
                         self.flush(writer)?;
@@ -135,9 +135,9 @@ impl ParquetMemory {
                 writer.write_batch(&batch.slice(offset, rows))?;
             }
             let (now_groups, now_pending, output) = state(writer);
-            self.group_work = match &writer.writer {
-                Some(_) => active_work(writer),
-                None => self.group_work.saturating_add(work),
+            self.group_work = match &writer.state {
+                WriterState::Serial { writer: w, .. } => w.active_work(),
+                _ => self.group_work.saturating_add(work),
             };
             // Keep room to flush the pending group even if other operators consume the remaining
             // pool.
@@ -195,15 +195,13 @@ impl ParquetMemory {
     }
 
     fn flush(&mut self, writer: &mut AdaptiveParquetWriter) -> exn::Result<(), IoError> {
-        if writer.writer.is_none() {
+        if matches!(writer.state, WriterState::Buffering { .. }) {
             writer.initialize_writer()?;
         }
-        match writer.writer.as_mut().expect("pending group has a writer") {
-            ActiveAdaptiveArrowWriter::Remote(w) => w.flush(),
-            ActiveAdaptiveArrowWriter::File(w) => w.flush(),
-            ActiveAdaptiveArrowWriter::Memory(w) => w.flush(),
-        }
-        .map_err(|e| {
+        let WriterState::Serial { writer: active, .. } = &mut writer.state else {
+            unreachable!("pending group has a serial writer");
+        };
+        active.flush().map_err(|e| {
             crate::parquet_writer::storage_error(&e).unwrap_or_else(|| {
                 IoError::transport(format!("Failed to flush bounded Parquet row group: {e}"))
             })
@@ -222,33 +220,17 @@ impl ParquetMemory {
 }
 
 fn active_work(writer: &AdaptiveParquetWriter) -> usize {
-    match &writer.writer {
-        Some(ActiveAdaptiveArrowWriter::Remote(w)) => {
-            w.memory_size().saturating_add(w.in_progress_size())
-        }
-        Some(ActiveAdaptiveArrowWriter::File(w)) => {
-            w.memory_size().saturating_add(w.in_progress_size())
-        }
-        Some(ActiveAdaptiveArrowWriter::Memory(w)) => {
-            w.memory_size().saturating_add(w.in_progress_size())
-        }
-        None => 0,
+    match &writer.state {
+        WriterState::Serial { writer, .. } => writer.active_work(),
+        _ => 0,
     }
 }
 
 fn state(writer: &AdaptiveParquetWriter) -> (usize, usize, usize) {
-    match &writer.writer {
-        None => (0, writer.buffered_rows, 0),
-        Some(ActiveAdaptiveArrowWriter::Remote(w)) => {
-            (w.flushed_row_groups().len(), w.in_progress_rows(), 0)
-        }
-        Some(ActiveAdaptiveArrowWriter::File(w)) => {
-            (w.flushed_row_groups().len(), w.in_progress_rows(), 0)
-        }
-        Some(ActiveAdaptiveArrowWriter::Memory(w)) => (
-            w.flushed_row_groups().len(),
-            w.in_progress_rows(),
-            w.inner().capacity(),
-        ),
+    match &writer.state {
+        WriterState::Buffering { rows, .. } => (0, *rows, 0),
+        WriterState::Serial { writer, .. } => writer.state_counts(),
+        WriterState::Parallel { rows, .. } => (0, *rows, 0),
+        WriterState::Failed => (0, 0, 0),
     }
 }

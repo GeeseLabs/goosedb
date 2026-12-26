@@ -29,10 +29,10 @@ use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
 use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogWrite;
 
+use crate::IoError;
 use crate::LocationPolicy;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
-use crate::iceberg::catalog_commit::CatalogCommit;
+use crate::iceberg::catalog::CatalogCommit;
 use crate::iceberg::compact::CatalogTableTarget;
 use crate::iceberg::compact::CompactBackend;
 use crate::iceberg::compact::ManifestFileNaming;

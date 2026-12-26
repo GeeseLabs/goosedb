@@ -265,7 +265,7 @@ fn remote_iceberg_stage_scan_rejects_local_file_path_smuggling() {
 
     let unrestricted = StorageCredentials::default()
         .with_location_policy(LocationPolicy::default().with_local(LocalPathPolicy::Unrestricted));
-    let err = goose_io::stage_scan::decode_stage_source(
+    let err = goose_io::test_utils::stage_scan::decode_stage_source(
         "tbl",
         src.schema(),
         &patched,

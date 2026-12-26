@@ -107,7 +107,7 @@ impl OptimizeOptions {
             .unwrap_or_else(|| (target_file_size_bytes / 2).max(1));
         let profile = options
             .remove("profile")
-            .map(|value| value.parse::<goose_io::EncoderProfile>())
+            .map(|value| goose_io::parse_encoder_profile(&value))
             .transpose()
             .map_err(|e| DataFrameError::new(e.code, e.message))?;
         let defaults = DataCompactionConfig::default();

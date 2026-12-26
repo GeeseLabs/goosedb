@@ -32,7 +32,6 @@ fn sink_receipts_redact_remote_urls_and_preserve_local_paths() {
     let summary = SinkCommitSummary {
         target_path: PathBuf::from("s3://archive/table?view=sample-value"),
         format: SinkFormat::Parquet,
-        custom_driver: None,
         write_mode: SinkWriteMode::Append,
         rows_written: 2,
         files_written: 2,
@@ -137,13 +136,12 @@ fn custom_sink_config_and_receipts_retain_driver_and_options() {
         },
     };
     let config = sink_spec_to_config(&spec);
-    assert_eq!(config.format, SinkFormat::Custom);
-    assert_eq!(config.custom_driver.as_deref(), Some("bcol"));
+    assert_eq!(config.format, SinkFormat::Custom("bcol".into()));
+    assert_eq!(config.custom_driver(), Some("bcol"));
     assert_eq!(config.custom_options, spec.options.format_options);
     let summary = SinkCommitSummary {
         target_path: config.target_path,
         format: config.format,
-        custom_driver: config.custom_driver,
         write_mode: config.write_mode,
         rows_written: 4,
         files_written: 1,
@@ -156,15 +154,13 @@ fn custom_sink_config_and_receipts_retain_driver_and_options() {
     let mut info = summary.to_commit_info();
     assert_eq!(info.format, spec.format);
     assert_eq!(
-        SinkCommitSummary::from_commit_info(&info)
-            .custom_driver
-            .as_deref(),
+        SinkCommitSummary::from_commit_info(&info).custom_driver(),
         Some("bcol")
     );
     info.payload = None;
     let from_wire = SinkCommitSummary::from_commit_info(&info);
-    assert_eq!(from_wire.format, SinkFormat::Custom);
-    assert_eq!(from_wire.custom_driver.as_deref(), Some("bcol"));
+    assert_eq!(from_wire.format, SinkFormat::Custom("bcol".into()));
+    assert_eq!(from_wire.custom_driver(), Some("bcol"));
     assert_eq!(from_wire.rows_written, 4);
 }
 
@@ -186,7 +182,7 @@ fn overwrite_accepts_only_matching_files_and_hive_directories() {
             let directory = target.join(reserved);
             std::fs::create_dir(&directory).unwrap();
             let cfg = SinkConfig {
-                format,
+                format: format.clone(),
                 ..SinkConfig::new(&target)
             };
             assert!(
@@ -592,7 +588,7 @@ mod iceberg_layout_tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use goose_io::error::IoError;
+    use goose_io::IoError;
     use goose_io::iceberg::metadata::IcebergDataFormat;
     use goose_io::new_run_id;
     use goose_io::sink::SinkWriteMode;

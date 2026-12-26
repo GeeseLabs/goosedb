@@ -14,11 +14,14 @@
 
 pub(crate) mod coalesce;
 pub(crate) mod cursor;
+use goose_ir::BinaryOp;
+use goose_ir::ScalarValue;
 mod local_uring;
-pub(crate) mod packed_exec;
+pub(crate) mod planning;
 pub(crate) mod prefetch;
 mod stats;
 pub(crate) mod table_source;
+pub(crate) mod tautology;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -30,6 +33,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use exn::Result;
 use goose_function::predicate::EarlyPredicate;
+use goose_function::stats::can_prune_with_filters;
 use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::CustomMorsel;
@@ -40,6 +44,8 @@ use serde::Serialize;
 pub(crate) use self::local_uring::open_goose_morsel_cursor_with_driver;
 pub(crate) use self::local_uring::prefetch_goose_morsel;
 pub(crate) use self::local_uring::read_goose_morsel_streaming_with_driver;
+pub(crate) use self::planning::GooseScanPlanInput;
+pub(crate) use self::planning::StripePlanContext;
 use super::GooseFileView;
 use super::catalog;
 use super::catalog::MergedColumnSummary;
@@ -52,9 +58,8 @@ use super::root::LocationReader;
 use super::write::GooseWriteOptions;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::prefetch::ObjectStoreScanOptions;
-use crate::prefetch::PrefetchMorselTicket;
-use crate::stats::can_prune_with_filters;
+use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
+use crate::parquet_reader::prefetch::PrefetchMorselTicket;
 
 /// One file of a stage scan. A worker reads the footer itself, so the descriptor stays small
 /// however many stripes the file holds.
@@ -154,7 +159,6 @@ pub struct SortedStripeBounds {
 
 #[inline]
 fn scalar_to_ordered_i128(v: &goose_ir::ScalarValue) -> Option<i128> {
-    use goose_ir::ScalarValue;
     match v {
         ScalarValue::Int8(n) => Some(i128::from(*n)),
         ScalarValue::Int16(n) => Some(i128::from(*n)),
@@ -176,7 +180,6 @@ fn extract_ordered_i128_bounds(
     preds: &[EarlyPredicate],
     col_type: &goose_ir::DataType,
 ) -> Option<(Option<i128>, Option<i128>)> {
-    use goose_ir::BinaryOp;
     let mut lo: Option<i128> = None;
     let mut hi: Option<i128> = None;
     let mut any = false;
@@ -322,8 +325,8 @@ impl std::fmt::Debug for GooseMorselSourceCtx {
 
 #[derive(Debug)]
 pub(super) struct GooseMorselLease {
-    pub shared_meta: Option<Arc<SharedStripeMeta>>,
-    pub(super) prefetch: Option<Arc<PrefetchMorselTicket>>,
+    pub(super) shared_meta: Option<Arc<SharedStripeMeta>>,
+    prefetch: std::sync::OnceLock<Arc<PrefetchMorselTicket>>,
     released: AtomicBool,
 }
 
@@ -332,18 +335,31 @@ impl GooseMorselLease {
         shared_meta: Option<Arc<SharedStripeMeta>>,
         prefetch: Option<Arc<PrefetchMorselTicket>>,
     ) -> Arc<Self> {
+        let slot = std::sync::OnceLock::new();
+        if let Some(ticket) = prefetch {
+            let _ = slot.set(ticket);
+        }
         Arc::new(Self {
             shared_meta,
-            prefetch,
+            prefetch: slot,
             released: AtomicBool::new(false),
         })
     }
 
+    pub(super) fn attach_prefetch(&self, ticket: Arc<PrefetchMorselTicket>) {
+        let _ = self.prefetch.set(ticket);
+        if self.released.load(Ordering::SeqCst)
+            && let Some(ticket) = self.prefetch.get()
+        {
+            ticket.release();
+        }
+    }
+
     pub(super) fn release(&self) {
-        if self.released.swap(true, Ordering::AcqRel) {
+        if self.released.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Some(ticket) = &self.prefetch {
+        if let Some(ticket) = self.prefetch.get() {
             ticket.release();
         }
         if let Some(shared) = &self.shared_meta {
@@ -407,7 +423,6 @@ pub struct GooseMorsel {
     /// Optional sub-stripe `[start_page, end_page)` range for page-level parallel morsel
     /// splitting.
     pub(super) page_range: Option<(usize, usize)>,
-    pub shared_meta: Option<Arc<SharedStripeMeta>>,
     /// Refcounted shared metadata + prefetch ticket lease across derived morsel clones.
     pub(super) lease: Arc<GooseMorselLease>,
     pub(super) estimated_bytes: u64,
@@ -426,8 +441,13 @@ pub struct GooseMorsel {
 
 impl GooseMorsel {
     #[inline]
+    pub fn shared_meta(&self) -> Option<&Arc<SharedStripeMeta>> {
+        self.lease.shared_meta.as_ref()
+    }
+
+    #[inline]
     pub(super) fn prefetch(&self) -> Option<&Arc<PrefetchMorselTicket>> {
-        self.lease.prefetch.as_ref()
+        self.lease.prefetch.get()
     }
 
     pub(super) fn release_resources(&self) {

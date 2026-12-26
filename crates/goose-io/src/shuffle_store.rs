@@ -30,9 +30,9 @@ use goose_vector::ShuffleSegmentWriter;
 use goose_vector::ShuffleStore;
 use parking_lot::Mutex;
 
+use crate::IoError;
 use crate::ObjectStore;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::io_channel::IoOneshotSender;
 use crate::io_channel::IoReceiver;
 use crate::io_channel::bounded_io_channel;

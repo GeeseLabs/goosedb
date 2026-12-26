@@ -44,6 +44,7 @@ pub use goose_ir::PartitionTransform;
 use goose_ir::ScalarValue;
 
 pub use self::alter::alter_table;
+pub use self::batch::BatchTableWriteOptions;
 pub(crate) use self::prepare::new_table_uuid;
 pub(crate) use self::prepare::preflight_existing_overwrite;
 pub(crate) use self::prepare::preflight_expected_snapshot_id;
@@ -63,7 +64,7 @@ pub(crate) use self::stats::compute_data_file_stats;
 pub(crate) use self::stats::compute_parquet_footer_stats_from_metadata;
 pub(crate) use self::stats::goose_file_stats;
 pub(crate) use self::stats::validate_precomputed_footer_stats;
-use crate::error::IoError;
+use crate::IoError;
 use crate::iceberg::metadata::IcebergTableMetadata;
 
 /// Recheck an unpublished candidate against the metadata loaded for this attempt.
@@ -120,8 +121,8 @@ pub(crate) fn allocate_snapshot_id_with(
 pub const DEFAULT_ICEBERG_FORMAT_VERSION: u8 = 3;
 
 /// Reserved Apache Iceberg field IDs for v2 positional delete Parquet files.
-pub const POS_DELETE_FILE_PATH_FIELD_ID: i32 = 2_147_483_546;
-pub const POS_DELETE_POS_FIELD_ID: i32 = 2_147_483_545;
+pub use goose_iceberg_spec::PATH_ID as POS_DELETE_FILE_PATH_FIELD_ID;
+pub use goose_iceberg_spec::POS_ID as POS_DELETE_POS_FIELD_ID;
 
 /// Pre-written data file staged for atomic commit into an Apache Iceberg snapshot. A
 /// `relative_name` ending in `.goose` marks a `.goose` data file; any other name is Parquet.

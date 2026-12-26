@@ -26,13 +26,12 @@ use std::time::Duration;
 
 use asyncband::semaphore::Semaphore;
 use bytes::Bytes;
-use goose_io::error::IoError;
+use goose_io::IoError;
 use goose_io::object_store::BoxFuture;
 use goose_io::object_store::ObjectStore;
-use goose_io::prefetch::*;
-use goose_io::table_source::AdaptiveFilterFeedback;
 use goose_io::test_utils::global::IoGlobalContextTestExt;
 use goose_io::test_utils::prefetch::*;
+use goose_io::test_utils::table_source::AdaptiveFilterFeedback;
 
 struct ObservedStore {
     started: Sender<u64>,

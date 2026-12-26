@@ -17,6 +17,8 @@
 //! streaming JSONL/CSV/TSV, `lz4_flex` operator spill, and the dependency-free `#[repr(C)]` Apache
 //! Arrow C Data & Stream Interface.
 
+use std::sync::Arc;
+
 mod global;
 pub use global::IoGlobalContext;
 pub use global::IoRuntime;
@@ -28,20 +30,19 @@ pub use caching::CacheHint;
 pub use caching::CacheSettings;
 pub use caching::CacheStats;
 pub use caching::CachingObjectStore;
-pub use caching::LocalFileStore;
 pub use caching::wrap_with_process_cache;
-pub mod adaptive_encoder;
+pub use object_store::LocalFileStore;
+pub(crate) mod adaptive_encoder;
 mod arrow_batch;
 pub mod arrow_ffi;
 pub mod arrow_ipc;
 pub mod auth;
-pub mod avro_source;
+pub(crate) mod avro_source;
 pub mod aws_credentials;
 mod cached_reader;
 pub mod credentials;
 mod decoded_cache;
 mod delegation;
-pub mod error;
 pub mod execution_log;
 pub mod format_spi;
 pub mod glob_hive;
@@ -49,38 +50,34 @@ pub mod goose_db;
 pub mod http_client;
 pub mod iceberg;
 mod io_channel;
-pub mod io_scheduler;
+pub(crate) mod io_scheduler;
 mod local_io;
 mod local_scan;
 mod location;
-pub mod memory;
 pub mod mounts;
 pub mod object_store;
 pub mod opendal_store;
 pub use goose_parquet::decoder as parquet_decoder;
-pub mod parquet_reader;
-pub mod parquet_variant;
-pub mod parquet_writer;
+pub(crate) mod parquet_reader;
+pub(crate) mod parquet_variant;
+pub(crate) mod parquet_writer;
 pub mod percent;
-pub mod pread;
-pub mod prefetch;
-pub mod range_source;
-pub mod runtime_filter;
+pub(crate) mod pread;
+pub(crate) mod range_source;
 pub mod secrets;
 pub mod shuffle_store;
 pub mod sink;
 pub mod spill;
-pub mod stage_scan;
-pub mod stats;
+pub(crate) mod stage_scan;
 pub mod storage_provider;
 pub mod table_source;
-pub mod text_source;
+pub(crate) mod text_source;
 mod text_stream;
 mod uring;
+pub mod websocket;
 #[cfg(any(windows, feature = "test-utils"))]
 mod windows_file;
 pub mod workspace;
-pub mod ws;
 
 #[doc(hidden)]
 #[cfg(feature = "test-utils")]
@@ -91,6 +88,7 @@ pub use adaptive_encoder::AdaptiveParquetWriter;
 pub use adaptive_encoder::ColumnEncodeDecision;
 pub use adaptive_encoder::EncoderProfile;
 pub use adaptive_encoder::ParquetEncodeReport;
+pub use adaptive_encoder::parse_encoder_profile;
 pub use adaptive_encoder::plan_parquet_encoding;
 pub use adaptive_encoder::write_adaptive_parquet_file;
 pub use arrow_ffi::ArrowArray;
@@ -104,8 +102,6 @@ pub use cached_reader::CachedChunkReader;
 pub use cached_reader::CachedObjectReader;
 pub use cached_reader::CachedObjectStream;
 pub use cached_reader::ReadOptions;
-pub use cached_reader::ScanBudgetMode;
-pub use error::IoError;
 pub use format_spi::FormatDriver;
 pub use format_spi::FormatOpenContext;
 pub use format_spi::FormatRegistry;
@@ -128,6 +124,8 @@ pub use goose_db::GooseWriteOptions;
 pub use goose_db::GooseWriteSummary;
 pub use goose_db::write_goose_file;
 pub use goose_format;
+pub use goose_vector::IoError;
+pub use goose_vector::MemoryTableSource;
 pub use iceberg::CompactionGroupOutcome;
 pub use iceberg::CompactionGroupTask;
 pub use iceberg::DEFAULT_COMPACT_MANIFEST_BYTES;
@@ -181,7 +179,6 @@ pub use location::is_parquet_layout;
 pub use location::purge_dataset_directory;
 pub use location::same_storage_location;
 pub use location::validate_dataset_ancestors;
-pub use memory::MemoryTableSource;
 pub use object_store::BoxFuture;
 pub use object_store::ByteRange;
 pub use object_store::CoalesceOptions;
@@ -196,7 +193,6 @@ pub use object_store::SimulatedObjectStore;
 #[doc(hidden)]
 pub use object_store::SimulatedObjectStoreConfig;
 pub use object_store::io_runtime;
-pub use object_store::load_parquet_metadata_from_store;
 pub use object_store::run_io;
 pub use opendal_store::OpenDalObjectStore;
 pub use opendal_store::canonicalize_remote_uri;
@@ -209,6 +205,9 @@ pub use opendal_store::redact_uri;
 pub use opendal_store::redact_uri_in_text;
 pub use parquet_decoder::EarlyPredicate;
 pub use parquet_reader::ParquetTableSource;
+pub use parquet_reader::metadata::load_parquet_metadata_from_store;
+pub use parquet_reader::prefetch::ObjectStoreScanMode;
+pub use parquet_reader::prefetch::ObjectStoreScanOptions;
 pub use parquet_reader::read_parquet_schema;
 pub use parquet_writer::StreamingParquetWriter;
 pub use parquet_writer::write_parquet_file;
@@ -217,15 +216,7 @@ pub use policy::HttpUrlPolicy;
 pub use policy::LocalPathPolicy;
 pub use policy::LocationPolicy;
 pub use pread::PreadFile;
-pub use prefetch::ObjectStoreScanMode;
-pub use prefetch::ObjectStoreScanOptions;
 pub use range_source::RangeTableSource;
-pub use runtime_filter::BloomFilter;
-pub use runtime_filter::EXACT_BITSET_MAX_SPAN;
-pub use runtime_filter::IntFilterWidth;
-pub use runtime_filter::IntMembership;
-pub use runtime_filter::RuntimeFilter;
-pub use runtime_filter::RuntimeFilterKind;
 pub use sink::DriverSinkOutcome;
 pub use sink::DriverSinkWriter;
 pub use sink::SinkCommitSummary;
@@ -335,11 +326,6 @@ pub(crate) fn is_disk_full_os_error(error: &std::io::Error) -> bool {
     }
 }
 
-/// Whether a table reference identifies an ad-hoc dataset.
-pub fn looks_like_data_location(name: &str) -> bool {
-    looks_like_data_location_with_registry(name, IoGlobalContext::current().format_registry())
-}
-
 fn unique_folded_names<'a, T>(
     entries: impl Iterator<Item = (&'a str, T)>,
 ) -> std::collections::HashMap<String, Option<T>> {
@@ -404,7 +390,6 @@ impl BuiltinFileFormat {
         snapshot: Option<i64>,
         options: TextScanOptions,
     ) -> exn::Result<std::sync::Arc<dyn TableSource>, IoError> {
-        use std::sync::Arc;
         Ok(match self {
             Self::Goose => {
                 if table.is_some() {

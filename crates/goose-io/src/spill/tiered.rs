@@ -29,8 +29,8 @@ use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
 use goose_vector::WireChunkSpan;
 
+use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::spill::DiskSpillFileReader;
 use crate::spill::DiskSpillFileWriter;
 use crate::spill::DiskSpillRuntime;
@@ -124,15 +124,18 @@ impl TieredSpillRuntime {
             local_rt.governor().pressure_for_path(local_rt.query_dir()),
             SpillPressureState::Overflow | SpillPressureState::Critical
         );
+        let active = if start_remote {
+            ActiveTier::Remote(None)
+        } else {
+            ActiveTier::Local(None)
+        };
         Ok(TieredSpillFileWriter {
             tag: tag.to_owned(),
             local_rt: local_rt.clone(),
             remote_rt: remote_rt.clone(),
             completed: Vec::new(),
             batch_map: Vec::new(),
-            active_local: None,
-            active_remote: None,
-            overflowed: start_remote,
+            active,
         })
     }
 }
@@ -200,6 +203,11 @@ impl TieredSegment {
     }
 }
 
+enum ActiveTier {
+    Local(Option<DiskSpillFileWriter>),
+    Remote(Option<ObjectSpillFileWriter>),
+}
+
 /// Logical spill writer spanning local and remote segments within one spill file.
 pub struct TieredSpillFileWriter {
     tag: String,
@@ -207,24 +215,21 @@ pub struct TieredSpillFileWriter {
     remote_rt: ObjectStoreSpillRuntime,
     completed: Vec<TieredSegment>,
     batch_map: Vec<(usize, usize)>,
-    active_local: Option<DiskSpillFileWriter>,
-    active_remote: Option<ObjectSpillFileWriter>,
-    overflowed: bool,
+    active: ActiveTier,
 }
 
 impl TieredSpillFileWriter {
     pub fn finish_tiered(mut self) -> exn::Result<TieredSpillFileReader, IoError> {
-        if let Some(local) = self.active_local.take()
-            && local.num_batches() > 0
-        {
-            let reader = local.finish_disk()?;
-            self.completed.push(TieredSegment::Local(reader));
-        }
-        if let Some(remote) = self.active_remote.take()
-            && remote.num_batches() > 0
-        {
-            let reader = remote.finish_object()?;
-            self.completed.push(TieredSegment::Remote(reader));
+        match std::mem::replace(&mut self.active, ActiveTier::Remote(None)) {
+            ActiveTier::Local(Some(local)) if local.num_batches() > 0 => {
+                let reader = local.finish_disk()?;
+                self.completed.push(TieredSegment::Local(reader));
+            }
+            ActiveTier::Remote(Some(remote)) if remote.num_batches() > 0 => {
+                let reader = remote.finish_object()?;
+                self.completed.push(TieredSegment::Remote(reader));
+            }
+            ActiveTier::Local(_) | ActiveTier::Remote(_) => {}
         }
         Ok(TieredSpillFileReader {
             segments: self.completed,
@@ -233,10 +238,10 @@ impl TieredSpillFileWriter {
     }
 
     fn ensure_local(&mut self) -> exn::Result<Option<&mut DiskSpillFileWriter>, IoError> {
-        if self.overflowed {
+        let ActiveTier::Local(slot) = &mut self.active else {
             return Ok(None);
-        }
-        if self.active_local.is_none() {
+        };
+        if slot.is_none() {
             let pressure = self
                 .local_rt
                 .governor()
@@ -245,37 +250,44 @@ impl TieredSpillFileWriter {
                 pressure,
                 SpillPressureState::Overflow | SpillPressureState::Critical
             ) {
-                self.overflowed = true;
+                self.active = ActiveTier::Remote(None);
                 return Ok(None);
             }
             match self.local_rt.create_disk_spill_file(&self.tag) {
-                Ok(writer) => self.active_local = Some(writer),
+                Ok(writer) => *slot = Some(writer),
                 Err(err) if err.code == ErrorCode::QuotaExceeded => {
-                    self.overflowed = true;
+                    self.active = ActiveTier::Remote(None);
                     return Ok(None);
                 }
                 Err(err) => return Err(err),
             }
         }
-        Ok(self.active_local.as_mut())
+        let ActiveTier::Local(Some(local)) = &mut self.active else {
+            unreachable!("local writer initialized");
+        };
+        Ok(Some(local))
     }
 
     fn ensure_remote(&mut self) -> exn::Result<&mut ObjectSpillFileWriter, IoError> {
-        if self.active_remote.is_none() {
-            self.active_remote = Some(self.remote_rt.create_object_spill_file(&self.tag)?);
+        if !matches!(self.active, ActiveTier::Remote(_)) {
+            self.active = ActiveTier::Remote(None);
         }
-        Ok(self
-            .active_remote
-            .as_mut()
-            .expect("remote writer initialized"))
+        let ActiveTier::Remote(slot) = &mut self.active else {
+            unreachable!("remote tier selected");
+        };
+        if slot.is_none() {
+            *slot = Some(self.remote_rt.create_object_spill_file(&self.tag)?);
+        }
+        Ok(slot.as_mut().expect("remote writer initialized"))
     }
 
     /// Transitions from local to remote tier after `QuotaExceeded`. Seals any committed
     /// local batches into `self.completed` and returns the number of active rows already
     /// persisted from the current call (nonzero only if streaming subdivision wrote a prefix).
     fn transition_to_remote(&mut self, before_batches: usize) -> exn::Result<usize, IoError> {
-        self.overflowed = true;
-        let Some(local) = self.active_local.take() else {
+        let ActiveTier::Local(Some(local)) =
+            std::mem::replace(&mut self.active, ActiveTier::Remote(None))
+        else {
             return Ok(0);
         };
         let after_batches = local.num_batches();
@@ -328,39 +340,27 @@ impl TieredSpillFileWriter {
     }
 
     fn append_batch(&mut self, batch: &RowVector, streaming: bool) -> exn::Result<u64, IoError> {
-        if !self.overflowed && self.ensure_local()?.is_some() {
-            let seg_idx = self.completed.len();
-            let before = self
-                .active_local
-                .as_ref()
-                .expect("active local writer")
-                .num_batches();
-            let res = {
-                let local = self.active_local.as_mut().expect("active local writer");
-                if streaming {
-                    local.write_streaming_batch(batch)
-                } else {
-                    local.write_batch(batch)
-                }
+        let seg_idx = self.completed.len();
+        if let Some(local) = self.ensure_local()? {
+            let before = local.num_batches();
+            let res = if streaming {
+                local.write_streaming_batch(batch)
+            } else {
+                local.write_batch(batch)
             };
             match res {
                 Ok(written) => {
-                    let after = self
-                        .active_local
-                        .as_ref()
-                        .expect("active local writer")
-                        .num_batches();
+                    let after = local.num_batches();
+                    let device_id = local.device_id();
                     for local_idx in before..after {
                         self.batch_map.push((seg_idx, local_idx));
                     }
                     // If local volume just crossed into Overflow pressure, proactively seal
                     // so subsequent batches flow to remote without stalling local headroom.
-                    if let Some(local) = self.active_local.as_ref()
-                        && matches!(
-                            self.local_rt.governor().device_pressure(local.device_id()),
-                            SpillPressureState::Overflow | SpillPressureState::Critical
-                        )
-                    {
+                    if matches!(
+                        self.local_rt.governor().device_pressure(device_id),
+                        SpillPressureState::Overflow | SpillPressureState::Critical
+                    ) {
                         let _ = self.transition_to_remote(after)?;
                     }
                     return Ok(written);
@@ -385,17 +385,12 @@ impl TieredSpillFileWriter {
 
 impl SpillFileWriter for TieredSpillFileWriter {
     fn retained_bytes(&self) -> usize {
-        let local = self
-            .active_local
-            .as_ref()
-            .map_or(0, SpillFileWriter::retained_bytes);
-        let remote = self
-            .active_remote
-            .as_ref()
-            .map_or(0, SpillFileWriter::retained_bytes);
-        local
-            .saturating_add(remote)
-            .saturating_add(self.batch_map.capacity() * size_of::<(usize, usize)>())
+        let active = match &self.active {
+            ActiveTier::Local(Some(local)) => local.retained_bytes(),
+            ActiveTier::Remote(Some(remote)) => remote.retained_bytes(),
+            ActiveTier::Local(None) | ActiveTier::Remote(None) => 0,
+        };
+        active.saturating_add(self.batch_map.capacity() * size_of::<(usize, usize)>())
     }
 
     fn write_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
@@ -407,25 +402,12 @@ impl SpillFileWriter for TieredSpillFileWriter {
     }
 
     fn write_wire_chunk(&mut self, bytes: &[u8]) -> exn::Result<u64, IoError> {
-        if !self.overflowed && self.ensure_local()?.is_some() {
-            let seg_idx = self.completed.len();
-            let before = self
-                .active_local
-                .as_ref()
-                .expect("active local writer")
-                .num_batches();
-            let res = self
-                .active_local
-                .as_mut()
-                .expect("active local writer")
-                .write_wire_chunk(bytes);
-            match res {
+        let seg_idx = self.completed.len();
+        if let Some(local) = self.ensure_local()? {
+            let before = local.num_batches();
+            match local.write_wire_chunk(bytes) {
                 Ok(written) => {
-                    let after = self
-                        .active_local
-                        .as_ref()
-                        .expect("active local writer")
-                        .num_batches();
+                    let after = local.num_batches();
                     for local_idx in before..after {
                         self.batch_map.push((seg_idx, local_idx));
                     }

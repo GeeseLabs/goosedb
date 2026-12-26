@@ -16,7 +16,19 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io::BufReader;
 use std::io::Read;
+#[cfg(not(any(unix, windows)))]
+use std::io::Seek;
 use std::io::{self};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,7 +43,7 @@ use parquet::errors::Result as ParquetResult;
 use parquet::file::reader::ChunkReader;
 use parquet::file::reader::Length;
 
-use crate::error::IoError;
+use crate::IoError;
 #[cfg(windows)]
 use crate::windows_file::WindowsFileId;
 #[cfg(windows)]
@@ -118,12 +130,10 @@ impl Drop for PooledChunkBuf {
 }
 
 pub(crate) mod test_internal {
-    use super::*;
-
     #[derive(Debug)]
     pub struct CachedFd {
-        pub(super) file: Arc<File>,
-        pub(super) referenced: AtomicBool,
+        pub(super) file: std::sync::Arc<std::fs::File>,
+        pub(super) referenced: std::sync::atomic::AtomicBool,
     }
 
     #[cfg(target_os = "linux")]
@@ -135,7 +145,7 @@ pub(crate) mod test_internal {
 
     #[derive(Debug)]
     pub struct FdPool {
-        pub entries: Vec<Arc<CachedFd>>,
+        pub entries: Vec<std::sync::Arc<CachedFd>>,
         pub(super) clock_hand: usize,
         pub(super) capacity: usize,
     }
@@ -145,7 +155,7 @@ pub(crate) mod test_internal {
         #[cfg(unix)]
         pub(super) dev_ino: (u64, u64),
         #[cfg(windows)]
-        pub(super) file_id: WindowsFileId,
+        pub(super) file_id: crate::windows_file::WindowsFileId,
         #[cfg(windows)]
         pub(super) creation_time: u64,
         pub(super) len: u64,
@@ -318,7 +328,6 @@ impl FileIdentity {
     where
         F: FnOnce(&File) -> io::Result<WindowsFileId>,
     {
-        use std::os::windows::fs::MetadataExt;
         Ok(Self {
             file_id: fetch_id(file)?,
             creation_time: meta.creation_time(),
@@ -335,10 +344,7 @@ impl FileIdentity {
     #[cfg(not(windows))]
     fn from_metadata(meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
-        let dev_ino = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
+        let dev_ino = { (meta.dev(), meta.ino()) };
         Self {
             #[cfg(unix)]
             dev_ino,
@@ -456,9 +462,9 @@ impl PooledFileSlot {
                 .map_err(|e| crate::local_access_error(&self.path, e))?;
             self.verify_identity(FileIdentity::from_metadata(&meta))
                 .map_err(|e| crate::local_access_error(&self.path, e))?;
-            return crate::caching::metadata_version(&meta);
+            return crate::object_store::local::metadata_version(&meta);
         };
-        crate::caching::file_handle_version_for_path(&self.path, &file)
+        crate::object_store::local::file_handle_version_for_path(&self.path, &file)
     }
 }
 
@@ -503,7 +509,6 @@ impl DirectFileState {
         if let Some(file) = guard.fast_upgrade() {
             return Ok(file);
         }
-        use std::os::unix::fs::OpenOptionsExt;
 
         let file = match open_with_pool_retry(&self.pool, || {
             std::fs::OpenOptions::new()
@@ -578,7 +583,7 @@ pub struct PreadFile {
 impl PreadFile {
     pub(crate) fn version(&self) -> exn::Result<(u64, u64), IoError> {
         match &self.inner.backing {
-            FdBacking::Pinned(file) => crate::caching::file_handle_version(file),
+            FdBacking::Pinned(file) => crate::object_store::local::file_handle_version(file),
             FdBacking::Pooled(slot) => slot.version(),
         }
     }
@@ -651,10 +656,7 @@ impl PreadFile {
             .metadata()
             .map_err(|e| classify_pread_io_error("Failed to stat parquet file", e))?;
         #[cfg(target_os = "linux")]
-        let file_id = {
-            use std::os::unix::fs::MetadataExt;
-            (metadata.dev(), metadata.ino())
-        };
+        let file_id = { (metadata.dev(), metadata.ino()) };
         Ok(Self {
             inner: Arc::new(PreadFileInner {
                 device: crate::local_io::Device::for_file(&metadata),
@@ -740,6 +742,24 @@ impl PreadFile {
         }).map_err(Into::into)
     }
 
+    fn pread_into(&self, file: &File, start: u64, dst: &mut [u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::read_exact_at(file, dst, start)
+        }
+        #[cfg(windows)]
+        {
+            read_exact_at_windows(file, start, dst)
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let _g = self.inner.seek_lock.lock();
+            let mut f = file;
+            io::Seek::seek(&mut f, io::SeekFrom::Start(start))?;
+            f.read_exact(dst)
+        }
+    }
+
     /// Reads exactly `dst.len()` bytes starting at `start` using positional I/O without mutating
     /// any shared file cursor.
     pub fn read_exact_at(&self, start: u64, dst: &mut [u8]) -> exn::Result<(), IoError> {
@@ -765,43 +785,12 @@ impl PreadFile {
                 "Failed to acquire file handle for positional read at [{start}..{end}): {e}"
             )))
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            file.read_exact_at(dst, start).map_err(|e| {
-                exn::Exn::new(classify_pread_io_error(
-                    &format!("Failed positional read at [{start}..{end})"),
-                    e,
-                ))
-            })
-        }
-        #[cfg(windows)]
-        {
-            read_exact_at_windows(file.as_ref(), start, dst).map_err(|e| {
-                exn::Exn::new(classify_pread_io_error(
-                    &format!("Failed positional read at [{start}..{end})"),
-                    e,
-                ))
-            })
-        }
-        #[cfg(all(not(unix), not(windows)))]
-        {
-            use std::io::Seek;
-            let _g = self.inner.seek_lock.lock();
-            let mut f = file.as_ref();
-            f.seek(io::SeekFrom::Start(start)).map_err(|e| {
-                exn::Exn::new(classify_pread_io_error(
-                    &format!("Failed seek to {start}"),
-                    e,
-                ))
-            })?;
-            f.read_exact(dst).map_err(|e| {
-                exn::Exn::new(classify_pread_io_error(
-                    &format!("Failed read_exact at [{start}..{end})"),
-                    e,
-                ))
-            })
-        }
+        self.pread_into(file.as_ref(), start, dst).map_err(|e| {
+            exn::Exn::new(classify_pread_io_error(
+                &format!("Failed positional read at [{start}..{end})"),
+                e,
+            ))
+        })
     }
 }
 
@@ -817,7 +806,6 @@ pub(crate) fn classify_pread_io_error(context: &str, err: io::Error) -> IoError 
 
 #[cfg(unix)]
 fn read_at_some(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
-    use std::os::unix::fs::FileExt;
     loop {
         match file.read_at(dst, offset) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -828,7 +816,6 @@ fn read_at_some(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
 
 #[cfg(windows)]
 fn read_exact_at_windows(file: &File, mut offset: u64, mut dst: &mut [u8]) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
     while !dst.is_empty() {
         match file.seek_read(dst, offset) {
             Ok(0) => {
@@ -877,7 +864,6 @@ impl Read for PreadStream {
         let n = std::os::windows::fs::FileExt::seek_read(self.file.as_ref(), slice, self.pos)?;
         #[cfg(all(not(unix), not(windows)))]
         let n = {
-            use std::io::Seek;
             let _g = self.seek_lock.lock();
             let mut f = self.file.as_ref();
             f.seek(io::SeekFrom::Start(self.pos))?;
@@ -939,18 +925,7 @@ impl ChunkReader for PreadFile {
             .map_err(|e| ParquetError::External(Box::new((*e).clone())))?;
         let file = self.parquet_handle()?;
         let mut pooled = PooledChunkBuf::acquire(length);
-        #[cfg(unix)]
-        std::os::unix::fs::FileExt::read_exact_at(file.as_ref(), pooled.as_mut_slice(), start)?;
-        #[cfg(windows)]
-        read_exact_at_windows(file.as_ref(), start, pooled.as_mut_slice())?;
-        #[cfg(all(not(unix), not(windows)))]
-        {
-            use std::io::Seek;
-            let _g = self.inner.seek_lock.lock();
-            let mut f = file.as_ref();
-            f.seek(io::SeekFrom::Start(start))?;
-            f.read_exact(pooled.as_mut_slice())?;
-        }
+        self.pread_into(file.as_ref(), start, pooled.as_mut_slice())?;
         Ok(Bytes::from_owner(pooled))
     }
 }

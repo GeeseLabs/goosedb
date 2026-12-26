@@ -24,7 +24,7 @@ use goose_iceberg_spec::puffin;
 use roaring::RoaringTreemap;
 
 use crate::CacheHint;
-use crate::error::IoError;
+use crate::IoError;
 use crate::local_io::AdmittedFile;
 use crate::object_store::ObjectStore;
 
@@ -314,16 +314,9 @@ pub(super) fn validate_puffin_tail(
     file_len: u64,
     end: u64,
 ) -> exn::Result<u64, IoError> {
-    if tail.len() != 12 || &tail[8..] != PUFFIN_MAGIC {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "Invalid Puffin footer magic",
-        )));
-    }
-    let footer_len = u32::from_le_bytes(tail[..4].try_into().unwrap()) as u64;
-    let footer_start = file_len
-        .checked_sub(16 + footer_len)
-        .filter(|&off| off >= 4)
-        .ok_or_else(|| IoError::data_corruption("Invalid Puffin footer length"))?;
+    let (footer_range, _) = puffin::parse_footer_tail(tail, file_len)
+        .map_err(|e| IoError::data_corruption(format!("Invalid Puffin footer: {e}")))?;
+    let footer_start = footer_range.start;
     if end > footer_start {
         return Err(exn::Exn::new(IoError::data_corruption(
             "Puffin DV extends past the blob section",

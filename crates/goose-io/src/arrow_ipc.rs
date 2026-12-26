@@ -30,10 +30,10 @@ use goose_vector::RowVector;
 
 use crate::IoError;
 use crate::arrow_batch::arrow_field;
+use crate::arrow_batch::ipc_array_to_vector;
 use crate::arrow_batch::to_record_batch;
 use crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY;
 use crate::arrow_ffi::VARIANT_EXTENSION_NAME;
-use crate::parquet_variant::ipc_array_to_vector;
 
 const MAX_META: usize = 16 << 20;
 const MAX_DATA: usize = i32::MAX as usize;
@@ -68,36 +68,35 @@ fn arrow_schema(schema: &Schema) -> ArrowSchema {
 }
 
 fn goose_schema(schema: &ArrowSchema) -> exn::Result<Schema, IoError> {
-    use DataType as B;
     let mut fields = Vec::with_capacity(schema.fields.len());
     for f in &schema.fields {
         let dt = match f.data_type() {
-            A::Null => B::Null,
-            A::Boolean => B::Boolean,
-            A::Int8 => B::Int8,
-            A::Int16 => B::Int16,
-            A::Int32 => B::Int32,
-            A::Int64 => B::Int64,
-            A::UInt8 => B::UInt8,
-            A::UInt16 => B::UInt16,
-            A::UInt32 => B::UInt32,
-            A::UInt64 => B::UInt64,
-            A::Float32 => B::Float32,
-            A::Float64 => B::Float64,
-            A::Date32 => B::Date32,
-            A::Timestamp(_, _) => B::TimestampMicros,
+            A::Null => DataType::Null,
+            A::Boolean => DataType::Boolean,
+            A::Int8 => DataType::Int8,
+            A::Int16 => DataType::Int16,
+            A::Int32 => DataType::Int32,
+            A::Int64 => DataType::Int64,
+            A::UInt8 => DataType::UInt8,
+            A::UInt16 => DataType::UInt16,
+            A::UInt32 => DataType::UInt32,
+            A::UInt64 => DataType::UInt64,
+            A::Float32 => DataType::Float32,
+            A::Float64 => DataType::Float64,
+            A::Date32 => DataType::Date32,
+            A::Timestamp(_, _) => DataType::TimestampMicros,
             A::Decimal128(p, s) if *p > 0 && *p <= 38 && *s >= 0 && *s <= *p as i8 => {
-                B::Decimal(*p, *s)
+                DataType::Decimal(*p, *s)
             }
-            A::Binary | A::LargeBinary | A::BinaryView => B::Binary,
+            A::Binary | A::LargeBinary | A::BinaryView => DataType::Binary,
             A::Utf8 | A::LargeUtf8 | A::Utf8View
                 if f.metadata()
                     .get(ARROW_EXTENSION_NAME_KEY)
                     .is_some_and(|ext| ext == VARIANT_EXTENSION_NAME) =>
             {
-                B::Variant
+                DataType::Variant
             }
-            A::Utf8 | A::LargeUtf8 | A::Utf8View => B::Utf8,
+            A::Utf8 | A::LargeUtf8 | A::Utf8View => DataType::Utf8,
             dt => exn::bail!(invalid(format!("unsupported column type {dt}"))),
         };
         fields.push(Field::new(f.name(), dt, f.is_nullable()));

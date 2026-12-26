@@ -32,8 +32,8 @@ use goose_vector::WireGrantEntry;
 use goose_vector::WorkerStorageProvider;
 use goose_vector::install_wire_chunk_compression;
 
+use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::format_spi::FormatRegistry;
 use crate::iceberg::compact::execute_compaction_group_location;
 use crate::iceberg::decode_compaction_task_json;
@@ -251,7 +251,8 @@ fn decode_driver_parts(
 
 impl SinkRuntime for IoStorageProvider {
     fn upload_buffer_bytes(&self, spec: &SinkSpec) -> Option<usize> {
-        crate::is_remote_uri(&spec.target_path).then_some(crate::parquet_writer::UPLOAD_BYTES)
+        crate::is_remote_uri(&spec.target_path)
+            .then_some(crate::opendal_store::upload::UPLOAD_BYTES)
     }
 
     fn is_single_file_target(&self, spec: &SinkSpec) -> bool {
@@ -513,14 +514,4 @@ pub fn io_storage_provider_with_policy(
 /// embedded callers.
 pub fn io_sink_runtime() -> Arc<dyn SinkRuntime> {
     shared_provider()
-}
-
-/// Returns a [`SinkRuntime`] backed by `goose-io` parameterized with scoped [`StorageCredentials`].
-pub fn io_sink_runtime_with_credentials(credentials: StorageCredentials) -> Arc<dyn SinkRuntime> {
-    if credentials.is_empty() && *credentials.location_policy() == crate::LocationPolicy::default()
-    {
-        shared_provider()
-    } else {
-        Arc::new(IoStorageProvider::with_credentials(credentials))
-    }
 }

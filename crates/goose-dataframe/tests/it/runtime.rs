@@ -649,7 +649,7 @@ catalogs:
             .is_err()
     );
     let lake = runtime.mounts().get("lake").unwrap();
-    assert_eq!(lake.prefix.as_deref(), Some("ref"));
+    assert_eq!(lake.prefix(), Some("ref"));
     lake.rest_client(runtime.secrets()).unwrap();
     assert!(!format!("{runtime:?}").contains("fixture-"));
     assert!(

@@ -105,6 +105,19 @@ impl MountKind {
 }
 
 #[derive(Clone, PartialEq)]
+enum MountTarget {
+    Directory,
+    Iceberg,
+    IcebergRest {
+        endpoint: Option<String>,
+        prefix: Option<String>,
+        warehouse: Option<String>,
+        sigv4: SigV4Scope,
+    },
+    Sample(Option<SampleMountSpec>),
+}
+
+#[derive(Clone, PartialEq)]
 pub struct MountSpec {
     pub alias: String,
     pub source: String,
@@ -114,11 +127,7 @@ pub struct MountSpec {
     pub secret_name: Option<String>,
     pub(crate) delegated_auth: Option<AuthMode>,
     pub(crate) delegation: BTreeMap<String, String>,
-    pub endpoint: Option<String>,
-    pub prefix: Option<String>,
-    warehouse: Option<String>,
-    sigv4: SigV4Scope,
-    sample: Option<SampleMountSpec>,
+    target: MountTarget,
     pub(crate) http_policy: HttpUrlPolicy,
 }
 
@@ -214,23 +223,39 @@ impl MountSpec {
         if sample.is_none() && !options.is_empty() {
             exn::bail!(IoError::invalid_sql("Unsupported mount option"));
         }
-        match kind {
-            MountKind::Directory | MountKind::Iceberg => {
+        let target = match kind {
+            MountKind::Directory => {
                 if endpoint.is_some() || prefix.is_some() {
                     exn::bail!(IoError::invalid_sql(
                         "Endpoint and prefix require a catalog mount"
                     ));
                 }
                 policy.check_read_path(&source)?;
+                MountTarget::Directory
+            }
+            MountKind::Iceberg => {
+                if endpoint.is_some() || prefix.is_some() {
+                    exn::bail!(IoError::invalid_sql(
+                        "Endpoint and prefix require a catalog mount"
+                    ));
+                }
+                policy.check_read_path(&source)?;
+                MountTarget::Iceberg
             }
             MountKind::IcebergRest => {
                 validate_endpoint(&source, policy.http)?;
                 if let Some(endpoint) = endpoint.as_deref() {
                     validate_endpoint(endpoint, policy.http)?;
                 }
+                MountTarget::IcebergRest {
+                    endpoint,
+                    prefix,
+                    warehouse,
+                    sigv4,
+                }
             }
-            MountKind::Sample => {}
-        }
+            MountKind::Sample => MountTarget::Sample(sample),
+        };
         Ok(Self {
             alias,
             source,
@@ -240,11 +265,7 @@ impl MountSpec {
             secret_name,
             delegated_auth: None,
             delegation: BTreeMap::new(),
-            endpoint,
-            prefix,
-            warehouse,
-            sigv4,
-            sample,
+            target,
             http_policy: policy.http,
         })
     }
@@ -293,7 +314,24 @@ impl MountSpec {
     }
 
     pub fn sample(&self) -> Option<SampleMountSpec> {
-        self.sample
+        match self.target {
+            MountTarget::Sample(spec) => spec,
+            _ => None,
+        }
+    }
+
+    pub fn endpoint(&self) -> Option<&str> {
+        match &self.target {
+            MountTarget::IcebergRest { endpoint, .. } => endpoint.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn prefix(&self) -> Option<&str> {
+        match &self.target {
+            MountTarget::IcebergRest { prefix, .. } => prefix.as_deref(),
+            _ => None,
+        }
     }
 
     pub fn check_auth(&self) -> exn::Result<(), IoError> {
@@ -337,10 +375,16 @@ impl MountSpec {
         caller: Option<&crate::auth::CallerIdentity>,
     ) -> exn::Result<IcebergRestClient, IoError> {
         self.check_caller(caller)?;
-        if self.kind != MountKind::IcebergRest {
+        let MountTarget::IcebergRest {
+            endpoint: rest_endpoint,
+            prefix,
+            warehouse,
+            sigv4,
+        } = &self.target
+        else {
             exn::bail!(IoError::invalid_sql("Mount is not a REST catalog"));
-        }
-        let endpoint = self.endpoint.as_deref().unwrap_or(&self.source);
+        };
+        let endpoint = rest_endpoint.as_deref().unwrap_or(&self.source);
         let restricted = self.is_confined();
         let mut client = IcebergRestClient::new(endpoint);
         if self.is_delegated() {
@@ -351,7 +395,7 @@ impl MountSpec {
             let mount = self.clone();
             let identity_owned = identity.clone();
             let auth = if self.assumes_caller_role() {
-                let auth = SigV4Auth::for_caller(&self.sigv4, endpoint, mount, identity_owned)?;
+                let auth = SigV4Auth::for_caller(sigv4, endpoint, mount, identity_owned)?;
                 RestCatalogAuth::SigV4(auth)
             } else {
                 RestCatalogAuth::Bearer(crate::run_io(async move {
@@ -382,20 +426,20 @@ impl MountSpec {
             };
             match secret {
                 Some(secret) if matches!(secret.kind(), SecretType::S3 | SecretType::Aws) => {
-                    let auth = secret.sigv4_auth(endpoint, &self.sigv4)?;
+                    let auth = secret.sigv4_auth(endpoint, sigv4)?;
                     client = client.with_auth(RestCatalogAuth::SigV4(auth));
                 }
-                _ if !self.sigv4.is_empty() => exn::bail!(IoError::auth_required(
+                _ if !sigv4.is_empty() => exn::bail!(IoError::auth_required(
                     "SigV4 signing requires a mount secret with AWS credentials"
                 )),
                 Some(secret) => client = client.with_auth(secret.rest_auth(endpoint)?),
                 None => {}
             }
         }
-        if let Some(prefix) = self.prefix.as_ref() {
+        if let Some(prefix) = prefix.as_ref() {
             client = client.with_prefix(prefix);
         }
-        if let Some(warehouse) = self.warehouse.as_ref() {
+        if let Some(warehouse) = warehouse.as_ref() {
             client = client.with_warehouse(warehouse);
         }
         Ok(client.with_http_policy(self.http_policy))
@@ -450,14 +494,7 @@ static SAMPLE_CATALOG: std::sync::LazyLock<MountSpec> = std::sync::LazyLock::new
     secret_name: None,
     delegated_auth: None,
     delegation: BTreeMap::new(),
-    endpoint: None,
-    prefix: None,
-    warehouse: None,
-    sigv4: SigV4Scope {
-        region: None,
-        service: None,
-    },
-    sample: None,
+    target: MountTarget::Sample(None),
     http_policy: HttpUrlPolicy::default(),
 });
 

@@ -140,12 +140,8 @@ fn sub_stripe_planned_bytes_conserve_non_divisible_stripe_total() {
     let mut p_start = 0_usize;
     while p_start < pages {
         let p_end = (p_start + stride).min(pages);
-        sum += goose_io::table_source::ParquetMorsel::projected_range_bytes(
-            total,
-            pages,
-            p_start,
-            p_end - p_start,
-        );
+        sum +=
+            goose_io::ParquetMorsel::projected_range_bytes(total, pages, p_start, p_end - p_start);
         p_start = p_end;
     }
     assert_eq!(sum, total);

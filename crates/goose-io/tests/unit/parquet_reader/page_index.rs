@@ -21,7 +21,7 @@ use goose_ir::DataType;
 
 #[test]
 fn page_index_compares_decimal_runtime_bounds_at_column_scale() {
-    use goose_io::RuntimeFilter;
+    use goose_vector::runtime_filter::RuntimeFilter;
     use parquet::data_type::Int64Type;
     use parquet::file::properties::EnabledStatistics;
     use parquet::file::properties::WriterProperties;

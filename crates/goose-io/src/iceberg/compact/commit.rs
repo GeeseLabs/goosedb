@@ -48,21 +48,18 @@ use super::validate_compaction_staging;
 use super::validate_maintenance_layout;
 use super::validate_output_specs;
 use super::write_snapshot_manifests;
+use crate::IoError;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
-use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
-use crate::iceberg::reader::eq_delete_applies;
-use crate::iceberg::reader::pos_delete_applies;
 use crate::iceberg::writer::ParquetFooterStats;
 use crate::iceberg::writer::compute_data_file_stats;
 use crate::iceberg::writer::move_file;
@@ -481,13 +478,18 @@ fn commit_data_compaction_once(
         }
     }
 
-    let surviving_deletes = prune_obsolete_deletes(
-        backend,
-        &base_uri,
+    let empty_dvs = HashSet::new();
+    let surviving_deletes = crate::iceberg::dml::retain_live_deletes(
+        &crate::iceberg::dml::DeleteRetentionContext {
+            backend,
+            base_uri: &base_uri,
+            dropped_data: &compacted_keys,
+            replaced_dvs: &empty_dvs,
+            all_data: &untouched_data,
+            partition_specs: &partition_specs,
+        },
         loaded.deletes,
-        &compacted_keys,
-        &untouched_data,
-        &partition_specs,
+        None,
     );
     let delete_files_after = surviving_deletes.len();
     let delete_files_absorbed = delete_files_before.saturating_sub(delete_files_after);
@@ -801,50 +803,10 @@ fn ingest_compacted_output(
             }
         }
     };
-    encode_reports.push(out_file.encode_report);
-    Ok(result)
-}
-
-fn prune_obsolete_deletes(
-    backend: &CompactBackend,
-    base_uri: &str,
-    deletes: Vec<TrackedManifestEntry>,
-    compacted_keys: &HashSet<FileRefKey>,
-    untouched_data: &[TrackedManifestEntry],
-    partition_specs: &HashMap<i32, PartitionSpec>,
-) -> Vec<TrackedManifestEntry> {
-    let mut surviving = Vec::new();
-    for mut del in deletes {
-        let del_tf = del.as_tracked_file();
-        let still_needed = match del.entry.data_file.content {
-            1 => {
-                if let Some(ref_fp) = &del.entry.data_file.referenced_data_file {
-                    let ref_key = backend.file_key(base_uri, ref_fp);
-                    if compacted_keys.contains(&ref_key) {
-                        false
-                    } else {
-                        untouched_data.iter().any(|u| {
-                            backend.file_key(base_uri, &u.entry.data_file.file_path) == ref_key
-                                && pos_delete_applies(&del_tf, &u.as_tracked_file())
-                        })
-                    }
-                } else {
-                    untouched_data
-                        .iter()
-                        .any(|u| pos_delete_applies(&del_tf, &u.as_tracked_file()))
-                }
-            }
-            2 => untouched_data
-                .iter()
-                .any(|u| eq_delete_applies(&del_tf, &u.as_tracked_file(), partition_specs)),
-            _ => true,
-        };
-        if still_needed {
-            del.entry.status = 0; // EXISTING
-            surviving.push(del);
-        }
+    if let Some(report) = out_file.encode_report {
+        encode_reports.push(report);
     }
-    surviving
+    Ok(result)
 }
 
 /// Compacts fragmented Avro manifests into target-sized manifests grouped by `(content, spec_id)`

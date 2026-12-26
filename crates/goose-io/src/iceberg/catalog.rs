@@ -12,17 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Publication of a table write through the catalog its statement was bound to.
+//! Publication of table writes and maintenance actions through the catalog they are bound to.
 
 use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 
 use super::metadata::IcebergTableMetadata;
+use super::rest_table::MAX_COMMIT_ATTEMPTS;
 use super::rest_table::RestCommit;
+use super::rest_table::RestTable;
+use super::rest_table::commit_backoff;
+use super::s3_cas_catalog::S3CasCatalogAdapter;
 use super::s3_cas_catalog::S3CasCommit;
+use super::s3_cas_catalog::S3CasTableTarget;
+use super::writer::serialize_iceberg_metadata_json;
+use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 
 pub(crate) enum CatalogCommit {
     S3Cas(S3CasCommit),
@@ -107,5 +113,104 @@ impl CatalogCommit {
             Self::S3Cas(commit) => commit.publish(bytes),
             Self::Rest(commit) => commit.publish(&bytes),
         }
+    }
+}
+
+/// Identifies the catalog table whose commits publish a maintenance action.
+#[derive(Clone, Debug)]
+pub enum CatalogTableTarget {
+    S3Cas(S3CasTableTarget),
+    Rest(Box<RestTable>),
+}
+
+impl From<&Self> for CatalogTableTarget {
+    fn from(target: &Self) -> Self {
+        target.clone()
+    }
+}
+
+impl From<&S3CasTableTarget> for CatalogTableTarget {
+    fn from(target: &S3CasTableTarget) -> Self {
+        Self::S3Cas(target.clone())
+    }
+}
+
+/// The catalog revision a maintenance action loaded and its commit replaces.
+pub(crate) enum CatalogBase {
+    S3Cas {
+        target: S3CasTableTarget,
+        credentials: StorageCredentials,
+        loaded: Box<goose_iceberg_catalog::s3_cas::LoadedTable>,
+    },
+    Rest(Box<RestCommit>),
+}
+
+impl CatalogBase {
+    pub(crate) fn publish(
+        &self,
+        metadata: &IcebergTableMetadata,
+        prior_log: Option<(i64, String)>,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<(), IoError> {
+        match self {
+            Self::S3Cas {
+                target,
+                credentials,
+                loaded,
+            } => publish_s3_cas_metadata(target, credentials, loaded, metadata, prior_log, origin),
+            Self::Rest(commit) => {
+                let bytes = serialize_iceberg_metadata_json(metadata, prior_log)?;
+                commit.publish(&bytes).map(|_| ())
+            }
+        }
+    }
+}
+
+/// Publishes through the catalog, which repeats the ownership check for `origin`
+/// within its conditional update.
+pub(crate) fn publish_s3_cas_metadata(
+    target: &S3CasTableTarget,
+    credentials: &StorageCredentials,
+    loaded: &goose_iceberg_catalog::s3_cas::LoadedTable,
+    metadata: &IcebergTableMetadata,
+    prior_log: Option<(i64, String)>,
+    origin: &WriteOriginWire,
+) -> exn::Result<(), IoError> {
+    let bytes = serialize_iceberg_metadata_json(metadata, prior_log)?;
+    let parsed = goose_iceberg_spec::TableMetadata::parse(&bytes).map_err(|e| {
+        IoError::data_corruption(format!("Invalid Iceberg metadata for S3-CAS commit: {e}"))
+    })?;
+    let catalog = S3CasCatalogAdapter::open_for_maintain(&target.warehouse, credentials.clone())?;
+    catalog.commit_table_from_loaded_with_origin(
+        &target.namespace,
+        &target.name,
+        loaded,
+        &parsed,
+        origin,
+    )?;
+    Ok(())
+}
+
+/// Result of a maintenance commit against the revision it was built on.
+pub(crate) enum Attempt<T> {
+    Done(T),
+    /// Another writer committed to the table first and nothing was published. The action
+    /// can run again on the current table.
+    Overtaken(exn::Exn<IoError>),
+}
+
+/// Runs a maintenance action again on the current table each time another writer overtakes its
+/// commit, up to a bounded number of attempts.
+pub(crate) fn retry_overtaken<T>(
+    mut action: impl FnMut() -> exn::Result<Attempt<T>, IoError>,
+) -> exn::Result<T, IoError> {
+    let mut attempt = 0;
+    loop {
+        match action()? {
+            Attempt::Done(value) => return Ok(value),
+            Attempt::Overtaken(error) if attempt + 1 == MAX_COMMIT_ATTEMPTS => return Err(error),
+            Attempt::Overtaken(_) => commit_backoff(attempt)?,
+        }
+        attempt += 1;
     }
 }

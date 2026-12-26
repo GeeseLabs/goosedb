@@ -26,12 +26,12 @@ use goose_ir::Schema;
 use goose_ir::WriteOriginWire;
 use goose_vector::RowVector;
 
+use crate::IoError;
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
-use crate::iceberg::compact::CatalogTableTarget;
+use crate::iceberg::catalog::CatalogTableTarget;
 use crate::iceberg::compact::CompactBackend;
 use crate::iceberg::compact::FileRefKey;
 use crate::iceberg::compact::ManifestWriteGuard;

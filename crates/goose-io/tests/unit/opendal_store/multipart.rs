@@ -23,9 +23,9 @@ use std::time::Duration;
 
 use asyncband::mpsc;
 use goose_io::IoGlobalContext;
-use goose_io::shuffle_store::OpenDalShuffleStore;
 use goose_io::test_utils::global::IoGlobalContextTestExt;
 use goose_io::test_utils::opendal_store::OpenDalObjectStoreTestExt;
+use goose_io::test_utils::shuffle_store::OpenDalShuffleStore;
 use goose_io::test_utils::shuffle_store::OpenDalShuffleStoreTestExt;
 use goose_ir::GlobalContext;
 use goose_vector::QueryDeadline;

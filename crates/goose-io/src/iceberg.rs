@@ -12,34 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod catalog_commit;
+mod catalog;
 pub mod clone;
 pub mod compact;
 pub mod deletion_vector;
-pub mod dml;
-pub mod local_fs_cas_store;
+pub(crate) mod dml;
 pub mod manifest;
 pub mod metadata;
-pub mod metadata_tables;
+pub(crate) mod metadata_tables;
 pub mod ownership;
 pub(crate) mod partition;
-pub mod reader;
+pub(crate) mod reader;
 pub mod rest_client;
 pub mod rest_table;
 pub mod s3_cas_catalog;
 pub(crate) mod stored_type;
 pub mod writer;
 
+pub use catalog::CatalogTableTarget;
 pub use clone::IcebergCloneReport;
 pub use clone::IcebergCloneRequest;
 pub use clone::clone_iceberg_table;
-pub use compact::CatalogTableTarget;
 pub use compact::CompactionGroupOutcome;
 pub use compact::CompactionGroupPlan;
 pub use compact::CompactionGroupTask;
 pub use compact::CompactionStagedOutput;
 pub use compact::DEFAULT_COMPACT_MANIFEST_BYTES;
-pub use compact::DEFAULT_COMPACT_MIN_FILE_BYTES;
 pub use compact::DEFAULT_COMPACT_TARGET_FILE_BYTES;
 pub use compact::DataCompactionConfig;
 pub use compact::DataCompactionPlan;
@@ -77,7 +75,6 @@ pub use deletion_vector::encode_deletion_vector_v1;
 pub use deletion_vector::encode_puffin_deletion_vectors_to_bytes;
 pub use deletion_vector::read_puffin_deletion_vector;
 pub use deletion_vector::write_puffin_deletion_vectors;
-pub use dml::DEFAULT_COW_REWRITE_RATIO;
 pub use dml::DmlConflictPolicy;
 pub use dml::DmlStagingMetadata;
 pub use dml::IcebergDmlPolicy;
@@ -106,6 +103,7 @@ pub use reader::diff::DIFF_COL_FILE;
 pub use reader::diff::DIFF_COL_POS;
 pub use reader::diff::DIFF_COL_WEIGHT;
 pub use reader::diff::IcebergDiffTableSource;
+pub use writer::BatchTableWriteOptions;
 pub use writer::DEFAULT_ICEBERG_FORMAT_VERSION;
 pub use writer::IcebergCommitMode;
 pub use writer::IcebergCommitResult;

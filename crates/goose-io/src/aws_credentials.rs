@@ -15,6 +15,7 @@
 //! Explicit AWS environment and shared-file credential resolution.
 
 pub(crate) mod chain;
+use std::error::Error as _;
 mod host;
 #[cfg(feature = "credential-test-fixtures")]
 #[doc(hidden)]
@@ -60,7 +61,6 @@ enum ProfileLookup {
     ExplicitSource,
 }
 async fn profile_inputs(ctx: &Context, mode: ProfileLookup) -> reqsign_core::Result<Context> {
-    use std::error::Error as _;
     let mut files = std::collections::HashMap::new();
     for (key, default) in [
         ("AWS_CONFIG_FILE", "~/.aws/config"),

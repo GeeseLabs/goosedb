@@ -20,7 +20,6 @@ use exn::Result;
 use goose_vector::IoMorsel;
 use goose_vector::LocalScanPrefetcher;
 use goose_vector::MorselBatchCursor;
-use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::TableSource;
 
@@ -106,7 +105,7 @@ pub(crate) fn read_goose_morsel_streaming_with_driver(
     on_batch: &mut dyn FnMut(RowVector) -> Result<bool, IoError>,
 ) -> Result<(), IoError> {
     let mut handle = handle;
-    let Some(mut cursor) = open_goose_morsel_cursor_with_driver(
+    let Some(cursor) = open_goose_morsel_cursor_with_driver(
         driver,
         morsel,
         &mut handle,
@@ -116,12 +115,7 @@ pub(crate) fn read_goose_morsel_streaming_with_driver(
     else {
         return source.read_morsel_streaming(morsel, batch_size, max_window_bytes, on_batch);
     };
-    while let MorselPoll::Batch(batch) = cursor.poll_next_batch()? {
-        if !on_batch(batch)? {
-            break;
-        }
-    }
-    Ok(())
+    crate::table_source::drive_cursor_blocking(cursor, on_batch)
 }
 
 fn plan_local_morsel_prefetch(gm: &GooseMorsel) -> Option<(&PreadFile, Vec<ColumnRangeReq>)> {

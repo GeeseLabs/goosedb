@@ -51,6 +51,7 @@ use arrow_schema::Schema as ArrowSchema;
 use arrow_schema::TimeUnit;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
+pub(crate) use goose_parquet::variant::ipc_array_to_vector;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;

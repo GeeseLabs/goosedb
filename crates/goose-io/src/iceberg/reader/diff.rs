@@ -40,12 +40,16 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use goose_function::stats::ColumnStats;
+use goose_function::stats::can_prune_with_filters;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
+use goose_vector::runtime_filter::RuntimeFilter;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 use roaring::RoaringTreemap;
 
 use super::IcebergAdaptedMorsel;
@@ -56,22 +60,18 @@ use super::evolution::build_file_column_mapping;
 use super::goose_file;
 use super::goose_file::GooseScanPlanner;
 use super::goose_file::IcebergGooseMorsel;
-use super::goose_file::deleted_in_range;
 use super::morsel;
 use super::morsel::PhysicalColumns;
+use super::morsel::RowFilterMode;
 use super::morsel::stream_adapted_iceberg_morsel;
 use super::normalize_data_file_key;
+use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::parquet_reader::parquet_supports_exact_filter;
 use crate::parquet_reader::parquet_supports_exact_runtime_filter;
-use crate::prefetch::ObjectStoreScanOptions;
-use crate::runtime_filter::RuntimeFilter;
-use crate::runtime_filter::RuntimeFilterKind;
-use crate::stats::ColumnStats;
-use crate::stats::can_prune_with_filters;
+use crate::parquet_reader::prefetch::ObjectStoreScanOptions;
 use crate::table_source::IoMorsel;
 use crate::table_source::ObjectStoreMorselContext;
 use crate::table_source::ParquetMorsel;
@@ -90,14 +90,6 @@ enum DiffTaskKind {
     Added,
     Deleted,
     SurvivingDeltaDeleted,
-}
-
-#[derive(Clone)]
-enum RowFilterMode {
-    /// Emit rows NOT in `delete_positions`.
-    Exclude(Option<Arc<RoaringTreemap>>),
-    /// Emit ONLY rows in `keep_positions` (e.g. `del_to \ del_from` for a surviving file).
-    Include(Arc<RoaringTreemap>),
 }
 
 struct DiffFileTask {
@@ -372,24 +364,23 @@ impl IcebergDiffTableSource {
 
             let df = &task.tracked.file;
             let resolved_key = self.to_source.resolve_checked_location(&df.file_path)?;
-            let (delete_positions, keep_positions) = match &task.row_filter {
-                RowFilterMode::Exclude(del) => (del.clone(), None),
-                RowFilterMode::Include(keep) => (None, Some(Arc::clone(keep))),
-            };
 
             if IcebergDataFormat::of_manifest(&df.file_format) == Some(IcebergDataFormat::Goose) {
                 self.to_source.plan_goose_diff_file(
-                    &resolved_key,
-                    &task.tracked,
-                    task.lineage,
-                    &self.schema,
-                    &proj_indices,
-                    filters,
-                    runtime_filters,
-                    &rf_arc,
-                    task.weight,
-                    delete_positions,
-                    keep_positions,
+                    &super::goose_file::GooseDiffScanRequest {
+                        diff_schema: &self.schema,
+                        proj_indices: &proj_indices,
+                        filters,
+                        runtime_filters,
+                        rf_arc: &rf_arc,
+                    },
+                    super::goose_file::GooseDiffFileInput {
+                        resolved_key: &resolved_key,
+                        tracked: &task.tracked,
+                        lineage: task.lineage,
+                        weight: task.weight,
+                        row_filter: task.row_filter.clone(),
+                    },
                     &mut goose_planner,
                     &mut stats,
                 )?;
@@ -453,7 +444,6 @@ impl IcebergDiffTableSource {
                 struct_leaf_paths: None,
                 full_schema: Arc::new(file_schema),
                 delete_positions: None,
-                cached_reader: None,
                 cached_metadata: Some(Arc::clone(&footer.metadata)),
                 exactness: footer.exactness.clone(),
                 pread_file: footer.local.clone(),
@@ -469,6 +459,7 @@ impl IcebergDiffTableSource {
                         prefetch_ticket: None,
                     })
                 }),
+                plan: None,
             };
             let physical = Arc::new(PhysicalColumns {
                 projected: Default::default(),
@@ -484,18 +475,7 @@ impl IcebergDiffTableSource {
                 let (cur_offset, rg_rows) =
                     crate::parquet_reader::row_group_span(rg, &mut rg_offset)?;
                 stats.total_row_groups += 1;
-                if rg_rows == 0 {
-                    stats.pruned_row_groups += 1;
-                    continue;
-                }
-                if let Some(keep) = keep_positions.as_deref() {
-                    if deleted_in_range(keep, cur_offset, rg_rows as u64) == 0 {
-                        stats.pruned_row_groups += 1;
-                        continue;
-                    }
-                } else if let Some(del) = delete_positions.as_deref()
-                    && deleted_in_range(del, cur_offset, rg_rows as u64) >= rg_rows as u64
-                {
+                if task.row_filter.skips_range(cur_offset, rg_rows as u64) {
                     stats.pruned_row_groups += 1;
                     continue;
                 }
@@ -518,8 +498,7 @@ impl IcebergDiffTableSource {
                         full_schema: self.schema.clone(),
                         physical: Arc::clone(&physical),
                         column_sources: Arc::clone(&col_sources_arc),
-                        delete_positions: delete_positions.clone(),
-                        keep_positions: keep_positions.clone(),
+                        row_filter: task.row_filter.clone(),
                         eq_deletes: Arc::default(),
                         runtime_filters: Arc::clone(&rf_arc),
                         scan_filters: Arc::clone(&sf_arc),

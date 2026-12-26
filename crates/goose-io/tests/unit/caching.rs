@@ -31,9 +31,11 @@ use fastant::Instant;
 use goose_io::BoxFuture;
 use goose_io::ByteRange;
 use goose_io::CoalesceOptions;
+use goose_io::IoError;
 use goose_io::ObjectStore;
-use goose_io::error::IoError;
+use goose_io::object_store::LocalFileStore;
 use goose_io::object_store::ObjectReadMetadata;
+use goose_io::object_store::file_version;
 use goose_io::test_utils::global::IoGlobalContextTestExt;
 use goose_io::test_utils::object_store::JoinAllResults;
 use goose_io::test_utils::pread::PreadFileTestExt;
@@ -1958,8 +1960,8 @@ async fn enlarged_regions_and_several_append_shards_survive_warm_reopen_and_geom
 mod origins_tests {
     use std::sync::Arc;
 
+    use goose_io::LocalFileStore;
     use goose_io::ObjectStore;
-    use goose_io::caching::LocalFileStore;
     use goose_io::test_utils::caching::origins::*;
     use goose_io::test_utils::object_store::ObjectStoreMetricsTestExt;
 

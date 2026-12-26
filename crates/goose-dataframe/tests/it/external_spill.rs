@@ -18,8 +18,8 @@ use std::sync::atomic::AtomicBool;
 
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
+use goose_io::DiskSpillRuntime;
 use goose_io::StreamingParquetWriter;
-use goose_io::spill::DiskSpillRuntime;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;

@@ -1021,7 +1021,7 @@ impl TableSource for MaterializedParquetTableSource {
         let mut batches = self.inner.read_morsel(morsel, morsel_size)?;
         let projection = morsel
             .downcast_custom::<goose_io::ParquetMorsel>()
-            .and_then(|p| p.projection.as_deref());
+            .and_then(|p| p.output_projection());
         for batch in &mut batches {
             let projected_schema = match projection {
                 Some(cols) => Arc::new(Schema::new(

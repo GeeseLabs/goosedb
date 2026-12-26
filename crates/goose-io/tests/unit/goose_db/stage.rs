@@ -41,7 +41,8 @@ fn write_stripes(path: &Path, stripes: i64) -> GooseTableSource {
 
 fn decode(source: &GooseTableSource, filters: &[Expr]) -> Arc<dyn TableSource> {
     let payload = source.encode_stage_source(filters).unwrap().unwrap();
-    goose_io::stage_scan::decode_stage_source("t", source.schema(), &payload, vec![]).unwrap()
+    goose_io::test_utils::stage_scan::decode_stage_source("t", source.schema(), &payload, vec![])
+        .unwrap()
 }
 
 /// Keys of every row the source exposes, without a scan filter.
@@ -121,10 +122,14 @@ fn a_worker_rejects_a_file_replaced_after_planning() {
         let payload = source.encode_stage_source(&[]).unwrap().unwrap();
         let replaced = ints(&replacement);
         write_single(&path, &replaced.schema, std::slice::from_ref(&replaced));
-        let error =
-            goose_io::stage_scan::decode_stage_source("t", source.schema(), &payload, vec![])
-                .err()
-                .unwrap();
+        let error = goose_io::test_utils::stage_scan::decode_stage_source(
+            "t",
+            source.schema(),
+            &payload,
+            vec![],
+        )
+        .err()
+        .unwrap();
         assert_eq!(error.code, ErrorCode::CasConflict, "{name}: {error:?}");
     }
 }

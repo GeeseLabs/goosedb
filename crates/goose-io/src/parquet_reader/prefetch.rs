@@ -28,9 +28,8 @@ use asyncband::semaphore::Semaphore;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use tokio::task::AbortHandle;
-use tokio::task::JoinHandle;
 
-use crate::error::IoError;
+use crate::IoError;
 use crate::object_store::ByteRange;
 use crate::object_store::CoalesceOptions;
 use crate::object_store::ObjectStore;
@@ -40,13 +39,6 @@ use crate::pread::ColumnChunkSlice;
 use crate::table_source::AdaptiveFilterFeedback;
 
 const MAX_SEMAPHORE_PERMITS: usize = 1_048_576;
-
-/// Reference baseline per-scan byte cap (`256 MiB`, 4-core default).
-pub const DEFAULT_MAX_PREFETCH_BYTES: usize = 256 * 1024 * 1024;
-
-/// Reference baseline shared async I/O concurrency (`128`, 8-core default).
-pub const DEFAULT_GLOBAL_IO_CONCURRENCY: usize =
-    goose_vector::io_scheduler::HostIoScheduler::DEFAULT_CAPACITY;
 
 /// Process-wide shared async I/O concurrency semaphore preventing concurrent scans from
 /// multiplying in-flight object-store requests unboundedly.
@@ -66,7 +58,7 @@ pub enum ObjectStoreScanMode {
 #[derive(Debug, Clone)]
 pub struct ObjectStoreScanOptions {
     /// Maximum number of concurrent row-group prefetch tasks dispatched for this scan
-    /// (also bounded by [`global_io_semaphore`]).
+    /// (also bounded by the process global I/O semaphore).
     pub io_concurrency: usize,
     /// Bounded lookahead window (maximum prefetched / in-flight row-group slots ahead of compute).
     pub prefetch_morsels: usize,
@@ -324,7 +316,7 @@ impl Drop for PrefetchResidentGuard {
 
 struct PrefetchedBytes {
     data: bytes::Bytes,
-    _charge: Option<Arc<crate::memory::IoMemoryCharge>>,
+    _charge: Option<Arc<crate::local_io::IoMemoryCharge>>,
     _resident: Option<Arc<PrefetchResidentGuard>>,
 }
 
@@ -381,34 +373,32 @@ impl RgSlot {
 }
 
 pub(crate) mod test_internal {
-    use super::*;
-
     pub struct MorselPrefetchHubInner {
         pub(super) scan_budget: goose_vector::ScanByteBudget,
         pub(super) tenant: goose_ir::TenantTag,
         pub(super) memory: Option<goose_vector::ContainerMemory>,
-        pub(super) io: Arc<crate::IoGlobalContext>,
+        pub(super) io: std::sync::Arc<crate::IoGlobalContext>,
         pub(super) deadline: goose_vector::QueryDeadline,
-        pub(super) store: Arc<dyn ObjectStore>,
-        pub(super) opts: ObjectStoreScanOptions,
-        pub plans: Vec<RgPrefetchPlan>,
-        pub planned_bytes: AtomicU64,
-        pub full_planned_bytes: AtomicU64,
-        pub(super) slots: Vec<RgSlot>,
-        pub(super) cancelled: AtomicBool,
-        pub speculative_stopped: AtomicBool,
-        pub window_sem: Arc<Semaphore>,
-        pub(super) byte_sem: Arc<Semaphore>,
-        pub(super) demand_bypass: Arc<Semaphore>,
+        pub(super) store: std::sync::Arc<dyn crate::object_store::ObjectStore>,
+        pub(super) opts: super::ObjectStoreScanOptions,
+        pub plans: Vec<super::RgPrefetchPlan>,
+        pub planned_bytes: std::sync::atomic::AtomicU64,
+        pub full_planned_bytes: std::sync::atomic::AtomicU64,
+        pub(super) slots: Vec<super::RgSlot>,
+        pub(super) cancelled: std::sync::atomic::AtomicBool,
+        pub speculative_stopped: std::sync::atomic::AtomicBool,
+        pub window_sem: std::sync::Arc<asyncband::semaphore::Semaphore>,
+        pub(super) byte_sem: std::sync::Arc<asyncband::semaphore::Semaphore>,
+        pub(super) demand_bypass: std::sync::Arc<asyncband::semaphore::Semaphore>,
         pub(super) byte_unit: usize,
         pub(super) byte_cap: usize,
-        pub io_sem: Arc<Semaphore>,
-        pub(super) global_io_sem: Arc<Semaphore>,
+        pub io_sem: std::sync::Arc<asyncband::semaphore::Semaphore>,
+        pub(super) global_io_sem: std::sync::Arc<asyncband::semaphore::Semaphore>,
         /// Position in the speculative order of the next slot to read ahead.
-        pub next_speculative_slot: Mutex<usize>,
-        pub speculative_plan: OnceLock<SpeculativePlan>,
-        pub(super) wake_signal: Arc<crate::io_channel::AsyncIoSignal>,
-        pub driver_handle: OnceLock<JoinHandle<()>>,
+        pub next_speculative_slot: parking_lot::Mutex<usize>,
+        pub speculative_plan: std::sync::OnceLock<SpeculativePlan>,
+        pub(super) wake_signal: std::sync::Arc<crate::io_channel::AsyncIoSignal>,
+        pub driver_handle: std::sync::OnceLock<tokio::task::JoinHandle<()>>,
     }
 
     /// The order in which read-ahead visits slots, and per-slot checks that skip a slot whose
@@ -417,8 +407,8 @@ pub(crate) mod test_internal {
     /// plan holds only the slots a consumer listed, however large the hub.
     pub struct SpeculativePlan {
         pub order: Vec<usize>,
-        pub planned: HashSet<usize>,
-        pub skip: HashMap<usize, goose_vector::SplitSkipCheck>,
+        pub planned: std::collections::HashSet<usize>,
+        pub skip: std::collections::HashMap<usize, goose_vector::SplitSkipCheck>,
     }
 }
 pub(crate) use test_internal::MorselPrefetchHubInner;
@@ -572,7 +562,7 @@ impl MorselPrefetchHubInner {
 
         let mut charge = None;
         if let Some(budget) = &self.memory {
-            let mut memory = crate::memory::IoMemoryCharge::new(Some(budget.clone()));
+            let mut memory = crate::local_io::IoMemoryCharge::new(Some(budget.clone()));
             if let Err(error) = memory.grow_to(total_bytes(&cols), "Parquet column prefetch") {
                 // Skip speculative work under pressure. Demand can retry once earlier
                 // slots retire and only then report a genuine reservation failure.
@@ -662,7 +652,7 @@ impl MorselPrefetchHubInner {
         &self,
         slot_id: usize,
         cols: &[(usize, u64, usize)],
-        charge: Option<Arc<crate::memory::IoMemoryCharge>>,
+        charge: Option<Arc<crate::local_io::IoMemoryCharge>>,
         is_demand: bool,
     ) -> exn::Result<Chunks, IoError> {
         let plan = &self.plans[slot_id];
@@ -824,6 +814,7 @@ impl fmt::Debug for MorselPrefetchHub {
 }
 
 impl MorselPrefetchHub {
+    #[cfg(feature = "test-utils")]
     pub fn start(
         store: Arc<dyn ObjectStore>,
         opts: ObjectStoreScanOptions,

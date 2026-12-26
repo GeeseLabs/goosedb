@@ -322,12 +322,7 @@ impl MountSpec {
             .get("role_arn")
             .ok_or_else(|| IoError::invalid_sql("auth.oidc_sts requires role_arn"))?;
         let region = opts.get("region").map(String::as_str);
-        if region.is_some_and(|r| {
-            r.is_empty()
-                || !r
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        }) {
+        if region.is_some_and(|r| !crate::aws_credentials::sigv4::is_scope_name(r)) {
             exn::bail!(IoError::invalid_sql("Invalid STS region"));
         }
         let endpoint = self.sts_endpoint();

@@ -37,8 +37,8 @@ use goose_control::worker_channel::WorkerChannelServerMsg;
 use goose_exec::distributed::transport::TUNNEL_FRAME_CONTROL;
 use goose_exec::distributed::transport::decode_tunnel_frame;
 use goose_exec::distributed::transport::encode_tunnel_frame;
-use goose_io::ws::WsMessage;
-use goose_io::ws::connect_websocket;
+use goose_io::websocket::WsMessage;
+use goose_io::websocket::connect_websocket;
 use serde_json::Value;
 use serde_json::json;
 

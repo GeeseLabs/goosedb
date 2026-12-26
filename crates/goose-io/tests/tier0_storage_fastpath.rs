@@ -261,14 +261,18 @@ fn unordered_filter_fetches_sparse_payloads_in_one_round() {
     let domain = (-90..90)
         .map(|i| i * 1_000_000 + 500_000)
         .collect::<Vec<i64>>();
-    let keys =
-        goose_io::RuntimeFilter::from_i64_range("k", domain[0], *domain.last().unwrap(), 0.01)
-            .with_integer_bloom_budget(
-                domain.iter().copied(),
-                domain.len(),
-                goose_vector::BloomFilter::metadata_key_bytes(domain.len(), domain.len()),
-            )
-            .unwrap();
+    let keys = goose_vector::runtime_filter::RuntimeFilter::from_i64_range(
+        "k",
+        domain[0],
+        *domain.last().unwrap(),
+        0.01,
+    )
+    .with_integer_bloom_budget(
+        domain.iter().copied(),
+        domain.len(),
+        goose_vector::BloomFilter::metadata_key_bytes(domain.len(), domain.len()),
+    )
+    .unwrap();
     let (morsels, stats) = ice
         .plan_morsels(
             goose_vector::ScanPlanRequest::new(None, &[], ROWS).with_runtime_filters(&[keys]),

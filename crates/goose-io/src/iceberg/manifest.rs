@@ -26,7 +26,7 @@ use goose_ir::DataType;
 use goose_ir::PartitionTransform;
 use goose_ir::ScalarValue;
 
-use crate::error::IoError;
+use crate::IoError;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::PartitionField;
@@ -871,6 +871,8 @@ pub(crate) fn parse_snapshot_manifest_bytes_with_schemas(
     Ok(entries)
 }
 
+#[cfg(feature = "test-utils")]
+#[cfg(feature = "test-utils")]
 pub(crate) fn read_snapshot_manifest_at(
     store: Option<&std::sync::Arc<dyn crate::ObjectStore>>,
     key: &str,

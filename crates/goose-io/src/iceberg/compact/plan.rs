@@ -31,8 +31,8 @@ use super::TrackedManifestEntry;
 use super::canonical_partition_key;
 use super::partition_specs_map;
 use super::validate_output_specs;
+use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::iceberg::manifest::decode_iceberg_bound;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergTableMetadata;
@@ -305,7 +305,6 @@ fn resolve_order(
     meta: &IcebergTableMetadata,
     config: &DataCompactionConfig,
 ) -> exn::Result<CompactionOrder, IoError> {
-    use CompactionStrategy::*;
     let mut strategy = config.strategy;
     let mut columns = config.cluster_by.clone();
     if !config.sort_by.is_empty() {
@@ -315,7 +314,7 @@ fn resolve_order(
         columns.clone_from(&config.sort_by);
     }
     let mut directions = Vec::new();
-    if strategy == Binpack {
+    if strategy == CompactionStrategy::Binpack {
         columns.clear();
     } else if columns.is_empty()
         && let Some(id) = meta
@@ -341,11 +340,18 @@ fn resolve_order(
             }
         }
     }
-    if strategy == Auto {
-        strategy = if columns.is_empty() { Binpack } else { Cluster };
+    if strategy == CompactionStrategy::Auto {
+        strategy = if columns.is_empty() {
+            CompactionStrategy::Binpack
+        } else {
+            CompactionStrategy::Cluster
+        };
     }
-    if strategy != Binpack && columns.is_empty()
-        || matches!(strategy, ZOrder | Hilbert) && columns.len() > 4
+    if strategy != CompactionStrategy::Binpack && columns.is_empty()
+        || matches!(
+            strategy,
+            CompactionStrategy::ZOrder | CompactionStrategy::Hilbert
+        ) && columns.len() > 4
     {
         exn::bail!(IoError::invalid_sql(
             "Clustering needs keys (1 to 4 for ZORDER or HILBERT)"

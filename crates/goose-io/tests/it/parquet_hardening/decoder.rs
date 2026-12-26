@@ -25,6 +25,8 @@ use goose_ir::lit;
 use goose_ir::parse_date32;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::RuntimeFilter;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 
 use crate::common::TestDir;
 use crate::common::sample_batch;
@@ -1108,7 +1110,7 @@ fn parquet_converted_scalars_agree_across_plain_dictionary_and_fallback_pages() 
 
         let file = SerializedFileReader::new(PreadFile::open(&path).unwrap()).unwrap();
         let rg = file.metadata().row_group(0);
-        let stats = goose_io::parquet_reader::extract_rg_stats(rg, source.schema());
+        let stats = goose_io::test_utils::parquet_reader::extract_rg_stats(rg, source.schema());
         assert_eq!(
             stats[0].as_ref().unwrap().min,
             Some(ScalarValue::TimestampMicros(-1_000))

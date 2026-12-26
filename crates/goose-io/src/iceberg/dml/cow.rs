@@ -25,11 +25,11 @@ use goose_vector::RowVector;
 use goose_vector::TableSource;
 use roaring::RoaringTreemap;
 
+use crate::IoError;
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::iceberg::compact::CompactBackend;
 use crate::iceberg::compact::ManifestWriteGuard;
 use crate::iceberg::compact::TrackedManifestEntry;
@@ -176,7 +176,7 @@ pub(super) fn rewrite_file_cow(
             }
             CompactBackend::Remote { store, .. } => {
                 guard.track_remote_uri(data_uri.clone());
-                let upload = crate::parquet_writer::ObjectWriter::open(
+                let upload = crate::opendal_store::upload::ObjectWriter::open(
                     Arc::clone(store),
                     data_uri.clone(),
                     false,

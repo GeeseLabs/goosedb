@@ -323,8 +323,8 @@ pub(crate) async fn open_cache(
     c: &goose_io::caching::CacheSettings,
     scope: &str,
 ) -> exn::Result<(), CliError> {
+    use goose_io::LocalFileStore;
     use goose_io::caching::CachingObjectStore;
-    use goose_io::caching::LocalFileStore;
     use goose_io::caching::install_process_cache;
     if c.disabled() {
         return Ok(());

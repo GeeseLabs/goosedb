@@ -19,8 +19,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
+use crate::IoError;
 use crate::child_uri;
-use crate::error::IoError;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::discover_local_metadata;
 use crate::opendal_store::OpenDalObjectStore;

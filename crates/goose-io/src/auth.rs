@@ -33,7 +33,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::error::IoError;
+use crate::IoError;
 
 fn deserialize_opt_byte_size<'de, D>(de: D) -> Result<Option<u64>, D::Error>
 where

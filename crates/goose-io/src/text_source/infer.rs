@@ -28,7 +28,7 @@ use super::csv::CsvRecord;
 use super::csv::csv_columns;
 use super::csv::valid_csv_width;
 use super::jsonl::json_objects;
-use crate::error::IoError;
+use crate::IoError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum InferredType {
@@ -579,6 +579,8 @@ pub fn csv_value_fits(raw: &[u8], dt: &DataType) -> bool {
 }
 
 /// Passing no binary scratch validates a skipped field without materializing its bytes.
+#[cfg(feature = "test-utils")]
+#[cfg(feature = "test-utils")]
 pub fn csv_word(
     raw: &str,
     dt: &DataType,

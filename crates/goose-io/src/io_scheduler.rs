@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use asyncband::semaphore::OwnedSemaphorePermit;
 use asyncband::semaphore::Semaphore;
 use goose_ir::TenantTag;
 pub use goose_vector::io_scheduler::WeightedIoLimiter;
@@ -22,26 +21,26 @@ pub use goose_vector::io_scheduler::WeightedIoPermit;
 use parking_lot::Mutex;
 
 pub(crate) mod test_internal {
-    use super::*;
-
     pub enum ObjectIoPermit {
         Host(Option<HostTransfer>),
-        Delegated { _slot: OwnedSemaphorePermit },
+        Delegated {
+            _slot: asyncband::semaphore::OwnedSemaphorePermit,
+        },
     }
 
     pub struct HostTransfer {
-        pub(super) _slot: OwnedSemaphorePermit,
-        pub(super) weighted: WeightedIoPermit<'static>,
-        pub(super) _read_limits: [Vec<WeightedIoPermit<'static>>; 2],
+        pub(super) _slot: asyncband::semaphore::OwnedSemaphorePermit,
+        pub(super) weighted: super::WeightedIoPermit<'static>,
+        pub(super) _read_limits: [Vec<super::WeightedIoPermit<'static>>; 2],
     }
 
     // Opaque third-party stores may forward one already-admitted logical read to this backend.
     // The first physical HTTP attempt takes ownership of that credit, so releasing its body
     // also releases the real host slot. Subsequent attempts compete with other tenants.
     pub struct AdmittedRead {
-        pub(super) queue: Arc<WeightedIoLimiter>,
-        pub(super) credit: Mutex<Option<HostTransfer>>,
-        pub(super) children: Arc<Semaphore>,
+        pub(super) queue: std::sync::Arc<super::WeightedIoLimiter>,
+        pub(super) credit: parking_lot::Mutex<Option<HostTransfer>>,
+        pub(super) children: std::sync::Arc<asyncband::semaphore::Semaphore>,
     }
 }
 pub(crate) use test_internal::AdmittedRead;

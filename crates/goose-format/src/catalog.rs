@@ -18,8 +18,10 @@ use std::collections::BTreeMap;
 use exn::Result;
 use goose_function::stats::ColumnStats;
 use goose_ir::DataType;
+pub use goose_ir::ParquetEncoderProfile as EncoderProfile;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::SinkOptions;
 use rkyv::rancor::Error;
 
 use crate::IoError;
@@ -56,25 +58,15 @@ use crate::stripe::StripeSizing;
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum EncoderProfile {
-    FastQuery,
-    #[default]
-    Balanced,
-    CompactArchive,
-}
-
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-#[rkyv(derive(Debug))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColumnWriteOptions {
     pub encoding: Option<String>,
     pub compression: Option<String>,
 }
 
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-#[rkyv(derive(Debug))]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(
+    rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, Default, PartialEq, Eq,
+)]
 pub struct WriteOptions {
     pub profile: EncoderProfile,
     #[rkyv(with = rkyv::with::AsVec)]
@@ -87,9 +79,63 @@ pub struct WriteOptions {
 }
 
 impl WriteOptions {
+    pub fn from_sink_options(options: &SinkOptions) -> Self {
+        Self {
+            profile: options.profile,
+            column_options: options
+                .column_options
+                .iter()
+                .map(|(name, o)| {
+                    (
+                        name.clone(),
+                        ColumnWriteOptions {
+                            encoding: o.encoding.clone(),
+                            compression: o.compression.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            compression: options.compression.clone(),
+            target_stripe_bytes: options.target_row_group_bytes,
+            target_column_chunk_bytes: options.target_column_chunk_bytes,
+            stripe_rows: options.row_group_rows,
+            page_rows: options.page_rows,
+        }
+    }
+
+    pub fn to_sink_options(&self) -> SinkOptions {
+        SinkOptions {
+            profile: self.profile,
+            column_options: self
+                .column_options
+                .iter()
+                .map(|(name, o)| {
+                    (
+                        name.clone(),
+                        goose_ir::ColumnWriteOptions {
+                            encoding: o.encoding.clone(),
+                            compression: o.compression.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            compression: self.compression.clone(),
+            target_row_group_bytes: self.target_stripe_bytes,
+            target_column_chunk_bytes: self.target_column_chunk_bytes,
+            row_group_rows: self.stripe_rows,
+            page_rows: self.page_rows,
+            ..SinkOptions::default()
+        }
+    }
+
     /// Validates these write options against `schema` without producing internal stripe options.
     pub fn validate(&self, schema: &Schema) -> Result<(), IoError> {
         self.prepare(schema).map(|_| ())
+    }
+
+    /// Validates these write options against `schema`.
+    pub fn validate_for_schema(&self, schema: &Schema) -> Result<(), IoError> {
+        self.validate(schema)
     }
 
     pub(crate) fn prepare(&self, schema: &Schema) -> Result<StripeOptions, IoError> {

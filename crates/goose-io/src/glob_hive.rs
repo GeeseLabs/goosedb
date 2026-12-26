@@ -20,6 +20,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+use goose_function::stats::ColumnStats;
+use goose_function::stats::can_prune_with_filters;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -27,14 +29,12 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::parse_date32;
 
+use crate::IoError;
 use crate::credentials::StorageCredentials;
-use crate::error::IoError;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
-use crate::stats::ColumnStats;
-use crate::stats::can_prune_with_filters;
 
 pub(crate) const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 

@@ -27,6 +27,8 @@ use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::RuntimeFilter;
+use goose_vector::runtime_filter::RuntimeFilterKind;
 use roaring::RoaringTreemap;
 
 use super::IcebergTableSource;
@@ -34,15 +36,13 @@ use super::deletes::BoundEqualityDelete;
 use super::evolution::FileColumnSource;
 use super::evolution::planned_leaves;
 use super::evolution::promote_vector;
-use crate::error::IoError;
+use crate::IoError;
 use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_reader::collect_table_early_predicates;
 use crate::parquet_reader::indexed_morsel;
 use crate::parquet_reader::indexed_morsel_parts;
 use crate::parquet_reader::page_index::IndexFile;
 use crate::parquet_reader::page_index::PageScanPlan;
-use crate::runtime_filter::RuntimeFilter;
-use crate::runtime_filter::RuntimeFilterKind;
 use crate::table_source::IoMorsel;
 use crate::table_source::ParquetMorsel;
 
@@ -127,6 +127,45 @@ impl PhysicalColumns {
     }
 }
 
+/// Row-level positional filter applied when adapting an Iceberg data file.
+#[derive(Clone)]
+pub(super) enum RowFilterMode {
+    /// Emit rows NOT in `delete_positions`.
+    Exclude(Option<Arc<RoaringTreemap>>),
+    /// Emit ONLY rows in `keep_positions` (e.g. `del_to \ del_from` for a surviving file).
+    Include(Arc<RoaringTreemap>),
+}
+
+impl RowFilterMode {
+    pub(super) fn skips_range(&self, start: u64, rows: u64) -> bool {
+        if rows == 0 {
+            return true;
+        }
+        match self {
+            Self::Include(keep) => super::goose_file::deleted_in_range(keep, start, rows) == 0,
+            Self::Exclude(Some(del)) => {
+                super::goose_file::deleted_in_range(del, start, rows) >= rows
+            }
+            Self::Exclude(None) => false,
+        }
+    }
+
+    pub(super) fn build_selectivity(
+        &self,
+        num_rows: usize,
+        start: u64,
+    ) -> Option<SelectivityVector> {
+        match self {
+            Self::Include(keep) => Some(crate::parquet_reader::morsel::build_include_selectivity(
+                num_rows, start, keep,
+            )),
+            Self::Exclude(del) => del.as_deref().and_then(|d| {
+                crate::parquet_reader::morsel::build_delete_selectivity(num_rows, start, d)
+            }),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct IcebergAdaptedMorsel {
     pub(super) projected: Option<Arc<crate::parquet_variant::ArrowScanCache>>,
@@ -141,8 +180,7 @@ pub struct IcebergAdaptedMorsel {
     pub(crate) projection: Option<Vec<usize>>,
     pub(crate) full_schema: Schema,
     pub(crate) column_sources: Arc<Vec<FileColumnSource>>,
-    pub(crate) delete_positions: Option<Arc<RoaringTreemap>>,
-    pub(crate) keep_positions: Option<Arc<RoaringTreemap>>,
+    pub(super) row_filter: RowFilterMode,
     pub(crate) eq_deletes: Arc<Vec<BoundEqualityDelete>>,
     pub(super) physical: Arc<PhysicalColumns>,
     pub(crate) runtime_filters: Arc<Vec<RuntimeFilter>>,
@@ -648,15 +686,7 @@ fn adapt_window(
 
 fn build_pos_delete_selection(morsel: &IcebergAdaptedMorsel) -> Option<SelectivityVector> {
     let start = morsel.rg_file_row_offset + morsel.start_row_in_rg as u64;
-    if let Some(keep_set) = morsel.keep_positions.as_ref() {
-        return Some(crate::parquet_reader::morsel::build_include_selectivity(
-            morsel.num_rows,
-            start,
-            keep_set,
-        ));
-    }
-    let del_set = morsel.delete_positions.as_ref()?;
-    crate::parquet_reader::morsel::build_delete_selectivity(morsel.num_rows, start, del_set)
+    morsel.row_filter.build_selectivity(morsel.num_rows, start)
 }
 
 fn load_table_columns(
@@ -724,7 +754,14 @@ fn load_table_columns(
                 fallback,
                 add_position,
                 ..
-            } => eval_lineage_column(morsel, stored, *fallback, *add_position, rows)?,
+            } => eval_lineage_column(
+                morsel.rg_file_row_offset + morsel.start_row_in_rg as u64,
+                morsel.num_rows,
+                stored,
+                *fallback,
+                *add_position,
+                rows,
+            )?,
             FileColumnSource::Constant(value) => Vector::Constant(ConstantVector::new(
                 value.clone(),
                 rows.map_or(morsel.num_rows, <[u32]>::len),
@@ -735,14 +772,15 @@ fn load_table_columns(
     Ok(())
 }
 
-fn eval_lineage_column(
-    morsel: &IcebergAdaptedMorsel,
+pub(super) fn eval_lineage_column(
+    start_row: u64,
+    num_rows: usize,
     stored: Option<&Vector>,
     fallback: Option<i64>,
     add_position: bool,
     rows: Option<&[u32]>,
 ) -> exn::Result<Vector, IoError> {
-    let len = rows.map_or(morsel.num_rows, <[u32]>::len);
+    let len = rows.map_or(num_rows, <[u32]>::len);
     let mut values = Vec::with_capacity(len);
     for r in 0..len {
         if let Some(value) = stored
@@ -754,7 +792,7 @@ fn eval_lineage_column(
         } else if let Some(base) = fallback {
             let pos = if add_position {
                 let row = rows.map_or(r, |rows| rows[r] as usize);
-                i64::try_from(morsel.rg_file_row_offset + (morsel.start_row_in_rg + row) as u64)
+                i64::try_from(start_row + row as u64)
                     .map_err(|_| IoError::overflow("Iceberg row position overflow"))?
             } else {
                 0

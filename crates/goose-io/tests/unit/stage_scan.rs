@@ -17,15 +17,14 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use goose_io::HttpUrlPolicy;
+use goose_io::IoError;
 use goose_io::IoStorageProvider;
 use goose_io::LocationPolicy;
 use goose_io::credentials::StorageCredentials;
-use goose_io::error::IoError;
 use goose_io::format_spi::FormatDriver;
 use goose_io::format_spi::FormatOpenContext;
 use goose_io::format_spi::FormatRegistry;
 use goose_io::format_spi::FormatStageContext;
-use goose_io::stage_scan::*;
 use goose_io::test_utils::stage_scan::*;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
@@ -182,10 +181,10 @@ mod custom_tests {
 
     use bytes::Bytes;
     use goose_io::HttpUrlPolicy;
-    use goose_io::stage_scan::*;
     use goose_io::test_utils::stage_scan::CUSTOM_STAGE_SCAN;
     use goose_io::test_utils::stage_scan::STAGE_HEADER_LEN;
     use goose_io::test_utils::stage_scan::custom::*;
+    use goose_io::test_utils::stage_scan::*;
     use goose_ir::ErrorCode;
 
     #[test]

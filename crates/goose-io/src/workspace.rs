@@ -15,6 +15,7 @@
 //! Goosefile. Parsing and rendering never materialize credentials.
 //! Load a file under an explicit trust posture before using its resources.
 
+use crate::mounts::MountKind;
 mod auth;
 pub use auth::compile_auth;
 mod codec;
@@ -160,8 +161,6 @@ pub struct WorkspaceLimits {
     pub max_recursion_depth: Option<u64>,
 }
 
-pub type SourceLimits = WorkspaceLimits;
-
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretValue {
@@ -297,7 +296,7 @@ pub enum CatalogSpec {
         #[serde(default = "read_only_default")]
         read_only: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
-        limits: Option<SourceLimits>,
+        limits: Option<WorkspaceLimits>,
     },
     #[serde(alias = "iceberg-s3", alias = "iceberg_s3")]
     Iceberg {
@@ -309,7 +308,7 @@ pub enum CatalogSpec {
         #[serde(default = "read_only_default")]
         read_only: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
-        limits: Option<SourceLimits>,
+        limits: Option<WorkspaceLimits>,
     },
     Directory {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -320,7 +319,7 @@ pub enum CatalogSpec {
         #[serde(default = "read_only_default")]
         read_only: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
-        limits: Option<SourceLimits>,
+        limits: Option<WorkspaceLimits>,
     },
     Sample {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -419,7 +418,7 @@ pub struct TableSpec {
     #[serde(default = "read_only_default")]
     pub read_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub limits: Option<SourceLimits>,
+    pub limits: Option<WorkspaceLimits>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
@@ -537,7 +536,6 @@ impl CatalogSpec {
         kind: crate::mounts::MountKind,
         uri: String,
     ) -> exn::Result<Self, crate::IoError> {
-        use crate::mounts::MountKind;
         let kind = match kind {
             MountKind::Directory => "directory",
             MountKind::Iceberg => "iceberg",

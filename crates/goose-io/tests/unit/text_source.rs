@@ -14,14 +14,13 @@
 
 use std::sync::Arc;
 
-use goose_io::error::IoError;
+use goose_io::IoError;
+use goose_io::TableSource;
 use goose_io::object_store::ObjectStore;
-use goose_io::table_source::TableSource;
 use goose_io::test_utils::global::IoGlobalContextTestExt;
 use goose_io::test_utils::text_source::CsvStripeScanner;
 use goose_io::test_utils::text_source::infer::json_word;
 use goose_io::test_utils::text_source::*;
-use goose_io::text_source::*;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 
@@ -155,7 +154,8 @@ fn csv_dialect_matches_across_inference_frames_and_workers() {
     .with_stripe_bytes(5);
     let wire = file.encode_stage_source(&[]).unwrap().unwrap();
     let worker =
-        goose_io::stage_scan::decode_stage_source("t", file.schema(), &wire, vec![]).unwrap();
+        goose_io::test_utils::stage_scan::decode_stage_source("t", file.schema(), &wire, vec![])
+            .unwrap();
     let stdin =
         TextTableSource::open_input_bytes("t", data.to_vec().into(), None, options).unwrap();
     for src in [&file as &dyn TableSource, &stdin, worker.as_ref()] {
@@ -545,8 +545,13 @@ fn compressed_text_streams_one_morsel_and_roundtrips_worker_source() {
             .unwrap()
             .with_stripe_bytes(1);
         let wire = src.encode_stage_source(&[]).unwrap().unwrap();
-        let worker =
-            goose_io::stage_scan::decode_stage_source("rows", src.schema(), &wire, vec![]).unwrap();
+        let worker = goose_io::test_utils::stage_scan::decode_stage_source(
+            "rows",
+            src.schema(),
+            &wire,
+            vec![],
+        )
+        .unwrap();
         let (morsels, _) = worker
             .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
             .unwrap();
@@ -608,7 +613,8 @@ fn sniffed_csv_worker_preserves_headerless_rows_and_custom_quotes() {
     assert_eq!(src.schema().field(0).data_type, DataType::Int64);
     let wire = src.encode_stage_source(&[]).unwrap().unwrap();
     let worker =
-        goose_io::stage_scan::decode_stage_source("rows", src.schema(), &wire, vec![]).unwrap();
+        goose_io::test_utils::stage_scan::decode_stage_source("rows", src.schema(), &wire, vec![])
+            .unwrap();
     let (splits, _) = worker
         .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 1))
         .unwrap();
@@ -953,8 +959,13 @@ fn hive_pruned_text_and_worker_plan_identical_driver_stripes() {
         Some(2 * plan.1.bytes_scanned)
     );
     let wire = src.encode_stage_source(&filters).unwrap().unwrap();
-    let worker =
-        goose_io::stage_scan::decode_stage_source("events", src.schema(), &wire, vec![]).unwrap();
+    let worker = goose_io::test_utils::stage_scan::decode_stage_source(
+        "events",
+        src.schema(),
+        &wire,
+        vec![],
+    )
+    .unwrap();
     let remote = worker
         .plan_morsels(goose_vector::ScanPlanRequest::new(None, &filters, 1_000_000).with_drivers(1))
         .unwrap();
@@ -1194,7 +1205,8 @@ fn json_array_and_pretty_objects_retain_records_across_scan_modes() {
         .with_stripe_bytes(2);
     let wire = file.encode_stage_source(&[]).unwrap().unwrap();
     let worker =
-        goose_io::stage_scan::decode_stage_source("file", file.schema(), &wire, vec![]).unwrap();
+        goose_io::test_utils::stage_scan::decode_stage_source("file", file.schema(), &wire, vec![])
+            .unwrap();
     for source in [&stdin as &dyn TableSource, &file, worker.as_ref()] {
         let (splits, _) = source
             .plan_morsels(goose_vector::ScanPlanRequest::new(
@@ -1250,7 +1262,8 @@ fn mixed_json_sequence_retains_multiline_records_across_stripes_and_stdin() {
     .with_stripe_bytes(3);
     let wire = file.encode_stage_source(&[]).unwrap().unwrap();
     let worker =
-        goose_io::stage_scan::decode_stage_source("t", file.schema(), &wire, vec![]).unwrap();
+        goose_io::test_utils::stage_scan::decode_stage_source("t", file.schema(), &wire, vec![])
+            .unwrap();
     for source in [&stdin as &dyn TableSource, &file, worker.as_ref()] {
         let (splits, _) = source
             .plan_morsels(goose_vector::ScanPlanRequest::new(Some(&[0]), &[], 1))
@@ -1442,7 +1455,8 @@ fn unsampled_json_files_detect_array_framing_on_coordinator_and_worker() {
     let local = TextTableSource::open_paths("d", paths).unwrap();
     let wire = local.encode_stage_source(&[]).unwrap().unwrap();
     let worker =
-        goose_io::stage_scan::decode_stage_source("d", local.schema(), &wire, vec![]).unwrap();
+        goose_io::test_utils::stage_scan::decode_stage_source("d", local.schema(), &wire, vec![])
+            .unwrap();
     for source in [&local as &dyn TableSource, worker.as_ref()] {
         let (splits, _) = source
             .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 4))
@@ -1841,8 +1855,13 @@ fn csv_null_padding_default_false_and_errors_report_file_and_line() {
         .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
         .unwrap();
     let wire = source.encode_stage_source(&[]).unwrap().unwrap();
-    let worker =
-        goose_io::stage_scan::decode_stage_source("multi", source.schema(), &wire, vec![]).unwrap();
+    let worker = goose_io::test_utils::stage_scan::decode_stage_source(
+        "multi",
+        source.schema(),
+        &wire,
+        vec![],
+    )
+    .unwrap();
     let (worker_morsels, _) = worker
         .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
         .unwrap();
@@ -1872,9 +1891,13 @@ fn csv_null_padding_default_false_and_errors_report_file_and_line() {
     text_scan.files[0].csv_stripe_start_lines = None;
     let legacy_wire =
         goose_io::test_utils::stage_scan::encode_io_stage_scan(&payload, &blobs, http).unwrap();
-    let legacy_worker =
-        goose_io::stage_scan::decode_stage_source("multi", source.schema(), &legacy_wire, vec![])
-            .unwrap();
+    let legacy_worker = goose_io::test_utils::stage_scan::decode_stage_source(
+        "multi",
+        source.schema(),
+        &legacy_wire,
+        vec![],
+    )
+    .unwrap();
     let (legacy_morsels, _) = legacy_worker
         .plan_morsels(goose_vector::ScanPlanRequest::new(None, &[], 64))
         .unwrap();

@@ -24,6 +24,7 @@ use goose_ir::lit;
 use goose_ir::parse_date32;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::RuntimeFilter;
 
 use crate::common::TestDir;
 use crate::common::sample_batch;

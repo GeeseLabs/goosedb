@@ -17,7 +17,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use goose_io::shuffle_store::*;
 use goose_io::test_utils::global::IoGlobalContextTestExt;
 use goose_io::test_utils::object_store::ObjectStoreMetricsTestExt;
 use goose_io::test_utils::shuffle_store::*;
@@ -78,7 +77,7 @@ fn query_shuffle_shares_host_slots_and_settles_reads_without_a_stat() {
     };
     let mut writer = store.segment_writer(id).unwrap();
     {
-        let slots = goose_io::prefetch::global_io_semaphore();
+        let slots = goose_io::test_utils::prefetch::global_io_semaphore();
         let _slot = slots.try_acquire(1).unwrap();
         let _deadline = QueryDeadline::after_ms(Some(25)).enter();
         assert_eq!(

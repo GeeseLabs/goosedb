@@ -33,7 +33,7 @@ use super::manifest::decode_iceberg_bound;
 use super::manifest::encode_iceberg_bound;
 use super::metadata::IcebergField;
 use super::partition::transform_value;
-use crate::error::IoError;
+use crate::IoError;
 use crate::parquet_reader::map_parquet_type;
 
 const NANOS_PER_MICRO: i64 = 1_000;

@@ -84,9 +84,20 @@ pub fn check_coalesce_whole_col(p: &PagedColumnMeta) -> Option<usize> {
     }
 }
 
-/// Metadata read slot kind of a page-level dictionary bitmap. Kinds `0..=4` are the page index,
-/// dictionary, FSST table, Zstd dictionary and a whole contiguous column.
-pub(super) const PAGE_DICT_MASK_SLOT: u8 = 5;
+/// Typed metadata fetch slot replacing raw discriminant tags.
+pub(super) enum MetaSlotKind {
+    PageIndex(BlockSpan),
+    Dict(BlockSpan),
+    Fsst(BlockSpan),
+    ZstdDict(BlockSpan),
+    WholeCol,
+    PageDictMask(BlockSpan),
+}
+
+pub(super) struct MetaSlotSpec {
+    pub(super) col: usize,
+    pub(super) kind: MetaSlotKind,
+}
 
 /// Data-area span of `chunk`'s page-level dictionary bitmap when a filter stage on `local_col`
 /// could skip pages with it: the chunk has a dictionary and more than one page, and the stage's
@@ -110,9 +121,8 @@ pub(super) fn wanted_page_dict_mask(
 
 /// Keeps a fetched page-level dictionary bitmap only when it matches its checksum: the bitmap is
 /// advisory, so a corrupt one reads as absent instead of failing the scan.
-pub(super) fn verified_page_dict_mask(span: Option<&BlockSpan>, bytes: Bytes) -> Option<Bytes> {
-    span.is_some_and(|s| s.verify(&bytes).is_ok())
-        .then_some(bytes)
+pub(super) fn verified_page_dict_mask(span: &BlockSpan, bytes: Bytes) -> Option<Bytes> {
+    span.verify(&bytes).is_ok().then_some(bytes)
 }
 
 type CoalescedColSlices = (Bytes, Bytes, Option<Bytes>, Option<Bytes>, Option<Bytes>);
@@ -244,39 +254,6 @@ impl GooseTableSource {
         prefetch_data: bool,
         prefetched: Option<&HashMap<usize, ColumnChunkSlice>>,
     ) -> Result<Vec<(usize, Arc<SharedColMeta>)>, IoError> {
-        let identity: Vec<usize> = (0..columns.len()).collect();
-        self.load_shared_v2_col_metas_mapped(
-            shared,
-            col_indices,
-            &identity,
-            columns,
-            schema,
-            &[],
-            prefetch_data,
-            prefetched,
-        )
-    }
-
-    /// Loads any uncached `Paged` column metadata for `col_indices` into `shared`, mapping
-    /// `local_col -> needed_cols[local_col]` when consulting cross-stripe `prefetched` chunks.
-    /// A column that one of `stages` filters also loads its page-level dictionary bitmap when
-    /// `wanted_page_dict_mask` allows.
-    #[cfg(feature = "test-utils")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Maps local morsel column slots to physical stripe column indices for prefetched chunks"
-    )]
-    pub(in crate::goose_db) fn load_shared_v2_col_metas_mapped(
-        &self,
-        shared: &SharedStripeMeta,
-        col_indices: &[usize],
-        needed_cols: &[usize],
-        columns: &[ColumnChunkMeta],
-        schema: &Schema,
-        stages: &[GooseFilterStage],
-        prefetch_data: bool,
-        prefetched: Option<&HashMap<usize, ColumnChunkSlice>>,
-    ) -> Result<Vec<(usize, Arc<SharedColMeta>)>, IoError> {
         let mut guard = shared.cols.lock();
         let mut missing = Vec::new();
         for &i in col_indices {
@@ -286,7 +263,7 @@ impl GooseTableSource {
         }
         if !missing.is_empty() {
             let mut ranges: Vec<(u64, usize)> = Vec::new();
-            let mut slots: Vec<(usize, u8, Option<BlockSpan>)> = Vec::new();
+            let mut slots: Vec<MetaSlotSpec> = Vec::new();
             let mut raw_idx: Vec<Option<Bytes>> = vec![None; columns.len()];
             let mut raw_dict: Vec<Option<Bytes>> = vec![None; columns.len()];
             let mut raw_fsst: Vec<Option<Bytes>> = vec![None; columns.len()];
@@ -296,12 +273,9 @@ impl GooseTableSource {
 
             for &i in &missing {
                 let p = &columns[i].paged;
-                let orig_col = needed_cols[i];
-                if let Some(pre_slice) = prefetched.and_then(|m| m.get(&orig_col)) {
+                if let Some(pre_slice) = prefetched.and_then(|m| m.get(&i)) {
                     let (_data, idx, dict, fsst, zdict) =
                         slice_coalesced_paged_col(p, pre_slice.data())?;
-                    // Do not pin `PrefetchedBytes` inside `SharedColMeta`; each morsel slices
-                    // data directly from its own `prefetched` handle while holding its ticket.
                     raw_idx[i] = Some(idx);
                     raw_dict[i] = dict;
                     raw_fsst[i] = fsst;
@@ -315,26 +289,37 @@ impl GooseTableSource {
                     check_coalesce_whole_col(p).filter(|_| prefetch_data && p.data_len <= (4 << 20))
                 {
                     ranges.push((p.data_offset, contiguous_len));
-                    slots.push((i, 4, None));
+                    slots.push(MetaSlotSpec {
+                        col: i,
+                        kind: MetaSlotKind::WholeCol,
+                    });
                 } else {
                     if let Some(d) = p.dict {
                         ranges.push((d.offset, d.compressed_len as usize));
-                        slots.push((i, 1, Some(d)));
+                        slots.push(MetaSlotSpec {
+                            col: i,
+                            kind: MetaSlotKind::Dict(d),
+                        });
                     }
                     if let Some(f) = p.fsst {
                         ranges.push((f.offset, f.compressed_len as usize));
-                        slots.push((i, 2, Some(f)));
+                        slots.push(MetaSlotSpec {
+                            col: i,
+                            kind: MetaSlotKind::Fsst(f),
+                        });
                     }
                     if let Some(z) = p.zstd_dict {
                         ranges.push((z.offset, z.compressed_len as usize));
-                        slots.push((i, 3, Some(z)));
+                        slots.push(MetaSlotSpec {
+                            col: i,
+                            kind: MetaSlotKind::ZstdDict(z),
+                        });
                     }
                     ranges.push((p.page_index.offset, p.page_index.compressed_len as usize));
-                    slots.push((i, 0, Some(p.page_index)));
-                }
-                if let Some(m) = wanted_page_dict_mask(&columns[i], i, stages) {
-                    ranges.push((m.offset, m.compressed_len as usize));
-                    slots.push((i, PAGE_DICT_MASK_SLOT, Some(m)));
+                    slots.push(MetaSlotSpec {
+                        col: i,
+                        kind: MetaSlotKind::PageIndex(p.page_index),
+                    });
                 }
             }
             if !ranges.is_empty() {
@@ -347,25 +332,37 @@ impl GooseTableSource {
                 self.scan_metrics
                     .bytes_read
                     .fetch_add(read_bytes, Ordering::Relaxed);
-                for ((col_i, kind, span), bytes) in slots.into_iter().zip(raw_bytes) {
-                    if kind == PAGE_DICT_MASK_SLOT {
-                        raw_masks[col_i] = verified_page_dict_mask(span.as_ref(), bytes);
-                    } else if kind == 4 {
-                        let p = &columns[col_i].paged;
-                        let (data, idx, dict, fsst, zdict) = slice_coalesced_paged_col(p, &bytes)?;
-                        raw_data[col_i] = Some(data);
-                        raw_idx[col_i] = Some(idx);
-                        raw_dict[col_i] = dict;
-                        raw_fsst[col_i] = fsst;
-                        raw_zdict[col_i] = zdict;
-                    } else {
-                        span.as_ref().unwrap().verify(&bytes)?;
-                        match kind {
-                            0 => raw_idx[col_i] = Some(bytes),
-                            1 => raw_dict[col_i] = Some(bytes),
-                            2 => raw_fsst[col_i] = Some(bytes),
-                            3 => raw_zdict[col_i] = Some(bytes),
-                            _ => {}
+                for (slot, bytes) in slots.into_iter().zip(raw_bytes) {
+                    let col_i = slot.col;
+                    match slot.kind {
+                        MetaSlotKind::PageDictMask(span) => {
+                            raw_masks[col_i] = verified_page_dict_mask(&span, bytes);
+                        }
+                        MetaSlotKind::WholeCol => {
+                            let p = &columns[col_i].paged;
+                            let (data, idx, dict, fsst, zdict) =
+                                slice_coalesced_paged_col(p, &bytes)?;
+                            raw_data[col_i] = Some(data);
+                            raw_idx[col_i] = Some(idx);
+                            raw_dict[col_i] = dict;
+                            raw_fsst[col_i] = fsst;
+                            raw_zdict[col_i] = zdict;
+                        }
+                        MetaSlotKind::PageIndex(span) => {
+                            span.verify(&bytes)?;
+                            raw_idx[col_i] = Some(bytes);
+                        }
+                        MetaSlotKind::Dict(span) => {
+                            span.verify(&bytes)?;
+                            raw_dict[col_i] = Some(bytes);
+                        }
+                        MetaSlotKind::Fsst(span) => {
+                            span.verify(&bytes)?;
+                            raw_fsst[col_i] = Some(bytes);
+                        }
+                        MetaSlotKind::ZstdDict(span) => {
+                            span.verify(&bytes)?;
+                            raw_zdict[col_i] = Some(bytes);
                         }
                     }
                 }

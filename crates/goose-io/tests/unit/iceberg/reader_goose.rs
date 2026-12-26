@@ -20,30 +20,30 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use goose_io::IoMorsel;
+use goose_io::ParquetMorsel;
+use goose_io::ParquetTableSource;
+use goose_io::TableSource;
 use goose_io::goose_db::GooseFile;
 use goose_io::goose_db::GooseFileWriter;
 use goose_io::goose_db::GooseTableSource;
 use goose_io::goose_db::GooseWriteOptions;
+use goose_io::iceberg::IcebergTableSource;
 use goose_io::iceberg::manifest::decode_iceberg_bound;
 use goose_io::iceberg::manifest::encode_iceberg_bound;
 use goose_io::iceberg::metadata::IcebergDataFormat;
 use goose_io::iceberg::metadata::IcebergField;
 use goose_io::iceberg::metadata::IcebergTableMetadata;
 use goose_io::iceberg::metadata::WRITE_FORMAT_DEFAULT;
-use goose_io::iceberg::reader::IcebergTableSource;
 use goose_io::iceberg::writer::IcebergTableWriter;
 use goose_io::iceberg::writer::PartitionConfig;
 use goose_io::iceberg::writer::PartitionTransform;
-use goose_io::parquet_reader::ParquetTableSource;
 use goose_io::sink::DriverSinkWriter;
 use goose_io::sink::SinkConfig;
 use goose_io::sink::SinkFormat;
 use goose_io::sink::SinkWriteMode;
 use goose_io::sink::commit_sink;
 use goose_io::sink::staging_dir_for;
-use goose_io::table_source::IoMorsel;
-use goose_io::table_source::ParquetMorsel;
-use goose_io::table_source::TableSource;
 use goose_io::test_utils::goose_db::GooseFileTestExt;
 use goose_io::test_utils::goose_db::GooseFragment;
 use goose_io::test_utils::goose_db::GooseTableSourceTestExt;
@@ -221,19 +221,21 @@ fn narrow_integer_bounds_widen_to_iceberg_int_and_long() {
 fn goose_v3_table_records_manifest_stats_and_prunes_files() {
     let dir = temp_table("v3");
     let schema = schema();
-    IcebergTableWriter::write_table_with_data_format(
+    IcebergTableWriter::write_table_with_options(
         &dir,
         &schema,
         &[batch(&schema, 0..1000), batch(&schema, 5000..6000)],
-        Some(PartitionConfig {
-            source_col: "region".into(),
-            partition_field_name: "region".into(),
-            transform: PartitionTransform::Identity,
-        }),
-        256,
-        &[],
-        3,
-        IcebergDataFormat::Goose,
+        goose_io::iceberg::BatchTableWriteOptions {
+            partition: Some(PartitionConfig {
+                source_col: "region".into(),
+                partition_field_name: "region".into(),
+                transform: PartitionTransform::Identity,
+            }),
+            max_row_group_size: 256,
+            positional_deletes: &[],
+            format_version: 3,
+            data_format: IcebergDataFormat::Goose,
+        },
     )
     .unwrap();
 
@@ -397,15 +399,17 @@ fn deletion_vectors_skip_whole_goose_stripes_and_filter_partial_ones() {
     let schema = Schema::new(schema().fields[..2].to_vec());
     let mut deleted: Vec<u64> = (4096..8192).collect();
     deleted.extend([0, 5, 9000]);
-    IcebergTableWriter::write_table_with_data_format(
+    IcebergTableWriter::write_table_with_options(
         &dir,
         &schema,
         &[batch(&schema, 0..12_288)],
-        None,
-        4096,
-        &[(0, deleted)],
-        3,
-        IcebergDataFormat::Goose,
+        goose_io::iceberg::BatchTableWriteOptions {
+            partition: None,
+            max_row_group_size: 4096,
+            positional_deletes: &[(0, deleted)],
+            format_version: 3,
+            data_format: IcebergDataFormat::Goose,
+        },
     )
     .unwrap();
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
@@ -441,15 +445,17 @@ fn position_deletes_apply_inside_goose_stripes() {
         let schema = Schema::new(schema().fields[..2].to_vec());
         let mut deleted: Vec<u64> = (4096..8192).collect();
         deleted.extend([1, 2, 3]);
-        IcebergTableWriter::write_table_with_data_format(
+        IcebergTableWriter::write_table_with_options(
             &dir,
             &schema,
             &[batch(&schema, 0..10_000)],
-            None,
-            8192,
-            &[(0, deleted)],
-            version,
-            IcebergDataFormat::Goose,
+            goose_io::iceberg::BatchTableWriteOptions {
+                partition: None,
+                max_row_group_size: 8192,
+                positional_deletes: &[(0, deleted)],
+                format_version: version,
+                data_format: IcebergDataFormat::Goose,
+            },
         )
         .unwrap();
         let src = IcebergTableSource::open("t", &dir, None).unwrap();
@@ -603,19 +609,21 @@ fn store_scans_open_goose_catalogs_from_manifest_lengths() {
 
     let dir = temp_table("store");
     let schema = schema();
-    IcebergTableWriter::write_table_with_data_format(
+    IcebergTableWriter::write_table_with_options(
         &dir,
         &schema,
         &[batch(&schema, 0..1000), batch(&schema, 5000..6000)],
-        Some(PartitionConfig {
-            source_col: "region".into(),
-            partition_field_name: "region".into(),
-            transform: PartitionTransform::Identity,
-        }),
-        256,
-        &[(0, vec![3])],
-        3,
-        IcebergDataFormat::Goose,
+        goose_io::iceberg::BatchTableWriteOptions {
+            partition: Some(PartitionConfig {
+                source_col: "region".into(),
+                partition_field_name: "region".into(),
+                transform: PartitionTransform::Identity,
+            }),
+            max_row_group_size: 256,
+            positional_deletes: &[(0, vec![3])],
+            format_version: 3,
+            data_format: IcebergDataFormat::Goose,
+        },
     )
     .unwrap();
     let local = IcebergTableSource::open("t", &dir, None).unwrap();
@@ -861,15 +869,17 @@ fn deletes_keep_goose_files_on_cursor_fast_path() {
         let schema = Schema::new(schema().fields[..2].to_vec());
         let mut deleted: Vec<u64> = (4096..8192).collect();
         deleted.extend([0, 5, 9000, 12_000]);
-        IcebergTableWriter::write_table_with_data_format(
+        IcebergTableWriter::write_table_with_options(
             &dir,
             &schema,
             &[batch(&schema, 0..12_288)],
-            None,
-            8192,
-            &[(0, deleted.clone())],
-            version,
-            IcebergDataFormat::Goose,
+            goose_io::iceberg::BatchTableWriteOptions {
+                partition: None,
+                max_row_group_size: 8192,
+                positional_deletes: &[(0, deleted.clone())],
+                format_version: version,
+                data_format: IcebergDataFormat::Goose,
+            },
         )
         .unwrap();
         let src = IcebergTableSource::open("t", &dir, None).unwrap();
@@ -921,15 +931,17 @@ fn goose_splits_forward_narrow_decimal_outputs() {
         ],
     )
     .unwrap();
-    IcebergTableWriter::write_table_with_data_format(
+    IcebergTableWriter::write_table_with_options(
         &dir,
         &schema,
         &[rows],
-        None,
-        8192,
-        &[(0, vec![7])],
-        3,
-        IcebergDataFormat::Goose,
+        goose_io::iceberg::BatchTableWriteOptions {
+            partition: None,
+            max_row_group_size: 8192,
+            positional_deletes: &[(0, vec![7])],
+            format_version: 3,
+            data_format: IcebergDataFormat::Goose,
+        },
     )
     .unwrap();
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
@@ -1014,19 +1026,21 @@ fn renamed_goose_column_stays_on_fast_path() {
 fn goose_files_of_one_scan_share_prefetch_hub_and_filter_feedback() {
     let dir = temp_table("shared_hub");
     let schema = schema();
-    IcebergTableWriter::write_table_with_data_format(
+    IcebergTableWriter::write_table_with_options(
         &dir,
         &schema,
         &[batch(&schema, 0..1000), batch(&schema, 5000..9000)],
-        Some(PartitionConfig {
-            source_col: "region".into(),
-            partition_field_name: "region".into(),
-            transform: PartitionTransform::Identity,
-        }),
-        8192,
-        &[],
-        3,
-        IcebergDataFormat::Goose,
+        goose_io::iceberg::BatchTableWriteOptions {
+            partition: Some(PartitionConfig {
+                source_col: "region".into(),
+                partition_field_name: "region".into(),
+                transform: PartitionTransform::Identity,
+            }),
+            max_row_group_size: 8192,
+            positional_deletes: &[],
+            format_version: 3,
+            data_format: IcebergDataFormat::Goose,
+        },
     )
     .unwrap();
     let local = IcebergTableSource::open("t", &dir, None).unwrap();
@@ -1075,15 +1089,17 @@ fn goose_scan_tail_splits_at_page_boundaries() {
     let dir = temp_table("tail");
     let schema = Schema::new(schema().fields[..2].to_vec());
     let deleted = vec![0, 5000, 9999];
-    IcebergTableWriter::write_table_with_data_format(
+    IcebergTableWriter::write_table_with_options(
         &dir,
         &schema,
         &[batch(&schema, 0..10_000)],
-        None,
-        16_384,
-        &[(0, deleted.clone())],
-        3,
-        IcebergDataFormat::Goose,
+        goose_io::iceberg::BatchTableWriteOptions {
+            partition: None,
+            max_row_group_size: 16_384,
+            positional_deletes: &[(0, deleted.clone())],
+            format_version: 3,
+            data_format: IcebergDataFormat::Goose,
+        },
     )
     .unwrap();
     let src = IcebergTableSource::open("t", &dir, None).unwrap();
@@ -1160,7 +1176,9 @@ fn goose_stage_payload_preserves_column_summaries() {
     assert!(0 < ids && ids < full);
 
     let encoded = local.encode_stage_source(&[]).unwrap().unwrap();
-    let worker = goose_io::stage_scan::decode_stage_source("t", &schema, &encoded, vec![]).unwrap();
+    let worker =
+        goose_io::test_utils::stage_scan::decode_stage_source("t", &schema, &encoded, vec![])
+            .unwrap();
     assert_eq!(
         worker.estimated_scan_input_bytes(Some(&[0]), &[]),
         Some(ids)
@@ -1176,7 +1194,9 @@ fn goose_stage_payload_preserves_column_summaries() {
         .encode_stage_source(&[col("id").gte(lit(5000_i64))])
         .unwrap()
         .unwrap();
-    let worker = goose_io::stage_scan::decode_stage_source("t", &schema, &pruned, vec![]).unwrap();
+    let worker =
+        goose_io::test_utils::stage_scan::decode_stage_source("t", &schema, &pruned, vec![])
+            .unwrap();
     let kept = worker.estimated_scan_input_bytes(Some(&[0]), &[]).unwrap();
     assert!(0 < kept && kept < ids);
     std::fs::remove_dir_all(dir).unwrap();
@@ -1187,19 +1207,21 @@ fn goose_stage_payload_preserves_column_summaries() {
 fn iceberg_scan_input_bytes_follow_projection_and_pruning() {
     let dir = temp_table("input_bytes");
     let schema = schema();
-    IcebergTableWriter::write_table_with_data_format(
+    IcebergTableWriter::write_table_with_options(
         &dir,
         &schema,
         &[batch(&schema, 0..1000), batch(&schema, 5000..9000)],
-        Some(PartitionConfig {
-            source_col: "region".into(),
-            partition_field_name: "region".into(),
-            transform: PartitionTransform::Identity,
-        }),
-        8192,
-        &[],
-        3,
-        IcebergDataFormat::Goose,
+        goose_io::iceberg::BatchTableWriteOptions {
+            partition: Some(PartitionConfig {
+                source_col: "region".into(),
+                partition_field_name: "region".into(),
+                transform: PartitionTransform::Identity,
+            }),
+            max_row_group_size: 8192,
+            positional_deletes: &[],
+            format_version: 3,
+            data_format: IcebergDataFormat::Goose,
+        },
     )
     .unwrap();
     let src = IcebergTableSource::open("t", &dir, None).unwrap();

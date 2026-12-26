@@ -17,7 +17,6 @@ use std::io::SeekFrom;
 use std::io::Write;
 use std::sync::Arc;
 
-use goose_io::spill::*;
 use goose_io::test_utils::spill::*;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;

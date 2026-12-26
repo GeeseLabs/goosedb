@@ -20,17 +20,16 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use goose_io::AdaptiveEncoderConfig;
+use goose_io::AdaptiveParquetWriter;
 use goose_io::ParquetTableSource;
-use goose_io::RuntimeFilter;
+use goose_io::PreadFile;
 use goose_io::TableSource;
-use goose_io::adaptive_encoder::AdaptiveEncoderConfig;
-use goose_io::adaptive_encoder::AdaptiveParquetWriter;
 use goose_io::parquet_decoder::CachedFilterCol;
 use goose_io::parquet_decoder::EarlyPredicate;
 use goose_io::parquet_decoder::MorselWindow;
 use goose_io::parquet_decoder::test_utils::filter_column_morsel;
 use goose_io::parquet_decoder::test_utils::gather_payload_column;
-use goose_io::pread::PreadFile;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -40,6 +39,7 @@ use goose_ir::lit;
 use goose_parquet::ChunkRangeReader;
 use goose_parquet::FileChunkReader;
 use goose_vector::Vector;
+use goose_vector::runtime_filter::RuntimeFilter;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Encoding;
@@ -2383,10 +2383,10 @@ fn native_annotations_preserve_goose_types_and_values() {
 #[test]
 fn budgeted_indexes_follow_per_column_threshold_and_profile() {
     use goose_io::DriverSinkWriter;
+    use goose_io::EncoderProfile::Balanced;
+    use goose_io::EncoderProfile::FastQuery;
     use goose_io::SinkConfig;
     use goose_io::SinkDriverWriter;
-    use goose_io::adaptive_encoder::EncoderProfile::Balanced;
-    use goose_io::adaptive_encoder::EncoderProfile::FastQuery;
     use goose_ir::Field;
     use goose_ir::Schema;
     use goose_ir::SinkSortField;
