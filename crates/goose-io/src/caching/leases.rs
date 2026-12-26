@@ -233,7 +233,9 @@ impl LazyTier {
             .clone();
         let budget = goose_vector::ContainerMemory::current();
         let mut bytes = self.config.runtime().managed_memory_limit_bytes;
-        if budget.is_some() {
+        // Only Linux detects tmpfs/ramfs. Opening a directory as a regular
+        // file fails on Windows and would disable the entire cache tier.
+        if cfg!(target_os = "linux") && budget.is_some() {
             let dir = File::open(parent).map_err(|e| crate::local_access_error(parent, e))?;
             if crate::local_io::memory_backed(&dir)
                 .map_err(|e| crate::local_access_error(parent, e))?

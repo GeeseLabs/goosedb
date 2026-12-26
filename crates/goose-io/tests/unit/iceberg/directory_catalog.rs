@@ -337,9 +337,12 @@ fn abandoned_stage_does_not_replace_pointer_or_appear_in_listing() {
         .unwrap();
     assert_eq!(status.code(), Some(19));
     assert_eq!(store.get_with_etag(key).unwrap().unwrap().bytes, b"old");
+    let native = format!("{}{}", root.display(), std::path::MAIN_SEPARATOR);
+    let uri = goose_io::iceberg::metadata::path_to_file_uri(&root).unwrap();
+    assert_eq!(store.list_prefix(&native).unwrap(), [key]);
     assert_eq!(
-        store.list_prefix(&format!("{}/", root.display())).unwrap(),
-        [key]
+        store.list_prefix(&format!("{uri}/")).unwrap(),
+        [format!("{uri}/pointer")]
     );
     let old = store.get_with_etag(key).unwrap().unwrap();
     assert!(matches!(
