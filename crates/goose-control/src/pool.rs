@@ -674,7 +674,7 @@ impl Pool {
         retry: bool,
     ) -> WarmAdmission<'a> {
         let mut state = self.state.lock();
-        let snapshot = cluster.list_workers();
+        let snapshot = cluster.active_workers();
         let healthy: Vec<_> = snapshot
             .iter()
             .filter(|w| w.state == crate::cluster::WorkerLifecycleState::Healthy)
