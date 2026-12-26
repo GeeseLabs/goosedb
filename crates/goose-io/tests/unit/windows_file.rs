@@ -60,15 +60,6 @@ fn fallback_rejects_zero_volume_and_zero_index() {
 
 #[cfg(windows)]
 #[test]
-fn win32_abi_struct_sizes_match_microsoft_docs() {
-    assert_eq!(size_of::<FileIdInfo>(), 24);
-    assert_eq!(align_of::<FileIdInfo>(), 8);
-    assert_eq!(size_of::<ByHandleFileInformation>(), 52);
-    assert_eq!(align_of::<ByHandleFileInformation>(), 4);
-}
-
-#[cfg(windows)]
-#[test]
 fn metadata_handle_opens_directories_without_auth_error() {
     let dir = tempfile::tempdir().expect("tempdir");
     let handle = open_metadata_handle(dir.path()).expect("open directory metadata handle");

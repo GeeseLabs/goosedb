@@ -319,6 +319,17 @@ pub(crate) fn prepare_local_warehouse(
     Ok(Some(dir))
 }
 
+/// The Goose writer already synced the contents. Only the Unix mode change
+/// needs another sync before the staged result is published.
+#[cfg(unix)]
+pub(crate) fn set_private_result_permissions(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = std::fs::File::open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.sync_all()
+}
+
 pub(crate) async fn open_cache(
     c: &goose_io::caching::CacheSettings,
     scope: &str,

@@ -397,6 +397,26 @@ fn read(path: &Path) -> anyhow::Result<Option<VersionedObject>> {
     }
 }
 
+// Windows canonicalization adds a verbatim drive prefix to ordinary file URI
+// paths. Require the same drive and all the same components after that prefix.
+fn same_catalog_path(path: &Path, resolved: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Component::Prefix;
+        use std::path::Prefix::Disk;
+        use std::path::Prefix::VerbatimDisk;
+
+        let mut input = path.components();
+        let mut actual = resolved.components();
+        if let (Some(Prefix(a)), Some(Prefix(b))) = (input.next(), actual.next())
+            && let (Disk(left), VerbatimDisk(right)) = (a.kind(), b.kind())
+        {
+            return left == right && input.eq(actual);
+        }
+    }
+    path == resolved
+}
+
 impl LocalFsCasStore {
     pub fn new(root: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
         let root = LocalPathPolicy::resolve_path(&crate::local_path_from_location(root)?)?;
@@ -440,7 +460,7 @@ impl LocalFsCasStore {
         anyhow::ensure!(!path.is_symlink(), "invalid catalog symlink");
         let resolved = LocalPathPolicy::resolve_path(&path).map_err(io_to_anyhow)?;
         anyhow::ensure!(
-            resolved.starts_with(&self.root) && resolved == path,
+            resolved.starts_with(&self.root) && same_catalog_path(&path, &resolved),
             "catalog path outside warehouse or through symbolic link"
         );
         Ok(resolved)
@@ -506,7 +526,7 @@ impl LocalFsCasStore {
         } else {
             return Ok(ConditionalWrite::PreconditionFailed);
         };
-        File::open(parent)?.sync_all()?;
+        crate::local_io::sync_parent_dir(&path)?;
         Ok(ConditionalWrite::Written { etag: tag })
     }
 }
@@ -622,6 +642,9 @@ impl CasObjectStore for LocalFsCasStore {
                             .strip_prefix(self.root.join("_catalog"))?
                             .to_str()
                             .ok_or_else(|| anyhow::anyhow!("invalid catalog key"))?;
+                        // Catalog keys always use URI separators and keep encoded segments literal.
+                        #[cfg(windows)]
+                        let suffix = suffix.replace('\\', "/");
                         format!("{}{suffix}", self.catalog_uri)
                     } else if prefix.starts_with("file://") {
                         crate::iceberg::metadata::path_to_file_uri(&entry.path())

@@ -80,6 +80,15 @@ struct ByHandleFileInformation {
     index_low: u32,
 }
 
+// Check the layouts used by both Win32 calls without exporting the private FFI types.
+#[cfg(windows)]
+const _: () = {
+    assert!(size_of::<FileIdInfo>() == 24);
+    assert!(align_of::<FileIdInfo>() == 8);
+    assert!(size_of::<ByHandleFileInformation>() == 52);
+    assert!(align_of::<ByHandleFileInformation>() == 4);
+};
+
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {

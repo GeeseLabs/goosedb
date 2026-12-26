@@ -46,6 +46,13 @@ fn greet(addr: &str) -> (TcpStream, u8, i32) {
 #[cfg(unix)]
 #[test]
 fn serve_announces_the_pg_port_and_stops_on_sigterm() {
+    for connected in [false, true] {
+        check_shutdown(connected);
+    }
+}
+
+#[cfg(unix)]
+fn check_shutdown(connected: bool) {
     let mut server = ServerGuard(
         Command::new(env!("CARGO_BIN_EXE_goose"))
             .env_remove("RUST_LOG")
@@ -65,24 +72,25 @@ fn serve_announces_the_pg_port_and_stops_on_sigterm() {
                 .map(|p| p.1.to_owned())
         })
         .expect("the server announces its PostgreSQL address");
-    let log = std::thread::spawn(move || stderr.map_while(Result::ok).count());
-    let (mut session, kind, code) = greet(&addr);
-    assert_eq!((kind, code), (b'R', 0));
+    let session = connected.then(|| {
+        let (session, kind, code) = greet(&addr);
+        assert_eq!((kind, code), (b'R', 0));
+        session
+    });
 
-    let pid = server.0.id().to_string();
-    assert!(
-        Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut rest = Vec::new();
-    session.read_to_end(&mut rest).unwrap();
-    let code = b"C57P01\0";
-    assert!(rest.windows(code.len()).any(|w| w == code), "{rest:?}");
-    drop(session);
-    assert!(server.0.wait().unwrap().success());
+    // Signal immediately at readiness, without first spawning another process.
+    // SAFETY: this is our own child and it has not been reaped.
+    let sent = unsafe { libc::kill(server.0.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(sent, 0);
+    let log = std::thread::spawn(move || stderr.map_while(Result::ok).count());
+    if let Some(mut session) = session {
+        let mut rest = Vec::new();
+        session.read_to_end(&mut rest).unwrap();
+        let code = b"C57P01\0";
+        assert!(rest.windows(code.len()).any(|w| w == code), "{rest:?}");
+    }
+    let status = server.0.wait().unwrap();
+    assert!(status.success(), "connected={connected}, exit={status}");
     log.join().unwrap();
 }
 

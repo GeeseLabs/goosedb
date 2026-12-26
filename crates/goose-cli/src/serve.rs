@@ -37,6 +37,7 @@ use crate::config;
 use crate::config::ByteSize;
 use crate::config::ServerConfigFile;
 use crate::error::CliError;
+use crate::platform::ShutdownSignal;
 use crate::platform::close_cache;
 use crate::platform::default_threads;
 use crate::platform::open_cache;
@@ -51,7 +52,6 @@ use crate::platform::resolve_scratch_dir;
 use crate::platform::resolve_size;
 use crate::platform::resolve_string;
 use crate::platform::resolve_usize;
-use crate::platform::wait_for_shutdown_signal;
 use crate::workspace;
 
 const AUTO_COMPACT_INTERVAL_SECS: u64 = 60;
@@ -1557,6 +1557,8 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         }
         None => "open (no [access] policy)".to_owned(),
     };
+    // A parent can request shutdown as soon as it observes the listening address.
+    let shutdown_signal = ShutdownSignal::install();
     let pg_summary = match &pg_server {
         Some(server) => {
             let addr = server.local_addr();
@@ -1617,7 +1619,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
                 "Coordinator lease was taken by a newer coordinator",
             ))))
         }
-        _ = wait_for_shutdown_signal() => {
+        _ = shutdown_signal.wait() => {
             log::info!("Shutting down Goose {}...", control.mode);
             eprintln!("Shutting down Goose {}...", control.mode);
             drain_coordinator(&control, resolved.drain_timeout).await;

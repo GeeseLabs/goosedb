@@ -305,14 +305,11 @@ impl TimeoutCache {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    // If the socket woke early on a shorter cached timeout (e.g. a poll timeout
-                    // or hysteresis slack), widen to the remaining deadline and retry.
-                    if self.read.is_some_and(|cached| cached < remaining) {
-                        let next_rem = time_remaining(deadline)?;
-                        self.set_read(stream, Self::cached_target(wait_slice(next_rem)))?;
-                        continue;
-                    }
-                    return Err(e);
+                    // A socket timeout can surface as WouldBlock. Check the actual
+                    // deadline even when the cached timeout covered the whole wait.
+                    // If we woke early, rearm for the remaining budget.
+                    let next_rem = time_remaining(deadline)?;
+                    self.set_read(stream, Self::cached_target(wait_slice(next_rem)))?;
                 }
                 Err(e) => return Err(e),
             }

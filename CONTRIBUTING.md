@@ -32,6 +32,10 @@ cargo x bench --quick
 cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-release.sh target/debug
 ```
 
+The Windows MSVC job runs `cargo x test --layer unit --no-fail-fast` so a failing target does not hide failures in other crates.
+
+The macOS CI runner keeps all three test layers on one disk. To reproduce its smaller test binaries locally, set `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0` and `CARGO_PROFILE_TEST_STRIP=symbols` before running the tests. Debug assertions remain enabled.
+
 Pull requests that only change `docs/` (or `scripts/bench/export_site_json.py`) skip the engine gates in CI. They still run `typos`, `hawkeye check`, `cargo x policy` and the documentation site build, and every gate job still reports so required checks are satisfied. Pushes to `main` always run the full suite.
 
 Use `cargo x lint --fix` to apply safe Clippy fixes, format Rust and TOML, and update Apache-2.0 headers, then re-run `cargo x lint`. When editing the embedded Web Console under `console/`, run `npm --prefix console run build` to regenerate the committed offline bundle at `crates/goose-control/assets/console.html` (Rust builds and Docker images do not require Node.js).
